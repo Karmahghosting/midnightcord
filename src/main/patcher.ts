@@ -26,6 +26,7 @@ import { startNativeUpdateRepair } from "./patchNativeUpdater";
 import { RendererSettings } from "./settings";
 import { patchTrayMenu } from "./trayMenu";
 import { IS_VANILLA } from "./utils/constants";
+import { isDiscordNativePopout } from "./utils/discordPopout";
 
 console.log("[Midnightcord] Starting up...");
 
@@ -375,6 +376,8 @@ function patchWebContents(wc: electron.WebContents) {
     (wc as any)._midnightcordPatched = true;
 
     wc.setWindowOpenHandler(({ url, frameName }) => {
+        if (isDiscordNativePopout(wc.getURL(), url, frameName)) return { action: "allow" };
+
         const isOverlay = frameName && (frameName.toLowerCase().includes("overlay") || frameName.startsWith("DISCORD_"));
         if (isOverlay) {
             return {
@@ -411,6 +414,9 @@ function patchWebContents(wc: electron.WebContents) {
     });
 
     wc.on("did-create-window", (childWin, details) => {
+        // Discord tracks and configures its own popouts, including their visibility.
+        if (isDiscordNativePopout(wc.getURL(), details.url, details.frameName)) return;
+
         const title = childWin.getTitle();
         const isOverlay = title && title.toLowerCase().includes("overlay");
 

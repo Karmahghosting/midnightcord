@@ -53,7 +53,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Test Discord runtime compatibility
-        run: pnpm test:webpack-runtime
+        run: pnpm test:webpack-runtime && pnpm test:discord-popouts
 
       - name: Test private GIF teams and sharing
         run: pnpm test:gif-teams
@@ -162,7 +162,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Test Discord runtime compatibility
-        run: pnpm test:webpack-runtime
+        run: pnpm test:webpack-runtime && pnpm test:discord-popouts
 
       - name: Test encrypted Cloud protocol
         run: pnpm test:cloud
