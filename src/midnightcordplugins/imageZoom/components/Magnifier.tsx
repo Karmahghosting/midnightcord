@@ -1,5 +1,5 @@
 /*
- * Midnightcord, a Discord client mod
+ * Vencord, a Discord client mod
  * Copyright (c) 2026 Vendicated and contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -57,7 +57,6 @@ export const Magnifier = ErrorBoundary.wrap<MagnifierProps>(({ instance, size: i
     const element = useRef<HTMLDivElement | null>(null);
     const currentVideoElementRef = useRef<HTMLVideoElement | null>(null);
     const originalVideoElementRef = useRef<HTMLVideoElement | null>(null);
-    const imageRef = useRef<HTMLImageElement | null>(null);
 
     // since we accessing document im gonna use useLayoutEffect
     useLayoutEffect(() => {
@@ -156,24 +155,35 @@ export const Magnifier = ErrorBoundary.wrap<MagnifierProps>(({ instance, size: i
         };
     }, []);
 
-    const imageSrc = useMemo(() => {
+    const { animated, original, src, srcIsAnimated } = instance.props;
+    const originalSrc = original || src;
+    // Discord can render a GIF as an image even when it does not use a video element.
+    const isAnimatedImage = !animated && (/\.gif(?:$|[?#])/i.test(originalSrc)
+        || srcIsAnimated && /\.(?:webp|avif)(?:$|[?#])/i.test(originalSrc));
+    const animatedImageSrc = useMemo(() => {
+        if (!isAnimatedImage) return;
+
         try {
-            const imageUrl = new URL(instance.props.src);
+            const imageUrl = new URL(src);
             if (imageUrl.pathname.startsWith("/attachments/"))
                 imageUrl.hostname = "cdn.discordapp.com";
 
             imageUrl.searchParams.set("animated", "true");
             return imageUrl.toString();
         } catch {
-            return instance.props.src;
+            return src;
         }
-    }, [instance.props.src]);
+    }, [isAnimatedImage, src]);
 
-    if (!ready) return null;
+    if (!ready || !element.current) return null;
 
-    const box = element.current?.getBoundingClientRect();
+    // Only magnify a still image while held, using the rendition Discord already loaded.
+    const imageSrc = isAnimatedImage
+        ? animatedImageSrc
+        : !animated && opacity > 0 ? element.current.querySelector("img")?.currentSrc : undefined;
+    if (!animated && !imageSrc) return null;
 
-    if (!box) return null;
+    const box = element.current.getBoundingClientRect();
 
     return (
         <div
@@ -185,7 +195,7 @@ export const Magnifier = ErrorBoundary.wrap<MagnifierProps>(({ instance, size: i
                 transform: `translate(${lensPosition.x}px, ${lensPosition.y}px)`,
             }}
         >
-            {instance.props.animated ?
+            {animated ?
                 (
                     <video
                         ref={currentVideoElementRef}
@@ -196,8 +206,8 @@ export const Magnifier = ErrorBoundary.wrap<MagnifierProps>(({ instance, size: i
                         }}
                         width={`${box.width * zoom.current}px`}
                         height={`${box.height * zoom.current}px`}
-                        poster={instance.props.src}
-                        src={originalVideoElementRef.current?.src ?? instance.props.src}
+                        poster={src}
+                        src={originalVideoElementRef.current?.src ?? src}
                         autoPlay
                         loop
                         muted
@@ -205,7 +215,6 @@ export const Magnifier = ErrorBoundary.wrap<MagnifierProps>(({ instance, size: i
                 ) : (
                     <img
                         className={cl("image")}
-                        ref={imageRef}
                         style={{
                             position: "absolute",
                             transform: `translate(${imagePosition.x}px, ${imagePosition.y}px)`
