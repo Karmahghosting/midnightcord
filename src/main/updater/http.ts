@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 
 import { fetchBuffer, fetchJson } from "@main/utils/http";
 import { IpcEvents } from "@shared/IpcEvents";
+import type { UpdateEntry } from "@shared/updateInfo";
 import { app, ipcMain } from "electron";
 import { unzipSync } from "fflate";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "original-fs";
@@ -20,6 +21,8 @@ const API_BASE = `https://api.github.com/repos/${REPOSITORY}`;
 const REPO_URL = `https://github.com/${REPOSITORY}`;
 const MAX_ARCHIVE_SIZE = 150 * 1024 * 1024;
 const MAX_EXTRACTED_SIZE = 300 * 1024 * 1024;
+const MAX_RELEASE_NOTES_LENGTH = 12_000;
+const RELEASE_TAG = /^v?\d+\.\d+\.\d+$/;
 
 declare const VERSION: string;
 const CURRENT_VERSION = `v${VERSION}`;
@@ -27,9 +30,14 @@ const CURRENT_VERSION = `v${VERSION}`;
 export const PENDING_UPDATE_MARKER = join(__dirname, "midnightcord-pending-update.json");
 const STAGING_DIR = join(app.getPath("temp"), "midnightcord-pending-update");
 
-let pendingDownloadUrl: string | null = null;
-let pendingChecksumUrl: string | null = null;
-let pendingVersion: string | null = null;
+interface UpdateCandidate {
+    entry: UpdateEntry;
+    downloadUrl: string;
+    checksumUrl: string;
+}
+
+let checkedUpdate: UpdateCandidate | null = null;
+let pendingUpdate: UpdateCandidate | null = null;
 let isApplying = false;
 
 function requestHeaders() {
@@ -60,52 +68,77 @@ function isNewer(current: string, candidate: string): boolean {
     return false;
 }
 
-function assertReleaseAssetUrl(value: string): string {
+function assertReleaseAssetUrl(value: string, tag: string, name: string): string {
     const url = new URL(value);
-    const expectedPrefix = `/${REPOSITORY}/releases/download/`;
-    if (url.protocol !== "https:" || url.hostname !== "github.com" || !url.pathname.startsWith(expectedPrefix)) {
+    const expectedPath = `/${REPOSITORY}/releases/download/${tag}/${name}`;
+    if (url.origin !== "https://github.com" || url.username || url.password || url.pathname !== expectedPath) {
         throw new Error("GitHub returned an unexpected update asset URL");
     }
     return url.toString();
 }
 
-async function fetchUpdates(): Promise<boolean> {
-    const release = await githubGet<any>("/releases/latest");
-    const latestTag = String(release.tag_name ?? "");
+function getReleaseNotes(body: unknown): string | undefined {
+    if (typeof body !== "string") return;
+    const notes = body.replace(/\r\n?/g, "\n").trim();
+    if (!notes) return;
+    return notes.length > MAX_RELEASE_NOTES_LENGTH
+        ? notes.slice(0, MAX_RELEASE_NOTES_LENGTH - 1).trimEnd() + "…"
+        : notes;
+}
 
-    if (!/^v?\d+\.\d+\.\d+$/.test(latestTag) || !isNewer(CURRENT_VERSION, latestTag)) return false;
+async function fetchUpdateCandidate(expectedTag?: string): Promise<UpdateCandidate | null> {
+    const release = await githubGet(expectedTag ? "/releases/tags/" + expectedTag : "/releases/latest");
+    const latestTag = release?.tag_name;
+
+    if (release?.draft || release?.prerelease) return null;
+    if (typeof latestTag !== "string" || !RELEASE_TAG.test(latestTag) || !isNewer(CURRENT_VERSION, latestTag)) return null;
+    if (expectedTag !== undefined && latestTag !== expectedTag) return null;
 
     const version = latestTag.replace(/^v/, "");
-    const archiveName = `Midnightcord-Update-${version}.zip`;
+    const archiveName = "Midnightcord-Update-" + version + ".zip";
     const checksumName = archiveName + ".sha256";
     const assets = Array.isArray(release.assets) ? release.assets : [];
-    const archive = assets.find((asset: any) => asset.name === archiveName);
-    const checksum = assets.find((asset: any) => asset.name === checksumName);
+    const archive = assets.find((asset: any) => asset?.name === archiveName);
+    const checksum = assets.find((asset: any) => asset?.name === checksumName);
 
     if (!archive?.browser_download_url || !checksum?.browser_download_url) {
-        throw new Error(`Release ${latestTag} has no verified native update payload`);
+        throw new Error("Release " + latestTag + " has no verified native update payload");
     }
-    if (Number(archive.size) <= 0 || Number(archive.size) > MAX_ARCHIVE_SIZE) {
+    const size = Number(archive.size);
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_ARCHIVE_SIZE) {
         throw new Error("Native update payload has an invalid size");
     }
 
-    pendingDownloadUrl = assertReleaseAssetUrl(archive.browser_download_url);
-    pendingChecksumUrl = assertReleaseAssetUrl(checksum.browser_download_url);
-    pendingVersion = latestTag;
-    return true;
+    const releaseNotes = getReleaseNotes(release.body);
+    return {
+        entry: {
+            hash: latestTag,
+            author: "Midnightcord",
+            message: "Nouvelle version disponible : " + latestTag,
+            ...(releaseNotes ? { releaseNotes } : {}),
+            releaseUrl: REPO_URL + "/releases/tag/" + latestTag
+        },
+        downloadUrl: assertReleaseAssetUrl(archive.browser_download_url, latestTag, archiveName),
+        checksumUrl: assertReleaseAssetUrl(checksum.browser_download_url, latestTag, checksumName)
+    };
 }
 
-async function getUpdates() {
-    const outdated = await fetchUpdates();
-    if (!outdated) return [];
-    return [{
-        hash: pendingVersion ?? "new",
-        author: "Midnightcord",
-        message: `Nouvelle version disponible : ${pendingVersion}`
-    }];
+async function getUpdates(): Promise<UpdateEntry[]> {
+    const candidate = await fetchUpdateCandidate();
+    checkedUpdate = candidate;
+    return candidate ? [candidate.entry] : [];
 }
 
-function extractVerifiedUpdate(data: Buffer) {
+async function prepareUpdate(expectedTag?: string): Promise<boolean> {
+    if (expectedTag !== undefined && (typeof expectedTag !== "string" || !RELEASE_TAG.test(expectedTag))) return false;
+
+    pendingUpdate = expectedTag !== undefined && checkedUpdate?.entry.hash === expectedTag
+        ? checkedUpdate
+        : await fetchUpdateCandidate(expectedTag);
+    return pendingUpdate !== null;
+}
+
+function extractVerifiedUpdate(data: Buffer, version: string) {
     const files = unzipSync(data);
     const entries = Object.entries(files);
     const extractedSize = entries.reduce((total, [, content]) => total + content.byteLength, 0);
@@ -143,20 +176,21 @@ function extractVerifiedUpdate(data: Buffer) {
     }
 
     const manifest = JSON.parse(readFileSync(join(STAGING_DIR, "midnightcord-update.json"), "utf8"));
-    if (`v${manifest.version}` !== pendingVersion) {
+    if (manifest.version !== version.replace(/^v/, "")) {
         throw new Error("Native update payload version does not match the GitHub release");
     }
 }
 
-async function stageUpdate(): Promise<boolean> {
-    if (!pendingDownloadUrl || !pendingChecksumUrl || !pendingVersion || isApplying) return false;
+async function stageUpdate(expectedTag?: string): Promise<boolean> {
+    const candidate = pendingUpdate;
+    if (!candidate || isApplying || expectedTag !== undefined && candidate.entry.hash !== expectedTag) return false;
     isApplying = true;
 
     try {
         const headers = requestHeaders();
         const [data, checksumData] = await Promise.all([
-            fetchBuffer(pendingDownloadUrl, { headers }),
-            fetchBuffer(pendingChecksumUrl, { headers })
+            fetchBuffer(candidate.downloadUrl, { headers }),
+            fetchBuffer(candidate.checksumUrl, { headers })
         ]);
         if (data.byteLength <= 0 || data.byteLength > MAX_ARCHIVE_SIZE) {
             throw new Error("Downloaded native update has an invalid size");
@@ -168,17 +202,15 @@ async function stageUpdate(): Promise<boolean> {
             throw new Error("Native update SHA256 verification failed");
         }
 
-        extractVerifiedUpdate(data);
+        extractVerifiedUpdate(data, candidate.entry.hash);
         writeFileSync(PENDING_UPDATE_MARKER, JSON.stringify({
-            version: pendingVersion,
+            version: candidate.entry.hash,
             stagingDir: STAGING_DIR,
             destDir: __dirname,
             createdAt: Date.now()
         }), { flush: true });
 
-        pendingDownloadUrl = null;
-        pendingChecksumUrl = null;
-        pendingVersion = null;
+        if (pendingUpdate === candidate) pendingUpdate = null;
         return true;
     } catch (error) {
         rmSync(STAGING_DIR, { recursive: true, force: true });
@@ -190,5 +222,5 @@ async function stageUpdate(): Promise<boolean> {
 
 ipcMain.handle(IpcEvents.GET_REPO, serializeErrors(() => REPO_URL));
 ipcMain.handle(IpcEvents.GET_UPDATES, serializeErrors(getUpdates));
-ipcMain.handle(IpcEvents.UPDATE, serializeErrors(fetchUpdates));
-ipcMain.handle(IpcEvents.BUILD, serializeErrors(stageUpdate));
+ipcMain.handle(IpcEvents.UPDATE, serializeErrors((_event, expectedTag?: string) => prepareUpdate(expectedTag)));
+ipcMain.handle(IpcEvents.BUILD, serializeErrors((_event, expectedTag?: string) => stageUpdate(expectedTag)));

@@ -189,6 +189,24 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check out release notes
+        if: github.ref_type == 'tag'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Find notes for this tag
+        if: github.ref_type == 'tag'
+        id: notes
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* && "$GITHUB_REF_NAME" != */* ]]; then
+            notes=".github/release-notes/$GITHUB_REF_NAME.md"
+            if [[ -f "$notes" ]]; then
+              printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -198,6 +216,7 @@ jobs:
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
           files: release-assets/*
           fail_on_unmatched_files: true

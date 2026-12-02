@@ -8,6 +8,7 @@ import type { Settings } from "@api/Settings";
 import type { CspRequestResult } from "@main/csp/manager";
 import type { PluginIpcMappings } from "@main/ipcPlugins";
 import { IpcEvents } from "@shared/IpcEvents";
+import type { UpdateEntry } from "@shared/updateInfo";
 import type { IpcRes } from "@utils/types";
 import { ipcRenderer } from "electron/renderer";
 
@@ -43,9 +44,9 @@ export default {
     },
 
     updater: {
-        getUpdates: () => invoke<IpcRes<Record<"hash" | "author" | "message", string>[]>>(IpcEvents.GET_UPDATES),
-        update: () => invoke<IpcRes<boolean>>(IpcEvents.UPDATE),
-        rebuild: () => invoke<IpcRes<boolean>>(IpcEvents.BUILD),
+        getUpdates: () => invoke<IpcRes<UpdateEntry[]>>(IpcEvents.GET_UPDATES),
+        update: (expectedTag?: string) => invoke<IpcRes<boolean>>(IpcEvents.UPDATE, expectedTag),
+        rebuild: (expectedTag?: string) => invoke<IpcRes<boolean>>(IpcEvents.BUILD, expectedTag),
         getRepo: () => invoke<IpcRes<string>>(IpcEvents.GET_REPO),
     },
 

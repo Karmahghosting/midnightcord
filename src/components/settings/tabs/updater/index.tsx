@@ -21,6 +21,23 @@ import { React, useEffect, useRef, useState } from "@webpack/common";
 
 declare const VERSION: string;
 
+const REPOSITORY_URL = "https://github.com/Karmahghosting/midnightcord";
+
+function getReleaseTag(hash: string | undefined) {
+    return hash && /^v?\d+\.\d+\.\d+$/.test(hash) ? hash : undefined;
+}
+
+// Only render text from GitHub. The full release link opens the original formatting.
+function formatReleaseNotes(body: string) {
+    return body
+        .replace(/^\*\*Full Changelog\*\*:[^\n]*$/gm, "")
+        .replace(/^ {0,3}#{1,6}[ \t]+/gm, "")
+        .replace(/^([ \t]*)[-*+][ \t]+/gm, "$1• ")
+        .replace(/!?\[([^\]\n]+)\]\([^\n)]*\)/g, "$1")
+        .replace(/\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60/g, "$1$2")
+        .trim();
+}
+
 function cleanError(error: any): string {
     let detail = error?.message || error?.error?.message || (typeof error === "string" ? error : "Please check your connection.");
     detail = String(detail).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
@@ -38,15 +55,21 @@ function UpdaterTab() {
     const [updateList, setUpdateList] = useState(changes ?? []);
     const [error, setError] = useState<string | null>(null);
 
-    async function prepareUpdate() {
+    const release = updateList[0];
+    const releaseTag = getReleaseTag(release?.hash);
+    const releaseUrl = releaseTag && release?.releaseUrl === REPOSITORY_URL + "/releases/tag/" + releaseTag
+        ? release.releaseUrl : undefined;
+    const releaseNotes = release?.releaseNotes ? formatReleaseNotes(release.releaseNotes) : "";
+
+    async function prepareUpdate(expectedTag?: string) {
         if (preparingRef.current || readyToRestart) return;
         preparingRef.current = true;
         setDownloading(true);
         setError(null);
 
         try {
-            if (!await update()) throw new Error("The release could not be resolved.");
-            if (!await rebuild()) throw new Error("The verified update could not be staged.");
+            if (!await update(expectedTag)) throw new Error("The release could not be resolved.");
+            if (!await rebuild(expectedTag)) throw new Error("The verified update could not be staged.");
 
             setOutdated(false);
             setReadyToRestart(true);
@@ -65,11 +88,12 @@ function UpdaterTab() {
         try {
             const hasUpdate = await checkForUpdates();
             setOutdated(hasUpdate);
-            setUpdateList(changes ?? []);
+            const nextUpdateList = hasUpdate ? changes ?? [] : [];
+            setUpdateList(nextUpdateList);
             setChecked(true);
 
             if (hasUpdate) {
-                await prepareUpdate();
+                await prepareUpdate(getReleaseTag(nextUpdateList[0]?.hash));
             }
         } catch (checkError: any) {
             UpdateLogger.error("Update check failed", checkError);
@@ -80,7 +104,7 @@ function UpdaterTab() {
     }
 
     useEffect(() => {
-        if (detectedAtOpen) void prepareUpdate();
+        if (detectedAtOpen) void prepareUpdate(releaseTag);
     }, []);
 
     return (
@@ -101,7 +125,7 @@ function UpdaterTab() {
                     <div>
                         <Span size="sm" color="text-subtle">{t("Website")}</Span>
                         <div>
-                            <Link href="https://github.com/Karmahghosting/midnightcord" style={{ fontSize: 13 }}>GitHub</Link>
+                            <Link href={REPOSITORY_URL} style={{ fontSize: 13 }}>GitHub</Link>
                         </div>
                     </div>
                 </Flex>
@@ -131,6 +155,29 @@ function UpdaterTab() {
                 )
             )}
 
+            {(outdated || readyToRestart) && (releaseNotes || releaseUrl) && (
+                <Card style={{ padding: "12px 16px", marginBottom: 12 }}>
+                    <Flex style={{ alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap" }} gap="8px">
+                        <Heading tag="h3" style={{ fontSize: 14, margin: 0 }}>{t("Release notes")}{releaseTag ? " · " + releaseTag : ""}</Heading>
+                        {releaseUrl && <Link href={releaseUrl} style={{ fontSize: 13 }}>{t("View release on GitHub")}</Link>}
+                    </Flex>
+                    {releaseNotes && (
+                        <div style={{
+                            color: "var(--text-default)",
+                            fontSize: 13,
+                            lineHeight: 1.5,
+                            marginTop: 8,
+                            maxHeight: 180,
+                            overflowY: "auto",
+                            overflowWrap: "anywhere",
+                            whiteSpace: "pre-wrap"
+                        }}>
+                            {releaseNotes}
+                        </div>
+                    )}
+                </Card>
+            )}
+
             <Flex gap="8px" className={Margins.top8}>
                 {!readyToRestart && (
                     <Button size="small" disabled={checking || downloading} onClick={handleCheck}>
@@ -142,7 +189,7 @@ function UpdaterTab() {
                     <Button
                         size="small"
                         variant="primary"
-                        onClick={readyToRestart ? relaunch : prepareUpdate}
+                        onClick={readyToRestart ? relaunch : () => prepareUpdate(releaseTag)}
                         disabled={downloading}
                     >
                         {downloading ? "Downloading and verifying..." : readyToRestart ? "Restart Midnightcord" : "Retry Update"}

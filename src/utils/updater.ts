@@ -5,6 +5,7 @@
  */
 
 import { Settings } from "@api/Settings";
+import type { UpdateEntry } from "@shared/updateInfo";
 
 import { Logger } from "./Logger";
 import { IpcRes } from "./types";
@@ -13,7 +14,7 @@ export const UpdateLogger = /* #__PURE__ */ new Logger("Updater", "white");
 export let isOutdated = false;
 export const isNewer = false;
 export let updateError: any;
-export let changes: Record<"hash" | "author" | "message", string>[] = [];
+export let changes: UpdateEntry[] = [];
 
 async function Unwrap<T>(promise: Promise<IpcRes<T>>): Promise<T> {
     const result = await promise;
@@ -27,13 +28,13 @@ export async function checkForUpdates(): Promise<boolean> {
     return (isOutdated = changes.length > 0);
 }
 
-export async function update(): Promise<boolean> {
-    if (!isOutdated) return true;
-    return Unwrap(VencordNative.updater.update());
+export async function update(expectedTag?: string): Promise<boolean> {
+    if (expectedTag === undefined && !isOutdated) return true;
+    return Unwrap(VencordNative.updater.update(expectedTag));
 }
 
-export async function rebuild(): Promise<boolean> {
-    const staged = await Unwrap(VencordNative.updater.rebuild());
+export async function rebuild(expectedTag?: string): Promise<boolean> {
+    const staged = await Unwrap(VencordNative.updater.rebuild(expectedTag));
     if (staged) isOutdated = false;
     return staged;
 }

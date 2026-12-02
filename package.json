@@ -1,7 +1,7 @@
 {
     "name": "midnightcord",
     "private": "true",
-    "version": "1.32.3",
+    "version": "1.32.4",
     "desktopName": "midnightcord.desktop",
     "description": "A fast cross-platform Discord client mod with native voice",
     "main": "dist/js/main.js",
@@ -71,7 +71,7 @@
         "test:privacy": "node scripts/testPrivacy.mjs && node scripts/testOfflineGifPrivacy.mjs",
         "test:utilities": "node scripts/testUtilityPlugins.mjs",
         "test:images": "node scripts/testImageOptimizer.mjs",
-        "test:spotify": "node scripts/testSpotifySync.mjs",
+        "test:spotify": "node --test scripts/testSpotifySync.mjs scripts/testSpotifyListenAlong.mjs",
         "test:midnight-type": "node scripts/testMidnightType.mjs && node scripts/testMidnightTypeNative.mjs && node scripts/testMidnightTypeLifecycle.mjs",
         "test:midnight-type-browser": "node scripts/testMidnightTypeBrowser.mjs",
         "test:always-trust": "node scripts/testAlwaysTrust.mjs",
@@ -87,7 +87,7 @@
         "test:ocr-asar": "node scripts/testLocalOcrAsar.mjs",
         "test:webpack-runtime": "node scripts/testWebpackRuntime.mjs",
         "test:discord-popouts": "node scripts/testDiscordPopouts.mjs",
-        "test:updater": "node scripts/testUpdater.mjs",
+        "test:updater": "node --test scripts/testUpdater.mjs scripts/testUpdaterReleaseNotes.mjs",
         "test:gif-teams": "node scripts/testGifTeams.mjs && node scripts/testGifTeamsFavorites.mjs && node scripts/testGifPreviewCsp.mjs && node scripts/testGifFolders.mjs && node scripts/testGifImports.mjs && node scripts/testGifTeamsPicker.mjs && node scripts/testGifTeamsIntegration.mjs && node --test services/cloud-api/test/*.test.mjs",
         "package:standalone": "corepack enable --install-directory node_modules/.bin && corepack pnpm buildStandalone && corepack pnpm buildDesktop && electron-builder --config electron-builder.standalone.cjs --linux dir"
     },

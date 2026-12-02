@@ -34,7 +34,7 @@ function fixture(options = {}) {
     const effects = [];
     let cursor = 0;
     let tree;
-    const calls = { check: 0, update: 0, rebuild: 0, toast: 0, restart: 0, errors: [] };
+    const calls = { check: 0, update: 0, rebuild: 0, toast: 0, restart: 0, errors: [], updateTags: [], rebuildTags: [] };
     function useState(initial) {
         const index = cursor++;
         if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -47,14 +47,16 @@ function fixture(options = {}) {
     }
     const updater = {
         isOutdated: options.detectedAtOpen ?? false,
-        changes: [{ hash: "test", author: "Midnightcord", message: "A new verified release" }],
+        changes: options.changes ?? [{ hash: "test", author: "Midnightcord", message: "A new verified release" }],
         checkForUpdates: async () => {
             calls.check++;
+            if (options.checkedChanges) updater.changes = options.checkedChanges;
             return updater.isOutdated = await (options.check?.() ?? true);
         },
-        update: async () => { calls.update++; return options.update?.() ?? true; },
-        rebuild: async () => {
+        update: async tag => { calls.update++; calls.updateTags.push(tag); return options.update?.() ?? true; },
+        rebuild: async tag => {
             calls.rebuild++;
+            calls.rebuildTags.push(tag);
             const result = await (options.rebuild?.() ?? true);
             if (result) updater.isOutdated = false;
             return result;
@@ -98,6 +100,8 @@ function fixture(options = {}) {
     return {
         calls, render, button, flush,
         text: () => text(tree),
+        links: () => nodes(tree).filter(node => node.type === "Link").map(node => node.props.href),
+        renderedHtml: () => nodes(tree).some(node => "dangerouslySetInnerHTML" in node.props),
         errors: () => nodes(tree).filter(node => node.type === "Span" && node.props.color === "text-danger").map(text),
         click: async label => { const control = button(label); assert(!control.disabled); await control.onClick(); await flush(); }
     };
@@ -189,4 +193,67 @@ test("overlapping preparation requests stage once and only enable restart after 
     await f.flush();
     assertReady(f);
     assert.equal(f.calls.rebuild, 1);
+});
+
+const release = {
+    hash: "v1.32.4",
+    author: "Midnightcord",
+    message: "New release",
+    releaseNotes: "## Correctifs\n\n- **Spotify** retrouve son appareil.\n\n**Full Changelog**: https://github.com/Karmahghosting/midnightcord/compare/v1.32.3...v1.32.4",
+    releaseUrl: "https://github.com/Karmahghosting/midnightcord/releases/tag/v1.32.4"
+};
+
+test("release notes are visible immediately and survive download and verification", async () => {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const f = fixture({ detectedAtOpen: true, changes: [release], rebuild: () => pending });
+
+    assert.match(f.text(), /Release notes · v1\.32\.4/);
+    assert.match(f.text(), /Correctifs\n\n• Spotify retrouve son appareil/);
+    assert.doesNotMatch(f.text(), /Full Changelog/);
+    assert(f.links().includes(release.releaseUrl));
+
+    await f.flush();
+    assert.match(f.text(), /Spotify retrouve son appareil/);
+    assert.equal(f.button("Downloading and verifying...").disabled, true);
+    finish(true);
+    await f.flush();
+
+    assertReady(f);
+    assert.match(f.text(), /Spotify retrouve son appareil/);
+    assert.deepEqual(f.calls.updateTags, [release.hash]);
+    assert.deepEqual(f.calls.rebuildTags, [release.hash]);
+});
+
+test("checking manually pins the freshly detected release", async () => {
+    const f = fixture({ changes: [{ ...release, hash: "v1.32.3" }], checkedChanges: [release] });
+    await f.click("Check for Updates");
+
+    assertReady(f);
+    assert.match(f.text(), /Release notes · v1\.32\.4/);
+    assert.deepEqual(f.calls.updateTags, [release.hash]);
+    assert.deepEqual(f.calls.rebuildTags, [release.hash]);
+});
+
+test("patch notes render as text and cannot supply an external link", async () => {
+    const unsafe = {
+        ...release,
+        releaseNotes: "### Notes\n\n![alt](https://external.invalid/pixel) [Open](javascript:warn) <img onerror=warn>",
+        releaseUrl: "https://external.invalid/release"
+    };
+    const f = fixture({ detectedAtOpen: true, changes: [unsafe] });
+
+    assert.match(f.text(), /alt Open <img onerror=warn>/);
+    assert.doesNotMatch(f.text(), /external\.invalid|javascript:/);
+    assert.deepEqual(f.links(), ["https://github.com/Karmahghosting/midnightcord"]);
+    assert.equal(f.renderedHtml(), false);
+});
+
+test("versions without supplied notes keep the normal updater flow", async () => {
+    const f = fixture();
+    await f.click("Check for Updates");
+
+    assertReady(f);
+    assert.doesNotMatch(f.text(), /Release notes/);
+    assert.deepEqual(f.calls.updateTags, [undefined]);
 });

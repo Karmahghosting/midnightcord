@@ -240,6 +240,53 @@ test("events update pause, next track and device without requiring another API r
     assert.equal(f.host.requests.length, before);
 });
 
+test("device changes tolerate incomplete entries and ignore malformed lists", async t => {
+    const f = fixture(t);
+    f.host.defaultGet = apiPlayback();
+    f.retain();
+    await flush();
+
+    const nextDevice = { id: "device-b", is_active: true };
+    f.host.device = nextDevice;
+    f.dispatch({ type: "SPOTIFY_SET_DEVICES", accountId: "spotify-account-a", devices: [null, nextDevice] });
+    assert.equal(f.store.device?.id, "device-b");
+    for (const devices of [null, {}]) {
+        f.dispatch({ type: "SPOTIFY_SET_DEVICES", accountId: "spotify-account-a", devices });
+        assert.equal(f.store.device?.id, "device-b");
+    }
+
+    f.dispatch({ type: "SPOTIFY_SET_DEVICES", accountId: "spotify-account-a", devices: [] });
+    assert.equal(f.store.device, null);
+});
+
+test("temporary account-list loss preserves known UI without accepting events or requests", async t => {
+    const f = fixture(t);
+    f.host.defaultGet = apiPlayback();
+    f.retain();
+    await flush();
+
+    const [linkedAccount] = f.host.accounts;
+    const before = f.host.requests.length;
+    f.host.accounts = undefined;
+    f.dispatch({ type: "SPOTIFY_SET_DEVICES", accountId: "spotify-account-a", devices: [] });
+    f.dispatch(playerEvent(nativeTrack("unknown"), { accountId: "spotify-account-b" }));
+    await f.store.refreshPlayback();
+    await f.store.setPlaying(false);
+    assert.equal(f.host.requests.length, before);
+    assert.equal(f.store.track?.id, "track-a");
+    assert.equal(f.store.canControl, false);
+
+    f.host.accounts = [null, linkedAccount];
+    f.dispatch(playerEvent(nativeTrack("resumed")));
+    assert.equal(f.store.track?.id, "resumed");
+    assert.equal(f.store.canControl, true);
+
+    f.host.accounts = [];
+    f.dispatch({ type: "USER_CONNECTIONS_UPDATE", connections: [] });
+    assert.equal(f.store.track, null);
+    assert.equal(f.store.canControl, false);
+});
+
 test("playable device fallback enables control and a missing cover does not hide the track", async t => {
     const f = fixture(t);
     f.host.activeResult = "undefined";

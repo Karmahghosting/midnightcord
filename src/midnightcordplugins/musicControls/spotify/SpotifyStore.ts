@@ -124,14 +124,20 @@ export const SpotifyStore = proxyLazyWebpack(() => {
             } catch { return null; }
         }
 
-        private hasAccount(accountId: string) {
-            return !this.revoked.has(accountId) && ConnectedAccountsStore.getAccounts().some(account => account.type === "spotify" && account.id === accountId && !account.revoked);
+        private hasAccount(accountId: string): boolean | undefined {
+            if (this.revoked.has(accountId)) return false;
+            try {
+                const accounts = ConnectedAccountsStore.getAccounts?.();
+                // Discord can briefly lose the account list during reconnect.
+                if (!Array.isArray(accounts)) return;
+                return accounts.some(account => account?.type === "spotify" && account.id === accountId && !account.revoked);
+            } catch { return undefined; }
         }
 
         private reconcile() {
             const session = this.session();
             const userId = UserStore.getCurrentUser()?.id ?? null;
-            const keepAccount = userId === this.userId && !this.loggedOut && this.accountId && this.hasAccount(this.accountId);
+            const keepAccount = userId === this.userId && !this.loggedOut && this.accountId && this.hasAccount(this.accountId) !== false;
             const accountId = session?.socket.accountId ?? (keepAccount ? this.accountId : null);
             if (userId !== this.userId || accountId !== this.accountId) {
                 this.reset();
@@ -365,9 +371,10 @@ export const SpotifyStore = proxyLazyWebpack(() => {
             this.emitChange();
         }
         public devices(accountId: string, devices?: Device[]) {
+            if (devices !== undefined && !Array.isArray(devices)) return;
             if (!this.accept(accountId)) return;
             this.revision++;
-            this.device = devices ? devices.find(d => d.is_active) ?? null : this.session()?.device ?? null;
+            this.device = devices ? devices.find(device => device?.is_active === true) ?? null : this.session()?.device ?? null;
             this.schedule();
             this.emitChange();
         }
