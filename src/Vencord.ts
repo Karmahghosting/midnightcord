@@ -95,6 +95,7 @@ import { syncCloudOnStartup } from "@api/SettingsSync/cloudSync";
 import { offerCommunityJoin } from "@api/SettingsSync/community";
 import { coreStyleRootNode, initStyles } from "@api/Styles";
 import { openSettingsTabModal, UpdaterTab } from "@components/settings";
+import { showAppliedReleaseNotes } from "@components/settings/tabs/updater/showAppliedReleaseNotes";
 import { IS_WINDOWS } from "@utils/constants";
 import { createAndAppendStyle } from "@utils/css";
 import { StartAt } from "@utils/types";
@@ -153,15 +154,20 @@ async function checkForStartupUpdate() {
         UpdateLogger.error("Startup update check failed", error);
     }
 }
+async function runStartupPrompts() {
+    await showAppliedReleaseNotes();
+    void checkForStartupUpdate();
+    setTimeout(() => void offerCloudOnboarding(), 4_000);
+    setTimeout(() => void offerCommunityJoin(), 5_000);
+}
+
 async function init() {
     await onceReady;
 
     startAllPlugins(StartAt.WebpackReady);
 
-    setTimeout(() => void checkForStartupUpdate(), 5_000);
+    setTimeout(() => void runStartupPrompts(), 5_000);
     setTimeout(() => void syncCloudOnStartup(), 7_500);
-    setTimeout(() => void offerCloudOnboarding(), 9_000);
-    setTimeout(() => void offerCommunityJoin(), 10_000);
     setInterval(() => void syncCloudOnStartup(), 60_000);
 
     initTrayIpc();

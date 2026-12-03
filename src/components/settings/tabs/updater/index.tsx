@@ -19,24 +19,12 @@ import { relaunch } from "@utils/native";
 import { changes, checkForUpdates, isOutdated as updateAvailable, rebuild, update, UpdateLogger } from "@utils/updater";
 import { React, useEffect, useRef, useState } from "@webpack/common";
 
+import { getReleaseTag, openReleaseNotesForTag, ReleaseNotesCard, REPOSITORY_URL } from "./ReleaseNotes";
+
 declare const VERSION: string;
 
-const REPOSITORY_URL = "https://github.com/Karmahghosting/midnightcord";
-
-function getReleaseTag(hash: string | undefined) {
-    return hash && /^v?\d+\.\d+\.\d+$/.test(hash) ? hash : undefined;
-}
-
-// Only render text from GitHub. The full release link opens the original formatting.
-function formatReleaseNotes(body: string) {
-    return body
-        .replace(/^\*\*Full Changelog\*\*:[^\n]*$/gm, "")
-        .replace(/^ {0,3}#{1,6}[ \t]+/gm, "")
-        .replace(/^([ \t]*)[-*+][ \t]+/gm, "$1• ")
-        .replace(/!?\[([^\]\n]+)\]\([^\n)]*\)/g, "$1")
-        .replace(/\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60/g, "$1$2")
-        .trim();
-}
+const INSTALLED_TAG = "v" + VERSION;
+const HISTORICAL_TAG = "v1.32.4";
 
 function cleanError(error: any): string {
     let detail = error?.message || error?.error?.message || (typeof error === "string" ? error : "Please check your connection.");
@@ -57,9 +45,6 @@ function UpdaterTab() {
 
     const release = updateList[0];
     const releaseTag = getReleaseTag(release?.hash);
-    const releaseUrl = releaseTag && release?.releaseUrl === REPOSITORY_URL + "/releases/tag/" + releaseTag
-        ? release.releaseUrl : undefined;
-    const releaseNotes = release?.releaseNotes ? formatReleaseNotes(release.releaseNotes) : "";
 
     async function prepareUpdate(expectedTag?: string) {
         if (preparingRef.current || readyToRestart) return;
@@ -155,28 +140,7 @@ function UpdaterTab() {
                 )
             )}
 
-            {(outdated || readyToRestart) && (releaseNotes || releaseUrl) && (
-                <Card style={{ padding: "12px 16px", marginBottom: 12 }}>
-                    <Flex style={{ alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap" }} gap="8px">
-                        <Heading tag="h3" style={{ fontSize: 14, margin: 0 }}>{t("Release notes")}{releaseTag ? " · " + releaseTag : ""}</Heading>
-                        {releaseUrl && <Link href={releaseUrl} style={{ fontSize: 13 }}>{t("View release on GitHub")}</Link>}
-                    </Flex>
-                    {releaseNotes && (
-                        <div style={{
-                            color: "var(--text-default)",
-                            fontSize: 13,
-                            lineHeight: 1.5,
-                            marginTop: 8,
-                            maxHeight: 180,
-                            overflowY: "auto",
-                            overflowWrap: "anywhere",
-                            whiteSpace: "pre-wrap"
-                        }}>
-                            {releaseNotes}
-                        </div>
-                    )}
-                </Card>
-            )}
+            {(outdated || readyToRestart) && release ? <ReleaseNotesCard entry={release} /> : null}
 
             <Flex gap="8px" className={Margins.top8}>
                 {!readyToRestart && (
@@ -196,6 +160,22 @@ function UpdaterTab() {
                     </Button>
                 )}
             </Flex>
+
+            {!IS_WEB && !IS_UPDATER_DISABLED ? (
+                <Flex gap="8px" style={{ alignItems: "center", flexWrap: "wrap", marginTop: 12 }}>
+                    <Span size="sm" color="text-subtle">{t("Release notes")}</Span>
+                    <Button size="small" variant="secondary" aria-label={t("Release notes") + " · " + INSTALLED_TAG}
+                        onClick={() => openReleaseNotesForTag(INSTALLED_TAG)}>
+                        {INSTALLED_TAG}
+                    </Button>
+                    {INSTALLED_TAG !== HISTORICAL_TAG ? (
+                        <Button size="small" variant="secondary" aria-label={t("Release notes") + " · " + HISTORICAL_TAG}
+                            onClick={() => openReleaseNotesForTag(HISTORICAL_TAG)}>
+                            {HISTORICAL_TAG}
+                        </Button>
+                    ) : null}
+                </Flex>
+            ) : null}
 
             <Divider className={Margins.top20} />
             <Paragraph className={Margins.top16} style={{ fontSize: 12, opacity: 0.6 }}>

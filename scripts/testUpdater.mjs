@@ -15,6 +15,8 @@ import { transformSync } from "esbuild";
 // A source argument allows verifying that the same cases fail before a patch.
 const source = readFileSync(process.argv[2] ? resolve(process.argv[2]) : new URL("../src/components/settings/tabs/updater/index.tsx", import.meta.url), "utf8");
 const { code } = transformSync(source, { loader: "tsx", format: "cjs", jsxFactory: "createElement" });
+const notesSource = readFileSync(new URL("../src/components/settings/tabs/updater/ReleaseNotes.tsx", import.meta.url), "utf8");
+const { code: notesCode } = transformSync(notesSource, { loader: "tsx", format: "cjs", jsxFactory: "createElement" });
 const createElement = (type, props, ...children) => ({ type, props: { ...props, children } });
 
 function nodes(value) {
@@ -34,7 +36,9 @@ function fixture(options = {}) {
     const effects = [];
     let cursor = 0;
     let tree;
-    const calls = { check: 0, update: 0, rebuild: 0, toast: 0, restart: 0, errors: [], updateTags: [], rebuildTags: [] };
+    let activeModal;
+    let modalTree;
+    const calls = { check: 0, update: 0, rebuild: 0, toast: 0, restart: 0, errors: [], updateTags: [], rebuildTags: [], notes: [] };
     function useState(initial) {
         const index = cursor++;
         if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -68,6 +72,14 @@ function fixture(options = {}) {
         "@components/settings": { SettingsTab: "SettingsTab", wrapTab: Component => Component },
         "@utils/margins": { Margins: {} },
         "@utils/native": { relaunch: () => { calls.restart++; } },
+        "@utils/modal": {
+            ModalCloseButton: "ModalCloseButton", ModalContent: "ModalContent", ModalFooter: "ModalFooter",
+            ModalHeader: "ModalHeader", ModalRoot: "ModalRoot", ModalSize: { MEDIUM: "medium" },
+            openModal(render, modalOptions) {
+                activeModal = { render, modalOptions };
+                return modalOptions.modalKey;
+            }
+        },
         "@utils/updater": updater,
         "@webpack/common": {
             React: { createElement }, useState, useRef, useEffect,
@@ -80,18 +92,54 @@ function fixture(options = {}) {
     };
     for (const name of ["Button", "Card", "Divider", "Flex", "Heading", "Link", "Paragraph", "Span"])
         dependencies[`@components/${name}`] = { [name]: name };
-    const module = { exports: {} };
-    runInNewContext(code, { module, exports: module.exports, createElement, VERSION: "test", require: name => {
-        assert(Object.hasOwn(dependencies, name), `Unexpected updater dependency: ${name}`);
-        return dependencies[name];
-    } });
-    function render() { cursor = 0; return tree = module.exports.default(); }
-    function button(label) {
-        const result = nodes(tree).find(node => node.type === "Button" && text(node) === label);
+    const native = {
+        updater: {
+            getReleaseNotes: async tag => {
+                calls.notes.push(tag);
+                return options.getReleaseNotes?.(tag) ?? { ok: true, value: null };
+            }
+        }
+    };
+    function evaluate(source) {
+        const module = { exports: {} };
+        runInNewContext(source, {
+            module, exports: module.exports, createElement, VERSION: options.version ?? "1.32.5", VencordNative: native,
+            IS_WEB: options.isWeb ?? false, IS_UPDATER_DISABLED: options.updaterDisabled ?? false,
+            require: name => {
+                assert(Object.hasOwn(dependencies, name), "Unexpected updater dependency: " + name);
+                return dependencies[name];
+            }
+        });
+        return module.exports;
+    }
+    const notes = dependencies["./ReleaseNotes"] = evaluate(notesCode);
+    const UpdaterTab = evaluate(code).default;
+
+    function expand(value) {
+        if (Array.isArray(value)) return value.map(expand);
+        if (!value || typeof value !== "object") return value;
+        if (typeof value.type === "function") return expand(value.type(value.props));
+        return { ...value, props: { ...value.props, children: expand(value.props.children) } };
+    }
+    function render() {
+        cursor = 0;
+        tree = expand(UpdaterTab());
+        modalTree = activeModal && expand(activeModal.render({
+            transitionState: 1,
+            onClose: () => {
+                const { onCloseCallback } = activeModal.modalOptions;
+                activeModal = undefined;
+                onCloseCallback?.();
+            }
+        }));
+    }
+    function button(label, content = tree) {
+        const result = nodes(content).find(node => node.type === "Button" && text(node) === label);
         assert(result, `Missing button: ${label}`);
         return result.props;
     }
     async function flush() {
+        render();
         for (const effect of effects.splice(0)) effect();
         await new Promise(setImmediate);
         render();
@@ -99,6 +147,11 @@ function fixture(options = {}) {
     render();
     return {
         calls, render, button, flush,
+        openApplied: notes.openReleaseNotesModal,
+        modalText: () => text(modalTree),
+        modalLink: () => nodes(modalTree).find(node => node.type === "Link")?.props.href,
+        closeModal: async () => { button("Close", modalTree).onClick(); await flush(); },
+        countButtons: label => nodes(tree).filter(node => node.type === "Button" && text(node) === label).length,
         text: () => text(tree),
         links: () => nodes(tree).filter(node => node.type === "Link").map(node => node.props.href),
         renderedHtml: () => nodes(tree).some(node => "dangerouslySetInnerHTML" in node.props),
@@ -254,6 +307,55 @@ test("versions without supplied notes keep the normal updater flow", async () =>
     await f.click("Check for Updates");
 
     assertReady(f);
-    assert.doesNotMatch(f.text(), /Release notes/);
+    assert.doesNotMatch(f.text(), /Release notes ·/);
     assert.deepEqual(f.calls.updateTags, [undefined]);
+});
+
+test("the historical v1.32.4 notes load only on demand without changing updater state", async () => {
+    const f = fixture({ getReleaseNotes: () => ({ ok: true, value: release }) });
+
+    assert.deepEqual(f.calls.notes, []);
+    assert.equal(f.countButtons("v1.32.5"), 1);
+    assert.equal(f.countButtons("v1.32.4"), 1);
+    await f.click("v1.32.4");
+
+    assert.deepEqual(f.calls.notes, ["v1.32.4"]);
+    assert.match(f.modalText(), /Release notes · v1\.32\.4/);
+    assert.match(f.modalText(), /Spotify retrouve son appareil/);
+    assert.equal(f.modalLink(), release.releaseUrl);
+    assert.equal(f.calls.check, 0);
+    assert.equal(f.calls.update, 0);
+    assert.equal(f.calls.rebuild, 0);
+});
+
+test("v1.32.4 shows a single manual notes button while it is installed", async () => {
+    const f = fixture({ version: "1.32.4", getReleaseNotes: () => ({ ok: false }) });
+
+    assert.equal(f.countButtons("v1.32.4"), 1);
+    await f.click("v1.32.4");
+    assert.deepEqual(f.calls.notes, ["v1.32.4"]);
+    assert.match(f.modalText(), /Release notes are unavailable/);
+});
+
+test("the post-restart modal uses supplied notes without a fetch and invokes its dismissal callback", async () => {
+    const f = fixture();
+    let closed = 0;
+    assert.equal(f.openApplied(release, () => { closed++; }), "midnightcord-post-update-notes");
+    await f.flush();
+
+    assert.match(f.modalText(), /What's new · v1\.32\.4/);
+    assert.match(f.modalText(), /Spotify retrouve son appareil/);
+    assert.deepEqual(f.calls.notes, []);
+    await f.closeModal();
+    assert.equal(closed, 1);
+    assert.equal(f.modalText(), "");
+});
+
+test("manual notes are hidden in builds without a native updater", () => {
+    for (const flags of [{ isWeb: true }, { updaterDisabled: true }]) {
+        const f = fixture(flags);
+        assert.equal(f.countButtons("v1.32.5"), 0);
+        assert.equal(f.countButtons("v1.32.4"), 0);
+        assert.deepEqual(f.calls.notes, []);
+    }
 });

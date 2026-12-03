@@ -47,6 +47,8 @@ try {
     const updateSignal = join(root, "update-applied.txt");
     mkdirSync(stagedUpdate, { recursive: true });
     writeFileSync(join(stagedUpdate, "patcher.js"), `require("node:fs").writeFileSync(${JSON.stringify(updateSignal)}, "updated");\n`);
+    const updateManifest = { version: "9.9.9", files: ["patcher.js"] };
+    writeFileSync(join(stagedUpdate, "midnightcord-update.json"), JSON.stringify(updateManifest));
     writeFileSync(join(root, "build", "midnightcord-pending-update.json"), JSON.stringify({
         version: "v9.9.9",
         stagingDir: stagedUpdate,
@@ -60,6 +62,8 @@ try {
     assert.equal(existsSync(stagedUpdate), false);
     assert.equal(existsSync(join(root, "build.previous")), false);
     assert.equal(existsSync(join(root, "build", "midnightcord-pending-update.json")), false);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "build", "midnightcord-update.json"), "utf8")), updateManifest,
+        "The verified update manifest must survive the loader swap for the restart popup");
 
     assert.equal(uninjectResource(resources), "restored");
     assert.equal(readFileSync(join(resources, "app.asar"), "utf8"), "official-discord");
@@ -112,6 +116,8 @@ try {
     assert.equal(installDistribution(sourceDist, { target: installedDist }), installedDist);
     assert.equal(readFileSync(join(installedDist, "patcher.js"), "utf8"), "patcher");
     assert.equal(existsSync(join(installedDist, "patcher.js.map")), false);
+    assert.equal(existsSync(join(installedDist, "midnightcord-update.json")), false,
+        "A direct installation does not carry an update manifest");
 
     const kdeHome = join(root, "kde-home");
     const iconSource = join(root, "icon.png");

@@ -22,12 +22,14 @@ const REPO_URL = `https://github.com/${REPOSITORY}`;
 const MAX_ARCHIVE_SIZE = 150 * 1024 * 1024;
 const MAX_EXTRACTED_SIZE = 300 * 1024 * 1024;
 const MAX_RELEASE_NOTES_LENGTH = 12_000;
+const RELEASE_NOTES_TIMEOUT_MS = 8_000;
 const RELEASE_TAG = /^v?\d+\.\d+\.\d+$/;
 
 declare const VERSION: string;
 const CURRENT_VERSION = `v${VERSION}`;
 
 export const PENDING_UPDATE_MARKER = join(__dirname, "midnightcord-pending-update.json");
+const UPDATE_MANIFEST_FILE = "midnightcord-update.json";
 const STAGING_DIR = join(app.getPath("temp"), "midnightcord-pending-update");
 
 interface UpdateCandidate {
@@ -77,13 +79,46 @@ function assertReleaseAssetUrl(value: string, tag: string, name: string): string
     return url.toString();
 }
 
-function getReleaseNotes(body: unknown): string | undefined {
+function normalizeReleaseNotes(body: unknown): string | undefined {
     if (typeof body !== "string") return;
     const notes = body.replace(/\r\n?/g, "\n").trim();
     if (!notes) return;
     return notes.length > MAX_RELEASE_NOTES_LENGTH
         ? notes.slice(0, MAX_RELEASE_NOTES_LENGTH - 1).trimEnd() + "…"
         : notes;
+}
+
+function makeReleaseEntry(tag: string, body: unknown, message: string): UpdateEntry {
+    const releaseNotes = normalizeReleaseNotes(body);
+    return {
+        hash: tag,
+        author: "Midnightcord",
+        message,
+        ...(releaseNotes ? { releaseNotes } : {}),
+        releaseUrl: REPO_URL + "/releases/tag/" + tag
+    };
+}
+
+function getInstalledUpdateTag(): string | null {
+    try {
+        // The native loader only copies this ZIP manifest into the live distribution after a successful update.
+        const manifest = JSON.parse(readFileSync(join(__dirname, UPDATE_MANIFEST_FILE), "utf8"));
+        return manifest?.version === VERSION ? CURRENT_VERSION : null;
+    } catch {
+        return null;
+    }
+}
+
+async function getReleaseNotes(tag?: string): Promise<UpdateEntry | null> {
+    const releaseTag = tag === undefined ? getInstalledUpdateTag() : tag;
+    if (typeof releaseTag !== "string" || releaseTag.trim() !== releaseTag || !RELEASE_TAG.test(releaseTag)) return null;
+
+    const release = await fetchJson(API_BASE + "/releases/tags/" + releaseTag, {
+        headers: requestHeaders(),
+        signal: AbortSignal.timeout(RELEASE_NOTES_TIMEOUT_MS)
+    });
+    if (release?.tag_name !== releaseTag || release.draft || release.prerelease) return null;
+    return makeReleaseEntry(releaseTag, release.body, "Midnightcord " + releaseTag);
 }
 
 async function fetchUpdateCandidate(expectedTag?: string): Promise<UpdateCandidate | null> {
@@ -109,15 +144,8 @@ async function fetchUpdateCandidate(expectedTag?: string): Promise<UpdateCandida
         throw new Error("Native update payload has an invalid size");
     }
 
-    const releaseNotes = getReleaseNotes(release.body);
     return {
-        entry: {
-            hash: latestTag,
-            author: "Midnightcord",
-            message: "Nouvelle version disponible : " + latestTag,
-            ...(releaseNotes ? { releaseNotes } : {}),
-            releaseUrl: REPO_URL + "/releases/tag/" + latestTag
-        },
+        entry: makeReleaseEntry(latestTag, release.body, "Nouvelle version disponible : " + latestTag),
         downloadUrl: assertReleaseAssetUrl(archive.browser_download_url, latestTag, archiveName),
         checksumUrl: assertReleaseAssetUrl(checksum.browser_download_url, latestTag, checksumName)
     };
@@ -169,13 +197,13 @@ function extractVerifiedUpdate(data: Buffer, version: string) {
         writeFileSync(outputPath, content, { flush: true });
     }
 
-    for (const required of ["patcher.js", "preload.js", "renderer.js", "package.json", "midnightcord-update.json"]) {
+    for (const required of ["patcher.js", "preload.js", "renderer.js", "package.json", UPDATE_MANIFEST_FILE]) {
         if (!existsSync(join(STAGING_DIR, required))) {
             throw new Error(`Native update payload is missing ${required}`);
         }
     }
 
-    const manifest = JSON.parse(readFileSync(join(STAGING_DIR, "midnightcord-update.json"), "utf8"));
+    const manifest = JSON.parse(readFileSync(join(STAGING_DIR, UPDATE_MANIFEST_FILE), "utf8"));
     if (manifest.version !== version.replace(/^v/, "")) {
         throw new Error("Native update payload version does not match the GitHub release");
     }
@@ -222,5 +250,6 @@ async function stageUpdate(expectedTag?: string): Promise<boolean> {
 
 ipcMain.handle(IpcEvents.GET_REPO, serializeErrors(() => REPO_URL));
 ipcMain.handle(IpcEvents.GET_UPDATES, serializeErrors(getUpdates));
+ipcMain.handle(IpcEvents.GET_RELEASE_NOTES, serializeErrors((_event, tag?: string) => getReleaseNotes(tag)));
 ipcMain.handle(IpcEvents.UPDATE, serializeErrors((_event, expectedTag?: string) => prepareUpdate(expectedTag)));
 ipcMain.handle(IpcEvents.BUILD, serializeErrors((_event, expectedTag?: string) => stageUpdate(expectedTag)));

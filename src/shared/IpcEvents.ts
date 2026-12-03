@@ -34,6 +34,7 @@ export const enum IpcEvents {
     THEME_UPDATE = "VencordThemeUpdate",
     OPEN_EXTERNAL = "VencordOpenExternal",
     GET_UPDATES = "VencordGetUpdates",
+    GET_RELEASE_NOTES = "MidnightcordGetReleaseNotes",
     GET_REPO = "VencordGetRepo",
     UPDATE = "VencordUpdate",
     BUILD = "VencordBuild",

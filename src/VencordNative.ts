@@ -45,6 +45,7 @@ export default {
 
     updater: {
         getUpdates: () => invoke<IpcRes<UpdateEntry[]>>(IpcEvents.GET_UPDATES),
+        getReleaseNotes: (tag?: string) => invoke<IpcRes<UpdateEntry | null>>(IpcEvents.GET_RELEASE_NOTES, tag),
         update: (expectedTag?: string) => invoke<IpcRes<boolean>>(IpcEvents.UPDATE, expectedTag),
         rebuild: (expectedTag?: string) => invoke<IpcRes<boolean>>(IpcEvents.BUILD, expectedTag),
         getRepo: () => invoke<IpcRes<string>>(IpcEvents.GET_REPO),

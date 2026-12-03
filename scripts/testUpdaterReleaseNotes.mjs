@@ -33,6 +33,7 @@ const repo = "Karmahghosting/midnightcord";
 const releases = "https://api.github.com/repos/" + repo + "/releases";
 const github = "https://github.com/" + repo + "/releases";
 const markerPath = "/fixture/dist/midnightcord-pending-update.json";
+const installedManifestPath = "/fixture/dist/midnightcord-update.json";
 
 function makeRelease(tag, body, manifestVersion = tag.replace(/^v/, "")) {
     const version = tag.replace(/^v/, "");
@@ -97,7 +98,7 @@ function fixture(...entries) {
     };
     const module = { exports: {} };
     runInNewContext(source, {
-        module, exports: module.exports, __dirname: "/fixture/dist", process: { env: {} }, URL,
+        module, exports: module.exports, __dirname: "/fixture/dist", process: { env: {} }, URL, AbortSignal, Error,
         require: name => Object.hasOwn(deps, name) ? deps[name] : require(name)
     });
     const invoke = async (name, ...args) => structuredClone(await handlers.get(name)({}, ...args));
@@ -105,6 +106,8 @@ function fixture(...entries) {
         requests, downloaded,
         respond: (endpoint, result) => metadata.set(releases + endpoint, result),
         check: () => invoke("VencordGetUpdates"),
+        notes: (...args) => invoke("MidnightcordGetReleaseNotes", ...args),
+        setInstalledManifest: raw => files.set(installedManifestPath, raw),
         prepare: (...args) => invoke("VencordUpdate", ...args),
         stage: (...args) => invoke("VencordBuild", ...args),
         stagedTag: () => files.has(markerPath) ? JSON.parse(files.get(markerPath)).version : undefined
@@ -218,4 +221,73 @@ test("the downloaded manifest still has to match the selected release", async ()
     assert.equal(error.ok, false);
     assert.match(error.error.message, /version does not match/);
     assert.equal(f.stagedTag(), undefined);
+});
+
+test("startup notes skip fresh installs, malformed manifests and another installed version", async () => {
+    const fresh = fixture();
+    assert.deepEqual(await fresh.notes(), { ok: true, value: null });
+    for (const raw of ["{malformed", "null", JSON.stringify({ version: "1.32.2" })]) {
+        fresh.setInstalledManifest(raw);
+        assert.deepEqual(await fresh.notes(), { ok: true, value: null });
+    }
+    assert.deepEqual(fresh.requests, []);
+    assert.deepEqual(fresh.downloaded, []);
+});
+
+test("startup notes use the installed version even when a newer release is available", async () => {
+    const f = fixture();
+    f.setInstalledManifest(JSON.stringify({ version: "1.32.3" }));
+    f.respond("/latest", { tag_name: "v1.32.5", body: "Wrong release notes" });
+    f.respond("/tags/v1.32.3", { tag_name: "v1.32.3", body: " \r\n- Installed release " });
+    assert.deepEqual(await f.notes(), { ok: true, value: {
+        hash: "v1.32.3",
+        author: "Midnightcord",
+        message: "Midnightcord v1.32.3",
+        releaseNotes: "- Installed release",
+        releaseUrl: github + "/tag/v1.32.3"
+    } });
+    assert.deepEqual(f.requests, [releases + "/tags/v1.32.3"]);
+    assert.deepEqual(f.downloaded, []);
+});
+
+test("manually looking up a release needs neither an update manifest nor downloadable assets", async () => {
+    const f = fixture();
+    f.respond("/tags/v1.32.4", { tag_name: "v1.32.4", body: "Spotify reconnects", html_url: "https://example.invalid" });
+    f.respond("/tags/v1.32.2", { tag_name: "v1.32.2", body: null });
+    const exact = await f.notes("v1.32.4");
+    assert.equal(exact.value.hash, "v1.32.4");
+    assert.equal(exact.value.releaseNotes, "Spotify reconnects");
+    assert.equal(exact.value.releaseUrl, github + "/tag/v1.32.4");
+    const older = await f.notes("v1.32.2");
+    assert.equal(older.value.hash, "v1.32.2");
+    assert.equal(Object.hasOwn(older.value, "releaseNotes"), false);
+    assert.deepEqual(f.requests, [releases + "/tags/v1.32.4", releases + "/tags/v1.32.2"]);
+    assert.deepEqual(f.downloaded, []);
+});
+
+test("release notes reject invalid tags and mismatched or unpublished GitHub releases", async () => {
+    const f = fixture();
+    for (const invalid of ["../latest", "v1.32.4\n", "v1.32.4-beta", " v1.32.4", null, 1324]) {
+        assert.deepEqual(await f.notes(invalid), { ok: true, value: null });
+    }
+    assert.deepEqual(f.requests, []);
+    for (const release of [
+        null, { tag_name: "v1.32.3" },
+        { tag_name: "v1.32.4", draft: true }, { tag_name: "v1.32.4", prerelease: true }
+    ]) {
+        f.respond("/tags/v1.32.4", release);
+        assert.deepEqual(await f.notes("v1.32.4"), { ok: true, value: null });
+    }
+});
+
+test("an unavailable exact release reports a retryable IPC error without using latest", async () => {
+    const f = fixture();
+    const endpoint = "/tags/v1.32.4";
+    f.respond(endpoint, () => { throw new Error("GitHub unavailable"); });
+    const unavailable = await f.notes("v1.32.4");
+    assert.equal(unavailable.ok, false);
+    assert.equal(unavailable.error.message, "GitHub unavailable");
+    f.respond(endpoint, { tag_name: "v1.32.4", body: "Recovered" });
+    assert.equal((await f.notes("v1.32.4")).value.releaseNotes, "Recovered");
+    assert.deepEqual(f.requests, [releases + endpoint, releases + endpoint]);
 });

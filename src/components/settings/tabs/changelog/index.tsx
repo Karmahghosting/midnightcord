@@ -6,6 +6,7 @@
 
 import "./styles.css";
 
+import { t } from "@api/i18n";
 import { Button } from "@components/Button";
 import { Card } from "@components/Card";
 import { Divider } from "@components/Divider";
@@ -18,10 +19,9 @@ import { SettingsTab, wrapTab } from "@components/settings/tabs/BaseTab";
 import { HashLink } from "@components/settings/tabs/updater/Components";
 import { Margins } from "@utils/margins";
 import { UpdateLogger } from "@utils/updater";
-import { Alerts, React, Toasts } from "@webpack/common";
+import { Alerts, React, showToast, Toasts } from "@webpack/common";
 
 import gitHash from "~git-hash";
-import { t } from "@api/i18n";
 
 import {
     ChangelogEntry,
@@ -224,6 +224,14 @@ function UpdateLogCard({
     );
 }
 
+function notifyChangelog(message: string, type = Toasts.Type.MESSAGE) {
+    try {
+        showToast(message, type, { position: Toasts.Position.BOTTOM });
+    } catch {
+        // Discord's toast export can be unavailable while the tab still works.
+    }
+}
+
 function ChangelogContent() {
     const repo = MIDNIGHTCORD_REPO_URL;
     const repoErr = null;
@@ -338,103 +346,55 @@ function ChangelogContent() {
         setError(null);
 
         try {
-            // check if the repository was recently refreshed and that nothing has changed
             const updates = await VencordNative.updater.getUpdates();
-            const lastRepoCheck = await getLastRepositoryCheckHash();
-            const currentRepoHash =
-                updates.ok && updates.value.length > 0
-                    ? updates.value[0].hash
-                    : gitHash;
+            if (!updates.ok) throw new Error(updates.error?.message || "Failed to fetch from repository");
 
-            // If repository state hasn't changed since last check
+            const entries = updates.value;
+            const lastRepoCheck = await getLastRepositoryCheckHash();
+            const currentRepoHash = entries[0]?.hash ?? gitHash;
+
             if (lastRepoCheck === currentRepoHash) {
-                setIsLoading(false);
-                setRecentlyChecked(true);
                 const logged = await ensureLocalUpdateLogged();
+                setRecentlyChecked(true);
                 if (!logged) {
                     setChangelog([]);
-                    Toasts.show({
-                        message: "Already up to date with repository",
-                        id: Toasts.genId(),
-                        type: Toasts.Type.MESSAGE,
-                        options: {
-                            position: Toasts.Position.BOTTOM,
-                        },
-                    });
+                    notifyChangelog("Already up to date with repository");
                 }
                 return;
             }
 
-            if (updates.ok && updates.value) {
-                if (updates.value.length > 0) {
-                    setChangelog(updates.value);
+            if (entries.length > 0) {
+                setChangelog(entries);
 
-                    const newPlgs = await getNewPlugins();
-                    const updatedPlgs = await getUpdatedPlugins();
-                    const newSettings = await getNewSettings();
-                    setNewPlugins(newPlgs);
-                    setUpdatedPlugins(updatedPlgs);
+                const newPlgs = await getNewPlugins();
+                const updatedPlgs = await getUpdatedPlugins();
+                const newSettings = await getNewSettings();
+                setNewPlugins(newPlgs);
+                setUpdatedPlugins(updatedPlgs);
 
-                    await saveUpdateSession(
-                        updates.value,
-                        newPlgs,
-                        updatedPlgs,
-                        newSettings,
-                        true,
-                    );
-                    await loadChangelogHistory();
-                    setRecentlyChecked(true);
+                await saveUpdateSession(entries, newPlgs, updatedPlgs, newSettings, true);
+                await loadChangelogHistory();
+                setRecentlyChecked(true);
 
-                    Toasts.show({
-                        message: `Found ${updates.value.length} commit${updates.value.length === 1 ? "" : "s"} from repository`,
-                        id: Toasts.genId(),
-                        type: Toasts.Type.SUCCESS,
-                        options: {
-                            position: Toasts.Position.BOTTOM,
-                        },
-                    });
-                } else {
-                    const logged = await ensureLocalUpdateLogged();
-                    setRecentlyChecked(true);
-                    Toasts.show({
-                        message: logged
-                            ? "Logged commits from your latest update"
-                            : "Repository is up to date with your local copy",
-                        id: Toasts.genId(),
-                        type: logged ? Toasts.Type.SUCCESS : Toasts.Type.MESSAGE,
-                        options: {
-                            position: Toasts.Position.BOTTOM,
-                        },
-                    });
-                    if (!logged) {
-                        setChangelog([]);
-                    }
-                }
-            } else if (!updates.ok) {
-                throw new Error(
-                    updates.error?.message || "Failed to fetch from repository",
+                notifyChangelog(`Found ${entries.length} commit${entries.length === 1 ? "" : "s"} from repository`, Toasts.Type.SUCCESS);
+            } else {
+                const logged = await ensureLocalUpdateLogged();
+                setRecentlyChecked(true);
+                if (!logged) setChangelog([]);
+                notifyChangelog(
+                    logged ? "Logged commits from your latest update" : "Repository is up to date with your local copy",
+                    logged ? Toasts.Type.SUCCESS : Toasts.Type.MESSAGE,
                 );
             }
         } catch (err: any) {
             UpdateLogger.error("Failed to fetch commits from repository", err);
-            const errorMessage =
-                err?.message ||
-                "Failed to connect to repository. Check your internet connection.";
-            setError(errorMessage);
-
-            // funny little error toast hopefully doesn't happen!
-            Toasts.show({
-                message: "Could not fetch commits from repository",
-                id: Toasts.genId(),
-                type: Toasts.Type.FAILURE,
-                options: {
-                    position: Toasts.Position.BOTTOM,
-                },
-            });
+            setRecentlyChecked(false);
+            setError(err?.message || "Failed to connect to repository. Check your internet connection.");
+            notifyChangelog("Could not fetch commits from repository", Toasts.Type.FAILURE);
         } finally {
             setIsLoading(false);
         }
-    }, [repoPending, repoErr, loadNewPlugins, loadChangelogHistory]);
+    }, [repoPending, repoErr, ensureLocalUpdateLogged, loadChangelogHistory]);
 
     React.useEffect(() => {
         const loadInitialData = async () => {
@@ -476,6 +436,7 @@ function ChangelogContent() {
         newPlugins.length > 0 ||
         updatedPlugins.length > 0;
 
+    const repositoryUpToDate = recentlyChecked && !error;
     return (
         <>
             <Heading className={Margins.top16}>{t("Fetch Changes")}</Heading>
@@ -488,11 +449,11 @@ function ChangelogContent() {
                     size="small"
                     disabled={isLoading || repoPending || !!repoErr}
                     onClick={fetchChangelog}
-                    variant={recentlyChecked ? "positive" : "primary"}
+                    variant={repositoryUpToDate ? "positive" : "primary"}
                 >
                     {isLoading
                         ? t("Loading...")
-                        : recentlyChecked
+                        : repositoryUpToDate
                             ? t("Repository Up to Date")
                             : t("Fetch from Repository")}
                 </Button>
@@ -521,14 +482,7 @@ function ChangelogContent() {
                                         await clearChangelogHistory();
                                         await loadChangelogHistory();
                                         setShowHistory(false);
-                                        Toasts.show({
-                                            message: t("All logs have been cleared"),
-                                            id: Toasts.genId(),
-                                            type: Toasts.Type.SUCCESS,
-                                            options: {
-                                                position: Toasts.Position.BOTTOM,
-                                            },
-                                        });
+                                        notifyChangelog(t("All logs have been cleared"), Toasts.Type.SUCCESS);
                                     },
                                 });
                             }}
@@ -660,14 +614,7 @@ function ChangelogContent() {
                                                     Array.from(expandedLogs).filter(id => id !== logId),
                                                 ),
                                             );
-                                            Toasts.show({
-                                                message: "Log has been cleared",
-                                                id: Toasts.genId(),
-                                                type: Toasts.Type.SUCCESS,
-                                                options: {
-                                                    position: Toasts.Position.BOTTOM,
-                                                },
-                                            });
+                                            notifyChangelog("Log has been cleared", Toasts.Type.SUCCESS);
                                         },
                                     });
                                 }}

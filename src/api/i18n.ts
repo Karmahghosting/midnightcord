@@ -164,6 +164,8 @@ const translations: Record<string, Partial<Record<Language, string>>> = {
     // ── Updater ──────────────────────────────────────────────────────────────
     "Midnightcord Updater": { fr: "Mises à jour Midnightcord", es: "Actualizador de Midnightcord", ru: "Обновления Midnightcord", zh: "Midnightcord 更新", ar: "محدِّث Midnightcord" },
     "Release notes": { fr: "Notes de version", es: "Notas de la versión", ru: "Примечания к выпуску", zh: "版本说明", ar: "ملاحظات الإصدار" },
+    "What's new": { fr: "Nouveautés", es: "Novedades", ru: "Что нового", zh: "新增内容", ar: "ما الجديد" },
+    "Release notes are unavailable": { fr: "Les notes de version sont indisponibles.", es: "Las notas de la versión no están disponibles.", ru: "Примечания к выпуску недоступны.", zh: "版本说明暂不可用。", ar: "ملاحظات الإصدار غير متاحة." },
     "View release on GitHub": { fr: "Voir sur GitHub", es: "Ver en GitHub", ru: "Открыть на GitHub", zh: "在 GitHub 上查看", ar: "عرض على GitHub" },
     "Check for new versions of Midnightcord. Updates can be installed automatically.": { fr: "Vérifiez les nouvelles versions de Midnightcord. Les mises à jour peuvent être installées automatiquement.", es: "Comprueba nuevas versiones de Midnightcord. Las actualizaciones se pueden instalar automáticamente.", ru: "Проверьте наличие новых версий Midnightcord. Обновления можно устанавливать автоматически.", zh: "检查 Midnightcord 的新版本。更新可以自动安装。", ar: "تحقق من الإصدارات الجديدة من Midnightcord. يمكن تثبيت التحديثات تلقائياً." },
     "Check for Updates": { fr: "Vérifier les mises à jour", es: "Buscar actualizaciones", ru: "Проверить обновления", zh: "检查更新", ar: "التحقق من التحديثات" },
