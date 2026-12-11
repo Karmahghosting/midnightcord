@@ -269,6 +269,24 @@ test("the desktop bundle preserves the original AnonymiseFileNames modes in Clas
     assert.deepEqual(f.copies.at(-1).plugins.AnonymiseFileNames, plugin);
 });
 
+test("the desktop bundle restores the guild archive option without fetching server assets", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { fetchBytes() { assert.fail("Importing settings must not fetch guild assets"); } });
+    const data = new TextEncoder().encode(JSON.stringify({ plugins: { GuildPickerDumper: { enabled: true } } }));
+    assert.equal(f.values.guildPickerDumperEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    const menu = f.menuActions.find(action => action.label === "Exporter les émojis en ZIP");
+    const guildId = "323456789012345678";
+    assert.equal(f.values.guildPickerDumperEnabled, true);
+    assert.ok(menu.visible({ currentUserId: account, target: "guild", id: guildId, guildId }));
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.GuildPickerDumper, { enabled: true });
+});
+
 test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {
     const channelId = "223456789012345678";
     const messageId = "423456789012345678";

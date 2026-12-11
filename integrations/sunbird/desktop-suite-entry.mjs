@@ -12,6 +12,7 @@ import { registerExportDm } from "./export-dm.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
+import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
@@ -48,6 +49,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
+        [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],

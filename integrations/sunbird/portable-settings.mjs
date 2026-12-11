@@ -34,6 +34,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
     AutoZipper: "autoZipperEnabled",
     FixFileExtensions: "fixFileExtensionsEnabled",
+    GuildPickerDumper: "guildPickerDumperEnabled",
     FavoriteGifSearch: "favoriteGifSearchEnabled",
     PreviewMessage: "previewMessageEnabled",
     PermissionsViewer: "permissionsViewerEnabled",
