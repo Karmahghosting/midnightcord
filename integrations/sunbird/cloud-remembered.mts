@@ -5,7 +5,7 @@
 
 const profilePrefix = "cloudDirectProfile.v1.";
 
-export type SunbirdCloudMode = "receive" | "css" | "write" | "writeCss";
+export type SunbirdCloudMode = "receive" | "css" | "write" | "writeCss" | "push" | "pushCss";
 
 export interface CloudKeyProtection {
     protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean): Promise<string>;
@@ -39,7 +39,8 @@ export function isProtectedCloudKey(value: unknown): value is string {
 }
 
 export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
-    return value === "receive" || value === "css" || value === "write" || value === "writeCss";
+    return value === "receive" || value === "css" || value === "write" || value === "writeCss"
+        || value === "push" || value === "pushCss";
 }
 
 export function createSunbirdRememberedCloud(
@@ -72,12 +73,18 @@ export function createSunbirdRememberedCloud(
         },
         read,
         async unlock(accountId: string, profile: Profile, isCurrent: () => boolean) {
+            if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(profile?.mode) || !isProtectedCloudKey(profile?.protectedKey)) {
+                throw new Error("Association Cloud invalide.");
+            }
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             const key = await protection.unprotect(accountId, profile.mode, profile.protectedKey, isCurrent);
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             if (!isRememberableCloudKey(key)) throw new Error("Clé Cloud enregistrée invalide.");
             return key;
         },
         async remember(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(mode) || !isRememberableCloudKey(cloudKey)) throw new Error("Association Cloud invalide.");
+            if (!isCurrent()) return false;
             const protectedKey = await protection.protect(accountId, mode, cloudKey, isCurrent);
             if (!isCurrent()) return false;
             if (!isProtectedCloudKey(protectedKey)) throw new Error("Impossible de protéger la clé Cloud.");

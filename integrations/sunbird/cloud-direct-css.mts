@@ -19,11 +19,86 @@ interface Snapshot {
     css: string | null;
 }
 
+type SyncQuickCss = (
+    cloud: Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getQuickCss" | "putQuickCss">,
+    crypto: Pick<ReturnType<typeof createSunbirdCloudCrypto>, "encrypt" | "decrypt">,
+    entry: CloudManifestEntry | null,
+    nonceSource: SunbirdCloudNonceSource | undefined,
+    isCurrent: () => boolean,
+    restoredCss?: string
+) => Promise<void>;
+
 function normalize(css: string) {
     return css.trim() ? css : "";
 }
 
-export function prepareSunbirdQuickCss(themes: Partial<SunbirdQuickCssHost> | undefined, notify: (message: string) => void) {
+function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefined, notify: (message: string) => void): SyncQuickCss | undefined {
+    if (typeof themes?.quickCss !== "function") return;
+    const quickCss = themes.quickCss.bind(themes);
+    let baseline: string;
+    try { baseline = normalize(quickCss()); } catch { return; }
+
+    let last: { revision: string; css: string; } | undefined;
+    let unacknowledged: typeof last;
+    let conflict = false;
+
+    return async function uploadQuickCss(cloud, crypto, entry, nonceSource, isCurrent) {
+        if (!isCurrent()) return;
+        if (!entry) {
+            // A missing item can only be created again through the explicit upload flow.
+            last = undefined;
+            unacknowledged = undefined;
+            return;
+        }
+
+        const revision = entry.etag;
+        let previous = last;
+        const incoming = previous?.revision === revision ? previous : {
+            revision, css: await readSunbirdCloudJsonQuickCss(cloud, crypto, entry)
+        };
+        if (!isCurrent()) return;
+        const local = normalize(quickCss());
+
+        if (unacknowledged && revision !== unacknowledged.revision && incoming.css === unacknowledged.css) {
+            // A write can succeed even when we lose the reply. Verify the Cloud copy before
+            // treating the attempted value as the new local baseline.
+            baseline = unacknowledged.css;
+            previous = incoming;
+        }
+        unacknowledged = undefined;
+        last = incoming;
+
+        if (local === incoming.css) {
+            baseline = local;
+            conflict = false;
+            return;
+        }
+        if (local === baseline || conflict || !nonceSource) return;
+        if (!previous || previous.css !== incoming.css) {
+            conflict = true;
+            notify("Le QuickCSS a divergé. La feuille locale et la sauvegarde Cloud sont conservées.");
+            return;
+        }
+
+        unacknowledged = { revision, css: local };
+        try {
+            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, isCurrent);
+            if (!isCurrent()) return;
+            baseline = local;
+            last = { revision: saved, css: local };
+        } catch (error) {
+            if (!(error instanceof SunbirdCloudJsonError) || error.code !== "version_conflict") throw error;
+        }
+        unacknowledged = undefined;
+    };
+}
+
+export function prepareSunbirdQuickCss(
+    themes: Partial<SunbirdQuickCssHost> | undefined,
+    notify: (message: string) => void,
+    options: { uploadOnly?: boolean; } = {}
+): SyncQuickCss | undefined {
+    if (options.uploadOnly) return prepareUploadOnlyQuickCss(themes, notify);
     if (typeof themes?.supported !== "function" || typeof themes.quickCss !== "function" || typeof themes.setQuickCss !== "function") return;
     const supported = themes.supported.bind(themes);
     const quickCss = themes.quickCss.bind(themes);
@@ -49,14 +124,7 @@ export function prepareSunbirdQuickCss(themes: Partial<SunbirdQuickCssHost> | un
         }
     }
 
-    return async function syncQuickCss(
-        cloud: ReturnType<typeof createSunbirdCloudJsonClient>,
-        crypto: ReturnType<typeof createSunbirdCloudCrypto>,
-        entry: CloudManifestEntry | null,
-        nonceSource: SunbirdCloudNonceSource | undefined,
-        isCurrent: () => boolean,
-        restoredCss?: string
-    ) {
+    return async function syncQuickCss(cloud, crypto, entry, nonceSource, isCurrent, restoredCss) {
         if (detached || !isCurrent() || !supported()) return;
         const revision = entry?.etag ?? null;
         const incoming = last?.revision === revision ? last : {

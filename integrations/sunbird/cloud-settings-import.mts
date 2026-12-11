@@ -191,12 +191,13 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean) {
+    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true) {
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
         let newConflict = false;
+        let changedBeforeVerification = false;
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
             const remote = preferenceValue(preferences, field);
@@ -209,7 +210,14 @@ export function registerCloudSettingsImport(
                 continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
-                baseline.delete(key);
+                if (applyIncoming) {
+                    baseline.delete(key);
+                } else if (local === remote) {
+                    baseline.set(key, local);
+                } else {
+                    changedBeforeVerification = true;
+                    conflicts.add(key);
+                }
                 continue;
             }
             if (local === remote) {
@@ -227,12 +235,17 @@ export function registerCloudSettingsImport(
             sent.set(key, local);
         }
 
-        const { changes } = plan(preferences);
-        const eligible = changes.filter(({ key, previous }) => baseline.get(key) === previous && !conflicts.has(key));
-        const { applied, needsRestart } = apply(eligible);
-        if (!applied) throw new Error("Impossible d’appliquer les réglages Cloud.");
-        for (const { key, value } of eligible) baseline.set(key, value);
+        let needsRestart = false;
+        if (applyIncoming) {
+            const { changes } = plan(preferences);
+            const eligible = changes.filter(({ key, previous }) => baseline.get(key) === previous && !conflicts.has(key));
+            const result = apply(eligible);
+            if (!result.applied) throw new Error("Impossible d’appliquer les réglages Cloud.");
+            needsRestart = result.needsRestart;
+            for (const { key, value } of eligible) baseline.set(key, value);
+        }
         state.remote = incoming;
+        if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
         if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
         if (needsRestart) host.ui.toast?.("Redémarre le plugin pour terminer l’application des réglages Cloud.");
         if (!sent.size) return;

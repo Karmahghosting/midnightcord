@@ -76,7 +76,9 @@ static int valid_mode(const unsigned char *mode, unsigned int length)
     return matches_mode(mode, length, "receive", sizeof("receive") - 1)
         || matches_mode(mode, length, "css", sizeof("css") - 1)
         || matches_mode(mode, length, "write", sizeof("write") - 1)
-        || matches_mode(mode, length, "writeCss", sizeof("writeCss") - 1);
+        || matches_mode(mode, length, "writeCss", sizeof("writeCss") - 1)
+        || matches_mode(mode, length, "push", sizeof("push") - 1)
+        || matches_mode(mode, length, "pushCss", sizeof("pushCss") - 1);
 }
 
 static int split_argument(const unsigned char *bytes, AbiSize length, Argument *parts)

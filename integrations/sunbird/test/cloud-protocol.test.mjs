@@ -876,6 +876,145 @@ test("manual direct mode transfers only from Backpack and keeps Classic settings
     assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
+test("send-only Cloud preserves local settings, sends later edits, and preserves remote conflicts", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const key = createCloudKey();
+    const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key), "Content-Type": "application/octet-stream" };
+    const original = {
+        settings: {
+            enabledThemes: ["fixture.theme.css"],
+            plugins: { UnitConverter: { myUnits: "metric" }, GoogleThat: { defaultEngine: "DuckDuckGo" },
+                ViewIcons: { format: "webp" }, ClassicOnly: { enabled: true } }
+        }
+    };
+    const put = async (path, text, match = "*") => {
+        const bytes = await encryptCloudPayload(key, text);
+        const response = await request(path, { method: "PUT", headers: {
+            ...headers, "If-Match": match, "X-Midnightcord-Checksum": await checksumBytes(bytes)
+        }, body: bytes });
+        assert.equal(response.status, match === "*" ? 201 : 200);
+        return response.json();
+    };
+    const read = async path => {
+        const response = await request(path, { headers });
+        assert.equal(response.status, 200);
+        const text = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        return { text, etag: response.headers.get("etag") };
+    };
+    await put(settingsPath, JSON.stringify(original));
+    await put(quickCssPath, ".remote {}");
+
+    let units = "imperial";
+    let engine = "Google";
+    let iconFormat = "png";
+    let firstManifest = true;
+    let css = ".local {}";
+    let cycle = Promise.withResolvers();
+    const setters = [];
+    const writes = [];
+    const messages = [];
+    const cleanups = [];
+    const commands = new Map();
+    const module = registerCloudSettingsImport({
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload(handler) { cleanups.push(handler); },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const waiting = cycle;
+            cycle = Promise.withResolvers();
+            waiting.resolve(pause.resolve);
+            return pause.promise;
+        },
+        async fetch(url, init) {
+            const response = await transport(url, init);
+            const path = new URL(url).pathname;
+            if (path === manifestPath && firstManifest) {
+                firstManifest = false;
+                iconFormat = "jpg";
+            }
+            if (init.method === "PUT") writes.push({ path, status: response.status });
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        themes: { quickCss: () => css },
+        ui: {
+            async showSheet(sheet) { return sheet.options.indexOf("Envoyer uniquement, avec QuickCSS"); },
+            toast(value) { messages.push(value); },
+            copy() {}
+        }
+    }, {
+        unitConverterUnits: { title: "Unités", default: "imperial" },
+        googleThatEngine: { title: "Moteur de recherche", default: "Google" },
+        viewIconsFormat: { title: "Format d’image", default: "png" }
+    }, {
+        get unitConverterUnits() { return units; },
+        set unitConverterUnits(value) { units = value; setters.push("units"); },
+        get googleThatEngine() { return engine; },
+        set googleThatEngine(value) { engine = value; setters.push("engine"); },
+        get viewIconsFormat() { return iconFormat; },
+        set viewIconsFormat(value) { iconFormat = value; setters.push("icons"); }
+    }, { prepareNonceSource: async () => () => randomBytes(12) });
+    t.after(() => cleanups.forEach(cleanup => cleanup()));
+
+    const started = cycle.promise;
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+    });
+    let wake = await started;
+    const advance = async () => {
+        const waiting = cycle.promise;
+        wake();
+        wake = await waiting;
+    };
+    assert.deepEqual(setters, []);
+    assert.deepEqual(writes, []);
+    assert.equal(units, "imperial");
+    assert.equal(engine, "Google");
+    assert.equal(iconFormat, "jpg");
+    assert.equal(css, ".local {}");
+    assert.ok(messages.some(value => /avant la première vérification/.test(value)));
+    assert.equal(module.readThemeSelection(), undefined);
+    assert.ok(module.buttons.some(button => button.label === "Envoyer vers le Cloud"));
+    assert.ok(!module.buttons.some(button => button.label === "Télécharger du Cloud"));
+
+    engine = "Ecosia";
+    css = ".local two {}";
+    await advance();
+    assert.deepEqual(writes, [{ path: settingsPath, status: 200 }, { path: quickCssPath, status: 200 }]);
+    const settings = await read(settingsPath);
+    const quickCss = await read(quickCssPath);
+    assert.deepEqual(JSON.parse(settings.text), {
+        settings: { ...original.settings, plugins: { ...original.settings.plugins, GoogleThat: { defaultEngine: "Ecosia" } } }
+    });
+    assert.equal(quickCss.text, ".local two {}");
+    assert.deepEqual(setters, []);
+
+    engine = "Bing";
+    css = ".local conflict {}";
+    const competing = JSON.parse(settings.text);
+    competing.settings.plugins.GoogleThat.defaultEngine = "Google";
+    const competingSettings = await put(settingsPath, JSON.stringify(competing), settings.etag);
+    const competingCss = await put(quickCssPath, ".remote conflict {}", quickCss.etag);
+    await advance();
+    assert.equal(writes.length, 2);
+    assert.equal(engine, "Bing");
+    assert.equal(css, ".local conflict {}");
+    assert.deepEqual(JSON.parse((await read(settingsPath)).text), competing);
+    assert.equal((await read(quickCssPath)).text, ".remote conflict {}");
+    assert.ok(messages.some(value => /des deux côtés/.test(value)));
+
+    for (const [path, entry] of [[settingsPath, competingSettings], [quickCssPath, competingCss]]) {
+        assert.equal((await request(path, { method: "DELETE", headers: { ...headers, "If-Match": entry.etag } })).status, 204);
+    }
+    engine = "Yahoo";
+    css = ".next local {}";
+    await advance();
+    assert.equal(writes.length, 2);
+    assert.deepEqual(setters, []);
+});
+
 test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {
     const { request } = await localCloud(t);
     const key = createCloudKey();

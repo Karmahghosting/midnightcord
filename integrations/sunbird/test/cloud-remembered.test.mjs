@@ -194,3 +194,121 @@ test("invalid or stale protected records are ignored without persisting plaintex
     assert.deepEqual(storage.get(profileKey(owner)), { mode: "receive", protectedKey: cloudKey });
     await assert.rejects(manager.remember(owner, "receive", "invalid", () => true));
 });
+
+test("all six persistent modes retain their exact DPAPI consent binding", async () => {
+    const modes = ["receive", "css", "write", "writeCss", "push", "pushCss"];
+    const legacy = new Map(modes.slice(0, 4).map((mode, index) => [mode, (index + 1).toString(16).padStart(2, "0")]));
+    const protectedModes = new Map(legacy);
+    const storage = memory();
+    const nativeCalls = [];
+    const nativeCloud = createSunbirdNativeCloud({
+        async load() { return 7; },
+        call(id, name, argument) {
+            assert.equal(id, 7);
+            const [accountId, mode, value] = argument.split(":");
+            nativeCalls.push({ name, mode });
+            if (accountId !== owner) return undefined;
+            if (name === "midnightcord_cloud_protect" && value === cloudKey) {
+                const protectedKey = protectedModes.get(mode) ?? (protectedModes.size + 1).toString(16).padStart(2, "0");
+                protectedModes.set(mode, protectedKey);
+                return protectedKey;
+            }
+            if (name === "midnightcord_cloud_unprotect" && value === protectedModes.get(mode)) return cloudKey;
+        }
+    }, library);
+    const manager = createSunbirdRememberedCloud(storage, nativeCloud, async () => ({ id: owner }));
+
+    for (const [mode, protectedKey] of legacy) {
+        const previous = { mode, protectedKey };
+        storage.set(profileKey(owner), previous);
+        assert.deepEqual(manager.read(owner), previous);
+        assert.equal(await manager.unlock(owner, previous, () => true), cloudKey);
+    }
+    for (const mode of modes.slice(4)) {
+        assert.equal(await manager.remember(owner, mode, cloudKey, () => true), true);
+        const profile = manager.read(owner);
+        assert.deepEqual(profile, { mode, protectedKey: protectedModes.get(mode) });
+        assert.equal(await manager.unlock(owner, profile, () => true), cloudKey);
+        for (const swapped of modes.filter(other => other !== mode)) {
+            await assert.rejects(manager.unlock(owner, { ...profile, mode: swapped }, () => true), /déverrouiller/);
+        }
+        await assert.rejects(manager.unlock(other, profile, () => true), /déverrouiller/);
+    }
+
+    assert.ok(nativeCalls.some(call => call.name === "midnightcord_cloud_protect" && call.mode === "push"));
+    assert.ok(nativeCalls.some(call => call.name === "midnightcord_cloud_protect" && call.mode === "pushCss"));
+    assert.doesNotMatch(JSON.stringify([...storage.records]), /mcc1-|mc1\./);
+});
+
+test("an older DLL cannot persist or unlock a new mode by falling back to an old one", async () => {
+    const before = { mode: "write", protectedKey: blob };
+    const storage = memory([[profileKey(owner), before]]);
+    const calls = [];
+    const nativeCloud = createSunbirdNativeCloud({
+        async load() { return 7; },
+        call(id, name, argument) {
+            assert.equal(id, 7);
+            const mode = argument.split(":")[1];
+            calls.push([name, mode]);
+            if (mode === "write") return name === "midnightcord_cloud_protect" ? blob : cloudKey;
+        }
+    }, library);
+    const manager = createSunbirdRememberedCloud(storage, nativeCloud, async () => ({ id: owner }));
+
+    for (const mode of ["push", "pushCss"]) {
+        await assert.rejects(manager.remember(owner, mode, cloudKey, () => true), /protéger/);
+        assert.deepEqual(manager.read(owner), before);
+        await assert.rejects(manager.unlock(owner, { ...before, mode }, () => true), /déverrouiller/);
+    }
+    assert.deepEqual(calls, [
+        ["midnightcord_cloud_protect", "push"], ["midnightcord_cloud_unprotect", "push"],
+        ["midnightcord_cloud_protect", "pushCss"], ["midnightcord_cloud_unprotect", "pushCss"]
+    ]);
+});
+
+test("manual and misspelled modes are rejected before reaching the native provider", async () => {
+    let calls = 0;
+    const nativeCloud = createSunbirdNativeCloud({
+        async load() { calls++; return 7; },
+        call() { calls++; }
+    }, library);
+    const storage = memory();
+    const manager = createSunbirdRememberedCloud(storage, nativeCloud, async () => ({ id: owner }));
+
+    for (const mode of ["manual", "pushcss", "Push", "pushCss\n", "", null]) {
+        const invalid = { mode, protectedKey: blob };
+        storage.set(profileKey(owner), invalid);
+        assert.equal(manager.read(owner), undefined);
+        await assert.rejects(manager.remember(owner, mode, cloudKey, () => true), /invalide/);
+        await assert.rejects(manager.unlock(owner, invalid, () => true), /invalide/);
+        await assert.rejects(nativeCloud.protect(owner, mode, cloudKey, () => true), /invalide/);
+        await assert.rejects(nativeCloud.unprotect(owner, mode, blob, () => true), /invalide/);
+    }
+    assert.equal(calls, 0);
+});
+
+test("a stale local account cannot publish a protected profile or obtain its key", async () => {
+    let loads = 0;
+    let active = false;
+    const nativeCloud = createSunbirdNativeCloud({
+        async load() { loads++; return 7; },
+        call(_id, name) {
+            active = false;
+            return name === "midnightcord_cloud_protect" ? blob : cloudKey;
+        }
+    }, library);
+    const storage = memory();
+    const manager = createSunbirdRememberedCloud(storage, nativeCloud, async () => ({ id: owner }));
+    const current = () => active;
+    const profile = { mode: "push", protectedKey: blob };
+    assert.equal(await manager.remember(owner, "push", cloudKey, current), false);
+    await assert.rejects(manager.unlock(owner, profile, current), /annulée/);
+    assert.equal(loads, 0);
+
+    active = true;
+    await assert.rejects(manager.remember(owner, "push", cloudKey, current), /annulée/);
+    assert.equal(storage.records.size, 0);
+    active = true;
+    await assert.rejects(manager.unlock(owner, profile, current), /annulée/);
+    assert.equal(loads, 1);
+});

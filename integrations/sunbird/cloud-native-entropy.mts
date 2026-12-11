@@ -52,17 +52,21 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
         },
         async protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(mode) || !isRememberableCloudKey(cloudKey)) throw new Error("Association Cloud invalide.");
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             const id = await libraryId();
             if (!isCurrent()) throw new Error("Association Cloud annulée.");
             const blob = call(id, "midnightcord_cloud_protect", accountId + ":" + mode + ":" + cloudKey);
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             if (!isProtectedCloudKey(blob)) throw new Error("Windows n’a pas pu protéger la clé Cloud.");
             return blob;
         },
         async unprotect(accountId: string, mode: SunbirdCloudMode, blob: string, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(mode) || !isProtectedCloudKey(blob)) throw new Error("Association Cloud invalide.");
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             const id = await libraryId();
             if (!isCurrent()) throw new Error("Association Cloud annulée.");
             const cloudKey = call(id, "midnightcord_cloud_unprotect", accountId + ":" + mode + ":" + blob);
+            if (!isCurrent()) throw new Error("Association Cloud annulée.");
             if (!isRememberableCloudKey(cloudKey)) throw new Error("Windows n’a pas pu déverrouiller la clé Cloud.");
             return cloudKey;
         }

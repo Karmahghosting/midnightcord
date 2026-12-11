@@ -184,6 +184,8 @@ Le bundle fixe la somme SHA-256 de la DLL compilée. Pour cette variante, import
 
 **Reprendre sur ce PC** est une option à confirmer séparément. Windows protège la clé et la lie au compte Discord et au mode de synchronisation choisi. Sunbird n’enregistre que cette clé protégée et le mode choisi. La variante utilise l’autorisation `discord-read` pour identifier le compte courant dans le cache de Discord. La synchronisation reprend au lancement ou au retour sur ce compte. **Arrêter la synchro Cloud directe** retire la clé enregistrée du compte actif. **Pour cette session** ouvre une session temporaire de 30 minutes.
 
+**Envoyer uniquement les réglages** et **Envoyer uniquement, avec QuickCSS** prennent les modifications faites sur cet appareil après la première vérification. La copie distante sert à détecter les conflits. Les réglages et la feuille locale restent sous ton contrôle. Lorsque l’espace Cloud est vide ou qu’une sauvegarde a été supprimée, utilise **Envoyer vers le Cloud** dans Backpack pour créer un élément après confirmation. La reprise sur ce PC pour ces deux nouveaux modes nécessite la DLL Cloud recompilée.
+
 ### Synchroniser avec le compagnon local
 
 Fournis la clé Cloud sur l’entrée standard de `corepack pnpm --silent run buildSunbird --cloud-key-stdin --cloud-loopback` depuis ton gestionnaire de secrets. Garde le compagnon ouvert. Il écoute sur `127.0.0.1:43919` et affiche un code temporaire.

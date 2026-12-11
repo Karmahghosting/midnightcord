@@ -83,12 +83,13 @@ export function registerSunbirdCloudDirect<Baseline>(
     canPair: (userId: string | null) => boolean,
     canBegin: () => boolean,
     capture: () => Baseline,
-    reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean) => PendingWrite | undefined
+    reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean) => PendingWrite | undefined
 ) {
     interface Session {
         accountId: string;
         persistent: boolean;
         manual: boolean;
+        uploadOnly: boolean;
         crypto: CloudSession;
         cloud: Cloud;
         deadline: number;
@@ -172,14 +173,16 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     async function prepareMode(mode: DirectMode, css: ReturnType<typeof prepareSunbirdQuickCss>) {
-        if (mode === "manual") return { manual: true };
-        if ((mode === "css" || mode === "writeCss") && !css) {
+        if (mode === "manual") return { manual: true, uploadOnly: false };
+        const uploadOnly = mode === "push" || mode === "pushCss";
+        const includeCss = mode === "css" || mode === "writeCss" || mode === "pushCss";
+        if (includeCss && !css) {
             throw new Error("Ce mode Cloud nécessite l’API QuickCSS de Sunbird.");
         }
-        const writes = mode === "write" || mode === "writeCss";
+        const writes = uploadOnly || mode === "write" || mode === "writeCss";
         const nonceSource = writes ? await host.prepareNonceSource?.() : undefined;
         if (writes && !nonceSource) throw new Error("La source d’aléa Cloud est indisponible.");
-        return { manual: false, nonceSource, css: mode === "css" || mode === "writeCss" ? css : undefined };
+        return { manual: false, uploadOnly, nonceSource, css: includeCss ? css : undefined };
     }
 
     function startSession(current: Pairing, settings: Baseline, options: Awaited<ReturnType<typeof prepareMode>>, persistent: boolean) {
@@ -219,7 +222,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         try {
             const profile = remembered.read(accountId);
             if (!profile) return;
-            const css = prepareSunbirdQuickCss(host.themes, status);
+            const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
             const settings = capture();
             const options = await prepareMode(profile.mode, css);
             if (!canContinue(current)) return;
@@ -279,7 +282,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
             current.unacknowledged = undefined;
         }
-        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource));
+        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly);
         current.settingsSnapshot = snapshot;
         if (!nonceSource || !pending || !isCurrent(current)) return;
 
@@ -305,7 +308,13 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (isUnauthorized(error)) throw error;
                 success = false;
             }
-        } else current.settingsSnapshot = undefined;
+        } else {
+            current.settingsSnapshot = undefined;
+            if (current.uploadOnly) {
+                current.settings = capture();
+                current.unacknowledged = undefined;
+            }
+        }
 
         if (isCurrent(current) && current.css) {
             const cssEntry = entries.find(entry => entry.key === "quickCss") ?? null;
@@ -351,14 +360,17 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function runManualTransfer(direction: "upload" | "download") {
         const current = session;
-        if (!current?.manual || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        if (!current || !(current.manual || (current.uploadOnly && direction === "upload"))
+            || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
         current.actionOpen = true;
         const active = () => isCurrent(current) && canPair(current.accountId);
         try {
+            await current.receiving;
+            if (!active()) return;
             const { cloud, crypto } = current;
             const { themes, prepareInitialSettings, prepareSettingsDownload, ui } = host;
             if (direction === "upload") {
-                const nonceSource = await host.prepareNonceSource?.();
+                const nonceSource = current.nonceSource ?? await host.prepareNonceSource?.();
                 if (!active()) return;
                 if (!nonceSource) return status("Le chiffrement des envois Cloud n’est pas disponible sur cet appareil.");
                 await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes, prepareInitialSettings, ui, active });
@@ -371,7 +383,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!active()) return;
             if (isUnauthorized(error)) {
                 stop();
-                status("La clé a été refusée. La session Cloud manuelle est arrêtée.");
+                status("La clé a été refusée. La session Cloud est arrêtée.");
             } else status("Le transfert Cloud n’a pas pu être terminé.");
         } finally {
             current.actionOpen = false;
@@ -405,7 +417,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (confirmation !== 0 || !active()) return;
         const local = capture();
         if (!selected.isUnchanged()) return status("Les réglages ont changé pendant l’aperçu. Rouvre l’historique pour actualiser la liste.");
-        reconcileSettings(selected.preferences, local, false);
+        reconcileSettings(selected.preferences, local, false, !current.uploadOnly);
         const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active);
         if (!active()) return;
         current.unacknowledged = undefined;
@@ -451,11 +463,12 @@ export function registerSunbirdCloudDirect<Baseline>(
             // exact revision presented to the user before they confirmed.
             const previous = history.filter(entry => entry.version < latest.version);
             const summary = "Version actuelle · " + versionLabel(latest);
-            if (!current.nonceSource || !previous.length) {
+            const canRestore = Boolean(current.nonceSource) && !current.uploadOnly;
+            if (!canRestore || !previous.length) {
                 await host.ui.showSheet({
                     title: historyTitle,
                     text: summary + "\n\n" + (previous.map(versionLabel).join("\n") || "Aucune version précédente.")
-                        + (!current.nonceSource && previous.length ? "\n\nLa restauration Cloud est disponible en mode bidirectionnel." : ""),
+                        + (!canRestore && previous.length ? "\n\nLa restauration Cloud est disponible en mode bidirectionnel." : ""),
                     options: ["Fermer"]
                 });
                 return;
@@ -530,6 +543,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             pairing = current;
             try {
                 const css = prepareSunbirdQuickCss(host.themes, status);
+                const uploadCss = host.prepareNonceSource ? prepareSunbirdQuickCss(host.themes, status, { uploadOnly: true }) : undefined;
                 const modes: { label: string; kind: DirectMode; }[] = [
                     { label: "Recevoir les réglages", kind: "receive" },
                 ];
@@ -537,12 +551,14 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (host.prepareNonceSource) {
                     modes.push({ label: "Envoyer et recevoir les réglages", kind: "write" });
                     if (css) modes.push({ label: "Envoyer et recevoir avec QuickCSS", kind: "writeCss" });
+                    modes.push({ label: "Envoyer uniquement les réglages", kind: "push" });
+                    if (uploadCss) modes.push({ label: "Envoyer uniquement, avec QuickCSS", kind: "pushCss" });
                 }
                 modes.push({ label: "Transferts manuels", kind: "manual" });
                 const choice = await host.ui.showSheet({
                     title,
                     text: "La première lecture applique les réglages compatibles. Les modes QuickCSS synchronisent la feuille enregistrée par Sunbird."
-                        + (host.prepareNonceSource ? "\n\nEn mode bidirectionnel, les changements apportés ensuite aux éléments sélectionnés sont envoyés au Cloud." : "")
+                        + (host.prepareNonceSource ? "\n\nEn envoi uniquement, les changements locaux sont envoyés après la première vérification. La sauvegarde distante sert à détecter les conflits." : "")
                         + "\n\nUtilise les boutons de Backpack pour déclencher chaque transfert en mode manuel.",
                     options: [...modes.map(({ label }) => label), "Annuler"]
                 });
@@ -561,7 +577,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                     if (!canContinue(current) || (lifetime !== 0 && (mode === "manual" || lifetime !== 1))) return;
                     persistent = mode !== "manual" && lifetime === 1;
                 }
-                const options = await prepareMode(mode, css);
+                const options = await prepareMode(mode, mode === "pushCss" ? uploadCss : css);
                 if (!canContinue(current)) return;
                 if (remembered && persistent && mode !== "manual") {
                     if (!await remembered.remember(accountId, mode, cloudKey, () => canContinue(current))) return;
@@ -586,15 +602,18 @@ export function registerSunbirdCloudDirect<Baseline>(
         historyButton: { label: historyTitle, onPress: openHistory },
         get manualButtons() {
             const current = session;
-            if (!current?.manual || !isCurrent(current) || !canPair(current.accountId)) return [];
+            if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
             return [
-                { label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") },
-                ...(host.prepareNonceSource ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
+                ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") }] : []),
+                ...((current.manual || current.uploadOnly) && host.prepareNonceSource
+                    ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
             ];
         },
         readThemeSelection() {
             const current = session;
-            if (current && isCurrent(current) && canPair(current.accountId)) return current.settingsSnapshot?.enabledThemes?.slice();
+            if (current && !current.uploadOnly && isCurrent(current) && canPair(current.accountId)) {
+                return current.settingsSnapshot?.enabledThemes?.slice();
+            }
         },
         stopButton: {
             label: "Arrêter la synchro Cloud directe",
