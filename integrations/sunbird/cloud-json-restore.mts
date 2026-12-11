@@ -26,9 +26,7 @@ type DecryptSession = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt
 type WriteSession = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt" | "encrypt">;
 type Encrypt = (key: string, plaintext: string) => Promise<Uint8Array>;
 
-async function readSettingsBackup(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
-    if (!entry || entry.key !== "settings") throw new SunbirdCloudJsonError("invalid_request");
-    const { ciphertext } = await cloud.getSettings(entry);
+function decodeSettingsBackup(session: DecryptSession, ciphertext: Uint8Array) {
     const plaintext = session.decrypt(ciphertext);
     try {
         return JSON.parse(decodeSunbirdCloudText(plaintext)) as unknown;
@@ -37,6 +35,12 @@ async function readSettingsBackup(cloud: Pick<Cloud, "getSettings">, session: De
     } finally {
         plaintext.fill(0);
     }
+}
+
+async function readSettingsBackup(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
+    if (!entry || entry.key !== "settings") throw new SunbirdCloudJsonError("invalid_request");
+    const { ciphertext } = await cloud.getSettings(entry);
+    return decodeSettingsBackup(session, ciphertext);
 }
 
 async function readExistingBackup(cloud: Cloud, session: DecryptSession) {
@@ -59,7 +63,10 @@ export async function readSunbirdCloudJsonSettings(cloud: Pick<Cloud, "getSettin
 }
 
 export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
-    const backup = await readSettingsBackup(cloud, session, entry);
+    return settingsSnapshot(await readSettingsBackup(cloud, session, entry));
+}
+
+function settingsSnapshot(backup: unknown) {
     const preferences = portablePreferences(backup, { preserveMissing: true });
     // portablePreferences has validated the Classic export envelope and its settings object.
     const envelope = backup as Record<string, unknown>;
@@ -67,8 +74,7 @@ export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSe
     return { preferences, enabledThemes: readSunbirdThemeSelection(settings.enabledThemes) };
 }
 
-export async function readSunbirdCloudJsonQuickCss(cloud: Pick<Cloud, "getQuickCss">, session: DecryptSession, entry: CloudManifestEntry) {
-    const { ciphertext } = await cloud.getQuickCss(entry);
+function decodeQuickCss(session: DecryptSession, ciphertext: Uint8Array) {
     const plaintext = session.decrypt(ciphertext);
     try {
         if (plaintext.byteLength > maxSunbirdCloudQuickCssBytes) throw new Error();
@@ -79,6 +85,42 @@ export async function readSunbirdCloudJsonQuickCss(cloud: Pick<Cloud, "getQuickC
         throw new Error("La sauvegarde QuickCSS du Cloud est invalide.");
     } finally {
         plaintext.fill(0);
+    }
+}
+
+export async function readSunbirdCloudJsonQuickCss(cloud: Pick<Cloud, "getQuickCss">, session: DecryptSession, entry: CloudManifestEntry) {
+    const { ciphertext } = await cloud.getQuickCss(entry);
+    return decodeQuickCss(session, ciphertext);
+}
+
+export async function restoreSunbirdCloudJsonRevision(
+    cloud: Pick<Cloud, "getHistoryRevision" | "putSettings" | "putQuickCss">,
+    session: DecryptSession,
+    current: CloudManifestEntry,
+    historical: CloudManifestEntry,
+    isCurrent: () => boolean
+) {
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    if (current.key !== historical.key || historical.version >= current.version) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+
+    const { data, ciphertext, entry } = await cloud.getHistoryRevision(historical, isCurrent);
+    try {
+        if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        const upload = { data, checksum: entry.checksum, ifMatch: current.etag };
+        // Authenticate and validate the selected payload before reusing those exact encrypted
+        // bytes. Keeping the original envelope also restores settings only Classic understands.
+        if (entry.key === "settings") {
+            const snapshot = settingsSnapshot(decodeSettingsBackup(session, ciphertext));
+            const restored = await cloud.putSettings(upload, isCurrent);
+            return { key: entry.key, restored, snapshot } as const;
+        }
+        const css = decodeQuickCss(session, ciphertext);
+        const restored = await cloud.putQuickCss(upload, isCurrent);
+        return { key: entry.key, restored, css } as const;
+    } finally {
+        ciphertext.fill(0);
     }
 }
 

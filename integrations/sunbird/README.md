@@ -161,6 +161,8 @@ Dans le composeur, `/midnightcord-cloud-direct` ouvre une session de réception 
 
 La réception directe vérifie les nouvelles révisions environ chaque minute. Elle préserve les réglages modifiés sur cet appareil pendant la session. Si tu modifies le QuickCSS, sa réception s’arrête pour cette session. Une révision QuickCSS vide efface uniquement la feuille enregistrée. La session se termine après 30 minutes, après un changement de compte, ou via **Arrêter la synchro Cloud directe** dans Backpack.
 
+**Historique Cloud** dans Backpack liste les révisions disponibles pour les réglages et, si la session l’inclut, pour le QuickCSS. En mode bidirectionnel, tu peux restaurer une ancienne révision après confirmation. Toute la sauvegarde sélectionnée devient la nouvelle version du Cloud. Sunbird applique les réglages pris en charge sur cet appareil. Si un autre appareil modifie la sauvegarde pendant la confirmation, la restauration s’arrête.
+
 ### Envoyer et recevoir les réglages directement sous Windows x64
 
 La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque native pour tirer les nonces du chiffrement et protéger la clé si tu choisis de la garder sur ce PC. Depuis Developer PowerShell pour Visual Studio configuré en x64, compile la DLL, rends-la disponible à une adresse HTTPS de publication et construis la variante avec cette adresse.

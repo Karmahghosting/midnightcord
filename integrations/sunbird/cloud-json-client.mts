@@ -10,12 +10,15 @@ const origin = "https://api.midnightcord.fr";
 const mediaType = "application/vnd.midnightcord.cloud+json";
 const maxItemBytes = 2 * 1024 * 1024;
 const maxMetadataLength = 4_096;
+const maxHistoryVersions = 5;
 const minEnvelopeBytes = 1 + 12 + 16;
 const payloadVersion = 1;
 export const maxSunbirdCloudQuickCssBytes = 256 * 1024;
 const maxQuickCssEnvelopeBytes = maxSunbirdCloudQuickCssBytes + minEnvelopeBytes;
 
 type ItemKey = CloudManifestEntry["key"];
+type CloudPath = "/v1/cloud/manifest" | `/v1/cloud/data/${ItemKey}`
+    | `/v1/cloud/history/${ItemKey}` | `/v1/cloud/history/${ItemKey}/${number}`;
 
 type HostFetch = (url: string, init: { method: "GET" | "PUT"; headers: Record<string, string>; body?: string; }) => Promise<{
     status: number;
@@ -107,20 +110,19 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         return credential;
     }
 
-    function requireCurrent(credential: string) {
-        if (currentCredential() !== credential) throw new SunbirdCloudJsonError("credential_changed");
+    function requireCurrent(credential: string, isCurrent?: () => boolean) {
+        if ((isCurrent && !isCurrent()) || currentCredential() !== credential) throw new SunbirdCloudJsonError("credential_changed");
     }
 
-    async function verifyChecksum(credential: string, ciphertext: Uint8Array, checksum: string) {
+    async function verifyChecksum(credential: string, ciphertext: Uint8Array, checksum: string, isCurrent?: () => boolean) {
         let actual: string;
         try { actual = await checksumBytes(ciphertext); } catch { throw new SunbirdCloudJsonError("integrity"); }
-        requireCurrent(credential);
+        requireCurrent(credential, isCurrent);
         if (actual !== checksum) throw new SunbirdCloudJsonError("integrity");
     }
 
-    async function request(credential: string, path: "/v1/cloud/manifest" | `/v1/cloud/data/${ItemKey}`,
-        maxLength: number, update?: ItemUpload) {
-        requireCurrent(credential);
+    async function request(credential: string, path: CloudPath, maxLength: number, update?: ItemUpload, isCurrent?: () => boolean) {
+        requireCurrent(credential, isCurrent);
         const headers: Record<string, string> = { Accept: mediaType, Authorization: `Bearer ${credential}` };
         if (update) {
             headers["Content-Type"] = mediaType;
@@ -132,10 +134,10 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         try {
             response = await hostFetch(origin + path, { method: update ? "PUT" : "GET", headers, ...(update && { body: JSON.stringify({ data: update.data }) }) });
         } catch {
-            requireCurrent(credential);
+            requireCurrent(credential, isCurrent);
             throw new SunbirdCloudJsonError("unavailable");
         }
-        requireCurrent(credential);
+        requireCurrent(credential, isCurrent);
         if (response.status === 401 || response.status === 403) throw new SunbirdCloudJsonError("unauthorized");
         if (response.status === 404) throw new SunbirdCloudJsonError("not_found");
         if (response.status === 412) throw new SunbirdCloudJsonError("version_conflict");
@@ -156,20 +158,25 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         }
     }
 
-    async function readItem(key: ItemKey, expected: CloudManifestEntry | undefined, maxBytes: number) {
+    async function readItem(key: ItemKey, expected: CloudManifestEntry | undefined, maxBytes: number, historical = false, isCurrent?: () => boolean) {
         const credential = requireCredential();
         const previous = expected === undefined ? null : parseEntry(expected);
         if (expected !== undefined && previous?.key !== key) throw new SunbirdCloudJsonError("invalid_request");
         if (previous && previous.size > maxBytes) throw new SunbirdCloudJsonError("capacity");
 
-        const { data, entry: rawEntry } = await request(credential, `/v1/cloud/data/${key}`, maxEncodedLength(maxBytes) + 1_024);
+        const path: CloudPath = historical && previous
+            ? `/v1/cloud/history/${key}/${previous.version}`
+            : `/v1/cloud/data/${key}`;
+        const { data, entry: rawEntry } = await request(credential, path, maxEncodedLength(maxBytes) + 1_024, undefined, isCurrent);
         const entry = parseEntry(rawEntry);
         if (!entry || entry.key !== key || typeof data !== "string") throw new SunbirdCloudJsonError("invalid_response");
         if (previous && entry.etag !== previous.etag) throw new SunbirdCloudJsonError("version_conflict");
         if (entry.size > maxBytes) throw new SunbirdCloudJsonError("capacity");
         const ciphertext = decodeCiphertext(data, "invalid_response", maxBytes);
-        if (ciphertext.byteLength !== entry.size || (previous && entry.size !== previous.size)) throw new SunbirdCloudJsonError("integrity");
-        await verifyChecksum(credential, ciphertext, entry.checksum);
+        if (ciphertext.byteLength !== entry.size || (previous && (entry.size !== previous.size || (historical && entry.updatedAt !== previous.updatedAt)))) {
+            throw new SunbirdCloudJsonError("integrity");
+        }
+        await verifyChecksum(credential, ciphertext, entry.checksum, isCurrent);
         return { entry, data, ciphertext };
     }
 
@@ -212,6 +219,27 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         async getQuickCss(expected: CloudManifestEntry) {
             if (!expected) throw new SunbirdCloudJsonError("invalid_request");
             return readItem("quickCss", expected, maxQuickCssEnvelopeBytes);
+        },
+        async getHistory(key: ItemKey, isCurrent?: () => boolean): Promise<CloudManifestEntry[]> {
+            if (key !== "settings" && key !== "quickCss") throw new SunbirdCloudJsonError("invalid_request");
+            const history = await request(requireCredential(), `/v1/cloud/history/${key}`, maxMetadataLength, undefined, isCurrent);
+            if (history.key !== key || !Array.isArray(history.entries) || history.entries.length > maxHistoryVersions) {
+                throw new SunbirdCloudJsonError("invalid_response");
+            }
+            const entries: CloudManifestEntry[] = [];
+            for (const raw of history.entries) {
+                const entry = parseEntry(raw);
+                if (entry?.key !== key || entries.some(prior => prior.version === entry.version)) {
+                    throw new SunbirdCloudJsonError("invalid_response");
+                }
+                entries.push(entry);
+            }
+            return entries.sort((a, b) => b.version - a.version);
+        },
+        async getHistoryRevision(expected: CloudManifestEntry, isCurrent?: () => boolean) {
+            const key = expected?.key;
+            if (key !== "settings" && key !== "quickCss") throw new SunbirdCloudJsonError("invalid_request");
+            return readItem(key, expected, key === "quickCss" ? maxQuickCssEnvelopeBytes : maxItemBytes, true, isCurrent);
         },
         async putSettings(upload: ItemUpload, isCurrent?: () => boolean) {
             return putItem("settings", upload, maxItemBytes, isCurrent);

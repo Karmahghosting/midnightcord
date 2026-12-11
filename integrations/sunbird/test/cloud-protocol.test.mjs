@@ -17,6 +17,7 @@ import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { readCloudBackupPreferences, readCloudBackupSnapshot, readCloudQuickCss, writeCloudBackupPreferences } from "../cloud-backup.mts";
 import { createSunbirdCloudCrypto, encodeSunbirdBase64Url } from "../cloud-crypto.mts";
 import { prepareSunbirdQuickCss } from "../cloud-direct-css.mts";
+import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
 import { createSunbirdCloudJsonClient } from "../cloud-json-client.mts";
 import { readSunbirdCloudJsonPreferences, updateSunbirdCloudJsonPreferences } from "../cloud-json-restore.mts";
 import { startSunbirdCloudLoopback } from "../cloud-loopback.mjs";
@@ -521,6 +522,129 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     assert.equal(new Set(nonces).size, 3);
     assert.match(toasts.at(-1), /modifiés des deux côtés/);
     assert.ok(toasts.every(value => !value.includes(key) && !value.includes(authorization)));
+});
+
+test("direct Cloud history restores Classic ciphertext and rejects a conflicting remote revision", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const authorization = await deriveCloudAuthorization(key);
+    const headers = { Authorization: "Bearer " + authorization, "Content-Type": "application/octet-stream" };
+    const put = async (path, plaintext, previous = "*") => {
+        const bytes = await encryptCloudPayload(key, plaintext);
+        const response = await request(path, {
+            method: "PUT",
+            headers: { ...headers, "If-Match": previous, "X-Midnightcord-Checksum": await checksumBytes(bytes) },
+            body: bytes
+        });
+        assert.equal(response.status, previous === "*" ? 201 : 200);
+        return { bytes, entry: await response.json() };
+    };
+    const backup = (units, label) => JSON.stringify({
+        settings: { plugins: { UnitConverter: { myUnits: units }, ClassicOnly: { label } } }
+    });
+    const oldSettings = await put(settingsPath, backup("imperial", "ancienne valeur"));
+    await put(settingsPath, backup("metric", "valeur actuelle"), oldSettings.entry.etag);
+    const emptyCss = await put(quickCssPath, "");
+    await put(quickCssPath, ".fixture { color: red }", emptyCss.entry.etag);
+
+    const account = "123456789012345678";
+    let activeAccount = account;
+    let css = "";
+    let units = "imperial";
+    let selectedItem = "settings";
+    let syncMode = "Inclure le QuickCSS";
+    let confirm;
+    let nextPoll = Promise.withResolvers();
+    const commands = new Map();
+    const messages = [];
+    const views = [];
+    const writes = [];
+    const registration = registerSunbirdCloudDirect({
+        commands: { register(command) { commands.set(command.name, command); } },
+        async fetch(url, init) {
+            const response = await transport(url, init);
+            if (init.method === "PUT") writes.push(response.status);
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        sleep() {
+            nextPoll.resolve();
+            return new Promise(() => {});
+        },
+        prepareNonceSource: async () => ({ nonce() { assert.fail("History must reuse the authenticated ciphertext"); } }),
+        themes: {
+            supported: () => true,
+            quickCss: () => css,
+            setQuickCss(next, expected) {
+                if (css !== expected) return false;
+                css = next;
+                return true;
+            }
+        },
+        ui: {
+            toast(value) { messages.push(value); },
+            async showSheet(sheet) {
+                views.push(sheet);
+                if (sheet.options.includes(syncMode)) return sheet.options.indexOf(syncMode);
+                if (sheet.options.includes("Réglages")) return selectedItem === "settings" ? 0 : 1;
+                if (sheet.options.includes("Restaurer")) return confirm ? confirm() : 0;
+                return sheet.options.findIndex(label => label.startsWith("v1 "));
+            }
+        }
+    }, id => id === activeAccount, () => true, () => units, (preferences, baseline) => {
+        if (units === baseline && preferences.UnitConverter?.myUnits) units = preferences.UnitConverter.myUnits;
+    });
+    t.after(() => registration.stop());
+
+    const start = async () => {
+        nextPoll = Promise.withResolvers();
+        await commands.get("midnightcord-cloud-direct").execute("", {
+            currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+        });
+        await nextPoll.promise;
+    };
+    await start();
+    await registration.historyButton.onPress();
+    assert.ok(views.at(-1).text.includes("v1"));
+    assert.deepEqual(writes, []);
+
+    registration.stop();
+    syncMode = "Envoyer et recevoir avec QuickCSS";
+    await start();
+    assert.equal(units, "metric");
+    assert.equal(css, ".fixture { color: red }");
+    await registration.historyButton.onPress();
+    assert.equal(units, "imperial");
+    assert.match(messages.at(-1), /restaurée · v3/);
+    const restoredSettings = await request(settingsPath, { headers });
+    assert.equal(restoredSettings.headers.get("x-midnightcord-version"), "3");
+    assert.deepEqual(Buffer.from(await restoredSettings.arrayBuffer()), Buffer.from(oldSettings.bytes));
+
+    selectedItem = "quickCss";
+    await registration.historyButton.onPress();
+    assert.equal(css, "");
+    const restoredCss = await request(quickCssPath, { headers });
+    assert.equal(restoredCss.headers.get("x-midnightcord-version"), "3");
+    assert.deepEqual(Buffer.from(await restoredCss.arrayBuffer()), Buffer.from(emptyCss.bytes));
+
+    selectedItem = "settings";
+    confirm = async () => {
+        await put(settingsPath, backup("metric", "autre appareil"), restoredSettings.headers.get("etag"));
+        return 0;
+    };
+    await registration.historyButton.onPress();
+    assert.deepEqual(writes, [200, 200, 412]);
+    assert.equal(units, "imperial");
+    assert.match(messages.at(-1), /changé sur un autre appareil/);
+
+    confirm = () => {
+        activeAccount = "223456789012345678";
+        registration.stop();
+        return 0;
+    };
+    await registration.historyButton.onPress();
+    assert.deepEqual(writes, [200, 200, 412]);
+    assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
 test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {

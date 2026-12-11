@@ -8,7 +8,7 @@ import { createSunbirdCloudCrypto, decodeSunbirdCloudText } from "./cloud-crypto
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
-import { readSunbirdCloudSettingsSnapshot, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
+import { readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudMode } from "./cloud-remembered.mjs";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
@@ -17,6 +17,7 @@ import type { SunbirdPreferences } from "./preferences.ts";
 const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 
 const title = "Synchronisation Cloud directe";
+const historyTitle = "Historique Cloud";
 const lifetimeMs = 30 * 60_000;
 const pollMs = 60_000;
 const maxKeyFileBytes = 64;
@@ -80,6 +81,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         cloud: Cloud;
         deadline: number;
         settings: Baseline;
+        historyOpen?: boolean;
+        receiving?: Promise<boolean>;
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
@@ -290,8 +293,13 @@ export function registerSunbirdCloudDirect<Baseline>(
     async function poll(current: Session) {
         let hadError = false;
         while (isCurrent(current)) {
-            let success = false;
-            try { success = await receive(current); }
+            let success = current.historyOpen === true;
+            try {
+                if (!success) {
+                    current.receiving = receive(current);
+                    success = await current.receiving;
+                }
+            }
             catch (error) {
                 if (!isCurrent(current)) break;
                 if (isUnauthorized(error)) {
@@ -300,6 +308,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                     return;
                 }
             }
+            finally { current.receiving = undefined; }
             if (!isCurrent(current)) break;
             if (!success && !hadError) status("Certains échanges Cloud ont échoué. Nouvel essai automatique.");
             hadError = !success;
@@ -309,6 +318,97 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (session === current) {
             stop();
             status("Synchronisation Cloud directe arrêtée.");
+        }
+    }
+
+    async function openHistory() {
+        const current = session;
+        if (!current || !isCurrent(current) || !canPair(current.accountId)) {
+            return status("Démarre la synchronisation directe pour consulter l’historique Cloud.");
+        }
+        if (current.historyOpen) return;
+        current.historyOpen = true;
+        const active = () => isCurrent(current) && canPair(current.accountId);
+        const versionLabel = (entry: CloudManifestEntry) => "v" + entry.version + " · " + entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
+        try {
+            await current.receiving;
+            if (!active()) return;
+
+            let key: CloudManifestEntry["key"] = "settings";
+            if (current.css) {
+                const choice = await host.ui.showSheet({
+                    title: historyTitle, text: "Choisis la sauvegarde dont tu veux voir les versions.",
+                    options: ["Réglages", "QuickCSS", "Annuler"]
+                });
+                if (!active() || (choice !== 0 && choice !== 1)) return;
+                if (choice === 1) key = "quickCss";
+            }
+
+            const { entries } = await current.cloud.getManifest();
+            if (!active()) return;
+            const latest = entries.find(entry => entry.key === key);
+            if (!latest) return status("Aucune sauvegarde disponible pour cet élément.");
+            const history = await current.cloud.getHistory(key, active);
+            if (!active()) return;
+            // The Cloud can change between the two reads. The PUT will still require the
+            // exact revision presented to the user before they confirmed.
+            const previous = history.filter(entry => entry.version < latest.version);
+            const summary = "Version actuelle · " + versionLabel(latest);
+            if (!current.nonceSource || !previous.length) {
+                await host.ui.showSheet({
+                    title: historyTitle,
+                    text: summary + "\n\n" + (previous.map(versionLabel).join("\n") || "Aucune version précédente.")
+                        + (!current.nonceSource && previous.length ? "\n\nLa restauration Cloud est disponible en mode bidirectionnel." : ""),
+                    options: ["Fermer"]
+                });
+                return;
+            }
+            const choice = await host.ui.showSheet({
+                title: historyTitle, text: summary + "\n\nSélectionne la version à restaurer.",
+                options: [...previous.map(versionLabel), "Annuler"]
+            });
+            const selected = previous[choice];
+            if (!selected || !active()) return;
+            const confirm = await host.ui.showSheet({
+                title: historyTitle,
+                text: "Restaurer " + versionLabel(selected) + " comme nouvelle version Cloud ?"
+                    + "\n\nCette version complète remplacera la sauvegarde actuelle et sera disponible sur tes autres appareils.",
+                options: ["Restaurer", "Annuler"]
+            });
+            if (confirm !== 0 || !active()) return;
+
+            const localSettings = capture();
+            const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status) : undefined;
+            if (selected.key === "quickCss" && !localCss) return status("Le QuickCSS local est indisponible.");
+            const result = await restoreSunbirdCloudJsonRevision(current.cloud, current.crypto, latest, selected, active);
+            if (!active()) return;
+            try {
+                if (result.key === "settings") {
+                    current.unacknowledged = undefined;
+                    current.settingsSnapshot = undefined;
+                    current.settings = localSettings;
+                    reconcileSettings(result.snapshot.preferences, current.settings, false);
+                    current.settingsSnapshot = { revision: result.restored.etag, ...result.snapshot };
+                } else if (localCss) {
+                    current.css = localCss;
+                    await localCss(current.cloud, current.crypto, result.restored, current.nonceSource, active, result.css);
+                }
+            } catch {
+                if (active()) status("Version Cloud restaurée. L’application locale sera retentée.");
+                return;
+            }
+            if (active()) status("Version Cloud restaurée · v" + result.restored.version);
+        } catch (error) {
+            if (!active()) return;
+            if (isUnauthorized(error)) {
+                stop();
+                return status("La clé a été refusée. La synchronisation Cloud directe est arrêtée.");
+            }
+            status(error instanceof SunbirdCloudJsonError && error.code === "version_conflict"
+                ? "La sauvegarde a changé sur un autre appareil. Rouvre l’historique avant de réessayer."
+                : "Impossible de consulter ou de restaurer cette version Cloud.");
+        } finally {
+            current.historyOpen = false;
         }
     }
 
@@ -382,6 +482,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         resume,
         resumeOnStartup,
         gifTeamsCloudAccess,
+        historyButton: { label: historyTitle, onPress: openHistory },
         readThemeSelection() {
             const current = session;
             if (current && isCurrent(current) && canPair(current.accountId)) return current.settingsSnapshot?.enabledThemes?.slice();

@@ -148,6 +148,116 @@ test("rejects noncanonical encoding and mismatched size, checksum and ciphertext
     }
 });
 
+test("history exposes at most the five retained revisions in newest-first order", async () => {
+    const versions = [4, 5, 1, 2, 3].map(version => entry("settings", version));
+    const { client, calls } = fixture(() => response({ key: "settings", entries: versions }));
+    assert.deepEqual(await client.getHistory("settings"), [5, 4, 3, 2, 1].map(version => entry("settings", version)));
+    assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/history/settings`, init: {
+        method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` }
+    } }]);
+
+    const empty = fixture(() => response({ key: "quickCss", entries: [] }));
+    assert.deepEqual(await empty.client.getHistory("quickCss"), []);
+    assert.deepEqual(empty.calls.map(call => call.url), [`${origin}/v1/cloud/history/quickCss`]);
+});
+
+test("history refuses unknown items, duplicate revisions, invalid metadata and oversized lists", async () => {
+    const valid = entry("settings", 4);
+    const wrongEntries = [
+        [valid, { ...entry("settings", 4, Buffer.from("another payload")) }],
+        [entry("quickCss", 4)],
+        [{ ...valid, version: 0 }],
+        [{ ...valid, etag: `W/${valid.etag}` }],
+        [{ ...valid, updatedAt: "not a date" }],
+        Array.from({ length: 6 }, (_, index) => entry("settings", index + 1))
+    ];
+    for (const entries of wrongEntries) {
+        const { client } = fixture(() => response({ key: "settings", entries }));
+        await assert.rejects(client.getHistory("settings"), errorCode("invalid_response"));
+    }
+
+    const wrongItem = fixture(() => response({ key: "quickCss", entries: [] }));
+    await assert.rejects(wrongItem.client.getHistory("settings"), errorCode("invalid_response"));
+    const oversizedBody = fixture(() => ({ status: 200, ok: true, text: () => `${JSON.stringify({ key: "settings", entries: [] })}${" ".repeat(4096)}` }));
+    await assert.rejects(oversizedBody.client.getHistory("settings"), errorCode("invalid_response"));
+
+    const invalid = fixture(() => assert.fail("unexpected request"));
+    for (const key of ["", "theme", "quickCss/4", "../manifest", "settings?redirect=1", null]) {
+        await assert.rejects(invalid.client.getHistory(key), errorCode("invalid_request"));
+    }
+    assert.deepEqual(invalid.calls, []);
+});
+
+test("history reads exactly the selected validated encrypted version for either item", async () => {
+    for (const key of ["settings", "quickCss"]) {
+        const expected = entry(key, 17);
+        const { client, calls } = fixture(() => response({ data, entry: expected }));
+        assert.deepEqual(await client.getHistoryRevision(expected), { entry: expected, data, ciphertext: Uint8Array.from(ciphertext) });
+        assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/history/${key}/17`, init: {
+            method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` }
+        } }]);
+    }
+
+    const invalid = fixture(() => assert.fail("unexpected request"));
+    for (const expected of [undefined, entry("settings?other=1"), { ...entry(), version: "1/2" }, entry("settings", 0), entry("quickCss", Infinity)]) {
+        await assert.rejects(invalid.client.getHistoryRevision(expected), errorCode("invalid_request"));
+    }
+    const large = Buffer.alloc(256 * 1024 + 30);
+    large[0] = 1;
+    await assert.rejects(invalid.client.getHistoryRevision(entry("quickCss", 12, large)), errorCode("capacity"));
+    assert.deepEqual(invalid.calls, []);
+});
+
+test("history refuses a different item, revision, checksum, timestamp or size and never falls back to the current item", async () => {
+    const expected = entry("quickCss", 7);
+    const changed = Buffer.from(ciphertext);
+    changed[1] = 7;
+    const cases = [
+        [response({ data, entry: entry("settings", 7) }), "invalid_response"],
+        [response({ data, entry: entry("quickCss", 8) }), "version_conflict"],
+        [response({ data, entry: entry("quickCss", 7, changed) }), "version_conflict"],
+        [response({ data: changed.toString("base64url"), entry: expected }), "integrity"],
+        [response({ data, entry: { ...expected, updatedAt: "2026-12-10T12:00:00.000Z" } }), "integrity"],
+        [response({ data, entry: { ...expected, size: expected.size + 1 } }), "integrity"],
+        [response({ data: `${data}=`, entry: expected }), "invalid_response"],
+        [{ status: 404, ok: false, text: () => assert.fail("missing history body read") }, "not_found"]
+    ];
+    for (const [result, code] of cases) {
+        const { client, calls } = fixture(() => result);
+        await assert.rejects(client.getHistoryRevision(expected), errorCode(code));
+        assert.deepEqual(calls.map(call => call.url), [`${origin}/v1/cloud/history/quickCss/7`]);
+    }
+});
+
+test("history checks the session before dispatch, after the response and after checksum verification", async () => {
+    const never = fixture(() => assert.fail("stale request"));
+    await assert.rejects(never.client.getHistory("settings", () => false), errorCode("credential_changed"));
+    await assert.rejects(never.client.getHistoryRevision(entry(), () => false), errorCode("credential_changed"));
+    assert.deepEqual(never.calls, []);
+
+    let active = true;
+    const switched = fixture(() => {
+        active = false;
+        return { status: 200, ok: true, text: () => assert.fail("stale history body read") };
+    });
+    await assert.rejects(switched.client.getHistory("settings", () => active), errorCode("credential_changed"));
+
+    let finishHash;
+    const hashing = new Promise(resolve => { finishHash = resolve; });
+    let startedHashing;
+    const started = new Promise(resolve => { startedHashing = resolve; });
+    const verifying = fixture(() => response({ data, entry: entry() }), () => {
+        startedHashing();
+        return hashing;
+    });
+    active = true;
+    const read = verifying.client.getHistoryRevision(entry(), () => active);
+    await started;
+    active = false;
+    finishHash(checksum);
+    await assert.rejects(read, errorCode("credential_changed"));
+});
+
 test("uses the required conditional write and checks the published revision for update and creation", async () => {
     const existing = fixture(() => response(entry("settings", 8)));
     assert.deepEqual(await existing.client.putSettings({ data, checksum, ifMatch: entry("settings", 7).etag }), entry("settings", 8));

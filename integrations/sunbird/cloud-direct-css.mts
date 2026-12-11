@@ -54,12 +54,13 @@ export function prepareSunbirdQuickCss(themes: Partial<SunbirdQuickCssHost> | un
         crypto: ReturnType<typeof createSunbirdCloudCrypto>,
         entry: CloudManifestEntry | null,
         nonceSource: SunbirdCloudNonceSource | undefined,
-        isCurrent: () => boolean
+        isCurrent: () => boolean,
+        restoredCss?: string
     ) {
         if (detached || !isCurrent() || !supported()) return;
         const revision = entry?.etag ?? null;
         const incoming = last?.revision === revision ? last : {
-            revision, css: entry ? await readSunbirdCloudJsonQuickCss(cloud, crypto, entry) : null
+            revision, css: restoredCss ?? (entry ? await readSunbirdCloudJsonQuickCss(cloud, crypto, entry) : null)
         };
         if (!isCurrent()) return;
 

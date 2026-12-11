@@ -319,6 +319,6 @@ export function registerCloudSettingsImport(
                 host.ui.copy(JSON.stringify({ plugins }, null, 2));
                 host.ui.toast?.("Réglages Midnightcord copiés.");
             }
-        }, ...(sync ? [sync.stopButton] : []), ...(direct ? [direct.stopButton] : [])]
+        }, ...(sync ? [sync.stopButton] : []), ...(direct ? [direct.historyButton, direct.stopButton] : [])]
     };
 }
