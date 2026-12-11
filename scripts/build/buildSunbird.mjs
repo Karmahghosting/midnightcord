@@ -268,7 +268,7 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
-    const { ChannelBadges, FindReply, MemberCount, MessageNotifier, PreviewMessage, ...basePreferences } = preferences;
+    const { ChannelBadges, FindReply, MemberCount, MessageNotifier, PermissionsViewer, PreviewMessage, ...basePreferences } = preferences;
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
@@ -307,6 +307,11 @@ if (restoreJson) {
             entry: "find-reply-entry.mjs", name: "Midnightcord-FindReply.js", permissions: "gateway",
             description: "Midnightcord · Navigation dans les réponses en cache",
             define: { MIDNIGHTCORD_SUNBIRD_FIND_REPLY: JSON.stringify(FindReply ?? {}) }
+        },
+        {
+            entry: "permissions-viewer-entry.mjs", name: "Midnightcord-PermissionsViewer.js", permissions: "discord-read", platform: "desktop",
+            description: "Midnightcord · Permissions des rôles et des salons",
+            define: { MIDNIGHTCORD_SUNBIRD_PERMISSIONS_VIEWER: JSON.stringify(PermissionsViewer ?? {}) }
         },
         {
             entry: "preview-message-entry.mjs", name: "Midnightcord-PreviewMessage.js", permissions: "gateway", platform: "desktop",
@@ -381,6 +386,7 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MessageNotifier.js (alertes optionnelles, avec l’API du salon actif).");
     console.log("Sunbird : dist/sunbird/Midnightcord-FindReply.js (navigation dans les réponses en cache).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-PermissionsViewer.js (lecture des permissions Discord).");
     console.log("Sunbird : dist/sunbird/Midnightcord-PreviewMessage.js (aperçu local via les pages révocables).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MemberCount.js (comptage dans les infobulles).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");

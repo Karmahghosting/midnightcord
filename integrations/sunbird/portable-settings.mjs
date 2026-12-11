@@ -25,6 +25,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MessageNotifier: "messageNotifierEnabled",
     FindReply: "findReplyEnabled",
     PreviewMessage: "previewMessageEnabled",
+    PermissionsViewer: "permissionsViewerEnabled",
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     CopyFileContents: "copyFileContentsEnabled",

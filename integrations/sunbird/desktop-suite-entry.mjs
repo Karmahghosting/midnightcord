@@ -8,6 +8,7 @@ import { registerFindReply } from "./find-reply.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 
 function registerDesktopTools(pluginHost) {
@@ -24,6 +25,7 @@ function registerDesktopTools(pluginHost) {
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"]
     ];
 }

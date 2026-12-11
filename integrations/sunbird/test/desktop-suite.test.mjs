@@ -88,6 +88,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     const data = new TextEncoder().encode(JSON.stringify({
         plugins: {
             PreviewMessage: { enabled: true },
+            PermissionsViewer: { enabled: true },
             FindReply: { enabled: true, includePings: true },
             ChannelBadges: { enabled: true, showTextBadge: false },
             MemberCount: { enabled: true, toolTip: true },
@@ -112,6 +113,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     const exported = f.copies.at(-1).plugins;
     assert.deepEqual(exported.PreviewMessage, { enabled: true });
+    assert.deepEqual(exported.PermissionsViewer, { enabled: true });
     assert.deepEqual(exported.MemberCount, { enabled: true, toolTip: true });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
     assert.equal(exported.FindReply.includePings, true);
@@ -121,7 +123,7 @@ test("the desktop bundle restores and exports the optional modules through one C
 
 test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
     const f = await startFixture("entry.mjs");
-    for (const key of ["previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled", "messageNotifierEnabled", "findReplyEnabled"]) {
+    for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled", "messageNotifierEnabled", "findReplyEnabled"]) {
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
