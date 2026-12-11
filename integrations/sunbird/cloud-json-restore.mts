@@ -15,10 +15,12 @@ import { readSunbirdThemeSelection } from "./theme-library.mjs";
 // The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
 const migrationCommonJs: Pick<typeof migrationEngine, "parseBackupObject"> | undefined =
     Reflect.get(migrationEngine, "default");
-const preferencesCommonJs: Pick<typeof preferencesModule, "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"> | undefined =
+const preferencesCommonJs: Pick<typeof preferencesModule,
+    "includesSunbirdPreferences" | "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"> | undefined =
     Reflect.get(preferencesModule, "default");
 const { parseBackupObject } = migrationCommonJs ?? migrationEngine;
-const { readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences } = preferencesCommonJs ?? preferencesModule;
+const { includesSunbirdPreferences, readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences } =
+    preferencesCommonJs ?? preferencesModule;
 
 type HostFetch = Parameters<typeof createSunbirdCloudJsonClient>[0];
 type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
@@ -139,15 +141,40 @@ function encryptedUpload(ciphertext: Uint8Array, ifMatch: string) {
     return { data: encodeSunbirdBase64Url(ciphertext), checksum: checksumSunbirdBytes(ciphertext), ifMatch };
 }
 
-async function putSettings(cloud: Pick<Cloud, "putSettings">, entry: CloudManifestEntry, ciphertext: Uint8Array, isCurrent?: () => boolean) {
+async function putSettings(cloud: Pick<Cloud, "putSettings">, ifMatch: string, ciphertext: Uint8Array, isCurrent?: () => boolean) {
     try {
         if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
-        const updated = await cloud.putSettings(encryptedUpload(ciphertext, entry.etag), isCurrent);
+        const updated = await cloud.putSettings(encryptedUpload(ciphertext, ifMatch), isCurrent);
         if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
         return updated;
     } finally {
         ciphertext.fill(0);
     }
+}
+
+export async function createSunbirdCloudJsonSettings(
+    cloud: Pick<Cloud, "putSettings">,
+    session: Pick<WriteSession, "encrypt">,
+    preferences: SunbirdPreferences,
+    nonceSource: SunbirdCloudNonceSource,
+    isCurrent: () => boolean
+) {
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+
+    let selected: SunbirdPreferences;
+    try {
+        selected = readSunbirdPreferencesFromObject({ plugins: preferences }, { preserveMissing: true });
+    } catch {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+    if (!Object.keys(selected).length || !includesSunbirdPreferences(selected, preferences)) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+
+    // Classic imports the same wrapper and merges only the options present here.
+    const ciphertext = session.encrypt(JSON.stringify({ settings: { plugins: selected } }), nonceSource);
+    const entry = await putSettings(cloud, "*", ciphertext, isCurrent);
+    return { entry, preferences: selected };
 }
 
 export async function writeSunbirdCloudJsonSettings(
@@ -165,7 +192,7 @@ export async function writeSunbirdCloudJsonSettings(
     const changes = readSunbirdPreferencesFromObject({ plugins: preferences }, { preserveMissing: true });
     if (!mergeSunbirdPreferences(plugins, changes)) return entry.etag;
     const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
-    return (await putSettings(cloud, entry, ciphertext, isCurrent)).etag;
+    return (await putSettings(cloud, entry.etag, ciphertext, isCurrent)).etag;
 }
 
 function normalizedQuickCss(css: string) {
@@ -231,7 +258,7 @@ export async function updateSunbirdCloudJsonPreferences(hostFetch: HostFetch, cl
         if (!changed) return { changed, version: entry.version };
 
         const ciphertext = await encrypt(cloudKey, JSON.stringify(backup));
-        const updated = await putSettings(cloud, entry, ciphertext);
+        const updated = await putSettings(cloud, entry.etag, ciphertext);
         return { changed, version: updated.version };
     } finally {
         session.close();

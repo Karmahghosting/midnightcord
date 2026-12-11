@@ -18,6 +18,7 @@ type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 type SettingField = typeof portableSettingFields[number];
 type SettingDefinition = {
     title: string;
+    default?: Value;
     options?: readonly { value: string; label?: string; }[];
     onChange?(value: Value): void;
 };
@@ -143,6 +144,35 @@ export function registerCloudSettingsImport(
         return { baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>() };
     }
 
+    function prepareInitialSettings() {
+        const available: { field: SettingField; definition: SettingDefinition; local: Value; value: Value; }[] = [];
+        for (const field of portableSettingFields) {
+            const definition = definitions[field.key];
+            const local = settings[field.key];
+            const value = backupValue(field, local);
+            if (definition && local !== undefined && value !== undefined) available.push({ field, definition, local, value });
+        }
+
+        function prepare(selected: typeof available) {
+            if (!selected.length) return;
+            const preferences: Preferences = {};
+            for (const { field, value } of selected) {
+                writePortableSetting(preferences[field.plugin] ??= {}, field, value);
+            }
+            return {
+                preferences,
+                preview: selected.map(({ field, definition, local }) =>
+                    field.plugin + " · " + definition.title + " · " + choice(local, definition)).join("\n"),
+                isUnchanged: () => selected.every(({ field, local }) => settings[field.key] === local)
+            };
+        }
+
+        return {
+            modified: prepare(available.filter(({ definition, local }) => definition.default !== undefined && local !== definition.default)),
+            all: prepare(available)
+        };
+    }
+
     function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean) {
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
@@ -213,7 +243,7 @@ export function registerCloudSettingsImport(
         const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
         const remembered = nativeCloud && createSunbirdRememberedCloud(host.storage, nativeCloud, getAccount);
         direct = registerSunbirdCloudDirect(
-            { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered },
+            { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered, prepareInitialSettings },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile
         );
     }

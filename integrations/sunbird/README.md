@@ -165,6 +165,8 @@ La réception directe vérifie les nouvelles révisions environ chaque minute. E
 
 **Historique Cloud** dans Backpack liste les révisions disponibles pour les réglages et, si la session l’inclut, pour le QuickCSS. En mode bidirectionnel, tu peux restaurer une ancienne révision après confirmation. Toute la sauvegarde sélectionnée devient la nouvelle version du Cloud. Sunbird applique les réglages pris en charge sur cet appareil. Si un autre appareil modifie la sauvegarde pendant la confirmation, la restauration s’arrête.
 
+Si l’espace Cloud est vide pour les réglages, **Historique Cloud** peut créer la première sauvegarde en mode bidirectionnel. Choisis les réglages modifiés ou tous les réglages compatibles, puis confirme l’aperçu. Les valeurs sont chiffrées dans le format Classic. Si un autre appareil a déjà créé une sauvegarde, elle est conservée.
+
 ### Envoyer et recevoir les réglages directement sous Windows x64
 
 La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque native pour tirer les nonces du chiffrement et protéger la clé si tu choisis de la garder sur ce PC. Depuis Developer PowerShell pour Visual Studio configuré en x64, compile la DLL, rends-la disponible à une adresse HTTPS de publication et construis la variante avec cette adresse.

@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { checksumSunbirdBytes, createSunbirdCloudCrypto, decodeSunbirdBase64Url, encodeSunbirdBase64Url } from "../cloud-crypto.mts";
 import { createSunbirdCloudJsonClient } from "../cloud-json-client.mts";
-import { readSunbirdCloudJsonQuickCss, readSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, writeSunbirdCloudJsonQuickCss } from "../cloud-json-restore.mts";
+import { createSunbirdCloudJsonSettings, readSunbirdCloudJsonQuickCss, readSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, writeSunbirdCloudJsonQuickCss } from "../cloud-json-restore.mts";
 
 const { createCloudKey, decryptCloudPayload, encryptCloudPayload } = cloudCrypto;
 
@@ -52,6 +53,128 @@ test("the Cloud snapshot carries unique installed-theme IDs without links or fil
         enabledThemes: ["Nuit.theme.css", "Aurore.theme.json"],
         preferences: { UnitConverter: { myUnits: "metric" } }
     });
+});
+
+test("native settings writer creates only the confirmed Classic fields in a validated first revision", async t => {
+    const key = createCloudKey();
+    const session = createSunbirdCloudCrypto(key);
+    t.after(session.close);
+    const chosen = {
+        UnitConverter: { myUnits: "metric" },
+        CustomTimestamps: { formats: { sameDayFormat: "dddd HH:mm" } },
+        Unindent: { enabled: false }
+    };
+    const nonce = randomBytes(12);
+    let creation, ciphertext;
+    let requests = 0;
+    const cloud = createSunbirdCloudJsonClient(async (url, init) => {
+        requests++;
+        assert.equal(url, "https://api.midnightcord.fr/v1/cloud/data/settings");
+        assert.equal(init.method, "PUT");
+        assert.equal(init.headers.Authorization, `Bearer ${session.getAuthorization()}`);
+        assert.equal(init.headers["Content-Type"], "application/vnd.midnightcord.cloud+json");
+        assert.equal(init.headers["If-Match"], "*");
+        const upload = JSON.parse(init.body);
+        assert.deepEqual(Object.keys(upload), ["data"]);
+        const bytes = decodeSunbirdBase64Url(upload.data);
+        assert.equal(bytes[0], 1);
+        assert.deepEqual(bytes.subarray(1, 13), Uint8Array.from(nonce));
+        const checksum = checksumSunbirdBytes(bytes);
+        assert.equal(init.headers["X-Midnightcord-Checksum"], checksum);
+        assert.deepEqual(JSON.parse(await decryptCloudPayload(key, bytes)), { settings: { plugins: chosen } });
+        creation = { key: "settings", version: 1, checksum, size: bytes.length,
+            etag: `"1-${checksum}"`, updatedAt: "2026-12-11T12:00:00.000Z" };
+        return { status: 201, ok: true, text: () => JSON.stringify(creation) };
+    }, session.getAuthorization);
+    const observe = { encrypt(text, entropy) { return ciphertext = session.encrypt(text, entropy); } };
+    const created = await createSunbirdCloudJsonSettings(cloud, observe, chosen, () => nonce, () => true);
+    assert.deepEqual(created, { entry: creation, preferences: chosen });
+    assert.notEqual(created.preferences, chosen);
+    assert.notEqual(created.preferences.UnitConverter, chosen.UnitConverter);
+    assert.equal(requests, 1);
+    assert.ok(ciphertext.every(byte => byte === 0));
+});
+
+test("native first backup refuses empty, malformed or partially unsupported choices before encrypting", async () => {
+    const cloud = { putSettings() { assert.fail("unexpected upload"); } };
+    const session = { encrypt() { assert.fail("unexpected encryption"); } };
+    const nonce = () => assert.fail("unexpected nonce");
+    for (const choices of [
+        {},
+        { UnitConverter: {} },
+        { UnitConverter: { myUnits: "metric", enabled: "yes" } },
+        { UnitConverter: { myUnits: "metric", privateValue: "local-only" } },
+        { UnitConverter: { myUnits: "metric" }, UnsupportedPlugin: { enabled: true } },
+        { Unindent: { enabled: true }, CustomTimestamps: { formats: {} } },
+        { CustomTimestamps: { formats: { sameDayFormat: "valid", unknownFormat: "invalid" } } },
+        JSON.parse('{"UnitConverter":{"myUnits":"metric","__proto__":{}}}'),
+        null
+    ]) {
+        await assert.rejects(createSunbirdCloudJsonSettings(cloud, session, choices, nonce, () => true),
+            error => error.code === "invalid_request");
+    }
+});
+
+test("native first backup does not overwrite a winning Classic write or accept an unverified revision", async t => {
+    const session = createSunbirdCloudCrypto(createCloudKey());
+    t.after(session.close);
+    const chosen = { UnitConverter: { myUnits: "metric" } };
+    let packets = 0;
+    let ciphertext;
+    const observe = { encrypt(text, entropy) { return ciphertext = session.encrypt(text, entropy); } };
+    const nonce = () => randomBytes(12);
+    const cloud = createSunbirdCloudJsonClient(async (_, init) => {
+        packets++;
+        assert.equal(init.headers["If-Match"], "*");
+        return { status: 412, ok: false, text: () => assert.fail("conflict body read") };
+    }, session.getAuthorization);
+    await assert.rejects(createSunbirdCloudJsonSettings(cloud, observe, chosen, nonce, () => true),
+        error => error.code === "version_conflict");
+    assert.equal(packets, 1);
+    assert.ok(ciphertext.every(byte => byte === 0));
+
+    const wrongEntry = createSunbirdCloudJsonClient(async (_, init) => {
+        const { data } = JSON.parse(init.body);
+        const bytes = decodeSunbirdBase64Url(data);
+        const checksum = checksumSunbirdBytes(bytes);
+        return { status: 201, ok: true, text: () => JSON.stringify({
+            key: "settings", version: 2, checksum, size: bytes.length,
+            etag: `"2-${checksum}"`, updatedAt: "2026-12-11T12:00:00.000Z"
+        }) };
+    }, session.getAuthorization);
+    await assert.rejects(createSunbirdCloudJsonSettings(wrongEntry, observe, chosen, nonce, () => true),
+        error => error.code === "invalid_response");
+    assert.ok(ciphertext.every(byte => byte === 0));
+});
+
+test("native first backup stops on account change and never returns a stale acknowledgement", async t => {
+    const session = createSunbirdCloudCrypto(createCloudKey());
+    t.after(session.close);
+    const chosen = { UnitConverter: { myUnits: "imperial" } };
+    let active = true;
+    let ciphertext;
+    const observe = { encrypt(text, entropy) { return ciphertext = session.encrypt(text, entropy); } };
+    const never = { putSettings() { assert.fail("unexpected upload"); } };
+    await assert.rejects(createSunbirdCloudJsonSettings(never, observe, chosen, () => {
+        active = false;
+        return randomBytes(12);
+    }, () => active), error => error.code === "credential_changed");
+    assert.ok(ciphertext.every(byte => byte === 0));
+
+    active = true;
+    const inFlight = createSunbirdCloudJsonClient(async (_, init) => {
+        const { data } = JSON.parse(init.body);
+        const bytes = decodeSunbirdBase64Url(data);
+        const checksum = checksumSunbirdBytes(bytes);
+        active = false;
+        return { status: 201, ok: true, text: () => JSON.stringify({
+            key: "settings", version: 1, checksum, size: bytes.length,
+            etag: `"1-${checksum}"`, updatedAt: "2026-12-11T12:00:00.000Z"
+        }) };
+    }, session.getAuthorization);
+    await assert.rejects(createSunbirdCloudJsonSettings(inFlight, observe, chosen, () => randomBytes(12), () => active),
+        error => error.code === "credential_changed");
+    assert.ok(ciphertext.every(byte => byte === 0));
 });
 
 test("native QuickCSS reader decrypts standard Cloud payloads and preserves nonempty UTF-8", async t => {

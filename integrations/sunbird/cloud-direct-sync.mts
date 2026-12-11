@@ -8,7 +8,7 @@ import { createSunbirdCloudCrypto, decodeSunbirdCloudText } from "./cloud-crypto
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
-import { readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
+import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudMode } from "./cloud-remembered.mjs";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
@@ -30,6 +30,12 @@ interface PendingWrite {
     acknowledge(): void;
 }
 
+interface InitialSelection {
+    preferences: SunbirdPreferences;
+    preview: string;
+    isUnchanged(): boolean;
+}
+
 interface CommandContext {
     currentUserId: string | null;
     options?: Record<string, unknown>;
@@ -48,6 +54,7 @@ interface Host {
     };
     themes?: Partial<SunbirdQuickCssHost>;
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
+    prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
@@ -321,6 +328,42 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    async function createInitialSettings(current: Session, active: () => boolean) {
+        const nonceSource = current.nonceSource;
+        const available = nonceSource && host.prepareInitialSettings?.();
+        if (!nonceSource || !available?.all) {
+            return status("Aucune sauvegarde de réglages disponible. La création nécessite le mode bidirectionnel et des réglages compatibles.");
+        }
+
+        const options = [];
+        if (available.modified) options.push({ label: "Réglages modifiés", selection: available.modified });
+        options.push({ label: "Tous les réglages compatibles", selection: available.all });
+        const choice = await host.ui.showSheet({
+            title: historyTitle,
+            text: "Cet espace Cloud est vide pour les réglages. Choisis les réglages à inclure dans la première sauvegarde.",
+            options: [...options.map(option => option.label), "Fermer"]
+        });
+        const selected = options[choice]?.selection;
+        if (!active() || !selected) return;
+
+        const confirmation = await host.ui.showSheet({
+            title: "Première sauvegarde de réglages",
+            text: "Ces valeurs seront chiffrées et pourront s’appliquer aux mêmes réglages sur tes autres appareils.\n\n"
+                + selected.preview,
+            options: ["Créer la sauvegarde", "Annuler"]
+        });
+        if (confirmation !== 0 || !active()) return;
+        const local = capture();
+        if (!selected.isUnchanged()) return status("Les réglages ont changé pendant l’aperçu. Rouvre l’historique pour actualiser la liste.");
+        reconcileSettings(selected.preferences, local, false);
+        const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active);
+        if (!active()) return;
+        current.unacknowledged = undefined;
+        current.settings = local;
+        current.settingsSnapshot = { revision: result.entry.etag, preferences: result.preferences, enabledThemes: undefined };
+        status("Première sauvegarde de réglages créée.");
+    }
+
     async function openHistory() {
         const current = session;
         if (!current || !isCurrent(current) || !canPair(current.accountId)) {
@@ -347,6 +390,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             const { entries } = await current.cloud.getManifest();
             if (!active()) return;
             const latest = entries.find(entry => entry.key === key);
+            if (!latest && key === "settings") {
+                await createInitialSettings(current, active);
+                return;
+            }
             if (!latest) return status("Aucune sauvegarde disponible pour cet élément.");
             const history = await current.cloud.getHistory(key, active);
             if (!active()) return;

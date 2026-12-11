@@ -21,6 +21,7 @@ import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
 import { createSunbirdCloudJsonClient } from "../cloud-json-client.mts";
 import { readSunbirdCloudJsonPreferences, updateSunbirdCloudJsonPreferences } from "../cloud-json-restore.mts";
 import { startSunbirdCloudLoopback } from "../cloud-loopback.mjs";
+import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { createSunbirdGifTeamsClient } from "../gif-teams-client.mts";
 import { createSunbirdNativeGifSharing } from "../gif-teams-native-favorites.mts";
 import { startMidnightcord } from "../index.mjs";
@@ -645,6 +646,130 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
     await registration.historyButton.onPress();
     assert.deepEqual(writes, [200, 200, 412]);
     assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
+});
+
+test("Sunbird seeds an empty Cloud with confirmed Classic-compatible settings and never replaces an existing backup", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    let key = createCloudKey();
+    let authorization;
+    let enabled = false;
+    let units = "metric";
+    let scope = "Réglages modifiés";
+    let confirm = () => 0;
+    let cycle = Promise.withResolvers();
+    const commands = new Map();
+    const screens = [];
+    const toasts = [];
+    const writes = [];
+    const cleanups = [];
+    const host = {
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload(handler) { cleanups.push(handler); },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const finished = cycle;
+            cycle = Promise.withResolvers();
+            finished.resolve(pause.resolve);
+            return pause.promise;
+        },
+        async fetch(url, init) {
+            const response = await transport(url, init);
+            if (init.method === "PUT") writes.push({ ifMatch: init.headers["If-Match"], status: response.status });
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        ui: {
+            copy() {},
+            toast(value) { toasts.push(value); },
+            async showSheet(sheet) {
+                screens.push(sheet);
+                if (sheet.options.includes("Envoyer et recevoir les réglages")) return sheet.options.indexOf("Envoyer et recevoir les réglages");
+                if (sheet.options.includes(scope)) return sheet.options.indexOf(scope);
+                if (sheet.options.includes("Créer la sauvegarde")) return confirm();
+                return -1;
+            }
+        }
+    };
+    const module = registerCloudSettingsImport(host, {
+        unitConverterEnabled: { title: "Convertisseur", default: false },
+        unitConverterUnits: { title: "Unités", default: "imperial" }
+    }, {
+        get unitConverterEnabled() { return enabled; },
+        set unitConverterEnabled(value) { enabled = value; },
+        get unitConverterUnits() { return units; },
+        set unitConverterUnits(value) { units = value; }
+    }, { prepareNonceSource: async () => () => randomBytes(12) });
+    t.after(() => cleanups.forEach(cleanup => cleanup()));
+    const { onPress: history } = module.buttons.find(button => button.label === "Historique Cloud");
+    const { onPress: stop } = module.buttons.find(button => button.label === "Arrêter la synchro Cloud directe");
+
+    const start = async () => {
+        authorization = await deriveCloudAuthorization(key);
+        const resumed = cycle.promise;
+        await commands.get("midnightcord-cloud-direct").execute("", {
+            currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+        });
+        return resumed;
+    };
+    async function readSettings() {
+        const response = await request(settingsPath, { headers: { Authorization: "Bearer " + authorization } });
+        assert.equal(response.status, 200);
+        const encrypted = new Uint8Array(await response.arrayBuffer());
+        return JSON.parse(await cloudCrypto.decryptCloudPayload(key, encrypted));
+    }
+
+    const wake = await start();
+    assert.deepEqual(writes, []);
+    scope = "Tous les réglages compatibles";
+    confirm = () => 1;
+    await history();
+    assert.match(screens.at(-1).text, /Convertisseur · désactivé/);
+    assert.deepEqual(writes, []);
+
+    scope = "Réglages modifiés";
+    confirm = () => { units = "imperial"; return 0; };
+    await history();
+    assert.match(toasts.at(-1), /ont changé pendant l’aperçu/);
+    assert.deepEqual(writes, []);
+
+    confirm = () => 0;
+    units = "metric";
+    await history();
+    assert.match(screens.at(-1).text, /Unités · métrique/);
+    assert.doesNotMatch(screens.at(-1).text, /Convertisseur · désactivé/);
+    assert.deepEqual(writes, [{ ifMatch: "*", status: 201 }]);
+    assert.deepEqual(await readSettings(), { settings: { plugins: { UnitConverter: { myUnits: "metric" } } } });
+
+    units = "imperial";
+    const updated = cycle.promise;
+    wake();
+    await updated;
+    assert.deepEqual(await readSettings(), { settings: { plugins: { UnitConverter: { myUnits: "imperial" } } } });
+    assert.equal(writes[1].status, 200);
+    assert.match(writes[1].ifMatch, /^"1-/);
+
+    stop();
+    key = createCloudKey();
+    units = "metric";
+    await start();
+    const winningBackup = { settings: { plugins: { UnitConverter: { enabled: true }, ClassicOnly: { enabled: false } } } };
+    confirm = async () => {
+        const bytes = await encryptCloudPayload(key, JSON.stringify(winningBackup));
+        const response = await request(settingsPath, { method: "PUT", headers: {
+            Authorization: "Bearer " + authorization,
+            "Content-Type": "application/octet-stream",
+            "If-Match": "*",
+            "X-Midnightcord-Checksum": await checksumBytes(bytes)
+        }, body: bytes });
+        assert.equal(response.status, 201);
+        return 0;
+    };
+    await history();
+    assert.deepEqual(writes[2], { ifMatch: "*", status: 412 });
+    assert.match(toasts.at(-1), /changé sur un autre appareil/);
+    assert.deepEqual(await readSettings(), winningBackup);
 });
 
 test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {
