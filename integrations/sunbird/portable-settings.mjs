@@ -31,6 +31,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     JumpTo: "jumpToEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
+    FixFileExtensions: "fixFileExtensionsEnabled",
     FavoriteGifSearch: "favoriteGifSearchEnabled",
     PreviewMessage: "previewMessageEnabled",
     PermissionsViewer: "permissionsViewerEnabled",
