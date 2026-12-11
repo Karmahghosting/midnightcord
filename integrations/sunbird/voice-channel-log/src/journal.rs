@@ -33,6 +33,7 @@ pub(crate) enum Action {
     Deafened(bool),
     Video(bool),
     Stream(bool),
+    Soundboard,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +42,7 @@ pub(crate) struct Filters {
     pub(crate) mute_deafen: bool,
     pub(crate) video: bool,
     pub(crate) stream: bool,
+    pub(crate) soundboard: bool,
 }
 
 impl Filters {
@@ -50,6 +52,7 @@ impl Filters {
             Action::Muted(_) | Action::Deafened(_) => self.mute_deafen,
             Action::Video(_) => self.video,
             Action::Stream(_) => self.stream,
+            Action::Soundboard => self.soundboard,
         }
     }
 }
@@ -166,18 +169,31 @@ impl Journal {
                 observed_change(&mut member.flags.stream, flags.stream, Action::Stream),
             ];
         }
+        let name = member.name.clone();
         for action in actions.into_iter().flatten().filter(|action| filters.logs(*action)) {
-            if self.entries.len() >= MAX_ENTRIES {
-                self.entries.pop_front();
-            }
-            self.entries.push_back(Entry {
-                elapsed_ms: now.saturating_sub(self.started),
-                user,
-                name: member.name.clone(),
-                action,
-            });
-            self.revision = self.revision.wrapping_add(1);
+            self.append(user, name.clone(), action, now);
         }
+    }
+
+    pub(crate) fn soundboard(&mut self, account: u64, room: Room, user: u64, now: u64, filters: Filters) {
+        if self.room(Some(account)) != Some(room) || user == 0 || !filters.logs(Action::Soundboard) {
+            return;
+        }
+        let name = if user == account {
+            Some("Toi".to_owned())
+        } else {
+            let Some(member) = self.members.get(&user).filter(|member| member.present) else { return };
+            member.name.clone()
+        };
+        self.append(user, name, Action::Soundboard, now);
+    }
+
+    fn append(&mut self, user: u64, name: Option<String>, action: Action, now: u64) {
+        if self.entries.len() >= MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(Entry { elapsed_ms: now.saturating_sub(self.started), user, name, action });
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn revision(&self) -> u64 { self.revision }
@@ -199,7 +215,7 @@ mod tests {
 
     const ROOM: Room = Room { channel: 100, guild: Some(11) };
     const SECOND: Room = Room { channel: 200, guild: Some(11) };
-    const FILTERS: Filters = Filters { join_leave: true, mute_deafen: true, video: true, stream: true };
+    const FILTERS: Filters = Filters { join_leave: true, mute_deafen: true, video: true, stream: true, soundboard: true };
 
     fn joined() -> Journal {
         let mut journal = Journal::default();
@@ -207,6 +223,45 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000);
         journal
+    }
+
+    #[test]
+    fn logs_soundboard_only_for_the_active_account_and_confirmed_room() {
+        let mut journal = joined();
+        let start = journal.started;
+        journal.observe(7, Location::Joined(ROOM), Flags::default(), Some("Camille".into()), start + 11, FILTERS);
+        journal.soundboard(1, ROOM, 8, start + 12, FILTERS);
+        journal.soundboard(2, ROOM, 7, start + 12, FILTERS);
+        journal.soundboard(1, SECOND, 7, start + 12, FILTERS);
+        journal.soundboard(1, ROOM, 7, start + 12, Filters { soundboard: false, ..FILTERS });
+        assert!(journal.entries().next().is_none());
+        journal.soundboard(1, ROOM, 7, start + 13, FILTERS);
+        journal.soundboard(1, ROOM, 1, start + 14, FILTERS);
+        assert_eq!(
+            journal.entries().map(|entry| (entry.elapsed_ms, entry.user, entry.name.as_deref(), entry.action)).collect::<Vec<_>>(),
+            [
+                (13, 7, Some("Camille"), Action::Soundboard),
+                (14, 1, Some("Toi"), Action::Soundboard),
+            ]
+        );
+        journal.observe(7, Location::Left(ROOM.guild), Flags::default(), None, start + 15, FILTERS);
+        journal.soundboard(1, ROOM, 7, start + 16, FILTERS);
+        assert_eq!(journal.entries().next_back().map(|entry| entry.action), Some(Action::Left));
+        journal.set_account(Some(2));
+        journal.soundboard(1, ROOM, 1, start + 17, FILTERS);
+        assert!(journal.entries().next().is_none());
+    }
+
+    #[test]
+    fn soundboard_entries_share_the_existing_bounded_log() {
+        let mut journal = joined();
+        let first = journal.started + 100;
+        for time in 0..MAX_ENTRIES as u64 + 10 {
+            journal.soundboard(1, ROOM, 1, first + time, FILTERS);
+        }
+        assert_eq!(journal.entries().count(), MAX_ENTRIES);
+        assert!(journal.entries().all(|entry| entry.action == Action::Soundboard));
+        assert_eq!(journal.entries().next_back().unwrap().elapsed_ms - journal.entries().next().unwrap().elapsed_ms, 47);
     }
 
     fn actions(journal: &Journal) -> Vec<Action> {

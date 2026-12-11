@@ -11,6 +11,7 @@ use std::{
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room};
+use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
@@ -39,6 +40,13 @@ const PANEL_TAG_COUNT: u32 = 3;
 struct Options {
     #[setting(key = "logJoinLeave", title = "Arrivées et départs observés", default = true)]
     log_join_leave: bool,
+    #[setting(
+        key = "logSoundboard",
+        title = "Sons du soundboard",
+        description = "Journalise les sons dans ton appel si Sunbird reçoit ces événements.",
+        default = true
+    )]
+    log_soundboard: bool,
     #[setting(key = "logMuteDeafen", title = "Micro et son coupés côté serveur", default = true)]
     log_mute_deafen: bool,
     #[setting(key = "logVideo", title = "Caméras", default = true)]
@@ -51,6 +59,7 @@ impl From<Options> for Filters {
     fn from(value: Options) -> Self {
         Self {
             join_leave: value.log_join_leave,
+            soundboard: value.log_soundboard,
             mute_deafen: value.log_mute_deafen,
             video: value.log_video,
             stream: value.log_stream,
@@ -70,6 +79,7 @@ struct LogPanel {
 #[derive(Default)]
 struct State {
     subscriptions: Vec<Subscription>,
+    soundboard: SoundboardFeed<Subscription>,
     menu: Option<MenuHandle>,
     header: Option<Mounted>,
     tried_header: bool,
@@ -91,7 +101,11 @@ impl State {
     }
 
     fn refresh(&mut self, account: Option<u64>) {
-        let Some(room) = self.journal.room(account) else {
+        let room = self.journal.room(account);
+        self.soundboard.update(account.zip(room), self.filters.is_some_and(|filters| filters.soundboard), |tag, room| {
+            subscribe(tag, EFFECT_EVENT, Filter { channel: Some(room.channel), guild: room.guild, author: None }).ok()
+        });
+        let Some(room) = room else {
             self.close_panel();
             self.header = None;
             self.tried_header = false;
@@ -176,6 +190,7 @@ fn write_entry(text: &mut String, entry: &Entry) {
         Action::Video(false) => "Caméra arrêtée",
         Action::Stream(true) => "Partage lancé",
         Action::Stream(false) => "Partage arrêté",
+        Action::Soundboard => "Son du soundboard",
     };
     if !text.is_empty() { text.push('\n'); }
     let _ = write!(text, "{time} {name} · {action}");
@@ -333,6 +348,20 @@ impl Plugin for MidnightcordVoiceChannelLog {
                         _ => None,
                     };
                     state.journal.observe(user, location, read_flags(&voice), name, now, filters);
+                }
+            } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
+                && state.soundboard.owns(tag, account, room)
+                && payload.event() == EFFECT_EVENT
+            {
+                let effect = payload.json();
+                if let Some(user) = soundboard_sender(
+                    room,
+                    field_id(&effect, "guild_id"),
+                    field_id(&effect, "channel_id"),
+                    field_id(&effect, "user_id"),
+                    field_id(&effect, "sound_id"),
+                ) {
+                    state.journal.soundboard(account, room, user, host::now(), filters);
                 }
             }
         });

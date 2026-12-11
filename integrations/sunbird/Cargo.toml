@@ -12,6 +12,7 @@ members = [
     "notification-volume",
     "quick-mention",
     "quiet-hours",
+    "repeat-messages",
     "server-info",
     "timestamp-picker",
     "user-voice-show",

@@ -83,7 +83,7 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(read("sunbirdVoiceLogMuteDeafen"), true);
     assert.equal(read("sunbirdVoiceLogVideo"), true);
     assert.equal(read("sunbirdVoiceLogStream"), false);
-    assert.equal(module.readOnlySettings.logSoundboard, undefined);
+    assert.equal(read("sunbirdVoiceLogSoundboard"), false);
     assert.equal(read("sunbirdVoiceShowMembers"), undefined);
 
     click("Inclure les réglages de l’état vocal dans mes sauvegardes");
@@ -163,7 +163,7 @@ test("prepares separate voice restores with Boolean values and binds each write 
     let switched;
     const writes = [];
     const snapshots = {
-        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logMuteDeafen: false, logVideo: true, logStream: false },
+        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logSoundboard: true, logMuteDeafen: false, logVideo: true, logStream: false },
         "Midnightcord-UserVoiceShow": { showInMemberList: true, showInMessages: true }
     };
     const module = registerWasmSettingsBackup({

@@ -35,6 +35,7 @@ export const wasmSettingsProviders = [
         consentLabel: "les filtres du journal vocal",
         fields: [
             switchSetting("logJoinLeave", "sunbirdVoiceLogJoinLeave", "Arrivées et départs observés"),
+            switchSetting("logSoundboard", "sunbirdVoiceLogSoundboard", "Sons du soundboard"),
             switchSetting("logMuteDeafen", "sunbirdVoiceLogMuteDeafen", "Micro et son coupés côté serveur"),
             switchSetting("logVideo", "sunbirdVoiceLogVideo", "Caméras"),
             switchSetting("logStream", "sunbirdVoiceLogStream", "Partages d’écran")

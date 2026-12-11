@@ -4,6 +4,7 @@
  */
 
 mod journal;
+mod soundboard;
 
 // The SDK settings derives resolve bindings from the crate root.
 #[cfg(target_arch = "wasm32")]

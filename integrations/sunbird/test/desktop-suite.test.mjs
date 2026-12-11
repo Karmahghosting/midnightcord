@@ -457,7 +457,7 @@ test("the built desktop bundle announces the installed package version after an 
 
 test("the desktop bundle restores only the approved and selected voice switch", async () => {
     const id = "Midnightcord-VoiceChannelLog";
-    const snapshot = { logJoinLeave: true, logMuteDeafen: true, logVideo: true, logStream: true };
+    const snapshot = { logJoinLeave: true, logSoundboard: true, logMuteDeafen: true, logVideo: true, logStream: true };
     const writes = [];
     let closed = 0;
     const f = await startFixture("desktop-suite-entry.mjs", {
@@ -473,7 +473,7 @@ test("the desktop bundle restores only the approved and selected voice switch", 
     const restore = () => f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account,
         options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
-            plugins: { VoiceChannelLog: { logVideo: false, logStream: false }, UserVoiceShow: { showInMessages: false } }
+            plugins: { VoiceChannelLog: { logSoundboard: false, logVideo: false }, UserVoiceShow: { showInMessages: false } }
         })) } },
         reply() {}
     });
@@ -484,7 +484,7 @@ test("the desktop bundle restores only the approved and selected voice switch", 
     actions.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
     await new Promise(resolve => setImmediate(resolve));
     await restore();
-    assert.deepEqual(writes, [[id, "logVideo", true, false]]);
+    assert.deepEqual(writes, [[id, "logSoundboard", true, false]]);
     assert.equal(closed, 1);
 });
 
