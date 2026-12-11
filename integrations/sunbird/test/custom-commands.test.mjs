@@ -11,11 +11,13 @@ import { registerCustomCommands } from "../custom-commands.mts";
 const firstAccount = "123456789012345678";
 const secondAccount = "234567890123456789";
 
-function fixture({ enabled = true, canCopy = true, stored = new Map() } = {}) {
+function fixture({ enabled = true, canCopy = true, stored = new Map(), migration = false } = {}) {
     let command, switchAccount, unload;
     const settings = { customCommandsEnabled: false };
     const state = { reads: 0, writes: 0 };
     const copied = [];
+    const opened = [];
+    const place = { currentUserId: firstAccount, channelId: "323456789012345678" };
     const module = registerCustomCommands({
         settings: {
             define(schema) {
@@ -29,12 +31,32 @@ function fixture({ enabled = true, canCopy = true, stored = new Map() } = {}) {
             get(key) { state.reads++; return stored.get(key); },
             set(key, data) { state.writes++; stored.set(key, data); }
         },
-        ...(canCopy && { ui: { copy(value) { copied.push(value); } } }),
+        ui: {
+            ...(canCopy && { copy(value) { copied.push(value); } }),
+            ...(migration && {
+                currentPlace: () => ({ ...place }),
+                showSheet(sheet) {
+                    const pending = Promise.withResolvers();
+                    opened.push({ sheet, approve: pending.resolve });
+                    return pending.promise;
+                }
+            })
+        },
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; }
     }, { enabled });
     return {
-        command, module, settings, state, stored, copied, switchAccount, unload,
+        command, module, settings, state, stored, copied, switchAccount, unload, place, opened,
+        async importFile(plugins) {
+            const replies = [];
+            const data = Buffer.from(JSON.stringify({ settings: { plugins } }));
+            await command.execute("", {
+                currentUserId: null, channelId: place.channelId, subcommand: ["importer"], options: { fichier: { data } },
+                reply(value) { replies.push(value); return "local-id"; }
+            });
+            assert.ok(replies.length <= 1);
+            return replies[0];
+        },
         run(action, options, currentUserId = firstAccount) {
             const replies = [];
             assert.equal(command.execute("ignored raw options", {
@@ -51,7 +73,7 @@ test("supports opt-in only when public command and storage surfaces are availabl
     assert.equal(registerCustomCommands({ settings: { define() { assert.fail(); } } }), undefined);
     const { command, module, settings, run, state } = fixture({ enabled: false });
     assert.equal(command.name, "midnightcord-tags");
-    assert.deepEqual(command.subcommands.map(subcommand => subcommand.name), ["create", "list", "delete", "preview"]);
+    assert.deepEqual(command.subcommands.map(subcommand => subcommand.name), ["create", "edit", "list", "delete", "preview"]);
     assert.equal(module.title, "CustomCommands");
     assert.match(run("create", { name: "start", body: "hello" }), /Active CustomCommands/);
     assert.deepEqual(state, { reads: 0, writes: 0 });
@@ -102,6 +124,62 @@ test("creates, lists, previews, copies and deletes templates with literal bounde
     noClipboard.run("create", { name: "a", body: "A" });
     assert.match(noClipboard.run("preview", { name: "a", copy: true }), /indisponible/);
     assert.equal(noClipboard.run("preview", { name: "a" }), "A");
+});
+
+test("edits and renames a native model without overwriting an existing name", () => {
+    const { run, state } = fixture();
+    run("create", { name: "greet", body: "Ancien" });
+    run("create", { name: "present", body: "À garder" });
+    assert.match(run("edit", { name: "greet", rename: "present" }), /existe déjà/);
+    assert.match(run("edit", { name: "greet", body: "{{non valide}}" }), /texte de modèle valide/);
+    assert.match(run("edit", { name: "greet", rename: "salut", body: "Bonjour {{nom}}." }), /modifié/);
+    assert.equal(state.writes, 3);
+    assert.match(run("preview", { name: "greet" }), /introuvable/);
+    assert.equal(run("preview", { name: "salut", values: "nom=Anne" }), "Bonjour Anne.");
+    assert.equal(run("preview", { name: "present" }), "À garder");
+});
+
+test("imports a Classic tagsList into the verified foreground account and can keep or replace collisions", async () => {
+    const f = fixture({ migration: true });
+    const tagsList = { greeting: { name: "greeting", message: "Classic" }, hi: { name: "hi", message: "Bonjour {{nom}} !" } };
+    assert.ok(f.command.subcommands.some(command => command.name === "importer"));
+    f.run("create", { name: "greeting", body: "Native" });
+    let pending = f.importFile({ CustomCommands: { tagsList } });
+    assert.equal(f.state.writes, 1);
+    assert.deepEqual(f.opened[0].sheet.options, ["Ajouter les nouveaux modèles", "Importer et remplacer les noms identiques", "Annuler"]);
+    assert.doesNotMatch(f.opened[0].sheet.text, /greeting|Bonjour/);
+    f.opened[0].approve(0);
+    assert.match(await pending, /1 modèle/);
+    assert.equal(f.run("preview", { name: "greeting" }), "Native");
+    assert.equal(f.run("preview", { name: "hi", values: "nom=Élodie" }, null), "Bonjour Élodie !");
+
+    pending = f.importFile({ MessageTags: { tagsList } });
+    f.opened[1].approve(0);
+    assert.match(await pending, /1 modèle/);
+    assert.equal(f.run("preview", { name: "greeting" }), "Classic");
+});
+
+test("Classic tag imports reject foreign accounts, concurrent edits and malformed files without overwriting storage", async () => {
+    const f = fixture({ migration: true });
+    const tagsList = { test: { name: "test", message: "Classic" } };
+    let pending = f.importFile({ CustomCommands: { tagsList } });
+    f.place.currentUserId = secondAccount;
+    f.switchAccount(secondAccount);
+    f.place.currentUserId = firstAccount;
+    f.switchAccount(firstAccount);
+    f.opened[0].approve(0);
+    assert.equal(await pending, undefined);
+    assert.deepEqual(f.state, { reads: 1, writes: 0 });
+
+    pending = f.importFile({ CustomCommands: { tagsList } });
+    f.run("create", { name: "native", body: "Native" });
+    f.opened[1].approve(0);
+    assert.match(await pending, /ont changé/);
+    assert.equal(f.state.writes, 1);
+    assert.equal(f.run("list"), "`native`");
+    assert.match(await f.importFile({ CustomCommands: { tagsList: { invalid: { name: "autre", message: "Invalid" } } } }), /Impossible/);
+    assert.equal(f.opened.length, 2);
+    assert.equal(f.state.writes, 1);
 });
 
 test("enforces storage and preview limits while preserving valid existing models", () => {

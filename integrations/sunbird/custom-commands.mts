@@ -3,30 +3,41 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { maxVencordExportBytes } from "./cloud-file-quickcss.mts";
+import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+
 type Options = Record<string, unknown>;
 interface CommandContext {
     currentUserId: string | null;
+    channelId?: string | null;
     subcommand?: string[];
     options?: Options;
     reply(text: string): string;
 }
 type CommandOption = { name: string; description: string; required?: boolean; } & (
-    { type: "text"; maxLength: number; } | { type: "boolean"; }
+    { type: "text"; maxLength: number; } | { type: "boolean"; } | { type: "attachment"; }
 );
 interface Host {
     settings: {
-        define(schema: { customCommandsEnabled: { type: "switch"; title: string; default: boolean; }; }): { readonly customCommandsEnabled: boolean; };
+        define(schema: { customCommandsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
+            { readonly customCommandsEnabled: boolean; };
     };
     commands?: {
         register(command: {
             name: string;
             description: string;
             subcommands: { name: string; description: string; options?: CommandOption[]; }[];
-            execute(args: string, context: CommandContext): void;
+            execute(args: string, context: CommandContext): void | Promise<void>;
         }): void;
     };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
-    ui?: { copy?(text: string): void; };
+    ui?: {
+        copy?(text: string): void;
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
+        showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+    };
     onAccountSwitch?(listener: (userId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
@@ -45,11 +56,6 @@ const maxDistinctPlaceholders = 12;
 const maxPreview = 2_000;
 const tagNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const parameterPattern = /^[a-z][a-z0-9_-]{0,31}$/;
-
-function isAccountId(value: unknown): value is string {
-    return typeof value === "string" && /^[1-9]\d{16,19}$/.test(value)
-        && (value.length < 20 || value <= "18446744073709551615");
-}
 
 function cleanName(value: unknown) {
     if (typeof value !== "string" || value.length > maxName) return;
@@ -90,6 +96,28 @@ function readTags(value: unknown): Tag[] {
         tags.push({ name, body });
     }
     return tags;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function readClassicTags(file: unknown) {
+    const data = record(file)?.data;
+    if (!(data instanceof Uint8Array) || !data.byteLength || data.byteLength > maxVencordExportBytes) throw new Error();
+    const value = record(JSON.parse(decodeSunbirdCloudText(data)));
+    const settings = value && Object.hasOwn(value, "settings") ? record(value.settings) : value;
+    const plugins = record(settings?.plugins);
+    const list = record(record(plugins?.CustomCommands)?.tagsList ?? record(plugins?.MessageTags)?.tagsList);
+    if (!list) throw new Error();
+    const entries = Object.entries(list);
+    if (entries.length > maxTags) throw new Error();
+    const tags = entries.map(([key, item]) => {
+        const tag = record(item);
+        if (!tag || key !== tag.name) throw new Error();
+        return { name: cleanName(tag.name), body: tag.message };
+    });
+    return readTags(tags);
 }
 
 function parseValues(raw: unknown) {
@@ -135,19 +163,74 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
     const { storage, commands } = host;
     if (typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof commands?.register !== "function") return;
     const tagStore = storage;
+    let pendingImport: object | undefined;
     const settings = host.settings.define({
         customCommandsEnabled: {
-            type: "switch", title: "Activer les modèles locaux de CustomCommands", default: preferences.enabled === true
+            type: "switch", title: "Activer les modèles locaux de CustomCommands", default: preferences.enabled === true,
+            onChange() { pendingImport = undefined; }
         }
     });
 
+    const ui = host.ui ?? {};
+    const showSheet = typeof ui.currentPlace === "function" && typeof host.onAccountSwitch === "function"
+        && typeof host.onUnload === "function" ? ui.showSheet?.bind(ui) : undefined;
     let active = true;
     let currentAccount: string | null | undefined;
-    host.onAccountSwitch?.(id => { currentAccount = isAccountId(id) ? id : null; });
-    host.onUnload?.(() => { active = false; });
+    host.onAccountSwitch?.(id => {
+        currentAccount = isSnowflake(id) ? id : null;
+        pendingImport = undefined;
+    });
+    host.onUnload?.(() => { active = false; pendingImport = undefined; });
+
+    function accountFor(context: CommandContext) {
+        const id = resolveSunbirdCommandAccount(ui, context);
+        if (id && (currentAccount === undefined || id === currentAccount)) return id;
+    }
+
+    async function importClassicTags(context: CommandContext, accountId: string) {
+        if (!showSheet) return;
+        if (pendingImport) { context.reply("Un import de modèles est déjà en cours."); return; }
+        const ticket = pendingImport = {};
+        const current = () => active && settings.customCommandsEnabled && pendingImport === ticket && accountFor(context) === accountId;
+        const key = storagePrefix + accountId;
+        try {
+            const supplied = readClassicTags(context.options?.fichier);
+            const existing = readTags(tagStore.get(key));
+            const existingByName = new Map(existing.map(tag => [tag.name, tag.body]));
+            const newTags = supplied.filter(tag => !existingByName.has(tag.name));
+            const changed = supplied.filter(tag => existingByName.has(tag.name) && existingByName.get(tag.name) !== tag.body);
+            if (!newTags.length && !changed.length) { context.reply("Aucun nouveau modèle à importer."); return; }
+            if (existing.length + newTags.length > maxTags) { context.reply("Cet import dépasserait la limite de 32 modèles."); return; }
+            const options: { label: string; replace: boolean; }[] = [];
+            if (newTags.length) options.push({ label: "Ajouter les nouveaux modèles", replace: false });
+            if (changed.length) options.push({ label: "Importer et remplacer les noms identiques", replace: true });
+            const selected = options[await showSheet({
+                title: "Importer les modèles Classic",
+                text: newTags.length + " nouveau(x) modèle(s) et " + changed.length + " modèle(s) à remplacer sur ce compte.",
+                options: [...options.map(option => option.label), "Annuler"]
+            })];
+            if (!selected || !current()) return;
+            if (JSON.stringify(readTags(tagStore.get(key))) !== JSON.stringify(existing)) {
+                context.reply("Les modèles de ce compte ont changé pendant l’aperçu. Relance l’import.");
+                return;
+            }
+            const result = new Map(existing.map(tag => [tag.name, tag]));
+            for (const tag of newTags) result.set(tag.name, tag);
+            if (selected.replace) for (const tag of changed) result.set(tag.name, tag);
+            tagStore.set(key, [...result.values()]);
+            context.reply((newTags.length + (selected.replace ? changed.length : 0)) + " modèle(s) importé(s).");
+        } catch {
+            if (current()) context.reply("Impossible d’importer cet export JSON Classic.");
+        } finally {
+            if (pendingImport === ticket) pendingImport = undefined;
+        }
+    }
 
     const supportsCopy = typeof host.ui?.copy === "function";
     const nameOption: CommandOption = { name: "name", description: "Nom du modèle", type: "text", required: true, maxLength: maxName };
+    const bodyOption: CommandOption = {
+        name: "body", description: "Texte avec {{nom}} ou {{nom=valeur par défaut}}", type: "text", maxLength: maxBody
+    };
     const copyOption: CommandOption = { name: "copy", description: "Copier le résultat dans le presse-papiers", type: "boolean" };
 
     commands.register({
@@ -156,13 +239,18 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         subcommands: [
             {
                 name: "create", description: "Créer un modèle",
-                options: [nameOption, {
-                    name: "body", description: "Texte avec {{nom}} ou {{nom=valeur par défaut}}",
-                    type: "text", required: true, maxLength: maxBody
-                }]
+                options: [nameOption, { ...bodyOption, required: true }]
+            },
+            {
+                name: "edit", description: "Modifier le nom ou le texte d’un modèle", options: [nameOption, {
+                    name: "rename", description: "Nouveau nom facultatif du modèle", type: "text", maxLength: maxName
+                }, bodyOption]
             },
             { name: "list", description: "Lister les modèles du compte" },
             { name: "delete", description: "Supprimer un modèle", options: [nameOption] },
+            ...(showSheet ? [{ name: "importer", description: "Importer les modèles depuis un export JSON Classic", options: [{
+                name: "fichier", description: "Export de réglages Midnightcord ou Vencord", type: "attachment" as const, required: true
+            }] }] : []),
             {
                 name: "preview", description: "Prévisualiser un modèle",
                 options: [nameOption, ...(supportsCopy ? [copyOption] : []), {
@@ -177,13 +265,15 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
                 context.reply("Active CustomCommands dans les réglages Midnightcord pour utiliser les modèles.");
                 return;
             }
-            const { currentUserId, subcommand, options } = context;
+            const { subcommand, options } = context;
             const action = subcommand?.length === 1 ? subcommand[0] : undefined;
-            if (action !== "create" && action !== "list" && action !== "delete" && action !== "preview") return;
-            if (!isAccountId(currentUserId) || (currentAccount !== undefined && currentUserId !== currentAccount)) {
+            if (action !== "create" && action !== "edit" && action !== "list" && action !== "delete" && action !== "preview" && action !== "importer") return;
+            const currentUserId = accountFor(context);
+            if (!currentUserId) {
                 context.reply("Le compte Discord actif n’a pas pu être identifié.");
                 return;
             }
+            if (action === "importer") return importClassicTags(context, currentUserId);
             const key = storagePrefix + currentUserId;
             let reply: string;
             try {
@@ -196,7 +286,7 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         }
     });
 
-    function run(action: "create" | "list" | "delete" | "preview", key: string, tags: Tag[], options: Options) {
+    function run(action: "create" | "edit" | "list" | "delete" | "preview", key: string, tags: Tag[], options: Options) {
         if (action === "list") {
             return tags.length ? tags.map(tag => `\`${tag.name}\``).sort().join("\n") : "Aucun modèle sur ce compte.";
         }
@@ -214,6 +304,15 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         }
 
         if (!existing) return `Le modèle \`${name}\` est introuvable.`;
+        if (action === "edit") {
+            const renamed = options.rename === undefined ? name : cleanName(options.rename);
+            const body = options.body === undefined ? existing.body : options.body;
+            if (!renamed || typeof body !== "string" || !parseTemplate(body)) return "Entre un nom ou un texte de modèle valide.";
+            if (renamed !== name && tags.some(tag => tag.name === renamed)) return `Le modèle \`${renamed}\` existe déjà.`;
+            if (renamed === name && body === existing.body) return "Aucune modification de ce modèle.";
+            tagStore.set(key, tags.map(tag => tag === existing ? { name: renamed, body } : tag));
+            return `Modèle \`${renamed}\` modifié.`;
+        }
         if (action === "delete") {
             tagStore.set(key, tags.filter(tag => tag !== existing));
             return `Modèle \`${name}\` supprimé.`;

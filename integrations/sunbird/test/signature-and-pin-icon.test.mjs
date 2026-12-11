@@ -89,3 +89,83 @@ test("Signature only appends configured text and keeps its pause tied to the act
     unload();
     assert.equal(tool.transform("bonjour", nextUser), "bonjour");
 });
+
+test("Signature restores Classic startup, icon and template preferences independently", () => {
+    const values = {};
+    const options = {};
+    const user = { currentUserId: "123456789012345678", channelId: "123456789012345679" };
+    const other = { ...user, currentUserId: "123456789012345680" };
+    let activeButton;
+    let command;
+    let switchAccount;
+    let unload;
+    let kind = 0;
+    const replies = [];
+    const tool = registerSignature({
+        settings: { define(schema) {
+            for (const [key, spec] of Object.entries(schema)) values[key] = spec.default;
+            Object.assign(options, schema);
+            return values;
+        } },
+        commands: { register(spec) { command = spec; } },
+        ui: { addComposerButton(spec) {
+            kind++;
+            activeButton = spec;
+            return Object.assign(() => { activeButton = undefined; }, { update(patch) { Object.assign(spec, patch); } });
+        } },
+        onAccountSwitch(handler) { switchAccount = handler; },
+        onUnload(handler) { unload = handler; }
+    }, { enabled: true, isEnabled: false, showIcon: false, name: "Signature Classic", textHeader: "" });
+    const change = (key, value) => { values[key] = value; options[key].onChange(); };
+    const run = (context, pause) => command.execute("", { ...context, options: { pause }, reply(value) { replies.push(value); } });
+    tool.refresh();
+    assert.equal(activeButton, undefined);
+    assert.equal(tool.transform("bonjour", user), "bonjour");
+    assert.equal(values.signatureActive, false);
+
+    run(user, false);
+    assert.equal(tool.transform("bonjour", user), "bonjour\nSignature Classic");
+    assert.equal(activeButton, undefined);
+    change("signatureShowIcon", true);
+    assert.equal(activeButton.label, "Mettre la signature en pause");
+    const stale = activeButton;
+    change("signatureShowIcon", false);
+    stale.onPress(user);
+    assert.equal(tool.transform("bonjour", user), "bonjour\nSignature Classic");
+    change("signatureShowIcon", true);
+    assert.equal(kind, 2);
+
+    switchAccount(other.currentUserId);
+    assert.equal(activeButton.label, "Reprendre la signature");
+    assert.equal(tool.transform("bonjour", other), "bonjour");
+    stale.onPress(other);
+    assert.equal(tool.transform("bonjour", other), "bonjour");
+    activeButton.onPress(other);
+    assert.equal(tool.transform("bonjour", other), "bonjour\nSignature Classic");
+    assert.equal(tool.transform("bonjour", { ...other, channelId: `${user.channelId}\n` }), "bonjour");
+    change("signatureActive", true);
+    run(other, true);
+    assert.equal(tool.transform("bonjour", other), "bonjour");
+    switchAccount(user.currentUserId);
+    assert.equal(tool.transform("bonjour", user), "bonjour\nSignature Classic");
+    assert.deepEqual(replies, ["Signature active.", "Signature en pause."]);
+    unload();
+    assert.equal(activeButton, undefined);
+});
+
+test("Signature keeps the existing native fallbacks for absent or overlong Classic templates", () => {
+    const user = { currentUserId: "123456789012345678", channelId: "123456789012345679" };
+    const values = {};
+    const tool = registerSignature({
+        settings: { define(schema) {
+            for (const [key, spec] of Object.entries(schema)) values[key] = spec.default;
+            return values;
+        } },
+        ui: { addComposerButton: () => () => {} }
+    }, { enabled: true, name: "x".repeat(257), textHeader: "x".repeat(33) });
+    assert.equal(values.signatureName, "");
+    assert.equal(values.signatureHeader, ">");
+    assert.equal(tool.transform("bonjour", user), "bonjour");
+    values.signatureName = "Titre local";
+    assert.equal(tool.transform("bonjour", user), "bonjour\n> Titre local");
+});

@@ -3,17 +3,32 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
+
 interface ComposerContext { currentUserId?: string | null; channelId?: string | null; }
 interface ButtonRemover { (): void; update?(options: { label?: string; tint?: number | null; }): void; }
+interface Switch { type: "switch"; title: string; default: boolean; onChange(): void; }
+interface Defaults { enabled?: boolean; showIcon?: boolean; isEnabled?: boolean; name?: string; textHeader?: string; }
 interface Host {
     settings: {
         define(schema: {
-            signatureEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+            signatureEnabled: Switch;
+            signatureShowIcon: Switch;
+            signatureActive: Switch;
             signatureName: { type: "text"; title: string; default: string; };
             signatureHeader: { type: "text"; title: string; default: string; };
-        }): { readonly signatureEnabled: boolean; readonly signatureName: string; readonly signatureHeader: string; };
+        }): {
+            readonly signatureEnabled: boolean;
+            readonly signatureShowIcon: boolean;
+            readonly signatureActive: boolean;
+            readonly signatureName: string;
+            readonly signatureHeader: string;
+        };
     };
     ui: {
+        currentPlace?(): ComposerContext;
         addComposerButton(options: { label: string; icon: string; onPress(context: ComposerContext): void; }): ButtonRemover;
     };
     commands?: {
@@ -33,58 +48,79 @@ const runningLabel = "Mettre la signature en pause";
 const pausedLabel = "Reprendre la signature";
 const standardMessageLength = 2000;
 
-function account(context?: ComposerContext | null) {
-    const { currentUserId, channelId } = context ?? {};
-    if (currentUserId && channelId && /^[1-9]\d{16,19}$/.test(currentUserId) && /^[1-9]\d{16,19}$/.test(channelId)) {
-        return currentUserId;
-    }
-}
-
-export function registerSignature(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerSignature(host: Host, defaults: Defaults = {}) {
     let active = true;
     let activeAccount: string | undefined;
-    let pausedFor: string | undefined;
+    let session: { account: string; paused: boolean; } | undefined;
     let button: ButtonRemover | undefined;
     const settings = host.settings.define({
         signatureEnabled: { type: "switch", title: "Ajouter une signature aux messages envoyés", default: defaults.enabled === true, onChange: refresh },
-        signatureName: { type: "text", title: "Texte de la signature", default: "" },
-        signatureHeader: { type: "text", title: "Préfixe de la signature", default: ">" }
+        signatureShowIcon: { type: "switch", title: "Afficher le bouton dans le composeur", default: defaults.showIcon !== false, onChange: refresh },
+        signatureActive: { type: "switch", title: "Activer la signature au démarrage", default: defaults.isEnabled !== false,
+            onChange() { session = undefined; refresh(); } },
+        signatureName: { type: "text", title: "Texte de la signature", default: isSignatureName(defaults.name) ? defaults.name : "" },
+        signatureHeader: { type: "text", title: "Préfixe de la signature", default: isSignatureHeader(defaults.textHeader) ? defaults.textHeader : ">" }
     });
 
+    function paused(userId?: string) {
+        return session && (userId === undefined || session.account === userId) ? session.paused : settings.signatureActive === false;
+    }
+
+    function redrawButton() {
+        const resting = paused(activeAccount);
+        button?.update?.({ label: resting ? pausedLabel : runningLabel, tint: resting ? 0xfff0a933 : null });
+    }
+
     function pause(userId: string, paused: boolean) {
-        pausedFor = paused ? userId : undefined;
-        button?.update?.({ label: paused ? pausedLabel : runningLabel, tint: paused ? 0xfff0a933 : null });
+        session = { account: userId, paused };
+        redrawButton();
     }
 
     function currentAccount(context?: ComposerContext | null) {
-        const userId = account(context);
+        if (!context || !isSnowflake(context.channelId)) return;
+        const userId = resolveSunbirdCommandAccount(host.ui, context);
         if (userId && active && (activeAccount === undefined || activeAccount === userId)) return userId;
     }
 
     function refresh() {
         if (!active) return;
-        if (settings.signatureEnabled && !button) {
-            button = host.ui.addComposerButton({
-                label: runningLabel,
+        if (!settings.signatureEnabled) session = undefined;
+        if (!settings.signatureEnabled || settings.signatureShowIcon === false) {
+            removeButton();
+            return;
+        }
+        if (!button) {
+            const mounted = host.ui.addComposerButton({
+                label: paused(activeAccount) ? pausedLabel : runningLabel,
                 icon: signatureIcon,
                 onPress(context) {
                     const userId = currentAccount(context);
-                    if (settings.signatureEnabled && userId) pause(userId, pausedFor !== userId);
+                    if (button === mounted && settings.signatureEnabled && settings.signatureShowIcon !== false && userId) {
+                        pause(userId, !paused(userId));
+                    }
                 }
             });
+            button = mounted;
         }
-        if (!settings.signatureEnabled) {
-            pausedFor = undefined;
-            button?.();
-            button = undefined;
-        }
+        redrawButton();
+    }
+
+    function removeButton() {
+        const previous = button;
+        button = undefined;
+        previous?.();
     }
 
     host.onAccountSwitch?.(id => {
         activeAccount = id;
-        if (pausedFor) pause(pausedFor, false);
+        session = undefined;
+        redrawButton();
     });
-    host.onUnload?.(() => { active = false; pausedFor = undefined; });
+    host.onUnload?.(() => {
+        active = false;
+        session = undefined;
+        removeButton();
+    });
     host.commands?.register?.({
         name: "midnightcord-signature",
         description: "Mettre en pause ou reprendre ta signature pour cette session",
@@ -97,8 +133,8 @@ export function registerSignature(host: Host, defaults: { enabled?: boolean; } =
                 return;
             }
             const value = context.options?.pause;
-            pause(userId, typeof value === "boolean" ? value : pausedFor !== userId);
-            context.reply(pausedFor ? "Signature en pause." : "Signature active.");
+            pause(userId, typeof value === "boolean" ? value : !paused(userId));
+            context.reply(paused(userId) ? "Signature en pause." : "Signature active.");
         }
     });
 
@@ -107,10 +143,10 @@ export function registerSignature(host: Host, defaults: { enabled?: boolean; } =
         refresh,
         transform(text: string, context?: ComposerContext | null) {
             const userId = currentAccount(context);
-            if (!settings.signatureEnabled || !userId || pausedFor === userId || !text.trim()) return text;
+            if (!settings.signatureEnabled || !userId || paused(userId) || !text.trim()) return text;
             const name = settings.signatureName;
             const header = settings.signatureHeader;
-            if (typeof name !== "string" || !name.trim() || name.length > 256 || typeof header !== "string" || header.length > 32) return text;
+            if (!isSignatureName(name) || !name.trim() || !isSignatureHeader(header)) return text;
             const suffix = "\n" + (header ? header + " " : "") + name;
             if (text.endsWith(suffix) || text.length + suffix.length > standardMessageLength) return text;
             return text + suffix;

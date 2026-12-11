@@ -3,6 +3,7 @@
 import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeFilenameStem } from "./anonymise-file-names-options.mjs";
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
+import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 export const maxPortableSettingsBytes = 16_384;
@@ -257,6 +258,10 @@ export const portableSettingFields = [
     { plugin: "AnonymiseFileNames", option: "spoilerMessages", key: "anonymiseFileNamesSpoilerMessages" },
     { plugin: "MidnightcordAI", option: "temperature", key: "midnightcordAITemperature",
         validateNumber: value => [0, 0.2, 0.5, 0.7, 1].includes(value), nativeNumericSelect: true },
+    { plugin: "Signature", option: "isEnabled", key: "signatureActive" },
+    { plugin: "Signature", option: "showIcon", key: "signatureShowIcon" },
+    { plugin: "Signature", option: "name", key: "signatureName", validateText: isSignatureName },
+    { plugin: "Signature", option: "textHeader", key: "signatureHeader", validateText: isSignatureHeader },
     { plugin: "Timezones", option: "showOwnTimezone", key: "timezonesShowOwnTimezone" },
     { plugin: "Timezones", option: "twentyFourHourFormat", key: "timezonesTwentyFourHourFormat" },
     { plugin: "Timezones", option: "showTimezoneInfo", key: "timezonesShowTimezoneInfo" },

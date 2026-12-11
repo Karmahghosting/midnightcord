@@ -277,7 +277,9 @@ test("the full current portable schema fits the bounded companion envelope", () 
     };
     for (const field of portableSettingFields) {
         let value = false;
-        if (field.validateText) value = longestText[field.plugin];
+        if (field.key === "signatureName") value = "時".repeat(256);
+        else if (field.key === "signatureHeader") value = "時".repeat(32);
+        else if (field.validateText) value = longestText[field.plugin];
         else if (field.key === "anonymiseFileNamesMethod") value = 3;
         else if (field.key === "anonymiseFileNamesRandomisedLength") value = 32;
         else if (field.key === "midnightcordAITemperature") value = 0.7;
@@ -294,6 +296,15 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const revision = '"9007199254740991-' + "A".repeat(43) + '"';
     const envelope = JSON.stringify({ schema: 1, write: true, revision, plugins });
     assert.ok(Buffer.byteLength(envelope) <= maxPortableSettingsBytes, `companion envelope is ${Buffer.byteLength(envelope)} bytes`);
+});
+
+test("the Signature settings retain Classic text, prefix and separate startup and icon switches", () => {
+    const source = { Signature: { name: "Équipe Phoenix", textHeader: "", isEnabled: false, showIcon: true, contextMenu: true } };
+    const settings = { Signature: { name: "Équipe Phoenix", textHeader: "", isEnabled: false, showIcon: true } };
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: source }, { preserveMissing: true }), settings);
+    const previous = { Signature: { contextMenu: false } };
+    assert.equal(mergeSunbirdPreferences(previous, settings), 4);
+    assert.deepEqual(previous, { Signature: { ...settings.Signature, contextMenu: false } });
 });
 
 test("restores and exports the supported author-name switches without overwriting other Classic settings", async () => {
