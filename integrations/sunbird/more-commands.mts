@@ -227,6 +227,11 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
                 const input = text(options.text);
                 return input ? Array.from(input, (letter, index) => index % 2 ? letter.toUpperCase() : letter.toLowerCase()).join("") : "Entre un texte à convertir.";
             }
+        },
+        {
+            name: "echo", description: "Afficher un texte uniquement pour toi",
+            options: [textOption("message", "Texte à afficher")],
+            run: options => text(options.message) ?? "Entre un texte à afficher."
         }
     ];
 

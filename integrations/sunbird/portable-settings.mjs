@@ -160,6 +160,8 @@ export const portableSettingFields = [
     { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },
     { plugin: "Abbreviation", option: "caseSensitive", key: "abbreviationCaseSensitive" },
     { plugin: "MessageColors", option: "enableShortHexCodes", key: "messageColorsEnableShortHexCodes" },
+    { plugin: "ShowMeYourName", option: "discriminators", key: "showMeYourNameDiscriminators" },
+    { plugin: "ShowMeYourName", option: "removeDuplicates", key: "showMeYourNameRemoveDuplicates" },
     { plugin: "MarkdownTables", option: "hideToggle", key: "markdownTablesHideToggle" },
     { plugin: "Declutter", option: "removeGiftButton", key: "declutterRemoveGiftButton" },
     { plugin: "Declutter", option: "removeShopAboveDms", key: "declutterRemoveShopAboveDms", legacyOption: "removeShopAboveDM" },

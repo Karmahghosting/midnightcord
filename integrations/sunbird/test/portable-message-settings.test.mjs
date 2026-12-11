@@ -9,6 +9,7 @@ import { registerPolishWording } from "../polish-wording.mts";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
 import preferencesModule from "../preferences.ts";
 import { registerSendTimestamps } from "../send-timestamps.mts";
+import { registerShowMeYourName } from "../show-me-your-name.mts";
 import { registerToneIndicators } from "../tone-indicators.mts";
 import { registerWriteUpperCase } from "../write-upper-case.mts";
 
@@ -44,6 +45,7 @@ function fixture(preferences = {}) {
         },
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
+            addMessageAction() { },
             addMessageAccessory(options) { accessory = options; return { update() { } }; },
             copy(text) { copies.push(text); },
             showSheet(sheet) {
@@ -65,6 +67,7 @@ function fixture(preferences = {}) {
     const upperCase = preferences.WriteUpperCase && registerWriteUpperCase(host, preferences.WriteUpperCase);
     const timestamps = registerSendTimestamps(host, preferences.SendTimestamps, () => local);
     const polish = registerPolishWording(host, preferences.PolishWording);
+    if (preferences.ShowMeYourName) registerShowMeYourName(host, preferences.ShowMeYourName);
     const cloud = registerCloudSettingsImport(host, definitions, settings);
     return {
         previews,
@@ -222,4 +225,24 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const revision = '"9007199254740991-' + "A".repeat(43) + '"';
     const envelope = JSON.stringify({ schema: 1, write: true, revision, plugins });
     assert.ok(Buffer.byteLength(envelope) <= maxPortableSettingsBytes, `companion envelope is ${Buffer.byteLength(envelope)} bytes`);
+});
+
+test("restores and exports the supported author-name switches without overwriting other Classic settings", async () => {
+    const classic = { ShowMeYourName: { enabled: true, discriminators: false, messages: true } };
+    const preferences = readSunbirdPreferencesFromObject({ plugins: classic }, { preserveMissing: true });
+    assert.deepEqual(preferences, { ShowMeYourName: { enabled: true, discriminators: false } });
+    const tool = fixture(preferences);
+    assert.deepEqual(tool.copy().ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: true });
+
+    const patch = readSunbirdPreferencesFromObject({
+        plugins: { ShowMeYourName: { discriminators: "true", removeDuplicates: false } }
+    }, { preserveMissing: true });
+    assert.deepEqual(patch, { ShowMeYourName: { removeDuplicates: false } });
+    const pending = tool.restore(patch);
+    assert.equal(tool.previews.length, 1);
+    tool.previews[0].confirm(0);
+    await pending;
+    assert.deepEqual(tool.copy().ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: false });
+    assert.equal(mergeSunbirdPreferences(classic, patch), 1);
+    assert.deepEqual(classic.ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: false, messages: true });
 });

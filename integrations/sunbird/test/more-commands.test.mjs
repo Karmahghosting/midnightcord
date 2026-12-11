@@ -43,7 +43,7 @@ test("registers exactly the supported local subcommands, with live opt-in", () =
     assert.equal(command.name, "midnightcord-outils");
     assert.equal(module.title, "MoreCommands");
     assert.deepEqual(command.subcommands.map(({ name }) => name), [
-        "choose", "rolldice", "flipcoin", "ask", "gettime", "randomnumber", "wordcount", "transform", "morse", "mock"
+        "choose", "rolldice", "flipcoin", "ask", "gettime", "randomnumber", "wordcount", "transform", "morse", "mock", "echo"
     ]);
     for (const { options = [] } of command.subcommands) {
         const firstOptional = options.findIndex(option => option.required !== true);
@@ -100,4 +100,15 @@ test("rejects unknown transformations and excessive input or output instead of c
     assert.match(run("transform", { mode: "same", text: "💡".repeat(500), repeat: 3 }), /dépasse 2 000 caractères/);
     assert.match(run("morse", { text: "0".repeat(1_000) }), /dépasse 2 000 caractères/);
     assert.match(run("mock", { text: "💡".repeat(501) }), /Entre un texte/);
+});
+
+test("echo replies locally with the exact bounded input", () => {
+    const { run } = fixture();
+    const input = "  Bonjour   à tous !\nÉcho 💡  ";
+    const maximum = "💡".repeat(500);
+    assert.equal(run("echo", { message: input }), input);
+    assert.equal(run("echo", { message: maximum }), maximum);
+    for (const message of [undefined, 1, " \n ", maximum + "!"]) {
+        assert.equal(run("echo", { message }), "Entre un texte à afficher.");
+    }
 });

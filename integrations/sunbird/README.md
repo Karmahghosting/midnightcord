@@ -21,7 +21,7 @@ Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird �
 - **ClearURLs** retire les paramètres de suivi courants avant l’envoi à partir d’une liste locale. Les blocs de code et les liens authentifiés restent intacts.
 - **ToneIndicators** explique les marqueurs comme `/srs` et `/j` sous le message, avec un préfixe et des définitions personnalisables.
 - **ViewIcons** ouvre ou copie l’avatar global de l’auteur depuis le menu de son message. Une option ajoute les actions Copier et Enregistrer à la visionneuse native d’avatars si Sunbird la prend en charge. Les bannières et les avatars propres au serveur demandent d’autres données du client.
-- **MoreCommands** fournit dix outils locaux sous `/midnightcord-outils`, dont le tirage au sort, le comptage de mots et le morse. `/midnightcord-compte-a-rebours` compte de 1 à 10 secondes. Leurs résultats s’affichent uniquement pour toi.
+- **MoreCommands** fournit onze outils locaux sous `/midnightcord-outils`, dont le tirage au sort, le comptage de mots, le morse et `echo` pour afficher un texte. `/midnightcord-compte-a-rebours` compte de 1 à 10 secondes. Leurs résultats s’affichent uniquement pour toi.
 - **FontLoader** utilise les polices installées pour le texte de Discord et les blocs de code lorsque Sunbird prend en charge les polices natives.
 - **TextReplace** accepte le tableau JSON `stringRules` pour remplacer du texte à l’envoi. Les règles littérales gardent leur ordre et s’appliquent en dehors du code et des liens.
 - **Signature** ajoute le texte défini dans les réglages aux nouveaux messages. Le bouton du composeur ou `/midnightcord-signature` met la signature en pause pour la session.
@@ -44,7 +44,7 @@ Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird �
 - **RealtimeTimestamps** affiche l’heure précise à côté de l’horodatage Discord avec les quatre formats d’origine, dont ceux avec millisecondes.
 - **CustomTimestamps** ajoute dans l’en-tête du message une date au format choisi. Les modes calendrier et relatif sont aussi disponibles.
 - **ShowBadgesInChat** affiche les libellés des badges de profil Discord publics fournis par le cache de Sunbird dans l’en-tête du message.
-- **ShowMeYourName** affiche les noms de l’auteur depuis le menu du message, uniquement sur demande.
+- **ShowMeYourName** affiche les noms de l’auteur depuis le menu du message, uniquement sur demande. Les préférences du suffixe des bots et du masquage des doublons sont incluses dans les réglages portables.
 - **MessageColors** affiche sous le message un aperçu de sa première couleur visible en HEX, RGB, RGBA ou HSL.
 - **MarkdownTables** ouvre un tableau aligné depuis le menu du message, avec une option pour consulter le Markdown brut.
 - **ShikiCodeblocks** ouvre les blocs de code complets depuis le menu du message dans le lecteur coloré de Sunbird et copie leur source sur demande.
