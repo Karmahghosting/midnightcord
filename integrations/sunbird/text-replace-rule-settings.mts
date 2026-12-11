@@ -13,6 +13,14 @@ export const textReplaceFormats = {
 
 export type TextRuleList = keyof typeof textReplaceFormats;
 
+export const textRuleFields = (Object.keys(textReplaceFormats) as TextRuleList[]).map(option => ({
+    plugin: "TextReplace",
+    option,
+    key: textReplaceFormats[option].setting,
+    textRules: option,
+    label: textReplaceFormats[option].label
+} as const));
+
 type Rule = Record<"find" | "replace" | "onlyIfIncludes", string> & {
     scope: "myMessages" | "othersMessages" | "allMessages";
     name?: string;
@@ -53,10 +61,9 @@ export function readTextReplaceFileSettings(input: unknown) {
     const settings = data && Object.hasOwn(data, "settings") ? record(data.settings) : data;
     const plugin = record(record(settings?.plugins)?.TextReplace);
     const result = [];
-    for (const kind of Object.keys(textReplaceFormats) as TextRuleList[]) {
-        if (!plugin || !Object.hasOwn(plugin, kind)) continue;
-        const format = textReplaceFormats[kind];
-        result.push({ kind, setting: format.setting, label: format.label, incoming: normalizeRules(plugin[kind], kind) });
+    for (const { option, key, label } of textRuleFields) {
+        if (!plugin || !Object.hasOwn(plugin, option)) continue;
+        result.push({ kind: option, setting: key, label, incoming: normalizeRules(plugin[option], option) });
     }
     return result;
 }

@@ -15,7 +15,7 @@ import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-pr
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
-import { readNativeTextReplaceRules, readTextReplaceFileSettings, textReplaceFormats, type TextRuleList } from "./text-replace-rule-settings.mts";
+import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
 import { sharedSettingTitles } from "./wasm-settings-providers.mjs";
@@ -24,7 +24,8 @@ import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-se
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
-type SettingField = typeof portableSettingFields[number];
+const directSettingFields = [...portableSettingFields, ...textRuleFields];
+type SettingField = typeof directSettingFields[number];
 type SettingDefinition = {
     title: string;
     default?: Value;
@@ -32,7 +33,7 @@ type SettingDefinition = {
     onChange?(value: Value): void;
 };
 type ReadOnlySettings = Partial<Record<string, { title: string; default?: Value; read(): Value | undefined; }>>;
-type SettingChange = { key: string; value: Value; previous: Value; definition: SettingDefinition; preview?: string; };
+type SettingChange = { key: string; value: Value; previous: Value; definition: SettingDefinition; preview?: string; comparable?: Value; };
 interface CommandContext {
     currentUserId: string | null;
     channelId?: string | null;
@@ -78,6 +79,7 @@ function choice(value: Value, definition: SettingDefinition) {
 
 function preferenceValue(preferences: Preferences, field: SettingField) {
     const stored = readPortableSetting(preferences[field.plugin], field);
+    if ("textRules" in field) return readNativeTextReplaceRules(stored, field.textRules)?.serialized;
     if (!isPortableSettingValue(field, stored)) return;
     if (field.nativeBoolean && typeof stored === "boolean") return stored ? field.nativeBoolean.on : field.nativeBoolean.off;
     if (field.nativeNumericSelect && typeof stored === "number") return String(stored);
@@ -85,6 +87,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
 }
 
 function backupValue(field: SettingField, native: unknown): Value | undefined {
+    if ("textRules" in field) return readNativeTextReplaceRules(native, field.textRules)?.serialized;
     if (field.nativeBoolean) {
         if (native === field.nativeBoolean.on) return true;
         if (native === field.nativeBoolean.off) return false;
@@ -121,7 +124,10 @@ export function registerCloudSettingsImport(
     }
 
     function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = [],
-        textRules: ReturnType<typeof readTextReplaceFileSettings> = []) {
+        textRules = textRuleFields.flatMap(({ option, key, label }) => {
+            const value = preferences.TextReplace?.[option];
+            return value === undefined ? [] : [{ kind: option, setting: key, label, incoming: readNativeTextReplaceRules(value, option) }];
+        })) {
         const changes: SettingChange[] = [];
         const unavailable = [];
         for (const field of portableSettingFields) {
@@ -157,7 +163,10 @@ export function registerCloudSettingsImport(
             if (existing?.serialized === incoming.serialized) continue;
             const size = incoming.rows.length;
             const before = existing ? String(existing.rows.length) : "Liste locale invalide";
-            changes.push({ key, value: incoming.serialized, previous, definition, preview: label + " · " + before + " → " + size + " règle(s)" });
+            changes.push({
+                key, value: incoming.serialized, previous, comparable: existing?.serialized, definition,
+                preview: label + " · " + before + " → " + size + " règle(s)"
+            });
         }
         return { changes, unavailable };
     }
@@ -211,21 +220,21 @@ export function registerCloudSettingsImport(
         } else if (!property?.set) return;
         const local = outgoingOnly ? readLocalSetting(key) : settings[key];
         const stored = backupValue(field, local);
-        if (local !== undefined && stored !== undefined) return { local, stored };
+        if (local !== undefined && stored !== undefined) return { local: "textRules" in field ? stored : local, stored };
     }
 
-    function capture(uploadOnly = false) {
+    function capture(uploadOnly = false, fields: readonly SettingField[] = directSettingFields) {
         const baseline = new Map<string, Value>();
-        for (const field of portableSettingFields) {
+        for (const field of fields) {
             const value = readSyncSetting(field, uploadOnly);
             if (value) baseline.set(field.key, value.local);
         }
-        return { baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>(), wasmConsents: new Map<string, object>() };
+        return { fields, baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>(), wasmConsents: new Map<string, object>() };
     }
 
     function prepareInitialSettings() {
         const available: { field: SettingField; definition: SettingDefinition; local: Value; value: Value; }[] = [];
-        for (const field of portableSettingFields) {
+        for (const field of directSettingFields) {
             const definition = definitions[field.key] ?? readOnlySettings[field.key];
             const local = readLocalSetting(field.key);
             const value = backupValue(field, local);
@@ -240,24 +249,28 @@ export function registerCloudSettingsImport(
             }
             return {
                 preferences,
-                preview: selected.map(({ field, definition, local }) =>
-                    field.plugin + " · " + definition.title + " · " + choice(local, definition)).join("\n"),
+                preview: selected.map(({ field, definition, local }) => {
+                    const value = "textRules" in field ? (readNativeTextReplaceRules(local, field.textRules)?.rows.length ?? 0) + " règle(s)"
+                        : choice(local, definition);
+                    return field.plugin + " · " + definition.title + " · " + value;
+                }).join("\n"),
                 isUnchanged: () => selected.every(({ field, local }) => readLocalSetting(field.key) === local)
             };
         }
 
         return {
-            modified: prepare(available.filter(({ definition, local }) => definition.default !== undefined && local !== definition.default)),
+            modified: prepare(available.filter(({ field, definition, local, value }) => definition.default !== undefined
+                && ("textRules" in field ? value !== backupValue(field, definition.default) : local !== definition.default))),
             all: prepare(available)
         };
     }
 
-    function maySendWasmSettings(sent: ReadonlyMap<string, Value>) {
+    function maySendSettings(sent: ReadonlyMap<string, Value>) {
         return () => {
             for (const [key, value] of sent) {
                 if (sharedSettingTitles.has(key) && readOnlySettings[key]?.read() !== value) return false;
             }
-            return true;
+            return textRuleFields.every(field => !sent.has(field.key) || backupValue(field, readLocalSetting(field.key)) === sent.get(field.key));
         };
     }
 
@@ -271,15 +284,16 @@ export function registerCloudSettingsImport(
 
     function reconcileRemembered(
         preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem,
-        applyIncoming: boolean, queueWasm?: (change: PendingWasmSetting) => void
+        applyIncoming: boolean, queueWasm: ((change: PendingWasmSetting) => void) | undefined, unsupportedSettings: readonly string[]
     ) {
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
         const received = new Set<string>();
         let changedBeforeVerification = false;
         let newConflict = false;
-        for (const field of portableSettingFields) {
+        for (const field of state.fields) {
             const { plugin, key } = field;
+            if (unsupportedSettings.includes(key)) continue;
             const value = readSyncSetting(field, !applyIncoming);
             if (!value) {
                 state.baseline.delete(key);
@@ -330,7 +344,7 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
-            canSend: maySendWasmSettings(sent),
+            canSend: maySendSettings(sent),
             acknowledge() {
                 for (const [key, value] of sent) progress.record(key, value);
             }
@@ -338,7 +352,7 @@ export function registerCloudSettingsImport(
     }
 
     function recordSettingsUpload(preferences: Preferences, progress: SunbirdUploadProgress, initial?: ReturnType<typeof capture>, historical = false) {
-        for (const field of portableSettingFields) {
+        for (const field of directSettingFields) {
             const remote = preferenceValue(preferences, field);
             const local = initial ? initial.baseline.get(field.key) : remote;
             if (local !== undefined) {
@@ -352,17 +366,19 @@ export function registerCloudSettingsImport(
 
     function reconcile(
         preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean,
-        applyIncoming = true, checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void
+        applyIncoming = true, checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void,
+        unsupportedSettings: readonly string[] = []
     ) {
-        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming, queueWasm);
+        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming, queueWasm, unsupportedSettings);
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
         let newConflict = false;
         let changedBeforeVerification = false;
-        for (const field of portableSettingFields) {
+        for (const field of state.fields) {
             const { plugin, key } = field;
+            if (unsupportedSettings.includes(key)) continue;
             const remote = preferenceValue(preferences, field);
             if (remote !== undefined) incoming.set(key, remote);
             const shared = sharedSettingTitles.has(key);
@@ -414,7 +430,7 @@ export function registerCloudSettingsImport(
         let needsRestart = false;
         if (applyIncoming) {
             const { changes } = plan(preferences);
-            const eligible = changes.filter(({ key, previous }) => baseline.get(key) === previous && !conflicts.has(key));
+            const eligible = changes.filter(({ key, previous, comparable }) => baseline.get(key) === (comparable ?? previous) && !conflicts.has(key));
             const result = apply(eligible);
             if (!result.applied) throw new Error("Impossible d’appliquer les réglages Cloud.");
             needsRestart = result.needsRestart;
@@ -427,7 +443,7 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
-            canSend: maySendWasmSettings(sent),
+            canSend: maySendSettings(sent),
             acknowledge() {
                 for (const [key, value] of sent) {
                     baseline.set(key, value);
@@ -449,7 +465,8 @@ export function registerCloudSettingsImport(
     let direct: ReturnType<typeof registerSunbirdCloudDirect> | undefined;
     let firstRun: ReturnType<typeof registerSunbirdCloudFirstRun>;
     const sync = cloudHost
-        ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, capture, reconcile, () => !direct?.isActive() && !pending)
+        ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, () => capture(false, portableSettingFields), reconcile,
+            () => !direct?.isActive() && !pending)
         : undefined;
     if (cloudHost) {
         const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
@@ -621,9 +638,9 @@ export function registerCloudSettingsImport(
                         }
                     }
                     const textReplace: Record<string, unknown> = { ...plugins.TextReplace };
-                    for (const kind of Object.keys(textReplaceFormats) as TextRuleList[]) {
-                        const rules = readNativeTextReplaceRules(readLocalSetting(textReplaceFormats[kind].setting), kind);
-                        if (rules) textReplace[kind] = rules.rows;
+                    for (const { option, key } of textRuleFields) {
+                        const rules = readNativeTextReplaceRules(readLocalSetting(key), option);
+                        if (rules) textReplace[option] = rules.rows;
                     }
                     const exported = Object.keys(textReplace).length ? { ...plugins, TextReplace: textReplace } : plugins;
                     host.ui.copy(JSON.stringify({ plugins: exported }, null, 2));

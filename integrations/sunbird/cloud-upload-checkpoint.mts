@@ -6,6 +6,7 @@
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
 import { isCloudAccountId, isProtectedCloudKey } from "./cloud-remembered.mjs";
 import { portableSettingFields } from "./portable-settings.mjs";
+import { textRuleFields } from "./text-replace-rule-settings.mts";
 
 type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
 
@@ -33,7 +34,7 @@ export interface UploadCheckpointSnapshot {
 const version = 1;
 const maxCheckpointLength = 32 * 1024;
 const maxValueLength = 256 * 1024;
-const settingsKeys = new Set(portableSettingFields.map(({ key }) => key));
+const settingsKeys = new Set([...portableSettingFields, ...textRuleFields].map(({ key }) => key));
 const quickCssKeys = new Set(["quickCss"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

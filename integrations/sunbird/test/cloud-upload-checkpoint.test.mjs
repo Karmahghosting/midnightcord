@@ -66,6 +66,17 @@ test("signs a canonical receipt with the exact field and persisted profile bindi
     assert.throws(() => codec.encode(initial), /fermée/);
 });
 
+test("direct TextReplace checkpoints retain fingerprints instead of local or remote rule content", t => {
+    const { codec } = fixture(t);
+    const key = "textReplaceRegexRules";
+    const local = JSON.stringify([{ find: "/^marque locale$/", replace: "texte de la règle locale" }]);
+    const remote = JSON.stringify([{ find: "ancienne sauvegarde", replace: "texte de Classic" }]);
+    const fields = { [key]: { local: codec.fingerprint(key, local), remote: codec.fingerprint(key, remote) } };
+    const encoded = codec.encode({ etag, fields });
+    assert.doesNotMatch(encoded, /marque locale|sauvegarde|texte de Classic/);
+    assert.deepEqual(codec.decode(encoded), { etag, fields });
+});
+
 test("separates value types, field names, modes, accounts, profile replacements and Cloud items", t => {
     const { codec, crypto } = fixture(t);
     const original = snapshot(codec);

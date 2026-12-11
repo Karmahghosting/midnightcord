@@ -102,7 +102,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     capture: (uploadOnly?: boolean) => Baseline,
     reconcileSettings: (
         preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean,
-        checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void
+        checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void, unsupportedSettings?: readonly string[]
     ) => PendingWrite | undefined,
     recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void
 ) {
@@ -408,7 +408,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
         const wasmChanges: PendingWasmSetting[] = [];
         const queueWasm = host.automaticWasmSettings?.anyReady() && isWasmSyncActive(current) ? (change: PendingWasmSetting) => wasmChanges.push(change) : undefined;
-        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint, queueWasm);
+        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly,
+            checkpoint, queueWasm, snapshot.unsupportedSettings);
         current.settingsSnapshot = snapshot;
         if (wasmChanges.length) {
             await applyWasmSettings(current, entry, wasmChanges);

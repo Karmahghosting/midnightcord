@@ -11,15 +11,18 @@ import { createSunbirdCloudJsonClient, maxSunbirdCloudQuickCssBytes, SunbirdClou
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
+import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
 
 // The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
 const migrationCommonJs: Pick<typeof migrationEngine, "MAX_THEMES" | "parseBackupObject" | "safeThemeName"> | undefined =
     Reflect.get(migrationEngine, "default");
 const preferencesCommonJs: Pick<typeof preferencesModule,
-    "includesSunbirdPreferences" | "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"> | undefined =
+    "includesSunbirdPreferences" | "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"
+    | "readSunbirdDirectPreferences" | "mergeSunbirdDirectPreferences"> | undefined =
     Reflect.get(preferencesModule, "default");
 const { MAX_THEMES, parseBackupObject, safeThemeName } = migrationCommonJs ?? migrationEngine;
-const { includesSunbirdPreferences, readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences } =
+const { includesSunbirdPreferences, readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences,
+    readSunbirdDirectPreferences, mergeSunbirdDirectPreferences } =
     preferencesCommonJs ?? preferencesModule;
 
 type HostFetch = Parameters<typeof createSunbirdCloudJsonClient>[0];
@@ -69,11 +72,18 @@ export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSe
 }
 
 function settingsSnapshot(backup: unknown) {
-    const preferences = portablePreferences(backup, { preserveMissing: true });
-    // portablePreferences has validated the Classic export envelope and its settings object.
+    let preferences: SunbirdPreferences;
+    try { preferences = readSunbirdDirectPreferences(backup); }
+    catch { throw new Error("Les réglages de la sauvegarde Cloud sont invalides."); }
+    // The preference parser validates the Classic export envelope and its settings object.
     const envelope = backup as Record<string, unknown>;
     const settings = (Object.hasOwn(envelope, "settings") ? envelope.settings : envelope) as Record<string, unknown>;
-    return { preferences, enabledThemes: readSunbirdThemeSelection(settings.enabledThemes) };
+    const unsupportedSettings = readTextReplaceFileSettings(backup).filter(rule => !rule.incoming).map(rule => rule.setting);
+    return {
+        preferences,
+        enabledThemes: readSunbirdThemeSelection(settings.enabledThemes),
+        ...(unsupportedSettings.length && { unsupportedSettings })
+    };
 }
 
 function decodeQuickCss(session: DecryptSession, ciphertext: Uint8Array) {
@@ -163,7 +173,7 @@ export async function createSunbirdCloudJsonSettings(
 
     let selected: SunbirdPreferences;
     try {
-        selected = readSunbirdPreferencesFromObject({ plugins: preferences }, { preserveMissing: true });
+        selected = readSunbirdDirectPreferences({ plugins: preferences }, true);
     } catch {
         throw new SunbirdCloudJsonError("invalid_request");
     }
@@ -171,8 +181,10 @@ export async function createSunbirdCloudJsonSettings(
         throw new SunbirdCloudJsonError("invalid_request");
     }
 
-    // Classic imports the same wrapper and merges only the options present here.
-    const ciphertext = session.encrypt(JSON.stringify({ settings: { plugins: selected } }), nonceSource);
+    // Keep compound rules as Classic arrays in the encrypted backup.
+    const plugins = {};
+    mergeSunbirdDirectPreferences(plugins, selected);
+    const ciphertext = session.encrypt(JSON.stringify({ settings: { plugins } }), nonceSource);
     const entry = await putSettings(cloud, "*", ciphertext, isCurrent);
     return { entry, preferences: selected };
 }
@@ -189,8 +201,8 @@ export async function writeSunbirdCloudJsonSettings(
     const backup = await readSettingsBackup(cloud, session, entry);
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
     const { settings: { plugins } } = parseBackupObject(backup);
-    const changes = readSunbirdPreferencesFromObject({ plugins: preferences }, { preserveMissing: true });
-    if (!mergeSunbirdPreferences(plugins, changes)) return entry.etag;
+    const changes = readSunbirdDirectPreferences({ plugins: preferences }, true);
+    if (!mergeSunbirdDirectPreferences(plugins, changes)) return entry.etag;
     const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
     return (await putSettings(cloud, entry.etag, ciphertext, isCurrent)).etag;
 }

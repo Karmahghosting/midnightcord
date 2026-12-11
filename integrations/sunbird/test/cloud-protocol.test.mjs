@@ -382,9 +382,13 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const authorization = await deriveCloudAuthorization(key);
     const url = "https://midnightcord.example/Midnightcord-CloudEntropy-x64.dll";
     const sha256 = "a".repeat(64);
+    const literalRules = [{ find: "draft", replace: "native-marker", onlyIfIncludes: "", scope: "myMessages" }];
+    const regexRules = [{ find: "/^native-marker$/i", replace: "Edition de Classic", onlyIfIncludes: "", scope: "allMessages", id: "fixture-1" }];
+    const editedRules = [{ ...regexRules[0], replace: "Édition de Phoenix" }];
     const backup = {
         settings: { plugins: {
             UnitConverter: { myUnits: "metric", enabled: true },
+            TextReplace: { stringRules: literalRules, regexRules, classicOption: "keep me" },
             CustomTimestamps: { enabled: true, formats: {
                 cozyFormat: "[Départ] YYYY", sameDayFormat: "[Aujourd’hui à] HH:mm", compactFormat: "HH:mm:ss"
             } },
@@ -416,6 +420,7 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const sheets = [];
     let loaded = 0;
     let replaceBeforeNextWrite;
+    let preSend;
     let cycle = Promise.withResolvers();
     startMidnightcord({
         platform: "windows",
@@ -443,6 +448,7 @@ test("the native bidirectional session recovers a lost write, preserves other fi
             }
             return settings;
         } },
+        messages: { onSend(handler) { preSend = handler; return () => {}; } },
         ui: {
             addComposerButton() {}, addMessageAction() {}, addMessageAccessory() { return () => {}; }, openPage() {}, copy() {},
             toast(value) { toasts.push(value); },
@@ -475,7 +481,7 @@ test("the native bidirectional session recovers a lost write, preserves other fi
         },
         onAccountSwitch() {},
         onUnload(handler) { cleanup.push(handler); }
-    }, {}, { url, sha256 });
+    }, { TextReplace: { enabled: true } }, { url, sha256 });
     t.after(() => cleanup.forEach(handler => handler()));
     assert.equal(loaded, 0);
     const started = cycle.promise;
@@ -488,6 +494,7 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     assert.equal(settings.unitConverterUnits, "metric");
     assert.equal(settings.customTimestampsCozyFormat, "[Départ] YYYY");
     assert.equal(settings.customTimestampsSameDayFormat, "[Aujourd’hui à] HH:mm");
+    assert.equal(preSend("draft"), "Edition de Classic");
     assert.equal(writes.length, 0);
 
     async function nextPoll() {
@@ -498,24 +505,31 @@ test("the native bidirectional session recovers a lost write, preserves other fi
 
     settings.unitConverterUnits = "imperial";
     settings.customTimestampsCozyFormat = "DD/MM/YYYY HH:mm";
+    settings.textReplaceRegexRules = JSON.stringify(editedRules, null, 2);
+    assert.equal(preSend("draft"), "Édition de Phoenix");
     await nextPoll();
     assert.deepEqual(writes, [200]);
     const savedPlugins = (await readRemote()).backup.settings.plugins;
     assert.equal(savedPlugins.UnitConverter.myUnits, "imperial");
+    assert.deepEqual(savedPlugins.TextReplace, { stringRules: literalRules, regexRules: editedRules, classicOption: "keep me" });
     assert.deepEqual(savedPlugins.CustomTimestamps, {
         enabled: true, formats: { ...backup.settings.plugins.CustomTimestamps.formats, cozyFormat: "DD/MM/YYYY HH:mm" }
     });
 
     settings.unitConverterUnits = "metric";
     settings.customTimestampsCozyFormat = "[Départ] YYYY";
+    settings.textReplaceRegexRules = JSON.stringify(regexRules);
     await nextPoll();
     assert.deepEqual(writes, [200, 200]);
     assert.deepEqual((await readRemote()).backup, backup);
 
     settings.googleThatEngine = "Ecosia";
+    settings.textReplaceRegexRules = JSON.stringify(editedRules);
+    const racingRules = [{ ...regexRules[0], replace: "Conflit de Classic" }];
     replaceBeforeNextWrite = async () => {
         const { backup, revision } = await readRemote();
         backup.settings.plugins.GoogleThat.defaultEngine = "DuckDuckGo";
+        backup.settings.plugins.TextReplace.regexRules = racingRules;
         assert.equal((await putRemote(backup, revision)).status, 200);
     };
     await nextPoll();
@@ -523,9 +537,26 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     await nextPoll();
     assert.deepEqual(writes, [200, 200, 412]);
     assert.equal(settings.googleThatEngine, "Ecosia");
-    assert.equal((await readRemote()).backup.settings.plugins.GoogleThat.defaultEngine, "DuckDuckGo");
+    assert.equal(preSend("draft"), "Édition de Phoenix");
+    const concurrent = (await readRemote()).backup.settings.plugins;
+    assert.equal(concurrent.GoogleThat.defaultEngine, "DuckDuckGo");
+    assert.deepEqual(concurrent.TextReplace.regexRules, racingRules);
     assert.equal(new Set(nonces).size, 3);
     assert.match(toasts.at(-1), /modifiés des deux côtés/);
+
+    const incompatible = Array.from({ length: 33 }, (_, index) => ({ find: "draft", replace: String(index) }));
+    const current = await readRemote();
+    current.backup.settings.plugins.TextReplace.stringRules = incompatible;
+    assert.equal((await putRemote(current.backup, current.revision)).status, 200);
+    await nextPoll();
+    settings.textReplaceStringRules = JSON.stringify([{ ...literalRules[0], replace: "modification locale" }]);
+    settings.unitConverterUnits = "imperial";
+    await nextPoll();
+    assert.deepEqual(writes, [200, 200, 412, 200]);
+    const next = (await readRemote()).backup.settings.plugins;
+    assert.equal(next.UnitConverter.myUnits, "imperial");
+    assert.deepEqual(next.TextReplace.stringRules, incompatible);
+    assert.equal(settings.textReplaceStringRules.includes("modification locale"), true);
     assert.ok(toasts.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
