@@ -15,7 +15,7 @@ use sunbird::plugin::{
     ui::{Panel, UserPanel, add_user_panel},
 };
 use sunbird_sdk::Event;
-use super::timer::{CallTimer, Location, VoiceUpdate, format_time};
+use crate::timer::{CallTimer, Location, VoiceUpdate, format_time};
 
 const READY: u32 = 0;
 const VOICE: u32 = 1;

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use exports::sunbird::plugin::voice_join_handler::Verdict;
 use sunbird::plugin::{host, ui};
 
-use super::join_request::JoinRequests;
+use crate::join_request::JoinRequests;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {

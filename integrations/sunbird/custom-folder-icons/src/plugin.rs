@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-use super::folder_icons::{MountedIcons, parse_icons, update_icons};
+use crate::folder_icons::{MountedIcons, parse_icons, update_icons};
 use std::cell::RefCell;
 use sunbird::plugin::ui::{Mounted, set_folder_icon, toast};
 

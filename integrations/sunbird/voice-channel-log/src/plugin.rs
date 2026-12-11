@@ -10,7 +10,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use super::journal::{Action, Entry, Filters, Flags, Journal, Location, Room};
+use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use super::roster::{Badge, Change, Room, Roster, VoiceState};
+use crate::roster::{Badge, Change, Room, Roster, VoiceState};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,

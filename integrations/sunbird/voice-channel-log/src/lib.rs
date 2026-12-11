@@ -5,5 +5,6 @@
 
 mod journal;
 
+// The SDK settings derives resolve bindings from the crate root.
 #[cfg(target_arch = "wasm32")]
-mod plugin;
+include!("plugin.rs");

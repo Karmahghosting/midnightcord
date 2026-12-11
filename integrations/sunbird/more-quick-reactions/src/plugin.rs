@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-use super::reaction_count;
 use std::cell::RefCell;
 use sunbird::plugin::{
     log::{Level, write},

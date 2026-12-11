@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use super::schedule::{QuietSounds, Schedule, local_minute};
+use crate::schedule::{QuietSounds, Schedule, local_minute};
 use sunbird::plugin::{
     host,
     log::{Level, write},

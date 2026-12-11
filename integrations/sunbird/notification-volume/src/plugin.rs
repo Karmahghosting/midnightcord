@@ -9,7 +9,7 @@ use sunbird::plugin::{
     log::{Level, write},
     tweaks::{Held, take},
 };
-use super::volume::SoundVolume;
+use crate::volume::SoundVolume;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {

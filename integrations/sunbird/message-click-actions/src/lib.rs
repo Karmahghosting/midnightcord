@@ -7,5 +7,6 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 include!("decision.rs");
 
+// The SDK settings derives resolve bindings from the crate root.
 #[cfg(target_arch = "wasm32")]
-mod plugin;
+include!("plugin.rs");
