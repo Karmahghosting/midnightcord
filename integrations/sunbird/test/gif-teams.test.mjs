@@ -930,18 +930,24 @@ test("the selected live folder updates only its team and stops when the folder i
 });
 
 test("saved publication resumes silently and respects a later edit or Cloud revocation", async t => {
-    for (const outcome of ["revoke", "stop button", "remote change", "renamed folder"]) {
+    for (const outcome of ["revoke", "stop button", "remote change", "renamed folder", "lost ack across restart", "uncommitted across restart", "competing write across restart", "journal not saved"]) {
         await t.test(outcome, async () => {
-            const isFolder = outcome === "renamed folder";
+            const recovering = outcome.endsWith("across restart");
+            const isFolder = outcome === "renamed folder" || recovering;
             const folderName = "GIF du bureau";
             const choices = [];
             const values = new Map();
+            const publicationKey = "gifTeamsPublicationConsent.v1." + account;
+            let failJournal = false;
             const sessions = new Set();
             const revocations = new Set();
             const identity = "mc1." + "J".repeat(42) + "A";
             const storage = {
                 get: key => values.get(key),
-                set: (key, value) => values.set(key, value),
+                set(key, value) {
+                    if (failJournal && key === publicationKey && value.some(({ record }) => record.pendingDigest)) return;
+                    values.set(key, value);
+                },
                 delete: key => values.delete(key)
             };
             const cloud = {
@@ -949,7 +955,8 @@ test("saved publication resumes silently and respects a later edit or Cloud revo
                     accountId: id, authorization: () => identity, persistent: true,
                     signConsent: scope => scope === "sharing" ? "A".repeat(43) : null,
                     signPublication: record => createHash("sha256").update(JSON.stringify([
-                        id, record.teamId, record.folderId, record.scope, record.revision, record.digest
+                        id, record.teamId, record.folderId, record.scope, record.revision, record.digest,
+                        ...(record.pendingDigest ? [record.pendingDigest] : [])
                     ])).digest("base64url")
                 } : undefined,
                 onSession(listener) { sessions.add(listener); return () => sessions.delete(listener); },
@@ -960,6 +967,8 @@ test("saved publication resumes silently and respects a later edit or Cloud revo
             let rows = [original];
             let published = { mode: "manual", revision: 0, gifs: [] };
             const writes = [];
+            let failWrite = false;
+            let verified = 0;
             const transport = (url, init) => {
                 if (url.endsWith("/native-session?scope=sharing")) {
                     return response({ code: sharingCode, expiresAt: new Date(Date.now() + 120_000).toISOString() });
@@ -968,11 +977,22 @@ test("saved publication resumes silently and respects a later edit or Cloud revo
                 const current = { ...summary, mode: published.mode, sharingRevision: published.revision, gifCount: published.gifs.length };
                 if (url === base) return response({ ...list, teams: [current] });
                 if (url.endsWith("/sharing")) {
+                    if (init.method === "GET") {
+                        verified++;
+                        return response(published);
+                    }
                     const body = JSON.parse(init.body);
                     assert.equal(body.mode, isFolder ? "manual" : "auto");
                     assert.equal(body.revision, published.revision);
+                    if (body.revision > 0) {
+                        const { record } = values.get(publicationKey)[0];
+                        assert.equal(record.revision, body.revision);
+                        assert.ok(record.pendingDigest, "poll must store proof before dispatch");
+                    }
+                    if (failWrite && outcome === "uncommitted across restart") return response({}, 503);
                     writes.push(body);
                     published = { mode: body.mode, revision: body.revision + 1, gifs: body.gifs };
+                    if (failWrite) return response({}, 503);
                     return response(published);
                 }
                 if (url === `${base}/${teamId}`) return response({ ...current, ownerId: memberId,
@@ -1043,7 +1063,48 @@ test("saved publication resumes silently and respects a later edit or Cloud revo
                 choices.push(renamed, "exemple-123", "new-favorite", "Enregistrer");
                 await resumed.run("midnightcord-dossier-modifier", {});
             }
+            failWrite = recovering;
+            failJournal = outcome === "journal not saved";
             await resumed.poll();
+            if (failJournal) {
+                assert.equal(writes.length, 1);
+                assert.equal(values.get(publicationKey)[0].record.pendingDigest, undefined);
+                assert.match(resumed.toasts.at(-1), /état de reprise/);
+                resumed.unload();
+                return;
+            }
+            if (recovering) {
+                const pending = values.get(publicationKey)[0].record;
+                assert.ok(pending.pendingDigest);
+                assert.equal(pending.revision, 1);
+                assert.equal(verified, 0);
+                assert.equal(writes.length, outcome === "uncommitted across restart" ? 1 : 2);
+                assert.doesNotMatch(JSON.stringify([...values.values()]), /https:|mct[1-5]\.|mc1\./);
+                if (outcome === "competing write across restart") published = { ...published, gifs: [original] };
+                failWrite = false;
+                resumed.unload();
+
+                const restarted = clientWithClock(async () => assert.fail("pending recovery must not reopen an approval"));
+                for (const listener of sessions) listener(account);
+                await restarted.flush();
+                assert.equal(verified, 0);
+                assert.equal(restarted.countPolls(), 1);
+                await restarted.poll();
+                assert.equal(verified, 1);
+                assert.equal(writes.length, 2, "recovering a committed attempt does not issue it again");
+                if (outcome === "competing write across restart") {
+                    assert.equal(values.has(publicationKey), false);
+                    assert.match(restarted.toasts.at(-1), /modifié ailleurs/);
+                } else {
+                    const settled = values.get(publicationKey)[0].record;
+                    assert.equal(settled.folderId, pending.folderId);
+                    assert.equal(settled.revision, 2);
+                    assert.equal(settled.digest, pending.pendingDigest);
+                    assert.equal(settled.pendingDigest, undefined);
+                }
+                restarted.unload();
+                return;
+            }
             assert.deepEqual(writes.at(-1).gifs.map(row => row.url), isFolder ? [added.url] : [original.url, added.url]);
             assert.equal(writes.length, 2);
 

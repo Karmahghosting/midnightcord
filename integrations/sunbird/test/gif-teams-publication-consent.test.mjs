@@ -66,8 +66,58 @@ test("signs a canonical receipt separately from scope consent and binds the exac
     assert.notEqual(crypto.signGifTeamsPublication(secondAccount, record), proof);
     assert.notEqual(cloud.signPublication({ ...record, scope: "sharing" }), proof);
     assert.notEqual(cloud.signPublication({ ...record, revision: 9 }), proof);
+    const pending = { ...record, pendingDigest: digest("next selection") };
+    const pendingMessage = "midnightcord-gif-teams-publication-v1:"
+        + JSON.stringify([firstAccount, record.teamId, record.folderId, record.scope, record.revision, record.digest, pending.pendingDigest]);
+    assert.equal(cloud.signPublication(pending), createHmac("sha256", signingKey).update(pendingMessage).digest("base64url"));
+    assert.notEqual(cloud.signPublication(pending), proof);
+    assert.notEqual(cloud.signPublication({ ...pending, pendingDigest: digest("different selection") }), cloud.signPublication(pending));
+    assert.equal(cloud.signPublication({ ...pending, pendingDigest: record.digest }), null);
+    assert.equal(cloud.signPublication({ ...pending, revision: Number.MAX_SAFE_INTEGER }), null);
     crypto.close();
     assert.equal(cloud.signPublication(record), null);
+});
+
+test("journals and settles a pending publication only against the exact currently signed source", () => {
+    const tool = fixture();
+    const { cloud, crypto } = session();
+    const previous = receipt({ folderId: "f2", revision: 9 });
+    const sibling = receipt({ teamId: teamId(1) });
+    const pending = { ...previous, pendingDigest: digest("pending publication") };
+    const committed = { ...previous, revision: 10, digest: pending.pendingDigest };
+    assert.ok(tool.consent.remember(firstAccount, cloud, previous));
+    assert.ok(tool.consent.remember(firstAccount, cloud, sibling));
+    assert.equal(tool.consent.remember(firstAccount, cloud, pending), false);
+    assert.equal(tool.consent.replace(firstAccount, cloud, { ...previous, folderId: "f3" }, { ...pending, folderId: "f3" }), false);
+    assert.ok(tool.consent.replace(firstAccount, cloud, previous, pending));
+    assert.ok(tool.consent.replace(firstAccount, cloud, previous, pending));
+    assert.deepEqual(tool.consent.readAll(firstAccount, cloud), [sibling, pending]);
+    assert.equal(tool.consent.remember(firstAccount, cloud, committed), false);
+    assert.equal(tool.consent.replace(firstAccount, cloud, pending, { ...committed, digest: digest("a different write") }), false);
+    assert.equal(tool.consent.replace(firstAccount, cloud, pending, { ...committed, scope: "management" }), false);
+    assert.ok(tool.consent.replace(firstAccount, cloud, pending, previous));
+    assert.ok(tool.consent.replace(firstAccount, cloud, previous, pending));
+    assert.ok(tool.consent.replace(firstAccount, cloud, pending, committed));
+    assert.equal(tool.consent.replace(firstAccount, cloud, pending, null), false);
+    assert.deepEqual(tool.consent.readAll(firstAccount, cloud), [sibling, committed]);
+    assert.ok(tool.consent.replace(firstAccount, cloud, committed, null));
+    assert.deepEqual(tool.consent.readAll(firstAccount, cloud), [sibling]);
+    crypto.close();
+});
+
+test("a legacy confirmed proof cannot be reused as a pending write", () => {
+    const tool = fixture();
+    const { cloud, crypto } = session();
+    const previous = receipt();
+    const different = digest("unsigned pending");
+    const pending = { ...previous, pendingDigest: different };
+    const confirmedProof = cloud.signPublication(previous);
+    const pendingProof = cloud.signPublication(pending);
+    for (const [record, proof] of [[pending, confirmedProof], [previous, pendingProof], [{ ...pending, pendingDigest: digest("tampered") }, pendingProof]]) {
+        tool.replace([{ record, proof }]);
+        assert.deepEqual(tool.consent.readAll(firstAccount, cloud), []);
+    }
+    crypto.close();
 });
 
 test("stores only signed receipts from a persistent, matching Cloud session", () => {

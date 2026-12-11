@@ -167,8 +167,10 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
             requireDiscordId(discordId);
             const record = parseSunbirdGifPublicationReceipt(receipt);
             if (!record) return null;
-            const { teamId, folderId, scope, revision, digest } = record;
-            const message = gifTeamsPublicationDomain + JSON.stringify([discordId, teamId, folderId, scope, revision, digest]);
+            const { teamId, folderId, scope, revision, digest, pendingDigest } = record;
+            const fields: (string | number | null)[] = [discordId, teamId, folderId, scope, revision, digest];
+            if (pendingDigest) fields.push(pendingDigest);
+            const message = gifTeamsPublicationDomain + JSON.stringify(fields);
             return signGifTeamsRecord(encryptionKey, gifTeamsPublicationInfo, message);
         },
         signUploadCheckpoint(payload: string) {

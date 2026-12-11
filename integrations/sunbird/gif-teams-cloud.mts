@@ -41,6 +41,7 @@ export interface SunbirdGifPublicationReceipt {
     scope: "sharing" | "management";
     revision: number;
     digest: string;
+    pendingDigest?: string;
 }
 
 interface StoredPublication { record: SunbirdGifPublicationReceipt; proof: string; }
@@ -77,10 +78,16 @@ function isFolderId(value: unknown): value is string {
 
 export function parseSunbirdGifPublicationReceipt(value: unknown): SunbirdGifPublicationReceipt | undefined {
     const fields = ["teamId", "folderId", "scope", "revision", "digest"];
-    if (!isRecord(value) || Object.keys(value).length !== fields.length || !fields.every(field => Object.hasOwn(value, field))) return;
-    const { teamId, folderId, scope, revision, digest } = value;
+    if (!isRecord(value) || !fields.every(field => Object.hasOwn(value, field))) return;
+    const pending = Object.hasOwn(value, "pendingDigest");
+    if (Object.keys(value).length !== fields.length + Number(pending)) return;
+    const { teamId, folderId, scope, revision, digest, pendingDigest } = value;
     if (!isTeamId(teamId) || (folderId !== null && !isFolderId(folderId)) || (scope !== "sharing" && scope !== "management")
         || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 || !isProof(digest)) return;
+    if (pending) {
+        if (revision >= Number.MAX_SAFE_INTEGER || !isProof(pendingDigest) || pendingDigest === digest) return;
+        return { teamId, folderId, scope, revision, digest, pendingDigest };
+    }
     return { teamId, folderId, scope, revision, digest };
 }
 
@@ -110,6 +117,20 @@ function verifiedPublications(stored: unknown, sign: PublicationSigner) {
     return verified.filter(({ record }) => !duplicateTeams.has(record.teamId));
 }
 
+function validPublicationTransition(previous: SunbirdGifPublicationReceipt, next: SunbirdGifPublicationReceipt) {
+    if (previous.teamId !== next.teamId || previous.folderId !== next.folderId || previous.scope !== next.scope) return false;
+    if (previous.pendingDigest) {
+        return next.pendingDigest === undefined && ((next.revision === previous.revision && next.digest === previous.digest)
+            || (next.revision === previous.revision + 1 && next.digest === previous.pendingDigest));
+    }
+    return next.pendingDigest !== undefined && next.revision === previous.revision && next.digest === previous.digest;
+}
+
+export function sameSunbirdGifPublication(first: SunbirdGifPublicationReceipt, second: SunbirdGifPublicationReceipt) {
+    return first.teamId === second.teamId && first.folderId === second.folderId && first.scope === second.scope
+        && first.revision === second.revision && first.digest === second.digest && first.pendingDigest === second.pendingDigest;
+}
+
 export function createSunbirdGifPublicationConsent(storage: Partial<SunbirdGifTeamsConsentStorage> | undefined) {
     if (typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof storage.delete !== "function") return;
     const get = storage.get.bind(storage);
@@ -123,18 +144,41 @@ export function createSunbirdGifPublicationConsent(storage: Partial<SunbirdGifTe
         remember(accountId: string, cloud: SunbirdGifTeamsCloudSession, receipt: SunbirdGifPublicationReceipt) {
             const sign = publicationSigner(accountId, cloud);
             const record = parseSunbirdGifPublicationReceipt(receipt);
-            if (!sign || !record) return false;
+            if (!sign || !record || record.pendingDigest) return false;
             const key = publicationStoragePrefix + accountId;
             const stored = get(key);
             if (stored !== undefined && (!Array.isArray(stored) || stored.length > maxPublicationReceipts)) return false;
             const entries = verifiedPublications(stored, sign);
             const previous = entries.find(entry => entry.record.teamId === record.teamId);
-            if (previous ? previous.record.revision > record.revision : entries.length >= maxPublicationReceipts) return false;
+            if (previous ? previous.record.pendingDigest || previous.record.revision > record.revision : entries.length >= maxPublicationReceipts) return false;
             const proof = sign(record);
             if (!isProof(proof)) return false;
             if (previous && equalProofs(previous.proof, proof)) return true;
             set(key, [...entries.filter(entry => entry.record.teamId !== record.teamId), { record, proof }]);
             return true;
+        },
+        replace(accountId: string, cloud: SunbirdGifTeamsCloudSession, expected: SunbirdGifPublicationReceipt, replacement: SunbirdGifPublicationReceipt | null) {
+            const sign = publicationSigner(accountId, cloud);
+            const previous = parseSunbirdGifPublicationReceipt(expected);
+            const next = replacement === null ? undefined : parseSunbirdGifPublicationReceipt(replacement);
+            if (!sign || !previous || (replacement !== null && (!next || !validPublicationTransition(previous, next)))) return false;
+            const previousProof = sign(previous);
+            const nextProof = next && sign(next);
+            if (!isProof(previousProof) || (next && (!isProof(nextProof) || equalProofs(previousProof, nextProof)))) return false;
+            const key = publicationStoragePrefix + accountId;
+            const entries = verifiedPublications(get(key), sign);
+            const current = entries.find(entry => entry.record.teamId === previous.teamId);
+            if (current && next && isProof(nextProof) && equalProofs(current.proof, nextProof)
+                && sameSunbirdGifPublication(current.record, next)) return true;
+            if (!current || !equalProofs(current.proof, previousProof) || !sameSunbirdGifPublication(current.record, previous)) return false;
+            const remaining = entries.filter(entry => entry.record.teamId !== previous.teamId);
+            if (next && isProof(nextProof)) remaining.push({ record: next, proof: nextProof });
+            if (remaining.length) set(key, remaining);
+            else remove(key);
+            const confirmed = verifiedPublications(get(key), sign).find(entry => entry.record.teamId === previous.teamId);
+            return next && isProof(nextProof)
+                ? Boolean(confirmed && equalProofs(confirmed.proof, nextProof) && sameSunbirdGifPublication(confirmed.record, next))
+                : !confirmed;
         },
         forget(accountId: string, teamId?: string) {
             if (!isCloudAccountId(accountId) || (teamId !== undefined && !isTeamId(teamId))) return;

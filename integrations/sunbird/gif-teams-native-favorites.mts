@@ -19,7 +19,8 @@ interface Share {
     displayName: string;
     revision: number;
     select?(favorites: readonly GifInput[]): GifInput[];
-    onConfirmed?(publication: { revision: number; digest: string; }): void;
+    onBeforeUpdate?(previous: { revision: number; digest: string; }, pendingDigest: string): boolean;
+    onConfirmed?(publication: { revision: number; digest: string; }): boolean | void;
     onStopped?(): void;
     valid(): boolean;
 }
@@ -34,6 +35,7 @@ type AutomaticFilter = (accountId: string, gifs: readonly GifInput[]) => GifInpu
 interface Job extends Share {
     digest: string;
     capacityWarned?: boolean;
+    journalWarned?: boolean;
     unconfirmed?: { digest: string; mode: SunbirdOwnGifSharing["mode"]; };
 }
 
@@ -114,9 +116,10 @@ export function createSunbirdNativeGifSharing(
     }
 
     function remember(job: Job, revision: number, digest: string) {
+        if (job.onConfirmed?.({ revision, digest }) === false) return false;
         job.revision = revision;
         job.digest = digest;
-        job.onConfirmed?.({ revision, digest });
+        return true;
     }
 
     function finish(job: Job, message: string) {
@@ -137,9 +140,11 @@ export function createSunbirdNativeGifSharing(
             }
             const digest = hashSelection(JSON.stringify(snapshot.gifs));
             if (snapshot.revision === job.revision + 1 && snapshot.mode === pending.mode && digest === pending.digest) {
-                remember(job, snapshot.revision, digest);
+                if (!remember(job, snapshot.revision, digest)) return false;
             } else if (snapshot.revision !== job.revision || snapshot.mode !== publicationMode(job, job.digest) || digest !== job.digest) {
                 finish(job, publicationConflict);
+                return false;
+            } else if (job.onBeforeUpdate && !remember(job, snapshot.revision, digest)) {
                 return false;
             }
             job.unconfirmed = undefined;
@@ -188,14 +193,23 @@ export function createSunbirdNativeGifSharing(
                 continue;
             }
             if (!current(job) || job.digest === favorites.digest) continue;
+            const pending = { digest: favorites.digest, mode: publicationMode(job, favorites.digest) };
             try {
+                if (job.onBeforeUpdate?.({ revision: job.revision, digest: job.digest }, pending.digest) === false) {
+                    if (!job.journalWarned) report("Publication en pause. L’état de reprise de ce partage n’a pas pu être enregistré.");
+                    job.journalWarned = true;
+                    continue;
+                }
+                job.journalWarned = false;
+                if (job.onBeforeUpdate) job.unconfirmed = pending;
+                if (isBusy() || !current(job)) continue;
                 const updated = await publish(job, favorites.gifs);
                 if (!current(job)) continue;
-                remember(job, updated.revision, favorites.digest);
+                if (remember(job, updated.revision, favorites.digest)) job.unconfirmed = undefined;
             } catch (error) {
                 if (!current(job)) continue;
                 if (readOwnSharing && retryableSharingError(error)) {
-                    job.unconfirmed = { digest: favorites.digest, mode: publicationMode(job, favorites.digest) };
+                    job.unconfirmed = pending;
                     continue;
                 }
                 finish(job, error instanceof SunbirdGifTeamsError && error.code === "sharing_conflict"
@@ -226,9 +240,11 @@ export function createSunbirdNativeGifSharing(
             jobs.clear();
             readFailed = false;
         },
-        restore(share: Share, digest: string) {
+        restore(share: Share, digest: string, pendingDigest?: string) {
             if (!share.valid() || jobs.has(share.teamId)) return;
-            jobs.set(share.teamId, { ...share, digest });
+            if (pendingDigest && !readOwnSharing) return;
+            const unconfirmed = pendingDigest ? { digest: pendingDigest, mode: publicationMode(share, pendingDigest) } : undefined;
+            jobs.set(share.teamId, { ...share, digest, unconfirmed });
             if (!running) void poll();
         },
         async start(share: Share, valid: () => boolean) {
@@ -244,8 +260,8 @@ export function createSunbirdNativeGifSharing(
             const updated = await publish(share, favorites.gifs);
             if (!share.valid()) return;
             const job = { ...share, digest: favorites.digest };
+            if (!remember(job, updated.revision, favorites.digest)) return;
             jobs.set(share.teamId, job);
-            remember(job, updated.revision, favorites.digest);
             if (!running) void poll();
             return updated.count;
         }
