@@ -232,7 +232,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         WriteUpperCase: Array(5).fill("a".repeat(24)).join(", "),
         PolishWording: Array(5).fill("a".repeat(24)).join(", "),
         CustomTimestamps: "時".repeat(80),
-        MessageNotifier: Array(32).fill("18446744073709551615").join(", ")
+        MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
+        Quoter: "時".repeat(32)
     };
     for (const field of portableSettingFields) {
         let value = false;
