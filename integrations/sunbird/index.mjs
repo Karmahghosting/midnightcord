@@ -126,6 +126,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
 
     const modules = [];
     const moduleStates = new Map();
+    const readModuleState = module => moduleStates.get(module)?.();
     function addModule(module, setting = module?.enabledSetting, enabledValue = true) {
         if (!module) return;
         modules.push(module);
@@ -229,7 +230,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(customCommands, "customCommandsEnabled");
     const fontLoader = registerFontLoader(pluginHost, preferences.FontLoader);
     addModule(fontLoader, "fontLoaderEnabled");
-    const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules.map(({ title }) => title));
+    const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules, readModuleState);
     addModule(diagnostics, "clientDiagnosticsEnabled");
 
     let outgoingText;
@@ -321,5 +322,5 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function") {
         addModule(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
     }
-    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, module => moduleStates.get(module)?.());
+    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState);
 }

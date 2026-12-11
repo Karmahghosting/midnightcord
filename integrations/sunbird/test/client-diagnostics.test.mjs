@@ -41,7 +41,9 @@ function fixture() {
 
 test("runs the report only on request and shares only known feature labels", async () => {
     const { host, calls, settings, sheets, copied } = fixture();
-    const module = registerClientDiagnostics(host, undefined, () => ["Teams GIF", "QuickCSS", "Teams GIF", "fake-token /private/123456789012345678"]);
+    const module = registerClientDiagnostics(host, undefined, () => [
+        { title: "Teams GIF" }, { title: "QuickCSS" }, { title: "Teams GIF" }, { title: "fake-token /private/123456789012345678" }
+    ]);
     assert.equal(settings.clientDiagnosticsEnabled, false);
     assert.deepEqual(calls, []);
     await module.buttons[0].onPress();
@@ -61,6 +63,40 @@ test("runs the report only on request and shares only known feature labels", asy
     assert.match(sheets[0].text, /• QuickCSS\n• Teams GIF$/);
     assert.doesNotMatch(sheets[0].text, /fixture|123456789012345678|fake-token|\/private/);
     assert.deepEqual(copied, []);
+});
+
+test("reads live states of allowlisted modules and leaves tools and unavailable states unlabelled", async () => {
+    const { host, settings, sheets } = fixture();
+    const mentions = { title: "Mentions" };
+    const layout = { title: "Mode discret" };
+    const unavailable = { title: "Libellé Webhook" };
+    const tool = { title: "Teams GIF" };
+    const unknown = { title: "unexpected private label" };
+    const states = new Map([[mentions, true], [layout, false]]);
+    const stateReads = [];
+    const module = registerClientDiagnostics(host, undefined, () => [mentions, layout, unavailable, tool, unknown], feature => {
+        assert.notEqual(feature, unknown);
+        stateReads.push(feature);
+        if (feature === unavailable) throw new Error("private setting path");
+        return states.get(feature);
+    });
+
+    await module.buttons[0].onPress();
+    assert.deepEqual(stateReads, []);
+    settings.clientDiagnosticsEnabled = true;
+    await module.buttons[0].onPress();
+    assert.match(sheets[0].text, /^• Mentions · Activé$/m);
+    assert.match(sheets[0].text, /^• Mode discret · Désactivé$/m);
+    assert.match(sheets[0].text, /^• Libellé Webhook$/m);
+    assert.match(sheets[0].text, /^• Teams GIF$/m);
+    assert.doesNotMatch(sheets[0].text, /private|unexpected/);
+
+    states.set(mentions, false);
+    states.set(layout, true);
+    await module.buttons[0].onPress();
+    assert.match(sheets[1].text, /^• Mentions · Désactivé$/m);
+    assert.match(sheets[1].text, /^• Mode discret · Activé$/m);
+    assert.equal(stateReads.length, 8);
 });
 
 test("copies the displayed snapshot only when the user explicitly chooses to copy", async () => {

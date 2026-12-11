@@ -4,6 +4,9 @@
  */
 
 type SupportProbe = { supported?(): boolean; };
+type Feature = { title: string; };
+type RegisteredFeatures = () => readonly Feature[];
+type ReadModuleState = (feature: Feature) => boolean | undefined;
 
 interface Host {
     platform?: unknown;
@@ -49,7 +52,9 @@ const knownFeatures = [
     "Heure précise des messages", "Calculatrice locale", "Badges publics Discord", "Noms des auteurs", "Abréviations", "Couleurs des messages",
     "Visionneuse d’avatars", "Tableaux Markdown", "Blocs de code", "Lien des images", "Puces en texte", "Libellés des GIF", "Ingtoninator",
     "Aperçu des messages liés", "Aperçu ZIP", "Mode compact", "Copier le contenu d’un fichier", "Liens magnet",
-    "Recherche d’image inversée"
+    "Recherche d’image inversée", "Boutons du composeur", "Mode discret", "Horodatages personnalisés", "Durée du timeout",
+    "DeArrow", "Téléchargement des vocaux", "Afficher les spoilers", "Libellé Webhook", "Bibliothèque de thèmes",
+    "Activité Spotify en cas d’inactivité", "Images originales"
 ];
 
 function nativeSupport(probe: SupportProbe | undefined) {
@@ -59,17 +64,26 @@ function nativeSupport(probe: SupportProbe | undefined) {
     } catch { return "Vérification indisponible"; }
 }
 
-function selectedFeatures(registeredFeatures?: () => readonly string[]) {
+function selectedFeatures(registeredFeatures?: RegisteredFeatures, readModuleState?: ReadModuleState) {
     if (!registeredFeatures) return "Liste indisponible";
     try {
         const registered = registeredFeatures();
         if (!Array.isArray(registered)) return "Liste indisponible";
-        const known = knownFeatures.filter(feature => registered.includes(feature));
-        return known.length ? known.map(feature => `• ${feature}`).join("\n") : "Aucune fonction du catalogue détectée";
+        const byTitle = new Map(registered.map(feature => [feature.title, feature]));
+        const lines = [];
+        for (const name of knownFeatures) {
+            const feature = byTitle.get(name);
+            if (!feature) continue;
+            let enabled: boolean | undefined;
+            try { enabled = readModuleState?.(feature); } catch { }
+            const state = enabled === true ? " · Activé" : enabled === false ? " · Désactivé" : "";
+            lines.push(`• ${name}${state}`);
+        }
+        return lines.length ? lines.join("\n") : "Aucune fonction du catalogue détectée";
     } catch { return "Liste indisponible"; }
 }
 
-function report(host: Host, registeredFeatures?: () => readonly string[]) {
+function report(host: Host, registeredFeatures?: RegisteredFeatures, readModuleState?: ReadModuleState) {
     const { ui, platform } = host;
     const platformName = typeof platform === "string" ? platforms.get(platform) : undefined;
     const interfaces = [
@@ -100,11 +114,14 @@ function report(host: Host, registeredFeatures?: () => readonly string[]) {
         `Polices · ${nativeSupport(host.fonts)}`,
         "",
         "Fonctions Midnightcord enregistrées",
-        selectedFeatures(registeredFeatures)
+        selectedFeatures(registeredFeatures, readModuleState)
     ].join("\n");
 }
 
-export function registerClientDiagnostics(host: Host, defaults: { enabled?: boolean; } = {}, registeredFeatures?: () => readonly string[]) {
+export function registerClientDiagnostics(
+    host: Host, defaults: { enabled?: boolean; } = {},
+    registeredFeatures?: RegisteredFeatures, readModuleState?: ReadModuleState
+) {
     const { ui } = host;
     if (typeof ui.showSheet !== "function" || typeof ui.copy !== "function") return;
     const settings = host.settings.define({
@@ -127,7 +144,7 @@ export function registerClientDiagnostics(host: Host, defaults: { enabled?: bool
                 }
                 pending = true;
                 try {
-                    const text = report(host, registeredFeatures);
+                    const text = report(host, registeredFeatures, readModuleState);
                     const choice = await ui.showSheet?.({ title, text, options: ["Copier le rapport", "Fermer"] });
                     if (choice === 0 && active && settings.clientDiagnosticsEnabled === true) ui.copy?.(text);
                 } catch {

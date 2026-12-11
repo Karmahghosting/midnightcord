@@ -27,7 +27,7 @@ Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird �
 - **Signature** ajoute le texte défini dans les réglages aux nouveaux messages. Le bouton du composeur ou `/midnightcord-signature` met la signature en pause pour la session.
 - **PinIcon** ajoute une épingle aux messages signalés comme épinglés par le client.
 - **CustomCommands** gère les modèles locaux du compte avec `/midnightcord-tags`. Les aperçus et les paramètres de modèle restent locaux, et la copie se fait sur demande.
-- **ClientDiagnostics** affiche à la demande les interfaces Sunbird exposées et les modules Midnightcord enregistrés. La vérification des thèmes et des polices utilise les déclarations de l’hôte.
+- **ClientDiagnostics** affiche à la demande les interfaces Sunbird et les modules du paquet Midnightcord, avec leur état d’activation lorsqu’un interrupteur est disponible. La vérification des thèmes et des polices utilise les déclarations de l’hôte.
 - **ImageFilename** affiche les noms des images visibles et les adresses des GIF depuis le menu des messages. Les adresses sont affichées sans leurs paramètres.
 - **UncompressedImages** ouvre à la demande l’image jointe originale depuis le menu d’un message. Les miniatures restent dans la conversation et les pièces jointes masquées sont exclues.
 - **ImageLink** affiche sous un message composé d’un seul lien vers une image intégrée l’adresse sans ses paramètres. Le menu du message permet de la copier.
