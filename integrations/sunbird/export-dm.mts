@@ -1,0 +1,213 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import { isSnowflake } from "./portable-settings.mjs";
+import { inspectSecretText } from "./secret-guard-detector.mjs";
+
+type Place = { channelId: string | null; guildId: string | null; currentUserId: string | null; };
+type Selection = { channel: string; account: string; };
+type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; };
+type ExportRow = { id: string; timestamp: string; author: string; content: string; };
+type Format = "txt" | "json";
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
+type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
+interface Host {
+    platform?: string;
+    settings: { define(schema: { exportDmEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
+        { readonly exportDmEnabled: boolean; }; };
+    stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
+    onAccountSwitch?(handler: (accountId: string) => void): void;
+    onUnload?(cleanup: () => void): void;
+    commands?: { register(command: {
+        name: string; description: string;
+        options: { name: string; description: string; type: "text"; choices: { name: string; value: Format; }[]; }[];
+        execute(args: string, context: Context): Promise<void>;
+    }): (() => void) | void; };
+    ui: {
+        currentPlace?(): Place;
+        showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
+    };
+}
+
+const title = "Exporter le DM en cache";
+const rowLimit = 100;
+const contentLimit = 4000;
+const byteLimit = 2 * 1024 * 1024;
+const discordEpochMs = 1_420_070_400_000;
+const attachmentLink = /https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i;
+
+// Match the exact foreground account and zero-guild channel row first. The indexed key
+// range contains only the currently open DM, and the candidate rows are bounded before projection.
+const cachedDmSql = `
+WITH owner AS (
+    SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN json_valid(CAST(v AS TEXT))
+        THEN CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) END = ?1
+), channel AS (
+    SELECT CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
+    FROM channels WHERE k = '00000000000000000000:' || ?2
+), recent AS (
+    SELECT k, CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
+    FROM messages
+    WHERE k >= ?2 || ':' AND k < ?2 || ';'
+        AND LENGTH(k) = 41 AND SUBSTR(k, 22) NOT GLOB '*[^0-9]*'
+        AND EXISTS (SELECT 1 FROM owner)
+        AND EXISTS (SELECT 1 FROM channel
+            WHERE CAST(json_extract(doc, '$.id') AS TEXT) = ?3
+                AND json_type(doc, '$.type') = 'integer' AND json_extract(doc, '$.type') IN (1, 3)
+                AND (json_type(doc, '$.guild_id') IS NULL OR json_type(doc, '$.guild_id') = 'null'))
+    ORDER BY k DESC LIMIT ${rowLimit}
+)
+SELECT LTRIM(SUBSTR(k, 22), '0') AS id,
+    CAST(json_extract(doc, '$.channel_id') AS TEXT) AS channel,
+    SUBSTR(COALESCE(json_extract(doc, '$.author.global_name'), json_extract(doc, '$.author.username')), 1, 80) AS author,
+    json_extract(doc, '$.content') AS content
+FROM recent
+WHERE CAST(json_extract(doc, '$.id') AS TEXT) = LTRIM(SUBSTR(k, 22), '0')
+    AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?3
+    AND (json_type(doc, '$.guild_id') IS NULL OR json_type(doc, '$.guild_id') = 'null')
+    AND (json_type(doc, '$.channel_type') IS NULL OR json_extract(doc, '$.channel_type') IN (1, 3))
+    AND json_type(doc, '$.type') = 'integer' AND json_extract(doc, '$.type') IN (0, 19)
+    AND (json_type(doc, '$.flags') IS NULL OR (json_type(doc, '$.flags') = 'integer' AND (json_extract(doc, '$.flags') & 192) = 0))
+    AND COALESCE(json_type(doc, '$.deleted'), 'null') IN ('null', 'false')
+    AND COALESCE(json_type(doc, '$.deleted_at'), 'null') = 'null'
+    AND COALESCE(json_type(doc, '$.redacted'), 'null') IN ('null', 'false')
+    AND json_type(doc, '$.content') = 'text' AND LENGTH(json_extract(doc, '$.content')) BETWEEN 1 AND ${contentLimit}
+    AND LENGTH(CAST(json_extract(doc, '$.content') AS BLOB)) <= ${contentLimit * 4}
+    AND INSTR(json_extract(doc, '$.content'), CHAR(0)) = 0
+ORDER BY k DESC`;
+
+function cleanText(text: string) {
+    return text.replace(/[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/gu, char => char === "\n" || char === "\t" ? char : " ").trim();
+}
+
+function safeText(value: string) {
+    const text = cleanText(value);
+    if (text.includes("||")) return "[message contenant un spoiler masqué]";
+    const detected = inspectSecretText(text);
+    if (attachmentLink.test(text) || detected === "tooLong" || detected.length) return "[message contenant une donnée sensible masquée]";
+    return text;
+}
+
+function exportRows(rows: CacheRow[], channel: string): ExportRow[] {
+    const messages = new Map<string, ExportRow>();
+    for (const row of rows.slice(0, rowLimit)) {
+        if (!isSnowflake(row?.id) || row.channel !== channel || typeof row.content !== "string" || row.content.length > contentLimit * 2
+            || messages.has(row.id)) continue;
+        const content = safeText(row.content);
+        if (!content) continue;
+        const date = new Date(Number(BigInt(row.id) >> 22n) + discordEpochMs);
+        const author = typeof row.author === "string" && row.author.length <= 160
+            ? safeText(row.author).replace(/\s+/gu, " ") : "";
+        messages.set(row.id, { id: row.id, timestamp: date.toISOString(), author: author || "Auteur Discord", content });
+    }
+    return [...messages.values()].sort((left, right) => left.id.length - right.id.length || (left.id < right.id ? -1 : 1));
+}
+
+function encodeUtf8(text: string) {
+    const encoded = encodeURIComponent(text);
+    const bytes = new Uint8Array(Math.min(encoded.length, byteLimit + 1));
+    let length = 0;
+    for (let cursor = 0; cursor < encoded.length; cursor++) {
+        if (length === byteLimit) return;
+        if (encoded[cursor] === "%") {
+            bytes[length++] = parseInt(encoded.slice(cursor + 1, cursor + 3), 16);
+            cursor += 2;
+        } else bytes[length++] = encoded.charCodeAt(cursor);
+    }
+    return bytes.subarray(0, length);
+}
+
+function formatExport(messages: ExportRow[], format: Format, channelId: string, timestamp: string) {
+    if (format === "json") return JSON.stringify({ version: 1, channelId, source: "local-cache", exportedAt: timestamp, messages }, null, 2) + "\n";
+    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(({ timestamp, author, content }) =>
+        `[${timestamp}] ${author}\n  ${content.replaceAll("\n", "\n  ")}`)].join("\n\n") + "\n";
+}
+
+export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+    const { ui, stores, commands } = host;
+    if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
+        || typeof ui.showSheet !== "function" || typeof ui.offerFileDownload !== "function" || typeof stores?.sql !== "function"
+        || typeof commands?.register !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const place = ui.currentPlace.bind(ui);
+    const confirm = ui.showSheet.bind(ui);
+    const offer = ui.offerFileDownload.bind(ui);
+    const read = stores.sql.bind(stores);
+    let active = true;
+    let account: string | null | undefined;
+    let pending: object | undefined;
+    const settings = host.settings.define({
+        exportDmEnabled: { type: "switch", title, default: defaults.enabled === true, onChange() { pending = undefined; } }
+    });
+
+    function foreground(): Selection | undefined {
+        if (!active) return;
+        try {
+            const current = place();
+            if (current?.guildId === null && isSnowflake(current.channelId) && isSnowflake(current.currentUserId)
+                && (account === undefined || account === current.currentUserId)) return { channel: current.channelId, account: current.currentUserId };
+        } catch { }
+    }
+
+    const removeCommand = commands.register({
+        name: "midnightcord-exporter-dm",
+        description: "Exporter des messages texte récents du DM actuellement ouvert",
+        options: [{ name: "format", description: "Format du fichier (texte par défaut)", type: "text", choices: [
+            { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }
+        ] }],
+        async execute(_args, context) {
+            const reply = (value: string) => { try { context.reply(value); } catch { } };
+            const selected = foreground();
+            if (!selected || selected.channel !== context.channelId
+                || (context.currentUserId != null && selected.account !== context.currentUserId)) return;
+            if (!settings.exportDmEnabled) return reply("Active l’export des DM dans les réglages Midnightcord.");
+            if (pending) return reply("Un export est déjà en cours.");
+            const format = context.options?.format ?? "txt";
+            if (format !== "txt" && format !== "json") return;
+            const ticket = pending = {};
+            const current = () => {
+                const next = foreground();
+                return pending === ticket && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
+            };
+            const snapshot = async () => {
+                if (!current()) return;
+                const raw = await read<CacheRow>(cachedDmSql, selected.account, selected.channel.padStart(20, "0"), selected.channel);
+                if (!current()) return;
+                return exportRows(raw, selected.channel);
+            };
+            let bytes: Uint8Array | undefined;
+            try {
+                const messages = await snapshot();
+                if (!messages || !current()) return;
+                if (!messages.length) return reply("Aucun message texte récent en cache dans ce DM.");
+                const summary = messages.length === 1 ? "1 message texte du DM ouvert sera exporté" : `${messages.length} messages texte du DM ouvert seront exportés`;
+                const pick = await confirm({
+                    title,
+                    text: `${summary} en ${format.toUpperCase()}.\n`
+                        + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées.",
+                    options: ["Continuer vers l’enregistrement", "Annuler"]
+                });
+                if (pick !== 0 || !current()) return;
+                const checked = await snapshot();
+                if (!checked || !current()) return;
+                if (JSON.stringify(checked) !== JSON.stringify(messages)) return reply("Le contenu en cache a changé. Relance l’export.");
+                const timestamp = new Date(now()).toISOString();
+                bytes = encodeUtf8(formatExport(checked, format, selected.channel, timestamp));
+                if (!bytes) return reply("L’export texte dépasse 2 Mio.");
+                if (!current()) return;
+                const result = await offer({ filename: `midnightcord-dm-${timestamp.slice(0, 10)}.${format}`, data: bytes });
+                if (!current() || result === "cancelled") return;
+                if (result === "saved") reply("Export du DM enregistré.");
+                else if (result === "exists") reply("Le fichier existe déjà. Choisis un autre nom.");
+                else reply("Impossible d’enregistrer l’export avec le sélecteur Sunbird.");
+            } catch {
+                if (current()) reply("Impossible d’exporter les messages en cache de ce DM.");
+            } finally {
+                bytes?.fill(0);
+                if (pending === ticket) pending = undefined;
+            }
+        }
+    });
+    host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; pending = undefined; });
+    host.onUnload(() => { active = false; pending = undefined; removeCommand?.(); });
+    return { title, description: "Enregistre les messages texte récents en cache du DM ouvert." };
+}

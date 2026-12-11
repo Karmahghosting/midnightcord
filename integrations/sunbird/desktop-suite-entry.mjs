@@ -4,6 +4,7 @@
  */
 
 import { registerChannelBadges } from "./channel-badges.mts";
+import { registerExportDm } from "./export-dm.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerMemberCount } from "./member-count.mts";
@@ -23,6 +24,7 @@ function registerDesktopTools(pluginHost) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     return [
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],

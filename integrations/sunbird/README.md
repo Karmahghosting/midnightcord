@@ -121,6 +121,8 @@ Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, com
 
 **SaveFavoriteGIFs** exporte les liens des favoris Discord au format texte Classic, compatible avec l’import Teams GIF. Active le module puis sélectionne `/midnightcord-exporter-gifs` ou le bouton d’export dans Backpack. L’enregistrement local demande les capacités Sunbird de lecture des favoris et de sélection d’un fichier de destination.
 
+**ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis le format texte ou JSON. Les messages contenant des spoilers ou des secrets détectés sont masqués.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.
