@@ -12,14 +12,14 @@ export interface CloudKeyProtection {
     unprotect(accountId: string, mode: SunbirdCloudMode, blob: string, isCurrent: () => boolean): Promise<string>;
 }
 
-interface Profile {
+export interface SunbirdCloudProfile {
     mode: SunbirdCloudMode;
     protectedKey: string;
 }
 
 interface Storage {
     get(key: string): unknown;
-    set(key: string, value: Profile): void;
+    set(key: string, value: SunbirdCloudProfile): void;
     delete(key: string): void;
     keys(): string[];
 }
@@ -55,7 +55,7 @@ export function createSunbirdRememberedCloud(
     const remove = storage.delete.bind(storage);
     const keys = storage.keys.bind(storage);
 
-    function read(accountId: string): Profile | undefined {
+    function read(accountId: string): SunbirdCloudProfile | undefined {
         if (!isCloudAccountId(accountId)) return;
         const value = get(profilePrefix + accountId);
         if (!value || typeof value !== "object" || !("mode" in value) || !isSunbirdCloudMode(value.mode)
@@ -72,7 +72,7 @@ export function createSunbirdRememberedCloud(
             return isCloudAccountId(user?.id) ? user.id : undefined;
         },
         read,
-        async unlock(accountId: string, profile: Profile, isCurrent: () => boolean) {
+        async unlock(accountId: string, profile: SunbirdCloudProfile, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(profile?.mode) || !isProtectedCloudKey(profile?.protectedKey)) {
                 throw new Error("Association Cloud invalide.");
             }
@@ -91,8 +91,12 @@ export function createSunbirdRememberedCloud(
             set(profilePrefix + accountId, { mode, protectedKey });
             return true;
         },
-        forget(accountId: string) {
-            if (!isCloudAccountId(accountId) || get(profilePrefix + accountId) === undefined) return false;
+        forget(accountId: string, expected?: SunbirdCloudProfile) {
+            if (!isCloudAccountId(accountId)) return false;
+            if (expected) {
+                const current = read(accountId);
+                if (current?.mode !== expected.mode || current.protectedKey !== expected.protectedKey) return false;
+            } else if (get(profilePrefix + accountId) === undefined) return false;
             remove(profilePrefix + accountId);
             return true;
         }

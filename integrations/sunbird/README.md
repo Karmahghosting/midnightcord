@@ -173,6 +173,8 @@ Choisis **Transferts manuels** dans `/midnightcord-cloud-direct` pour ouvrir une
 
 Si l’espace Cloud est vide pour les réglages, **Historique Cloud** peut créer la première sauvegarde en mode bidirectionnel. Choisis les réglages modifiés ou tous les réglages compatibles, puis confirme l’aperçu. Les valeurs sont chiffrées dans le format Classic. Si un autre appareil a déjà créé une sauvegarde, elle est conservée.
 
+**Gérer les sauvegardes Cloud** présente les versions en cours. Tu peux retirer les réglages, le QuickCSS ou toutes les sauvegardes avec leur historique après confirmation. Chaque retrait vérifie la version choisie. **Supprimer l’espace Cloud** efface les données de cet espace et déconnecte cet appareil en retirant la clé enregistrée. Si les sauvegardes changent pendant le retrait, la gestion affiche le résultat avant une nouvelle confirmation.
+
 ### Envoyer et recevoir les réglages directement sous Windows x64
 
 La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque native pour tirer les nonces du chiffrement et protéger la clé si tu choisis de la garder sur ce PC. Depuis Developer PowerShell pour Visual Studio configuré en x64, compile la DLL, rends-la disponible à une adresse HTTPS de publication et construis la variante avec cette adresse.

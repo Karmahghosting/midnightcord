@@ -394,3 +394,96 @@ test("redacts transport, digest and body errors and rejects credentials of the w
     }
     assert.equal(body.calls.length, 1);
 });
+
+test("dispatches only bodyless conditional item deletion for the selected settings or QuickCSS revision", async () => {
+    let bodiesRead = 0;
+    const { client, calls } = fixture(() => ({ status: 204, ok: true, text() { bodiesRead++; } }));
+    for (const key of ["settings", "quickCss"]) {
+        const expected = entry(key, 7);
+        assert.equal(await client.deleteItem(expected, () => true), undefined);
+        assert.deepEqual(calls.at(-1), {
+            url: `${origin}/v1/cloud/data/${key}`,
+            init: { method: "DELETE", headers: { Accept: mediaType, Authorization: `Bearer ${credential}`, "If-Match": expected.etag } }
+        });
+    }
+    assert.equal(bodiesRead, 0);
+});
+
+test("rejects malformed, wildcard or foreign deletion metadata before dispatch", async () => {
+    const expected = entry("quickCss", 4);
+    const { client, calls } = fixture(() => assert.fail("unexpected request"));
+    for (const value of [
+        undefined, null, expected.etag,
+        { ...expected, key: "account" }, { ...expected, key: "settings?redirect=1" },
+        { ...expected, etag: "*" }, { ...expected, etag: `${expected.etag}\nX-Foo: bar` },
+        { ...expected, etag: entry("quickCss", 5).etag },
+        { ...expected, checksum: "invalid" }, { ...expected, version: 0 },
+        { ...expected, size: 2_097_153 }, { ...expected, updatedAt: "different shape" }
+    ]) {
+        await assert.rejects(client.deleteItem(value), errorCode("invalid_request"));
+    }
+    assert.deepEqual(calls, []);
+});
+
+test("account deletion is fixed to the Cloud account route and its required confirmation header", async () => {
+    let bodiesRead = 0;
+    const { client, calls, setCredential } = fixture(() => ({ status: 204, ok: true, text() { bodiesRead++; } }));
+    assert.equal(await client.deleteAccount(), undefined);
+    assert.deepEqual(calls, [{
+        url: `${origin}/v1/cloud/account`,
+        init: {
+            method: "DELETE",
+            headers: { Accept: mediaType, Authorization: `Bearer ${credential}`, "X-Midnightcord-Confirm": "delete-account" }
+        }
+    }]);
+    setCredential(`mct1.${"k".repeat(43)}`);
+    await assert.rejects(client.deleteAccount(), errorCode("credential_required"));
+    await assert.rejects(client.deleteItem(entry()), errorCode("credential_required"));
+    assert.equal(calls.length, 1);
+    assert.equal(bodiesRead, 0);
+});
+
+test("requires a 204 deletion acknowledgment without reading response bodies or retrying", async () => {
+    const statuses = [
+        [401, false, "unauthorized"], [403, false, "unauthorized"], [404, false, "not_found"],
+        [412, false, "version_conflict"], [429, false, "rate_limited"], [500, false, "unavailable"],
+        [200, true, "unavailable"], [201, true, "unavailable"], [202, true, "unavailable"],
+        [204, false, "unavailable"], [205, true, "unavailable"]
+    ];
+    for (const [status, ok, code] of statuses) {
+        let bodiesRead = 0;
+        const { client, calls } = fixture(() => ({ status, ok, text() { bodiesRead++; return "upstream-private"; } }));
+        await assert.rejects(client.deleteItem(entry()), errorCode(code));
+        await assert.rejects(client.deleteAccount(), errorCode(code));
+        assert.equal(calls.length, 2);
+        assert.equal(bodiesRead, 0);
+    }
+    const failure = fixture(() => { throw Error(`upstream-private ${credential}`); });
+    await assert.rejects(failure.client.deleteItem(entry()), errorCode("unavailable"));
+    await assert.rejects(failure.client.deleteAccount(), errorCode("unavailable"));
+    assert.equal(failure.calls.length, 2);
+});
+
+test("checks deletion guards on both sides of the request and ignores a replaced Cloud identity", async () => {
+    const refused = fixture(() => assert.fail("stale deletion dispatched"));
+    await assert.rejects(refused.client.deleteItem(entry(), () => false), errorCode("credential_changed"));
+    await assert.rejects(refused.client.deleteAccount(() => false), errorCode("credential_changed"));
+    assert.deepEqual(refused.calls, []);
+
+    const noContent = { status: 204, ok: true, text() { assert.fail("stale acknowledgment body read"); } };
+    let active = true;
+    const switched = fixture(() => {
+        active = false;
+        return noContent;
+    });
+    await assert.rejects(switched.client.deleteItem(entry(), () => active), errorCode("credential_changed"));
+    assert.equal(switched.calls.length, 1);
+
+    let finish;
+    const replaced = fixture(() => new Promise(resolve => { finish = resolve; }));
+    const pending = replaced.client.deleteAccount(() => true);
+    replaced.setCredential(`mc1.${"J".repeat(42)}A`);
+    finish(noContent);
+    await assert.rejects(pending, errorCode("credential_changed"));
+    assert.equal(replaced.calls.length, 1);
+});

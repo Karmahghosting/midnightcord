@@ -11,7 +11,7 @@ import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-jso
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload } from "./cloud-manual-download.mjs";
 import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
-import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudMode } from "./cloud-remembered.mjs";
+import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferences } from "./preferences.ts";
@@ -20,6 +20,7 @@ const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default"
 
 const title = "Synchronisation Cloud directe";
 const historyTitle = "Historique Cloud";
+const manageTitle = "Gérer les sauvegardes Cloud";
 const lifetimeMs = 30 * 60_000;
 const pollMs = 60_000;
 const maxKeyFileBytes = 64;
@@ -88,6 +89,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     interface Session {
         accountId: string;
         persistent: boolean;
+        rememberedProfile?: SunbirdCloudProfile;
         manual: boolean;
         uploadOnly: boolean;
         crypto: CloudSession;
@@ -185,12 +187,15 @@ export function registerSunbirdCloudDirect<Baseline>(
         return { manual: false, uploadOnly, nonceSource, css: includeCss ? css : undefined };
     }
 
-    function startSession(current: Pairing, settings: Baseline, options: Awaited<ReturnType<typeof prepareMode>>, persistent: boolean) {
+    function startSession(
+        current: Pairing, settings: Baseline, options: Awaited<ReturnType<typeof prepareMode>>,
+        persistent: boolean, rememberedProfile?: SunbirdCloudProfile
+    ) {
         if (!canContinue(current) || !current.crypto) return;
         const { crypto, accountId } = current;
         const cloud = createSunbirdCloudJsonClient(host.fetch, crypto.getAuthorization);
         session = {
-            accountId, persistent, crypto, cloud, settings, ...options,
+            accountId, persistent, rememberedProfile, crypto, cloud, settings, ...options,
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
         };
         pairing = undefined;
@@ -233,7 +238,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const latest = remembered.read(accountId);
             if (latest?.mode !== profile.mode || latest.protectedKey !== profile.protectedKey) return;
             current.crypto = createSunbirdCloudCrypto(cloudKey);
-            startSession(current, settings, options, true);
+            startSession(current, settings, options, true, profile);
         } catch {
             if (canContinue(current)) status("La synchronisation Cloud enregistrée n’a pas pu reprendre sur ce compte.");
         } finally {
@@ -522,6 +527,98 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    async function eraseCloudAccount(current: Session, active: () => boolean) {
+        const confirmed = await host.ui.showSheet({
+            title: "Supprimer l’espace Cloud",
+            text: "Toutes les sauvegardes et leurs versions seront supprimées pour cette clé Cloud. Cette action est définitive et déconnecte cet appareil.",
+            options: ["Supprimer l’espace et déconnecter", "Annuler"]
+        });
+        if (confirmed !== 0 || !active()) return;
+
+        try {
+            if (remembered && current.rememberedProfile
+                && (remembered.forget(current.accountId, current.rememberedProfile) || !remembered.read(current.accountId))) {
+                revokePublication(current.accountId);
+            }
+        } catch {
+            return status("Le retrait de la clé enregistrée a échoué. Réessaie depuis le compte actif.");
+        }
+
+        let acknowledged = false;
+        try {
+            await current.cloud.deleteAccount(active);
+            acknowledged = true;
+        } finally {
+            const notify = active();
+            if (session === current) stop();
+            if (notify) status(acknowledged
+                ? "Espace Cloud supprimé et appareil déconnecté."
+                : "Appareil déconnecté. La suppression distante reste à vérifier.");
+        }
+    }
+
+    async function manageCloud() {
+        const current = session;
+        if (!current || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        current.actionOpen = true;
+        const active = () => isCurrent(current) && canPair(current.accountId);
+        const label = (key: CloudManifestEntry["key"]) => key === "settings" ? "Réglages" : "QuickCSS";
+        const describe = ({ key, version }: CloudManifestEntry) => label(key) + " · v" + version;
+        let removed = 0;
+        try {
+            await current.receiving;
+            if (!active()) return;
+            const { entries } = await current.cloud.getManifest();
+            if (!active()) return;
+            const actions = entries.map(entry => ({ label: describe(entry), selected: [entry] }));
+            if (entries.length > 1) actions.push({ label: "Supprimer toutes les sauvegardes", selected: entries });
+            const choice = await host.ui.showSheet({
+                title: manageTitle,
+                text: "Choisis une sauvegarde à supprimer ou retire toutes les données de cet espace Cloud.",
+                options: [...actions.map(action => action.label), "Supprimer l’espace Cloud", "Fermer"]
+            });
+            if (!active()) return;
+            if (choice === actions.length) {
+                await eraseCloudAccount(current, active);
+                return;
+            }
+            const selected = actions[choice]?.selected;
+            if (!selected) return;
+            const all = selected.length > 1;
+            const confirmed = await host.ui.showSheet({
+                title: all ? "Supprimer les sauvegardes Cloud" : "Supprimer la sauvegarde Cloud",
+                text: selected.map(describe).join("\n") + "\n\nLes sauvegardes sélectionnées et leurs anciennes versions seront supprimées.",
+                options: [all ? "Supprimer les sauvegardes" : "Supprimer la sauvegarde", "Annuler"]
+            });
+            if (confirmed !== 0 || !active()) return;
+            for (const entry of selected) {
+                await current.cloud.deleteItem(entry, active);
+                if (!active()) return;
+                removed++;
+                if (entry.key === "settings") {
+                    current.settings = capture();
+                    current.settingsSnapshot = undefined;
+                    current.unacknowledged = undefined;
+                } else if (current.css) {
+                    current.css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: current.uploadOnly });
+                }
+            }
+            status(all ? "Sauvegardes Cloud supprimées." : "Sauvegarde Cloud supprimée · " + label(selected[0].key));
+        } catch (error) {
+            if (!active()) return;
+            if (isUnauthorized(error)) {
+                stop();
+                return status("La clé a été refusée. La session Cloud est arrêtée.");
+            }
+            const detail = error instanceof SunbirdCloudJsonError && error.code === "version_conflict"
+                ? "La sauvegarde a changé sur un autre appareil. Rouvre la gestion Cloud avant de réessayer."
+                : "Impossible de gérer les sauvegardes Cloud.";
+            status(removed ? "Une sauvegarde supprimée. " + detail : detail);
+        } finally {
+            current.actionOpen = false;
+        }
+    }
+
     host.commands.register({
         name: "midnightcord-cloud-direct",
         description: "Synchroniser les réglages chiffrés directement avec Midnightcord Cloud",
@@ -584,7 +681,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 } else if (remembered?.forget(accountId)) {
                     revokePublication(accountId);
                 }
-                startSession(current, settings, options, persistent);
+                startSession(current, settings, options, persistent, persistent ? remembered?.read(accountId) : undefined);
             } catch {
                 if (canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
             } finally {
@@ -600,6 +697,10 @@ export function registerSunbirdCloudDirect<Baseline>(
         resumeOnStartup,
         gifTeamsCloudAccess,
         historyButton: { label: historyTitle, onPress: openHistory },
+        get manageButtons() {
+            const current = session;
+            return current && isCurrent(current) && canPair(current.accountId) ? [{ label: manageTitle, onPress: manageCloud }] : [];
+        },
         get manualButtons() {
             const current = session;
             if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];

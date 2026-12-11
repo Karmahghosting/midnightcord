@@ -17,10 +17,17 @@ export const maxSunbirdCloudQuickCssBytes = 256 * 1024;
 const maxQuickCssEnvelopeBytes = maxSunbirdCloudQuickCssBytes + minEnvelopeBytes;
 
 type ItemKey = CloudManifestEntry["key"];
-type CloudPath = "/v1/cloud/manifest" | `/v1/cloud/data/${ItemKey}`
+type CloudDeletePath = "/v1/cloud/account" | `/v1/cloud/data/${ItemKey}`;
+type CloudPath = "/v1/cloud/manifest" | CloudDeletePath
     | `/v1/cloud/history/${ItemKey}` | `/v1/cloud/history/${ItemKey}/${number}`;
 
-type HostFetch = (url: string, init: { method: "GET" | "PUT"; headers: Record<string, string>; body?: string; }) => Promise<{
+interface CloudRequest {
+    method: "GET" | "PUT" | "DELETE";
+    headers: Record<string, string>;
+    body?: string;
+}
+
+type HostFetch = (url: string, init: CloudRequest) => Promise<{
     status: number;
     ok: boolean;
     text(): string;
@@ -121,18 +128,12 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         if (actual !== checksum) throw new SunbirdCloudJsonError("integrity");
     }
 
-    async function request(credential: string, path: CloudPath, maxLength: number, update?: ItemUpload, isCurrent?: () => boolean) {
+    async function authorizedRequest(credential: string, path: CloudPath, init: CloudRequest, isCurrent?: () => boolean) {
         requireCurrent(credential, isCurrent);
-        const headers: Record<string, string> = { Accept: mediaType, Authorization: `Bearer ${credential}` };
-        if (update) {
-            headers["Content-Type"] = mediaType;
-            headers["If-Match"] = update.ifMatch;
-            headers["X-Midnightcord-Checksum"] = update.checksum;
-        }
-
+        const headers = { ...init.headers, Accept: mediaType, Authorization: `Bearer ${credential}` };
         let response: Awaited<ReturnType<HostFetch>>;
         try {
-            response = await hostFetch(origin + path, { method: update ? "PUT" : "GET", headers, ...(update && { body: JSON.stringify({ data: update.data }) }) });
+            response = await hostFetch(origin + path, { ...init, headers });
         } catch {
             requireCurrent(credential, isCurrent);
             throw new SunbirdCloudJsonError("unavailable");
@@ -144,6 +145,20 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         if (response.status === 413) throw new SunbirdCloudJsonError("capacity");
         if (response.status === 422) throw new SunbirdCloudJsonError("integrity");
         if (response.status === 429) throw new SunbirdCloudJsonError("rate_limited");
+        return response;
+    }
+
+    async function request(credential: string, path: CloudPath, maxLength: number, update?: ItemUpload, isCurrent?: () => boolean) {
+        const headers: Record<string, string> = {};
+        if (update) {
+            headers["Content-Type"] = mediaType;
+            headers["If-Match"] = update.ifMatch;
+            headers["X-Midnightcord-Checksum"] = update.checksum;
+        }
+        const response = await authorizedRequest(credential, path, {
+            method: update ? "PUT" : "GET", headers, ...(update && { body: JSON.stringify({ data: update.data }) })
+        }, isCurrent);
+        requireCurrent(credential, isCurrent);
         const expectedStatus = update?.ifMatch === "*" ? 201 : 200;
         if (response.status !== expectedStatus || !response.ok) throw new SunbirdCloudJsonError("unavailable");
 
@@ -201,6 +216,14 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         return entry;
     }
 
+    async function remove(path: CloudDeletePath, headers: Record<string, string>, isCurrent?: () => boolean) {
+        if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        const credential = requireCredential();
+        const response = await authorizedRequest(credential, path, { method: "DELETE", headers }, isCurrent);
+        requireCurrent(credential, isCurrent);
+        if (response.status !== 204 || !response.ok) throw new SunbirdCloudJsonError("unavailable");
+    }
+
     return {
         async getManifest(): Promise<CloudManifest> {
             const value = await request(requireCredential(), "/v1/cloud/manifest", maxMetadataLength);
@@ -246,6 +269,14 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         },
         async putQuickCss(upload: ItemUpload, isCurrent?: () => boolean) {
             return putItem("quickCss", upload, maxQuickCssEnvelopeBytes, isCurrent);
+        },
+        async deleteItem(expected: CloudManifestEntry, isCurrent?: () => boolean) {
+            const entry = parseEntry(expected);
+            if (!entry) throw new SunbirdCloudJsonError("invalid_request");
+            return remove(`/v1/cloud/data/${entry.key}`, { "If-Match": entry.etag }, isCurrent);
+        },
+        async deleteAccount(isCurrent?: () => boolean) {
+            return remove("/v1/cloud/account", { "X-Midnightcord-Confirm": "delete-account" }, isCurrent);
         }
     };
 }

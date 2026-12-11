@@ -31,6 +31,7 @@ const cloudOrigin = "https://api.midnightcord.fr";
 const manifestPath = "/v1/cloud/manifest";
 const settingsPath = "/v1/cloud/data/settings";
 const quickCssPath = "/v1/cloud/data/quickCss";
+const accountPath = "/v1/cloud/account";
 const teamsPath = "/v1/cloud/gif-teams";
 const nativeSessionPath = `${teamsPath}/native-session`;
 
@@ -77,7 +78,9 @@ async function localCloud(t) {
             assert.equal(target.origin, cloudOrigin);
             assert.equal(target.username, "");
             assert.equal(target.password, "");
-            assert.ok(init.method === "GET" || init.method === "PUT" && [settingsPath, quickCssPath].includes(target.pathname));
+            const items = [settingsPath, quickCssPath];
+            assert.ok(init.method === "GET" || (init.method === "PUT" && items.includes(target.pathname))
+                || (init.method === "DELETE" && [...items, accountPath].includes(target.pathname)));
             return request(target.pathname, init, target.search);
         }
     };
@@ -1013,6 +1016,125 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
     await advance();
     assert.equal(writes.length, 2);
     assert.deepEqual(setters, []);
+});
+
+test("Cloud management confirms exact revisions, preserves local values, and forgets the erased Cloud identity", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const otherOwner = "223456789012345678";
+    const key = createCloudKey();
+    const anotherKey = createCloudKey();
+    const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key) };
+    const foreign = { Authorization: "Bearer " + await deriveCloudAuthorization(anotherKey) };
+    const backup = units => JSON.stringify({ settings: { plugins: { UnitConverter: { myUnits: units } } } });
+    const put = async (path, text, match = "*", using = { key, headers }) => {
+        const bytes = await encryptCloudPayload(using.key, text);
+        const response = await request(path, { method: "PUT", headers: {
+            ...using.headers, "Content-Type": "application/octet-stream", "If-Match": match,
+            "X-Midnightcord-Checksum": await checksumBytes(bytes)
+        }, body: bytes });
+        assert.equal(response.status, match === "*" ? 201 : 200);
+        return response.json();
+    };
+    const saved = await put(settingsPath, backup("metric"));
+    let remoteSettings = await put(settingsPath, backup("imperial"), saved.etag);
+    const css = await put(quickCssPath, ".remote {}");
+    const unrelated = await put(settingsPath, backup("imperial"), "*", { key: anotherKey, headers: foreign });
+
+    const rememberedKey = "cloudDirectProfile.v1." + account;
+    const unrelatedProfile = "cloudDirectProfile.v1." + otherOwner;
+    const unrelatedRecord = { mode: "css", protectedKey: "ff" };
+    const storage = new Map();
+    const deletes = [];
+    const toasts = [];
+    const cleanups = [];
+    const commands = new Map();
+    let choice = label => label.startsWith("Réglages");
+    let confirm = () => 1;
+    let units = "imperial";
+    const started = Promise.withResolvers();
+    const module = registerCloudSettingsImport({
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload(fn) { cleanups.push(fn); },
+        discord: { async me() { return { id: account }; } },
+        storage: {
+            get: storage.get.bind(storage), set: storage.set.bind(storage), delete: storage.delete.bind(storage),
+            keys: () => [...storage.keys()]
+        },
+        sleep() { started.resolve(); return new Promise(() => {}); },
+        async fetch(url, init) {
+            const response = await transport(url, init);
+            if (init.method === "DELETE") {
+                deletes.push({ path: new URL(url).pathname, status: response.status, match: init.headers["If-Match"],
+                    confirm: init.headers["X-Midnightcord-Confirm"] });
+            }
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        ui: {
+            copy() {},
+            toast(value) { toasts.push(value); },
+            async showSheet(sheet) {
+                for (const option of ["Recevoir les réglages", "Reprendre sur ce PC"]) {
+                    if (sheet.options.includes(option)) return sheet.options.indexOf(option);
+                }
+                if (sheet.title === "Gérer les sauvegardes Cloud") return sheet.options.findIndex(choice);
+                return confirm(sheet);
+            }
+        }
+    }, { unitConverterUnits: { title: "Unités", default: "imperial" } }, {
+        get unitConverterUnits() { return units; },
+        set unitConverterUnits(value) { units = value; }
+    }, { protect: async () => "aa", unprotect: async () => assert.fail("This fixture must start with an explicit Cloud key") });
+    t.after(() => cleanups.forEach(fn => fn()));
+    assert.ok(!module.buttons.some(button => button.label === "Gérer les sauvegardes Cloud"));
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+    });
+    await started.promise;
+    storage.set(unrelatedProfile, unrelatedRecord);
+    assert.deepEqual(storage.get(rememberedKey), { mode: "receive", protectedKey: "aa" });
+    const { onPress: manage } = module.buttons.find(button => button.label === "Gérer les sauvegardes Cloud");
+    await manage();
+    assert.deepEqual(deletes, []);
+
+    confirm = async sheet => {
+        assert.match(sheet.text, /Réglages · v2/);
+        remoteSettings = await put(settingsPath, backup("metric"), remoteSettings.etag);
+        return 0;
+    };
+    await manage();
+    assert.equal(deletes[0]?.status, 412);
+    assert.match(toasts.at(-1), /changé sur un autre appareil/);
+    assert.equal(units, "imperial");
+
+    confirm = () => 0;
+    await manage();
+    assert.deepEqual(deletes[1], { path: settingsPath, status: 204, match: remoteSettings.etag, confirm: undefined });
+    const history = await request("/v1/cloud/history/settings", { headers });
+    assert.deepEqual((await history.json()).entries, []);
+    assert.equal((await request(quickCssPath, { headers })).headers.get("etag"), css.etag);
+    assert.equal(units, "imperial");
+
+    const restored = await put(settingsPath, backup("metric"));
+    choice = option => option === "Supprimer toutes les sauvegardes";
+    await manage();
+    assert.deepEqual(deletes.slice(2).map(({ path, status, match }) => [path, status, match]).sort(), [
+        [quickCssPath, 204, css.etag], [settingsPath, 204, restored.etag]
+    ]);
+    assert.ok(storage.has(rememberedKey));
+
+    await put(quickCssPath, ".cloud {}");
+    choice = option => option === "Supprimer l’espace Cloud";
+    await manage();
+    assert.deepEqual(deletes.at(-1), { path: accountPath, status: 204, match: undefined, confirm: "delete-account" });
+    assert.ok(!storage.has(rememberedKey));
+    assert.deepEqual(storage.get(unrelatedProfile), unrelatedRecord);
+    assert.equal((await request(quickCssPath, { headers })).status, 404);
+    assert.equal((await request(settingsPath, { headers: foreign })).headers.get("etag"), unrelated.etag);
+    assert.equal(units, "imperial");
+    assert.ok(!module.buttons.some(button => button.label === "Gérer les sauvegardes Cloud"));
 });
 
 test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {

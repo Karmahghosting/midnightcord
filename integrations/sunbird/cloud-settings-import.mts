@@ -42,7 +42,7 @@ interface Host {
     };
     onAccountSwitch(listener: (userId: string) => void): void;
     onUnload(cleanup: () => void): void;
-    fetch?(url: string, init: { method: "GET" | "PUT"; headers: Record<string, string>; body?: string; }): Promise<{
+    fetch?(url: string, init: { method: "GET" | "PUT" | "DELETE"; headers: Record<string, string>; body?: string; }): Promise<{
         status: number; ok: boolean; text(): string;
     }>;
     sleep?(ms: number): Promise<void>;
@@ -379,7 +379,7 @@ export function registerCloudSettingsImport(
                     host.ui.copy(JSON.stringify({ plugins }, null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
-            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [...direct.manualButtons, direct.historyButton, direct.stopButton] : [])];
+            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [...direct.manualButtons, direct.historyButton, ...direct.manageButtons, direct.stopButton] : [])];
         }
     };
 }

@@ -35,6 +35,22 @@ function memory(entries = []) {
     };
 }
 
+test("forgetting an erased Cloud identity preserves a replacement profile for the same Discord user", () => {
+    const stored = { mode: "receive", protectedKey: blob };
+    const storage = memory([[profileKey(owner), stored]]);
+    const remembered = createSunbirdRememberedCloud(storage, {
+        protect: () => assert.fail("This path only removes a matching protected record"),
+        unprotect: () => assert.fail("This path only compares protected records")
+    }, async () => ({ id: owner }));
+    const expected = remembered.read(owner);
+    const replacement = { mode: "receive", protectedKey: "ff" };
+    storage.set(profileKey(owner), replacement);
+    assert.equal(remembered.forget(owner, expected), false);
+    assert.deepEqual(remembered.read(owner), replacement);
+    assert.equal(remembered.forget(owner, replacement), true);
+    assert.equal(remembered.read(owner), undefined);
+});
+
 function fixture(storage, firstAccount = owner, loadGate) {
     const commands = new Map();
     const requests = [];
