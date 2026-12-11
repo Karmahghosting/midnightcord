@@ -1,0 +1,131 @@
+/*
+ * Select an installed Sunbird theme referenced by a Vencord export.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import * as migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+import { readSunbirdThemeSelection } from "./theme-library.mjs";
+
+const { MAX_THEMES, parseBackupObject, safeThemeName } =
+    (Reflect.get(migrationEngine, "default") as typeof migrationEngine | undefined) ?? migrationEngine;
+const pageSize = 8;
+
+interface InstalledTheme { id: string; name: string; active: boolean; }
+export interface VencordInstalledThemeHost {
+    supported(): boolean;
+    list(): InstalledTheme[];
+    apply(id: string): void;
+}
+type Sheet = { title: string; text: string; options: string[]; };
+type Outcome = "applied" | "cancelled" | "stale" | "failed";
+
+export function readVencordExportThemeSelection(data: unknown) {
+    const { settings } = parseBackupObject(data);
+    const enabledThemes: unknown = settings.enabledThemes;
+    const malformed = enabledThemes !== undefined && (!Array.isArray(enabledThemes) || enabledThemes.length > MAX_THEMES);
+    const files = Array.isArray(enabledThemes) && !malformed ? enabledThemes.filter(safeThemeName) : [];
+    const ids = readSunbirdThemeSelection(files) ?? [];
+    const online = [settings.themeLinks, settings.enabledThemeLinks].some(links => Array.isArray(links) && links.length);
+    if (!malformed && !online && (!Array.isArray(enabledThemes) || !enabledThemes.length)) return;
+    return { ids, malformed, online };
+}
+
+function displayName(name: unknown, fallback: string) {
+    if (typeof name !== "string") return fallback;
+    return name.slice(0, 100).replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029\uD800-\uDFFF]/gu, " ").trim() || fallback;
+}
+
+export function prepareVencordThemeImport(
+    themes: Partial<VencordInstalledThemeHost> | undefined,
+    selection: NonNullable<ReturnType<typeof readVencordExportThemeSelection>>,
+    active: () => boolean
+) {
+    const notes = [];
+    if (selection.online) notes.push("La sélection utilise les fichiers déjà installés dans Sunbird.");
+    if (selection.malformed) notes.push("La liste des thèmes locaux dans l’export est invalide.");
+    if (!selection.ids.length) {
+        if (!selection.malformed && !selection.online) notes.push("L’export ne référence aucun fichier de thème compatible.");
+        return { kind: "unavailable" as const, preview: notes.join("\n") };
+    }
+    if (typeof themes?.supported !== "function" || typeof themes.list !== "function" || typeof themes.apply !== "function") {
+        notes.push("Cette version de Sunbird ne permet pas de choisir un thème installé.");
+        return { kind: "unavailable" as const, preview: notes.join("\n") };
+    }
+    const supported = themes.supported.bind(themes);
+    const list = themes.list.bind(themes);
+    const apply = themes.apply.bind(themes);
+
+    function snapshot() {
+        if (!active() || !supported()) return;
+        const catalogue = list();
+        const selected = catalogue.filter(theme => theme?.active === true);
+        if (selected.length > 1 || (selected.length === 1 && typeof selected[0].id !== "string")) return;
+        const activeId = selected[0]?.id;
+        const candidates = [];
+        for (const id of selection.ids) {
+            const matches = catalogue.filter(theme => theme?.id === id);
+            if (matches.length === 1) candidates.push({ id, name: displayName(matches[0].name, id) });
+        }
+        if (!active()) return;
+        return {
+            activeId, candidates,
+            activeName: selected.length ? displayName(selected[0].name, "Thème installé") : "Aucun thème installé actif"
+        };
+    }
+
+    let before;
+    try { before = snapshot(); } catch { }
+    if (!before) {
+        notes.push("Impossible de vérifier les thèmes installés sur cette version de Sunbird.");
+        return { kind: "unavailable" as const, preview: notes.join("\n") };
+    }
+    const { activeId, activeName, candidates } = before;
+    const missing = selection.ids.length - candidates.length;
+    if (missing) notes.push(`${missing} référence(s) à un fichier absent du dossier des thèmes Sunbird.`);
+    const choices = candidates.filter(({ id }) => id !== activeId);
+    if (!choices.length) {
+        if (candidates.length) notes.push("Le thème de l’export déjà installé est actif.");
+        else notes.push("Aucun thème de cet export n’est installé dans Sunbird.");
+        return { kind: "unavailable" as const, preview: notes.join("\n") };
+    }
+    notes.push(`${choices.length} thème(s) de l’export sont disponibles dans Sunbird. Tu peux choisir un seul thème de base.`);
+    notes.push("Cette action active un fichier déjà installé dans Sunbird.");
+
+    return {
+        kind: "ready" as const,
+        preview: notes.join("\n"),
+        async choose(showSheet: (sheet: Sheet) => Promise<number>, verifyAccount: () => boolean): Promise<Outcome> {
+            try {
+                let offset = 0;
+                while (verifyAccount() && active()) {
+                    const visible = choices.slice(offset, offset + pageSize);
+                    const options = visible.map(({ id }) => `Activer ${id}`);
+                    const previous = offset ? options.push("Page précédente") - 1 : -1;
+                    const next = offset + pageSize < choices.length ? options.push("Page suivante") - 1 : -1;
+                    const picked = await showSheet({
+                        title: "Thèmes déjà installés",
+                        text: [`Thème de base actuel · ${activeName}`, ...visible.map(({ id, name }) => name === id ? id : `${name} (${id})`)].join("\n"),
+                        options: [...options, "Annuler"]
+                    });
+                    if (!active()) return "cancelled";
+                    if (previous !== -1 && picked === previous) { offset -= pageSize; continue; }
+                    if (next !== -1 && picked === next) { offset += pageSize; continue; }
+                    const chosen = Number.isSafeInteger(picked) ? visible[picked] : undefined;
+                    if (!chosen || !verifyAccount() || !active()) return "cancelled";
+
+                    // The native API exposes no conditional theme setter. Revalidate immediately
+                    // before this independent action and never force a rollback over another edit.
+                    const current = snapshot();
+                    if (!current || current.activeId !== activeId || current.activeName !== activeName
+                        || !current.candidates.some(theme => theme.id === chosen.id && theme.name === chosen.name)) return "stale";
+                    apply(chosen.id);
+                    if (!active()) return "cancelled";
+                    return snapshot()?.activeId === chosen.id ? "applied" : "failed";
+                }
+                return "cancelled";
+            } catch {
+                return active() ? "failed" : "cancelled";
+            }
+        }
+    };
+}

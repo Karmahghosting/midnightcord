@@ -11,7 +11,7 @@ const account = "123456789012345678";
 const otherAccount = "223456789012345678";
 const privateFixture = "fixture-sensitive-content";
 
-function fixture({ writableSwitches = [], writableTimestamp = false, failingKey, quickCss } = {}) {
+function fixture({ writableSwitches = [], writableTimestamp = false, failingKey, quickCss, installedThemes, activeTheme } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
         messageRemindersEnabled: false, viewIconsFormat: "webp", googleThatEngine: "Google", ingtoninatorMode: "active",
@@ -32,7 +32,7 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey,
     const sheets = [];
     const replies = [];
     const copied = [];
-    const theme = { css: quickCss, writes: [] };
+    const theme = { css: quickCss, writes: [], localThemes: installedThemes, activeTheme, activations: [] };
     let activeCommand;
     let switchAccount;
     const definitions = {};
@@ -55,15 +55,21 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey,
         commands: { register(command) { activeCommand = command; } },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload() {},
-        themes: quickCss === undefined ? undefined : {
+        themes: quickCss === undefined && !installedThemes ? undefined : {
             supported: () => true,
-            quickCss: () => theme.css,
-            setQuickCss(next, expected) {
-                if (theme.css !== expected) return false;
-                theme.writes.push({ next, expected });
-                theme.css = next;
-                return true;
-            }
+            ...(quickCss !== undefined && {
+                quickCss: () => theme.css,
+                setQuickCss(next, expected) {
+                    if (theme.css !== expected) return false;
+                    theme.writes.push({ next, expected });
+                    theme.css = next;
+                    return true;
+                }
+            }),
+            ...(installedThemes && {
+                list: () => theme.localThemes.map(id => ({ id, name: id, active: theme.activeTheme === id })),
+                apply(id) { theme.activations.push(id); theme.activeTheme = id; }
+            })
         },
         ui: { copy(text) { copied.push(JSON.parse(text)); }, showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve })) }
     }, definitions, settings);
@@ -272,4 +278,65 @@ test("a failed settings write rolls back the QuickCSS part of the same import", 
     assert.equal(f.theme.css, existingCss);
     assert.deepEqual(f.theme.writes.map(({ next }) => next), [importedCss, existingCss]);
     assert.match(f.replies.at(-1), /QuickCSS précédent a été rétabli/);
+});
+
+const ocean = "Ocean.theme.css";
+const forest = "Forest.theme.css";
+const missing = "Absent.theme.css";
+const themeExport = JSON.stringify({
+    settings: {
+        plugins: { UnitConverter: { myUnits: "metric" } },
+        enabledThemes: [forest, missing],
+        themeLinks: ["https://themes.example.test/unused.theme.css?key=private-fixture"]
+    },
+    quickCss: importedCss
+});
+
+test("the file restore offers a separate opt-in theme selection while preserving the other action choices", async () => {
+    const f = fixture({ installedThemes: [ocean, forest], activeTheme: ocean, quickCss: existingCss });
+    const pending = f.run(themeExport);
+    const initial = f.sheets[0];
+    assert.deepEqual(initial.options, ["Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Choisir un thème installé", "Annuler"]);
+    assert.match(initial.text, /1 référence\(s\) à un fichier absent/);
+    assert.doesNotMatch(initial.text, /example\.test|private-fixture/);
+    initial.resolve(3);
+    await Promise.resolve();
+    assert.deepEqual(f.theme.activations, []);
+    assert.deepEqual(f.sheets[1].options, [`Activer ${forest}`, "Annuler"]);
+    assert.match(f.sheets[1].text, /Thème de base actuel · Ocean\.theme\.css/);
+    f.sheets[1].resolve(0);
+    await pending;
+    assert.deepEqual(f.theme.activations, [forest]);
+    assert.equal(f.theme.css, existingCss);
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.match(f.replies.at(-1), /thème installé a été activé/);
+
+    const combined = fixture({ installedThemes: [ocean, forest], activeTheme: ocean, quickCss: existingCss });
+    const importingSettings = combined.run(themeExport);
+    combined.sheets[0].resolve(1);
+    await importingSettings;
+    assert.deepEqual(combined.theme.activations, []);
+    assert.equal(combined.theme.css, importedCss);
+    assert.equal(combined.values.unitConverterUnits, "metric");
+});
+
+test("an installed theme can be activated with the stock API while missing or stale files are left untouched", async () => {
+    const stock = fixture({ installedThemes: [ocean, forest], activeTheme: ocean });
+    const pending = stock.run(themeExport);
+    assert.match(stock.sheets[0].text, /QuickCSS nécessite une version Sunbird/);
+    stock.sheets[0].resolve(1);
+    await Promise.resolve();
+    stock.theme.localThemes = [ocean];
+    stock.sheets[1].resolve(0);
+    await pending;
+    assert.deepEqual(stock.theme.activations, []);
+    assert.match(stock.replies.at(-1), /fichier choisi a changé/);
+
+    const unavailable = fixture({ installedThemes: [ocean], activeTheme: ocean });
+    const unmatched = unavailable.run(themeExport);
+    assert.deepEqual(unavailable.sheets[0].options, ["Appliquer", "Annuler"]);
+    assert.match(unavailable.sheets[0].text, /Aucun thème de cet export n’est installé/);
+    unavailable.sheets[0].resolve(1);
+    await unmatched;
+    assert.deepEqual(unavailable.theme.activations, []);
 });

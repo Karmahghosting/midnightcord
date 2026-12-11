@@ -6,6 +6,7 @@
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
 import { maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss } from "./cloud-file-quickcss.mjs";
+import { prepareVencordThemeImport, readVencordExportThemeSelection, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
@@ -49,12 +50,13 @@ interface Host {
         status: number; ok: boolean; text(): string;
     }>;
     sleep?(ms: number): Promise<void>;
-    themes?: Parameters<typeof registerSunbirdCloudDirect>[0]["themes"];
+    themes?: Parameters<typeof registerSunbirdCloudDirect>[0]["themes"] & Partial<VencordInstalledThemeHost>;
     storage?: Parameters<typeof createSunbirdRememberedCloud>[0];
     discord?: { me?: Parameters<typeof createSunbirdRememberedCloud>[2]; };
     ui: {
         copy(text: string): void;
         toast?(text: string): void;
+        currentPlace?(): { currentUserId?: string | null; };
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
 }
@@ -387,7 +389,7 @@ export function registerCloudSettingsImport(
 
     host.commands.register({
         name: "midnightcord-restaurer",
-        description: "Restaurer les réglages et le QuickCSS depuis un export Midnightcord ou Vencord",
+        description: "Restaurer des réglages, du QuickCSS ou un thème déjà installé depuis un export JSON",
         options: [{ name: "fichier", type: "attachment", description: "Export JSON Midnightcord ou Vencord", required: true }],
         async execute(_args, context) {
             if (unloaded) return;
@@ -431,20 +433,34 @@ export function registerCloudSettingsImport(
                 if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
                 if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
                 const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
+                const themeSelection = readVencordExportThemeSelection(exportData);
+                const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
+                const theme = themePlan?.kind === "ready" ? themePlan : undefined;
                 const settingsPreview = previewPlan(proposed).trim();
-                const notes = [settingsPreview, cssNotice].filter(Boolean).join("\n\n");
-                if (!changes.length && !css) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
+                const notes = [settingsPreview, cssNotice, themePlan?.preview].filter(Boolean).join("\n\n");
+                if (!changes.length && !css && !theme) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
 
-                const actions = [];
-                if (changes.length) actions.push({ label: css ? "Appliquer les réglages" : "Appliquer", settings: true, css: false });
+                const actions: { label: string; settings?: true; css?: true; theme?: true; }[] = [];
+                if (changes.length) actions.push({ label: css || theme ? "Appliquer les réglages" : "Appliquer", settings: true });
                 if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
-                if (css) actions.push({ label: "Importer le QuickCSS", settings: false, css: true });
+                if (css) actions.push({ label: "Importer le QuickCSS", css: true });
+                if (theme) actions.push({ label: "Choisir un thème installé", theme: true });
                 const selected = actions[await host.ui.showSheet({
                     title,
                     text: [notes, css?.preview].filter(Boolean).join("\n\n"),
                     options: [...actions.map(({ label }) => label), "Annuler"]
                 })];
                 if (!active() || !selected) return;
+                if (selected.theme && theme) {
+                    const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), () => {
+                        if (!active()) return false;
+                        return typeof host.ui.currentPlace !== "function" || host.ui.currentPlace()?.currentUserId === context.currentUserId;
+                    });
+                    if (!active() || outcome === "cancelled") return;
+                    if (outcome === "stale") return reply("Le thème actif ou le fichier choisi a changé pendant l’aperçu. Relance la restauration.");
+                    if (outcome === "failed") return reply("Impossible de confirmer le changement. Vérifie le thème actif dans Sunbird.");
+                    return reply("Le thème installé a été activé.");
+                }
                 const settingsUnchanged = () => changes.every(({ key, previous }) => settings[key] === previous);
                 if (selected.settings && !settingsUnchanged()) {
                     return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
@@ -482,7 +498,7 @@ export function registerCloudSettingsImport(
 
     return {
         title,
-        description: "Sélectionne /midnightcord-restaurer dans les commandes locales Sunbird pour appliquer un fichier de réglages exporté depuis Midnightcord Cloud.",
+        description: "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         readThemeSelection: direct?.readThemeSelection,
         get buttons() {
