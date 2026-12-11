@@ -93,7 +93,9 @@ export function addSettingsShare(core, coordinator, id) {
 
     const share = {
         suite: wasmSettingsSuite, coordinator,
-        keys: provider.fields.map(({ option, kind, writable }) => ({ key: option, kind, ...(writable && { write: true }) }))
+        keys: provider.fields.map(({ option, kind, writable, syncable }) => ({
+            key: option, kind, ...(writable && { write: true }), ...(writable && syncable && { sync: true })
+        }))
     };
     const closing = text.lastIndexOf("}");
     const updatedManifest = Buffer.from(text.slice(0, closing) + ',"settings-share":' + JSON.stringify(share) + text.slice(closing));
@@ -182,7 +184,8 @@ export async function buildSunbirdWasm(root, coordinator) {
                 if (!oneManifest(validated, true).data.equals(expected)) throw manifestError();
                 settingsSidecars.push({
                     id: provider.id, sha256: createHash("sha256").update(validated).digest("hex"),
-                    writable: provider.fields.some(field => field.writable)
+                    writable: provider.fields.some(field => field.writable),
+                    syncable: provider.fields.some(field => field.writable && field.syncable)
                 });
             }
         }

@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { createWasmSettingsSync } from "../wasm-settings-sync.mts";
+
+const account = "123456789012345678";
+
+test("automatic settings require a current Cloud scope and distinct native approval", async () => {
+    let owner = account;
+    let active = true;
+    const calls = [];
+    const approvals = [];
+    const module = createWasmSettingsSync(id => {
+        calls.push(["request", id]);
+        const consent = Promise.withResolvers();
+        approvals.push(consent);
+        return {
+            approved: consent.promise,
+            read: () => ({ logVideo: true, logStream: false, foreign: true }),
+            async compareAndSet(key, old, next) { calls.push(["write", key, old, next]); return "applied"; },
+            close() { calls.push("close"); }
+        };
+    }, () => owner, () => {});
+    assert.deepEqual(module.buttons, []);
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", true, false), "unavailable");
+    module.setScope({ accountId: account, active: () => active });
+    const button = module.buttons.find(item => item.label === "Synchroniser automatiquement · Journal vocal");
+    button.onPress();
+    assert.equal(module.canReceive("sunbirdVoiceLogVideo"), false);
+    assert.equal(module.read("sunbirdVoiceLogVideo"), undefined);
+    approvals[0].resolve(true);
+    await Promise.resolve();
+    assert.equal(module.read("sunbirdVoiceLogVideo"), true);
+    assert.equal(module.read("foreign"), undefined);
+    assert.equal(module.canReceive("sunbirdVoiceLogVideo"), true);
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", false, true), "conflict");
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", true, 0), "unavailable");
+    assert.deepEqual(calls, [["request", "Midnightcord-VoiceChannelLog"]]);
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", true, false), "applied");
+    assert.deepEqual(calls.at(-1), ["write", "logVideo", true, false]);
+
+    owner = "223456789012345678";
+    assert.equal(module.anyReady(), false);
+    assert.deepEqual(module.buttons, []);
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", true, false), "unavailable");
+    active = false;
+    module.setScope();
+    assert.equal(calls.at(-1), "close");
+});
+
+test("replacing or stopping the Cloud session revokes outstanding native leases", async () => {
+    const approvals = [];
+    const writes = [];
+    let closes = 0;
+    const module = createWasmSettingsSync(() => {
+        const consent = Promise.withResolvers();
+        approvals.push(consent);
+        return {
+            approved: consent.promise, read: () => ({ notificationVolume: 42 }),
+            compareAndSet() { const native = Promise.withResolvers(); writes.push(native); return native.promise; },
+            close() { closes++; }
+        };
+    }, () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons[0].onPress();
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons[0].onPress();
+    approvals[0].resolve(true);
+    await Promise.resolve();
+    assert.equal(module.anyReady(), false);
+    approvals[1].resolve(true);
+    await Promise.resolve();
+    const writing = module.compareAndSet("sunbirdNotificationVolume", 42, 0);
+    assert.equal(writes.length, 1);
+    module.setScope();
+    writes[0].resolve("applied");
+    assert.equal(await writing, "applied-stale");
+    assert.equal(closes, 2);
+    assert.equal(module.read("sunbirdNotificationVolume"), undefined);
+});

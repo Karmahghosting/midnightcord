@@ -3,12 +3,12 @@
 export const wasmSettingsSuite = "org.midnightcord.display";
 
 /** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number }} SettingKind */
-/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; writable?: true }} Setting */
+/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; writable?: true; syncable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
 function switchSetting(option, key, title) {
-    return { option, key, title, default: true, kind: { type: "switch" }, writable: true };
+    return { option, key, title, default: true, kind: { type: "switch" }, writable: true, syncable: true };
 }
 
 /** @type {Provider} */
@@ -20,7 +20,7 @@ const notificationVolumeProvider = {
     consentLabel: "le volume",
     fields: [{
         option: "notificationVolume", key: "sunbirdNotificationVolume", title: "Volume des notifications",
-        default: 100, kind: { type: "number", min: 0, max: 100 }, writable: true
+        default: 100, kind: { type: "number", min: 0, max: 100 }, writable: true, syncable: true
     }]
 };
 

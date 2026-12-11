@@ -18,6 +18,7 @@ import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferences } from "./preferences.ts";
+import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
 
 const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 
@@ -68,6 +69,7 @@ interface Host {
     prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
     prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
     prepareWasmRestore?: Parameters<typeof runManualCloudDownload>[0]["prepareWasmRestore"];
+    automaticWasmSettings?: SunbirdWasmAutomaticSettings;
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
@@ -97,7 +99,10 @@ export function registerSunbirdCloudDirect<Baseline>(
     canPair: (userId: string | null) => boolean,
     canBegin: () => boolean,
     capture: (uploadOnly?: boolean) => Baseline,
-    reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean, checkpoint?: SunbirdUploadItem) => PendingWrite | undefined,
+    reconcileSettings: (
+        preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean,
+        checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void
+    ) => PendingWrite | undefined,
     recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void
 ) {
     interface Session {
@@ -147,6 +152,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         pairing = undefined;
         const current = session;
         session = undefined;
+        host.automaticWasmSettings?.setScope();
         current?.cancelWasmRestore?.();
         current?.crypto.close();
     }
@@ -270,6 +276,9 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
         session = started;
         pairing = undefined;
+        if (!started.manual && !started.uploadOnly) {
+            host.automaticWasmSettings?.setScope({ accountId, active: () => isWasmSyncActive(started) });
+        }
         if (session.manual) {
             void expireManual(session);
         } else {
@@ -341,6 +350,37 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    function isWasmSyncActive(current: Session) {
+        return isCurrent(current) && !current.manual && !current.uploadOnly && canPair(current.accountId)
+            && isWasmForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
+    }
+
+    async function applyWasmSettings(current: Session, entry: CloudManifestEntry, changes: readonly PendingWasmSetting[]) {
+        const automatic = host.automaticWasmSettings;
+        if (!automatic || !changes.length) return;
+        let conflict = false;
+        let restart = false;
+        let saveFailed = false;
+        for (const change of changes) {
+            if (!isWasmSyncActive(current)) return;
+            if (!automatic.canReceive(change.key)) continue;
+            // Each native change must still target the revision read before reconciliation.
+            const { entries } = await current.cloud.getManifest();
+            if (!isWasmSyncActive(current)) return;
+            const latest = entries.find(candidate => candidate.key === "settings");
+            if (latest?.etag !== entry.etag || latest.size !== entry.size || latest.updatedAt !== entry.updatedAt || latest.version !== entry.version) break;
+            const outcome = await automatic.compareAndSet(change.key, change.previous, change.next);
+            if (!isWasmSyncActive(current)) return;
+            if (outcome === "applied" || outcome === "unchanged" || outcome === "callback-failed") change.acknowledge();
+            if (outcome === "callback-failed") restart = true;
+            if (outcome === "save-failed") saveFailed = true;
+            if (outcome === "conflict") { change.conflict(); conflict = true; }
+        }
+        if (conflict) status("Un réglage Rust a changé pendant la réception. Les deux valeurs sont conservées.");
+        if (restart) status("Un réglage Rust a été enregistré. Redémarre le module pour terminer son application.");
+        if (saveFailed) status("Sunbird n’a pas pu enregistrer un réglage Rust. Vérifie sa valeur.");
+    }
+
     async function applySettings(current: Session, entry: CloudManifestEntry) {
         const nonceSource = current.nonceSource;
         let snapshot = current.settingsSnapshot;
@@ -348,7 +388,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             current.settingsSnapshot = undefined;
             const incoming = await readSunbirdCloudSettingsSnapshot(current.cloud, current.crypto, entry);
             snapshot = { revision: entry.etag, ...incoming };
-        } else if (!nonceSource) {
+        } else if (!nonceSource && !host.automaticWasmSettings?.anyReady()) {
             return;
         }
         if (!isCurrent(current)) return;
@@ -364,8 +404,14 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
             current.unacknowledged = undefined;
         }
-        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint);
+        const wasmChanges: PendingWasmSetting[] = [];
+        const queueWasm = host.automaticWasmSettings?.anyReady() && isWasmSyncActive(current) ? (change: PendingWasmSetting) => wasmChanges.push(change) : undefined;
+        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint, queueWasm);
         current.settingsSnapshot = snapshot;
+        if (wasmChanges.length) {
+            await applyWasmSettings(current, entry, wasmChanges);
+            if (!isCurrent(current)) return;
+        }
         if (checkpoint && !await checkpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
         if (!nonceSource || !pending) return;
         const canSend = () => isCurrent(current) && pending.canSend?.() !== false;

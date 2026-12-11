@@ -25,6 +25,7 @@ import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { createSunbirdGifTeamsClient } from "../gif-teams-client.mts";
 import { createSunbirdNativeGifSharing } from "../gif-teams-native-favorites.mts";
 import { startMidnightcord } from "../index.mjs";
+import { createWasmSettingsSync } from "../wasm-settings-sync.mts";
 
 const { checksumBytes, createCloudKey, deriveCloudAuthorization, deriveGifTeamsAuthorization, encryptCloudPayload } = cloudCrypto;
 const cloudOrigin = "https://api.midnightcord.fr";
@@ -2588,3 +2589,130 @@ test("continuous Cloud sends authorized Rust edits and rechecks the grant before
     assert.deepEqual((await readRemote()).backup, savedPreferences(22, false));
     assert.equal(writes.length, 1);
 });
+
+
+for (const remembered of [false, true]) {
+    test("continuous Cloud receives only approved Rust settings against the reviewed revision " + (remembered ? "(remembered)" : "(receive-only)"), { timeout: 8000 }, async t => {
+        const { request, transport } = await localCloud(t);
+        const key = createCloudKey();
+        const account = "123456789012345678";
+        const auth = { Authorization: "Bearer " + await deriveCloudAuthorization(key) };
+        const storage = new Map([[`cloudDirectProfile.v1.${account}`, { mode: "write", protectedKey: "a9".repeat(32) }]]);
+        const source = (logVideo, notificationVolume = 10) => ({ settings: { plugins: {
+            VoiceChannelLog: { logVideo, classicOnly: "keep me" },
+            NotificationVolume: { notificationVolume }
+        } } });
+        async function putRemote(preferences, etag) {
+            const payload = await encryptCloudPayload(key, JSON.stringify(preferences));
+            const response = await request(settingsPath, {
+                method: "PUT",
+                headers: { ...auth, "If-Match": etag, "Content-Type": "application/octet-stream", "X-Midnightcord-Checksum": await checksumBytes(payload) },
+                body: payload
+            });
+            assert.equal(response.status, etag === "*" ? 201 : 200);
+            return (await response.json()).etag;
+        }
+        const original = await putRemote(source(false), "*");
+
+        let logVideo = true;
+        let closes = 0;
+        let replaceOnce;
+        let nextPoll = Promise.withResolvers();
+        const calls = [];
+        const approvals = [];
+        const commands = new Map();
+        const cleanups = [];
+        t.after(() => cleanups.forEach(close => close()));
+        const automatic = createWasmSettingsSync(id => {
+            assert.equal(id, "Midnightcord-VoiceChannelLog");
+            const approval = Promise.withResolvers();
+            approvals.push(approval);
+            return {
+                approved: approval.promise, read: () => ({ logVideo }),
+                async compareAndSet(setting, expected, next) {
+                    calls.push([setting, expected, next]);
+                    assert.equal(expected, logVideo);
+                    logVideo = next;
+                    return "applied";
+                },
+                close() { closes++; }
+            };
+        }, () => account, () => {});
+
+        const module = registerCloudSettingsImport({
+            commands: { register(command) { commands.set(command.name, command); } },
+            ...(remembered && {
+                storage: { get: storage.get.bind(storage), set: storage.set.bind(storage), delete: storage.delete.bind(storage), keys: () => [...storage.keys()] },
+                discord: { async me() { return { id: account }; } }
+            }),
+            onAccountSwitch() {},
+            onUnload(fn) { cleanups.push(fn); },
+            sleep() {
+                const pause = Promise.withResolvers();
+                const previous = nextPoll;
+                nextPoll = Promise.withResolvers();
+                previous.resolve(pause.resolve);
+                return pause.promise;
+            },
+            async fetch(url, init) {
+                assert.equal(init.method, "GET", "receiving native settings must not write the Cloud");
+                const response = await transport(url, init);
+                if (new URL(url).pathname === settingsPath && replaceOnce) {
+                    const replace = replaceOnce;
+                    replaceOnce = undefined;
+                    await replace();
+                }
+                const body = await response.text();
+                return { status: response.status, ok: response.ok, text: () => body };
+            },
+            ui: {
+                copy() {},
+                currentPlace: () => ({ currentUserId: account }),
+                toast() {},
+                async showSheet(sheet) { return sheet.options.indexOf("Recevoir les réglages"); }
+            }
+        }, {}, {}, remembered ? {
+            prepareNonceSource: async () => () => randomBytes(12),
+            async unprotect() { return key; }
+        } : undefined, undefined, {
+            sunbirdVoiceLogVideo: { title: "Caméras", read: () => automatic.read("sunbirdVoiceLogVideo") ?? (remembered ? logVideo : undefined) },
+            sunbirdNotificationVolume: { title: "Volume", read: () => 55 }
+        }, undefined, automatic);
+
+        assert.deepEqual(automatic.buttons, []);
+        const started = nextPoll.promise;
+        if (!remembered) {
+            await commands.get("midnightcord-cloud-direct").execute("", { currentUserId: account, options: { fichier: { data: Buffer.from(key) } } });
+        }
+        let wake = await started;
+        async function poll() {
+            const finished = nextPoll.promise;
+            wake();
+            wake = await finished;
+        }
+        const approve = automatic.buttons.find(button => button.label === "Synchroniser automatiquement · Journal vocal");
+        assert.ok(approve);
+        assert.deepEqual(calls, []);
+        approve.onPress();
+        await poll();
+        assert.deepEqual(calls, [], "the capability and an unfinished prompt grant no writes");
+        approvals[0].resolve(true);
+        await poll();
+        assert.deepEqual(calls, [["logVideo", true, false]]);
+
+        let revision = await putRemote(source(true), original);
+        replaceOnce = async () => { revision = await putRemote(source(false), revision); };
+        await poll();
+        await poll();
+        assert.equal(logVideo, false);
+        assert.equal(calls.length, 1, "the native setter did not see the superseded revision");
+
+        revision = await putRemote(source(true), revision);
+        await poll();
+        assert.equal(logVideo, true);
+        assert.deepEqual(calls.at(-1), ["logVideo", false, true]);
+        module.buttons.find(button => button.label === "Arrêter la synchro Cloud directe").onPress();
+        assert.equal(closes, 1);
+        assert.deepEqual(automatic.buttons, []);
+    });
+}

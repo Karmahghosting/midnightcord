@@ -18,6 +18,7 @@ import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
 import { sharedSettingTitles } from "./wasm-settings-providers.mjs";
+import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
@@ -102,7 +103,8 @@ export function registerCloudSettingsImport(
     nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>,
     canPresentOnboarding?: () => boolean,
     readOnlySettings: ReadOnlySettings = {},
-    prepareWasmRestore?: PrepareSunbirdWasmRestore
+    prepareWasmRestore?: PrepareSunbirdWasmRestore,
+    automaticWasmSettings?: SunbirdWasmAutomaticSettings
 ) {
     let unloaded = false;
     let activeAccount: string | undefined;
@@ -198,7 +200,7 @@ export function registerCloudSettingsImport(
             const value = readSyncSetting(field, uploadOnly);
             if (value) baseline.set(field.key, value.local);
         }
-        return { baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>() };
+        return { baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>(), wasmConsents: new Map<string, object>() };
     }
 
     function prepareInitialSettings() {
@@ -239,7 +241,18 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function reconcileRemembered(preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem, applyIncoming: boolean) {
+    function queueWasmChange(
+        queue: ((change: PendingWasmSetting) => void) | undefined,
+        key: string, previous: Value, next: Value | null | undefined, acknowledge: () => void, conflict: () => void
+    ) {
+        if (queue && (typeof previous === "number" || typeof previous === "boolean") && typeof next === typeof previous
+            && (typeof next === "number" || typeof next === "boolean")) queue({ key, previous, next, acknowledge, conflict });
+    }
+
+    function reconcileRemembered(
+        preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem,
+        applyIncoming: boolean, queueWasm?: (change: PendingWasmSetting) => void
+    ) {
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
         const received = new Set<string>();
@@ -250,18 +263,34 @@ export function registerCloudSettingsImport(
             const value = readSyncSetting(field, !applyIncoming);
             if (!value) {
                 state.baseline.delete(key);
+                state.wasmConsents.delete(key);
                 progress.omit(key);
                 continue;
             }
             const { local, stored } = value;
             const remote = preferenceValue(preferences, field) ?? null;
-            const canReceive = applyIncoming && !sharedSettingTitles.has(key);
-            const initial = fresh || !canReceive ? state.baseline.get(key) : undefined;
-            const action = progress.observe(key, local, remote, initial, canReceive);
+            const shared = sharedSettingTitles.has(key);
+            const consent = shared && applyIncoming && queueWasm ? automaticWasmSettings?.consentFor(key) : undefined;
+            const canReceive = applyIncoming && (!shared || Boolean(consent));
+            const freshConsent = Boolean(consent && state.wasmConsents.get(key) !== consent);
+            const initial = freshConsent ? state.baseline.get(key) ?? local : fresh || !canReceive ? state.baseline.get(key) : undefined;
+            const action = progress.observe(key, local, remote, initial, canReceive, freshConsent);
             state.baseline.set(key, local);
+            if (!consent) state.wasmConsents.delete(key);
+            else if (action !== "receive") state.wasmConsents.set(key, consent);
             if (action === "unverified") changedBeforeVerification = true;
             if (action === "conflict") newConflict = true;
-            if (action === "receive") received.add(key);
+            if (action === "receive") {
+                if (consent && remote !== null) queueWasmChange(queueWasm, key, local, remote, () => {
+                    progress.record(key, remote);
+                    state.baseline.set(key, remote);
+                    state.wasmConsents.set(key, consent);
+                }, () => {
+                    progress.record(key, local, remote, true);
+                    state.wasmConsents.set(key, consent);
+                });
+                else received.add(key);
+            }
             if (action !== "send") continue;
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
             sent.set(key, local);
@@ -301,8 +330,11 @@ export function registerCloudSettingsImport(
         }
     }
 
-    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true, checkpoint?: SunbirdUploadItem) {
-        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming);
+    function reconcile(
+        preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean,
+        applyIncoming = true, checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void
+    ) {
+        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming, queueWasm);
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};
@@ -313,8 +345,9 @@ export function registerCloudSettingsImport(
             const { plugin, key } = field;
             const remote = preferenceValue(preferences, field);
             if (remote !== undefined) incoming.set(key, remote);
-            const canReceive = applyIncoming && !sharedSettingTitles.has(key);
-            if ((canReceive && !baseline.has(key)) || (applyIncoming && !canReceive && !canWrite)) continue;
+            const shared = sharedSettingTitles.has(key);
+            const canReceive = applyIncoming && (!shared || Boolean(queueWasm && automaticWasmSettings?.canReceive(key)));
+            if ((!shared && applyIncoming && !baseline.has(key)) || (applyIncoming && !canReceive && !canWrite)) continue;
             const value = readSyncSetting(field, !applyIncoming);
             if (!value) {
                 baseline.delete(key);
@@ -324,7 +357,7 @@ export function registerCloudSettingsImport(
             if (!baseline.has(key)) {
                 // A newly available native setting is a baseline, not a local edit.
                 baseline.set(key, local);
-                continue;
+                if (!canReceive) continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
                 if (canReceive) {
@@ -342,7 +375,13 @@ export function registerCloudSettingsImport(
                 baseline.set(key, local);
                 continue;
             }
-            if (local === baseline.get(key) || conflicts.has(key)) continue;
+            if (conflicts.has(key)) continue;
+            if (local === baseline.get(key)) {
+                if (shared && canReceive && remote !== undefined) {
+                    queueWasmChange(queueWasm, key, local, remote, () => baseline.set(key, remote), () => conflicts.add(key));
+                }
+                continue;
+            }
             if (state.remote?.get(key) !== remote) {
                 conflicts.add(key);
                 newConflict = true;
@@ -398,7 +437,8 @@ export function registerCloudSettingsImport(
         direct = registerSunbirdCloudDirect(
             {
                 ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
-                remembered, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, onConfigured: () => firstRun?.markHandled()
+                remembered, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, automaticWasmSettings,
+                onConfigured: () => firstRun?.markHandled()
             },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile, recordSettingsUpload
         );

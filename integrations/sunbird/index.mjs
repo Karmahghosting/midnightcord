@@ -113,6 +113,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 ? host.settings.requestSidecarRead.bind(host.settings) : undefined,
             requestSidecarWrite: typeof host.settings.requestSidecarWrite === "function"
                 ? host.settings.requestSidecarWrite.bind(host.settings) : undefined,
+            requestSidecarSync: typeof host.settings.requestSidecarSync === "function"
+                ? host.settings.requestSidecarSync.bind(host.settings) : undefined,
             define(schema) {
                 const accessors = {};
                 for (const [key, spec] of Object.entries(schema)) {
@@ -349,9 +351,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let teamsCloudAccess;
     if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
         const readOnlySettings = Object.assign({}, ...desktopTools.map(([module]) => module?.readOnlySettings));
-        const wasmModule = desktopTools.find(([module]) => typeof module?.prepareWasmRestore === "function")?.[0];
+        const wasmModule = desktopTools.find(([module]) => module?.automaticWasmSettings || module?.prepareWasmRestore)?.[0];
         const cloud = registerCloudSettingsImport(
-            host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings, wasmModule?.prepareWasmRestore
+            host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings,
+            wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;

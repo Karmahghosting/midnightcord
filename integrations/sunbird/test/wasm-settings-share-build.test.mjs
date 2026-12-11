@@ -50,7 +50,7 @@ test("enriches only the compiler manifest and preserves original metadata and ev
     assert.deepEqual(rewritten, enriched.manifest);
     const { "settings-share": sharing, ...preserved } = JSON.parse(rewritten);
     assert.deepEqual(preserved, JSON.parse(original));
-    assert.deepEqual(sharing, { suite: "org.midnightcord.display", coordinator: stem, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 }, write: true }] });
+    assert.deepEqual(sharing, { suite: "org.midnightcord.display", coordinator: stem, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 }, write: true, sync: true }] });
     assert.ok(rewritten.toString().startsWith(original.slice(0, original.lastIndexOf("}"))));
 });
 
@@ -63,7 +63,7 @@ test("shares only the named module's approved setting declarations", () => {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
         assert.deepEqual(JSON.parse(enriched)["settings-share"], {
             suite: "org.midnightcord.display", coordinator: stem,
-            keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true }))
+            keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true, sync: true }))
         });
     }
     assert.throws(() => addSettingsShare(core, stem, "Midnightcord-CallTimer"), /inconnu/);

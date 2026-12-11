@@ -38,7 +38,7 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
             }
             return false;
         },
-        observe(field: string, localValue: Value, remoteValue: Value, initialValue: Value | undefined, receive = false) {
+        observe(field: string, localValue: Value, remoteValue: Value, initialValue: Value | undefined, receive = false, receiveCurrent = false) {
             const local = codec.fingerprint(field, localValue);
             const remote = codec.fingerprint(field, remoteValue);
             const previous = fields[field];
@@ -57,7 +57,7 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
             }
             if (previous.conflict) return;
             if (previous.local === local) {
-                if (receive && previous.remote !== remote && remoteValue !== null) return "receive";
+                if (receive && (receiveCurrent || previous.remote !== remote) && remoteValue !== null) return "receive";
                 fields[field] = { local, remote };
                 return;
             }

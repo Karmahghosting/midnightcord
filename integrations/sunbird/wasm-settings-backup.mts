@@ -3,13 +3,11 @@
 import { isSnowflake } from "./portable-settings.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
 import { isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import { createWasmSettingsSync, type SunbirdWasmWriteStatus, type SyncConsent } from "./wasm-settings-sync.mts";
 
 type Provider = typeof wasmSettingsProviders[number];
 type Value = boolean | number;
 type Field = Provider["fields"][number];
-
-type SunbirdWasmWriteStatus = "applied" | "applied-stale" | "unchanged" | "conflict" | "denied" | "unavailable"
-    | "busy" | "save-failed" | "callback-failed";
 
 interface WasmWrite {
     result: Promise<SunbirdWasmWriteStatus>;
@@ -78,6 +76,7 @@ interface Host {
     settings: {
         requestSidecarRead?(id: string): ReadConsent | null;
         requestSidecarWrite?(id: string, key: string, expected: Value, next: Value): WasmWrite | null;
+        requestSidecarSync?(id: string): SyncConsent | null;
     };
     ui: { currentPlace?(): { currentUserId?: string | null; }; toast?(message: string): void; };
     onAccountSwitch?(handler: () => void): void;
@@ -87,6 +86,7 @@ interface Host {
 export function registerWasmSettingsBackup(host: Host) {
     const request = host.settings.requestSidecarRead?.bind(host.settings);
     const requestWrite = host.settings.requestSidecarWrite?.bind(host.settings);
+    const requestSync = host.settings.requestSidecarSync?.bind(host.settings);
     if (!request || typeof host.ui.currentPlace !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof host.onUnload !== "function") return;
     let active = true;
@@ -104,6 +104,7 @@ export function registerWasmSettingsBackup(host: Host) {
     }
 
     function notify(text: string) { try { host.ui.toast?.(text); } catch { } }
+    const automatic = requestSync && createWasmSettingsSync(requestSync, foreground, notify);
     function closeWrite(current: NonNullable<typeof writing>) {
         if (writing !== current) return;
         writing = undefined;
@@ -121,6 +122,7 @@ export function registerWasmSettingsBackup(host: Host) {
 
     function revokeAll() {
         accountRevision++;
+        automatic?.setScope();
         for (const id of grants.keys()) revoke(id);
     }
 
@@ -215,21 +217,23 @@ export function registerWasmSettingsBackup(host: Host) {
         title: "Réglages des modules Rust",
         description: "Autorise les modules à inclure leurs réglages dans les exports locaux et les modes Cloud qui envoient les modifications.",
         prepareWasmRestore: requestWrite && prepareWasmRestore,
+        automaticWasmSettings: automatic,
         readOnlySettings: Object.fromEntries(wasmSettingsProviders.flatMap(provider =>
             provider.fields.map(field => [field.key, {
                 title: field.title,
                 default: field.default,
-                read: () => read(provider)?.[field.option]
+                read: () => read(provider)?.[field.option] ?? automatic?.read(field.key)
             }])
         )),
         get buttons() {
             if (!foreground()) return [];
-            return wasmSettingsProviders.map(provider => {
+            const controls = wasmSettingsProviders.map(provider => {
                 if (grants.get(provider.id)?.approved && read(provider)) {
                     return { label: "Retirer " + provider.consentLabel + " des sauvegardes", onPress: () => revoke(provider.id) };
                 }
                 return { label: "Inclure " + provider.consentLabel + " dans mes sauvegardes", onPress() { void authorize(provider); } };
             });
+            return [...controls, ...automatic?.buttons ?? []];
         }
     };
 }
