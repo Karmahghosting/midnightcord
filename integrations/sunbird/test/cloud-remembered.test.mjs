@@ -75,6 +75,21 @@ test("remembering verifies the account and checks that the protected profile was
     assert.deepEqual(await remembered.remember(owner, "write", cloudKey, () => true), { mode: "write", protectedKey: blob });
 });
 
+test("a new recovery key cannot replace a profile that was linked during its setup", async () => {
+    const storage = memory();
+    const protecting = Promise.withResolvers();
+    const remembered = createSunbirdRememberedCloud(storage, {
+        protect: () => protecting.promise,
+        unprotect() { assert.fail("A new key never unlocks the existing profile"); }
+    }, async () => ({ id: owner }));
+    const pending = remembered.remember(owner, "write", cloudKey, () => true, true);
+    const existing = { mode: "receive", protectedKey: "ab" };
+    storage.set(profileKey(owner), existing);
+    protecting.resolve(blob);
+    assert.equal(await pending, false);
+    assert.deepEqual(remembered.read(owner), existing);
+});
+
 test("remembered profiles ignore invalid checkpoint slots without hiding the profile", async () => {
     const old = { mode: "pushCss", protectedKey: blob };
     const storage = memory([[profileKey(owner), old]]);

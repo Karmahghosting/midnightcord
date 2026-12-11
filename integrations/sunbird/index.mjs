@@ -315,7 +315,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let teamsCloudAccess;
     if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
         const nativeCloud = host.platform === "windows" ? createSunbirdNativeCloud(host.native, nativeEntropy) : undefined;
-        const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud);
+        const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden());
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);

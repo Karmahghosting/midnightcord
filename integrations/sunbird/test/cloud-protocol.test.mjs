@@ -775,6 +775,162 @@ test("Sunbird seeds an empty Cloud with confirmed Classic-compatible settings an
     assert.deepEqual(await readSettings(), winningBackup);
 });
 
+test("native Cloud setup privately creates a key and uploads only the confirmed first backup", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const otherAccount = "223456789012345678";
+    const profileKey = "cloudDirectProfile.v1." + account;
+    const protectedKey = "a9".repeat(32);
+    const abandonedKey = createCloudKey();
+    const key = createCloudKey();
+    const authorization = "Bearer " + await deriveCloudAuthorization(key);
+    const storage = new Map();
+    const copies = [];
+    const requests = [];
+    const toasts = [];
+    const expectedChoices = [];
+    const firstCycle = Promise.withResolvers();
+    let activeAccount = account;
+    let switchAccount;
+    let unload;
+    let wake;
+    let interrupted = true;
+    let createKeyCalls = 0;
+    let protects = 0;
+    let nonces = 0;
+    let confirmedBackup = false;
+    let units = "metric";
+
+    function assertPrivate(value) {
+        const asText = JSON.stringify(value);
+        assert.ok(!asText.includes(key) && !asText.includes(abandonedKey));
+    }
+
+    const cloud = registerCloudSettingsImport({
+        commands: { register() {} },
+        onAccountSwitch(fn) { switchAccount = fn; },
+        onUnload(fn) { unload = fn; },
+        discord: { async me() { return { id: activeAccount }; } },
+        storage: {
+            get: storage.get.bind(storage),
+            set(name, value) { assertPrivate(value); storage.set(name, structuredClone(value)); },
+            delete: storage.delete.bind(storage),
+            keys: () => [...storage.keys()]
+        },
+        sleep() {
+            const paused = Promise.withResolvers();
+            wake = paused.resolve;
+            firstCycle.resolve();
+            return paused.promise;
+        },
+        async fetch(url, init) {
+            const route = new URL(url).pathname;
+            const operation = { method: init.method, route, match: init.headers["If-Match"] };
+            requests.push(operation);
+            assert.equal(init.headers.Authorization, authorization);
+            assertPrivate({ url, init });
+            if (init.method === "PUT") {
+                assert.equal(confirmedBackup, true);
+                assert.equal(route, settingsPath);
+                assert.equal(operation.match, "*");
+                assert.deepEqual(Object.keys(JSON.parse(init.body)), ["data"]);
+            }
+            const response = await transport(url, init);
+            operation.status = response.status;
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        ui: {
+            copy(value) { copies.push(value); },
+            toast(value) { assertPrivate(value); toasts.push(value); },
+            async showSheet(sheet) {
+                assertPrivate(sheet);
+                const next = expectedChoices.shift();
+                assert.ok(sheet.options.includes(next));
+                if (next === "Réglages modifiés" || next === "Créer la sauvegarde") {
+                    assert.ok(requests.length > 0);
+                    assert.ok(requests.every(({ method }) => method === "GET"));
+                    assert.deepEqual(storage.get(profileKey), { mode: "write", protectedKey });
+                } else {
+                    assert.deepEqual(requests, []);
+                    assert.equal(storage.size, 0);
+                }
+                if (next === "Copier la clé") {
+                    assert.deepEqual(copies, []);
+                    if (interrupted) {
+                        activeAccount = otherAccount;
+                        switchAccount(otherAccount);
+                    }
+                }
+                if (next === "J’ai conservé la clé") assert.deepEqual(copies, [key]);
+                if (next === "Créer la sauvegarde") {
+                    assert.match(sheet.text, /Unités · métrique/);
+                    confirmedBackup = true;
+                }
+                return sheet.options.indexOf(next);
+            }
+        }
+    }, { unitConverterUnits: { title: "Unités", default: "imperial" } }, {
+        get unitConverterUnits() { return units; },
+        set unitConverterUnits(value) { units = value; }
+    }, {
+        async createKey(isCurrent) {
+            assert.equal(isCurrent(), true);
+            assert.equal(activeAccount, account);
+            createKeyCalls++;
+            return interrupted ? abandonedKey : key;
+        },
+        async prepareNonceSource() {
+            return () => { nonces++; return randomBytes(12); };
+        },
+        async protect(id, mode, suppliedKey, isCurrent) {
+            assert.equal(isCurrent(), true);
+            assert.deepEqual([id, mode, suppliedKey], [account, "write", key]);
+            protects++;
+            return protectedKey;
+        },
+        async unprotect() { assert.fail("New setup must not read another stored key"); }
+    });
+    t.after(() => { unload?.(); wake?.(); });
+    const setup = cloud.buttons.find(({ label }) => label === "Configurer le Cloud").onPress;
+
+    expectedChoices.push("Créer une clé", "Copier la clé");
+    await setup();
+    assert.deepEqual(expectedChoices, []);
+    assert.deepEqual(copies, []);
+    assert.deepEqual(requests, []);
+    assert.equal(storage.size, 0);
+    assert.equal(protects, 0);
+
+    interrupted = false;
+    activeAccount = account;
+    switchAccount(account);
+    expectedChoices.push("Créer une clé", "Copier la clé", "J’ai conservé la clé", "Envoyer et recevoir les réglages",
+        "Reprendre sur ce PC", "Réglages modifiés", "Créer la sauvegarde");
+    await setup();
+    await firstCycle.promise;
+    assert.deepEqual(expectedChoices, []);
+    assert.deepEqual(copies, [key]);
+    assert.equal(createKeyCalls, 2);
+    assert.equal(protects, 1);
+    assert.equal(nonces, 1);
+    assert.deepEqual(requests.filter(({ method }) => method === "PUT"), [{ method: "PUT", route: settingsPath, match: "*", status: 201 }]);
+    const profile = storage.get(profileKey);
+    assert.equal(storage.size, 1);
+    assert.equal(profile.mode, "write");
+    assert.equal(profile.protectedKey, protectedKey);
+    assert.ok(profile.checkpoints.settings);
+    assert.ok(toasts.some(value => /Première sauvegarde de réglages créée/.test(value)));
+
+    const saved = await request(settingsPath, { headers: { Authorization: authorization } });
+    assert.equal(saved.status, 200);
+    assert.match(saved.headers.get("etag"), /^"1-/);
+    const encrypted = new Uint8Array(await saved.arrayBuffer());
+    assert.deepEqual(JSON.parse(await cloudCrypto.decryptCloudPayload(key, encrypted)), {
+        settings: { plugins: { UnitConverter: { myUnits: "metric" } } }
+    });
+});
+
 test("manual direct mode transfers only from Backpack and keeps Classic settings outside the selection", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const account = "123456789012345678";

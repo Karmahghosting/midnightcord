@@ -60,12 +60,15 @@ interface Host {
     };
     themes?: Partial<SunbirdQuickCssHost>;
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
+    createKey?(isCurrent: () => boolean): Promise<string>;
+    onConfigured?(): void;
     prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
     prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast(text: string): void;
+        copy?(text: string): void;
     };
 }
 
@@ -117,6 +120,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     let session: Session | undefined;
     let knownAccount: string | undefined;
     let startup: object | undefined;
+    let setup: object | undefined;
     const remembered = host.remembered;
     const teamsListeners = new Set<(accountId: string) => void>();
     const publicationRevocationListeners = new Set<(accountId: string) => void>();
@@ -132,6 +136,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     function stop() {
         startup = undefined;
+        setup = undefined;
         pairing?.crypto?.close();
         pairing = undefined;
         session?.crypto.close();
@@ -262,6 +267,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 try { listener(accountId); } catch { }
             }
         }
+        return started;
     }
 
     async function expireManual(current: Session) {
@@ -518,7 +524,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         status("Première sauvegarde de réglages créée.");
     }
 
-    async function openHistory() {
+    async function openHistory(initialSettings = false) {
         const current = session;
         if (!current || !isCurrent(current) || !canPair(current.accountId)) {
             return status("Démarre la synchronisation directe pour consulter l’historique Cloud.");
@@ -532,7 +538,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!active()) return;
 
             let key: CloudManifestEntry["key"] = "settings";
-            if (current.css || (current.manual && typeof host.themes?.quickCss === "function")) {
+            if (!initialSettings && (current.css || (current.manual && typeof host.themes?.quickCss === "function"))) {
                 const choice = await host.ui.showSheet({
                     title: historyTitle, text: "Choisis la sauvegarde dont tu veux voir les versions.",
                     options: ["Réglages", "QuickCSS", "Annuler"]
@@ -731,88 +737,170 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    function beginPairing(accountId: string | null): Pairing | undefined {
+        if (!isCloudAccountId(accountId) || !canPair(accountId)) {
+            status("Compte Discord indisponible.");
+            return;
+        }
+        if (isActive() || !canBegin()) {
+            status("Une opération Cloud est déjà en cours.");
+            return;
+        }
+        knownAccount = accountId;
+        startup = undefined;
+        return pairing = { accountId };
+    }
+
+    async function configure(current: Pairing, cloudKey: string, newKey = false) {
+        const { accountId } = current;
+        const css = prepareSunbirdQuickCss(host.themes, status);
+        const uploadCss = host.prepareNonceSource ? prepareSunbirdQuickCss(host.themes, status, { uploadOnly: true }) : undefined;
+        const modes: { label: string; kind: DirectMode; }[] = [];
+        if (!newKey) {
+            modes.push({ label: "Recevoir les réglages", kind: "receive" });
+            if (css) modes.push({ label: "Inclure le QuickCSS", kind: "css" });
+        }
+        if (host.prepareNonceSource) {
+            modes.push({ label: "Envoyer et recevoir les réglages", kind: "write" });
+            if (css) modes.push({ label: "Envoyer et recevoir avec QuickCSS", kind: "writeCss" });
+            modes.push({ label: "Envoyer uniquement les réglages", kind: "push" });
+            if (uploadCss) modes.push({ label: "Envoyer uniquement, avec QuickCSS", kind: "pushCss" });
+        }
+        if (!newKey) modes.push({ label: "Transferts manuels", kind: "manual" });
+        const choice = await host.ui.showSheet({
+            title,
+            text: newKey ? "Choisis le fonctionnement de ta nouvelle sauvegarde chiffrée. Tu sélectionnes les réglages à envoyer à l’étape suivante."
+                : "La première lecture applique les réglages compatibles. Les modes QuickCSS synchronisent la feuille enregistrée par Sunbird."
+                    + (host.prepareNonceSource ? "\n\nEn envoi uniquement, les changements locaux sont envoyés après la première vérification. La sauvegarde distante sert à détecter les conflits." : "")
+                    + "\n\nUtilise les boutons de Backpack pour déclencher chaque transfert en mode manuel.",
+            options: [...modes.map(({ label }) => label), "Annuler"]
+        });
+        const mode = modes[choice]?.kind;
+        if (!mode || !canContinue(current)) return;
+        const settings = capture(isUploadOnly(mode));
+        let persistent = false;
+        if (remembered) {
+            const lifetime = await host.ui.showSheet({
+                title,
+                text: mode === "manual"
+                    ? "Les transferts manuels sont disponibles pendant 30 minutes. Continuer retire la reprise automatique enregistrée pour ce compte."
+                    : "Windows peut protéger la clé pour que cette synchronisation reprenne après un redémarrage, sur ce PC et pour ce compte. Le mode temporaire oublie toute clé précédemment enregistrée pour ce compte.",
+                options: mode === "manual" ? ["Pour cette session", "Annuler"] : ["Pour cette session", "Reprendre sur ce PC", "Annuler"]
+            });
+            if (!canContinue(current) || (lifetime !== 0 && (mode === "manual" || lifetime !== 1))) return;
+            persistent = mode !== "manual" && lifetime === 1;
+        }
+        const options = await prepareMode(mode, mode === "pushCss" ? uploadCss : css);
+        if (!canContinue(current)) return;
+        if (newKey && (!await canLinkNewKey(current) || !canContinue(current))) return;
+        let profile: SunbirdCloudProfile | undefined;
+        if (remembered && persistent && mode !== "manual") {
+            const saved = await remembered.remember(accountId, mode, cloudKey, () => canContinue(current), newKey);
+            if (!saved) return;
+            profile = remembered.read(accountId);
+            if (profile?.mode !== saved.mode || profile.protectedKey !== saved.protectedKey) return;
+        } else if (!newKey && remembered?.forget(accountId)) {
+            revokePublication(accountId);
+        }
+        const started = startSession(current, settings, options, persistent, profile);
+        if (!started) return;
+        try { host.onConfigured?.(); } catch { }
+        if (newKey && isCurrent(started)) await openHistory(true);
+    }
+
+    async function canLinkNewKey(current: Pairing) {
+        return Boolean(remembered && canContinue(current) && await remembered.currentAccount() === current.accountId
+            && canContinue(current) && !remembered.read(current.accountId));
+    }
+
+    async function generateAndConfigure(ticket: object) {
+        const { createKey, prepareNonceSource, ui } = host;
+        if (!remembered || !createKey || !prepareNonceSource || !ui.copy) return;
+        const accountId = await remembered.currentAccount();
+        if (setup !== ticket) return;
+        if (!accountId) return status("Compte Discord indisponible.");
+        if (remembered.read(accountId)) return status("Ce compte est déjà associé à une clé Cloud sur ce PC.");
+        const current = beginPairing(accountId);
+        if (!current) return;
+        try {
+            const cloudKey = await createKey(() => canContinue(current));
+            if (!await canLinkNewKey(current)) return;
+            const exportKey = await ui.showSheet({
+                title: "Clé de récupération Cloud",
+                text: "Garde cette clé dans un gestionnaire de mots de passe ou un fichier privé. Elle permet de retrouver tes sauvegardes. Une personne qui possède la clé peut aussi les lire.",
+                options: ["Copier la clé", "Annuler"]
+            });
+            if (exportKey !== 0 || !await canLinkNewKey(current) || !canContinue(current)) return;
+            ui.copy(cloudKey);
+            const saved = await ui.showSheet({
+                title: "Clé copiée",
+                text: "Une fois la clé conservée dans un endroit privé, continue pour choisir le mode de synchronisation.",
+                options: ["J’ai conservé la clé", "Annuler"]
+            });
+            if (saved !== 0 || !await canLinkNewKey(current)) return;
+            current.crypto = createSunbirdCloudCrypto(cloudKey);
+            await configure(current, cloudKey, true);
+        } catch {
+            if (canContinue(current)) status("Impossible de créer et d’associer la clé Cloud sur cet appareil.");
+        } finally { releasePairing(current); }
+    }
+
+    async function openSetup() {
+        if (setup || isActive() || !canBegin()) return;
+        const ticket = {};
+        setup = ticket;
+        try {
+            const canCreate = Boolean(remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
+            const options = canCreate ? ["Créer une clé", "Associer une clé existante", "Fermer"] : ["Associer une clé existante", "Fermer"];
+            const selection = await host.ui.showSheet({
+                title: "Configurer le Cloud",
+                text: "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.",
+                options
+            });
+            if (setup !== ticket || isActive() || !canBegin()) return;
+            if (canCreate && selection === 0) {
+                await generateAndConfigure(ticket);
+            } else if (selection === (canCreate ? 1 : 0)) {
+                const copyCommand = await host.ui.showSheet({
+                    title: "Associer une clé existante",
+                    text: "Utilise la commande locale /midnightcord-cloud-direct et sélectionne un fichier contenant uniquement ta clé de récupération.",
+                    options: host.ui.copy ? ["Copier la commande", "Fermer"] : ["Fermer"]
+                });
+                if (copyCommand === 0 && setup === ticket && !isActive() && canBegin()) host.ui.copy?.("/midnightcord-cloud-direct");
+            }
+        } catch { if (setup === ticket) status("Impossible d’ouvrir la configuration Cloud."); }
+        finally { if (setup === ticket) setup = undefined; }
+    }
+
     host.commands.register({
         name: "midnightcord-cloud-direct",
         description: "Synchroniser les réglages chiffrés directement avec Midnightcord Cloud",
         options: [{ name: "fichier", type: "attachment", required: true, description: "Fichier local contenant uniquement la clé Cloud Midnightcord" }],
         async execute(_args, context) {
-            const accountId = context.currentUserId;
-            if (!isCloudAccountId(accountId) || !canPair(accountId)) return status("Compte Discord indisponible.");
-            if (isActive() || !canBegin()) return status("Une opération Cloud est déjà en cours.");
-            knownAccount = accountId;
-            startup = undefined;
-            let cloudKey: string;
-            const current: Pairing = { accountId };
+            const current = beginPairing(context.currentUserId);
+            if (!current) return;
             try {
-                cloudKey = readKeyFile(context.options?.fichier);
-                current.crypto = createSunbirdCloudCrypto(cloudKey);
-            }
-            catch { return status("Choisis un fichier local contenant uniquement une clé Cloud Midnightcord valide."); }
-
-            pairing = current;
-            try {
-                const css = prepareSunbirdQuickCss(host.themes, status);
-                const uploadCss = host.prepareNonceSource ? prepareSunbirdQuickCss(host.themes, status, { uploadOnly: true }) : undefined;
-                const modes: { label: string; kind: DirectMode; }[] = [
-                    { label: "Recevoir les réglages", kind: "receive" },
-                ];
-                if (css) modes.push({ label: "Inclure le QuickCSS", kind: "css" });
-                if (host.prepareNonceSource) {
-                    modes.push({ label: "Envoyer et recevoir les réglages", kind: "write" });
-                    if (css) modes.push({ label: "Envoyer et recevoir avec QuickCSS", kind: "writeCss" });
-                    modes.push({ label: "Envoyer uniquement les réglages", kind: "push" });
-                    if (uploadCss) modes.push({ label: "Envoyer uniquement, avec QuickCSS", kind: "pushCss" });
-                }
-                modes.push({ label: "Transferts manuels", kind: "manual" });
-                const choice = await host.ui.showSheet({
-                    title,
-                    text: "La première lecture applique les réglages compatibles. Les modes QuickCSS synchronisent la feuille enregistrée par Sunbird."
-                        + (host.prepareNonceSource ? "\n\nEn envoi uniquement, les changements locaux sont envoyés après la première vérification. La sauvegarde distante sert à détecter les conflits." : "")
-                        + "\n\nUtilise les boutons de Backpack pour déclencher chaque transfert en mode manuel.",
-                    options: [...modes.map(({ label }) => label), "Annuler"]
-                });
-                const mode = modes[choice]?.kind;
-                if (!mode || !canContinue(current)) return;
-                const settings = capture(isUploadOnly(mode));
-                let persistent = false;
-                if (remembered) {
-                    const lifetime = await host.ui.showSheet({
-                        title,
-                        text: mode === "manual"
-                            ? "Les transferts manuels sont disponibles pendant 30 minutes. Continuer retire la reprise automatique enregistrée pour ce compte."
-                            : "Windows peut protéger la clé pour que cette synchronisation reprenne après un redémarrage, sur ce PC et pour ce compte. Le mode temporaire oublie toute clé précédemment enregistrée pour ce compte.",
-                        options: mode === "manual" ? ["Pour cette session", "Annuler"] : ["Pour cette session", "Reprendre sur ce PC", "Annuler"]
-                    });
-                    if (!canContinue(current) || (lifetime !== 0 && (mode === "manual" || lifetime !== 1))) return;
-                    persistent = mode !== "manual" && lifetime === 1;
-                }
-                const options = await prepareMode(mode, mode === "pushCss" ? uploadCss : css);
-                if (!canContinue(current)) return;
-                let profile: SunbirdCloudProfile | undefined;
-                if (remembered && persistent && mode !== "manual") {
-                    const saved = await remembered.remember(accountId, mode, cloudKey, () => canContinue(current));
-                    if (!saved) return;
-                    profile = remembered.read(accountId);
-                    if (profile?.mode !== saved.mode || profile.protectedKey !== saved.protectedKey) return;
-                } else if (remembered?.forget(accountId)) {
-                    revokePublication(accountId);
-                }
-                startSession(current, settings, options, persistent, profile);
+                let cloudKey: string;
+                try {
+                    cloudKey = readKeyFile(context.options?.fichier);
+                    current.crypto = createSunbirdCloudCrypto(cloudKey);
+                } catch { return status("Choisis un fichier local contenant uniquement une clé Cloud Midnightcord valide."); }
+                await configure(current, cloudKey);
             } catch {
                 if (canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
-            } finally {
-                releasePairing(current);
-            }
+            } finally { releasePairing(current); }
         }
     });
 
     return {
         isActive,
+        isSetupOpen: () => setup !== undefined,
         stop,
         resume,
         resumeOnStartup,
+        openSetup,
         gifTeamsCloudAccess,
-        historyButton: { label: historyTitle, onPress: openHistory },
+        historyButton: { label: historyTitle, onPress: () => openHistory() },
         get manageButtons() {
             const current = session;
             return current && isCurrent(current) && canPair(current.accountId) ? [{ label: manageTitle, onPress: manageCloud }] : [];

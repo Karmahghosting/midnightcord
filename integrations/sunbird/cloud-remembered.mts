@@ -22,7 +22,7 @@ export interface SunbirdCloudProfile {
 
 interface Storage {
     get(key: string): unknown;
-    set(key: string, value: SunbirdCloudProfile): void;
+    set(key: string, value: unknown): void;
     delete(key: string): void;
     keys(): string[];
 }
@@ -131,14 +131,16 @@ export function createSunbirdRememberedCloud(
             if (!isRememberableCloudKey(key)) throw new Error("Clé Cloud enregistrée invalide.");
             return key;
         },
-        async remember(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean) {
+        async remember(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean, onlyIfUnlinked = false) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(mode) || !isRememberableCloudKey(cloudKey)) throw new Error("Association Cloud invalide.");
             if (!isCurrent()) return false;
             const protectedKey = await protection.protect(accountId, mode, cloudKey, isCurrent);
             if (!isCurrent()) return false;
             if (!isProtectedCloudKey(protectedKey)) throw new Error("Impossible de protéger la clé Cloud.");
             if (await currentAccount() !== accountId || !isCurrent()) return false;
-            set(profilePrefix + accountId, { mode, protectedKey });
+            const key = profilePrefix + accountId;
+            if (onlyIfUnlinked && get(key) !== undefined) return false;
+            set(key, { mode, protectedKey });
             const profile = read(accountId);
             if (profile?.mode !== mode || profile.protectedKey !== protectedKey) throw new Error("Impossible d’enregistrer l’association Cloud.");
             return profile;

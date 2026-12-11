@@ -5,7 +5,6 @@ import ctypes
 from hashlib import sha256
 from pathlib import Path
 import re
-from secrets import token_bytes
 import subprocess
 import sys
 
@@ -13,7 +12,7 @@ import sys
 Reply = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
 
 
-def load_library(path):
+def load_library(path, include_key=True):
     dll = Path(path).resolve(strict=True)
     library = ctypes.CDLL(str(dll))
     library.sunbird_native_init.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
@@ -22,7 +21,8 @@ def load_library(path):
     assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(0))) != 0
     assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(2))) != 0
     assert library.sunbird_native_init(None) != 0
-    for name in ("nonce", "protect", "unprotect"):
+    names = ("nonce", "protect", "unprotect") + (("key",) if include_key else ())
+    for name in names:
         operation = getattr(library, f"midnightcord_cloud_{name}")
         operation.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
         operation.restype = None
@@ -60,6 +60,22 @@ assert all(slot == 123 and size == 24 and re.fullmatch(rb"[0-9a-f]{24}", value) 
 assert len({value for _, _, value in received}) == len(received)
 print("PASS: Windows x64 ABI, malformed and overlapping requests ignored, 256 unique 12-byte nonces")
 
+received.clear()
+library.midnightcord_cloud_key(None, 1, collect, 123)
+library.midnightcord_cloud_key(None, 0, Reply(), None)
+assert not received
+for _ in range(128):
+    library.midnightcord_cloud_key(None, 0, collect, 123)
+assert len(received) == 128
+assert len({value for _, _, value in received}) == len(received)
+for slot, size, value in received:
+    assert slot == 123 and size == 48 and re.fullmatch(rb"mcc1-[A-Za-z0-9_-]{43}", value)
+    encoded = value[5:]
+    decoded = base64.urlsafe_b64decode(encoded + b"=")
+    assert len(decoded) == 32 and base64.urlsafe_b64encode(decoded).rstrip(b"=") == encoded
+key = received[0][2]
+print("PASS: 128 unique canonical 32-byte Cloud keys, malformed calls ignored")
+
 
 def call(operation, data):
     received.clear()
@@ -78,7 +94,6 @@ protect = library.midnightcord_cloud_protect
 unprotect = library.midnightcord_cloud_unprotect
 account = b"18446744073709551615"
 other_account = b"987654321098765432"
-key = b"mcc1-" + base64.urlsafe_b64encode(token_bytes(32)).rstrip(b"=")
 legacy_modes = (b"receive", b"css", b"write", b"writeCss")
 new_modes = (b"push", b"pushCss")
 modes = legacy_modes + new_modes
@@ -122,7 +137,7 @@ assert call(unprotect, wire(account, b"receive", tampered.hex().encode("ascii"))
 assert call(unprotect, wire(account, b"receive", protected)) == key
 
 if len(sys.argv) > 2:
-    legacy = load_library(sys.argv[2])
+    legacy = load_library(sys.argv[2], include_key=False)
     for mode in legacy_modes:
         legacy_blob = call(legacy.midnightcord_cloud_protect, wire(account, mode, key))
         assert legacy_blob and call(unprotect, wire(account, mode, legacy_blob)) == key

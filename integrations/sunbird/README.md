@@ -170,6 +170,8 @@ Après la lecture d’une sauvegarde par la synchro Cloud directe, **Voir mes th
 
 ### Synchroniser automatiquement les réglages Cloud
 
+À la première ouverture, Midnightcord propose de configurer le Cloud. Tu peux reprendre la configuration plus tard avec **Configurer le Cloud** dans Backpack.
+
 Dans le composeur, `/midnightcord-cloud-direct` ouvre une session de réception sans compagnon. Sélectionne localement un petit fichier contenant uniquement la clé Cloud de ton gestionnaire de secrets, puis confirme. Tu peux inclure le QuickCSS si Sunbird fournit `themes.setQuickCss`. La clé sert uniquement à ouvrir une session en mémoire. Le fichier reste sur cet appareil.
 
 La réception directe vérifie les nouvelles révisions environ chaque minute. Elle préserve les réglages modifiés sur cet appareil pendant la session. Si tu modifies le QuickCSS, sa réception s’arrête pour cette session. Une révision QuickCSS vide efface uniquement la feuille enregistrée. La session se termine après 30 minutes, après un changement de compte, ou via **Arrêter la synchro Cloud directe** dans Backpack.
@@ -190,6 +192,8 @@ La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque nat
     corepack pnpm buildSunbird --native-cloud-library-url "https://ton-hebergement.example/Midnightcord-CloudEntropy-x64.dll"
 
 Le bundle fixe la somme SHA-256 de la DLL compilée. Pour cette variante, importe **Midnightcord-CloudBidirectional.js** après avoir retiré le bundle Midnightcord standard de Sunbird, puis accepte l’autorisation native proposée par Sunbird. Dans `/midnightcord-cloud-direct`, sélectionne **Envoyer et recevoir les réglages** ou **Envoyer et recevoir avec QuickCSS** si le SDK prend ce réglage en charge. Après la première lecture, les éléments compatibles modifiés sur cet appareil sont envoyés. Un conflit conserve les deux valeurs. Un envoi déjà reçu par le serveur peut se terminer après l’arrêt de la session.
+
+Dans **Configurer le Cloud**, la variante Windows permet de créer une clé de récupération. Copie-la sur demande, conserve-la dans ton gestionnaire de mots de passe et choisis le mode de synchronisation. Midnightcord présente les réglages à inclure dans la première sauvegarde avant de les envoyer.
 
 **Reprendre sur ce PC** est une option à confirmer séparément. Windows protège la clé et la lie au compte Discord et au mode de synchronisation choisi. Sunbird enregistre cette clé protégée avec le mode choisi. La variante utilise l’autorisation `discord-read` pour identifier le compte courant dans le cache de Discord. La synchronisation reprend au lancement ou au retour sur ce compte. **Arrêter la synchro Cloud directe** retire la clé enregistrée du compte actif. **Pour cette session** ouvre une session temporaire de 30 minutes.
 

@@ -5,6 +5,7 @@
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
+import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
@@ -84,7 +85,8 @@ export function registerCloudSettingsImport(
     host: Host,
     definitions: Partial<Record<string, SettingDefinition>>,
     settings: Record<string, Value | undefined>,
-    nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>
+    nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>,
+    canPresentOnboarding?: () => boolean
 ) {
     let unloaded = false;
     let activeAccount: string | undefined;
@@ -338,9 +340,10 @@ export function registerCloudSettingsImport(
         commands: host.commands,
         fetch: host.fetch.bind(host),
         sleep: host.sleep.bind(host),
-        ui: { showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui) }
+        ui: { showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui) }
     } : undefined;
     let direct: ReturnType<typeof registerSunbirdCloudDirect> | undefined;
+    let firstRun: ReturnType<typeof registerSunbirdCloudFirstRun>;
     const sync = cloudHost
         ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, capture, reconcile, () => !direct?.isActive() && !pending)
         : undefined;
@@ -348,9 +351,20 @@ export function registerCloudSettingsImport(
         const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
         const remembered = nativeCloud && createSunbirdRememberedCloud(host.storage, nativeCloud, getAccount);
         direct = registerSunbirdCloudDirect(
-            { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered, prepareInitialSettings, prepareSettingsDownload },
+            {
+                ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
+                remembered, prepareInitialSettings, prepareSettingsDownload, onConfigured: () => firstRun?.markHandled()
+            },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile, recordSettingsUpload
         );
+        if (canPresentOnboarding) {
+            firstRun = registerSunbirdCloudFirstRun({ storage: host.storage, sleep: cloudHost.sleep, showSheet: cloudHost.ui.showSheet }, {
+                canPresent: () => !unloaded && !pending && canPresentOnboarding(),
+                isCloudActive: () => Boolean(direct?.isSetupOpen() || direct?.isActive() || sync?.isActive()),
+                hasIdentity: () => remembered?.anyConfigured() === true,
+                openSettings: direct.openSetup
+            });
+        }
     }
 
     host.onAccountSwitch(userId => {
@@ -363,10 +377,12 @@ export function registerCloudSettingsImport(
     host.onUnload(() => {
         sync?.stop();
         direct?.stop();
+        firstRun?.stop();
         unloaded = true;
         pending = undefined;
     });
     void direct?.resumeOnStartup();
+    void firstRun?.start();
 
     host.commands.register({
         name: "midnightcord-restaurer",
@@ -453,7 +469,10 @@ export function registerCloudSettingsImport(
                     host.ui.copy(JSON.stringify({ plugins }, null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
-            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [...direct.manualButtons, direct.historyButton, ...direct.manageButtons, direct.stopButton] : [])];
+            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [
+                { label: "Configurer le Cloud", onPress: direct.openSetup }, ...direct.manualButtons,
+                direct.historyButton, ...direct.manageButtons, direct.stopButton
+            ] : [])];
         }
     };
 }

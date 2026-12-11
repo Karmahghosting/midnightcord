@@ -36,6 +36,15 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
     }
 
     return {
+        async createKey(isCurrent: () => boolean) {
+            if (!isCurrent()) throw new Error("Création de la clé Cloud annulée.");
+            const id = await libraryId();
+            if (!isCurrent()) throw new Error("Création de la clé Cloud annulée.");
+            const key = call(id, "midnightcord_cloud_key");
+            if (!isCurrent()) throw new Error("Création de la clé Cloud annulée.");
+            if (!isRememberableCloudKey(key)) throw new Error("La création de clés Cloud est indisponible sur cet appareil.");
+            return key;
+        },
         async prepareNonceSource(): Promise<SunbirdCloudNonceSource> {
             const id = await libraryId();
             return () => {

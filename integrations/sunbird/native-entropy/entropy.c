@@ -39,6 +39,11 @@ static volatile long nonce_in_use;
 static Nonce nonce;
 static HexNonce hex_nonce;
 
+static void clear_key_bytes(volatile unsigned char *bytes, AbiSize length)
+{
+    for (AbiSize index = 0; index < length; index++) bytes[index] = 0;
+}
+
 __declspec(dllexport) int sunbird_native_init(const SunbirdApiHeader *api)
 {
     return api != 0 && api->version == 1 ? 0 : 1;
@@ -62,4 +67,43 @@ __declspec(dllexport) void midnightcord_cloud_nonce(const unsigned char *argumen
         reply(slot, encoded, sizeof(hex_nonce));
     }
     _InterlockedExchange(&nonce_in_use, 0);
+}
+
+/* This no-entry DLL has no CRT security cookie. This export copies no caller
+ * data and only writes the fixed-size key and its fixed-size encoding. */
+__declspec(dllexport) __declspec(safebuffers) void midnightcord_cloud_key(const unsigned char *argument,
+    AbiSize argument_length, Reply reply, void *slot)
+{
+    (void)argument;
+    if (argument_length != 0 || reply == 0) return;
+
+    static const unsigned char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    static const unsigned char prefix[] = "mcc1-";
+    unsigned char key[32];
+    unsigned char encoded[sizeof(prefix) - 1 + 43];
+    const unsigned long bcrypt_use_system_preferred_rng = 0x00000002;
+    if (BCryptGenRandom(0, key, sizeof(key), bcrypt_use_system_preferred_rng) == 0) {
+        AbiSize output = sizeof(prefix) - 1;
+        for (AbiSize index = 0; index < output; index++) encoded[index] = prefix[index];
+
+        AbiSize index = 0;
+        for (; index + 2 < sizeof(key); index += 3) {
+            unsigned int bits = ((unsigned int)key[index] << 16) | ((unsigned int)key[index + 1] << 8) | key[index + 2];
+            encoded[output++] = alphabet[bits >> 18];
+            encoded[output++] = alphabet[(bits >> 12) & 63];
+            encoded[output++] = alphabet[(bits >> 6) & 63];
+            encoded[output++] = alphabet[bits & 63];
+        }
+
+        // A 32-byte key leaves two bytes in the last group. Omit base64 padding.
+        unsigned int bits = ((unsigned int)key[index] << 8) | key[index + 1];
+        encoded[output++] = alphabet[bits >> 10];
+        encoded[output++] = alphabet[(bits >> 4) & 63];
+        encoded[output++] = alphabet[(bits & 15) << 2];
+        reply(slot, encoded, output);
+    }
+
+    // The host copies the key while the callback is active.
+    clear_key_bytes(key, sizeof(key));
+    clear_key_bytes(encoded, sizeof(encoded));
 }
