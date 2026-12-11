@@ -76,6 +76,16 @@ Active **LocalOCR** dans les réglages Midnightcord. Lance le compagnon depuis l
 
 Ouvre la commande locale `/midnightcord-ocr`. Choisis un fichier PNG de 4 Mio et 12 mégapixels maximum, puis saisis le code temporaire du compagnon. Le moteur tourne sur cet appareil et le texte reste dans l’aperçu jusqu’à ce que tu choisisses de le copier. Le compagnon écoute sur `127.0.0.1:43920` et expire au bout de 30 minutes.
 
+### Optimisation d’images
+
+Active **ImageOptimizer** dans les réglages Midnightcord et démarre le compagnon avec un dossier de destination existant. Il utilise un navigateur Chromium sans fenêtre et travaille sur cet appareil.
+
+    node --import tsx integrations/sunbird/image-optimizer-companion.mjs "<dossier-de-sortie>"
+
+Choisis un fichier local avec **/midnightcord-optimiser-image** et saisis le code temporaire. Tu peux régler la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
+
+Le fichier doit être statique et respecter les limites de 20 Mio et 16 mégapixels. La taille de sortie est limitée à 4 096 px sur le côté le plus long.
+
 ## Compilation et tests
 
 Compiler et vérifier depuis la racine du dépôt.

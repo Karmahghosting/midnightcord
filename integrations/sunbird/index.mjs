@@ -27,6 +27,7 @@ import { registerHideChatButtons } from "./hide-chat-buttons.mts";
 import { registerImageLink } from "./image-link.mts";
 import { registerImageFilename } from "./image-filename.mts";
 import { registerIngtoninator } from "./ingtoninator.mts";
+import { registerImageOptimizer } from "./image-optimizer.mts";
 import { registerLocalOcr } from "./local-ocr.mts";
 import { registerMarkdownTables } from "./markdown-tables.mts";
 import { registerMessageColors } from "./message-colors.mts";
@@ -219,6 +220,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(calculator, "commandPaletteCalculatorEnabled");
     const googleThat = registerGoogleThat(pluginHost, preferences.GoogleThat);
     addModule(googleThat, "googleThatEnabled");
+    addModule(registerImageOptimizer(pluginHost, preferences.ImageOptimizer), "imageOptimizerEnabled");
     const localOcr = registerLocalOcr(pluginHost, preferences.LocalOCR);
     addModule(localOcr, "localOcrEnabled");
     const noPendingCount = registerNoPendingCount(pluginHost, preferences.NoPendingCount);

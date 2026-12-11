@@ -53,6 +53,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     CustomCommands: "customCommandsEnabled",
     ClientDiagnostics: "clientDiagnosticsEnabled",
     ImageFilename: "imageFilenameEnabled",
+    ImageOptimizer: "imageOptimizerEnabled",
     UncompressedImages: "uncompressedImagesEnabled",
     ImageLink: "imageLinkEnabled",
     BetterGifAltText: "betterGifAltTextEnabled",
