@@ -5,4 +5,5 @@
 
 import { registerChannelBadges } from "./channel-badges.mts";
 
-registerChannelBadges(phoenix)?.refresh();
+const preferences = typeof MIDNIGHTCORD_SUNBIRD_CHANNEL_BADGES === "undefined" ? undefined : MIDNIGHTCORD_SUNBIRD_CHANNEL_BADGES;
+registerChannelBadges(phoenix, preferences)?.refresh();

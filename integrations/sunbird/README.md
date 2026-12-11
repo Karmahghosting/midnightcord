@@ -83,7 +83,7 @@ Le fichier produit est *dist/sunbird/Midnightcord.js*. Il s’importe comme fich
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
-Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. L’autorisation `gateway` donne accès à la lecture du cache local. Le module lit uniquement les propriétés de badge des salons visibles.
+Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.
 
 Le fichier optionnel *dist/sunbird/Midnightcord-MessageNotifier.js* affiche une notification native quand un contact choisi écrit dans un autre salon et que le cache du compte actif contient le message. Renseigne ses identifiants Discord dans les paramètres du plugin. Les identifiants d’une sauvegarde Classic peuvent servir de valeurs initiales à la compilation. Cette variante utilise l’autorisation Sunbird `gateway` et nécessite `ui.currentPlace().currentUserId` dans le SDK local.
 

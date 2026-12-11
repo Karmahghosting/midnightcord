@@ -258,7 +258,7 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
-    const { FindReply, MemberCount, MessageNotifier, ...basePreferences } = preferences;
+    const { ChannelBadges, FindReply, MemberCount, MessageNotifier, ...basePreferences } = preferences;
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
@@ -281,7 +281,8 @@ if (restoreJson) {
         },
         {
             entry: "channel-badges-entry.mjs", name: "Midnightcord-ChannelBadges.js", permissions: "gateway",
-            description: "Midnightcord · Badges des salons visibles"
+            description: "Midnightcord · Badges des salons visibles",
+            define: { MIDNIGHTCORD_SUNBIRD_CHANNEL_BADGES: JSON.stringify(ChannelBadges ?? {}) }
         },
         {
             entry: "message-notifier-entry.mjs", name: "Midnightcord-MessageNotifier.js", permissions: "gateway",

@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
-type Settings = {
+type Settings = Readonly<Record<TypeBadge["setting"], boolean>> & {
     readonly channelBadgesEnabled: boolean;
     readonly channelBadgesOneBadgePerChannel: boolean;
     readonly channelBadgesShowNsfw: boolean;
@@ -13,53 +15,53 @@ type Settings = {
 };
 type Remover = { (): void; update?(channelId?: string): void; };
 type CacheRow = { id?: unknown; kind?: unknown; nsfw?: unknown; locked?: unknown; archived?: unknown; };
-type ChannelMetadata = { kind: number; nsfw: boolean; locked: boolean; };
-type CacheEntry = { metadata: ChannelMetadata | null; revision: number; };
+type ChannelMetadata = { kind: keyof typeof typeBadges; nsfw: boolean; locked: boolean; };
+type CacheEntry = { metadata: ChannelMetadata | null; revision: number; accountId?: string; };
 interface Host {
     platform?: string;
     settings: { define(schema: Record<keyof Settings, Switch>): Settings; };
-    ui: { addChannelDecoration?(options: { side: "end"; render(context: { channelId: string; }): string | null; }): Remover; };
+    ui: {
+        addChannelDecoration?(options: { side: "end"; render(context: { channelId: string; }): string | null; }): Remover;
+        currentPlace?(): { currentUserId: string | null; };
+    };
     stores?: { sql<Row>(query: string, ...args: string[]): Promise<Row[]>; };
     sleep?(milliseconds: number): Promise<void>;
     onAccountSwitch?(handler: (accountId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
 
-const typeLabels: Readonly<Record<number, string>> = {
-    0: "Texte",
-    2: "Vocal",
-    4: "Catégorie",
-    5: "Annonces",
-    10: "Fil d’annonces",
-    11: "Fil",
-    12: "Fil privé",
-    13: "Conférence",
-    14: "Annuaire",
-    15: "Forum",
-    16: "Médias"
+const typeBadges = {
+    0: { label: "Texte", option: "showTextBadge", setting: "channelBadgesShowText" },
+    2: { label: "Vocal", option: "showVoiceBadge", setting: "channelBadgesShowVoice" },
+    4: { label: "Catégorie", option: "showCategoryBadge", setting: "channelBadgesShowCategory" },
+    5: { label: "Annonces", option: "showAnnouncementBadge", setting: "channelBadgesShowAnnouncement" },
+    10: { label: "Fil d’annonces", option: "showAnnouncementThreadBadge", setting: "channelBadgesShowAnnouncementThread" },
+    11: { label: "Fil", option: "showPublicThreadBadge", setting: "channelBadgesShowPublicThread" },
+    12: { label: "Fil privé", option: "showPrivateThreadBadge", setting: "channelBadgesShowPrivateThread" },
+    13: { label: "Conférence", option: "showStageBadge", setting: "channelBadgesShowStage" },
+    14: { label: "Annuaire", option: "showDirectoryBadge", setting: "channelBadgesShowDirectory" },
+    15: { label: "Forum", option: "showForumBadge", setting: "channelBadgesShowForum" },
+    16: { label: "Médias", option: "showMediaBadge", setting: "channelBadgesShowMedia" }
+} as const;
+type TypeBadge = typeof typeBadges[keyof typeof typeBadges];
+type Defaults = Partial<Record<TypeBadge["option"], boolean>> & {
+    enabled?: boolean; oneBadgePerChannel?: boolean; showNSFWBadge?: boolean; showLockedBadge?: boolean;
 };
 const batchSize = 24;
 const cacheSize = 512;
 const refreshInterval = 60_000;
 
-function isSnowflake(value: unknown): value is string {
-    return typeof value === "string" && /^[1-9]\d{16,19}$/.test(value)
-        && (value.length < 20 || value <= "18446744073709551615");
-}
-
 function parseMetadata(row: CacheRow): ChannelMetadata | null {
     const { kind } = row;
-    if (typeof kind !== "number" || !Object.hasOwn(typeLabels, kind)) return null;
+    if (typeof kind !== "number" || !Object.hasOwn(typeBadges, kind)) return null;
     return {
-        kind,
+        kind: kind as keyof typeof typeBadges,
         nsfw: row.nsfw === 1,
         locked: (kind === 10 || kind === 11 || kind === 12) && (row.locked === 1 || row.archived === 1)
     };
 }
 
-export function registerChannelBadges(host: Host, defaults: {
-    enabled?: boolean; oneBadgePerChannel?: boolean; showNSFWBadge?: boolean; showLockedBadge?: boolean;
-} = {}) {
+export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
     if (host.platform !== "windows" || typeof host.ui.addChannelDecoration !== "function"
         || typeof host.stores?.sql !== "function" || typeof host.sleep !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
@@ -77,7 +79,11 @@ export function registerChannelBadges(host: Host, defaults: {
     let timer = false;
     let decoration: Remover | undefined;
 
+    const typeSettings = Object.fromEntries(Object.values(typeBadges).map(({ label, option, setting }) => [
+        setting, { type: "switch", title: "Badge " + label, default: defaults[option] !== false, onChange: refresh }
+    ])) as Record<TypeBadge["setting"], Switch>;
     const settings = host.settings.define({
+        ...typeSettings,
         channelBadgesEnabled: { type: "switch", title: "Badges dans la liste des salons", default: defaults.enabled === true, onChange: refresh },
         channelBadgesOneBadgePerChannel: {
             type: "switch", title: "Afficher un seul badge par salon", default: defaults.oneBadgePerChannel === true, onChange: refresh
@@ -89,6 +95,14 @@ export function registerChannelBadges(host: Host, defaults: {
     });
 
     function enabled() { return active && settings.channelBadgesEnabled === true && account !== null; }
+
+    function foregroundAccount() {
+        if (typeof host.ui.currentPlace !== "function") return account;
+        try {
+            const id = host.ui.currentPlace()?.currentUserId;
+            return isSnowflake(id) && (account === undefined || account === id) ? id : null;
+        } catch { return null; }
+    }
 
     function scheduleRedraw() {
         if (timer || !decoration || !enabled()) return;
@@ -106,6 +120,10 @@ export function registerChannelBadges(host: Host, defaults: {
         if (!enabled() || !isSnowflake(channelId)) return null;
         scheduleRedraw();
         const entry = cache.get(channelId);
+        if (entry && entry.accountId !== foregroundAccount()) {
+            cache.delete(channelId);
+            return null;
+        }
         if (entry?.revision !== revision && !inFlight.has(channelId) && pending.size < cacheSize) {
             pending.add(channelId);
             if (!running) {
@@ -115,15 +133,22 @@ export function registerChannelBadges(host: Host, defaults: {
         }
         if (!entry?.metadata) return null;
         const { kind, nsfw, locked } = entry.metadata;
+        const type = typeBadges[kind];
+        if (!settings[type.setting]) return null;
         const badges: string[] = [];
         if (locked && settings.channelBadgesShowLocked) badges.push("Verrouillé / archivé");
         if (nsfw && settings.channelBadgesShowNsfw) badges.push("NSFW");
-        badges.push(typeLabels[kind]);
+        badges.push(type.label);
         return settings.channelBadgesOneBadgePerChannel ? badges[0] : badges.join(" · ");
     }
 
     async function readPending() {
         while (enabled() && pending.size) {
+            const selectedAccount = foregroundAccount();
+            if (selectedAccount === null) {
+                pending.clear();
+                break;
+            }
             const ids = [...pending].slice(0, batchSize);
             for (const id of ids) {
                 pending.delete(id);
@@ -133,27 +158,36 @@ export function registerChannelBadges(host: Host, defaults: {
             const expected = new Set(ids);
             const metadata = new Map<string, ChannelMetadata | null>();
             try {
-                // Sunbird's published BlurNSFW example uses this read-only channel cache.
-                // Query only the visible rows requested by addChannelDecoration, with bound IDs.
-                const inList = ids.map(() => "?").join(",");
-                const accountGuard = account ? " AND EXISTS (SELECT 1 FROM meta WHERE k = 'me' AND CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) = ?)" : "";
+                // Sunbird stores channels under padded guild and channel IDs. Older
+                // caches may also have a row keyed directly by the channel ID.
+                const requested = ids.map(() => "(?)").join(",");
+                const accountGuard = selectedAccount ? " AND EXISTS (SELECT 1 FROM meta WHERE k = 'me' AND CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) = ?)" : "";
                 const rows = await queryRows<CacheRow>(
-                    "SELECT k AS id, json_extract(CAST(v AS TEXT), '$.type') AS kind, "
-                    + "json_extract(CAST(v AS TEXT), '$.nsfw') AS nsfw, "
-                    + "json_extract(CAST(v AS TEXT), '$.thread_metadata.locked') AS locked, "
-                    + "json_extract(CAST(v AS TEXT), '$.thread_metadata.archived') AS archived "
-                    + "FROM channels WHERE k IN (" + inList + ")" + accountGuard,
-                    ...ids, ...(account ? [account] : [])
+                    `WITH requested(id) AS (VALUES ${requested}), visible AS (
+                        SELECT r.id, CASE WHEN json_valid(CAST(c.v AS TEXT)) THEN CAST(c.v AS TEXT) END AS doc
+                        FROM requested r JOIN channels c ON c.k = COALESCE((
+                            SELECT k FROM channels
+                            WHERE LENGTH(k) = 41 AND SUBSTR(k, 21, 1) = ':'
+                                AND SUBSTR(k, 1, 20) NOT GLOB '*[^0-9]*'
+                                AND k LIKE '%:' || SUBSTR('00000000000000000000' || r.id, -20)
+                            ORDER BY k LIMIT 1
+                        ), r.id)
+                        WHERE 1 = 1${accountGuard}
+                    )
+                    SELECT id, json_extract(doc, '$.type') AS kind, json_extract(doc, '$.nsfw') AS nsfw,
+                        json_extract(doc, '$.thread_metadata.locked') AS locked,
+                        json_extract(doc, '$.thread_metadata.archived') AS archived FROM visible`,
+                    ...ids, ...(selectedAccount ? [selectedAccount] : [])
                 );
                 for (const row of rows.slice(0, batchSize)) {
                     if (typeof row?.id === "string" && expected.has(row.id)) metadata.set(row.id, parseMetadata(row));
                 }
             } catch { }
             for (const id of ids) inFlight.delete(id);
-            if (current !== generation || !enabled()) continue;
+            if (current !== generation || !enabled() || (selectedAccount && selectedAccount !== foregroundAccount())) continue;
             for (const id of ids) {
                 cache.delete(id);
-                cache.set(id, { revision, metadata: metadata.get(id) ?? null });
+                cache.set(id, { revision, accountId: selectedAccount, metadata: metadata.get(id) ?? null });
                 if (cache.size > cacheSize) cache.delete(cache.keys().next().value!);
                 try { decoration?.update?.(id); } catch { }
             }
