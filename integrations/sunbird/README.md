@@ -88,6 +88,12 @@ Compile la bibliothèque depuis une invite Rust x64 avec les outils MSVC et publ
 
 Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises, puis choisis le lecteur Windows dans Backpack. Le choix reste limité à la session du compte actif. La bibliothèque n’utilise que les contrôles multimédias locaux de l’OS. Les paroles et les actions propres aux services restent à porter. [Contrôles multimédias Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)
 
+### Alertes par mention ou DM
+
+**PingNotifications** affiche des notifications locales pour les mentions directes, les DM individuels et les DM de groupe vérifiés dans le cache du compte actif. Règle séparément les mentions, les DM et le salon déjà ouvert. Les alertes affichent un libellé générique.
+
+Le SDK actuel ne fournit pas les sourdines de tous les salons ni le statut Ne pas déranger. Le réglage **Exiger la vérification des sourdines et du statut Discord** suspend donc ces alertes tant que tu ne choisis pas de le désactiver. Les messages silencieux et les fils explicitement en sourdine dans le cache restent exclus.
+
 ### Alertes par mot-clé
 
 Active **KeywordNotify** dans la suite de bureau et saisis un tableau JSON dans **Règles de mots-clés au format JSON**. Par exemple, `[{"regex":"livraison|colis","ignoreCase":true,"ignoreBots":true}]` détecte ces deux mots dans les nouveaux messages visibles. Les listes `whitelist` et `blacklist` acceptent des identifiants Discord de salons, de serveurs ou d’utilisateurs au format texte. Pour utiliser des règles de Classic, copie leur tableau JSON dans ce champ. Le moteur rejette les références arrière et les assertions de contexte.

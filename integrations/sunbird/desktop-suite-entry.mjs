@@ -22,6 +22,7 @@ import { registerMusicControls } from "./music-controls.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
+import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerQuoter } from "./quoter.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
@@ -62,6 +63,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
+        [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],

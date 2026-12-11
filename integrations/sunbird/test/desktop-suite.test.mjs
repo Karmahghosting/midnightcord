@@ -133,7 +133,8 @@ test("the desktop bundle restores and exports the optional modules through one C
             FavoriteGifSearch: { enabled: true, searchOption: "path" },
             FixFileExtensions: { enabled: true },
             AutoZipper: { enabled: true, extensions: ".psd,.blend" },
-            MessageNotifier: { enabled: false, users: "423456789012345678" }
+            MessageNotifier: { enabled: false, users: "423456789012345678" },
+            PingNotifications: { enabled: true, mentions: true, dms: false, showInActive: false, ignoreMuted: false }
         }
     }));
     const restore = f.commands.get("midnightcord-restaurer");
@@ -186,6 +187,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.FixFileExtensions, { enabled: true });
     assert.deepEqual(exported.AutoZipper, { enabled: true, extensions: ".psd,.blend" });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
+    assert.deepEqual(exported.PingNotifications, { enabled: true, mentions: true, dms: false, showInActive: false, ignoreMuted: false });
     assert.equal(exported.FindReply.includePings, true);
     assert.deepEqual(exported.JumpTo, { enabled: true });
     assert.equal(exported.ChannelBadges.showTextBadge, false);
