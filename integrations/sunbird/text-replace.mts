@@ -5,6 +5,7 @@
  */
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
+import { textReplaceFormats } from "./text-replace-rule-settings.mts";
 
 interface Host {
     settings: {
@@ -30,10 +31,7 @@ interface Rule {
     onlyIfIncludes: string;
 }
 
-const maxRules = 32;
-const maxRulesLength = 16_384;
-const maxFindLength = 512;
-const maxReplacementLength = 2_048;
+const { maxRules, maxRulesLength, maxFindLength, maxReplacementLength } = textReplaceFormats.stringRules;
 const standardMessageLimit = 2_000;
 const extendedMessageLimit = 4_000;
 const protectedTokens = new RegExp([

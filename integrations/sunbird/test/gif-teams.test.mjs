@@ -800,6 +800,36 @@ test("a folder made from the native favorites only shares the confirmed subset",
     f.unload();
 });
 
+test("the received member page copies a confirmed SaveFavoriteGIFs collection", async () => {
+    const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
+    const accepted = Promise.withResolvers();
+    const f = fixture((url, init) => {
+        if (url === `${base}/${teamId}`) return response({ ...summary, memberCount: 2, ownerId: memberId, members: [member, sender] });
+        if (url.startsWith(`${base}/${teamId}/gifs?`)) {
+            const query = new URL(url).searchParams;
+            assert.equal(query.get("member"), sender.id);
+            assert.equal(init.method, "GET");
+            return response({ items: [{ ...gif, memberId: sender.id }], total: 1, offset: 0, nextOffset: null });
+        }
+    }, async sheet => {
+        assert.match(sheet.text, /SaveFavoriteGIFs/);
+        return accepted.promise;
+    });
+
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    await f.press("Copier les liens de cette collection");
+    assert.deepEqual(f.copied, []);
+    accepted.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.copied, [gifUrl]);
+    assert.ok(f.toasts.includes("Lien GIF copié."));
+    f.unload();
+});
+
 test("a team member can create a local folder from their own published favorites", async () => {
     const storage = new Map();
     const sharing = [];

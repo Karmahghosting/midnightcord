@@ -15,6 +15,7 @@ import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-pr
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
+import { readNativeTextReplaceRules, readTextReplaceFileSettings, textReplaceFormats, type TextRuleList } from "./text-replace-rule-settings.mts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
 import { sharedSettingTitles } from "./wasm-settings-providers.mjs";
@@ -31,6 +32,7 @@ type SettingDefinition = {
     onChange?(value: Value): void;
 };
 type ReadOnlySettings = Partial<Record<string, { title: string; default?: Value; read(): Value | undefined; }>>;
+type SettingChange = { key: string; value: Value; previous: Value; definition: SettingDefinition; preview?: string; };
 interface CommandContext {
     currentUserId: string | null;
     channelId?: string | null;
@@ -118,8 +120,9 @@ export function registerCloudSettingsImport(
         return sharedSettingTitles.has(key) ? readOnlySettings[key]?.read() : settings[key] ?? readOnlySettings[key]?.read();
     }
 
-    function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = []) {
-        const changes = [];
+    function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = [],
+        textRules: ReturnType<typeof readTextReplaceFileSettings> = []) {
+        const changes: SettingChange[] = [];
         const unavailable = [];
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
@@ -138,6 +141,23 @@ export function registerCloudSettingsImport(
                 continue;
             }
             changes.push({ key, value, previous, definition });
+        }
+        for (const { kind, setting: key, label, incoming } of textRules) {
+            const definition = definitions[key];
+            const previous = settings[key];
+            if (!incoming) {
+                unavailable.push(label + " · liste invalide ou trop volumineuse");
+                continue;
+            }
+            if (!definition || typeof previous !== "string" || !Object.getOwnPropertyDescriptor(settings, key)?.set) {
+                unavailable.push(label);
+                continue;
+            }
+            const existing = readNativeTextReplaceRules(previous, kind);
+            if (existing?.serialized === incoming.serialized) continue;
+            const size = incoming.rows.length;
+            const before = existing ? String(existing.rows.length) : "Liste locale invalide";
+            changes.push({ key, value: incoming.serialized, previous, definition, preview: label + " · " + before + " → " + size + " règle(s)" });
         }
         return { changes, unavailable };
     }
@@ -165,8 +185,8 @@ export function registerCloudSettingsImport(
     }
 
     function previewPlan({ changes, unavailable }: ReturnType<typeof plan>) {
-        return changes.map(({ previous, value, definition }) =>
-            definition.title + " · " + choice(previous, definition) + " → " + choice(value, definition)
+        return changes.map(({ previous, value, definition, preview }) =>
+            preview ?? definition.title + " · " + choice(previous, definition) + " → " + choice(value, definition)
         ).join("\n") + (unavailable.length ? "\n\nRéglages indisponibles pour cet import\n" + unavailable.join("\n") : "");
     }
 
@@ -508,7 +528,7 @@ export function registerCloudSettingsImport(
 
                 const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
                 const wasmPlans = wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
-                const proposed = plan(preferences, wasmPlans);
+                const proposed = plan(preferences, wasmPlans, readTextReplaceFileSettings(exportData));
                 const { changes, unavailable } = proposed;
                 let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
                 let cssNotice = "";
@@ -600,7 +620,13 @@ export function registerCloudSettingsImport(
                             writePortableSetting(plugins[plugin] ??= {}, field, value);
                         }
                     }
-                    host.ui.copy(JSON.stringify({ plugins }, null, 2));
+                    const textReplace: Record<string, unknown> = { ...plugins.TextReplace };
+                    for (const kind of Object.keys(textReplaceFormats) as TextRuleList[]) {
+                        const rules = readNativeTextReplaceRules(readLocalSetting(textReplaceFormats[kind].setting), kind);
+                        if (rules) textReplace[kind] = rules.rows;
+                    }
+                    const exported = Object.keys(textReplace).length ? { ...plugins, TextReplace: textReplace } : plugins;
+                    host.ui.copy(JSON.stringify({ plugins: exported }, null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
             }, ...(sync ? [sync.stopButton] : []), ...(direct ? [

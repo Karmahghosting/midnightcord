@@ -8,6 +8,7 @@ import { RE2JS } from "re2js";
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
 import { replaceOutsideTokens } from "./text-replace.mjs";
+import { textReplaceFormats } from "./text-replace-rule-settings.mts";
 
 interface Host {
     settings: {
@@ -27,10 +28,7 @@ interface Rule {
 
 type Span = { start: number; end: number; };
 
-const maxRules = 16;
-const maxRulesLength = 12_288;
-const maxPatternLength = 160;
-const maxReplacementLength = 1024;
+const { maxRules, maxRulesLength, maxFindLength: maxPatternLength, maxReplacementLength } = textReplaceFormats.regexRules;
 const maxProgramSize = 128;
 const maxProgramTotal = 512;
 const maxGroups = 16;

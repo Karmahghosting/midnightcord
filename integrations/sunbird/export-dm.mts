@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { formatSunbirdExportDmExtra, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
+    type SunbirdExportDmExtraFormat } from "./export-dm-formats.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
 
@@ -7,7 +9,7 @@ type Place = { channelId: string | null; guildId: string | null; currentUserId: 
 type Selection = { channel: string; account: string; };
 type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; };
 type ExportRow = { id: string; timestamp: string; author: string; content: string; };
-type Format = "txt" | "json";
+type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
 interface Host {
@@ -119,6 +121,7 @@ function encodeUtf8(text: string) {
 
 function formatExport(messages: ExportRow[], format: Format, channelId: string, timestamp: string) {
     if (format === "json") return JSON.stringify({ version: 1, channelId, source: "local-cache", exportedAt: timestamp, messages }, null, 2) + "\n";
+    if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp);
     return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(({ timestamp, author, content }) =>
         `[${timestamp}] ${author}\n  ${content.replaceAll("\n", "\n  ")}`)].join("\n\n") + "\n";
 }
@@ -152,7 +155,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
         name: "midnightcord-exporter-dm",
         description: "Exporter des messages texte récents du DM actuellement ouvert",
         options: [{ name: "format", description: "Format du fichier (texte par défaut)", type: "text", choices: [
-            { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }
+            { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }, ...sunbirdExportDmExtraChoices
         ] }],
         async execute(_args, context) {
             const reply = (value: string) => { try { context.reply(value); } catch { } };
@@ -162,7 +165,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
             if (!settings.exportDmEnabled) return reply("Active l’export des DM dans les réglages Midnightcord.");
             if (pending) return reply("Un export est déjà en cours.");
             const format = context.options?.format ?? "txt";
-            if (format !== "txt" && format !== "json") return;
+            if (format !== "txt" && format !== "json" && !isSunbirdExportDmExtraFormat(format)) return;
             const ticket = pending = {};
             const current = () => {
                 const next = foreground();

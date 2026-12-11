@@ -17,6 +17,7 @@ import { createSunbirdNativeGifSharing, SunbirdNativeGifError, type SunbirdNativ
 import { registerSunbirdGifFolders, type SunbirdGifMenu } from "./gif-teams-native-folders.mjs";
 import { createSunbirdNativeGifImport, createSunbirdNativeGifImportLedger, type SunbirdGifFavoritesHost } from "./gif-teams-native-import.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
+import { copySunbirdReceivedGifLinks, SunbirdReceivedGifExportError } from "./gif-teams-received-export.mts";
 
 const title = "Teams GIF";
 const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session";
@@ -973,6 +974,32 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         });
     }
 
+    async function copyReceivedCollection(teamId: string, viewerId: string, memberId: string) {
+        const linked = session;
+        const credential = getCredential();
+        const accountId = linked?.accountId;
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!active || !linked || !credential || !showSheet || !selectedView || selectedView !== view || teamAction) return;
+        const ticket = {};
+        teamAction = ticket;
+        const isCurrent = () => active && session === linked && getCredential() === credential && selectedView === view
+            && selectedView === displayedView && teamAction === ticket
+            && (!accountId || typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+        try {
+            const result = await copySunbirdReceivedGifLinks({
+                client, teamId, viewerId, memberId, isCurrent, ui: { showSheet, copy: host.ui.copy.bind(host.ui) }
+            });
+            if (result && isCurrent()) toast(result.count === 1 ? "Lien GIF copié." : result.count + " liens GIF copiés.");
+        } catch (error) {
+            if (!isCurrent()) return;
+            if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+            toast(error instanceof SunbirdReceivedGifExportError ? error.message : "Impossible de copier les GIF reçus.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
     function showReceived(teamId: string, viewerId: string) {
         void open(async () => {
             const team = await client.getTeam(teamId);
@@ -988,7 +1015,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             return { title: "GIF reçus", sections: [
                 { type: "buttons", buttons },
                 ...(members.length ? buttonList("Derniers partages mis à jour", members.map(member => ({
-                    label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(teamId, member.displayName, 0, showAgain, member.id)
+                    label: `${member.displayName} · ${member.gifCount}`,
+                    onPress: () => showGifs(teamId, member.displayName, 0, showAgain, member.id, [],
+                        () => { void copyReceivedCollection(teamId, viewerId, member.id); })
                 }))) : [{ type: "text" as const, text: "Aucun autre membre ne partage de GIF." }])
             ] };
         });
@@ -1127,17 +1156,21 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (selection === 1) copyGifLink(gif.src);
     }
 
-    function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, memberId?: string, history: number[] = []) {
+    function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, memberId?: string,
+        history: number[] = [], exportCollection?: () => void) {
         void open(async () => {
             const result = await client.getSharedGifs(teamId, { offset, limit: pageSize, memberId });
             const navigation: Button[] = [{ label: "Retour", onPress: back }];
             const previousOffset = history.at(-1);
             if (previousOffset !== undefined) navigation.push({
-                label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, memberId, history.slice(0, -1))
+                label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, memberId, history.slice(0, -1), exportCollection)
             });
             const { nextOffset } = result;
             if (nextOffset !== null) navigation.push({
-                label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, memberId, [...history, offset])
+                label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, memberId, [...history, offset], exportCollection)
+            });
+            if (exportCollection && result.total && typeof host.ui.showSheet === "function") navigation.push({
+                label: "Copier les liens de cette collection", onPress: exportCollection
             });
             const sections: Section[] = [{ type: "buttons", buttons: navigation }];
             if (!result.items.length) sections.push({ type: "text", text: "Aucun GIF partagé sur cette page." });

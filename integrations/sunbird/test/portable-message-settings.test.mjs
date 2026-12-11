@@ -11,6 +11,8 @@ import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields
 import preferencesModule from "../preferences.ts";
 import { registerSendTimestamps } from "../send-timestamps.mts";
 import { registerShowMeYourName } from "../show-me-your-name.mts";
+import { registerTextReplace } from "../text-replace.mts";
+import { registerTextReplaceRegex } from "../text-replace-regex.mts";
 import { registerToneIndicators } from "../tone-indicators.mts";
 import { registerWriteUpperCase } from "../write-upper-case.mts";
 
@@ -69,9 +71,13 @@ function fixture(preferences = {}, { writableNumbers = true } = {}) {
     const timestamps = registerSendTimestamps(host, preferences.SendTimestamps, () => local);
     const polish = registerPolishWording(host, preferences.PolishWording);
     if (preferences.ShowMeYourName) registerShowMeYourName(host, preferences.ShowMeYourName);
+    const textReplace = preferences.TextReplace && registerTextReplace(host, preferences.TextReplace);
+    const regex = textReplace && registerTextReplaceRegex(host, preferences.TextReplace, textReplace.enabled);
     const cloud = registerCloudSettingsImport(host, definitions, settings);
     return {
         previews,
+        settings,
+        replace: content => regex?.transform(textReplace.transform(content)),
         latency: (currentUserId, sample = message) => latency.render({ message: sample, currentUserId }),
         tone: content => tone.render({ message: { ...message, content }, messageId: message.id }),
         upperCase: upperCase?.transform,
@@ -223,6 +229,38 @@ test("the matching text tools preserve validated startup, live restore and Class
         ToneIndicators: { prefix: "bad prefix" }, WriteUpperCase: { blockedWords: "bonjour,ok" },
         PolishWording: { fixCapitalization: "true", quickDisable: "true", blockedWords: "hello world, no" }
     } }, { preserveMissing: true }), {});
+});
+
+test("restores and exports Classic TextReplace lists through the confirmed local file path", async () => {
+    const tool = fixture({ TextReplace: { enabled: true } });
+    const literal = [{ find: "draft", replace: "native-marker", onlyIfIncludes: "", scope: "myMessages", name: "Literal", id: "fixture-1" }];
+    const regex = [
+        { find: "/^native-marker$/i", replace: "result", onlyIfIncludes: "", scope: "allMessages", name: "Pattern", id: "fixture-2" },
+        { find: "unused", replace: "kept for Classic", onlyIfIncludes: "", scope: "othersMessages", id: "fixture-3" }
+    ];
+    const incoming = { TextReplace: { enabled: true, stringRules: literal, regexRules: regex } };
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: incoming }), { TextReplace: { enabled: true } });
+    const restore = tool.restore(incoming);
+    assert.equal(tool.replace("draft"), "draft");
+    assert.match(tool.previews[0].sheet.text, /TextReplace · 0 → 2 règle/);
+    assert.doesNotMatch(tool.previews[0].sheet.text, /native-marker|kept for Classic/);
+    tool.previews[0].confirm(0);
+    await restore;
+    assert.equal(tool.replace("draft"), "result");
+    assert.deepEqual(tool.copy().TextReplace, incoming.TextReplace);
+
+    // Updating while a second file is pending must preserve the newer local rules.
+    const empty = tool.restore({ TextReplace: { regexRules: [] } });
+    tool.settings.textReplaceRegexRules = JSON.stringify([regex[1]]);
+    tool.previews.at(-1).confirm(0);
+    await empty;
+    assert.deepEqual(tool.copy().TextReplace.regexRules, [regex[1]]);
+    assert.deepEqual(tool.copy().TextReplace.stringRules, literal);
+
+    const malformed = tool.restore({ TextReplace: { stringRules: [{ find: { unexpected: true }, replace: "bad" }] } });
+    await malformed;
+    assert.equal(tool.previews.length, 2);
+    assert.deepEqual(tool.copy().TextReplace.stringRules, literal);
 });
 
 test("the full current portable schema fits the bounded companion envelope", () => {

@@ -107,6 +107,30 @@ test("exports only the selected account's exact DM row and safe current text in 
     assert.ok(f.saved[0].handed.every(byte => byte === 0));
 });
 
+test("the native DM export command saves Markdown, CSV, and standalone HTML", async t => {
+    const f = fixture(t);
+    const id = f.controls.insertMessage(1, "Bonjour <b>👋</b>\nLigne suivante", { author: { global_name: "=Élodie" } });
+    f.controls.insertMessage(2, "||masqué||");
+    assert.deepEqual(f.command.options[0].choices.map(option => option.value), ["txt", "json", "csv", "md", "html"]);
+
+    for (const format of ["md", "csv", "html"]) {
+        await f.run({ options: { format } });
+        const saved = f.saved.at(-1);
+        assert.equal(saved.filename, "midnightcord-dm-2026-12-11." + format);
+        assert.ok(saved.handed.every(byte => byte === 0));
+        const text = saved.copied.toString("utf8");
+        assert.match(text, /message contenant un spoiler masqué/);
+        assert.doesNotMatch(text, /\|\|masqué\|\|/);
+        if (format === "md") assert.match(text, /Bonjour <b>👋<\/b>/);
+        if (format === "html") assert.match(text, /Bonjour &lt;b&gt;👋&lt;\/b&gt;/);
+        if (format === "csv") {
+            assert.ok(text.startsWith("ID,Timestamp,AuthorName,Content\r\n"));
+            assert.ok(text.includes('"' + id + '"'));
+            assert.ok(text.includes("\"'=Élodie\""));
+        }
+    }
+});
+
 test("rejects a guild, unsupported channel type, malformed context, absent file capability or wrong cache account", async t => {
     const missing = fixture(t, { save: false });
     assert.equal(missing.module, undefined);

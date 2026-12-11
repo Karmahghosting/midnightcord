@@ -26,7 +26,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **ViewIcons** ouvre ou copie l’avatar global de l’auteur depuis le menu de son message. La suite de bureau ajoute les menus des images du profil et du serveur et l’icône du groupe privé à partir du cache. Les menus proposent aussi la bannière et l’avatar propre au serveur quand ils sont disponibles. Une option ajoute les actions Copier et Enregistrer à la visionneuse native d’avatars si Sunbird la prend en charge.
 - **MoreCommands** fournit onze outils locaux sous `/midnightcord-outils`, dont le tirage au sort, le comptage de mots, le morse et `echo` pour afficher un texte. `/midnightcord-compte-a-rebours` compte de 1 à 10 secondes. Leurs résultats s’affichent uniquement pour toi.
 - **FontLoader** utilise les polices installées pour le texte de Discord et les blocs de code lorsque Sunbird prend en charge les polices natives.
-- **TextReplace** accepte les tableaux JSON `stringRules` et `regexRules` pour remplacer du texte à l’envoi. Les règles locales s’appliquent dans leur ordre, d’abord les règles littérales, puis les expressions régulières compatibles RE2. Le code, les liens et les mentions sont préservés.
+- **TextReplace** accepte les tableaux JSON `stringRules` et `regexRules` pour remplacer du texte à l’envoi. Les règles locales s’appliquent dans leur ordre, d’abord les règles littérales, puis les expressions régulières compatibles RE2. Le code, les liens et les mentions sont préservés. `/midnightcord-restaurer` permet d’importer les deux listes depuis un export JSON Classic après confirmation. **Copier mes réglages** les inclut aussi dans l’export local.
 - **Signature** ajoute le texte défini dans les réglages aux nouveaux messages. Le bouton du composeur ou `/midnightcord-signature` met la signature en pause pour la session.
 - **PinIcon** ajoute une épingle aux messages signalés comme épinglés par le client.
 - **CustomCommands** gère les modèles locaux du compte avec `/midnightcord-tags`. Les aperçus et les paramètres de modèle restent locaux, et la copie se fait sur demande.
@@ -190,7 +190,7 @@ Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’�
 
 **SaveFavoriteGIFs** exporte les liens des favoris Discord au format texte Classic, compatible avec l’import Teams GIF. Active le module puis sélectionne `/midnightcord-exporter-gifs` ou le bouton d’export dans Backpack. L’enregistrement local demande les capacités Sunbird de lecture des favoris et de sélection d’un fichier de destination.
 
-**ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis le format texte ou JSON. Les messages contenant des spoilers ou des secrets détectés sont masqués.
+**ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis Texte, JSON, Markdown, CSV ou HTML autonome. Les messages contenant des spoilers ou des secrets détectés sont masqués.
 
 **ViewRawVariant** ouvre une vue JSON du cache depuis le menu d’un utilisateur, du salon actif ou du serveur actif. Le menu des messages utilise le même aperçu que ViewRaw. La copie des données de profil, de salon ou de serveur revérifie le cache et le compte actif.
 
@@ -353,7 +353,7 @@ Avec l’API Cloud mise à niveau, `corepack pnpm buildSunbird --cloud-key-stdin
 
 Ajoute `--teams-membership` à cette commande de génération pour autoriser aussi la création et l’adhésion. Associe le code dans `/midnightcord-teams`, puis utilise `/midnightcord-team-creer` ou `/midnightcord-team-rejoindre` dans le composeur. Avec `--teams-invitations`, le propriétaire peut aussi créer et révoquer les invitations depuis la page de sa team. La session lie les actions au compte Discord qui a saisi le code.
 
-La rubrique **GIF reçus** liste les collections des autres membres par dernière mise à jour. Elle ouvre chaque collection directement et permet de revenir aux pages déjà parcourues.
+La rubrique **GIF reçus** liste les collections des autres membres par dernière mise à jour. Elle ouvre chaque collection directement et permet de revenir aux pages déjà parcourues. **Copier les liens de cette collection** copie les liens publics du membre sélectionné au format texte SaveFavoriteGIFs, après confirmation. Ce format est accepté par l’import Teams GIF.
 
 Avec `--teams-sharing`, la commande locale `/midnightcord-team-partager` accepte le fichier texte de **SaveFavoriteGIFs** ou l’export JSON de **GifCollections** (1 Mio au maximum). Pour le JSON, sélectionne un dossier, puis choisis la team et confirme le remplacement de ton partage. Seuls les liens et les aperçus publics du dossier choisi sont envoyés. Le bouton **Désactiver mon partage** retire ta collection de la team après confirmation. Chaque mise à jour vérifie la révision actuelle pour préserver les modifications faites sur un autre appareil.
 
