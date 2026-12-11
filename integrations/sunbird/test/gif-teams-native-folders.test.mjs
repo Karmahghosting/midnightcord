@@ -236,6 +236,97 @@ test("recovery never creates a folder for disabled publishing or without native 
     assert.deepEqual(result.writes, []);
 });
 
+function moveRegistry(source, destination) {
+    return {
+        version: 1, nextId: 3,
+        folders: [
+            { id: "f1", name: "Départ", selected: source.map(number => fingerprint(gif(number))) },
+            { id: "f2", name: "Destination", selected: destination.map(number => fingerprint(gif(number))) }
+        ]
+    };
+}
+
+async function openMove(result) {
+    const pending = result.run("deplacer");
+    await result.choose(/^Dossier de départ$/, /^Départ ·/);
+    const destination = await result.choose(/^Dossier de destination$/, /^Destination ·/);
+    assert.ok(!destination.options.some(label => label.startsWith("Départ")));
+    return { pending };
+}
+
+test("native batch move selects across pages and saves only both involved folders in one account and write", async () => {
+    const pickedOrder = Array.from({ length: 28 }, (_, index) => 28 - index);
+    const own = moveRegistry([...pickedOrder, 99], [200, 28]);
+    const other = moveRegistry([501], [502]);
+    const result = fixture({ [firstAccount]: own, [secondAccount]: other }, { nativeCommands: true });
+    result.setFavorites(firstAccount, Array.from({ length: 28 }, (_, index) => gif(index + 1)));
+    const { pending } = await openMove(result);
+    await result.choose(/Page 1$/, "Sélectionner toute la page");
+    await result.choose(/24 GIF sélectionnés · Page 1$/, "Désélectionner toute la page");
+    await result.choose(/0 GIF sélectionnés · Page 1$/, "Page suivante");
+    await result.choose(/Page 2$/, "Sélectionner toute la page");
+    await result.choose(/4 GIF sélectionnés · Page 2$/, "Page précédente");
+    await result.choose(/Page 1$/, "tenor.com/view/gif-27");
+    await result.choose(/Page 1$/, "tenor.com/view/gif-28");
+    await result.choose(/6 GIF sélectionnés · Page 1$/, "Vérifier le déplacement");
+    const review = await result.takeDialog("confirmation", /^Déplacer les GIF sélectionnés$/);
+    assert.match(review.sheet.text, /6 GIF seront déplacés de « Départ » vers « Destination »/);
+    assert.match(review.sheet.text, /1 GIF déjà dans la destination/);
+    assert.deepEqual(result.writes, []);
+    result.select(review, "Déplacer les GIF");
+    await pending;
+
+    const moved = new Set([28, 27, 4, 3, 2, 1]);
+    assert.deepEqual(result.registry(firstAccount), moveRegistry([...pickedOrder.filter(id => !moved.has(id)), 99], [200, 28, 27, 4, 3, 2, 1]));
+    assert.deepEqual(result.registry(secondAccount), other);
+    assert.equal(result.writes.length, 1);
+    assert.deepEqual(result.favoriteReads, [firstAccount, firstAccount]);
+});
+
+test("native batch move stops on cancel, account generation, changed destination, or a removed favorite", async () => {
+    for (const situation of ["cancel", "account", "destination", "favorite"]) {
+        const start = moveRegistry([1, 2], []);
+        const result = fixture({ [firstAccount]: start });
+        result.setFavorites(firstAccount, [gif(1), gif(2)]);
+        const { pending } = await openMove(result);
+        await result.choose(/Page 1$/, "tenor.com/view/gif-1");
+        await result.choose(/Page 1$/, "Vérifier le déplacement");
+        const review = await result.takeDialog("confirmation", /^Déplacer les GIF sélectionnés$/);
+        if (situation === "account") {
+            result.switchTo(secondAccount);
+            result.switchTo(firstAccount);
+        }
+        const expected = situation === "destination" ? moveRegistry([1, 2], [3]) : start;
+        if (situation === "destination") result.replaceFolders(firstAccount, expected);
+        if (situation === "favorite") result.setFavorites(firstAccount, [gif(2)]);
+        result.select(review, situation === "cancel" ? "Annuler" : "Déplacer les GIF");
+        await pending;
+        assert.deepEqual(result.writes, []);
+        assert.deepEqual(result.registry(firstAccount), expected);
+    }
+});
+
+test("a full destination rejects new entries before commit but accepts moving an entry it already contains", async () => {
+    const destination = Array.from({ length: 1_000 }, (_, i) => 1000 + i);
+    const result = fixture({ [firstAccount]: moveRegistry([1, 1000], destination) });
+    result.setFavorites(firstAccount, [gif(1), gif(1000)]);
+    const { pending } = await openMove(result);
+    await result.choose(/Page 1$/, "Sélectionner toute la page");
+    await result.choose(/Page 1$/, "Vérifier le déplacement");
+    const capacity = await result.takeDialog("confirmation", /^Destination$/);
+    assert.match(capacity.sheet.text, /limite de 1 000 GIF/);
+    assert.deepEqual(result.writes, []);
+    result.select(capacity, "Revenir à la sélection");
+    await result.choose(/Page 1$/, "Désélectionner toute la page");
+    await result.choose(/Page 1$/, "tenor.com/view/gif-1000");
+    await result.choose(/Page 1$/, "Vérifier le déplacement");
+    const review = await result.takeDialog("confirmation", /^Déplacer les GIF sélectionnés$/);
+    result.select(review, "Déplacer les GIF");
+    await pending;
+    assert.deepEqual(result.registry(firstAccount), moveRegistry([1], destination));
+    assert.equal(result.writes.length, 1);
+});
+
 test("native folder commands accept a null command account only on the confirmed foreground channel", async () => {
     const f = fixture({}, { nativeCommands: true });
     const nameOption = f.commands.get(commandPrefix + "creer").options[0];
@@ -401,7 +492,7 @@ test("the GIF menu ignores a non-favorite, a revoked favorite and a previous acc
 
 test("creates a named folder, edits selections across pages, and stores fingerprints only", async () => {
     const tool = fixture();
-    assert.deepEqual([...tool.commands.keys()], ["creer", "importer", "modifier", "renommer", "supprimer"].map(name => commandPrefix + name));
+    assert.deepEqual([...tool.commands.keys()], ["creer", "importer", "modifier", "deplacer", "renommer", "supprimer"].map(name => commandPrefix + name));
     const rows = Object.freeze(Array.from({ length: 28 }, (_, index) => gif(index, index === 25 ? "?sample=local-label-secret" : "")));
     tool.setFavorites(firstAccount, rows);
     await tool.run("creer", { nom: " E\u0301quipe " });
