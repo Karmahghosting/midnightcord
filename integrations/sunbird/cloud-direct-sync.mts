@@ -90,8 +90,8 @@ export function registerSunbirdCloudDirect<Baseline>(
     canPair: (userId: string | null) => boolean,
     canBegin: () => boolean,
     capture: (uploadOnly?: boolean) => Baseline,
-    reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean, progress?: SunbirdUploadProgress) => PendingWrite | undefined,
-    recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline) => void
+    reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean, checkpoint?: SunbirdUploadItem) => PendingWrite | undefined,
+    recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void
 ) {
     interface Session {
         accountId: string;
@@ -109,8 +109,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
         css?: ReturnType<typeof prepareSunbirdQuickCss>;
-        uploadSettings?: SunbirdUploadItem;
-        uploadCss?: SunbirdUploadItem;
+        settingsCheckpoint?: SunbirdUploadItem;
+        cssCheckpoint?: SunbirdUploadItem;
     }
     interface Pairing { accountId: string; crypto?: CloudSession; }
     let pairing: Pairing | undefined;
@@ -142,9 +142,20 @@ export function registerSunbirdCloudDirect<Baseline>(
         return session === current && Date.now() < current.deadline;
     }
 
-    function uploadCheckpoint(current: Session, item: SunbirdCloudCheckpointItem): SunbirdUploadItem | undefined {
+    function ownsRememberedProfile(current: Session) {
         const profile = current.rememberedProfile;
-        if (!remembered || !profile || (profile.mode !== "push" && profile.mode !== "pushCss")) return;
+        if (!remembered || !profile || !isCurrent(current) || !canPair(current.accountId)) return false;
+        const latest = remembered.read(current.accountId);
+        return latest?.mode === profile.mode && latest.protectedKey === profile.protectedKey;
+    }
+
+    async function checkRememberedOwner(current: Session) {
+        return ownsRememberedProfile(current) && await remembered?.currentAccount() === current.accountId;
+    }
+
+    function syncCheckpoint(current: Session, item: SunbirdCloudCheckpointItem, fresh: boolean): SunbirdUploadItem | undefined {
+        const profile = current.rememberedProfile;
+        if (!remembered || !profile || profile.mode === "receive" || profile.mode === "css") return;
         let persisted = profile.checkpoints?.[item];
         const progress = createSunbirdUploadProgress(createUploadCheckpoint(current.crypto, {
             accountId: current.accountId, mode: profile.mode, protectedKey: profile.protectedKey, item
@@ -152,6 +163,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         const active = () => isCurrent(current) && canPair(current.accountId);
         return {
             progress,
+            fresh,
+            checkOwner: () => checkRememberedOwner(current),
             async save(etag) {
                 if (!active()) return false;
                 const next = etag ? progress.snapshot(etag) : undefined;
@@ -219,20 +232,15 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     function startSession(
         current: Pairing, settings: Baseline, options: Awaited<ReturnType<typeof prepareMode>>,
-        persistent: boolean, rememberedProfile?: SunbirdCloudProfile
+        persistent: boolean, rememberedProfile?: SunbirdCloudProfile, fresh = true
     ) {
         if (!canContinue(current) || !current.crypto) return;
         const { crypto, accountId } = current;
         const cloud = createSunbirdCloudJsonClient(async (url, init) => {
-            if (init.method === "PUT" && remembered && rememberedProfile && options.uploadOnly) {
+            if (init.method === "PUT" && started.settingsCheckpoint) {
                 // Reading the current backup and preparing its encrypted replacement both
                 // precede the request. Recheck the account and association at dispatch.
-                const activeAccount = await remembered.currentAccount();
-                const profile = remembered.read(accountId);
-                if (!isCurrent(started) || !canPair(accountId) || activeAccount !== accountId
-                    || profile?.mode !== rememberedProfile.mode || profile.protectedKey !== rememberedProfile.protectedKey) {
-                    throw new SunbirdCloudJsonError("credential_changed");
-                }
+                if (!await checkRememberedOwner(started) || !ownsRememberedProfile(started)) throw new SunbirdCloudJsonError("credential_changed");
             }
             return host.fetch(url, init);
         }, crypto.getAuthorization);
@@ -240,8 +248,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             accountId, persistent, rememberedProfile, crypto, cloud, settings, ...options,
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
         };
-        started.uploadSettings = uploadCheckpoint(started, "settings");
-        if (rememberedProfile?.mode === "pushCss") started.uploadCss = uploadCheckpoint(started, "quickCss");
+        started.settingsCheckpoint = syncCheckpoint(started, "settings", fresh);
+        if (rememberedProfile?.mode === "pushCss" || rememberedProfile?.mode === "writeCss") {
+            started.cssCheckpoint = syncCheckpoint(started, "quickCss", fresh);
+        }
         session = started;
         pairing = undefined;
         if (session.manual) {
@@ -283,7 +293,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const latest = remembered.read(accountId);
             if (latest?.mode !== profile.mode || latest.protectedKey !== profile.protectedKey) return;
             current.crypto = createSunbirdCloudCrypto(cloudKey);
-            startSession(current, settings, options, true, latest);
+            startSession(current, settings, options, true, latest, false);
         } catch {
             if (canContinue(current)) status("La synchronisation Cloud enregistrée n’a pas pu reprendre sur ce compte.");
         } finally {
@@ -325,7 +335,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             return;
         }
         if (!isCurrent(current)) return;
-        const checkpoint = current.uploadSettings;
+        const checkpoint = current.settingsCheckpoint;
+        if (checkpoint && !current.uploadOnly && (!await checkpoint.checkOwner() || !ownsRememberedProfile(current))) {
+            throw new SunbirdCloudJsonError("credential_changed");
+        }
         const reseeded = checkpoint?.progress.begin(entry.etag);
         const unacknowledged = current.unacknowledged;
         if (unacknowledged) {
@@ -334,7 +347,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
             current.unacknowledged = undefined;
         }
-        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint?.progress);
+        const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint);
         current.settingsSnapshot = snapshot;
         if (checkpoint && !await checkpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
         if (!nonceSource || !pending || !isCurrent(current)) return;
@@ -366,17 +379,18 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
         } else {
             current.settingsSnapshot = undefined;
-            if (current.uploadOnly) {
+            if (current.uploadOnly || current.settingsCheckpoint) {
                 current.settings = capture(current.uploadOnly);
                 current.unacknowledged = undefined;
-                current.uploadSettings?.progress.clear();
-                if (current.uploadSettings && !await current.uploadSettings.save()) success = false;
+                current.settingsCheckpoint?.progress.clear();
+                if (current.settingsCheckpoint && !await current.settingsCheckpoint.save()) success = false;
             }
         }
 
         if (isCurrent(current) && current.css) {
             const cssEntry = entries.find(entry => entry.key === "quickCss") ?? null;
-            try { await current.css(current.cloud, current.crypto, cssEntry, current.nonceSource, () => isCurrent(current), undefined, current.uploadCss); }
+            const active = () => isCurrent(current) && (!current.cssCheckpoint || ownsRememberedProfile(current));
+            try { await current.css(current.cloud, current.crypto, cssEntry, current.nonceSource, active, undefined, current.cssCheckpoint); }
             catch (error) {
                 if (isUnauthorized(error)) throw error;
                 success = false;
@@ -416,9 +430,13 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    function canUploadManually(current: Session) {
+        return current.manual || current.uploadOnly || Boolean(current.settingsCheckpoint);
+    }
+
     async function runManualTransfer(direction: "upload" | "download") {
         const current = session;
-        if (!current || !(current.manual || (current.uploadOnly && direction === "upload"))
+        if (!current || !(direction === "upload" ? canUploadManually(current) : current.manual)
             || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
         current.actionOpen = true;
         const active = () => isCurrent(current) && canPair(current.accountId);
@@ -432,9 +450,10 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (!active()) return;
                 if (!nonceSource) return status("Le chiffrement des envois Cloud n’est pas disponible sur cet appareil.");
                 const initial = capture(current.uploadOnly);
-                const result = await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes, prepareInitialSettings, ui, active });
+                const uploadThemes = current.manual || current.uploadOnly || current.cssCheckpoint ? themes : undefined;
+                const result = await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes: uploadThemes, prepareInitialSettings, ui, active });
                 if (!result || !active()) return;
-                const checkpoint = result.item === "settings" ? current.uploadSettings : current.uploadCss;
+                const checkpoint = result.item === "settings" ? current.settingsCheckpoint : current.cssCheckpoint;
                 if (!checkpoint) return;
                 if (result.created) checkpoint.progress.clear();
                 else checkpoint.progress.begin(result.revision);
@@ -490,8 +509,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         current.unacknowledged = undefined;
         current.settings = local;
         current.settingsSnapshot = { revision: result.entry.etag, preferences: result.preferences, enabledThemes: undefined };
-        if (current.uploadSettings) {
-            const { progress, save } = current.uploadSettings;
+        if (current.settingsCheckpoint) {
+            const { progress, save } = current.settingsCheckpoint;
             progress.clear();
             recordSettingsUpload?.(result.preferences, progress, local);
             await save(result.entry.etag);
@@ -563,18 +582,36 @@ export function registerSunbirdCloudDirect<Baseline>(
             const localSettings = capture(current.uploadOnly);
             const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status) : undefined;
             if (selected.key === "quickCss" && !localCss) return status("Le QuickCSS local est indisponible.");
+            const cssBeforeRestore = localCss && host.themes?.quickCss?.();
             const result = await restoreSunbirdCloudJsonRevision(current.cloud, current.crypto, latest, selected, active);
             if (!active()) return;
             try {
+                const checkpoint = result.key === "settings" ? current.settingsCheckpoint : current.cssCheckpoint;
+                if (checkpoint && (!await checkpoint.checkOwner() || !ownsRememberedProfile(current))) return;
                 if (result.key === "settings") {
                     current.unacknowledged = undefined;
                     current.settingsSnapshot = undefined;
                     current.settings = localSettings;
                     reconcileSettings(result.snapshot.preferences, current.settings, false);
                     current.settingsSnapshot = { revision: result.restored.etag, ...result.snapshot };
+                    if (checkpoint) {
+                        checkpoint.progress.clear();
+                        recordSettingsUpload?.(result.snapshot.preferences, checkpoint.progress, current.settings, true);
+                        await checkpoint.save(result.restored.etag);
+                    }
                 } else if (localCss) {
                     current.css = localCss;
                     await localCss(current.cloud, current.crypto, result.restored, current.nonceSource, active, result.css);
+                    if (checkpoint && active()) {
+                        const local = host.themes?.quickCss?.();
+                        if (typeof local !== "string") throw new Error("QuickCSS local indisponible.");
+                        const normalized = local.trim() ? local : "";
+                        const diverged = normalized !== result.css;
+                        if (diverged && local === cssBeforeRestore) throw new Error("Échec de l’application du QuickCSS.");
+                        checkpoint.progress.clear();
+                        checkpoint.progress.record("quickCss", normalized, result.css, diverged);
+                        await checkpoint.save(result.restored.etag);
+                    }
                 }
             } catch {
                 if (active()) status("Version Cloud restaurée. L’application locale sera retentée.");
@@ -670,12 +707,12 @@ export function registerSunbirdCloudDirect<Baseline>(
                     current.settings = capture(current.uploadOnly);
                     current.settingsSnapshot = undefined;
                     current.unacknowledged = undefined;
-                    current.uploadSettings?.progress.clear();
-                    await current.uploadSettings?.save();
+                    current.settingsCheckpoint?.progress.clear();
+                    await current.settingsCheckpoint?.save();
                 } else if (current.css) {
                     current.css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: current.uploadOnly });
-                    current.uploadCss?.progress.clear();
-                    await current.uploadCss?.save();
+                    current.cssCheckpoint?.progress.clear();
+                    await current.cssCheckpoint?.save();
                 }
             }
             status(all ? "Sauvegardes Cloud supprimées." : "Sauvegarde Cloud supprimée · " + label(selected[0].key));
@@ -751,12 +788,16 @@ export function registerSunbirdCloudDirect<Baseline>(
                 }
                 const options = await prepareMode(mode, mode === "pushCss" ? uploadCss : css);
                 if (!canContinue(current)) return;
+                let profile: SunbirdCloudProfile | undefined;
                 if (remembered && persistent && mode !== "manual") {
-                    if (!await remembered.remember(accountId, mode, cloudKey, () => canContinue(current))) return;
+                    const saved = await remembered.remember(accountId, mode, cloudKey, () => canContinue(current));
+                    if (!saved) return;
+                    profile = remembered.read(accountId);
+                    if (profile?.mode !== saved.mode || profile.protectedKey !== saved.protectedKey) return;
                 } else if (remembered?.forget(accountId)) {
                     revokePublication(accountId);
                 }
-                startSession(current, settings, options, persistent, persistent ? remembered?.read(accountId) : undefined);
+                startSession(current, settings, options, persistent, profile);
             } catch {
                 if (canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
             } finally {
@@ -781,7 +822,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
             return [
                 ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") }] : []),
-                ...((current.manual || current.uploadOnly) && host.prepareNonceSource
+                ...(canUploadManually(current) && host.prepareNonceSource
                     ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
             ];
         },

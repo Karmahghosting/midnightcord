@@ -58,7 +58,24 @@ function checkpointManager(storage, getAccount = async () => ({ id: owner })) {
     }, getAccount);
 }
 
-test("remembered upload-only profiles ignore invalid checkpoint slots without hiding the profile", async () => {
+test("remembering verifies the account and checks that the protected profile was stored", async () => {
+    const storage = memory();
+    const protection = {
+        async protect() { return blob; },
+        unprotect() { assert.fail("A new association must not need to unlock a saved key"); }
+    };
+    let active = other;
+    const remembered = createSunbirdRememberedCloud(storage, protection, async () => ({ id: active }));
+    assert.equal(await remembered.remember(owner, "write", cloudKey, () => true), false);
+    assert.equal(storage.records.size, 0);
+
+    active = owner;
+    const dropped = createSunbirdRememberedCloud({ ...storage, set() {} }, protection, async () => ({ id: owner }));
+    await assert.rejects(dropped.remember(owner, "write", cloudKey, () => true), /enregistrer/);
+    assert.deepEqual(await remembered.remember(owner, "write", cloudKey, () => true), { mode: "write", protectedKey: blob });
+});
+
+test("remembered profiles ignore invalid checkpoint slots without hiding the profile", async () => {
     const old = { mode: "pushCss", protectedKey: blob };
     const storage = memory([[profileKey(owner), old]]);
     const remembered = checkpointManager(storage);
@@ -70,13 +87,36 @@ test("remembered upload-only profiles ignore invalid checkpoint slots without hi
         assert.equal(await remembered.persistCheckpoint(owner, old, "settings", bad, () => true), false);
     }
     assert.equal(await remembered.persistCheckpoint(owner, old, "__proto__", "mcp1.bad", () => true), false);
-    for (const mode of ["receive", "css", "write", "writeCss", "push"]) {
+    for (const mode of ["receive", "css", "write", "push"]) {
         const profile = { mode, protectedKey: blob };
         storage.set(profileKey(owner), { ...profile, checkpoints: { quickCss: "mcp1.old" } });
         assert.deepEqual(remembered.read(owner), profile);
         assert.equal(await remembered.persistCheckpoint(owner, profile, "quickCss", "mcp1.new", () => true), false);
-        if (mode !== "push") assert.equal(await remembered.persistCheckpoint(owner, profile, "settings", "mcp1.new", () => true), false);
+        if (mode === "receive" || mode === "css") {
+            assert.equal(await remembered.persistCheckpoint(owner, profile, "settings", "mcp1.new", () => true), false);
+        }
     }
+});
+
+test("bidirectional checkpoints honor settings-only consent and reject a replaced mode", async () => {
+    const stored = { mode: "write", protectedKey: blob };
+    const storage = memory([[profileKey(owner), stored]]);
+    const remembered = checkpointManager(storage);
+    const current = () => true;
+    assert.equal(await remembered.persistCheckpoint(owner, stored, "settings", "mcp1.settings", current), true);
+    assert.equal(await remembered.persistCheckpoint(owner, stored, "quickCss", "mcp1.css", current), false);
+    assert.deepEqual(remembered.read(owner), { ...stored, checkpoints: { settings: "mcp1.settings" } });
+
+    const replacement = { mode: "writeCss", protectedKey: blob };
+    storage.set(profileKey(owner), replacement);
+    assert.equal(await remembered.persistCheckpoint(owner, stored, "settings", "mcp1.stale", current), false);
+    assert.deepEqual(remembered.read(owner), replacement);
+    assert.deepEqual(await Promise.all([
+        remembered.persistCheckpoint(owner, replacement, "settings", "mcp1.new-settings", current),
+        remembered.persistCheckpoint(owner, replacement, "quickCss", "mcp1.css", current)
+    ]), [true, true]);
+    assert.equal(await remembered.persistCheckpoint(owner, stored, "settings", undefined, current), false);
+    assert.deepEqual(remembered.read(owner), { ...replacement, checkpoints: { settings: "mcp1.new-settings", quickCss: "mcp1.css" } });
 });
 
 test("remembered checkpoints preserve independent slots and clear without rewriting no-ops", async () => {
@@ -324,8 +364,9 @@ test("all six persistent modes retain their exact DPAPI consent binding", async 
         assert.equal(await manager.unlock(owner, previous, () => true), cloudKey);
     }
     for (const mode of modes.slice(4)) {
-        assert.equal(await manager.remember(owner, mode, cloudKey, () => true), true);
+        const saved = await manager.remember(owner, mode, cloudKey, () => true);
         const profile = manager.read(owner);
+        assert.deepEqual(saved, profile);
         assert.deepEqual(profile, { mode, protectedKey: protectedModes.get(mode) });
         assert.equal(await manager.unlock(owner, profile, () => true), cloudKey);
         for (const swapped of modes.filter(other => other !== mode)) {

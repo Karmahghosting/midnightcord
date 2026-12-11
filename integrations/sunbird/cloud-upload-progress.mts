@@ -11,6 +11,8 @@ type Value = boolean | number | string | null;
 export type SunbirdUploadProgress = ReturnType<typeof createSunbirdUploadProgress>;
 export interface SunbirdUploadItem {
     progress: SunbirdUploadProgress;
+    fresh: boolean;
+    checkOwner(): Promise<boolean>;
     save(etag?: string): Promise<boolean>;
 }
 
@@ -36,7 +38,7 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
             }
             return false;
         },
-        observe(field: string, localValue: Value, remoteValue: Value, initialValue: Value | undefined) {
+        observe(field: string, localValue: Value, remoteValue: Value, initialValue: Value | undefined, receive = false) {
             const local = codec.fingerprint(field, localValue);
             const remote = codec.fingerprint(field, remoteValue);
             const previous = fields[field];
@@ -49,11 +51,13 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
                     fields[field] = { local, remote, conflict: true };
                     return "unverified";
                 }
+                if (!reseeding && receive && initialValue !== undefined && remoteValue !== null) return "receive";
                 fields[field] = { local, remote };
                 return;
             }
             if (previous.conflict) return;
             if (previous.local === local) {
+                if (receive && previous.remote !== remote && remoteValue !== null) return "receive";
                 fields[field] = { local, remote };
                 return;
             }
@@ -63,9 +67,12 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
             }
             return "send";
         },
-        record(field: string, local: Value, remote: Value = local) {
+        record(field: string, local: Value, remote: Value = local, conflict = false) {
             const fingerprint = codec.fingerprint(field, local);
-            fields[field] = { local: fingerprint, remote: local === remote ? fingerprint : codec.fingerprint(field, remote) };
+            fields[field] = {
+                local: fingerprint, remote: local === remote ? fingerprint : codec.fingerprint(field, remote),
+                ...(conflict && { conflict: true })
+            };
         },
         omit(field: string) {
             delete fields[field];

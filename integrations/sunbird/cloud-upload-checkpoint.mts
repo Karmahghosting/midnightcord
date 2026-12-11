@@ -1,5 +1,5 @@
 /*
- * Authenticate the portable baseline of a remembered Cloud upload-only session.
+ * Authenticate the portable baseline of a remembered Cloud session that can upload.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -9,7 +9,7 @@ import { portableSettingFields } from "./portable-settings.mjs";
 
 type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
 
-export type UploadCheckpointMode = "push" | "pushCss";
+export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss";
 export type UploadCheckpointItem = "settings" | "quickCss";
 
 export interface UploadCheckpointBinding {
@@ -84,8 +84,8 @@ function isValue(value: unknown): value is boolean | number | string | null {
 export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, binding: UploadCheckpointBinding) {
     const { accountId, mode, protectedKey, item = "settings" } = binding;
     if (!isCloudAccountId(accountId) || !isProtectedCloudKey(protectedKey)
-        || (mode !== "push" && mode !== "pushCss")
-        || (item !== "settings" && (item !== "quickCss" || mode !== "pushCss"))) {
+        || (mode !== "push" && mode !== "pushCss" && mode !== "write" && mode !== "writeCss")
+        || (item !== "settings" && (item !== "quickCss" || (mode !== "pushCss" && mode !== "writeCss")))) {
         throw new Error("Association Cloud invalide.");
     }
     // DPAPI randomizes its blob, so re-pairing the same Cloud key cannot reuse this checkpoint.

@@ -13,11 +13,11 @@ import { createSunbirdUploadProgress } from "../cloud-upload-progress.mts";
 const etag = (version, checksum = "A") => `"${version}-${checksum.repeat(42)}A"`;
 const field = "unindentEnabled";
 
-function fixture(t) {
+function fixture(t, mode = "push") {
     const crypto = createSunbirdCloudCrypto("mcc1-" + "A".repeat(43));
     t.after(() => crypto.close());
     const codec = createUploadCheckpoint(crypto, {
-        accountId: "123456789012345678", mode: "push", protectedKey: "ab"
+        accountId: "123456789012345678", mode, protectedKey: "ab"
     });
     return checkpoint => createSunbirdUploadProgress(codec, checkpoint);
 }
@@ -60,4 +60,24 @@ test("a newly seeded item never inherits the previous item's changes", t => {
     const reseeded = resume(reopened.snapshot(etag(1, "B")));
     assert.equal(reseeded.observe(field, false, true, false), undefined);
     assert.equal(reseeded.observe(field, true, null, true), "conflict");
+});
+
+test("receives a remote change only from an authenticated baseline or an unchanged fresh pairing", t => {
+    const resume = fixture(t, "write");
+    const fresh = resume();
+    assert.equal(fresh.observe(field, false, true, false, true), "receive");
+    assert.equal(fresh.observe(field, true, false, false, true), "unverified", "an edit made before the first read is preserved");
+
+    const legacy = resume();
+    assert.equal(legacy.observe(field, false, true, undefined, true), undefined);
+    const reopened = resume(legacy.snapshot(etag(1)));
+    assert.equal(reopened.observe(field, false, true, undefined, true), undefined);
+
+    const engine = "googleThatEngine";
+    reopened.record(engine, "Google");
+    assert.equal(reopened.observe(engine, "Google", "Ecosia", undefined, true), "receive");
+    const retry = resume(reopened.snapshot(etag(2)));
+    assert.equal(retry.observe(engine, "Google", "Ecosia", undefined, true), "receive", "a failed setter does not consume the remote change");
+    assert.equal(retry.observe(engine, "Google", null, undefined, true), undefined, "a missing remote field is never applied");
+    assert.equal(retry.observe(engine, "Bing", null, undefined, true), "send");
 });

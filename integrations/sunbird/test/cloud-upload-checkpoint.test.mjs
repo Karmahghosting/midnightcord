@@ -78,6 +78,8 @@ test("separates value types, field names, modes, accounts, profile replacements 
     for (const binding of [
         { ...profile, accountId: "223456789012345678" },
         { ...profile, mode: "push" },
+        { ...profile, mode: "write" },
+        { ...profile, mode: "writeCss" },
         { ...profile, protectedKey: "cd".repeat(200) },
         { ...profile, item: "quickCss" }
     ]) {
@@ -133,6 +135,8 @@ test("rejects foreign field names, unsupported bindings, oversized data and inva
     const { codec, crypto } = fixture(t);
     for (const binding of [
         { ...profile, mode: "manual" },
+        { ...profile, mode: "receive" },
+        { ...profile, mode: "write", item: "quickCss" },
         { ...profile, mode: "push", item: "quickCss" },
         { ...profile, item: "history" },
         { ...profile, accountId: "123456789012345678\n" },

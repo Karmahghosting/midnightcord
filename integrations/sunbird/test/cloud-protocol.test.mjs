@@ -1308,6 +1308,176 @@ test("remembered send-only Cloud resumes local edits and retains both conflicts 
     assert.equal((await request(quickCssPath, { headers })).status, 404);
 });
 
+test("remembered bidirectional settings resume both directions and preserve conflicts across cold starts", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const profileKey = "cloudDirectProfile.v1." + account;
+    const protectedKey = "a9".repeat(32);
+    const key = createCloudKey();
+    const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key), "Content-Type": "application/octet-stream" };
+    const storage = new Map();
+    const writes = [];
+    const applied = [];
+    const toasts = [];
+    const cleanups = [];
+    let unlocks = 0;
+    const local = { units: "imperial", engine: "Google", format: "png", enabled: false };
+    const definitions = {
+        unitConverterUnits: { title: "Unités" },
+        googleThatEngine: { title: "Moteur de recherche" },
+        viewIconsFormat: { title: "Format des avatars" },
+        unindentEnabled: { title: "Désindenter" }
+    };
+    const settings = {
+        get unitConverterUnits() { return local.units; },
+        set unitConverterUnits(value) { local.units = value; applied.push("units"); },
+        get googleThatEngine() { return local.engine; },
+        set googleThatEngine(value) { local.engine = value; applied.push("engine"); },
+        get viewIconsFormat() { return local.format; },
+        set viewIconsFormat(value) { local.format = value; applied.push("format"); },
+        get unindentEnabled() { return local.enabled; }
+    };
+    const backup = ({ units, engine, format, enabled }) => ({
+        settings: { plugins: {
+            UnitConverter: { myUnits: units }, GoogleThat: { defaultEngine: engine }, ViewIcons: { format },
+            Unindent: { enabled, classicOnly: true }, ClassicOnly: { enabled: true }
+        } }
+    });
+    async function put(values, etag = "*") {
+        const body = await encryptCloudPayload(key, JSON.stringify(backup(values)));
+        const response = await request(settingsPath, { method: "PUT", headers: {
+            ...headers, "If-Match": etag, "X-Midnightcord-Checksum": await checksumBytes(body)
+        }, body });
+        assert.equal(response.status, etag === "*" ? 201 : 200);
+        return response.json();
+    }
+    async function assertRemote(values) {
+        const response = await request(settingsPath, { headers });
+        assert.equal(response.status, 200);
+        const text = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        assert.deepEqual(JSON.parse(text), backup(values));
+        return response.headers.get("etag");
+    }
+    t.after(() => cleanups.forEach(close => close()));
+
+    async function startClient(fresh = false) {
+        const commands = new Map();
+        const firstCycle = Promise.withResolvers();
+        let resume;
+        let unload;
+        const close = () => { unload?.(); unload = undefined; resume?.(); };
+        cleanups.push(close);
+        registerCloudSettingsImport({
+            commands: { register(command) { commands.set(command.name, command); } },
+            onAccountSwitch() {},
+            onUnload(fn) { unload = fn; },
+            discord: { async me() { return { id: account }; } },
+            storage: {
+                get: storage.get.bind(storage), set: (name, value) => storage.set(name, structuredClone(value)),
+                delete: storage.delete.bind(storage), keys: () => [...storage.keys()]
+            },
+            sleep() {
+                const paused = Promise.withResolvers();
+                resume = paused.resolve;
+                firstCycle.resolve();
+                return paused.promise;
+            },
+            async fetch(url, init) {
+                assert.ok([manifestPath, settingsPath].includes(new URL(url).pathname));
+                const write = init.method === "PUT" ? { match: init.headers["If-Match"] } : undefined;
+                if (write) writes.push(write);
+                const response = await transport(url, init);
+                if (write) write.status = response.status;
+                const body = await response.text();
+                return { status: response.status, ok: response.ok, text: () => body };
+            },
+            ui: {
+                copy() {},
+                toast(value) { toasts.push(value); },
+                async showSheet(sheet) {
+                    assert.equal(fresh, true, "Cold resume must not prompt for consent");
+                    return sheet.options.findIndex(value => value === "Envoyer et recevoir les réglages" || value === "Reprendre sur ce PC");
+                }
+            }
+        }, definitions, settings, {
+            prepareNonceSource: async () => () => randomBytes(12),
+            async protect(id, mode, supplied, active) {
+                assert.deepEqual([fresh, id, mode, supplied, active()], [true, account, "write", key, true]);
+                return protectedKey;
+            },
+            async unprotect(id, mode, supplied, active) {
+                assert.deepEqual([fresh, id, mode, supplied, active()], [false, account, "write", protectedKey, true]);
+                unlocks++;
+                return key;
+            }
+        });
+        if (fresh) {
+            await commands.get("midnightcord-cloud-direct").execute("", {
+                currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+            });
+        }
+        await firstCycle.promise;
+        return close;
+    }
+
+    let remote = { units: "metric", engine: "DuckDuckGo", format: "webp", enabled: true };
+    const initial = await put(remote);
+    const closeInitial = await startClient(true);
+    assert.deepEqual(local, { ...remote, enabled: false });
+    assert.deepEqual(applied.toSorted(), ["engine", "format", "units"]);
+    assert.deepEqual(writes, []);
+    assert.equal(storage.get(profileKey).mode, "write");
+    assert.ok(storage.get(profileKey).checkpoints.settings);
+    assert.equal(storage.get(profileKey).checkpoints.quickCss, undefined);
+    closeInitial();
+
+    local.format = "png";
+    local.enabled = true;
+    remote = { ...remote, units: "imperial", enabled: false };
+    const remoteOnly = await put(remote, initial.etag);
+    applied.length = 0;
+    const closeResume = await startClient();
+    assert.deepEqual(applied, ["units"]);
+    assert.deepEqual(writes, [{ match: remoteOnly.etag, status: 200 }]);
+    remote = { ...remote, format: "png" };
+    const afterMerge = await assertRemote(remote);
+    assert.deepEqual(local, { ...remote, enabled: true });
+    closeResume();
+
+    local.engine = "Bing";
+    const conflicting = await put({ ...remote, engine: "Yahoo" }, afterMerge);
+    applied.length = 0;
+    const closeConflict = await startClient();
+    assert.deepEqual(applied, []);
+    assert.equal(writes.length, 1);
+    assert.equal(local.engine, "Bing");
+    assert.ok(toasts.some(value => /des deux côtés/.test(value)));
+    assert.equal(await assertRemote({ ...remote, engine: "Yahoo" }), conflicting.etag);
+    closeConflict();
+
+    local.engine = "Google";
+    const oldRemote = await put(remote, conflicting.etag);
+    const closeSticky = await startClient();
+    assert.deepEqual(applied, []);
+    assert.equal(writes.length, 1);
+    assert.equal(local.engine, "Google");
+    assert.equal(await assertRemote(remote), oldRemote.etag);
+    closeSticky();
+
+    // Older remembered profiles contain consent and a protected key without any authenticated baseline.
+    storage.set(profileKey, { mode: "write", protectedKey });
+    remote = { units: "metric", engine: "Ecosia", format: "jpg", enabled: false };
+    const latest = await put(remote, oldRemote.etag);
+    const beforeLegacyResume = { ...local };
+    await startClient();
+    assert.equal(unlocks, 4);
+    assert.deepEqual(local, beforeLegacyResume);
+    assert.deepEqual(applied, []);
+    assert.equal(writes.length, 1);
+    assert.equal(await assertRemote(remote), latest.etag);
+    assert.ok(storage.get(profileKey).checkpoints.settings);
+});
+
 test("Cloud management confirms exact revisions, preserves local values, and forgets the erased Cloud identity", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const account = "123456789012345678";

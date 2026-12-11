@@ -47,7 +47,8 @@ export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
 }
 
 function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointItem) {
-    return (mode === "push" || mode === "pushCss") && (item === "settings" || (mode === "pushCss" && item === "quickCss"));
+    if (mode === "writeCss" || mode === "pushCss") return item === "settings" || item === "quickCss";
+    return item === "settings" && (mode === "write" || mode === "push");
 }
 
 function isCheckpoint(value: unknown): value is string {
@@ -136,8 +137,11 @@ export function createSunbirdRememberedCloud(
             const protectedKey = await protection.protect(accountId, mode, cloudKey, isCurrent);
             if (!isCurrent()) return false;
             if (!isProtectedCloudKey(protectedKey)) throw new Error("Impossible de protéger la clé Cloud.");
+            if (await currentAccount() !== accountId || !isCurrent()) return false;
             set(profilePrefix + accountId, { mode, protectedKey });
-            return true;
+            const profile = read(accountId);
+            if (profile?.mode !== mode || profile.protectedKey !== protectedKey) throw new Error("Impossible d’enregistrer l’association Cloud.");
+            return profile;
         },
         forget(accountId: string, expected?: SunbirdCloudProfile) {
             if (!isCloudAccountId(accountId)) return false;

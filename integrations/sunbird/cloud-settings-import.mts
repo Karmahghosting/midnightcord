@@ -8,7 +8,7 @@ import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
-import type { SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
+import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
@@ -199,27 +199,41 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function reconcileUpload(preferences: Preferences, state: ReturnType<typeof capture>, progress: SunbirdUploadProgress) {
+    function reconcileRemembered(preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem, applyIncoming: boolean) {
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
+        const received = new Set<string>();
         let changedBeforeVerification = false;
         let newConflict = false;
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
-            const value = readSyncSetting(field, true);
+            const value = readSyncSetting(field, !applyIncoming);
             if (!value) {
                 state.baseline.delete(key);
                 progress.omit(key);
                 continue;
             }
             const { local, stored } = value;
-            const action = progress.observe(key, local, preferenceValue(preferences, field) ?? null, state.baseline.get(key));
+            const remote = preferenceValue(preferences, field) ?? null;
+            const initial = fresh || !applyIncoming ? state.baseline.get(key) : undefined;
+            const action = progress.observe(key, local, remote, initial, applyIncoming);
             state.baseline.set(key, local);
             if (action === "unverified") changedBeforeVerification = true;
             if (action === "conflict") newConflict = true;
+            if (action === "receive") received.add(key);
             if (action !== "send") continue;
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
             sent.set(key, local);
+        }
+        if (received.size) {
+            const changes = plan(preferences).changes.filter(({ key }) => received.has(key));
+            const result = apply(changes);
+            if (!result.applied) throw new Error("Impossible d’appliquer les réglages Cloud.");
+            for (const { key, value } of changes) {
+                progress.record(key, value);
+                state.baseline.set(key, value);
+            }
+            if (result.needsRestart) host.ui.toast?.("Redémarre le plugin pour terminer l’application des réglages Cloud.");
         }
         if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
         if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
@@ -232,16 +246,21 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function recordSettingsUpload(preferences: Preferences, progress: SunbirdUploadProgress, initial?: ReturnType<typeof capture>) {
+    function recordSettingsUpload(preferences: Preferences, progress: SunbirdUploadProgress, initial?: ReturnType<typeof capture>, historical = false) {
         for (const field of portableSettingFields) {
             const remote = preferenceValue(preferences, field);
             const local = initial ? initial.baseline.get(field.key) : remote;
-            if (local !== undefined) progress.record(field.key, local, remote ?? null);
+            if (local !== undefined) {
+                progress.record(field.key, local, remote ?? null);
+            } else if (historical && remote !== undefined) {
+                const current = readSyncSetting(field, false)?.local;
+                if (current !== undefined) progress.record(field.key, current, remote, current !== remote);
+            }
         }
     }
 
-    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true, progress?: SunbirdUploadProgress) {
-        if (progress && !applyIncoming) return reconcileUpload(preferences, state, progress);
+    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true, checkpoint?: SunbirdUploadItem) {
+        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming);
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};

@@ -142,53 +142,84 @@ export function prepareSunbirdQuickCss(
         }
     }
 
-    return async function syncQuickCss(cloud, crypto, entry, nonceSource, isCurrent, restoredCss) {
+    return async function syncQuickCss(cloud, crypto, entry, nonceSource, isCurrent, restoredCss, checkpoint) {
         if (detached || !isCurrent() || !supported()) return;
+        if (checkpoint && !entry) {
+            // A missing item is not an empty sheet. Leave the local copy intact and
+            // require the explicit upload flow to establish a replacement.
+            if (!await checkpoint.checkOwner() || !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+            last = undefined;
+            unacknowledged = undefined;
+            checkpoint.progress.clear();
+            if (!await checkpoint.save()) throw new SunbirdCloudJsonError("credential_changed");
+            return;
+        }
         const revision = entry?.etag ?? null;
         const incoming = last?.revision === revision ? last : {
             revision, css: restoredCss ?? (entry ? await readSunbirdCloudJsonQuickCss(cloud, crypto, entry) : null)
         };
         if (!isCurrent()) return;
 
+        const rawLocal = quickCss();
+        if (checkpoint && (!await checkpoint.checkOwner() || !isCurrent())) throw new SunbirdCloudJsonError("credential_changed");
+        if (checkpoint && quickCss() !== rawLocal) return;
+        const reseeded = checkpoint && entry && checkpoint.progress.begin(entry.etag);
         let previous = last;
-        if (unacknowledged && revision !== unacknowledged.revision && incoming.css === unacknowledged.css) {
+        if (!reseeded && unacknowledged && revision !== unacknowledged.revision && incoming.css === unacknowledged.css) {
             baseline = unacknowledged.css;
             previous = incoming;
+            checkpoint?.progress.record("quickCss", incoming.css);
         }
         unacknowledged = undefined;
 
-        const rawLocal = quickCss();
         const local = normalize(rawLocal);
-        const localEdited = local !== baseline;
-        if (local === incoming.css) {
-            baseline = local;
-            conflict = false;
+        if (checkpoint && entry && incoming.css !== null) {
             last = incoming;
-            return;
-        }
-        if (localEdited && (!nonceSource || !previous || previous.css !== incoming.css)) keepLocal(Boolean(nonceSource));
-        if (conflict || detached) {
-            last = incoming;
-            return;
-        }
-        if (localEdited && nonceSource) {
-            last = incoming;
-            unacknowledged = { revision, css: local };
-            try {
-                const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, isCurrent);
-                if (!isCurrent()) return;
-                baseline = local;
-                last = { revision: saved, css: local };
-            } catch (error) {
-                if (!(error instanceof SunbirdCloudJsonError) || error.code !== "version_conflict") throw error;
+            const action = checkpoint.progress.observe("quickCss", local, incoming.css, checkpoint.fresh ? baseline : undefined, true);
+            if (action === "receive") {
+                if (!setQuickCss(incoming.css, rawLocal) || normalize(quickCss()) !== incoming.css) return;
+                checkpoint.progress.record("quickCss", incoming.css);
+            } else if (action === "unverified" || action === "conflict") {
+                notify("Le QuickCSS a divergé. La feuille locale et la sauvegarde Cloud sont conservées.");
             }
-            unacknowledged = undefined;
-            return;
-        }
-        if (incoming.css !== null) {
-            if (setQuickCss(incoming.css, rawLocal)) baseline = incoming.css;
-            else keepLocal(Boolean(nonceSource));
+            if (!await checkpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
+            if (action !== "send" || !nonceSource || !isCurrent() || normalize(quickCss()) !== local) return;
+        } else {
+            const localEdited = local !== baseline;
+            if (local === incoming.css) {
+                baseline = local;
+                conflict = false;
+                last = incoming;
+                return;
+            }
+            if (localEdited && (!nonceSource || !previous || previous.css !== incoming.css)) keepLocal(Boolean(nonceSource));
+            if (conflict || detached) {
+                last = incoming;
+                return;
+            }
+            if (!localEdited || !nonceSource) {
+                if (incoming.css !== null) {
+                    if (setQuickCss(incoming.css, rawLocal)) baseline = incoming.css;
+                    else keepLocal(Boolean(nonceSource));
+                }
+                last = incoming;
+                return;
+            }
         }
         last = incoming;
+        unacknowledged = { revision, css: local };
+        try {
+            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, isCurrent);
+            if (!isCurrent()) return;
+            baseline = local;
+            last = { revision: saved, css: local };
+            if (checkpoint) {
+                checkpoint.progress.record("quickCss", local);
+                if (!await checkpoint.save(saved)) throw new SunbirdCloudJsonError("credential_changed");
+            }
+        } catch (error) {
+            if (!(error instanceof SunbirdCloudJsonError) || error.code !== "version_conflict") throw error;
+        }
+        unacknowledged = undefined;
     };
 }
