@@ -44,12 +44,16 @@ test("the timestamp shortcuts and local picker validate dates and preserve fence
     assert.equal(tool.transform("```\n`16:00`\n```"), "```\n`16:00`\n```");
     assert.equal(tool.transform("`22:99`"), "`22:99`");
 
-    const reply = () => {};
-    command.execute("", { options: { date: "2026-02-31 16:00", format: "R" }, reply });
-    command.execute("", { options: { date: "2026-12-11 16:00", format: "unknown" }, reply });
+    const replies = [];
+    const run = options => command.execute("", { currentUserId: null, channelId: "123456789012345678", options,
+        reply(message) { replies.push(message); } });
+    assert.deepEqual(command.options.map(({ type }) => type), ["text", "text"]);
+    run({ date: "2026-02-31 16:00", format: "R" });
+    run({ date: "2026-12-11 16:00", format: "unknown" });
     assert.deepEqual(copied, []);
-    command.execute("", { options: { date: "2026-12-11 16:00", format: "R" }, reply });
+    assert.equal(run({ date: "2026-12-11 16:00", format: "R" }), undefined, "the timestamp must be copied locally");
     assert.deepEqual(copied, [`<t:${inHour}:R>`]);
+    assert.equal(replies.at(-1), "Horodatage Discord copié.");
 });
 
 test("message latency needs a valid cached nonce and honors live display settings", () => {

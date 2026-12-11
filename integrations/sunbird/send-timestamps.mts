@@ -22,10 +22,10 @@ interface Host {
             name: string;
             description: string;
             options: readonly {
-                name: string; description: string; type: "string"; required?: boolean;
+                name: string; description: string; type: "text"; required?: boolean;
                 minLength?: number; maxLength?: number; choices?: typeof formats;
             }[];
-            execute(args: string, context: { options?: Record<string, unknown>; reply(text: string): string; }): void;
+            execute(args: string, context: { options?: Record<string, unknown>; reply(text: string): void; }): void;
         }): void;
     };
     ui: { copy(text: string): void; };
@@ -76,8 +76,8 @@ export function registerSendTimestamps(host: Host, defaults: { enabled?: boolean
         name: "midnightcord-horodatage",
         description: "Copier un horodatage Discord pour une date et une heure locales",
         options: [
-            { name: "date", type: "string", required: true, minLength: 16, maxLength: 16, description: "AAAA-MM-JJ HH:MM" },
-            { name: "format", type: "string", description: "Format d’affichage dans Discord", choices: formats }
+            { name: "date", type: "text", required: true, minLength: 16, maxLength: 16, description: "AAAA-MM-JJ HH:MM" },
+            { name: "format", type: "text", description: "Format d’affichage dans Discord", choices: formats }
         ],
         execute(_args, context) {
             if (!settings.sendTimestampsEnabled) return;

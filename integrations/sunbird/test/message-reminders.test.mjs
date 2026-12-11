@@ -24,8 +24,9 @@ const valid = {
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true } = {}) {
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace } = {}) {
     let clock = initialTime;
+    let place = initialPlace;
     let registered;
     let command;
     let schema;
@@ -62,6 +63,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
         },
         commands: withCommands ? { register(value) { command = value; } } : undefined,
         ui: {
+            ...(initialPlace && { currentPlace() { return place; } }),
             addMessageAction(action) {
                 registered = action;
                 return () => { actionRemovals++; };
@@ -111,6 +113,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
     return {
         module, schema, action: registered, command, storage, reads, writes, pages, toasts, notices, links, sleeps, menu, button, press, manager, wake,
         switchAccount, unload, removals: () => actionRemovals,
+        setPlace(value) { place = value; },
         async date(value, context = valid) {
             const replies = [];
             assert.equal(await command.execute("", {
@@ -242,6 +245,7 @@ test("schedules the selected message at the submitted local date without sending
     const f = fixture({ enabled: true, initialTime: new Date(2026, 11, 11, 14).getTime() });
     const page = await f.menu();
     assert.equal(f.command.name, "midnightcord-rappel-date");
+    assert.equal(f.command.options[0].type, "text");
     await f.press(page, "Choisir une date…");
     const guidance = f.pages.at(-1);
     assert.match(guidance.sections[0].text, /\/midnightcord-rappel-date/);
@@ -263,6 +267,31 @@ test("schedules the selected message at the submitted local date without sending
     assert.equal(f.state()[0].channelId, channelId);
     assert.match((await f.date("2026-12-12 08:16"))[0], /Choisis une date depuis le menu/);
     assert.equal(f.writes.length, 1);
+});
+
+test("native custom dates with no context account require the same live account and channel", async () => {
+    const place = { currentUserId: accountA, channelId: valid.channelId };
+    const f = fixture({ enabled: true, initialPlace: place, initialTime: new Date(2026, 11, 11, 14).getTime() });
+    await f.press(await f.menu(), "Choisir une date…");
+    const context = { currentUserId: null, channelId: place.channelId };
+    const date = "2026-12-12 08:15";
+
+    f.setPlace({ ...place, channelId });
+    assert.deepEqual(await f.date(date, context), []);
+    f.setPlace({ ...place, currentUserId: null });
+    assert.deepEqual(await f.date(date, context), []);
+
+    f.setPlace(place);
+    const pending = f.date(date, context);
+    f.setPlace({ ...place, currentUserId: accountB });
+    assert.deepEqual(await pending, []);
+    assert.deepEqual(f.writes, [], "a pending command cannot save after an unannounced account switch");
+
+    f.setPlace(place);
+    assert.deepEqual(await f.date(date, { ...context, currentUserId: accountB }), []);
+    assert.deepEqual(await f.date(date, context), ["Rappel programmé."]);
+    assert.equal(f.state()[0].dueAt, new Date(2026, 11, 12, 8, 15).getTime());
+    assert.deepEqual(f.state(accountB), []);
 });
 
 test("expires custom date selections and invalidates them on account switch or disabled commands", async () => {

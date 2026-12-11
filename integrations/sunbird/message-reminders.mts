@@ -6,6 +6,8 @@
 import * as stateModule from "../../src/midnightcordplugins/messageReminders/state.js";
 import type { Reminder, ReminderSource } from "../../src/midnightcordplugins/messageReminders/state.js";
 
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+
 const fallback: Pick<typeof stateModule, "localDateTime" | "MAX_DELAY" | "ReminderService" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
 const { localDateTime, MAX_DELAY, ReminderService, tomorrowMorning } = fallback ?? stateModule;
 const title = "Rappels de messages";
@@ -32,7 +34,7 @@ interface PageHandle { close(): void; }
 interface CustomDateContext extends AccountContext {
     channelId?: string | null;
     options?: { date?: unknown; };
-    reply(message: string): string;
+    reply(message: string): void;
 }
 interface CustomDateSelection {
     source: ReminderSource;
@@ -55,7 +57,7 @@ interface Host {
         register(command: {
             name: string;
             description: string;
-            options: [{ name: string; description: string; type: "string"; required: true; minLength: number; maxLength: number; }];
+            options: [{ name: string; description: string; type: "text"; required: true; minLength: number; maxLength: number; }];
             execute(args: string, context: CustomDateContext): Promise<void>;
         }): void;
     };
@@ -65,6 +67,7 @@ interface Host {
         }): () => void;
         openPage(page: Page): PageHandle;
         notify(options: { title: string; body?: string; onPress?(): void; }): () => void;
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         openUrl?(url: string): void;
         toast?(text: string): void;
     };
@@ -130,7 +133,10 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     const service = new ReminderService({
         async get(key) { return host.storage.get(key); },
         async set(key, value) { host.storage.set(key, value); }
-    }, () => account, notify, now, () => {
+    }, () => {
+        if (account === null || typeof host.ui.currentPlace !== "function") return account;
+        return resolveSunbirdCommandAccount(host.ui, { currentUserId: account });
+    }, notify, now, () => {
         let id: string;
         do id = "sunbird-" + now() + "-" + ++sequence;
         while (service.snapshot.some(reminder => reminder.id === id));
@@ -373,10 +379,12 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     commands?.register({
         name: customDateCommand,
         description: "Programmer le rappel du message sélectionné",
-        options: [{ name: "date", description: "Date locale AAAA-MM-JJ HH:MM", type: "string", required: true, minLength: 16, maxLength: 16 }],
+        options: [{ name: "date", description: "Date locale AAAA-MM-JJ HH:MM", type: "text", required: true, minLength: 16, maxLength: 16 }],
         async execute(_args, context) {
             const expected = generation;
-            if (!current(expected) || context.currentUserId !== account) return;
+            const owner = account;
+            const stillCurrent = () => current(expected) && resolveSunbirdCommandAccount(host.ui, context) === owner;
+            if (!stillCurrent()) return;
             const selected = customDate;
             const currentTime = now();
             if (!selected || selected.expiresAt <= currentTime) {
@@ -397,13 +405,13 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             selected.saving = true;
             try {
                 await service.add(selected.source, dueAt);
-                if (!current(expected)) return;
+                if (!stillCurrent()) return;
                 scheduleCheck();
                 if (customDate !== selected) return;
                 customDate = undefined;
                 context.reply("Rappel programmé.");
             } catch {
-                if (current(expected) && customDate === selected) context.reply("Impossible d’enregistrer le rappel.");
+                if (stillCurrent() && customDate === selected) context.reply("Impossible d’enregistrer le rappel.");
             } finally { selected.saving = false; }
         }
     });
