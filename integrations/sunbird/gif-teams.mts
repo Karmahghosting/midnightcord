@@ -749,6 +749,31 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
+    async function recoverPublishedFolder(team: TeamDetail, viewerId: string) {
+        const credential = getCredential();
+        const linkedSession = session;
+        const selectedView = displayedView;
+        if (!active || !folderTools || !linkedSession?.accountId || sunbirdGifTeamsAccess(credential) < 4
+            || !team.members.some(member => member.id === viewerId) || team.mode === "off"
+            || !selectedView || selectedView !== view || teamAction) return;
+        const { link, accountId } = linkedSession;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && session === linkedSession && getCredential() === credential && activeLink(link, accountId)
+            && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        try {
+            await folderTools.restorePublished(accountId, valid, {
+                teamId: team.id,
+                suggestedName: team.name,
+                read: () => client.getOwnSharing(team.id)
+            }, toast);
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
     async function startNativeSharing(team: TeamDetail, viewerId: string, fromFolder = false) {
         const credential = getCredential();
         const linkedSession = session;
@@ -1054,6 +1079,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         });
                     }
                 }
+                if (folderTools && session?.accountId && team.mode !== "off" && team.members.some(member => member.id === viewerId)) buttons.push({
+                    label: "Récupérer mon partage en dossier GIF",
+                    onPress() { void recoverPublishedFolder(team, viewerId); }
+                });
                 if (team.mode !== "off") buttons.push({
                     label: "Désactiver mon partage",
                     onPress() { void stopSharing(teamId, viewerId); }

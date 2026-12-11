@@ -51,6 +51,42 @@ function errorCode(code) {
         && !error.message.includes(credential) && !error.message.includes("upstream-private");
 }
 
+test("own sharing reads one bounded immutable selection through only the existing sharing scope", async () => {
+    const sharing = `mct4.${"H".repeat(43)}`;
+    const raw = { mode: "manual", revision: 23, gifs: [
+        { ...image, unrelated: "ignored" }, image,
+        { ...image, url: "https://cdn.discordapp.com/attachments/123/456/private.gif?ex=0123&is=4567&hm=secret-fixture" }
+    ] };
+    const { client, calls, setCredential } = fixture(() => response(raw), sharing);
+    const saved = await client.getOwnSharing(teamId);
+    assert.deepEqual(saved, {
+        teamId, mode: "manual", revision: 23, skipped: 2,
+        gifs: [{ url: image.url, src: image.src, format: image.format, width: image.width, height: image.height }]
+    });
+    assert.ok(Object.isFrozen(saved) && Object.isFrozen(saved.gifs) && Object.isFrozen(saved.gifs[0]));
+    assert.deepEqual(calls, [{
+        url: `${endpoint}/${teamId}/sharing`,
+        init: { method: "GET", headers: { Accept: "application/json", Authorization: `Bearer ${sharing}`, "X-Midnightcord-Client": "gif-teams-v1" } }
+    }]);
+    for (const scope of [1, 2, 3]) {
+        setCredential(`mct${scope}.${"H".repeat(43)}`);
+        await assert.rejects(client.getOwnSharing(teamId), errorCode("sharing_required"));
+    }
+    await assert.rejects(client.getOwnSharing("../sharing"), errorCode("invalid_request"));
+    assert.equal(calls.length, 1);
+});
+
+test("own sharing rejects inconsistent disabled state and oversized source arrays", async () => {
+    for (const raw of [
+        { mode: "off", revision: 8, gifs: [image] },
+        { mode: "manual", revision: 8, gifs: Array(1_001).fill(image) },
+        { mode: "manual", revision: -1, gifs: [] }
+    ]) {
+        const { client } = fixture(() => response(raw), `mct4.${"H".repeat(43)}`);
+        await assert.rejects(client.getOwnSharing(teamId), errorCode("invalid_response"));
+    }
+});
+
 test("uses the fixed Midnightcord endpoint with only scoped headers and a GET", async () => {
     const data = { viewerId: otherId, limits: { maxTeams: 10, maxMembers: 25, maxGifs: 1000 }, teams: [summary] };
     const { client, calls } = fixture(() => response({ ...data, unknown: "not needed" }));

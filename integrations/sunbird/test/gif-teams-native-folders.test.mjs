@@ -134,6 +134,108 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false } = 
     };
 }
 
+const recoveryTeamId = "H".repeat(22);
+
+function previousSharing(gifs, changes = {}) {
+    return Object.freeze({ teamId: recoveryTeamId, mode: "manual", revision: 12, skipped: 0, gifs: Object.freeze(gifs), ...changes });
+}
+
+function recover(result, read, current = () => true) {
+    return result.controller.restorePublished(firstAccount, current,
+        { teamId: recoveryTeamId, suggestedName: "GIF de ma team", read }, text => result.replies.push(text));
+}
+
+test("restores only already favorited published GIFs to a new folder after review and exact revision re-read", async () => {
+    const already = { name: "GIF de ma team", selected: [fingerprint(gif(4))] };
+    const result = fixture({ [firstAccount]: [already] });
+    result.setFavorites(firstAccount, [gif(1), gif(4), gif(3)]);
+    const readCollection = previousSharing([gif(3), gif(1), gif(2)], { skipped: 2 });
+    let reads = 0;
+    const pending = recover(result, async () => { reads++; return readCollection; });
+    const review = await result.takeDialog("confirmation", /^GIF de ma team \(2\)$/);
+    assert.match(review.sheet.text, /2 GIF déjà dans vos favoris/);
+    assert.match(review.sheet.text, /3 GIF absents ou non partageables/);
+    assert.ok(!review.sheet.text.includes("https://"));
+    assert.equal(reads, 1);
+    assert.deepEqual(result.writes, []);
+    result.select(review, "Créer le dossier");
+    await pending;
+    assert.equal(reads, 2);
+    assert.deepEqual(result.favoriteReads, [firstAccount, firstAccount]);
+    assert.deepEqual(result.folders(firstAccount), [
+        already,
+        { name: "GIF de ma team (2)", selected: [fingerprint(gif(3)), fingerprint(gif(1))] }
+    ]);
+    assert.equal(result.writes.length, 1);
+    assert.match(result.replies.at(-1), /Dossier créé/);
+});
+
+test("recovery suppresses writes if the team, revision, or matching local favorites change after review", async () => {
+    for (const changed of ["wrong team", "new revision", "different URLs", "new favorites"]) {
+        const result = fixture();
+        result.setFavorites(firstAccount, [gif(1), gif(2)]);
+        const before = previousSharing([gif(1)]);
+        let reads = 0;
+        const pending = recover(result, async () => {
+            if (++reads === 1) return before;
+            if (changed === "wrong team") return previousSharing([gif(1)], { teamId: "I".repeat(22) });
+            if (changed === "new revision") return previousSharing([gif(1)], { revision: 13 });
+            if (changed === "different URLs") return previousSharing([gif(2)]);
+            result.setFavorites(firstAccount, [gif(2)]);
+            return before;
+        });
+        const review = await result.takeDialog("confirmation", /^GIF de ma team$/);
+        result.select(review, "Créer le dossier");
+        await pending;
+        assert.equal(reads, 2);
+        assert.deepEqual(result.writes, []);
+        assert.match(result.replies.at(-1), /a changé|ont changé/);
+    }
+});
+
+test("recovery cancels on explicit cancellation, view loss, or account switches across the second GET", async () => {
+    for (const interrupted of ["cancel", "view", "account"]) {
+        const result = fixture();
+        result.setFavorites(firstAccount, [gif(1)]);
+        const before = previousSharing([gif(1)]);
+        const secondReadStarted = Promise.withResolvers();
+        const secondRead = Promise.withResolvers();
+        let reads = 0;
+        let isCurrent = true;
+        const pending = recover(result, async () => {
+            if (++reads === 1) return before;
+            secondReadStarted.resolve();
+            return secondRead.promise;
+        }, () => isCurrent);
+        const review = await result.takeDialog("confirmation", /^GIF de ma team$/);
+        if (interrupted === "view") isCurrent = false;
+        result.select(review, interrupted === "cancel" ? "Annuler" : "Créer le dossier");
+        if (interrupted === "account") {
+            await secondReadStarted.promise;
+            result.switchTo(secondAccount);
+            result.switchTo(firstAccount);
+            secondRead.resolve(before);
+        }
+        await pending;
+        assert.equal(reads, interrupted === "account" ? 2 : 1);
+        assert.deepEqual(result.favoriteReads, [firstAccount]);
+        assert.deepEqual(result.writes, []);
+        assert.deepEqual(result.replies, []);
+    }
+});
+
+test("recovery never creates a folder for disabled publishing or without native favorites already matched", async () => {
+    const result = fixture();
+    result.setFavorites(firstAccount, [gif(1)]);
+    await recover(result, async () => previousSharing([], { mode: "off" }));
+    assert.match(result.replies.at(-1), /aucun GIF publié/);
+    assert.deepEqual(result.favoriteReads, []);
+    await recover(result, async () => previousSharing([gif(2)]));
+    assert.match(result.replies.at(-1), /ne figure dans les favoris/);
+    assert.deepEqual(result.dialogs, []);
+    assert.deepEqual(result.writes, []);
+});
+
 test("native folder commands accept a null command account only on the confirmed foreground channel", async () => {
     const f = fixture({}, { nativeCommands: true });
     const nameOption = f.commands.get(commandPrefix + "creer").options[0];

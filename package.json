@@ -157,6 +157,7 @@
         "javascript-obfuscator": "^5.4.1",
         "minimatch": "^10.2.4",
         "moment": "^2.22.2",
+        "moment-timezone": "0.6.6",
         "puppeteer-core": "^24.30.0",
         "rcedit": "^5.0.2",
         "source-map-support": "^0.5.21",

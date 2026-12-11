@@ -800,6 +800,35 @@ test("a folder made from the native favorites only shares the confirmed subset",
     f.unload();
 });
 
+test("a team member can create a local folder from their own published favorites", async () => {
+    const storage = new Map();
+    const sharing = [];
+    const savedGif = { url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: 1 };
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url === `${base}/${teamId}/sharing`) {
+            sharing.push(init.method);
+            return response({ mode: "manual", gifs: [savedGif], revision: 1 });
+        }
+    }, async sheet => {
+        assert.match(sheet.text, /1 GIF déjà dans vos favoris Discord/);
+        return 0;
+    }, undefined, async () => -1, undefined, storage, {
+        enableNativeGifSharing: true,
+        discord: { async me() { return { id: account }; }, async favoriteGifs() { return [savedGif]; } }
+    });
+
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Récupérer mon partage en dossier GIF");
+    assert.deepEqual(sharing, ["GET", "GET"]);
+    assert.equal(f.toasts.at(-1), "Dossier créé · 1 GIF.");
+    assert.match(JSON.stringify([...storage.values()]), /Les amis/);
+    assert.doesNotMatch(JSON.stringify([...storage.values()]), /https:/);
+    f.unload();
+});
+
 test("the selected live folder updates only its team and stops when the folder is deleted", async () => {
     const folderName = "GIF du soir";
     const kept = { url: gif.url, src: gif.src, width: gif.width, height: gif.height };

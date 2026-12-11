@@ -404,6 +404,7 @@ if (restoreJson) {
         bundle: true,
         format: "iife",
         platform: "neutral",
+        ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"] }),
         target: "es2020",
         legalComments: "inline",
         define,

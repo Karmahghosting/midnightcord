@@ -92,6 +92,10 @@ Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du clie
 
 ### Alertes par mention ou DM
 
+**FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur et de les retrouver via `/midnightcord-etiquettes`. Les étiquettes sont locales et séparées par compte.
+
+**Timezones** permet d’attribuer un fuseau IANA depuis le menu utilisateur et d’afficher l’heure locale de l’auteur à la date d’envoi d’un message. Les associations restent locales, séparées par compte.
+
 **PingNotifications** affiche des notifications locales pour les mentions directes, les DM individuels et les DM de groupe vérifiés dans le cache du compte actif. Règle séparément les mentions, les DM et le salon déjà ouvert. Les alertes affichent un libellé générique.
 
 Le SDK actuel ne fournit pas les sourdines de tous les salons ni le statut Ne pas déranger. Le réglage **Exiger la vérification des sourdines et du statut Discord** suspend donc ces alertes tant que tu ne choisis pas de le désactiver. Les messages silencieux et les fils explicitement en sourdine dans le cache restent exclus.
@@ -349,7 +353,7 @@ La variante **Midnightcord-TeamsGifNative.js** remplace le bundle standard et ut
 
 **Arrêter la publication automatique** conserve le dernier partage. Avec un code temporaire, la publication s’arrête à son expiration. Avec une session Cloud enregistrée sur ce PC et l’association Teams GIF en reprise automatique, tu peux choisir **Partager et reprendre sur ce PC**. La reprise vérifie le compte, la team et la dernière révision publiée. Un changement de compte suspend les mises à jour. La révocation du Cloud ou une modification du partage depuis un autre appareil annule la reprise de la publication.
 
-Avec cette variante, `/midnightcord-dossier-creer` crée un dossier local. **/midnightcord-dossier-importer** permet de recréer un dossier depuis un export GifCollections. L’aperçu indique les GIF déjà présents dans tes favoris Discord et que tu peux ranger dans le nouveau dossier. **Mes dossiers GIF** dans Teams GIF ou `/midnightcord-dossier-modifier` permet d’y sélectionner des favoris Discord. Dans une team où tu as l’accès de partage, **Partager un dossier GIF** publie la sélection après confirmation. Les favoris retirés de Discord sont ignorés. `/midnightcord-dossier-supprimer` retire le dossier local et laisse le partage existant disponible.
+Avec cette variante, `/midnightcord-dossier-creer` crée un dossier local. **/midnightcord-dossier-importer** permet de recréer un dossier depuis un export GifCollections. L’aperçu indique les GIF déjà présents dans tes favoris Discord et que tu peux ranger dans le nouveau dossier. **Mes dossiers GIF** dans Teams GIF ou `/midnightcord-dossier-modifier` permet d’y sélectionner des favoris Discord. Dans une team où tu as l’accès de partage, **Partager un dossier GIF** publie la sélection après confirmation. **Récupérer mon partage en dossier GIF** propose de recréer un dossier local à partir de ton propre partage publié et conserve les GIF encore présents dans tes favoris Discord. Les favoris retirés de Discord sont ignorés. `/midnightcord-dossier-supprimer` retire le dossier local et laisse le partage existant disponible.
 
 Avec l’API JavaScript `ui.addGifAction` du SDK local, **Ranger dans un dossier GIF** apparaît au clic droit dans le sélecteur. L’action vérifie que le GIF fait partie de tes favoris et demande le dossier à modifier.
 

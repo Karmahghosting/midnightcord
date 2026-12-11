@@ -5,6 +5,7 @@
 
 import type { GifInput, GifPage, Invite, TeamDetail, TeamSummary, TeamsResponse } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { maxSunbirdGifSelectionLength, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
 
 const endpoint = "https://api.midnightcord.fr/v1/cloud/gif-teams";
 const maxTeams = 10;
@@ -27,6 +28,14 @@ interface PageOptions {
     offset?: number;
     limit?: number;
     memberId?: string;
+}
+
+export interface SunbirdOwnGifSharing {
+    readonly teamId: string;
+    readonly mode: "auto" | "manual" | "off";
+    readonly revision: number;
+    readonly gifs: readonly Readonly<GifInput>[];
+    readonly skipped: number;
 }
 
 const errorMessages = {
@@ -196,7 +205,16 @@ function sharingSummary(raw: unknown) {
     requireResponse(mode === "auto" || mode === "manual" || mode === "off");
     const count = array(value.gifs, maxMemberGifs).length;
     requireResponse(mode !== "off" || count === 0);
-    return { mode, count, revision: integer(value.revision, Number.MAX_SAFE_INTEGER) };
+    return { mode, count, revision: integer(value.revision, Number.MAX_SAFE_INTEGER) } as const;
+}
+
+function ownSharingSnapshot(raw: unknown, teamId: string): SunbirdOwnGifSharing {
+    const { mode, count, revision } = sharingSummary(raw);
+    const { gifs } = normalizeSunbirdGifRows(array(object(raw).gifs, maxMemberGifs));
+    requireResponse(JSON.stringify(gifs).length <= maxSunbirdGifSelectionLength);
+    return Object.freeze({
+        teamId, mode, revision, gifs: Object.freeze(gifs.map(gif => Object.freeze(gif))), skipped: count - gifs.length
+    });
 }
 
 function parsePage(raw: unknown, offset: number, limit: number, memberId?: string): GifPage {
@@ -282,6 +300,11 @@ export function createSunbirdGifTeamsClient(hostFetch: HostFetch, getCredential:
         return cleaned;
     }
 
+    function readSharing(teamId: string) {
+        if (!isId(teamId, 22)) throw new SunbirdGifTeamsError("invalid_request");
+        return request("/" + teamId + "/sharing", { scope: "sharing", method: "GET", status: 200 });
+    }
+
     return {
         async listTeams() {
             return parseTeams(await request(""));
@@ -318,8 +341,10 @@ export function createSunbirdGifTeamsClient(hostFetch: HostFetch, getCredential:
             await request("/" + teamId + "/invites", { scope: "invitations", method: "DELETE", status: 204 });
         },
         async getSharing(teamId: string) {
-            if (!isId(teamId, 22)) throw new SunbirdGifTeamsError("invalid_request");
-            return sharingSummary(await request("/" + teamId + "/sharing", { scope: "sharing", method: "GET", status: 200 }));
+            return sharingSummary(await readSharing(teamId));
+        },
+        async getOwnSharing(teamId: string) {
+            return ownSharingSnapshot(await readSharing(teamId), teamId);
         },
         async replaceSharing(teamId: string, selection: readonly (string | GifInput)[] | null, revision: number, displayName: string,
             sharingMode: "manual" | "auto" = "manual") {
