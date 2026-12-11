@@ -154,6 +154,7 @@ test("native Favorites import is a separate consent only on a same-account Cloud
     const peer = { ...member, id: peerId, role: "member", displayName: "Autre membre" };
     const remoteGif = { ...gif, memberId: peerId, displayName: peer.displayName };
     const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+    const otherTeam = { ...team, id: "P".repeat(22), name: "Autre team" };
 
     function setup({ writer = true, enableNativeGifSharing = true, cloudAccount = account } = {}) {
         const reads = [];
@@ -168,8 +169,9 @@ test("native Favorites import is a separate consent only on a same-account Cloud
         };
         const f = fixture((url, init) => {
             if (url === `${base}/native-session`) return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
-            if (url === base) return response({ ...list, teams: [team] });
+            if (url === base) return response({ ...list, teams: [team, otherTeam] });
             if (url === `${base}/${teamId}`) return response(team);
+            if (url === `${base}/${otherTeam.id}`) return response(otherTeam);
             if (url.startsWith(`${base}/${teamId}/gifs?`)) {
                 assert.equal(init.method, "GET");
                 reads.push(url);
@@ -223,8 +225,24 @@ test("native Favorites import is a separate consent only on a same-account Cloud
     assert.equal(f.hasLabel(stopLabel), true);
     assert.deepEqual(f.writes, [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: gif.format }]);
     assert.ok(f.toasts.includes("1 GIF ajouté à vos favoris Discord."));
+
+    await f.open();
+    await f.press(otherTeam.name);
+    await f.press("GIF reçus");
+    assert.equal(f.hasLabel(addLabel), true);
+    f.setApproval(Promise.resolve(0));
+    await f.press(addLabel);
+    assert.equal(f.hasLabel(stopLabel), true);
+    await f.open();
+    await f.press(name);
+    await f.press("GIF reçus");
     await f.press(stopLabel);
     assert.equal(f.hasLabel(addLabel), true);
+    await f.open();
+    await f.press(otherTeam.name);
+    await f.press("GIF reçus");
+    assert.equal(f.hasLabel(stopLabel), true);
+    await f.press(stopLabel);
     f.timers.forEach(({ resolve }) => resolve());
     await f.flush();
     assert.equal(f.reads.length, 1);

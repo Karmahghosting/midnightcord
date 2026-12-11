@@ -17,6 +17,8 @@ interface Storage {
 
 type Receipt = "reserved" | "added" | "seen";
 const maxReceipts = 5_000;
+// Matches the account membership bound enforced by the Teams service.
+const maxTeams = 10;
 const maxTeamSize = 25_000;
 const pageSize = 12;
 const nextPageDelay = 5_000;
@@ -110,22 +112,25 @@ interface ImportOptions {
     ledger?: ReturnType<typeof createSunbirdNativeGifImportLedger>;
     currentAccount(): string | null | undefined;
     sleep?(delay: number): Promise<void>;
+    now?(): number;
     report?(message: string): void;
     onAdded?(count: number): void;
 }
 
 interface Job extends SunbirdNativeGifImportSession {
+    dueAt: number;
     offset: number;
     total?: number;
 }
 
-export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, report, onAdded }: ImportOptions) {
+export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
     if (typeof writer?.add !== "function" || !ledger || typeof sleep !== "function") return;
     const add = writer.add.bind(writer);
     const delay = sleep;
     const receipts = ledger;
-    let job: Job | undefined;
+    const jobs = new Map<string, Job>();
     let running = false;
+    let nextWorkerTurn = 0;
     let wake: (() => void) | undefined;
 
     function valid(selected: SunbirdNativeGifImportSession) {
@@ -133,14 +138,25 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
         catch { return false; }
     }
 
-    function current(selected: Job) { return job === selected && valid(selected); }
+    function current(selected: Job) { return jobs.get(selected.teamId) === selected && valid(selected); }
+
+    function notify(message: string) {
+        try { report?.(message); } catch { }
+    }
 
     function finish(selected: Job, message?: string) {
-        if (job !== selected) return;
-        job = undefined;
-        if (message && valid(selected)) {
-            try { report?.(message); } catch { }
+        if (jobs.get(selected.teamId) !== selected) return;
+        jobs.delete(selected.teamId);
+        if (message && valid(selected)) notify(message);
+    }
+
+    function liveJobs() {
+        const live: Job[] = [];
+        for (const selected of jobs.values()) {
+            if (current(selected)) live.push(selected);
+            else finish(selected);
         }
+        return live;
     }
 
     async function wait(milliseconds: number) {
@@ -204,36 +220,59 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
         if (running) return;
         running = true;
         try {
-            while (job) {
-                const selected = job;
-                if (!current(selected)) { finish(selected); continue; }
+            while (jobs.size) {
+                const eligible = liveJobs();
+                if (!eligible.length) break;
+                const time = now();
+                const selected = eligible.find(candidate => candidate.dueAt <= time);
+                const nextTeamTurn = selected ? time : Math.min(...eligible.map(candidate => candidate.dueAt));
+                const nextTurn = Math.max(nextTeamTurn, nextWorkerTurn);
+                if (nextTurn > time) {
+                    await wait(nextTurn - time);
+                    continue;
+                }
+                if (!selected) break;
                 try {
                     const milliseconds = await receivePage(selected);
-                    if (current(selected)) await wait(milliseconds);
+                    if (current(selected)) {
+                        selected.dueAt = now() + milliseconds;
+                        jobs.delete(selected.teamId);
+                        jobs.set(selected.teamId, selected);
+                    }
                 } catch (error) {
                     finish(selected, error instanceof ImportLedgerError ? error.message : "Impossible de confirmer l’ajout des GIF aux favoris Discord.");
+                } finally {
+                    // Across all teams, reuse the existing delay between bounded pages.
+                    nextWorkerTurn = now() + nextPageDelay;
                 }
             }
+        } catch {
+            const shouldReport = liveJobs().length > 0;
+            jobs.clear();
+            if (shouldReport) notify("L’ajout automatique aux favoris Discord a été arrêté.");
         } finally { running = false; }
     }
 
     return {
         start(session: SunbirdNativeGifImportSession) {
             if (!isCloudAccountId(session.accountId) || !identity(session.teamId, 22) || !identity(session.viewerId, 24)
-                || !valid(session) || (job && current(job))) return false;
-            job = { ...session, offset: 0 };
+                || !valid(session)) return false;
+            liveJobs();
+            if (jobs.has(session.teamId) || jobs.size >= maxTeams) return false;
+            jobs.set(session.teamId, { ...session, offset: 0, dueAt: now() });
             wake?.();
             void poll();
             return true;
         },
         stop(teamId?: string) {
-            if (job && (teamId === undefined || job.teamId === teamId)) {
-                job = undefined;
-                wake?.();
-            }
+            if (teamId !== undefined && !jobs.delete(teamId)) return;
+            if (teamId === undefined) jobs.clear();
+            wake?.();
         },
         isEnabled(teamId?: string) {
-            return Boolean(job && (teamId === undefined || job.teamId === teamId) && current(job));
+            if (teamId === undefined) return [...jobs.values()].some(current);
+            const selected = jobs.get(teamId);
+            return Boolean(selected && current(selected));
         }
     };
 }

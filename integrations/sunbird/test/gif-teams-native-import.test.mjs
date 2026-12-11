@@ -34,6 +34,7 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     const sleeps = [];
     let activeAccount = account;
     let permitted = true;
+    let time = 0;
     const storage = {
         get: key => data.get(key),
         set(key, value) { data.set(key, structuredClone(value)); }
@@ -48,7 +49,11 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     };
     const controller = createSunbirdNativeGifImport({
         writer: hostWriter, ledger, currentAccount: () => activeAccount,
-        sleep: milliseconds => new Promise(resolve => sleeps.push({ milliseconds, resolve })),
+        now: () => time,
+        sleep: milliseconds => {
+            const until = time + milliseconds;
+            return new Promise(resolve => sleeps.push({ milliseconds, resolve() { time = Math.max(time, until); resolve(); } }));
+        },
         report: message => messages.push(message), onAdded: count => counts.push(count)
     });
     const session = {
@@ -193,4 +198,75 @@ test("bounded paging advances and a corrupt receipt store never reaches the nati
     await drain();
     assert.deepEqual(bad.writes(), []);
     assert.match(bad.messages[0], /historique local des GIF reçus est invalide/u);
+});
+
+test("two approved teams rotate with independent cursors, native acknowledgements, and per-team stop", async () => {
+    const shared = gif("in-both-teams");
+    const secondTeamId = "E".repeat(22);
+    const pending = new Map([
+        [shared.url, Promise.withResolvers()],
+        [gif("second-team-only").url, Promise.withResolvers()]
+    ]);
+    let inFlight = 0;
+    const f = fixture({
+        getPage: offset => page([offset ? gif("first-team-next-page") : shared], offset, 2),
+        async writer(next) {
+            inFlight++;
+            assert.equal(inFlight, 1);
+            try { return await (pending.get(next.url)?.promise ?? "added"); }
+            finally { inFlight--; }
+        }
+    });
+    const second = {
+        ...f.session,
+        teamId: secondTeamId,
+        async getTeam() { return { ...await f.session.getTeam(), id: secondTeamId }; },
+        async getPage(offset, limit) {
+            f.calls.push(["second-page", offset, limit]);
+            return page([shared, gif("second-team-only")], offset, 2);
+        }
+    };
+
+    assert.equal(f.start(), true);
+    await drain();
+    assert.equal(f.controller.start(second), true);
+    assert.equal(f.controller.start(second), false);
+    assert.equal(f.controller.isEnabled(teamId), true);
+    assert.equal(f.controller.isEnabled(secondTeamId), true);
+    assert.deepEqual(f.writes().map(call => call[2].url), [shared.url]);
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "second-page"), []);
+    pending.get(shared.url).resolve("added");
+    await drain();
+    assert.deepEqual(f.counts, [1]);
+    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "page" || kind === "second-page"), [
+        ["page", 0, 12], ["second-page", 0, 12]
+    ]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [shared.url, gif("second-team-only").url]);
+    pending.get(gif("second-team-only").url).resolve("added");
+    await drain();
+    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+    f.controller.stop(secondTeamId);
+    assert.equal(f.controller.isEnabled(teamId), true);
+    assert.equal(f.controller.isEnabled(secondTeamId), false);
+    await drain();
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "page" || kind === "second-page"), [
+        ["page", 0, 12], ["second-page", 0, 12], ["page", 1, 12]
+    ]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [shared.url, gif("second-team-only").url, gif("first-team-next-page").url]);
+    assert.deepEqual(f.counts, [1, 1, 1]);
+
+    assert.equal(f.controller.start(second), true);
+    f.revoke();
+    assert.equal(f.controller.isEnabled(), false);
+    await drain();
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.equal(f.writes().length, 3);
+    f.stop();
 });

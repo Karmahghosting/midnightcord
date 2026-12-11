@@ -954,8 +954,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const members = getReceivedGifMembers(team, viewerId);
             const showAgain = () => showReceived(teamId, viewerId);
             const buttons: Button[] = [{ label: "Revenir à la team", onPress: () => showTeam(teamId, viewerId) }];
-            if (nativeImport && nativeImportAccount(session) && team.members.some(member => member.id === viewerId)
-                && (!nativeImport.isEnabled() || nativeImport.isEnabled(teamId))) {
+            if (nativeImport && nativeImportAccount(session) && team.members.some(member => member.id === viewerId)) {
                 buttons.push({
                     label: nativeImport.isEnabled(teamId) ? "Arrêter l’ajout automatique aux favoris Discord" : "Ajouter automatiquement aux favoris Discord",
                     onPress() { void toggleNativeImport(team, viewerId); }
@@ -982,8 +981,6 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             showReceived(team.id, viewerId);
             return;
         }
-        if (nativeImport.isEnabled()) return;
-
         const ticket = {};
         teamAction = ticket;
         const linkedAccount = () => nativeImportAccount(linked) === accountId;
