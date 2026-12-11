@@ -86,6 +86,14 @@ Choisis un fichier local avec **/midnightcord-optimiser-image** et saisis le cod
 
 Le fichier doit être statique et respecter les limites de 20 Mio et 16 mégapixels. La taille de sortie est limitée à 4 096 px sur le côté le plus long.
 
+### Conversion en GIF
+
+Active **GifConvertor** dans les réglages Midnightcord, puis démarre le compagnon. Avec Sunbird stable, indique un dossier de sortie existant. Le SDK candidat propose aussi le sélecteur d’enregistrement Windows.
+
+    node --import tsx integrations/sunbird/gif-convertor-companion.mjs "<dossier-de-sortie>"
+
+La commande **/midnightcord-convertir-gif** prend un fichier local et le code temporaire du compagnon. Elle accepte les images PNG, JPEG ou WebP statiques et les vidéos MP4 ou WebM de 15 secondes maximum. Le résultat conserve la durée de lecture à environ 10 images par seconde pour une vidéo, jusqu’à 320 px sur son plus grand côté. Une image statique peut atteindre 512 px. Le fichier d’origine et la copie GIF sont limités à 8 Mio. Vérifie l’aperçu avant d’enregistrer la copie, que tu peux ensuite joindre dans le composeur. Le compagnon tourne sans fenêtre sur 127.0.0.1:43922 pendant 30 minutes.
+
 ## Compilation et tests
 
 Compiler et vérifier depuis la racine du dépôt.

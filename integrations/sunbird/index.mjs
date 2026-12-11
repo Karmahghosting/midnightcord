@@ -21,6 +21,7 @@ import { registerDearrow } from "./dearrow.mts";
 import { registerDeclutter } from "./declutter.mts";
 import { registerDisableCallIdle } from "./disable-call-idle.mts";
 import { registerFontLoader } from "./font-loader.mts";
+import { registerGifConvertor } from "./gif-convertor.mts";
 import { registerGifTeams } from "./gif-teams.mts";
 import { registerGoogleThat } from "./google-that.mts";
 import { registerHideChatButtons } from "./hide-chat-buttons.mts";
@@ -224,6 +225,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     const googleThat = registerGoogleThat(pluginHost, preferences.GoogleThat);
     addModule(googleThat, "googleThatEnabled");
     addModule(registerImageOptimizer(pluginHost, preferences.ImageOptimizer), "imageOptimizerEnabled");
+    addModule(registerGifConvertor(pluginHost, preferences.GifConvertor), "gifConvertorEnabled");
     const localOcr = registerLocalOcr(pluginHost, preferences.LocalOCR);
     addModule(localOcr, "localOcrEnabled");
     const noPendingCount = registerNoPendingCount(pluginHost, preferences.NoPendingCount);

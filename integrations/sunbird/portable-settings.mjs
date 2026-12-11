@@ -55,6 +55,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ClientDiagnostics: "clientDiagnosticsEnabled",
     ImageFilename: "imageFilenameEnabled",
     ImageOptimizer: "imageOptimizerEnabled",
+    GifConvertor: "gifConvertorEnabled",
     UncompressedImages: "uncompressedImagesEnabled",
     ImageLink: "imageLinkEnabled",
     BetterGifAltText: "betterGifAltTextEnabled",

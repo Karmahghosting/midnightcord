@@ -4,14 +4,14 @@
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
-import { link, mkdtemp, realpath, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
-import puppeteer from "puppeteer-core";
+
+import { launchOfflineMediaBrowser, saveMediaCopy, setupOfflineMediaPage } from "./offline-media.mjs";
 
 import imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 
@@ -23,36 +23,16 @@ const maxBody = Math.ceil(4 * MAX_INPUT_BYTES / 3) + 2_048;
 const jobLifetime = 90_000;
 const maxNativeSaveBytes = 8 * 1024 * 1024;
 const formats = new Set(["image/webp", "image/jpeg", "image/png"]);
-const defaultExecutables = [
-    "C:/Program Files/Google/Chrome/Application/chrome.exe",
-    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"
-];
-
-export async function createImageOptimizerRuntime(executablePath = [process.env.CHROME_PATH, ...defaultExecutables].find(path => path && existsSync(path))) {
-    if (!executablePath) throw new Error("Chrome, Edge ou Chromium est requis. Renseigne CHROME_PATH si nécessaire.");
+export async function createImageOptimizerRuntime(executablePath) {
     const engine = fileURLToPath(new URL("../../src/midnightcordplugins/imageOptimizer/engine.ts", import.meta.url));
     const { outputFiles } = await build({
         entryPoints: [engine], bundle: true, write: false, format: "iife",
         platform: "browser", target: "chrome120", globalName: "MidnightcordImage"
     });
-    const browser = await puppeteer.launch({
-        executablePath,
-        headless: true,
-        pipe: true,
-        args: [
-            "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync",
-            "--no-first-run", "--host-resolver-rules=MAP * ~NOTFOUND", "--no-proxy-server"
-        ]
-    });
+    const browser = await launchOfflineMediaBrowser(executablePath);
     try {
         const page = await browser.newPage();
-        await page.setOfflineMode(true);
-        await page.setContent("<!doctype html><meta charset=utf-8>");
-        await page.addScriptTag({ content: outputFiles[0].text });
+        await setupOfflineMediaPage(page, outputFiles[0].text);
         return {
             async resize(image, options) {
                 const result = await page.evaluate(async (data, options, timeout) => {
@@ -115,30 +95,6 @@ async function parseRequest(request) {
     if (image.toString("base64url") !== encoded) return { status: 422 };
     try { inspectBytes(image); } catch { return { status: 422 }; }
     return { image, filename, options: { maximum, format, quality, background } };
-}
-
-async function saveCopy(directory, suggestedName, image, isCurrent) {
-    const staging = await mkdtemp(join(directory, ".midnightcord-image-"));
-    const staged = join(staging, "copy");
-    try {
-        await writeFile(staged, image, { flag: "wx", mode: 0o600 });
-        const dot = suggestedName.lastIndexOf(".");
-        for (let attempt = 0; attempt < 100; attempt++) {
-            if (!isCurrent()) return;
-            const filename = attempt === 0 ? suggestedName
-                : suggestedName.slice(0, dot) + "-" + (attempt + 1) + suggestedName.slice(dot);
-            try {
-                await link(staged, join(directory, filename));
-                return filename;
-            } catch (error) {
-                if (error?.code !== "EEXIST") throw error;
-            }
-        }
-        throw new Error("Nom de copie indisponible.");
-    } finally {
-        await unlink(staged).catch(() => { });
-        await rmdir(staging).catch(() => { });
-    }
 }
 
 export async function startImageOptimizerCompanion(runtime, folder, { port = 43921, lifetimeMs = 30 * 60_000 } = {}) {
@@ -230,10 +186,10 @@ export async function startImageOptimizerCompanion(runtime, folder, { port = 439
         if (request.method !== "PUT" || Number(request.headers["content-length"] ?? 0) > 0
             || request.headers["transfer-encoding"] !== undefined) return send(response, 405);
         if (!job.copy) return send(response, 425);
-        job.saving ??= saveCopy(directory, job.copy.filename, job.copy.image, () => !closing && active === job);
+        job.saving ??= saveMediaCopy(directory, job.copy.filename, job.copy.image, () => !closing && active === job);
         try {
             const filename = await job.saving;
-            if (!filename) return send(response, 410);
+            if (!filename) return send(response, active === job ? 507 : 410);
             send(response, 200, { filename });
         } catch { send(response, 507); }
     }

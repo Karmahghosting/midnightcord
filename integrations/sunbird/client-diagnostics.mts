@@ -48,7 +48,7 @@ const knownFeatures = [
     "Avatars des auteurs", "MoreCommands", "Polices installées", "Unindent", "TalkInReverse", "Horodatages Discord",
     "Majuscules automatiques", "ClearURLs", "SecretGuard", "Rappels de messages", "Restauration Cloud", "Teams GIF",
     "Messages épinglés", "Signature", "Remplacement de texte", "CustomCommands", "Noms des images",
-    "GoogleThat", "Mise en forme du texte", "LocalOCR", "ImageOptimizer", "NoPendingCount", "Appels en cas d’inactivité", "Simplifier l’interface", "SaveThem",
+    "GoogleThat", "Mise en forme du texte", "LocalOCR", "ImageOptimizer", "GifConvertor", "NoPendingCount", "Appels en cas d’inactivité", "Simplifier l’interface", "SaveThem",
     "Heure précise des messages", "Calculatrice locale", "Badges publics Discord", "Noms des auteurs", "Abréviations", "Couleurs des messages",
     "Visionneuse d’avatars", "Tableaux Markdown", "Blocs de code", "Lien des images", "Puces en texte", "Libellés des GIF", "Ingtoninator",
     "Aperçu des messages liés", "Aperçu ZIP", "Mode compact", "Copier le contenu d’un fichier", "Liens magnet",
