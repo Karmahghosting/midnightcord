@@ -13,8 +13,9 @@ type Tooltip = (() => void) & {
 interface Host {
     settings: {
         define(schema: {
+            memberCountEnabled?: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountToolTip: { type: "switch"; title: string; default: boolean; onChange(): void; };
-        }): { readonly memberCountToolTip: boolean; };
+        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; };
     };
     ui: {
         addServerTooltip?(options: { render(context: { guildId: string; }): string | undefined; }): Tooltip;
@@ -59,7 +60,7 @@ function sameHover(left: Hover | undefined, right: Hover) {
     return left?.generation === right.generation && left.guildId === right.guildId && left.accountId === right.accountId;
 }
 
-export function registerMemberCount(host: Host, defaults: { enabled?: boolean; toolTip?: boolean; } = {}, now = Date.now) {
+export function registerMemberCount(host: Host, defaults: { enabled?: boolean; toolTip?: boolean; } = {}, now = Date.now, includePluginSwitch = false) {
     const { ui, discord } = host;
     if (typeof ui.addServerTooltip !== "function" || typeof ui.currentPlace !== "function" || typeof discord?.get !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -178,7 +179,7 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
     }
 
     function render({ guildId }: { guildId: string; }) {
-        if (!active || !tooltip || !settings.memberCountToolTip || !isSnowflake(guildId)) return;
+        if (!active || !tooltip || !enabled() || !isSnowflake(guildId)) return;
         const accountId = foregroundAccount();
         if (cacheAccount !== accountId) {
             clearCache();
@@ -203,7 +204,7 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
 
     function refresh() {
         if (!active) return;
-        if (!settings.memberCountToolTip) {
+        if (!enabled()) {
             clearCache();
             unmount();
         } else if (!tooltip) {
@@ -215,11 +216,18 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
         }
     }
 
+    function enabled() {
+        return settings.memberCountEnabled !== false && settings.memberCountToolTip;
+    }
+
     const settings = host.settings.define({
+        ...(includePluginSwitch && { memberCountEnabled: {
+            type: "switch" as const, title: "Activer MemberCount", default: defaults.enabled === true, onChange: refresh
+        } }),
         memberCountToolTip: {
             type: "switch",
             title: "Membres et présence dans l’infobulle serveur",
-            default: defaults.enabled !== false && defaults.toolTip !== false,
+            default: (includePluginSwitch || defaults.enabled !== false) && defaults.toolTip !== false,
             onChange: refresh
         }
     });
@@ -235,4 +243,9 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
         unmount();
     });
     refresh();
+    return {
+        title: "MemberCount",
+        description: "Affiche les nombres approximatifs de membres et de personnes en ligne dans une infobulle serveur.",
+        refresh
+    };
 }

@@ -1,0 +1,31 @@
+/*
+ * Midnightcord desktop suite and its shared Cloud settings.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { registerChannelBadges } from "./channel-badges.mts";
+import { registerFindReply } from "./find-reply.mts";
+import { startMidnightcord } from "./index.mjs";
+import { registerMemberCount } from "./member-count.mts";
+import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerPreviewMessage } from "./preview-message.mts";
+
+function registerDesktopTools(pluginHost) {
+    const host = {
+        ...pluginHost,
+        discord: phoenix.discord,
+        gateway: phoenix.gateway,
+        stores: phoenix.stores,
+        on: typeof phoenix.on === "function" ? phoenix.on.bind(phoenix) : undefined
+    };
+    const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
+    return [
+        [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
+        [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
+        [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"]
+    ];
+}
+
+startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools);

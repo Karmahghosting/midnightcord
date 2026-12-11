@@ -163,5 +163,6 @@ export function registerMessageNotifier(host: Host, defaults: { enabled?: boolea
         invalidate();
     });
     host.onUnload(() => { active = false; invalidate(); });
-    try { host.on(messageCreate, message => { void receive(message); }); } catch { }
+    try { host.on(messageCreate, message => { void receive(message); }); } catch { return; }
+    return { title: "MessageNotifier", description: "Affiche une notification locale pour les contacts choisis." };
 }

@@ -206,4 +206,5 @@ export function registerFindReply(host: Host, defaults: {
         invalidate();
     });
     host.onUnload(() => { active = false; invalidate(); remove(); });
+    return { title: "FindReply", description: "Retrouve les réponses dans le cache du salon ouvert." };
 }

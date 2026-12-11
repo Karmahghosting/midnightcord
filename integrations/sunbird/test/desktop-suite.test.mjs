@@ -1,0 +1,128 @@
+/*
+ * Midnightcord desktop suite and the common Cloud settings registry.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+
+import { build } from "esbuild";
+
+const account = "123456789012345678";
+
+async function startFixture(entry) {
+    const { outputFiles } = await build({
+        entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
+        format: "iife", platform: "neutral", target: "es2020",
+        define: {
+            MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
+        }
+    });
+    let descriptor;
+    const values = {};
+    const commands = new Map();
+    const composer = [];
+    const pages = [];
+    const copies = [];
+    const queryCalls = [];
+    const sheets = [];
+    const registered = { channelBadges: 0, serverTooltip: 0 };
+    const phoenix = {
+        platform: "windows",
+        settings: {
+            define(schema) {
+                assert.equal(descriptor, undefined, "one native settings page per bundle");
+                descriptor = schema;
+                const storage = {};
+                for (const [key, spec] of Object.entries(schema)) {
+                    values[key] = spec.default;
+                    Object.defineProperty(storage, key, {
+                        enumerable: true,
+                        get: () => values[key],
+                        set: value => { values[key] = value; }
+                    });
+                }
+                return storage;
+            }
+        },
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload() {},
+        gateway: { messageCreate: {} },
+        on() {},
+        sleep() { return new Promise(() => {}); },
+        stores: { async sql(...args) { queryCalls.push(args); return []; } },
+        discord: { async me() { return { id: account }; }, async get() { assert.fail("This restored setting must not fetch guild data until hover"); } },
+        ui: {
+            addComposerButton(options) { composer.push(options); return () => {}; },
+            addMessageAction() { return () => {}; },
+            addMenuAction() { return () => {}; },
+            addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
+            addServerTooltip() {
+                registered.serverTooltip++;
+                return Object.assign(() => { registered.serverTooltip--; }, { isLatest: () => false, update() {} });
+            },
+            currentPlace() { return { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" }; },
+            openPage(options) { pages.push(options); return { close() {} }; },
+            openRevocablePage() { return { revoke() {} }; },
+            openUrl() { assert.fail("The fixture must not open a URL"); },
+            notify() { assert.fail("The fixture has no gateway messages"); },
+            toast() {},
+            copy(value) { copies.push(JSON.parse(value)); },
+            async showSheet(options) { sheets.push(options); return 0; }
+        }
+    };
+    runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
+    return { descriptor, commands, values, composer, pages, copies, sheets, registered, queryCalls };
+}
+
+test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(f.values.previewMessageEnabled, false);
+    assert.equal(f.values.memberCountEnabled, false);
+    assert.equal(f.values.memberCountToolTip, true);
+    assert.deepEqual(f.registered, { channelBadges: 0, serverTooltip: 0 });
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: {
+            PreviewMessage: { enabled: true },
+            FindReply: { enabled: true, includePings: true },
+            ChannelBadges: { enabled: true, showTextBadge: false },
+            MemberCount: { enabled: true, toolTip: true },
+            MessageNotifier: { enabled: false, users: "423456789012345678" }
+        }
+    }));
+    const restore = f.commands.get("midnightcord-restaurer");
+    await restore.execute("", {
+        currentUserId: account,
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() { return "local"; }
+    });
+    assert.equal(f.values.previewMessageEnabled, true);
+    assert.equal(f.values.findReplyIncludePings, true);
+    assert.equal(f.values.channelBadgesShowText, false);
+    assert.equal(f.values.messageNotifierUsers, "423456789012345678");
+    assert.deepEqual(f.registered, { channelBadges: 1, serverTooltip: 1 });
+    assert.equal(f.sheets.length, 1);
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    const page = f.pages.at(-1);
+    assert.ok(page.sections.some(section => section.title === "Aperçu des conversations"));
+    page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    const exported = f.copies.at(-1).plugins;
+    assert.deepEqual(exported.PreviewMessage, { enabled: true });
+    assert.deepEqual(exported.MemberCount, { enabled: true, toolTip: true });
+    assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
+    assert.equal(exported.FindReply.includePings, true);
+    assert.equal(exported.ChannelBadges.showTextBadge, false);
+    assert.deepEqual(f.queryCalls, []);
+});
+
+test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
+    const f = await startFixture("entry.mjs");
+    for (const key of ["previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled", "messageNotifierEnabled", "findReplyEnabled"]) {
+        assert.equal(Object.hasOwn(f.descriptor, key), false);
+    }
+    assert.deepEqual(f.queryCalls, []);
+});

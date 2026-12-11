@@ -35,6 +35,7 @@ const { values } = parseArgs({ options: {
     "teams-sharing": { type: "boolean" },
     "teams-management": { type: "boolean" },
     "native-cloud-library-url": { type: "string" },
+    "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "restore-json": { type: "boolean" },
     help: { type: "boolean" }
@@ -51,6 +52,7 @@ if (values.help) {
     console.log("Utilise --teams-sharing avec --teams-code pour aussi publier ou désactiver ton partage manuel de GIF.");
     console.log("Utilise --teams-management avec --teams-code pour aussi quitter une team ou gérer les membres des teams qui t’appartiennent.");
     console.log("Ajoute --native-cloud-library-url <https://…/Midnightcord-CloudEntropy-x64.dll> à la compilation pour produire la variante Cloud bidirectionnelle.");
+    console.log("Ajoute --desktop-suite à --native-cloud-library-url pour réunir les outils de bureau dans le fichier Cloud bidirectionnel existant.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     process.exit(0);
 }
@@ -75,9 +77,12 @@ if (values["native-cloud-library-url"] !== undefined) {
         || !nativeCloudLibraryUrl.pathname.toLowerCase().endsWith("/midnightcord-cloudentropy-x64.dll")) {
         throw new Error("Indique l’adresse HTTPS de Midnightcord-CloudEntropy-x64.dll, sans paramètres.");
     }
-    if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json-update-settings"] !== undefined) {
+    if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"]) {
         throw new Error("L’option --native-cloud-library-url s’utilise pendant la compilation du plugin.");
     }
+}
+if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
+    throw new Error("L’option --desktop-suite pour un profil existant requiert --native-cloud-library-url.");
 }
 if (quickCssFile !== undefined) {
     if (!values["cloud-key-stdin"] || restoreJson || cloudLoopback || cloudLoopbackWrite || values["cloud-json"]
@@ -314,6 +319,7 @@ if (restoreJson) {
             define: { MIDNIGHTCORD_SUNBIRD_MEMBER_COUNT: JSON.stringify(MemberCount ?? {}) }
         }
     ];
+    let nativeEntropy;
     if (nativeCloudLibraryUrl) {
         const path = resolve(root, "dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll");
         const file = await stat(path).catch(() => undefined);
@@ -321,16 +327,28 @@ if (restoreJson) {
             throw new Error("Compile d’abord Midnightcord-CloudEntropy-x64.dll avec integrations/sunbird/native-entropy/build.ps1.");
         }
         const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
-        builds.push({
+        nativeEntropy = { url: nativeCloudLibraryUrl.href, sha256 };
+        if (!values["desktop-suite"]) builds.push({
             entry: "entry.mjs", name: "Midnightcord-CloudBidirectional.js", permissions: "http messages native discord-read", platform: "windows-x86_64",
             description: "Midnightcord pour Sunbird avec synchronisation Cloud bidirectionnelle",
             define: {
                 ...defaults,
                 MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "true",
-                MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify({ url: nativeCloudLibraryUrl.href, sha256 })
+                MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy)
             }
         });
     }
+    builds.push({
+        entry: "desktop-suite-entry.mjs",
+        name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
+        permissions: nativeEntropy ? "http messages discord-read gateway native" : "http messages discord-read gateway",
+        platform: nativeEntropy ? "windows-x86_64" : "windows",
+        description: "Midnightcord pour Sunbird · Backpack et modules de bureau avec les réglages Cloud",
+        define: {
+            MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
+            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null)
+        }
+    });
     if (values.wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
         const components = await buildSunbirdWasm(root);
@@ -355,6 +373,7 @@ if (restoreJson) {
             "// @enabled false"
         ].join("\n") }
     })));
+    if (!values["desktop-suite"]) console.log("Sunbird : dist/sunbird/Midnightcord-DesktopSuite.js (réglages Cloud réunis pour les modules de bureau).");
     console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(basePreferences).length + " plugin(s) avec des réglages importés).");
     console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ServerListIndicators.js (compteurs optionnels).");

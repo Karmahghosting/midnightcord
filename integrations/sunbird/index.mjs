@@ -76,7 +76,7 @@ import { registerZipPreview } from "./zip-preview.mts";
 // Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
 
-export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false) {
+export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools) {
     if (typeof host?.ui?.addComposerButton !== "function"
         || typeof host.ui.openPage !== "function"
         || typeof host.ui.addMessageAction !== "function"
@@ -140,6 +140,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             return typeof value === typeof enabledValue ? value === enabledValue : undefined;
         });
     }
+
+    const desktopTools = registerDesktopTools?.(pluginHost) ?? [];
+    for (const [module, setting] of desktopTools) addModule(module, setting);
 
     addModule(registerUnitConverter(pluginHost, preferences.UnitConverter), "unitConverterEnabled");
     addModule(registerNormalizeMessageLinks(pluginHost, preferences.NormalizeMessageLinks), "normalizeMessageLinksEnabled");
@@ -297,6 +300,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
+    for (const [module] of desktopTools) module?.refresh?.();
     compactMode?.refresh();
     hideChatButtons?.refresh();
     stealthMode?.refresh();
