@@ -127,6 +127,7 @@ test("the desktop bundle restores and exports the optional modules through one C
             SaveFavoriteGIFs: { enabled: true, showToolboxButton: false },
             FavoriteGifSearch: { enabled: true, searchOption: "path" },
             FixFileExtensions: { enabled: true },
+            AutoZipper: { enabled: true, extensions: ".psd,.blend" },
             MessageNotifier: { enabled: false, users: "423456789012345678" }
         }
     }));
@@ -160,6 +161,9 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.ok(f.commands.has("midnightcord-chercher-gif"));
     assert.equal(f.values.fixFileExtensionsEnabled, true);
     assert.ok(f.commands.has("midnightcord-corriger-extension"));
+    assert.equal(f.values.autoZipperEnabled, true);
+    assert.equal(f.values.autoZipperExtensions, ".psd,.blend");
+    assert.ok(f.commands.has("midnightcord-zipper"));
     assert.deepEqual(f.registered, { channelBadges: 1, serverTooltip: 1 });
     assert.equal(f.sheets.length, 1);
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
@@ -175,6 +179,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.SaveFavoriteGIFs, { enabled: true, showToolboxButton: false });
     assert.deepEqual(exported.FavoriteGifSearch, { enabled: true, searchOption: "path" });
     assert.deepEqual(exported.FixFileExtensions, { enabled: true });
+    assert.deepEqual(exported.AutoZipper, { enabled: true, extensions: ".psd,.blend" });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
     assert.equal(exported.FindReply.includePings, true);
     assert.deepEqual(exported.JumpTo, { enabled: true });

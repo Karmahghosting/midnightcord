@@ -4,6 +4,7 @@
  */
 
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
+import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -39,6 +40,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     registerViewIconsMenus(host, readViewIconOptions);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
+        [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],

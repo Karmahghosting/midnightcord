@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeFilenameStem } from "./anonymise-file-names-options.mjs";
+import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
-export const maxPortableSettingsBytes = 8_192;
+export const maxPortableSettingsBytes = 16_384;
 
 /** @param {string} text */
 export function isWithinPortableSettingsLimit(text) {
@@ -31,6 +32,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     JumpTo: "jumpToEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
+    AutoZipper: "autoZipperEnabled",
     FixFileExtensions: "fixFileExtensionsEnabled",
     FavoriteGifSearch: "favoriteGifSearchEnabled",
     PreviewMessage: "previewMessageEnabled",
@@ -245,6 +247,8 @@ export const portableSettingFields = [
     { plugin: "AnonymiseFileNames", option: "consistent", key: "anonymiseFileNamesConsistent", validateText: isSafeFilenameStem },
     { plugin: "AnonymiseFileNames", option: "dateFormat", key: "anonymiseFileNamesDateFormat", validateText: isFilenameDateFormat },
     { plugin: "AnonymiseFileNames", option: "spoilerMessages", key: "anonymiseFileNamesSpoilerMessages" },
+    { plugin: "AutoZipper", option: "extensions", key: "autoZipperExtensions",
+        validateText: value => parseAutoZipperExtensions(value) !== undefined },
     { plugin: "FavoriteGifSearch", option: "searchOption", key: "favoriteGifSearchOption", choices: portableChoices.FavoriteGifSearch.searchOption },
     { plugin: "SaveFavoriteGIFs", option: "showToolboxButton", key: "saveFavoriteGifsShowToolboxButton" },
     { plugin: "EncryptedMessage", option: "pbkdf2Iterations", key: "encryptedMessageIterations",
