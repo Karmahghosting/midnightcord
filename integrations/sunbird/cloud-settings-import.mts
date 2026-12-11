@@ -89,7 +89,7 @@ function backupValue(field: SettingField, native: unknown): Value | undefined {
         return;
     }
     if (field.nativeNumericSelect) {
-        if (typeof native !== "string" || !/^[1-9]\d*(?![\s\S])/.test(native)) return;
+        if (typeof native !== "string" || !/^(?:0|[1-9]\d*)(?![\s\S])/.test(native)) return;
         const number = Number(native);
         return isPortableSettingValue(field, number) ? number : undefined;
     }

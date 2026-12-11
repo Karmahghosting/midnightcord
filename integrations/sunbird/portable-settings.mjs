@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeFilenameStem } from "./anonymise-file-names-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
@@ -28,6 +29,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MessageNotifier: "messageNotifierEnabled",
     FindReply: "findReplyEnabled",
     KeywordNotify: "keywordNotifyEnabled",
+    AnonymiseFileNames: "anonymiseFileNamesEnabled",
     PreviewMessage: "previewMessageEnabled",
     PermissionsViewer: "permissionsViewerEnabled",
     SecretGuard: "secretGuardEnabled",
@@ -233,6 +235,12 @@ export const portableSettingFields = [
     { plugin: "KeywordNotify", option: "ignoreBots", key: "keywordNotifyIgnoreBots" },
     { plugin: "KeywordNotify", option: "amountToKeep", key: "keywordNotifyAmount",
         validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 200 },
+    { plugin: "AnonymiseFileNames", option: "method", key: "anonymiseFileNamesMethod",
+        validateNumber: isFilenameMethod, nativeNumericSelect: true },
+    { plugin: "AnonymiseFileNames", option: "randomisedLength", key: "anonymiseFileNamesRandomisedLength", validateNumber: isFilenameRandomLength },
+    { plugin: "AnonymiseFileNames", option: "consistent", key: "anonymiseFileNamesConsistent", validateText: isSafeFilenameStem },
+    { plugin: "AnonymiseFileNames", option: "dateFormat", key: "anonymiseFileNamesDateFormat", validateText: isFilenameDateFormat },
+    { plugin: "AnonymiseFileNames", option: "spoilerMessages", key: "anonymiseFileNamesSpoilerMessages" },
     { plugin: "SaveFavoriteGIFs", option: "showToolboxButton", key: "saveFavoriteGifsShowToolboxButton" },
     { plugin: "EncryptedMessage", option: "pbkdf2Iterations", key: "encryptedMessageIterations",
         validateNumber: isEncryptedMessageIterations, nativeNumericSelect: true },

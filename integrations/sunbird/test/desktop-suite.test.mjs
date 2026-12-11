@@ -231,6 +231,25 @@ test("the desktop bundle restores KeywordNotify preferences and keeps rules and 
     assert.deepEqual(f.queryCalls, []);
 });
 
+test("the desktop bundle preserves the original AnonymiseFileNames modes in Classic backups", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs");
+    const plugin = { enabled: true, method: 0, randomisedLength: 12, consistent: "copie", dateFormat: "YYYY-MM-DD", spoilerMessages: true };
+    const data = new TextEncoder().encode(JSON.stringify({ plugins: { AnonymiseFileNames: plugin } }));
+    assert.equal(f.values.anonymiseFileNamesEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    assert.equal(f.values.anonymiseFileNamesMethod, "0");
+    assert.equal(f.values.anonymiseFileNamesDateFormat, plugin.dateFormat);
+    assert.ok(f.commands.has("midnightcord-anonymiser-fichier"));
+
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.AnonymiseFileNames, plugin);
+});
+
 test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {
     const channelId = "223456789012345678";
     const messageId = "423456789012345678";

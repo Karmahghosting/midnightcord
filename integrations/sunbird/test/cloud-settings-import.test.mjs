@@ -335,7 +335,7 @@ test("the restore command accepts formatted exports above the portable settings 
     const plugins = {};
     const textSettings = {
         ToneIndicators: "!", WriteUpperCase: "http, https, ok", CustomTimestamps: "[日] YYYY-MM-DD " + "時".repeat(60),
-        MessageNotifier: "222222222222222221", PolishWording: "ok,brb"
+        MessageNotifier: "222222222222222221", PolishWording: "ok,brb", AnonymiseFileNames: "copie"
     };
     for (const field of portableSettingFields) {
         const value = field.validateText ? textSettings[field.plugin] : field.choices ? field.choices[0] : field.validateNumber ? 2 : false;

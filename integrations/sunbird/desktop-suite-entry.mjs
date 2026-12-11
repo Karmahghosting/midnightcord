@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -34,6 +35,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     registerViewIconsMenus(host, readViewIconOptions);
     return [
+        [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
