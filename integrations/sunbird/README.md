@@ -87,6 +87,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les ty
 
 Le fichier optionnel *dist/sunbird/Midnightcord-MessageNotifier.js* affiche une notification native quand un contact choisi écrit dans un autre salon et que le cache du compte actif contient le message. Renseigne ses identifiants Discord dans les paramètres du plugin. Les identifiants d’une sauvegarde Classic peuvent servir de valeurs initiales à la compilation. Cette variante utilise l’autorisation Sunbird `gateway` et nécessite `ui.currentPlace().currentUserId` dans le SDK local.
 
+Le fichier optionnel *dist/sunbird/Midnightcord-FindReply.js* ajoute **Aller à la réponse** au menu des messages. Il cherche dans le cache du salon ouvert avec l’autorisation `gateway`. Il ouvre la réponse la plus ancienne par lien Discord et affiche une liste pour naviguer entre plusieurs résultats. Les réglages permettent d’inclure les mentions de l’auteur et les réponses à ses autres messages. Les valeurs d’une sauvegarde Classic peuvent servir de réglages initiaux.
+
 Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
