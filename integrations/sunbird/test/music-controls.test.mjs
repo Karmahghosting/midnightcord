@@ -13,16 +13,23 @@ const tidal = "TIDAL.exe";
 const hash = "a".repeat(64);
 const library = { url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: hash };
 
-function fixture(defaults, { choice = 0, pending, providedLibrary = library, omit, loadResult } = {}) {
+function fixture(defaults, { choice = 0, pending, providedLibrary = library, omit, loadResult, lyrics } = {}) {
     let identity = account;
     let switchAccount, unload, schema;
     let ticket = 0;
     let playing = true;
     const jobs = new Map();
     const settings = {};
-    const calls = { loads: [], requests: [], cancels: [], notices: [], panels: [], choosers: [] };
+    const calls = { loads: [], requests: [], cancels: [], notices: [], panels: [], choosers: [], lyrics: [], lyricPages: [] };
     const host = {
         platform: "windows",
+        ...(lyrics && { supportsFetchBytesUserAgent: true, async fetchBytes(url) {
+            calls.lyrics.push(new URL(url));
+            return { status: 200, body: new TextEncoder().encode(JSON.stringify({
+                trackName: "Test", artistName: "Artiste", albumName: "Album", duration: 60,
+                instrumental: false, syncedLyrics: "[00:18]Parole synchronisée"
+            })) };
+        } }),
         native: {
             async load(url, checksum) {
                 calls.loads.push({ url, sha256: checksum });
@@ -64,6 +71,14 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
                 return Object.assign(() => { state.removed = true; }, { update(options) { state.options = options; } });
             },
             async choose(options) { calls.choosers.push(options); return choice; },
+            ...(lyrics && {
+                async showSheet() { return 0; },
+                openRevocablePage(spec) {
+                    const page = { spec, revoked: false };
+                    calls.lyricPages.push(page);
+                    return { revoke() { page.revoked = true; } };
+                }
+            }),
             toast(text) { calls.notices.push(text); }
         },
         settings: { define(spec) {
@@ -149,6 +164,25 @@ test("retains the Classic player and previous-button options in the native rende
     panel.options.buttons.find(button => button.label === "Précédent").onPress();
     await setImmediate();
     assert.deepEqual(f.calls.requests.at(-2), { kind: "control", source: tidal, action: "previousOrRestart", revision: "0123456789abcdef" });
+});
+
+test("an opted-in player renders the synchronized lyric in the native panel and revokes its page on account switch", async () => {
+    const f = fixture({ enabled: true, showSpotifyControls: true, showSpotifyLyrics: true, lyricsPosition: "above" }, { lyrics: true });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.lyrics, []);
+    const panel = f.calls.panels[0];
+    const button = panel.options.buttons.find(button => button.label === "Paroles");
+    assert.ok(button);
+    button.onPress();
+    await setImmediate();
+    assert.equal(f.calls.lyrics[0].searchParams.get("track_name"), "Test");
+    assert.equal(panel.options.subtitle, "Parole synchronisée\nArtiste · Album");
+    f.switch(other);
+    assert.equal(panel.removed, true);
+    assert.equal(f.calls.lyricPages[0].revoked, true);
+    button.onPress();
+    assert.equal(f.calls.lyrics.length, 1);
 });
 
 test("requires a native panel and an HTTPS pinned media library", () => {

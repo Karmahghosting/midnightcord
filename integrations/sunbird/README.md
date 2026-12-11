@@ -86,7 +86,9 @@ Compile la bibliothèque depuis une invite Rust x64 avec les outils MSVC et publ
     .\integrations\sunbird\native-media\build.ps1 -OutputDirectory .\dist\sunbird\native
     corepack pnpm buildSunbird --native-media-library-url "https://ton-hebergement.example/Midnightcord-Media-x64.dll"
 
-Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises, puis choisis le lecteur Windows dans Backpack. Le choix reste limité à la session du compte actif. La bibliothèque n’utilise que les contrôles multimédias locaux de l’OS. Les paroles et les actions propres aux services restent à porter. [Contrôles multimédias Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)
+Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises, puis choisis le lecteur Windows dans Backpack. Le choix reste limité à la session du compte actif. La bibliothèque s’appuie sur les contrôles multimédias locaux de l’OS. [Contrôles multimédias Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)
+
+Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du client, active **Paroles Spotify via LRCLIB** ou **Paroles TIDAL via LRCLIB**, puis choisis **Paroles** sur le lecteur. Tu peux autoriser une recherche ou les morceaux suivants jusqu’à la fin de la session sur ce lecteur. LRCLIB reçoit le titre, l’artiste, l’album et la durée disponibles. Les paroles synchronisées suivent la lecture, gardent le décalage Classic de −2500 à +2500 ms et s’affichent avant ou après l’artiste. Le réglage et les paroles s’utilisent indépendamment du Cloud. [API LRCLIB](https://lrclib.net/docs)
 
 ### Alertes par mention ou DM
 

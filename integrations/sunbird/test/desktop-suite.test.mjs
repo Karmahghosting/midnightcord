@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -44,6 +44,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         platform: "windows",
         ...(fetch && { fetch }),
         ...(fetchBytes && { fetchBytes }),
+        ...(supportsFetchBytesUserAgent && { supportsFetchBytesUserAgent }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
         ...((native || nativeMedia) && { native: {
@@ -304,8 +305,13 @@ test("the desktop bundle rebuilds the native mutual groups tab from the stored s
 });
 
 test("the desktop bundle restores portable MusicControls choices without querying Windows", async () => {
-    const f = await startFixture("desktop-suite-entry.mjs", { nativeMedia: true });
-    const music = { enabled: true, showSpotifyControls: false, showTidalControls: true, previousButtonRestartsTrack: false };
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        nativeMedia: true, supportsFetchBytesUserAgent: true,
+        fetchBytes() { assert.fail("Restoring a lyric option must not make a lookup"); }
+    });
+    const music = { enabled: true, showSpotifyControls: false, showTidalControls: true, previousButtonRestartsTrack: false,
+        showSpotifyLyrics: true, showTidalLyrics: false, showMusicNoteOnNoLyrics: false, showFailedToasts: true,
+        lyricDelay: -250, lyricsPosition: "above" };
     const data = new TextEncoder().encode(JSON.stringify({ plugins: { MusicControls: music } }));
     assert.equal(f.values.musicControlsEnabled, false);
     await f.commands.get("midnightcord-restaurer").execute("", {

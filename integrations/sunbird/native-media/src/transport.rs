@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use windows::Media::Control::{
@@ -20,6 +20,8 @@ const MAX_SYSTEM_SESSIONS: u32 = 128;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 const MIN_RESTART_TICKS: i64 = 3_000 * TICKS_PER_MILLISECOND;
 const MAX_TIMELINE_TICKS: i64 = 86_400_000 * TICKS_PER_MILLISECOND;
+const UNIX_EPOCH_WINDOWS_TICKS: i64 = 116_444_736_000_000_000;
+const EXTRAPOLATION_END_TOLERANCE: i64 = 15_000 * TICKS_PER_MILLISECOND;
 
 struct Apartment;
 
@@ -127,12 +129,18 @@ impl Timeline {
         })
     }
 
-    fn read(session: &Session) -> Option<Self> {
+    fn read(session: &Session, playback_rate: f64) -> Option<Self> {
         let timeline = session.GetTimelineProperties().ok()?;
+        let position = timeline.Position().ok()?.Duration;
+        let end = timeline.EndTime().ok()?.Duration;
+        let corrected = match (windows_ticks(), timeline.LastUpdatedTime()) {
+            (Some(now), Ok(updated)) => position_at_sample(position, end, updated.UniversalTime, now, playback_rate),
+            _ => position,
+        };
         Self::sample(
             timeline.StartTime().ok()?.Duration,
-            timeline.EndTime().ok()?.Duration,
-            timeline.Position().ok()?.Duration,
+            end,
+            corrected,
             timeline.MinSeekTime().ok()?.Duration,
             timeline.MaxSeekTime().ok()?.Duration,
         )
@@ -145,6 +153,23 @@ impl Timeline {
     fn duration_ms(self) -> u64 {
         (self.duration / TICKS_PER_MILLISECOND) as u64
     }
+}
+
+fn windows_ticks() -> Option<i64> {
+    let ticks = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos() / 100;
+    UNIX_EPOCH_WINDOWS_TICKS.checked_add(i64::try_from(ticks).ok()?)
+}
+
+fn position_at_sample(position: i64, end: i64, updated: i64, now: i64, rate: f64) -> i64 {
+    let Some(elapsed) = now.checked_sub(updated) else { return position };
+    if updated <= 0 || !(0..=MAX_TIMELINE_TICKS).contains(&elapsed) || !(0.125..=8.0).contains(&rate) {
+        return position;
+    }
+    let corrected = position.saturating_add((elapsed as f64 * rate).round() as i64);
+    if corrected > end.saturating_add(EXTRAPOLATION_END_TOLERANCE) {
+        return position;
+    }
+    corrected
 }
 
 fn clean_text(value: windows::core::Result<windows::core::HSTRING>) -> String {
@@ -185,7 +210,17 @@ fn read_snapshot(
     }
     let controls = from_windows(info.Controls())?;
     let can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
-    let mut timeline = Timeline::read(session);
+    let playing = status == Status::Playing;
+    let playback_rate = if playing {
+        info.PlaybackRate()
+            .ok()
+            .and_then(|reference| reference.Value().ok())
+            .filter(|rate| (0.125..=8.0).contains(rate))
+            .unwrap_or(1.0)
+    } else {
+        0.0
+    };
+    let mut timeline = Timeline::read(session, playback_rate);
     if !can_seek {
         if let Some(timeline) = timeline.as_mut() {
             timeline.can_restart = false;
@@ -204,7 +239,8 @@ fn read_snapshot(
             artist,
             album,
             revision,
-            playing: status == Status::Playing,
+            playing,
+            playback_rate,
             position_ms: timeline.map(Timeline::position_ms),
             duration_ms: timeline.map(Timeline::duration_ms),
             play: controls.IsPlayEnabled().unwrap_or(false),
@@ -285,6 +321,18 @@ mod tests {
         assert!(timeline.can_restart);
         assert!(!Timeline::sample(start, end, position, start + 1, end).unwrap().can_restart);
         assert!(Timeline::sample(start, i64::MAX, position, start, end).is_none());
+    }
+
+    #[test]
+    fn advances_a_running_sample_but_preserves_paused_and_invalid_timestamps() {
+        let base = UNIX_EPOCH_WINDOWS_TICKS;
+        let end = 5_000;
+        assert_eq!(position_at_sample(500, end, base, base + 200, 1.5), 800);
+        assert_eq!(position_at_sample(500, end, base, base + 200, 0.0), 500);
+        assert_eq!(position_at_sample(500, end, base + 200, base, 1.0), 500);
+        assert_eq!(position_at_sample(500, end, 0, base, 1.0), 500);
+        assert_eq!(position_at_sample(500, end, base, base + 200, f64::NAN), 500);
+        assert_eq!(position_at_sample(500, end, base, base + 2 * EXTRAPOLATION_END_TOLERANCE, 1.0), 500);
     }
 
     #[test]

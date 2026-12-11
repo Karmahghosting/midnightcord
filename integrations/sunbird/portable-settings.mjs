@@ -116,6 +116,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
     ViewIcons: { format: ["webp", "png", "jpg"], imgSize: ["128", "256", "512", "1024", "2048", "4096"] },
     FavoriteGifSearch: { searchOption: ["url", "path", "hostandpath"] },
+    MusicControls: { lyricsPosition: ["above", "below"] },
     RealtimeTimestamps: { format: ["HH:mm:ss", "HH:mm:ss.SSS", "h:mm:ss A", "h:mm:ss.SSS A"] },
     ShowTimeoutDuration: { displayStyle: ["ssalggnikool", "tooltip"] },
     Abbreviation: { matchMode: ["word", "exact"] },
@@ -258,6 +259,12 @@ export const portableSettingFields = [
     { plugin: "MusicControls", option: "showSpotifyControls", key: "musicControlsSpotify" },
     { plugin: "MusicControls", option: "showTidalControls", key: "musicControlsTidal" },
     { plugin: "MusicControls", option: "previousButtonRestartsTrack", key: "musicControlsRestartPrevious" },
+    { plugin: "MusicControls", option: "showSpotifyLyrics", key: "musicControlsSpotifyLyrics" },
+    { plugin: "MusicControls", option: "showTidalLyrics", key: "musicControlsTidalLyrics" },
+    { plugin: "MusicControls", option: "showMusicNoteOnNoLyrics", key: "musicControlsLyricsNote" },
+    { plugin: "MusicControls", option: "showFailedToasts", key: "musicControlsLyricsErrors" },
+    { plugin: "MusicControls", option: "lyricDelay", key: "musicControlsLyricsDelay", validateNumber: isMusicLyricDelay },
+    { plugin: "MusicControls", option: "lyricsPosition", key: "musicControlsLyricsPosition", choices: portableChoices.MusicControls.lyricsPosition },
     { plugin: "AutoZipper", option: "extensions", key: "autoZipperExtensions",
         validateText: value => parseAutoZipperExtensions(value) !== undefined },
     { plugin: "FavoriteGifSearch", option: "searchOption", key: "favoriteGifSearchOption", choices: portableChoices.FavoriteGifSearch.searchOption },
@@ -275,6 +282,11 @@ export const portableSettingFields = [
     { plugin: "MessageLinkTooltip", option: "onReply", key: "messageLinkTooltipOnReply" },
     { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" }
 ];
+
+/** @param {unknown} value @returns {value is number} */
+export function isMusicLyricDelay(value) {
+    return typeof value === "number" && Number.isInteger(value) && value >= -2500 && value <= 2500 && value % 250 === 0;
+}
 
 /**
  * @param {PortableSettingField} field

@@ -36,6 +36,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     const host = {
         ...pluginHost,
         native: phoenix.native,
+        supportsFetchBytesUserAgent: phoenix.supportsFetchBytesUserAgent === true,
         discord: phoenix.discord,
         gateway: phoenix.gateway,
         stores: phoenix.stores,
@@ -59,7 +60,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
-        [registerMusicControls(host, mediaLibrary, preferences.MusicControls), "musicControlsEnabled"],
+        [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { isSnowflake } from "./portable-settings.mjs";
+import { createMusicLyrics } from "./music-lyrics.mts";
+import { isMusicLyricDelay, isSnowflake } from "./portable-settings.mjs";
 
 type Action = "play" | "pause" | "previous" | "previousOrRestart" | "next";
 type Request =
@@ -17,6 +18,8 @@ type Snapshot = {
     album: string;
     revision: string;
     playing: boolean;
+    playbackRate: number;
+    sampledAt: number;
     positionMs: number | null;
     durationMs: number | null;
     play: boolean;
@@ -38,20 +41,40 @@ type Native = {
     load(url: string, sha256: string): Promise<number>;
     call(library: number, name: string, argument: string): string | undefined;
 };
-type Change = { type: "switch"; default: boolean; title: string; onChange?(): void; };
-type Setting = "musicControlsEnabled" | "musicControlsSpotify" | "musicControlsTidal" | "musicControlsRestartPrevious";
+type Switch = { type: "switch"; default: boolean; title: string; onChange?(): void; };
+type NumericalSetting = { type: "number"; default: number; title: string; onChange?(): void; };
+type Position = "above" | "below";
+type PositionSetting = { type: "select"; default: Position; title: string; options: { value: Position; label: string; }[]; onChange?(): void; };
+type Settings = {
+    musicControlsEnabled: boolean;
+    musicControlsSpotify: boolean;
+    musicControlsTidal: boolean;
+    musicControlsRestartPrevious: boolean;
+    musicControlsSpotifyLyrics?: boolean;
+    musicControlsTidalLyrics?: boolean;
+    musicControlsLyricsNote?: boolean;
+    musicControlsLyricsErrors?: boolean;
+    musicControlsLyricsDelay?: number;
+    musicControlsLyricsPosition?: Position;
+};
 type Session = { source: string; account: string; };
 interface Host {
     platform?: string;
     native?: Partial<Native>;
     sleep?(milliseconds: number): Promise<void>;
-    settings: { define(schema: Record<Setting, Change>): Readonly<Record<Setting, boolean>>; };
+    supportsFetchBytesUserAgent?: boolean;
+    fetchBytes?(url: string, options: { maxBytes: number; userAgent: string; }): Promise<{ status: number; body: Uint8Array; }>;
+    settings: { define(schema: Partial<Record<keyof Settings, Switch | NumericalSetting | PositionSetting>>): Readonly<Settings>; };
     onAccountSwitch?(handler: (accountId: string) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
         currentPlace?(): { currentUserId: string | null; };
         choose?(options: { title: string; options: string[]; }): Promise<number>;
         addUserPanel?(panel: Panel): PanelHandle;
+        openRevocablePage?(page: {
+            title: string; sections: ({ type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; })[];
+        }): { revoke(): void; };
+        showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(text: string): void;
     };
 }
@@ -90,9 +113,10 @@ function readSnapshot(value: unknown, source: string): Snapshot | undefined {
         if (typeof positionMs !== "number" || typeof durationMs !== "number" || !Number.isInteger(positionMs)
             || !Number.isInteger(durationMs) || positionMs < 0 || durationMs < positionMs || durationMs > maxMediaDuration) return;
     }
+    const rate = typeof data.playbackRate === "number" && data.playbackRate >= 0.125 && data.playbackRate <= 8 ? data.playbackRate : 1;
     return {
         source, title: data.title, artist: data.artist, album: data.album, revision: data.revision,
-        playing, play, pause, previous, restart, next, positionMs, durationMs
+        playing, playbackRate: playing ? rate : 0, sampledAt: Date.now(), play, pause, previous, restart, next, positionMs, durationMs
     };
 }
 
@@ -167,7 +191,9 @@ function createMediaTransport(native: Native, library: Library, sleep: (ms: numb
 
 export function registerMusicControls(host: Host, library: Library | null | undefined, defaults: {
     enabled?: boolean; showSpotifyControls?: boolean; showTidalControls?: boolean; previousButtonRestartsTrack?: boolean;
-} = {}) {
+    showSpotifyLyrics?: boolean; showTidalLyrics?: boolean; showMusicNoteOnNoLyrics?: boolean; showFailedToasts?: boolean;
+    lyricDelay?: number; lyricsPosition?: Position;
+} = {}, version?: string) {
     const { ui, native } = host;
     if (host.platform !== "windows" || !library || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-media-x64\.dll(?![\s\S])/i.test(library.url)
         || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
@@ -186,6 +212,10 @@ export function registerMusicControls(host: Host, library: Library | null | unde
     let snapshot: Snapshot | undefined;
     let choosing = false;
     let pending = false;
+    const lyricHost = host.supportsFetchBytesUserAgent === true && typeof host.fetchBytes === "function"
+        && typeof ui.openRevocablePage === "function" && typeof ui.showSheet === "function"
+        ? { fetchBytes: host.fetchBytes.bind(host), open: ui.openRevocablePage.bind(ui), ask: ui.showSheet.bind(ui), sleep, notice }
+        : undefined;
     const settings = host.settings.define({
         musicControlsEnabled: { type: "switch", default: defaults.enabled === true, title, onChange: invalidate },
         musicControlsSpotify: { type: "switch", default: defaults.showSpotifyControls === true, title: "Afficher les contrôles Spotify", onChange: invalidate },
@@ -193,13 +223,37 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         musicControlsRestartPrevious: {
             type: "switch", default: defaults.previousButtonRestartsTrack !== false,
             title: "Redémarrer le morceau avec Précédent après trois secondes"
-        }
+        },
+        ...(lyricHost && {
+            musicControlsSpotifyLyrics: { type: "switch", default: defaults.showSpotifyLyrics === true, title: "Paroles Spotify via LRCLIB", onChange: resetLyrics },
+            musicControlsTidalLyrics: { type: "switch", default: defaults.showTidalLyrics === true, title: "Paroles TIDAL via LRCLIB", onChange: resetLyrics },
+            musicControlsLyricsNote: { type: "switch", default: defaults.showMusicNoteOnNoLyrics !== false, title: "Afficher une note musicale sans paroles" },
+            musicControlsLyricsErrors: { type: "switch", default: defaults.showFailedToasts !== false, title: "Afficher les erreurs de recherche de paroles" },
+            musicControlsLyricsDelay: {
+                type: "number", default: isMusicLyricDelay(defaults.lyricDelay) ? defaults.lyricDelay : 0,
+                title: "Décalage des paroles en ms, de -2500 à 2500 par pas de 250"
+            },
+            musicControlsLyricsPosition: {
+                type: "select", default: defaults.lyricsPosition === "above" ? "above" : "below", title: "Position des paroles",
+                options: [{ value: "above", label: "Avant l’artiste" }, { value: "below", label: "Après l’artiste" }]
+            }
+        })
     });
+    const lyrics = lyricHost && createMusicLyrics(lyricHost, () => {
+        const app = selection && service(selection.source);
+        return {
+            enabled: app === "Spotify" ? settings.musicControlsSpotifyLyrics === true : app === "TIDAL" && settings.musicControlsTidalLyrics === true,
+            delay: isMusicLyricDelay(settings.musicControlsLyricsDelay) ? settings.musicControlsLyricsDelay : 0,
+            showNote: settings.musicControlsLyricsNote === true,
+            showErrors: settings.musicControlsLyricsErrors === true
+        };
+    }, redraw, version);
 
     function removePanel() {
         const previous = panel;
         panel = undefined;
         snapshot = undefined;
+        lyrics?.reset();
         try { previous?.(); } catch { }
     }
 
@@ -224,6 +278,26 @@ export function registerMusicControls(host: Host, library: Library | null | unde
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
 
+    function redraw() {
+        if (selection && snapshot && current(selection)) {
+            try { draw(selection, snapshot); } catch { removePanel(); }
+        }
+    }
+
+    function resetLyrics() {
+        lyrics?.reset();
+        if (selection && snapshot && current(selection)) updateLyrics(selection, snapshot);
+        redraw();
+    }
+
+    function updateLyrics(selected: Session, viewed: Snapshot) {
+        lyrics?.update({
+            session: selected, source: viewed.source, title: viewed.title, artist: viewed.artist, album: viewed.album,
+            durationMs: viewed.durationMs, positionMs: viewed.positionMs, playbackRate: viewed.playbackRate, sampledAt: viewed.sampledAt,
+            current: () => current(selected)
+        });
+    }
+
     async function control(selected: Session, viewed: Snapshot, action: Action) {
         if (!current(selected) || snapshot !== viewed || pending) return;
         pending = true;
@@ -247,14 +321,19 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         if (viewed.playing && viewed.pause) controls.push(button("Pause", "pause"));
         if (!viewed.playing && viewed.play) controls.push(button("Lire", "play"));
         if (viewed.next) controls.push(button("Suivant", "next"));
-        const subtitle = [viewed.artist, viewed.album].filter(Boolean).join(" · ") || service(selected.source);
+        const action = lyrics?.button();
+        if (action) controls.push(action);
+        const description = [viewed.artist, viewed.album].filter(Boolean).join(" · ") || service(selected.source);
+        const lyric = lyrics?.line();
+        const subtitle = lyric
+            ? (settings.musicControlsLyricsPosition === "above" ? [lyric, description] : [description, lyric]).join("\n")
+            : description;
         const design: Panel = { title: viewed.title || service(selected.source), subtitle, buttons: controls };
         if (viewed.durationMs && viewed.positionMs !== null) {
             design.progress = { value: viewed.positionMs / viewed.durationMs, start: formatTime(viewed.positionMs), end: formatTime(viewed.durationMs) };
         }
         if (panel) panel.update(design);
         else panel = addPanel(design);
-        snapshot = viewed;
     }
 
     async function refresh(selected: Session) {
@@ -265,6 +344,8 @@ export function registerMusicControls(host: Host, library: Library | null | unde
             if (!current(selected)) return false;
             const viewed = readSnapshot(result, selected.source);
             if (!viewed) { removePanel(); return false; }
+            snapshot = viewed;
+            updateLyrics(selected, viewed);
             draw(selected, viewed);
             return true;
         } catch {
@@ -320,6 +401,7 @@ export function registerMusicControls(host: Host, library: Library | null | unde
             if (!foreground()) return [];
             const buttons = [{ label: "Choisir un lecteur Windows", onPress() { void start(); } }];
             if (selection && current(selection)) buttons.push({ label: "Masquer les contrôles de lecture", onPress: invalidate });
+            if (lyrics?.hasConsent()) buttons.push({ label: "Arrêter les recherches de paroles", onPress: resetLyrics });
             return buttons;
         }
     };

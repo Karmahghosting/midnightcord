@@ -52,6 +52,7 @@ struct Snapshot {
     album: String,
     revision: String,
     playing: bool,
+    playback_rate: f64,
     position_ms: Option<u64>,
     duration_ms: Option<u64>,
     play: bool,
