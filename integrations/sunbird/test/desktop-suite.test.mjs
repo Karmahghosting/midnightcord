@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion, requestSidecarRead } = {}) {
+async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion, requestSidecarRead, spotify } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -40,6 +40,7 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
         platform: "windows",
         ...(fetchBytes && { fetchBytes }),
         ...(storage && { storage }),
+        ...(spotify && { spotify }),
         ...(native && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
@@ -211,6 +212,24 @@ test("the built desktop bundle passes the optional bounded attachment reader to 
     assert.deepEqual(f.clipboard, []);
     f.privatePages[0].sections[1].buttons[0].onPress();
     assert.deepEqual(f.clipboard, [file]);
+});
+
+test("the built desktop bundle registers and releases the optional Spotify voice setting", async () => {
+    let acquired = 0, released = 0;
+    const spotify = { keepPlayingInVoice() {
+        assert.equal(this, spotify);
+        acquired++;
+        return () => { released++; };
+    } };
+    const f = await startFixture("desktop-suite-entry.mjs", { spotify });
+    const spec = f.descriptor.spotifyVoicePlaybackEnabled;
+    assert.equal(spec.default, false);
+    assert.equal(acquired, 0);
+    spec.onChange(true);
+    spec.onChange(true);
+    assert.equal(acquired, 1);
+    spec.onChange(false);
+    assert.equal(released, 1);
 });
 
 test("the built desktop bundle announces the installed package version after an update", async () => {

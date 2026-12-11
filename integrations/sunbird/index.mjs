@@ -64,7 +64,7 @@ import { registerShowBadgesInChat } from "./show-badges-in-chat.mts";
 import { registerShowMeYourName } from "./show-me-your-name.mts";
 import { registerShowTimeoutDuration } from "./show-timeout-duration.mts";
 import { registerSignature } from "./signature.mts";
-import { registerSpotifyIdleActivity } from "./spotify-idle-activity.mts";
+import { registerSpotifyIdleActivity, registerSpotifyVoicePlayback } from "./spotify-idle-activity.mts";
 import { registerStealthMode } from "./stealth-mode.mts";
 import { registerVoiceDownload } from "./voice-download.mts";
 import { registerTextReplace } from "./text-replace.mts";
@@ -212,6 +212,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(themeLibrary, "themeLibraryEnabled");
     const spotifyIdleActivity = registerSpotifyIdleActivity(pluginHost, preferences.SpotifyCrack);
     addModule(spotifyIdleActivity, "spotifyActivityWhenIdleEnabled");
+    const spotifyVoicePlayback = registerSpotifyVoicePlayback(pluginHost, preferences.SpotifyCrack);
+    addModule(spotifyVoicePlayback, "spotifyVoicePlaybackEnabled");
     const toneIndicators = registerToneIndicators(pluginHost, preferences.ToneIndicators);
     addModule(toneIndicators, "toneIndicatorsEnabled");
     const viewIcons = registerViewIcons(pluginHost, preferences.ViewIcons);
@@ -325,6 +327,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     showBadgesInChat?.refresh();
     showTimeoutDuration?.refresh();
     spotifyIdleActivity?.refresh();
+    spotifyVoicePlayback?.refresh();
     avatarViewer?.refresh();
     messageColors?.refresh();
     imageLink?.refresh();

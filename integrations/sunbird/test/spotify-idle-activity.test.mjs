@@ -6,23 +6,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { registerSpotifyIdleActivity } from "../spotify-idle-activity.mts";
+import { registerSpotifyIdleActivity, registerSpotifyVoicePlayback } from "../spotify-idle-activity.mts";
 
-function fixture(preferences) {
-    const key = "spotifyActivityWhenIdleEnabled";
+function fixture(preferences, voice = false) {
+    const key = voice ? "spotifyVoicePlaybackEnabled" : "spotifyActivityWhenIdleEnabled";
+    const register = voice ? registerSpotifyVoicePlayback : registerSpotifyIdleActivity;
     const settings = { [key]: false };
     const calls = [];
     let option;
     let unload;
     const spotify = {
         keepActivityWhenIdle() {
+            assert.equal(voice, false);
             assert.equal(this, spotify);
             calls.push("keep");
             return () => { calls.push("release"); };
         },
-        keepPlayingInVoice() { assert.fail("This adapter only controls presence"); }
+        keepPlayingInVoice() {
+            assert.equal(voice, true);
+            assert.equal(this, spotify);
+            calls.push("keep voice playback");
+            return () => { calls.push("release voice playback"); };
+        }
     };
-    const module = registerSpotifyIdleActivity({
+    const module = register({
         spotify,
         settings: {
             define(schema) {
@@ -79,4 +86,41 @@ test("applies live changes only once, refreshes imported values, and releases on
     tool.set(true);
     tool.module.refresh();
     assert.deepEqual(tool.calls, ["keep", "release", "keep", "release"]);
+});
+
+test("voice playback uses its independent optional capability and requires unloading support", () => {
+    const define = () => assert.fail("Unsupported hosts must not register the setting");
+    const host = { settings: { define } };
+    assert.equal(registerSpotifyVoicePlayback(host), undefined);
+    assert.equal(registerSpotifyVoicePlayback({ ...host, spotify: { keepPlayingInVoice() { assert.fail(); } } }), undefined);
+    assert.equal(registerSpotifyVoicePlayback({ ...host, spotify: { keepActivityWhenIdle() { assert.fail(); } }, onUnload() { } }), undefined);
+});
+
+test("voice playback starts disabled unless an active Classic configuration explicitly enables it", () => {
+    assert.equal(fixture(undefined, true).option.default, false);
+    assert.deepEqual(fixture({ enabled: true }, true).calls, []);
+    assert.deepEqual(fixture({ enabled: false, noSpotifyAutoPause: true }, true).calls, []);
+    assert.deepEqual(fixture({ enabled: true, noSpotifyAutoPause: false }, true).calls, []);
+    const imported = fixture({ enabled: true, noSpotifyAutoPause: true }, true);
+    assert.equal(imported.option.default, true);
+    assert.equal(imported.option.type, "switch");
+    assert.deepEqual(imported.calls, ["keep voice playback"]);
+});
+
+test("voice playback leaves presence alone and releases only its own hold on disable and unload", () => {
+    const tool = fixture(undefined, true);
+    assert.equal(tool.module.title, "Lecture Spotify en vocal");
+    tool.set(true);
+    tool.set(true);
+    tool.module.refresh();
+    tool.set(false);
+    tool.set(false);
+    tool.set(true, false);
+    assert.deepEqual(tool.calls, ["keep voice playback", "release voice playback"]);
+    tool.module.refresh();
+    tool.unload();
+    tool.unload();
+    tool.set(true);
+    tool.module.refresh();
+    assert.deepEqual(tool.calls, ["keep voice playback", "release voice playback", "keep voice playback", "release voice playback"]);
 });

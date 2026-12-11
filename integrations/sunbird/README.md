@@ -66,7 +66,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **MoreUserTags** affiche un libellé personnalisé pour les messages envoyés par webhook, avec un réglage pour les annonces suivies.
 - **ShowTimeoutDuration** affiche la fin du timeout fournie avec le message, dans son en-tête ou dans son menu.
 - **DeArrow** compare le titre YouTube original au titre communautaire depuis le menu d’un message. DeArrow reçoit uniquement l’identifiant sélectionné.
-- **SpotifyCrack** conserve l’activité Spotify pendant l’inactivité si l’option est activée. La visibilité configurée dans Discord continue à s’appliquer.
+- **SpotifyCrack** propose deux réglages indépendants selon les capacités Sunbird. Tu peux conserver l’activité Spotify pendant l’inactivité si elle est visible dans Discord, ou poursuivre la lecture quand tu parles pendant un appel vocal.
 - **Abbreviation** développe les abréviations à l’envoi, par mot ou pour le message entier. Saisis la liste dans les réglages natifs avec les champs JSON « abbrev » et « phrase ».
 - **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
 
