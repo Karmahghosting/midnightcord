@@ -215,7 +215,7 @@ export function registerMessageInspection(host: Host, preferences: Preferences =
     }
 
     return [
-        { title: "Liens de stickers", description: "Copie ou ouvre le lien d’un sticker depuis le menu de son message." },
-        { title: "Données des messages", description: "Affiche les métadonnées et le texte du message sélectionné." }
+        { title: "Liens de stickers", description: "Copie ou ouvre le lien d’un sticker depuis le menu de son message.", enabledSetting: "copyStickerLinksEnabled" },
+        { title: "Données des messages", description: "Affiche les métadonnées et le texte du message sélectionné.", enabledSetting: "viewRawEnabled" }
     ];
 }

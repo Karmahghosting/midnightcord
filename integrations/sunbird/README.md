@@ -1,6 +1,6 @@
 # Midnightcord pour Sunbird
 
-Ce build compile un plugin pour l’API native de Sunbird v0.8.1. Backpack ouvre la liste des modules Midnightcord depuis le composeur. Les outils déjà portés incluent le convertisseur d’unités, la copie du lien canonique et la liste Teams GIF après association d’une session.
+Ce build compile un plugin pour l’API native de Sunbird v0.8.1. Backpack ouvre les outils Midnightcord depuis le composeur. **Modules de Midnightcord** présente les modules du bundle, avec des filtres Tous, Activés et Désactivés et un tri par nom, par état ou dans l’ordre du Backpack. Les modules distribués à part se gèrent dans la liste des plugins de Sunbird.
 
 ## Modules en test
 

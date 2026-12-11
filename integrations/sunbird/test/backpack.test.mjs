@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { registerBackpack } from "../backpack.mjs";
+import { startMidnightcord } from "../index.mjs";
 import { registerUnitConverter } from "../unit-converter.mjs";
 
 function createHost() {
@@ -65,6 +66,115 @@ test("the composer button opens a native Backpack page and only runs explicit to
     assert.equal(values.unitConverterUnits, "metric");
     remove();
     assert.equal(calls.composer.length, 0);
+});
+
+function press(page, label) {
+    const buttons = page.sections.flatMap(section => section.buttons ?? []);
+    const button = buttons.find(item => item.label === label);
+    assert.ok(button, "Missing Backpack button: " + label);
+    return button.onPress();
+}
+
+function moduleNames(page) {
+    return page.sections.filter(({ type, title }) => type === "text" && title).map(({ title }) => title);
+}
+
+test("the native catalog sorts modules, refreshes live filters, and invalidates actions on an account change", () => {
+    const { host, calls } = createHost();
+    const switched = [];
+    const closing = [];
+    host.onAccountSwitch = callback => switched.push(callback);
+    host.ui.openPage = page => {
+        calls.pages.push(page);
+        return { close() { closing.push(page); } };
+    };
+    let reopen;
+    let toolsUsed = 0;
+    const modules = [
+        { title: "ZIP", description: "ZIP", observeAccount(_context, refresh) { reopen = refresh; } },
+        { title: "Copier", description: "Copier", buttons: [{ label: "Copier un message", onPress: () => { toolsUsed++; } }] },
+        { title: "Cloud", description: "Cloud" }
+    ];
+    const states = new Map([[modules[0], true], [modules[1], false]]);
+    registerBackpack(host, modules, undefined, module => states.get(module));
+    const show = () => calls.composer[0].onPress({ currentUserId: "123456789012345678" });
+    const current = () => calls.pages.at(-1);
+    show();
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier", "Cloud"]);
+    press(current(), "Modules de Midnightcord");
+    assert.deepEqual(moduleNames(current()), ["Cloud", "Copier", "ZIP"]);
+    assert.equal(current().sections.find(({ title }) => title === "Cloud").text, "Cloud");
+    assert.match(current().sections.find(({ title }) => title === "ZIP").text, /Activé$/);
+
+    press(current(), "Trier");
+    assert.equal(current().title, "Trier les modules");
+    press(current(), "Nom Z–A");
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier", "Cloud"]);
+    press(current(), "Désactivés");
+    assert.deepEqual(moduleNames(current()), ["Copier"]);
+    const outdated = current();
+    states.set(modules[1], true);
+    reopen();
+    assert.deepEqual(moduleNames(current()), []);
+    assert.match(current().sections.at(-1).text, /Aucun module/);
+    press(outdated, "Copier un message");
+    assert.equal(toolsUsed, 0);
+
+    press(current(), "Activés");
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier"]);
+    press(current(), "Trier");
+    const oldSort = current();
+    for (const callback of switched) callback("223456789012345678");
+    assert.equal(closing.at(-1), oldSort);
+    const pageCount = calls.pages.length;
+    press(oldSort, "Activés d’abord");
+    assert.equal(calls.pages.length, pageCount);
+
+    show();
+    assert.equal(current().title, "Midnightcord Backpack");
+    press(current(), "Modules de Midnightcord");
+    press(current(), "Trier");
+    press(current(), "Activés d’abord");
+    assert.deepEqual(moduleNames(current()), ["Copier", "ZIP", "Cloud"]);
+    press(current(), "Retour au Backpack");
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier", "Cloud"]);
+    assert.equal(calls.sheets.length, 0);
+});
+
+test("the running bundle binds catalog entries to each native setting, including compound registrations", () => {
+    const { host, calls, values } = createHost();
+    host.settings.define = schema => {
+        for (const [key, spec] of Object.entries(schema)) values[key] = spec.default;
+        return values;
+    };
+    host.ui.copy = () => {};
+    host.ui.addMenuAction = () => {};
+    host.ui.addProfileSection = () => {};
+    host.messages = { onSend() {} };
+    startMidnightcord(host, {
+        UnitConverter: { enabled: true, myUnits: "metric" },
+        CopyUserURLs: { enabled: true },
+        ViewRaw: { enabled: true },
+        TalkInReverse: { enabled: true }
+    });
+    const current = () => calls.pages.at(-1);
+    const show = () => calls.composer.find(button => button.label === "Backpack").onPress();
+    show();
+    const rootModules = moduleNames(current());
+    press(current(), "Modules de Midnightcord");
+    assert.deepEqual(new Set(moduleNames(current())), new Set(rootModules));
+    press(current(), "Activés");
+    for (const name of ["Convertisseur d’unités", "Liens de profils", "Données des messages", "TalkInReverse"]) {
+        assert.ok(moduleNames(current()).includes(name), "Expected live state for " + name);
+    }
+    assert.ok(!moduleNames(current()).includes("Mentions"));
+    values.copyUserUrlsEnabled = false;
+    values.copyUserMentionEnabled = true;
+    press(current(), "Désactivés");
+    assert.ok(moduleNames(current()).includes("Liens de profils"));
+    assert.ok(!moduleNames(current()).includes("Mentions"));
+    press(current(), "Activés");
+    assert.ok(moduleNames(current()).includes("Mentions"));
 });
 
 test("conversion awaits an enabled action on a cached message and reads the current setting", async () => {

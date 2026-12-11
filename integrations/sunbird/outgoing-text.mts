@@ -198,11 +198,13 @@ export function registerOutgoingTextTools(host: Host, preferences: Preferences =
         modules: [
             {
                 title: "Unindent",
-                description: "Retire l’indentation commune des blocs de code lorsque tu envoies un message."
+                description: "Retire l’indentation commune des blocs de code lorsque tu envoies un message.",
+                enabledSetting: "unindentEnabled"
             },
             {
                 title: "TalkInReverse",
-                description: "Inverse le texte à l’envoi à l’aide du bouton de la zone de message. Le mode se désactive au redémarrage."
+                description: "Inverse le texte à l’envoi à l’aide du bouton de la zone de message. Le mode se désactive au redémarrage.",
+                enabledSetting: "talkInReverseEnabled"
             }
         ],
         refresh() {

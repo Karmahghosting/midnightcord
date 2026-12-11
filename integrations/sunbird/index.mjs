@@ -124,103 +124,113 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     const compactMode = registerCompactMode(pluginHost);
     if (compactMode) pluginHost.ui = compactMode.ui;
 
-    const modules = [
-        registerUnitConverter(pluginHost, preferences.UnitConverter),
-        registerNormalizeMessageLinks(pluginHost, preferences.NormalizeMessageLinks),
-        registerCopyEmojiMarkdown(pluginHost, preferences.CopyEmojiMarkdown),
-        registerImageFilename(pluginHost, preferences.ImageFilename),
-        ...registerUserContextTools(pluginHost, preferences),
-        ...registerMessageInspection(pluginHost, preferences)
-    ];
-    if (compactMode) modules.push(compactMode.module);
-    if (hideChatButtons) modules.push(hideChatButtons.module);
+    const modules = [];
+    const moduleStates = new Map();
+    function addModule(module, setting = module?.enabledSetting, enabledValue = true) {
+        if (!module) return;
+        modules.push(module);
+        if (typeof setting !== "string" || !Object.hasOwn(definitions, setting)) return;
+        moduleStates.set(module, () => {
+            const value = storedSettings?.[setting];
+            return typeof value === typeof enabledValue ? value === enabledValue : undefined;
+        });
+    }
+
+    addModule(registerUnitConverter(pluginHost, preferences.UnitConverter), "unitConverterEnabled");
+    addModule(registerNormalizeMessageLinks(pluginHost, preferences.NormalizeMessageLinks), "normalizeMessageLinksEnabled");
+    addModule(registerCopyEmojiMarkdown(pluginHost, preferences.CopyEmojiMarkdown), "copyEmojiMarkdownEnabled");
+    addModule(registerImageFilename(pluginHost, preferences.ImageFilename), "imageFilenameEnabled");
+    for (const module of registerUserContextTools(pluginHost, preferences)) addModule(module);
+    for (const module of registerMessageInspection(pluginHost, preferences)) addModule(module);
+    addModule(compactMode?.module, "compactModeLayout", "compact");
+    addModule(hideChatButtons?.module, "hideChatButtonsEnabled");
     if (stealthMode) {
-        modules.push(stealthMode.module);
+        addModule(stealthMode.module, "stealthModeVisibility", "hidden");
         stealthMode.onVisibilityChange(hidden => {
             if (hidden) compactMode?.invalidateContext();
         });
     }
     const latency = registerMessageLatency(pluginHost, preferences.MessageLatency);
-    if (latency) modules.push(latency);
+    addModule(latency, "messageLatencyEnabled");
     const replyTimestamp = registerReplyTimestamp(pluginHost, preferences.ReplyTimestamp);
-    if (replyTimestamp) modules.push(replyTimestamp);
+    addModule(replyTimestamp, "replyTimestampEnabled");
     const realtimeTimestamps = registerRealtimeTimestamps(pluginHost, preferences.RealtimeTimestamps);
-    if (realtimeTimestamps) modules.push(realtimeTimestamps);
+    addModule(realtimeTimestamps, "realtimeTimestampsEnabled");
     const customTimestamps = registerCustomTimestamps(pluginHost, preferences.CustomTimestamps);
-    if (customTimestamps) modules.push(customTimestamps);
+    addModule(customTimestamps, "customTimestampsEnabled");
     const showBadgesInChat = registerShowBadgesInChat(pluginHost, preferences.ShowBadgesInChat);
-    if (showBadgesInChat) modules.push(showBadgesInChat);
+    addModule(showBadgesInChat, "showBadgesInChatEnabled");
     const showMeYourName = registerShowMeYourName(pluginHost, preferences.ShowMeYourName);
-    if (showMeYourName) modules.push(showMeYourName);
+    addModule(showMeYourName, "showMeYourNameEnabled");
     const showTimeoutDuration = registerShowTimeoutDuration(pluginHost, preferences.ShowTimeoutDuration);
-    if (showTimeoutDuration) modules.push(showTimeoutDuration);
+    addModule(showTimeoutDuration, "showTimeoutDurationEnabled");
     const dearrow = registerDearrow(pluginHost, preferences.Dearrow);
-    if (dearrow) modules.push(dearrow);
+    addModule(dearrow, "dearrowEnabled");
     const messageColors = registerMessageColors(pluginHost, preferences.MessageColors);
-    if (messageColors) modules.push(messageColors);
+    addModule(messageColors, "messageColorsEnabled");
     const markdownTables = registerMarkdownTables(pluginHost, preferences.MarkdownTables);
-    if (markdownTables) modules.push(markdownTables);
+    addModule(markdownTables, "markdownTablesEnabled");
     const shikiCodeblocks = registerShikiCodeblocks(pluginHost, preferences.ShikiCodeblocks);
-    if (shikiCodeblocks) modules.push(shikiCodeblocks);
+    addModule(shikiCodeblocks, "shikiCodeblocksEnabled");
     const messageLinkTooltip = registerMessageLinkTooltip(pluginHost, preferences.MessageLinkTooltip);
-    if (messageLinkTooltip) modules.push(messageLinkTooltip);
+    addModule(messageLinkTooltip, "messageLinkTooltipEnabled");
     const zipPreview = registerZipPreview(pluginHost, preferences.ZipPreview);
-    if (zipPreview) modules.push(zipPreview);
+    addModule(zipPreview, "zipPreviewEnabled");
     const copyFileContents = registerCopyFileContents(pluginHost, preferences.CopyFileContents);
-    if (copyFileContents) modules.push(copyFileContents);
+    addModule(copyFileContents, "copyFileContentsEnabled");
     const voiceDownload = registerVoiceDownload(pluginHost, preferences.VoiceDownload);
-    if (voiceDownload) modules.push(voiceDownload);
+    addModule(voiceDownload, "voiceDownloadEnabled");
     const richMagnetLinks = registerRichMagnetLinks(pluginHost, preferences.RichMagnetLinks);
-    if (richMagnetLinks) modules.push(richMagnetLinks);
+    addModule(richMagnetLinks, "richMagnetLinksEnabled");
     const reverseImageSearch = registerReverseImageSearch(pluginHost, preferences.ReverseImageSearch);
-    if (reverseImageSearch) modules.push(reverseImageSearch);
+    addModule(reverseImageSearch, "reverseImageSearchEnabled");
     const revealAllSpoilers = registerRevealAllSpoilers(pluginHost, preferences.RevealAllSpoilers);
-    if (revealAllSpoilers) modules.push(revealAllSpoilers);
+    addModule(revealAllSpoilers, "revealAllSpoilersEnabled");
     const moreUserTags = registerMoreUserTags(pluginHost, preferences.MoreUserTags);
-    if (moreUserTags) modules.push(moreUserTags);
+    addModule(moreUserTags, "moreUserTagsEnabled");
     const pinIcon = registerPinIcon(pluginHost, preferences.PinIcon);
-    if (pinIcon) modules.push(pinIcon);
+    addModule(pinIcon, "pinIconEnabled");
     const quickCss = registerQuickCss(pluginHost);
-    if (quickCss) modules.push(quickCss);
+    addModule(quickCss);
     let readCloudThemeSelection;
     const themeLibrary = registerThemeLibrary(pluginHost, preferences.ThemeLibrary, () => readCloudThemeSelection?.());
-    if (themeLibrary) modules.push(themeLibrary);
+    addModule(themeLibrary, "themeLibraryEnabled");
     const spotifyIdleActivity = registerSpotifyIdleActivity(pluginHost, preferences.SpotifyCrack);
-    if (spotifyIdleActivity) modules.push(spotifyIdleActivity);
+    addModule(spotifyIdleActivity, "spotifyActivityWhenIdleEnabled");
     const toneIndicators = registerToneIndicators(pluginHost, preferences.ToneIndicators);
-    if (toneIndicators) modules.push(toneIndicators);
+    addModule(toneIndicators, "toneIndicatorsEnabled");
     const viewIcons = registerViewIcons(pluginHost, preferences.ViewIcons);
-    if (viewIcons) modules.push(viewIcons);
+    addModule(viewIcons, "viewIconsEnabled");
     const imageLink = registerImageLink(pluginHost, preferences.ImageLink);
-    if (imageLink) modules.push(imageLink);
+    addModule(imageLink, "imageLinkEnabled");
     const uncompressedImages = registerUncompressedImages(pluginHost, preferences.UncompressedImages);
-    if (uncompressedImages) modules.push(uncompressedImages);
+    addModule(uncompressedImages, "uncompressedImagesEnabled");
     const betterGifAltText = registerBetterGifAltText(pluginHost, preferences.BetterGifAltText);
-    if (betterGifAltText) modules.push(betterGifAltText);
+    addModule(betterGifAltText, "betterGifAltTextEnabled");
     const avatarViewer = registerAvatarViewer(pluginHost, preferences.ViewIcons);
-    if (avatarViewer) modules.push(avatarViewer);
+    addModule(avatarViewer, "viewIconsNativeViewerEnabled");
     const moreCommands = registerMoreCommands(pluginHost, preferences.MoreCommands);
-    if (moreCommands) modules.push(moreCommands);
+    addModule(moreCommands, "moreCommandsEnabled");
     const calculator = registerCommandPaletteCalculator(pluginHost, preferences.CommandPalette);
-    if (calculator) modules.push(calculator);
+    addModule(calculator, "commandPaletteCalculatorEnabled");
     const googleThat = registerGoogleThat(pluginHost, preferences.GoogleThat);
-    if (googleThat) modules.push(googleThat);
+    addModule(googleThat, "googleThatEnabled");
     const localOcr = registerLocalOcr(pluginHost, preferences.LocalOCR);
-    if (localOcr) modules.push(localOcr);
+    addModule(localOcr, "localOcrEnabled");
     const noPendingCount = registerNoPendingCount(pluginHost, preferences.NoPendingCount);
-    if (noPendingCount) modules.push(noPendingCount);
+    addModule(noPendingCount, "noPendingCountEnabled");
     const disableCallIdle = registerDisableCallIdle(pluginHost, preferences.DisableCallIdle);
-    if (disableCallIdle) modules.push(disableCallIdle);
+    addModule(disableCallIdle, "disableCallIdleEnabled");
     const declutter = registerDeclutter(pluginHost, preferences.Declutter);
-    if (declutter) modules.push(declutter);
+    addModule(declutter, "declutterEnabled");
     const saveThem = registerSaveThem(pluginHost, preferences.SaveThem);
-    if (saveThem) modules.push(saveThem.module);
+    addModule(saveThem?.module, "saveThemEnabled");
     const customCommands = registerCustomCommands(pluginHost, preferences.CustomCommands);
-    if (customCommands) modules.push(customCommands);
+    addModule(customCommands, "customCommandsEnabled");
     const fontLoader = registerFontLoader(pluginHost, preferences.FontLoader);
-    if (fontLoader) modules.push(fontLoader);
+    addModule(fontLoader, "fontLoaderEnabled");
     const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules.map(({ title }) => title));
-    if (diagnostics) modules.push(diagnostics);
+    addModule(diagnostics, "clientDiagnosticsEnabled");
 
     let outgoingText;
     let signature;
@@ -245,10 +255,18 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             const signed = signature.transform(outgoing, context);
             return noBulletPoints.transform(clearUrls.transform(signed));
         };
-        modules.push(...outgoingText.modules, timestamps.module, upperCase.module, clearUrls.module, textReplace.module,
-            abbreviation.module, polishWording.module, signature.module, noBulletPoints.module, ington.module);
+        for (const module of outgoingText.modules) addModule(module);
+        addModule(timestamps.module, "sendTimestampsEnabled");
+        addModule(upperCase.module, "writeUpperCaseEnabled");
+        addModule(clearUrls.module, "clearUrlsEnabled");
+        addModule(textReplace.module, "textReplaceEnabled");
+        addModule(abbreviation.module, "abbreviationEnabled");
+        addModule(polishWording.module, "polishWordingEnabled");
+        addModule(signature.module, "signatureEnabled");
+        addModule(noBulletPoints.module, "midnightcordHelperNoBulletPoints");
+        addModule(ington.module, "ingtoninatorEnabled");
         if (typeof host.ui.toast === "function") {
-            modules.push(registerSecretGuard(pluginHost, preferences.SecretGuard, transform));
+            addModule(registerSecretGuard(pluginHost, preferences.SecretGuard, transform), "secretGuardEnabled");
         } else {
             host.messages.onSend((text, context) => {
                 if (typeof text !== "string") return;
@@ -260,7 +278,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (typeof host.ui.notify === "function"
         && typeof host.storage?.get === "function" && typeof host.storage.set === "function"
         && pluginHost.sleep && pluginHost.onAccountSwitch && pluginHost.onUnload) {
-        modules.push(registerMessageReminders(pluginHost, preferences.MessageReminders));
+        addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
     compactMode?.refresh();
@@ -297,11 +315,11 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud);
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;
-        modules.push(cloud);
+        addModule(cloud);
     }
     if (typeof host.fetch === "function" && typeof host.commands?.register === "function"
         && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function") {
-        modules.push(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
+        addModule(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
     }
-    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode);
+    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, module => moduleStates.get(module)?.());
 }

@@ -66,7 +66,7 @@ export function registerUserContextTools(host: Host, preferences: Preferences = 
         };
     }
     const settings = host.settings.define(schema);
-    const modules: { title: string; description: string; }[] = [];
+    const modules: { title: string; description: string; enabledSetting: SettingKey; }[] = [];
     let active = true;
     host.onUnload?.(() => { active = false; });
 
@@ -89,8 +89,8 @@ export function registerUserContextTools(host: Host, preferences: Preferences = 
         addCopyAction("copyUserMentionEnabled", "Copier la mention", id => `<@${id}>`, "Mention copiée.");
         addCopyAction("copyUserUrlsEnabled", "Copier le lien du profil", id => `<https://discord.com/users/${id}>`, "Lien du profil copié.");
         modules.push(
-            { title: "Mentions", description: "Copie une mention Discord depuis le menu d’un utilisateur." },
-            { title: "Liens de profils", description: "Copie le lien Discord d’un profil depuis le menu utilisateur." }
+            { title: "Mentions", description: "Copie une mention Discord depuis le menu d’un utilisateur.", enabledSetting: "copyUserMentionEnabled" },
+            { title: "Liens de profils", description: "Copie le lien Discord d’un profil depuis le menu utilisateur.", enabledSetting: "copyUserUrlsEnabled" }
         );
     }
     if (hasProfileSection) {
@@ -101,7 +101,8 @@ export function registerUserContextTools(host: Host, preferences: Preferences = 
         if (hasUserActions) addCopyAction("showIdEnabled", "Copier l’identifiant du profil", id => id, "Identifiant Discord copié.");
         modules.push({
             title: "Identifiant Discord",
-            description: "Affiche l’identifiant dans l’onglet principal du profil quand Sunbird le fournit."
+            description: "Affiche l’identifiant dans l’onglet principal du profil quand Sunbird le fournit.",
+            enabledSetting: "showIdEnabled"
         });
     }
     return modules;
