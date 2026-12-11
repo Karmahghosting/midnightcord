@@ -208,6 +208,29 @@ test("Classic encryption preferences round-trip with numeric presets and no pass
     assert.doesNotMatch(JSON.stringify(f.copies.at(-1)), /fixture local secret/);
 });
 
+test("the desktop bundle restores KeywordNotify preferences and keeps rules and history local", async () => {
+    const storage = { get() {}, set() {} };
+    const f = await startFixture("desktop-suite-entry.mjs", { storage });
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { KeywordNotify: { enabled: true, ignoreBots: false, amountToKeep: 75, rules: "local rules" } }
+    }));
+    assert.equal(f.values.keywordNotifyEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    assert.equal(f.values.keywordNotifyRules, "[]");
+    assert.equal(f.values.keywordNotifyEnabled, true);
+    assert.equal(f.values.keywordNotifyAmount, 75);
+    assert.equal(f.values.keywordNotifyIgnoreBots, false);
+
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.KeywordNotify, { enabled: true, ignoreBots: false, amountToKeep: 75 });
+    assert.deepEqual(f.queryCalls, []);
+});
+
 test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {
     const channelId = "223456789012345678";
     const messageId = "423456789012345678";

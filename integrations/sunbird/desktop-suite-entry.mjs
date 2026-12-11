@@ -9,6 +9,7 @@ import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { startMidnightcord } from "./index.mjs";
+import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
@@ -38,6 +39,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
+        [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],

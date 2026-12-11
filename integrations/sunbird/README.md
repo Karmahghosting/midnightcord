@@ -70,6 +70,12 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **Abbreviation** développe les abréviations à l’envoi, par mot ou pour le message entier. Saisis la liste dans les réglages natifs avec les champs JSON « abbrev » et « phrase ».
 - **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
 
+### Alertes par mot-clé
+
+Active **KeywordNotify** dans la suite de bureau et saisis un tableau JSON dans **Règles de mots-clés au format JSON**. Par exemple, `[{"regex":"livraison|colis","ignoreCase":true,"ignoreBots":true}]` détecte ces deux mots dans les nouveaux messages visibles. Les listes `whitelist` et `blacklist` acceptent des identifiants Discord de salons, de serveurs ou d’utilisateurs au format texte. Pour utiliser des règles de Classic, copie leur tableau JSON dans ce champ. Le moteur rejette les références arrière et les assertions de contexte.
+
+Ouvre l’historique des alertes depuis Backpack ou une notification pour consulter le texte disponible et copier le lien du message. Les notifications ne montrent aucun extrait. Les règles et l’historique restent sur cet appareil.
+
 ### OCR hors ligne
 
 Active **LocalOCR** dans les réglages Midnightcord. Lance le compagnon depuis le dépôt pour utiliser les modèles français et anglais déjà fournis par la compilation bureau.
