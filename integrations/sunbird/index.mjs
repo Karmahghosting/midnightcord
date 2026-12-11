@@ -46,6 +46,7 @@ import { registerQuickCss } from "./quick-css.mts";
 import { registerRealtimeTimestamps } from "./realtime-timestamps.mts";
 import { registerRevealAllSpoilers } from "./reveal-all-spoilers.mts";
 import { registerReplyTimestamp } from "./reply-timestamp.mts";
+import { registerReportServer } from "./report-server.mts";
 import { registerReverseImageSearch } from "./reverse-image-search.mts";
 import { registerRichMagnetLinks } from "./rich-magnet-links.mts";
 import { registerSaveThem } from "./save-them.mts";
@@ -232,6 +233,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(fontLoader, "fontLoaderEnabled");
     const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules, readModuleState);
     addModule(diagnostics, "clientDiagnosticsEnabled");
+    addModule(registerReportServer(pluginHost, preferences.ReportServer), "reportServerEnabled");
 
     let outgoingText;
     let signature;

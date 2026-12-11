@@ -38,6 +38,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     SendTimestamps: "sendTimestampsEnabled",
     MessageLatency: "messageLatencyEnabled",
     ReplyTimestamp: "replyTimestampEnabled",
+    ReportServer: "reportServerEnabled",
     WriteUpperCase: "writeUpperCaseEnabled",
     ClearURLs: "clearUrlsEnabled",
     ToneIndicators: "toneIndicatorsEnabled",

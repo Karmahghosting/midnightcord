@@ -30,6 +30,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **PinIcon** ajoute une épingle aux messages signalés comme épinglés par le client.
 - **CustomCommands** gère les modèles locaux du compte avec `/midnightcord-tags`. Les aperçus et les paramètres de modèle restent locaux, et la copie se fait sur demande.
 - **ClientDiagnostics** affiche à la demande les interfaces Sunbird et les modules du paquet Midnightcord, avec leur état d’activation lorsqu’un interrupteur est disponible. La vérification des thèmes et des polices utilise les déclarations de l’hôte.
+- **ReportServer** ajoute **Aide au signalement d’un serveur** au menu du serveur. L’action permet de copier son identifiant ou d’ouvrir les instructions de signalement. [Guide officiel Discord](https://discord.com/safety/360044103651-reporting-abusive-behavior-to-discord)
 - **ImageFilename** affiche les noms des images visibles et les adresses des GIF depuis le menu des messages. Les adresses sont affichées sans leurs paramètres.
 - **UncompressedImages** ouvre à la demande l’image jointe originale depuis le menu d’un message. Les miniatures restent dans la conversation et les pièces jointes masquées sont exclues.
 - **ImageLink** affiche sous un message composé d’un seul lien vers une image intégrée l’adresse sans ses paramètres. Le menu du message permet de la copier.
