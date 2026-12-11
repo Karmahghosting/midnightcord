@@ -55,7 +55,8 @@ const knownFeatures = [
     "Recherche d’image inversée", "Boutons du composeur", "Mode discret", "Horodatages personnalisés", "Durée du timeout",
     "DeArrow", "Téléchargement des vocaux", "Afficher les spoilers", "Libellé Webhook", "Bibliothèque de thèmes",
     "Activité Spotify en cas d’inactivité", "Images originales", "Favoris chiffrés",
-    "ChannelBadges", "FindReply", "MemberCount", "MessageNotifier", "Aperçu des conversations", "Permissions", "EncryptedMessage"
+    "ChannelBadges", "FindReply", "MemberCount", "MessageNotifier", "Aperçu des conversations", "Permissions",
+    "EncryptedMessage", "Exporter les GIF favoris"
 ];
 
 function nativeSupport(probe: SupportProbe | undefined) {

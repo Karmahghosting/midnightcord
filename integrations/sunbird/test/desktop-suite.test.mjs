@@ -55,7 +55,11 @@ async function startFixture(entry) {
         on() {},
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return []; } },
-        discord: { async me() { return { id: account }; }, async get() { assert.fail("This restored setting must not fetch guild data until hover"); } },
+        discord: {
+            async me() { return { id: account }; },
+            async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
+            async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
+        },
         ui: {
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction() { return () => {}; },
@@ -68,6 +72,7 @@ async function startFixture(entry) {
             currentPlace() { return { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" }; },
             openPage(options) { pages.push(options); return { close() {} }; },
             openRevocablePage() { return { revoke() {} }; },
+            offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
             toast() {},
@@ -92,6 +97,7 @@ test("the desktop bundle restores and exports the optional modules through one C
             FindReply: { enabled: true, includePings: true },
             ChannelBadges: { enabled: true, showTextBadge: false },
             MemberCount: { enabled: true, toolTip: true },
+            SaveFavoriteGIFs: { enabled: true, showToolboxButton: false },
             MessageNotifier: { enabled: false, users: "423456789012345678" }
         }
     }));
@@ -105,6 +111,8 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(f.values.findReplyIncludePings, true);
     assert.equal(f.values.channelBadgesShowText, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
+    assert.equal(f.values.saveFavoriteGifsEnabled, true);
+    assert.equal(f.values.saveFavoriteGifsShowToolboxButton, false);
     assert.deepEqual(f.registered, { channelBadges: 1, serverTooltip: 1 });
     assert.equal(f.sheets.length, 1);
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
@@ -115,6 +123,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.PreviewMessage, { enabled: true });
     assert.deepEqual(exported.PermissionsViewer, { enabled: true });
     assert.deepEqual(exported.MemberCount, { enabled: true, toolTip: true });
+    assert.deepEqual(exported.SaveFavoriteGIFs, { enabled: true, showToolboxButton: false });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
     assert.equal(exported.FindReply.includePings, true);
     assert.equal(exported.ChannelBadges.showTextBadge, false);
@@ -123,7 +132,8 @@ test("the desktop bundle restores and exports the optional modules through one C
 
 test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
     const f = await startFixture("entry.mjs");
-    for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled", "messageNotifierEnabled", "findReplyEnabled"]) {
+    for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled",
+        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled"]) {
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
