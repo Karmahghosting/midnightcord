@@ -16,6 +16,21 @@ interface EntropyLibrary {
     sha256: string;
 }
 
+const hexDigits = "0123456789abcdef";
+
+function encodeHex(bytes: Uint8Array) {
+    let result = "";
+    for (const byte of bytes) result += hexDigits[byte >>> 4] + hexDigits[byte & 15];
+    return result;
+}
+
+function decodeHex(value: string | undefined, length: number) {
+    if (typeof value !== "string" || value.length !== length * 2 || /[^a-f0-9]/.test(value)) return;
+    const bytes = new Uint8Array(length);
+    for (let index = 0; index < length; index++) bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+    return bytes;
+}
+
 export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined, library: EntropyLibrary | null | undefined) {
     if (!library || typeof native?.load !== "function" || typeof native.call !== "function") return;
     const { url, sha256 } = library;
@@ -35,6 +50,12 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
         return loaded;
     }
 
+    function randomNonce(id: number) {
+        const nonce = decodeHex(call(id, "midnightcord_cloud_nonce"), 12);
+        if (!nonce) throw new Error("La source d’aléa Cloud est indisponible.");
+        return nonce;
+    }
+
     return {
         async createKey(isCurrent: () => boolean) {
             if (!isCurrent()) throw new Error("Création de la clé Cloud annulée.");
@@ -47,16 +68,26 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
         },
         async prepareNonceSource(): Promise<SunbirdCloudNonceSource> {
             const id = await libraryId();
-            return () => {
-                const result = call(id, "midnightcord_cloud_nonce");
-                if (typeof result !== "string" || result.length !== 24 || !/^[a-f0-9]{24}$/.test(result)) {
-                    throw new Error("La source d’aléa Cloud est indisponible.");
+            return () => randomNonce(id);
+        },
+        async prepareBookmarksCrypto() {
+            const id = await libraryId();
+            return {
+                randomBytes(length: number) {
+                    if (length === 12) return randomNonce(id);
+                    if (length !== 16) throw new Error("Longueur d’aléa des favoris invalide.");
+                    const salt = new Uint8Array(length);
+                    salt.set(randomNonce(id));
+                    salt.set(randomNonce(id).subarray(0, 4), 12);
+                    return salt;
+                },
+                deriveKey(password: Uint8Array, salt: Uint8Array) {
+                    if (password.length < 1 || password.length > 1024 || salt.length !== 16) throw new Error("Mot de passe des favoris invalide.");
+                    const input = encodeHex(salt) + ":" + encodeHex(password);
+                    const key = decodeHex(call(id, "midnightcord_bookmarks_derive", input), 32);
+                    if (!key) throw new Error("Le chiffrement des favoris est indisponible sur cet appareil.");
+                    return key;
                 }
-                const nonce = new Uint8Array(12);
-                for (let index = 0; index < nonce.length; index++) {
-                    nonce[index] = Number.parseInt(result.slice(index * 2, index * 2 + 2), 16);
-                }
-                return nonce;
             };
         },
         async protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean) {

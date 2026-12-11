@@ -44,6 +44,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **DisableCallIdle** désactive le raccrochage automatique d’un appel privé en solo ainsi que le déplacement et la déconnexion pour inactivité en vocal de serveur, lorsque Sunbird expose le contrôle natif.
 - **Declutter** propose trois options sur bureau pour masquer le bouton Cadeau dans le composeur ainsi que Nitro, Boutique et Quêtes dans la liste des messages privés.
 - **SaveThem** garde jusqu’à 32 notes locales par compte depuis le profil natif ou la commande `/midnightcord-contacts`. Ce port sauvegarde la note et l’identifiant Discord du contact.
+- **SecureBookmarks** enregistre des messages dans un coffre chiffré par compte sur la variante Windows avec bibliothèque native. Crée ou ouvre le coffre avec `/midnightcord-favoris` et un fichier `.txt` local contenant le mot de passe, puis choisis la durée dans le menu d’un message. Backpack affiche les échéances et permet de copier le texte ou, lorsqu’il est disponible, d’ouvrir ou de copier le lien du message.
 - **RealtimeTimestamps** affiche l’heure précise à côté de l’horodatage Discord avec les quatre formats d’origine, dont ceux avec millisecondes.
 - **CustomTimestamps** ajoute dans l’en-tête du message une date au format choisi. Les modes calendrier et relatif sont aussi disponibles.
 - **ShowBadgesInChat** affiche les libellés des badges de profil Discord publics fournis par le cache de Sunbird dans l’en-tête du message.

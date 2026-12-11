@@ -2,7 +2,7 @@
 
 import base64
 import ctypes
-from hashlib import sha256
+from hashlib import pbkdf2_hmac, sha256
 from pathlib import Path
 import re
 import subprocess
@@ -88,6 +88,35 @@ def call(operation, data):
     slot, size, value = received[0]
     assert slot == 123 and size == len(value)
     return value
+
+
+derive_bookmarks = library.midnightcord_bookmarks_derive
+derive_bookmarks.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
+derive_bookmarks.restype = None
+test_salt = bytes(range(16))
+test_password = "mot de passe fictif 🌙".encode("utf-8")
+test_wire = test_salt.hex().encode("ascii") + b":" + test_password.hex().encode("ascii")
+expected = pbkdf2_hmac("sha256", test_password, test_salt, 600_000, 32).hex().encode("ascii")
+assert call(derive_bookmarks, test_wire) == expected
+assert call(derive_bookmarks, test_wire.replace(b":", b"+")) is None
+assert call(derive_bookmarks, test_wire + b"0") is None
+assert call(derive_bookmarks, test_wire[:33]) is None
+assert call(derive_bookmarks, test_wire[:33] + b"G0") is None
+assert call(derive_bookmarks, test_wire[:33] + b"00" * 1025) is None
+
+received.clear()
+derive_payload = ctypes.create_string_buffer(test_wire)
+
+
+@Reply
+def receive_key_during_reentry(slot, data, size):
+    derive_bookmarks(derive_payload, len(test_wire), collect, 456)
+    collect(slot, data, size)
+
+
+derive_bookmarks(derive_payload, len(test_wire), receive_key_during_reentry, 123)
+assert received == [(123, 64, expected)]
+print("PASS: native bookmark PBKDF2 matches an independent implementation; malformed and reentrant calls are ignored")
 
 
 protect = library.midnightcord_cloud_protect

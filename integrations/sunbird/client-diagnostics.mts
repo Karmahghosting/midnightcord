@@ -54,7 +54,7 @@ const knownFeatures = [
     "Aperçu des messages liés", "Aperçu ZIP", "Mode compact", "Copier le contenu d’un fichier", "Liens magnet",
     "Recherche d’image inversée", "Boutons du composeur", "Mode discret", "Horodatages personnalisés", "Durée du timeout",
     "DeArrow", "Téléchargement des vocaux", "Afficher les spoilers", "Libellé Webhook", "Bibliothèque de thèmes",
-    "Activité Spotify en cas d’inactivité", "Images originales"
+    "Activité Spotify en cas d’inactivité", "Images originales", "Favoris chiffrés"
 ];
 
 function nativeSupport(probe: SupportProbe | undefined) {

@@ -28,7 +28,7 @@ $systemImports = foreach ($module in @('bcrypt', 'crypt32', 'kernel32')) {
     $importLibrary
 }
 
-$objects = foreach ($module in @('entropy', 'credential')) {
+$objects = foreach ($module in @('entropy', 'credential', 'bookmarks')) {
     $source = Join-Path $PSScriptRoot "$module.c"
     $object = Join-Path $OutputDirectory "$module.obj"
     & $compiler /nologo /c /TC /std:c11 /O2 /GS /W4 /WX /Zl "/Fo$object" $source | Out-Host

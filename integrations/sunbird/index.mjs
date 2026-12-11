@@ -50,6 +50,8 @@ import { registerReportServer } from "./report-server.mts";
 import { registerReverseImageSearch } from "./reverse-image-search.mts";
 import { registerRichMagnetLinks } from "./rich-magnet-links.mts";
 import { registerSaveThem } from "./save-them.mts";
+import { createSecureBookmarksStore } from "./secure-bookmarks-store.mts";
+import { registerSecureBookmarks } from "./secure-bookmarks.mts";
 import { registerSecretGuard } from "./secret-guard.mts";
 import { registerSendTimestamps } from "./send-timestamps.mts";
 import { registerShikiCodeblocks } from "./shiki-codeblocks.mts";
@@ -227,6 +229,15 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(declutter, "declutterEnabled");
     const saveThem = registerSaveThem(pluginHost, preferences.SaveThem);
     addModule(saveThem?.module, "saveThemEnabled");
+    const nativeCloud = host.platform === "windows" ? createSunbirdNativeCloud(host.native, nativeEntropy) : undefined;
+    if (nativeCloud && typeof host.discord?.me === "function"
+        && typeof host.storage?.get === "function" && typeof host.storage.set === "function") {
+        const getUser = host.discord.me.bind(host.discord);
+        addModule(registerSecureBookmarks({ ...pluginHost, currentAccount: async () => (await getUser())?.id }, async () => {
+            const crypto = await nativeCloud.prepareBookmarksCrypto();
+            return createSecureBookmarksStore({ storage: host.storage, ...crypto });
+        }, preferences.SecureBookmarks), "secureBookmarksEnabled");
+    }
     const customCommands = registerCustomCommands(pluginHost, preferences.CustomCommands);
     addModule(customCommands, "customCommandsEnabled");
     const fontLoader = registerFontLoader(pluginHost, preferences.FontLoader);
@@ -314,7 +325,6 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     fontLoader?.refresh();
     let teamsCloudAccess;
     if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
-        const nativeCloud = host.platform === "windows" ? createSunbirdNativeCloud(host.native, nativeEntropy) : undefined;
         const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden());
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;

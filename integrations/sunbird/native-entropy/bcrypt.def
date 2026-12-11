@@ -1,3 +1,6 @@
 LIBRARY bcrypt.dll
 EXPORTS
     BCryptGenRandom
+    BCryptOpenAlgorithmProvider
+    BCryptDeriveKeyPBKDF2
+    BCryptCloseAlgorithmProvider
