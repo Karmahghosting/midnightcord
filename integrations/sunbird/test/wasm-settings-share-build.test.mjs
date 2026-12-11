@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { addNotificationVolumeSettingsShare } from "../../../scripts/build/buildSunbirdWasm.mjs";
+import { addSettingsShare } from "../../../scripts/build/buildSunbirdWasm.mjs";
 
 const stem = "Midnightcord-DesktopSuite";
+const volume = "Midnightcord-NotificationVolume";
 const header = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 const original = '{ "description": "Volume déjà prêt", "version":"0.1.0", "author":"Midnightcord", "platform":["desktop"], "extra":{ "label":"Été" } }\n';
 
@@ -40,7 +41,7 @@ test("enriches only the compiler manifest and preserves original metadata and ev
     const suffix = custom("last", "inconnu");
     const input = Buffer.concat([header, prefix, manifest, suffix]);
     const previous = Buffer.from(input);
-    const enriched = addNotificationVolumeSettingsShare(input, stem);
+    const enriched = addSettingsShare(input, stem, volume);
     assert.deepEqual(input, previous);
     assert.deepEqual(enriched.core.subarray(0, header.length + prefix.length), Buffer.concat([header, prefix]));
     assert.deepEqual(enriched.core.subarray(-suffix.length), suffix);
@@ -53,10 +54,25 @@ test("enriches only the compiler manifest and preserves original metadata and ev
     assert.ok(rewritten.toString().startsWith(original.slice(0, original.lastIndexOf("}"))));
 });
 
+test("shares only the named module's approved setting declarations", () => {
+    const core = Buffer.concat([header, manifest]);
+    for (const [component, keys] of [
+        ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
+        ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logMuteDeafen", "logVideo", "logStream"]]
+    ]) {
+        const { manifest: enriched } = addSettingsShare(core, stem, component);
+        assert.deepEqual(JSON.parse(enriched)["settings-share"], {
+            suite: "org.midnightcord.display", coordinator: stem,
+            keys: keys.map(key => ({ key, kind: { type: "switch" } }))
+        });
+    }
+    assert.throws(() => addSettingsShare(core, stem, "Midnightcord-CallTimer"), /inconnu/);
+});
+
 test("rejects unsafe stems and missing, duplicated, oversized or malformed compiler manifests", () => {
     const core = Buffer.concat([header, manifest]);
     for (const bad of ["../Midnightcord-DesktopSuite", "Midnightcord-DesktopSuite.js", "Midnightcord-Foo\n", "", 42]) {
-        assert.throws(() => addNotificationVolumeSettingsShare(core, bad), /coordinateur/);
+        assert.throws(() => addSettingsShare(core, bad, volume), /coordinateur/);
     }
     for (const artifact of [
         header, Buffer.concat([header, manifest, manifest]), Buffer.concat([header, custom("sunbird:manifest", "null")]),
@@ -64,7 +80,7 @@ test("rejects unsafe stems and missing, duplicated, oversized or malformed compi
         Buffer.concat([header, custom("sunbird:manifest", original + " ".repeat(17_000))]),
         Buffer.concat([core, Buffer.from([0, 0x80])]), Buffer.concat([core, Buffer.from([0, 255, 255, 255, 255, 0x20])]),
         Buffer.concat([header, custom("sunbird:manifest", JSON.stringify({ ...JSON.parse(original), "settings-share": null }))])
-    ]) assert.throws(() => addNotificationVolumeSettingsShare(artifact, stem), /Manifeste/);
+    ]) assert.throws(() => addSettingsShare(artifact, stem, volume), /Manifeste/);
 });
 
 test("componentizes and validates a real pinned NotificationVolume core offline", {
@@ -78,7 +94,7 @@ test("componentizes and validates a real pinned NotificationVolume core offline"
         for (const path of [core, component]) await unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; });
         await rmdir(directory);
     });
-    const enriched = addNotificationVolumeSettingsShare(input, stem);
+    const enriched = addSettingsShare(input, stem, volume);
     await writeFile(core, enriched.core, { flag: "wx" });
     const wasm = (...args) => {
         const result = spawnSync(process.env.MIDNIGHTCORD_WASM_TOOLS, args, { encoding: "utf8", windowsHide: true, maxBuffer: 8 * 1024 * 1024 });

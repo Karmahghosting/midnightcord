@@ -20,7 +20,7 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
-            MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME: requestSidecarRead ? "true" : "false",
+            MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
     });

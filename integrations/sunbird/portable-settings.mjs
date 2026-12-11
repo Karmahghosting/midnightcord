@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
+import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 export const maxPortableSettingsBytes = 8_192;
 
@@ -187,8 +188,7 @@ export const portableSettingFields = [
     { plugin: "MessageLatency", option: "ignoreSelf", key: "messageLatencyIgnoreSelf" },
     { plugin: "MessageLatency", option: "detectDiscordKotlin", key: "messageLatencyDetectLegacy" },
     { plugin: "MessageLatency", option: "latency", key: "messageLatencyThreshold", validateNumber: value => value >= 0 },
-    { plugin: "NotificationVolume", option: "notificationVolume", key: "sunbirdNotificationVolume",
-        validateNumber: value => value >= 0 && value <= 100 },
+    ...sharedPortableSettingFields,
     { plugin: "SendTimestamps", option: "replaceMessageContents", key: "sendTimestampsReplace" },
     { plugin: "PolishWording", option: "quickDisable", key: "polishWordingQuickDisable" },
     { plugin: "PolishWording", option: "blockedWords", key: "polishWordingBlockedWords", validateText: isPortablePolishBlockedWords },

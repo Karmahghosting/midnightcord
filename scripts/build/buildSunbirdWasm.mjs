@@ -8,8 +8,9 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-const notificationVolumeArtifact = "Midnightcord-NotificationVolume.wasm";
-const notificationVolumePackage = "midnightcord-notification-volume";
+import { wasmSettingsProviders, wasmSettingsSuite } from "../../integrations/sunbird/wasm-settings-providers.mjs";
+
+const providersByArtifact = new Map(wasmSettingsProviders.map(provider => [provider.id + ".wasm", provider]));
 const manifestName = Buffer.from("sunbird:manifest");
 const coreHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 const componentHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 0x0d, 0, 1, 0]);
@@ -77,8 +78,10 @@ function validateCoordinator(coordinator) {
     }
 }
 
-export function addNotificationVolumeSettingsShare(core, coordinator) {
+export function addSettingsShare(core, coordinator, id) {
     validateCoordinator(coordinator);
+    const provider = providersByArtifact.get(id + ".wasm");
+    if (!provider) throw new Error("Composant de partage Sunbird inconnu.");
     const { start, end, sectionPrefix, data } = oneManifest(core);
     let text, manifest;
     try { text = utf8.decode(data); manifest = JSON.parse(text); } catch { throw manifestError(); }
@@ -88,7 +91,7 @@ export function addNotificationVolumeSettingsShare(core, coordinator) {
         throw manifestError();
     }
 
-    const share = { suite: "org.midnightcord.display", coordinator, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 } }] };
+    const share = { suite: wasmSettingsSuite, coordinator, keys: provider.fields.map(({ option, kind }) => ({ key: option, kind })) };
     const closing = text.lastIndexOf("}");
     const updatedManifest = Buffer.from(text.slice(0, closing) + ',"settings-share":' + JSON.stringify(share) + text.slice(closing));
     if (updatedManifest.length > maxManifestBytes) throw manifestError();
@@ -130,8 +133,13 @@ export async function buildSunbirdWasm(root, coordinator) {
         return [plugin.id, artifactName(target.name)];
     }));
     if (!targets.size || targets.size !== members.size || new Set(targets.values()).size !== targets.size) throw new Error("Catalogue des composants Sunbird invalide.");
-    if (coordinator !== undefined && !metadata.packages.some(plugin => plugin.name === notificationVolumePackage
-        && targets.get(plugin.id) === notificationVolumeArtifact)) throw new Error("Composant NotificationVolume introuvable.");
+    if (coordinator !== undefined) {
+        for (const [artifact, provider] of providersByArtifact) {
+            if (!metadata.packages.some(plugin => plugin.name === provider.package && targets.get(plugin.id) === artifact)) {
+                throw new Error("Composant " + provider.id + " introuvable.");
+            }
+        }
+    }
 
     const build = run(root, "cargo", [
         "build", ...manifestArg, "--workspace", "--release", "--target", "wasm32-unknown-unknown", "--message-format", "json-render-diagnostics"
@@ -150,16 +158,17 @@ export async function buildSunbirdWasm(root, coordinator) {
 
     await mkdir(output, { recursive: true });
     const staging = await mkdtemp(join(output, ".sunbird-wasm-"));
-    const stagedCore = join(staging, "notification-volume.core.wasm");
-    let notificationVolumeSha256;
+    const stagedCore = join(staging, "settings-share.core.wasm");
+    const settingsSidecars = [];
     try {
         for (const name of names) {
             const component = join(staging, name);
             let core = compiled.get(name);
             let expected;
-            if (coordinator !== undefined && name === notificationVolumeArtifact) {
-                const enriched = addNotificationVolumeSettingsShare(await readFile(core), coordinator);
-                await writeFile(stagedCore, enriched.core, { flag: "wx" });
+            const provider = providersByArtifact.get(name);
+            if (coordinator !== undefined && provider) {
+                const enriched = addSettingsShare(await readFile(core), coordinator, provider.id);
+                await writeFile(stagedCore, enriched.core);
                 core = stagedCore;
                 expected = enriched.manifest;
             }
@@ -168,7 +177,7 @@ export async function buildSunbirdWasm(root, coordinator) {
             if (expected) {
                 const validated = await readFile(component);
                 if (!oneManifest(validated, true).data.equals(expected)) throw manifestError();
-                notificationVolumeSha256 = createHash("sha256").update(validated).digest("hex");
+                settingsSidecars.push({ id: provider.id, sha256: createHash("sha256").update(validated).digest("hex") });
             }
         }
         for (const name of names) await rename(join(staging, name), join(output, name));
@@ -178,5 +187,5 @@ export async function buildSunbirdWasm(root, coordinator) {
         });
         await rmdir(staging);
     }
-    return coordinator === undefined ? names : { names, notificationVolumeSha256 };
+    return coordinator === undefined ? names : { names, settingsSidecars };
 }

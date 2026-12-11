@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import { test } from "node:test";
+
+import { registerWasmSettingsBackup } from "../wasm-settings-backup.mts";
+
+test("a rejected approval from a previous account cannot close the active account's consent", async () => {
+    let account = "123456789012345678";
+    let onSwitch, onUnload;
+    const requests = [];
+    const module = registerWasmSettingsBackup({
+        settings: { requestSidecarRead(id) {
+            assert.equal(id, "Midnightcord-NotificationVolume");
+            const approval = Promise.withResolvers();
+            const record = { approval, closes: 0 };
+            const lease = {
+                approved: approval.promise, read: () => ({ notificationVolume: 42, unrelated: true }),
+                close() { record.closes++; }
+            };
+            requests.push(record);
+            return lease;
+        } },
+        ui: { currentPlace: () => ({ currentUserId: account }) },
+        onAccountSwitch(handler) { onSwitch = handler; },
+        onUnload(handler) { onUnload = handler; }
+    });
+    const read = module.readOnlySettings.sunbirdNotificationVolume.read;
+    const requestVolume = () => module.buttons.find(button => button.label === "Inclure le volume dans mes sauvegardes").onPress();
+    assert.equal(read(), undefined);
+    requestVolume();
+    assert.equal(read(), undefined);
+    account = "223456789012345678";
+    onSwitch();
+    assert.equal(requests[0].closes, 1);
+    requestVolume();
+    requests[0].approval.reject(new Error("ancienne demande"));
+    requests[1].approval.resolve(true);
+    await setImmediate();
+    assert.equal(read(), 42);
+    assert.equal(requests[1].closes, 0);
+    account = "323456789012345678";
+    assert.equal(read(), undefined);
+    assert.equal(requests[1].closes, 1);
+    onUnload();
+    assert.deepEqual(module.buttons, []);
+});
+
+
+test("separates provider permissions and rejects an invalid or revoked voice settings snapshot", async () => {
+    const calls = new Map();
+    const journalId = "Midnightcord-VoiceChannelLog";
+    const voiceId = "Midnightcord-UserVoiceShow";
+    const module = registerWasmSettingsBackup({
+        settings: { requestSidecarRead(id) {
+            assert.ok(!calls.has(id));
+            const approval = Promise.withResolvers();
+            const call = { approval, reads: 0, closed: 0 };
+            calls.set(id, call);
+            return {
+                approved: approval.promise,
+                read() { call.reads++; return call.settings; },
+                close() { call.closed++; }
+            };
+        } },
+        ui: { currentPlace: () => ({ currentUserId: "123456789012345678" }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    });
+    const click = label => module.buttons.find(button => button.label === label).onPress();
+    const read = key => module.readOnlySettings[key].read();
+    click("Inclure les filtres du journal vocal dans mes sauvegardes");
+    click("Inclure les réglages de l’état vocal dans mes sauvegardes");
+    assert.deepEqual([...calls.keys()], [journalId], "only one native prompt can be pending");
+    const journal = calls.get(journalId);
+    journal.settings = { logJoinLeave: false, logMuteDeafen: true, logVideo: true, logStream: false, logSoundboard: false };
+    assert.equal(read("sunbirdVoiceLogJoinLeave"), undefined);
+    assert.equal(journal.reads, 0);
+    journal.approval.resolve(true);
+    await setImmediate();
+    assert.equal(read("sunbirdVoiceLogJoinLeave"), false);
+    assert.equal(read("sunbirdVoiceLogMuteDeafen"), true);
+    assert.equal(read("sunbirdVoiceLogVideo"), true);
+    assert.equal(read("sunbirdVoiceLogStream"), false);
+    assert.equal(module.readOnlySettings.logSoundboard, undefined);
+    assert.equal(read("sunbirdVoiceShowMembers"), undefined);
+
+    click("Inclure les réglages de l’état vocal dans mes sauvegardes");
+    const voice = calls.get(voiceId);
+    voice.settings = { showInMemberList: false, showInMessages: true };
+    voice.approval.resolve(true);
+    await setImmediate();
+    assert.equal(read("sunbirdVoiceShowMembers"), false);
+    assert.equal(read("sunbirdVoiceShowMessages"), true);
+
+    click("Retirer les filtres du journal vocal des sauvegardes");
+    assert.equal(journal.closed, 1);
+    assert.equal(read("sunbirdVoiceLogJoinLeave"), undefined);
+    assert.equal(read("sunbirdVoiceShowMessages"), true);
+    voice.settings.showInMessages = "false";
+    assert.equal(read("sunbirdVoiceShowMembers"), undefined);
+    assert.equal(voice.closed, 1);
+});

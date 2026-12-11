@@ -361,9 +361,12 @@ if (restoreJson) {
     builds.push(desktopSuite);
     if (values.wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
-        const { names, notificationVolumeSha256 } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3));
-        desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME = "true";
-        desktopSuite.sidecarDeclarations.push("// @sidecar-read org.midnightcord.display Midnightcord-NotificationVolume " + notificationVolumeSha256);
+        const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
+        const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3));
+        desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
+        for (const { id, sha256 } of settingsSidecars) {
+            desktopSuite.sidecarDeclarations.push("// @sidecar-read " + wasmSettingsSuite + " " + id + " " + sha256);
+        }
         console.log("Sunbird : " + names.length + " composants Rust validés dans dist/sunbird.");
     }
     await Promise.all(builds.map(({ entry, name, permissions, description, define, platform = "windows", sidecarDeclarations = [] }) => build({

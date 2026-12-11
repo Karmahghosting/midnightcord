@@ -9,12 +9,12 @@ import { registerFindReply } from "./find-reply.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
-import { registerNotificationVolumeBackup } from "./notification-volume-backup.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
+import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 
 function registerDesktopTools(pluginHost) {
     const host = {
@@ -31,13 +31,13 @@ function registerDesktopTools(pluginHost) {
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
-        [typeof MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME
-            ? registerNotificationVolumeBackup(host) : undefined],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
-        [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"]
+        [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
+        [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
+            ? registerWasmSettingsBackup(host) : undefined]
     ];
 }
 

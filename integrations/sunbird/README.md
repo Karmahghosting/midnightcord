@@ -120,7 +120,7 @@ Pour réunir ChannelBadges, FindReply, MemberCount, MessageNotifier, Permissions
 
 Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, compile avec **--desktop-suite** en plus de **--native-cloud-library-url**. Le nouveau fichier garde le nom **Midnightcord-CloudBidirectional.js** pour réutiliser l’identité et les réglages de cette installation. Donne l’accès **gateway** dans les réglages Sunbird pour activer les outils qui lisent le cache.
 
-Avec **--wasm** et le SDK candidat, Backpack propose d’inclure le réglage de **NotificationVolume** dans les exports locaux et les sauvegardes Cloud en mode envoi uniquement. Sunbird demande ton accord pour lire ce réglage durant la session en cours.
+Avec **--wasm** et le SDK candidat, Backpack peut inclure le volume des notifications, les filtres du journal vocal et les deux placements de l’état vocal dans les exports locaux et les sauvegardes Cloud en mode envoi uniquement. Sunbird demande un accord par module pour la session en cours. Le journal et l’état vocal restent limités à l’appel actif sur Sunbird.
 
 **SaveFavoriteGIFs** exporte les liens des favoris Discord au format texte Classic, compatible avec l’import Teams GIF. Active le module puis sélectionne `/midnightcord-exporter-gifs` ou le bouton d’export dans Backpack. L’enregistrement local demande les capacités Sunbird de lecture des favoris et de sélection d’un fichier de destination.
 
