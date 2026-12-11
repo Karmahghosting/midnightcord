@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#![cfg(target_arch = "wasm32")]
+
 use std::cell::RefCell;
 use sunbird::plugin::tweaks::{Held, take};
 use sunbird_sdk::Tweak;

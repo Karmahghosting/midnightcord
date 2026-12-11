@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#![cfg(target_arch = "wasm32")]
+
 #[derive(sunbird_sdk::Settings)]
 #[expect(dead_code, reason = "Sunbird applies the switch directly through the public GifPaste tweak")]
 struct Options {

@@ -9,5 +9,5 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "771cf46b92cd22ccdd1e31ce1d4a046fb4559639" }
