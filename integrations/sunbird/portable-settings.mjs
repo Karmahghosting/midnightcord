@@ -35,6 +35,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     CopyProfileColors: "copyProfileColorsEnabled",
     DownloadAllAttachments: "downloadAllAttachmentsEnabled",
     PetPet: "petPetEnabled",
+    Quoter: "quoterEnabled",
     CopyUserMention: "copyUserMentionEnabled",
     CopyUserURLs: "copyUserUrlsEnabled",
     ShowID: "showIdEnabled",
@@ -104,6 +105,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     RealtimeTimestamps: { format: ["HH:mm:ss", "HH:mm:ss.SSS", "h:mm:ss A", "h:mm:ss.SSS A"] },
     ShowTimeoutDuration: { displayStyle: ["ssalggnikool", "tooltip"] },
     Abbreviation: { matchMode: ["word", "exact"] },
+    Quoter: { quoteFont: ["M PLUS Rounded 1c", "Open Sans", "Momo Signature", "Lora", "Merriweather"] },
     GoogleThat: { defaultEngine: [
         "Google", "Bing", "Yahoo", "DuckDuckGo", "Baidu", "Yandex", "Ecosia", "Ask", "AOL", "LetMeGoogleThatForYou"
     ] }
@@ -192,6 +194,12 @@ export const portableSettingFields = [
     { plugin: "MessageLatency", option: "detectDiscordKotlin", key: "messageLatencyDetectLegacy" },
     { plugin: "MessageLatency", option: "latency", key: "messageLatencyThreshold", validateNumber: value => value >= 0 },
     ...sharedPortableSettingFields,
+    { plugin: "Quoter", option: "quoteFont", key: "quoterFont", choices: portableChoices.Quoter.quoteFont },
+    { plugin: "Quoter", option: "grayscale", key: "quoterGrayscale" },
+    { plugin: "Quoter", option: "showWatermark", key: "quoterShowWatermark" },
+    { plugin: "Quoter", option: "watermark", key: "quoterWatermark",
+        validateText: value => typeof value === "string" && value.length <= 32 && !/[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value) },
+    { plugin: "Quoter", option: "saveAsGif", key: "quoterSaveAsGif" },
     { plugin: "SendTimestamps", option: "replaceMessageContents", key: "sendTimestampsReplace" },
     { plugin: "PolishWording", option: "quickDisable", key: "polishWordingQuickDisable" },
     { plugin: "PolishWording", option: "blockedWords", key: "polishWordingBlockedWords", validateText: isPortablePolishBlockedWords },

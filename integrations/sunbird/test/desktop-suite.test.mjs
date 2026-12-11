@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion, requestSidecarRead, spotify } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, spotify } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -38,6 +38,7 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
     const registered = { channelBadges: 0, serverTooltip: 0 };
     const phoenix = {
         platform: "windows",
+        ...(fetch && { fetch }),
         ...(fetchBytes && { fetchBytes }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
@@ -247,6 +248,26 @@ test("the built desktop bundle registers and releases the optional Spotify voice
     assert.equal(acquired, 1);
     spec.onChange(false);
     assert.equal(released, 1);
+});
+
+test("the desktop bundle migrates Quoter preferences without contacting the media companion", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        fetch() { assert.fail("Importing, enabling or exporting options must stay offline"); }
+    });
+    const options = { enabled: true, quoteFont: "Lora", grayscale: false, showWatermark: true, watermark: "Équipe", saveAsGif: true };
+    const plugins = { Quoter: { ...options, localCode: "fixture-private" } };
+    assert.equal(f.values.quoterEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins })) } },
+        reply() {}
+    });
+    assert.equal(f.values.quoterEnabled, true);
+    assert.ok(f.commands.has("midnightcord-quoter-local"));
+    assert.ok(f.messageActions.some(action => action.label === "Créer une citation"));
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.Quoter, options);
 });
 
 test("the built desktop bundle announces the installed package version after an update", async () => {

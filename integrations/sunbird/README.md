@@ -104,6 +104,14 @@ Active **PetPet** dans les réglages de la suite de bureau Sunbird, puis démarr
 
 Dans **/petpet**, choisis une image locale PNG, JPEG ou WebP et saisis le code temporaire du compagnon. Le GIF utilise les dix images originales de la main, avec une taille de 128 px et un délai de 20 ms par défaut. Tu peux modifier ces deux valeurs. Le compagnon tourne hors ligne côté rendu et le sélecteur Sunbird permet d’enregistrer le GIF sur Windows. [Crédits des images](./petpet-frames/ATTRIBUTION.md)
 
+### Citations
+
+Active **Quoter** dans les réglages de la suite de bureau Sunbird, puis démarre le compagnon local.
+
+    node --import tsx integrations/sunbird/quoter-companion.mjs
+
+Associe le code du compagnon avec **/midnightcord-quoter-local**. Le menu d’un message affiche l’aperçu du texte et du crédit, puis propose un PNG ou un GIF de 1200 × 600. L’option **Portrait de citation en noir et blanc** règle le portrait. Les textes sensibles et les spoilers sont filtrés avant le rendu et le compagnon traite l’image sur cet appareil.
+
 ## Compilation et tests
 
 Compiler et vérifier depuis la racine du dépôt.
