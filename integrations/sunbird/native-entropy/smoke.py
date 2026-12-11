@@ -119,6 +119,46 @@ assert received == [(123, 64, expected)]
 print("PASS: native bookmark PBKDF2 matches an independent implementation; malformed and reentrant calls are ignored")
 
 
+def native_bytes_export(name):
+    operation = getattr(library, name)
+    operation.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
+    operation.restype = None
+    return operation
+
+
+derive_message = native_bytes_export("midnightcord_encrypted_message_derive")
+generate_salt = native_bytes_export("midnightcord_encrypted_message_salt")
+message_salt = bytes(range(32))
+message_fields = message_salt.hex().encode("ascii") + b":" + test_password.hex().encode("ascii")
+for iterations in (100_000, 200_000, 310_000, 600_000):
+    message_wire = str(iterations).encode("ascii") + b":" + message_fields
+    expected_message = pbkdf2_hmac("sha256", test_password, message_salt, iterations, 32).hex().encode("ascii")
+    assert call(derive_message, message_wire) == expected_message
+
+for iterations in (b"", b"0200000", b"20000", b"200001", b"999999", b"-20000", b"2x0000"):
+    assert call(derive_message, iterations + b":" + message_fields) is None
+for fields in (message_fields[:64], message_fields[:-1], message_fields[:65], message_fields.upper(),
+               message_fields[:65] + b"00" * 1025, test_wire):
+    assert call(derive_message, b"200000:" + fields) is None
+
+salts = {call(generate_salt, b"") for _ in range(32)}
+assert len(salts) == 32 and all(salt and re.fullmatch(rb"[0-9a-f]{64}", salt) for salt in salts)
+assert call(generate_salt, b"32") is None
+
+
+@Reply
+def receive_message_during_reentry(slot, data, size):
+    derive_bookmarks(derive_payload, len(test_wire), collect, 456)
+    collect(slot, data, size)
+
+
+received.clear()
+message_payload = ctypes.create_string_buffer(message_wire)
+derive_message(message_payload, len(message_wire), receive_message_during_reentry, 123)
+assert received == [(123, 64, expected_message)]
+print("PASS: four native message PBKDF2 presets, independent 32-byte salts, and strict input and reentry checks")
+
+
 protect = library.midnightcord_cloud_protect
 unprotect = library.midnightcord_cloud_unprotect
 account = b"18446744073709551615"

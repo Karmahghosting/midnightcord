@@ -54,6 +54,8 @@ import { registerRichMagnetLinks } from "./rich-magnet-links.mts";
 import { registerSaveThem } from "./save-them.mts";
 import { createSecureBookmarksStore } from "./secure-bookmarks-store.mts";
 import { registerSecureBookmarks } from "./secure-bookmarks.mts";
+import { registerEncryptedMessage } from "./encrypted-message.mts";
+import { parseEncryptedMessage } from "./encrypted-message-codec.mts";
 import { registerSecretGuard } from "./secret-guard.mts";
 import { registerSendTimestamps } from "./send-timestamps.mts";
 import { registerShikiCodeblocks } from "./shiki-codeblocks.mts";
@@ -237,6 +239,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     const saveThem = registerSaveThem(pluginHost, preferences.SaveThem);
     addModule(saveThem?.module, "saveThemEnabled");
     const nativeCloud = host.platform === "windows" ? createSunbirdNativeCloud(host.native, nativeEntropy) : undefined;
+    const encryptedMessage = nativeCloud && registerEncryptedMessage(pluginHost,
+        () => nativeCloud.prepareEncryptedMessageCrypto(), preferences.EncryptedMessage);
+    addModule(encryptedMessage);
     if (nativeCloud && typeof host.discord?.me === "function"
         && typeof host.storage?.get === "function" && typeof host.storage.set === "function") {
         const getUser = host.discord.me.bind(host.discord);
@@ -269,6 +274,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         ingtoninator = ington;
         signature = registerSignature(pluginHost, preferences.Signature);
         const transform = (text, context) => {
+            if (encryptedMessage && parseEncryptedMessage(text)) return text;
             const replaced = textReplaceExemptChannels.has(context?.channelId) ? text : textReplace.transform(text);
             const expanded = abbreviation.transform(replaced);
             const formatted = timestamps.transform(upperCase.transform(polishWording.transform(expanded)));

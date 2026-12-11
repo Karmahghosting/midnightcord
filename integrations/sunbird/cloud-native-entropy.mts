@@ -17,6 +17,7 @@ interface EntropyLibrary {
 }
 
 const hexDigits = "0123456789abcdef";
+const messageIterations = new Set([100_000, 200_000, 310_000, 600_000]);
 
 function encodeHex(bytes: Uint8Array) {
     let result = "";
@@ -87,6 +88,33 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
                     const key = decodeHex(call(id, "midnightcord_bookmarks_derive", input), 32);
                     if (!key) throw new Error("Le chiffrement des favoris est indisponible sur cet appareil.");
                     return key;
+                }
+            };
+        },
+        async prepareEncryptedMessageCrypto() {
+            const id = await libraryId();
+            function callBytes(symbol: string, length: number, argument?: string) {
+                try {
+                    const bytes = decodeHex(call(id, symbol, argument), length);
+                    if (bytes) return bytes;
+                } catch {
+                    // Report a fixed error even if the native host includes the argument.
+                }
+                throw new Error("Le chiffrement des messages est indisponible sur cet appareil.");
+            }
+            return {
+                randomBytes(length: 12 | 32) {
+                    if (length === 12) return callBytes("midnightcord_cloud_nonce", 12);
+                    if (length === 32) return callBytes("midnightcord_encrypted_message_salt", 32);
+                    throw new Error("Longueur d’aléa des messages invalide.");
+                },
+                deriveKey(password: Uint8Array, salt: Uint8Array, iterations: number) {
+                    if (!(password instanceof Uint8Array) || password.length < 1 || password.length > 1024
+                        || !(salt instanceof Uint8Array) || salt.length !== 32 || !messageIterations.has(iterations)) {
+                        throw new Error("Paramètres de chiffrement du message invalides.");
+                    }
+                    const argument = `${iterations}:${encodeHex(salt)}:${encodeHex(password)}`;
+                    return callBytes("midnightcord_encrypted_message_derive", 32, argument);
                 }
             };
         },

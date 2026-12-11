@@ -100,11 +100,11 @@ function fixture(enabled = true, { revocable = false, sleep } = {}) {
         onUnload(handler) { unload = handler; }
     };
     const module = registerSecureBookmarks(host, () => store, { enabled });
-    async function run(subcommand, { file, currentUserId = activeAccount } = {}) {
+    async function run(subcommand, { file, currentUserId = activeAccount, channelId } = {}) {
         const defaults = { filename: "local.txt", data: new Uint8Array(Buffer.from(password + "\r\n")) };
         const usedFile = file ?? defaults;
         const output = await command.execute("", {
-            currentUserId, subcommand: [subcommand], options: { fichier: usedFile },
+            currentUserId, channelId, subcommand: [subcommand], options: { fichier: usedFile },
             reply(value) { replies.push(value); return "local-reply"; }
         });
         assert.equal(output, undefined, "never return text for posting to Discord");
@@ -177,6 +177,18 @@ test("the local picker is an attachment-only command, and the message action enc
     const auditSession = await f.store.unlock(account, new Uint8Array(Buffer.from(password)), () => true, "open");
     assert.equal(auditSession.list()[0].expiresAt, timestamp + 30 * 60_000);
     auditSession.close();
+});
+
+test("native command without a cached account requires the open channel and uses its foreground account", async () => {
+    const f = fixture();
+    f.host.ui.currentPlace = () => ({ channelId: context.channelId, currentUserId: context.currentUserId });
+    const wrong = await f.run("creer", { currentUserId: null, channelId: "723456789012345678" });
+    assert.ok(wrong.data.every(byte => byte === 0));
+    assert.deepEqual(f.writes, []);
+    const exact = await f.run("creer", { currentUserId: null, channelId: context.channelId });
+    assert.ok(exact.data.every(byte => byte === 0));
+    assert.match(f.replies.at(-1), /Coffre ouvert/);
+    assert.equal(f.writes.length, 1);
 });
 
 test("rejects malformed or partial messages and wipes invalid credentials without attempting unlock", async () => {

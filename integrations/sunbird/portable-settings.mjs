@@ -69,6 +69,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     HideChatButtons: "hideChatButtonsEnabled",
     SaveThem: "saveThemEnabled",
     SecureBookmarks: "secureBookmarksEnabled",
+    EncryptedMessage: "encryptedMessageEnabled",
     RealtimeTimestamps: "realtimeTimestampsEnabled",
     CustomTimestamps: "customTimestampsEnabled",
     CommandPalette: "commandPaletteCalculatorEnabled",

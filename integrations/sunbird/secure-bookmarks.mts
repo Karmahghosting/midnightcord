@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { takeLocalPassphrase } from "./local-passphrase.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import type { createSecureBookmarksStore } from "./secure-bookmarks-store.mjs";
 
@@ -30,6 +30,7 @@ interface MessageContext extends AccountContext {
     };
 }
 interface CommandContext extends AccountContext {
+    channelId?: string | null;
     subcommand?: string[];
     options?: { fichier?: unknown; };
     reply(text: string): string;
@@ -55,6 +56,7 @@ interface Host {
         }): void;
     };
     ui: {
+        currentPlace?(): { channelId: string | null; currentUserId: string | null; };
         addMessageAction(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): (() => void) | undefined;
@@ -72,7 +74,6 @@ interface Host {
 
 const title = "Favoris chiffrés";
 const commandName = "midnightcord-favoris";
-const passwordLimit = 1024;
 const pageSize = 6;
 const ephemeral = 1 << 6;
 const locked = "Ouvre ton coffre avec /midnightcord-favoris ouvrir, ou crée-le avec /midnightcord-favoris creer. Sélectionne un fichier texte local contenant uniquement le mot de passe.";
@@ -103,26 +104,6 @@ function selectedMessage({ message, messageId, channelId }: MessageContext): Pay
         embedCount: Array.isArray(message.embeds) ? Math.min(message.embeds.length, 10) : 0,
         ...(Number.isSafeInteger(timestamp) && timestamp > 0 && { messageTimestamp: timestamp })
     };
-}
-
-function localFileBytes(file: unknown) {
-    return file && typeof file === "object" && "data" in file && file.data instanceof Uint8Array ? file.data : undefined;
-}
-
-function passwordFromFile(file: unknown, data: Uint8Array | undefined) {
-    if (!data || data.length > passwordLimit + 5 || !file || typeof file !== "object"
-        || !("filename" in file) || typeof file.filename !== "string" || !/\.txt$/i.test(file.filename)) return;
-    const start = data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0;
-    let end = data.length;
-    if (data[end - 1] === 10) {
-        end--;
-        if (data[end - 1] === 13) end--;
-    }
-    if (end <= start || end - start > passwordLimit) return;
-    const body = data.subarray(start, end);
-    if (body.some(byte => byte === 0 || byte === 10 || byte === 13)) return;
-    try { decodeSunbirdCloudText(body); } catch { return; }
-    return Uint8Array.from(body);
 }
 
 function vaultError(error: unknown) {
@@ -401,18 +382,18 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
             { name: "ouvrir", description: "Déverrouiller le coffre de ce compte", options: [passwordOption] }
         ],
         async execute(_args, context) {
-            const file = context.options?.fichier;
-            const data = localFileBytes(file);
-            let password: Uint8Array | undefined;
+            const password = takeLocalPassphrase(context.options?.fichier);
             let expected: Lease | undefined;
             let opened: Session | undefined;
             try {
-                const owner = context.currentUserId;
+                let owner = context.currentUserId;
+                if (owner == null && isSnowflake(context.channelId)) {
+                    const place = ui.currentPlace?.();
+                    if (place?.channelId === context.channelId) owner = place.currentUserId;
+                }
                 if (!enabled() || !isSnowflake(owner) || (account !== undefined && account !== owner)) return;
                 const [operation] = context.subcommand ?? [];
                 if (context.subcommand?.length !== 1 || (operation !== "creer" && operation !== "ouvrir")) return;
-                password = passwordFromFile(file, data);
-                data?.fill(0);
                 if (!password) { context.reply("Choisis un fichier .txt contenant le mot de passe sur une seule ligne."); return; }
                 lock();
                 expected = lease = { account: owner };
@@ -430,7 +411,6 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
                 if (expected && current(expected)) context.reply(vaultError(error));
             } finally {
                 password?.fill(0);
-                data?.fill(0);
                 opened?.close();
                 if (expected && lease === expected && !expected.session) lock();
             }

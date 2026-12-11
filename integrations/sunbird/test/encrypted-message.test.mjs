@@ -1,0 +1,169 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { pbkdf2Sync, randomBytes } from "node:crypto";
+import { test } from "node:test";
+
+import { decryptMessageBytes, encryptMessageBytes } from "../encrypted-message-codec.mts";
+import { registerEncryptedMessage } from "../encrypted-message.mts";
+
+const account = "123456789012345678";
+const channel = "234567890123456789";
+const messageId = "345678901234567890";
+const otherAccount = "456789012345678901";
+const otherChannel = "567890123456789012";
+const password = "Étoiles en décembre";
+const plaintext = "Bonjour 😀\n@everyone **texte littéral**\nhttps://example.test";
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const crypto = {
+    randomBytes,
+    deriveKey: (secret, salt, iterations) => pbkdf2Sync(secret, salt, iterations, 32, "sha256")
+};
+
+function fixture(prepareCrypto = async () => crypto) {
+    let place = { channelId: channel, currentUserId: account };
+    let command, action, changeAccount, unload, schema;
+    const prefs = { encryptedMessageEnabled: true };
+    const pages = [];
+    const copied = [];
+    const replies = [];
+    const toasts = [];
+    const timers = [];
+    let registrations = 0;
+    const host = {
+        settings: { define(values) { schema = values; return prefs; } },
+        commands: { register(value) { command = value; registrations++; return () => { registrations--; }; } },
+        ui: {
+            currentPlace: () => place,
+            addMessageAction(value) { action = value; registrations++; return () => { registrations--; }; },
+            openRevocablePage(options) {
+                const page = { options, revoked: false, revoke() { this.revoked = true; } };
+                pages.push(page);
+                return page;
+            },
+            copy: text => copied.push(text),
+            toast: text => toasts.push(text)
+        },
+        async sleep(ms) {
+            const timer = Promise.withResolvers();
+            timers.push({ ms, ...timer });
+            return timer.promise;
+        },
+        onAccountSwitch(handler) { changeAccount = handler; },
+        onUnload(handler) { unload = handler; }
+    };
+    assert.ok(registerEncryptedMessage(host, prepareCrypto));
+    function file(text, filename = "texte.txt") {
+        return { filename, data: typeof text === "string" ? encoder.encode(text) : text };
+    }
+    return {
+        pages, copied, replies, toasts, timers, file, action, unload,
+        setPlace(next) { place = { ...place, ...next }; },
+        switchAccount(next) { place = { ...place, currentUserId: next }; changeAccount(next); },
+        toggle(value) { prefs.encryptedMessageEnabled = value; schema.encryptedMessageEnabled.onChange(); },
+        get registrations() { return registrations; },
+        async command(operation, attachment, scope = {}) {
+            const result = await command.execute("", {
+                currentUserId: null, channelId: channel, subcommand: [operation], options: { fichier: attachment },
+                reply(value) { replies.push(value); }, ...scope
+            });
+            assert.equal(result, undefined, "commands never emit text to the Discord transport");
+            if (attachment) assert.ok(attachment.data.every(byte => byte === 0));
+        }
+    };
+}
+
+function sourceMessage(content, overrides = {}) {
+    return {
+        messageId, channelId: channel, currentUserId: account,
+        message: { id: messageId, channel_id: channel, content }, ...overrides
+    };
+}
+
+test("native commands handle the desktop null account and only copy the encrypted Classic payload on request", async () => {
+    const f = fixture();
+    await f.command("ouvrir", f.file("\uFEFF" + password + "\r\n"));
+    assert.match(f.replies.at(-1), /Session ouverte/);
+    await f.command("chiffrer", f.file("\uFEFF" + plaintext));
+    const { options } = f.pages[0];
+    assert.equal(options.title, "Message chiffré");
+    assert.doesNotMatch(JSON.stringify(options), /Bonjour|décembre/);
+    assert.deepEqual(f.copied, []);
+    options.sections[1].buttons[0].onPress();
+    assert.match(f.copied[0], /^SC:[\w-]+:SC$/);
+    assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), f.copied[0])), plaintext);
+    await f.command("fermer");
+    options.sections[1].buttons[0].onPress();
+    assert.equal(f.copied.length, 1);
+    assert.equal(f.pages[0].revoked, true);
+});
+
+test("decryption uses a matching cached message and a short-lived literal native page", async () => {
+    const f = fixture();
+    await f.command("ouvrir", f.file(password));
+    const encrypted = encryptMessageBytes(crypto, encoder.encode(password), encoder.encode(plaintext));
+    const message = sourceMessage(encrypted);
+    assert.equal(f.action.visible(message), true);
+    assert.equal(f.action.visible({ ...message, messageId: otherChannel }), false);
+    assert.equal(f.action.visible({ ...message, channelId: otherChannel }), false);
+    assert.equal(f.action.visible({ ...message, currentUserId: otherAccount }), false);
+    assert.equal(f.action.visible({ ...message, message: { ...message.message, flags: 64 } }), false);
+    assert.equal(f.action.visible(sourceMessage("text")), false);
+    f.action.onPress(message);
+    assert.deepEqual(f.pages[0].options.sections, [{ type: "text", text: plaintext }]);
+    assert.deepEqual(f.copied, []);
+    f.timers.find(timer => timer.ms === 30_000).resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.pages[0].revoked, true);
+    f.action.onPress(message);
+    f.switchAccount(otherAccount);
+    assert.equal(f.pages[1].revoked, true);
+    f.switchAccount(account);
+    assert.equal(f.action.visible(message), false);
+});
+
+test("a stale native library load, expired session or missing foreground match cannot expose a payload", async t => {
+    const loading = Promise.withResolvers();
+    let opened = 0;
+    const f = fixture(() => { opened++; return loading.promise; });
+    const opening = f.command("ouvrir", f.file(password));
+    f.setPlace({ channelId: otherChannel });
+    loading.resolve(crypto);
+    await opening;
+    assert.equal(opened, 1);
+    assert.deepEqual(f.replies, []);
+    await f.command("chiffrer", f.file(plaintext));
+    assert.deepEqual(f.pages, []);
+    f.setPlace({ channelId: channel });
+    await f.command("ouvrir", f.file(password), { currentUserId: otherAccount });
+    assert.equal(opened, 1);
+    let now = 100_000;
+    t.mock.method(Date, "now", () => now);
+    await f.command("ouvrir", f.file(password));
+    now += 10 * 60_000;
+    await f.command("chiffrer", f.file(plaintext));
+    assert.match(f.replies.at(-1), /Ouvre d’abord/);
+    assert.deepEqual(f.pages, []);
+});
+
+test("invalid files, malformed UTF-8, setting changes and unload leave no usable page", async () => {
+    const f = fixture();
+    await f.command("ouvrir", f.file("deux\nlignes"));
+    assert.match(f.replies.at(-1), /une seule ligne/);
+    await f.command("ouvrir", f.file(password));
+    await f.command("chiffrer", f.file(new Uint8Array([0xc3, 0x28])));
+    await f.command("chiffrer", f.file("z".repeat(1401)));
+    assert.deepEqual(f.pages, []);
+    await f.command("chiffrer", f.file(plaintext));
+    const copy = f.pages[0].options.sections[1].buttons[0].onPress;
+    f.setPlace({ channelId: otherChannel });
+    copy();
+    f.setPlace({ channelId: channel });
+    f.toggle(false);
+    assert.equal(f.pages[0].revoked, true);
+    copy();
+    assert.deepEqual(f.copied, []);
+    f.unload();
+    assert.equal(f.registrations, 0);
+});
