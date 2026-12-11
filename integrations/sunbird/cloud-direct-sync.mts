@@ -11,6 +11,7 @@ import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-jso
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload } from "./cloud-manual-download.mjs";
 import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
+import { cloudThemeUploadTitle, runManualCloudThemeUpload, type SunbirdCloudThemeHost } from "./cloud-manual-theme.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudCheckpointItem, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
 import { createUploadCheckpoint } from "./cloud-upload-checkpoint.mjs";
 import { createSunbirdUploadProgress, type SunbirdUploadItem, type SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
@@ -62,7 +63,7 @@ interface Host {
             execute(args: string, context: CommandContext): Promise<void>;
         }): void;
     };
-    themes?: Partial<SunbirdQuickCssHost>;
+    themes?: Partial<SunbirdQuickCssHost> & SunbirdCloudThemeHost;
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
     createKey?(isCurrent: () => boolean): Promise<string>;
     onConfigured?(): void;
@@ -122,6 +123,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
         sendingSettings?: PendingWrite;
+        themeUploadGuard?(): boolean;
         css?: ReturnType<typeof prepareSunbirdQuickCss>;
         settingsCheckpoint?: SunbirdUploadItem;
         cssCheckpoint?: SunbirdUploadItem;
@@ -261,7 +263,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 // precede the request. Recheck the account and association at dispatch.
                 if (!await checkRememberedOwner(started) || !ownsRememberedProfile(started)) throw new SunbirdCloudJsonError("credential_changed");
             }
-            if (init.method === "PUT" && started.sendingSettings?.canSend?.() === false) {
+            if (init.method === "PUT" && (started.sendingSettings?.canSend?.() === false || started.themeUploadGuard?.() === false)) {
                 throw new SunbirdCloudJsonError("credential_changed");
             }
             return host.fetch(url, init);
@@ -352,7 +354,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     function isWasmSyncActive(current: Session) {
         return isCurrent(current) && !current.manual && !current.uploadOnly && canPair(current.accountId)
-            && isWasmForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
+            && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
     }
 
     async function applyWasmSettings(current: Session, entry: CloudManifestEntry, changes: readonly PendingWasmSetting[]) {
@@ -503,34 +505,50 @@ export function registerSunbirdCloudDirect<Baseline>(
         return current.manual || current.uploadOnly || Boolean(current.settingsCheckpoint);
     }
 
-    function isWasmForeground(current: Session) {
+    function isSessionForeground(current: Session) {
         const { ui } = host;
         return typeof ui.currentPlace === "function"
             && resolveSunbirdCommandAccount(ui, { currentUserId: current.accountId }) === current.accountId;
     }
 
     function canDownloadWasm(current: Session) {
-        return !current.manual && !current.uploadOnly && typeof host.prepareWasmRestore === "function" && isWasmForeground(current);
+        return !current.manual && !current.uploadOnly && typeof host.prepareWasmRestore === "function" && isSessionForeground(current);
     }
 
-    async function runManualTransfer(direction: "upload" | "download" | "downloadWasm", expected?: Session) {
+    function canUploadTheme(current: Session) {
+        return canUploadManually(current) && typeof host.prepareNonceSource === "function"
+            && typeof host.themes?.supported === "function" && typeof host.themes.list === "function"
+            && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
+    }
+
+    async function runManualTransfer(direction: "upload" | "uploadTheme" | "download" | "downloadWasm", expected?: Session) {
         const current = session;
         if (!current || (expected && expected !== current) || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
         const onlyWasm = direction === "downloadWasm";
+        const onlyTheme = direction === "uploadTheme";
         if (direction === "upload" && !canUploadManually(current)) return;
+        if (onlyTheme && !canUploadTheme(current)) return;
         if (direction === "download" && !current.manual) return;
         if (onlyWasm && !canDownloadWasm(current)) return;
         current.actionOpen = true;
-        const active = () => isCurrent(current) && canPair(current.accountId) && (!onlyWasm || isWasmForeground(current));
+        const active = () => isCurrent(current) && canPair(current.accountId) && (!onlyWasm || isSessionForeground(current))
+            && (!onlyTheme || canUploadTheme(current));
         try {
             await current.receiving;
             if (!active()) return;
             const { cloud, crypto } = current;
             const { themes, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, ui } = host;
-            if (direction === "upload") {
+            if (direction === "upload" || onlyTheme) {
                 const nonceSource = current.nonceSource ?? await host.prepareNonceSource?.();
                 if (!active()) return;
                 if (!nonceSource) return status("Le chiffrement des envois Cloud n’est pas disponible sur cet appareil.");
+                if (onlyTheme) {
+                    await runManualCloudThemeUpload({
+                        cloud, crypto, nonceSource, themes, ui, active,
+                        setDispatchGuard(check) { current.themeUploadGuard = check; }
+                    });
+                    return;
+                }
                 const initial = capture(current.uploadOnly);
                 const uploadThemes = current.manual || current.uploadOnly || current.cssCheckpoint ? themes : undefined;
                 const result = await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes: uploadThemes, prepareInitialSettings, ui, active });
@@ -545,7 +563,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             } else {
                 await runManualCloudDownload({
                     cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm,
-                    isWasmActive: () => isWasmForeground(current),
+                    isWasmActive: () => isSessionForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },
                     ui, active
                 });
@@ -999,7 +1017,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") }] : []),
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
-                    ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
+                    ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : []),
+                ...(canUploadTheme(current) ? [{ label: cloudThemeUploadTitle, onPress: () => runManualTransfer("uploadTheme", current) }] : [])
             ];
         },
         readThemeSelection() {

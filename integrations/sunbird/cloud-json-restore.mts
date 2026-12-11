@@ -13,12 +13,12 @@ import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
 
 // The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
-const migrationCommonJs: Pick<typeof migrationEngine, "parseBackupObject"> | undefined =
+const migrationCommonJs: Pick<typeof migrationEngine, "MAX_THEMES" | "parseBackupObject" | "safeThemeName"> | undefined =
     Reflect.get(migrationEngine, "default");
 const preferencesCommonJs: Pick<typeof preferencesModule,
     "includesSunbirdPreferences" | "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"> | undefined =
     Reflect.get(preferencesModule, "default");
-const { parseBackupObject } = migrationCommonJs ?? migrationEngine;
+const { MAX_THEMES, parseBackupObject, safeThemeName } = migrationCommonJs ?? migrationEngine;
 const { includesSunbirdPreferences, readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences } =
     preferencesCommonJs ?? preferencesModule;
 
@@ -193,6 +193,59 @@ export async function writeSunbirdCloudJsonSettings(
     if (!mergeSunbirdPreferences(plugins, changes)) return entry.etag;
     const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
     return (await putSettings(cloud, entry.etag, ciphertext, isCurrent)).etag;
+}
+
+export function isSunbirdCloudThemeFile(value: unknown): value is string {
+    return safeThemeName(value) && /\.theme\.css$/i.test(value) && readSunbirdThemeSelection([value])?.[0] === value;
+}
+
+async function readThemeAddition(
+    cloud: Pick<Cloud, "getSettings">,
+    session: DecryptSession,
+    entry: CloudManifestEntry,
+    file: string,
+    isCurrent: () => boolean
+) {
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    if (!isSunbirdCloudThemeFile(file)) throw new SunbirdCloudJsonError("invalid_request");
+    const backup = await readSettingsBackup(cloud, session, entry);
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    const { settings } = parseBackupObject(backup);
+    const selection = Object.hasOwn(settings, "enabledThemes") ? settings.enabledThemes : [];
+    if (!Array.isArray(selection) || selection.length > MAX_THEMES || !selection.every(value =>
+        safeThemeName(value) || (typeof value === "string" && readSunbirdThemeSelection([value])?.[0] === value)
+    )) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+    const alreadyPresent = selection.includes(file);
+    if (!alreadyPresent && selection.length >= MAX_THEMES) throw new SunbirdCloudJsonError("capacity");
+    return { backup, settings, selection, alreadyPresent };
+}
+
+export async function checkSunbirdCloudJsonThemeAddition(
+    cloud: Pick<Cloud, "getSettings">,
+    session: DecryptSession,
+    entry: CloudManifestEntry,
+    file: string,
+    isCurrent: () => boolean
+) {
+    return (await readThemeAddition(cloud, session, entry, file, isCurrent)).alreadyPresent;
+}
+
+export async function writeSunbirdCloudJsonThemeAddition(
+    cloud: Pick<Cloud, "getSettings" | "putSettings">,
+    session: WriteSession,
+    entry: CloudManifestEntry,
+    file: string,
+    nonceSource: SunbirdCloudNonceSource,
+    isCurrent: () => boolean
+) {
+    const { backup, settings, selection, alreadyPresent } = await readThemeAddition(cloud, session, entry, file, isCurrent);
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    if (alreadyPresent) return entry;
+    settings.enabledThemes = [...selection, file];
+    const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
+    return putSettings(cloud, entry.etag, ciphertext, isCurrent);
 }
 
 function normalizedQuickCss(css: string) {
