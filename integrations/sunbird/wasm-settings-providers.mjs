@@ -8,11 +8,11 @@ export const wasmSettingsSuite = "org.midnightcord.display";
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
 function switchSetting(option, key, title) {
-    return { option, key, title, default: true, kind: { type: "switch" } };
+    return { option, key, title, default: true, kind: { type: "switch" }, writable: true };
 }
 
 /** @type {Provider} */
-export const notificationVolumeProvider = {
+const notificationVolumeProvider = {
     id: "Midnightcord-NotificationVolume",
     package: "midnightcord-notification-volume",
     plugin: "NotificationVolume",
@@ -58,6 +58,8 @@ export function isSharedSettingValue(kind, value) {
     if (kind.type === "switch") return typeof value === "boolean";
     return typeof value === "number" && Number.isFinite(value) && value >= kind.min && value <= kind.max;
 }
+
+export const sharedSettingTitles = new Map(wasmSettingsProviders.flatMap(({ fields }) => fields.map(({ key, title }) => [key, title])));
 
 export const sharedPortableSettingFields = wasmSettingsProviders.flatMap(({ plugin, fields }) =>
     fields.map(({ option, key, kind }) => kind.type === "switch" ? { plugin, option, key } : {

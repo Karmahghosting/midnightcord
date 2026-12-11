@@ -187,17 +187,27 @@ test("returns only the unauthorised Cloud error to the session owner", async () 
 
 
 test("restores only the reviewed WASM volume and waits for the separate native decision", async () => {
-    const f = fixture({ answers: [1, 0] });
+    const f = fixture({ answers: [1, 1] });
     const data = JSON.stringify({ settings: { plugins: {
-        NotificationVolume: { notificationVolume: 0 }, UnitConverter: { myUnits: "metric" }
+        NotificationVolume: { notificationVolume: 0 }, VoiceChannelLog: { logVideo: false },
+        UnitConverter: { myUnits: "metric" }
     } } });
     f.options.cloud.getSettings = async expected => {
         f.calls.push(["settings", expected]);
         return { entry: expected, data: "", ciphertext: Buffer.from(data) };
     };
-    f.options.prepareVolumeRestore = value => {
-        assert.equal(value, 0);
-        return {
+    f.options.prepareWasmRestore = preferences => {
+        assert.equal(preferences.NotificationVolume.notificationVolume, 0);
+        assert.equal(preferences.VoiceChannelLog.logVideo, false);
+        return [{
+            key: "sunbirdVoiceLogVideo",
+            label: "Journal vocal · Caméras",
+            preview: "Journal vocal · Caméras · activé → désactivé",
+            isUnchanged: () => true,
+            begin() { assert.fail("only the chosen setting should open consent"); }
+        }, {
+            key: "sunbirdNotificationVolume",
+            label: "Volume des notifications",
             preview: "Volume des notifications · 42 % → 0 %",
             isUnchanged: () => true,
             begin() {
@@ -207,31 +217,34 @@ test("restores only the reviewed WASM volume and waits for the separate native d
                     close() { f.calls.push("close native consent"); }
                 };
             }
-        };
+        }];
     };
-    f.options.setVolumeCleanup = close => f.calls.push(close ? "bind native consent" : "unbind native consent");
+    f.options.setWasmCleanup = close => f.calls.push(close ? "bind native consent" : "unbind native consent");
     await f.run();
-    assert.deepEqual(f.sheets[0].options, ["Réglages", "Volume des notifications", "Annuler"]);
-    assert.equal(f.sheets[1].title, "Volume des notifications Cloud · v4");
+    assert.deepEqual(f.sheets[0].options, ["Réglages", "Réglages Rust", "Annuler"]);
+    assert.equal(f.sheets[1].title, "Réglages Rust Cloud · v4");
+    assert.deepEqual(f.sheets[1].options, ["Journal vocal · Caméras", "Volume des notifications", "Annuler"]);
     assert.match(f.sheets[1].text, /42 % → 0 %/u);
     assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt", "manifest",
         "open native consent", "bind native consent", "close native consent", "unbind native consent"]);
-    assert.deepEqual(f.toasts, ["Le réglage du volume des notifications a été enregistré."]);
+    assert.deepEqual(f.toasts, ["Le réglage du module Rust a été enregistré."]);
 });
 
 test("a stale Cloud review cannot open write consent, and stopping dismisses a pending volume operation", async () => {
     const stale = fixture({ revisions: [[settings], [entry("settings", 5)]], answers: [1, 0] });
-    stale.options.prepareVolumeRestore = () => ({
+    stale.options.prepareWasmRestore = () => [{
+        key: "sunbirdNotificationVolume",
+        label: "Volume des notifications",
         preview: "Volume",
         isUnchanged: () => true,
         begin() { assert.fail("stale revision must not open the native dialog"); }
-    });
+    }];
     await stale.run();
     assert.match(stale.toasts[0], /sauvegarde Cloud a changé/u);
 
     const switched = fixture({ answers: [1] });
-    switched.options.prepareVolumeRestore = () => { assert.fail("another account must not read the backup"); };
-    switched.options.isVolumeActive = () => false;
+    switched.options.prepareWasmRestore = () => { assert.fail("another account must not read the backup"); };
+    switched.options.isWasmActive = () => false;
     await switched.run();
     assert.deepEqual(switched.calls, ["manifest"]);
     assert.deepEqual(switched.toasts, []);
@@ -240,7 +253,9 @@ test("a stale Cloud review cannot open write consent, and stopping dismisses a p
     const opened = Promise.withResolvers();
     const result = Promise.withResolvers();
     let closed = false;
-    waiting.options.prepareVolumeRestore = () => ({
+    waiting.options.prepareWasmRestore = () => [{
+        key: "sunbirdNotificationVolume",
+        label: "Volume des notifications",
         preview: "Volume",
         isUnchanged: () => true,
         begin() {
@@ -249,8 +264,8 @@ test("a stale Cloud review cannot open write consent, and stopping dismisses a p
                 close() { closed = true; result.resolve("denied"); }
             };
         }
-    });
-    waiting.options.setVolumeCleanup = close => { if (close) opened.resolve(close); };
+    }];
+    waiting.options.setWasmCleanup = close => { if (close) opened.resolve(close); };
     const download = waiting.run();
     const close = await opened.promise;
     waiting.disable();

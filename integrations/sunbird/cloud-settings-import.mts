@@ -16,11 +16,11 @@ import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
-import { describeSunbirdVolumeRestore, type PrepareSunbirdVolumeRestore } from "./wasm-settings-backup.mts";
+import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
+import { sharedSettingTitles } from "./wasm-settings-providers.mjs";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
-const wasmVolumeKey = "sunbirdNotificationVolume";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 type SettingField = typeof portableSettingFields[number];
 type SettingDefinition = {
@@ -102,7 +102,7 @@ export function registerCloudSettingsImport(
     nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>,
     canPresentOnboarding?: () => boolean,
     readOnlySettings: ReadOnlySettings = {},
-    prepareVolumeRestore?: PrepareSunbirdVolumeRestore
+    prepareWasmRestore?: PrepareSunbirdWasmRestore
 ) {
     let unloaded = false;
     let activeAccount: string | undefined;
@@ -113,18 +113,19 @@ export function registerCloudSettingsImport(
     }
 
     function readLocalSetting(key: string) {
-        return settings[key] ?? readOnlySettings[key]?.read();
+        return sharedSettingTitles.has(key) ? readOnlySettings[key]?.read() : settings[key] ?? readOnlySettings[key]?.read();
     }
 
-    function plan(preferences: Preferences, hasSeparateVolumeRestore = false) {
+    function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = []) {
         const changes = [];
         const unavailable = [];
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
             const value = preferenceValue(preferences, field);
             if (value === undefined) continue;
-            if (key === wasmVolumeKey) {
-                if (!hasSeparateVolumeRestore) unavailable.push("Volume des notifications");
+            const wasmTitle = sharedSettingTitles.get(key);
+            if (wasmTitle) {
+                if (!wasmPlans.some(candidate => candidate.key === key)) unavailable.push(wasmTitle);
                 continue;
             }
             const definition = definitions[key];
@@ -181,7 +182,7 @@ export function registerCloudSettingsImport(
 
     function readSyncSetting(field: SettingField, uploadOnly: boolean) {
         const { key } = field;
-        if (key === wasmVolumeKey && !uploadOnly) return;
+        if (sharedSettingTitles.has(key) && !uploadOnly) return;
         const property = Object.getOwnPropertyDescriptor(settings, key);
         if (uploadOnly) {
             if ((!property || !Object.hasOwn(definitions, key) || !definitions[key]) && !readOnlySettings[key]) return;
@@ -384,7 +385,7 @@ export function registerCloudSettingsImport(
         direct = registerSunbirdCloudDirect(
             {
                 ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
-                remembered, prepareInitialSettings, prepareSettingsDownload, prepareVolumeRestore, onConfigured: () => firstRun?.markHandled()
+                remembered, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, onConfigured: () => firstRun?.markHandled()
             },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile, recordSettingsUpload
         );
@@ -452,10 +453,9 @@ export function registerCloudSettingsImport(
                     return reply("Le fichier de réglages est illisible.");
                 }
 
-                const volumeIsActive = () => typeof host.ui.currentPlace === "function" && active();
-                const volumeValue = preferences.NotificationVolume?.notificationVolume;
-                const volume = volumeValue !== undefined && volumeIsActive() ? prepareVolumeRestore?.(volumeValue) : undefined;
-                const proposed = plan(preferences, Boolean(volume));
+                const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
+                const wasmPlans = wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+                const proposed = plan(preferences, wasmPlans);
                 const { changes, unavailable } = proposed;
                 let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
                 let cssNotice = "";
@@ -470,43 +470,23 @@ export function registerCloudSettingsImport(
                 const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
                 const theme = themePlan?.kind === "ready" ? themePlan : undefined;
                 const settingsPreview = previewPlan(proposed).trim();
-                const notes = [settingsPreview, cssNotice, themePlan?.preview, volume?.preview].filter(Boolean).join("\n\n");
-                if (!changes.length && !css && !theme && !volume) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
+                const notes = [settingsPreview, cssNotice, themePlan?.preview, wasmPlans.map(candidate => candidate.preview).join("\n")]
+                    .filter(Boolean).join("\n\n");
+                if (!changes.length && !css && !theme && !wasmPlans.length) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
 
-                const actions: { label: string; settings?: true; css?: true; theme?: true; volume?: true; }[] = [];
-                if (changes.length) actions.push({ label: css || theme || volume ? "Appliquer les réglages" : "Appliquer", settings: true });
+                const actions: { label: string; settings?: true; css?: true; theme?: true; wasm?: SunbirdWasmRestore; }[] = [];
+                if (changes.length) actions.push({ label: css || theme || wasmPlans.length ? "Appliquer les réglages" : "Appliquer", settings: true });
                 if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
                 if (css) actions.push({ label: "Importer le QuickCSS", css: true });
                 if (theme) actions.push({ label: "Choisir un thème installé", theme: true });
-                if (volume) actions.push({ label: "Restaurer le volume des notifications", volume: true });
+                for (const wasm of wasmPlans) actions.push({ label: wasm.label, wasm });
                 const selected = actions[await host.ui.showSheet({
                     title,
                     text: [notes, css?.preview].filter(Boolean).join("\n\n"),
                     options: [...actions.map(({ label }) => label), "Annuler"]
                 })];
                 if (!active() || !selected) return;
-                if (selected.volume && volume) {
-                    if (!volumeIsActive()) return;
-                    let operation: ReturnType<typeof volume.begin> = null;
-                    try {
-                        if (!volume.isUnchanged()) {
-                            if (volumeIsActive()) reply("Le volume a changé pendant l’aperçu. Relance la restauration.");
-                            return;
-                        }
-                        if (!volumeIsActive()) return;
-                        operation = volume.begin();
-                        if (!volumeIsActive()) return;
-                        if (!operation) return reply("Le volume des notifications est indisponible sur cet appareil.");
-                        const result = await operation.result;
-                        const message = describeSunbirdVolumeRestore(result);
-                        if (message && volumeIsActive()) reply(message);
-                    } catch {
-                        if (volumeIsActive()) reply("Impossible de restaurer le volume des notifications.");
-                    } finally {
-                        try { operation?.close(); } catch { }
-                    }
-                    return;
-                }
+                if (selected.wasm) return await runWasmRestore(selected.wasm, wasmIsActive, reply);
                 if (selected.theme && theme) {
                     const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
                     if (!active() || outcome === "cancelled") return;

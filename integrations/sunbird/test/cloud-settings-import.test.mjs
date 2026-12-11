@@ -13,7 +13,7 @@ const privateFixture = "fixture-sensitive-content";
 
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
-    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareVolumeRestore
+    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -88,7 +88,7 @@ function fixture({
             copy(text) { copied.push(JSON.parse(text)); },
             showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve }))
         }
-    }, definitions, settings, undefined, undefined, undefined, prepareVolumeRestore);
+    }, definitions, settings, undefined, undefined, undefined, prepareWasmRestore);
     const run = (text, userId = account) => activeCommand.execute("", {
         currentUserId: userId,
         options: { fichier: { filename: "midnightcord-sunbird.json", contentType: "application/json", data: Buffer.from(text) } },
@@ -156,9 +156,13 @@ function volumeRestoreFixture() {
         calls,
         finish(status) { finish(status); },
         changeLocal() { unchanged = false; },
-        prepare(value) {
+        prepare(preferences) {
+            const value = preferences.NotificationVolume?.notificationVolume;
+            if (value === undefined) return [];
             calls.push(["preview", value]);
-            return {
+            return [{
+                key: "sunbirdNotificationVolume",
+                label: "Volume des notifications",
                 preview: `Volume des notifications · 45 % → ${value} %`,
                 isUnchanged: () => unchanged,
                 begin() {
@@ -168,14 +172,14 @@ function volumeRestoreFixture() {
                         close() { calls.push("close"); }
                     };
                 }
-            };
+            }];
         }
     };
 }
 
 test("volume zero uses its own consent only and leaves other local restore actions untouched", async () => {
     const volume = volumeRestoreFixture();
-    const f = fixture({ foregroundAccount: account, writableWasmVolume: true, quickCss: ".old {}", prepareVolumeRestore: volume.prepare });
+    const f = fixture({ foregroundAccount: account, writableWasmVolume: true, quickCss: ".old {}", prepareWasmRestore: volume.prepare });
     const data = JSON.stringify({
         settings: { plugins: { NotificationVolume: { notificationVolume: 0 }, UnitConverter: { myUnits: "metric" } } },
         quickCss: ".new {}"
@@ -184,7 +188,7 @@ test("volume zero uses its own consent only and leaves other local restore actio
     assert.deepEqual(volume.calls, [["preview", 0]]);
     assert.match(f.sheets[0].text, /Volume des notifications · 45 % → 0 %/u);
     assert.deepEqual(f.sheets[0].options, [
-        "Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Restaurer le volume des notifications", "Annuler"
+        "Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Volume des notifications", "Annuler"
     ]);
     f.sheets[0].resolve(3);
     await Promise.resolve();
@@ -192,7 +196,7 @@ test("volume zero uses its own consent only and leaves other local restore actio
     assert.deepEqual(f.replies, []);
     volume.finish("applied");
     await running;
-    assert.deepEqual(f.replies, ["Le réglage du volume des notifications a été enregistré."]);
+    assert.deepEqual(f.replies, ["Le réglage du module Rust a été enregistré."]);
     assert.deepEqual(volume.calls, [["preview", 0], "request native approval", "close"]);
     assert.equal(f.values.sunbirdNotificationVolume, 45);
     assert.equal(f.values.unitConverterUnits, "imperial");
@@ -202,11 +206,11 @@ test("volume zero uses its own consent only and leaves other local restore actio
 
 test("volume remains outside the JS setter plan and requires a foreground account and a valid explicit value", async () => {
     const volume = volumeRestoreFixture();
-    const noForeground = fixture({ writableWasmVolume: true, prepareVolumeRestore: volume.prepare });
+    const noForeground = fixture({ writableWasmVolume: true, prepareWasmRestore: volume.prepare });
     await noForeground.run(volumeBackup);
     assert.equal(noForeground.values.sunbirdNotificationVolume, 45);
     assert.deepEqual(noForeground.sheets, []);
-    const foreground = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+    const foreground = fixture({ foregroundAccount: account, prepareWasmRestore: volume.prepare });
     await foreground.run('{"plugins":{"NotificationVolume":{"notificationVolume":101}}}');
     await foreground.run('{"plugins":{"NotificationVolume":{"unrelated":5}}}');
     assert.deepEqual(foreground.sheets, []);
@@ -216,14 +220,14 @@ test("volume remains outside the JS setter plan and requires a foreground accoun
 test("cancel, local changes or a lost foreground block the native volume request", async () => {
     for (const scenario of ["cancel", "local change", "foreground change"]) {
         const volume = volumeRestoreFixture();
-        const f = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+        const f = fixture({ foregroundAccount: account, prepareWasmRestore: volume.prepare });
         const running = f.run(volumeBackup);
         if (scenario === "local change") volume.changeLocal();
         if (scenario === "foreground change") f.setForeground(otherAccount);
         f.sheets[0].resolve(scenario === "cancel" ? 1 : 0);
         await running;
         assert.deepEqual(volume.calls, [["preview", 0]]);
-        if (scenario === "local change") assert.match(f.replies.at(-1), /volume a changé pendant l’aperçu/u);
+        if (scenario === "local change") assert.match(f.replies.at(-1), /réglage a changé pendant l’aperçu/u);
         else assert.deepEqual(f.replies, []);
     }
 });
@@ -231,7 +235,7 @@ test("cancel, local changes or a lost foreground block the native volume request
 test("denial and late results after an account switch or unload only close their own request", async () => {
     for (const scenario of ["denied", "switched account", "unloaded"]) {
         const volume = volumeRestoreFixture();
-        const f = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+        const f = fixture({ foregroundAccount: account, prepareWasmRestore: volume.prepare });
         const running = f.run(volumeBackup);
         f.sheets[0].resolve(0);
         await Promise.resolve();

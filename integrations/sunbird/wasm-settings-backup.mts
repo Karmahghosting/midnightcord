@@ -1,38 +1,69 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { isSnowflake } from "./portable-settings.mjs";
-import { isSharedSettingValue, notificationVolumeProvider, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import type { SunbirdPreferences } from "./preferences.ts";
+import { isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
 
 type Provider = typeof wasmSettingsProviders[number];
 type Value = boolean | number;
-const volume = notificationVolumeProvider.fields[0];
+type Field = Provider["fields"][number];
 
-export type SunbirdVolumeWriteStatus = "applied" | "applied-stale" | "unchanged" | "conflict" | "denied" | "unavailable"
+type SunbirdWasmWriteStatus = "applied" | "applied-stale" | "unchanged" | "conflict" | "denied" | "unavailable"
     | "busy" | "save-failed" | "callback-failed";
 
-interface VolumeWrite {
-    result: Promise<SunbirdVolumeWriteStatus>;
+interface WasmWrite {
+    result: Promise<SunbirdWasmWriteStatus>;
     close(): void;
 }
-interface SunbirdVolumeRestore {
+export interface SunbirdWasmRestore {
+    key: string;
+    label: string;
     preview: string;
     isUnchanged(): boolean;
-    begin(): VolumeWrite | null;
+    begin(): WasmWrite | null;
 }
 
-export type PrepareSunbirdVolumeRestore = (value: unknown) => SunbirdVolumeRestore | undefined;
+export type PrepareSunbirdWasmRestore = (preferences: SunbirdPreferences) => SunbirdWasmRestore[];
 
-export function describeSunbirdVolumeRestore(status: SunbirdVolumeWriteStatus) {
+function describeWrite(status: SunbirdWasmWriteStatus) {
     switch (status) {
-        case "applied": return "Le réglage du volume des notifications a été enregistré.";
-        case "unchanged": return "Le volume des notifications correspond déjà à la sauvegarde.";
-        case "conflict": return "Le volume a changé pendant la confirmation. Rouvre la restauration.";
+        case "applied": return "Le réglage du module Rust a été enregistré.";
+        case "unchanged": return "Le réglage correspond déjà à la sauvegarde.";
+        case "conflict": return "Le réglage a changé pendant la confirmation. Rouvre la restauration.";
         case "denied":
         case "applied-stale": return;
-        case "busy": return "Le module de volume traite déjà une modification. Réessaie dans un instant.";
-        case "save-failed": return "Sunbird n’a pas pu enregistrer le volume. Vérifie le réglage avant de réessayer.";
-        case "callback-failed": return "Le volume a été enregistré. Redémarre le module pour terminer l’application.";
-        default: return "Le module de volume des notifications est indisponible.";
+        case "busy": return "Le module traite déjà une modification. Réessaie dans un instant.";
+        case "save-failed": return "Sunbird n’a pas pu enregistrer le réglage. Vérifie sa valeur avant de réessayer.";
+        case "callback-failed": return "Le réglage a été enregistré. Redémarre le module pour terminer l’application.";
+        default: return "Ce réglage de module Rust est indisponible.";
+    }
+}
+
+export async function runWasmRestore(
+    plan: SunbirdWasmRestore,
+    active: () => boolean,
+    notice: (message: string) => void,
+    setCleanup?: (close: (() => void) | undefined) => void
+) {
+    let write: WasmWrite | null = null;
+    try {
+        if (!active()) return;
+        const unchanged = plan.isUnchanged();
+        if (!active()) return;
+        if (!unchanged) return notice("Le réglage a changé pendant l’aperçu. Rouvre la restauration.");
+        write = plan.begin();
+        if (!active()) return;
+        if (!write) return notice("Sunbird ne peut pas ouvrir la confirmation de ce réglage.");
+        setCleanup?.(write.close);
+        const outcome = await write.result;
+        if (!active()) return;
+        const message = describeWrite(outcome);
+        if (message) notice(message);
+    } catch {
+        if (active()) notice("Impossible de restaurer ce réglage de module Rust.");
+    } finally {
+        try { write?.close(); } catch { }
+        setCleanup?.(undefined);
     }
 }
 
@@ -46,7 +77,7 @@ interface Access { account: string; lease: ReadConsent; approved: boolean; }
 interface Host {
     settings: {
         requestSidecarRead?(id: string): ReadConsent | null;
-        requestSidecarWrite?(id: string, key: string, expected: number, next: number): VolumeWrite | null;
+        requestSidecarWrite?(id: string, key: string, expected: Value, next: Value): WasmWrite | null;
     };
     ui: { currentPlace?(): { currentUserId?: string | null; }; toast?(message: string): void; };
     onAccountSwitch?(handler: () => void): void;
@@ -62,7 +93,7 @@ export function registerWasmSettingsBackup(host: Host) {
     let accountRevision = 0;
     const grants = new Map<string, Access>();
     let pending: Access | undefined;
-    let writing: { access: Access; write: VolumeWrite; } | undefined;
+    let writing: { access: Access; write: WasmWrite; } | undefined;
 
     function foreground() {
         if (!active) return;
@@ -133,28 +164,49 @@ export function registerWasmSettingsBackup(host: Host) {
         }
     }
 
-    const prepareVolumeRestore: PrepareSunbirdVolumeRestore = value => {
-        if (!requestWrite || typeof value !== "number" || !isSharedSettingValue(volume.kind, value)) return;
-        const access = grants.get(notificationVolumeProvider.id);
-        const previous = read(notificationVolumeProvider)?.[volume.option];
-        if (!access || typeof previous !== "number" || previous === value) return;
-        const isUnchanged = () => grants.get(notificationVolumeProvider.id) === access && read(notificationVolumeProvider)?.[volume.option] === previous;
+    function planRestore(provider: Provider, field: Field, access: Access, previous: Value, value: Value): SunbirdWasmRestore | undefined {
+        if (!requestWrite || previous === value) return;
+        const label = provider.fields.length === 1 ? field.title : provider.title + " · " + field.title;
+        const showValue = (setting: Value) => typeof setting === "number" ? setting + " %" : setting ? "activé" : "désactivé";
+        const isUnchanged = () => grants.get(provider.id) === access && read(provider)?.[field.option] === previous;
         return {
-            preview: "Volume des notifications · " + previous + " % → " + value + " %",
+            key: field.key,
+            label,
+            preview: label + " · " + showValue(previous) + " → " + showValue(value),
             isUnchanged,
             begin() {
                 if (writing || !isUnchanged()) return null;
-                const write = requestWrite(notificationVolumeProvider.id, volume.option, previous, value);
+                const write = requestWrite(provider.id, field.option, previous, value);
                 if (!write) return null;
                 const current = { access, write };
                 writing = current;
-                if (grants.get(notificationVolumeProvider.id) !== access || foreground() !== access.account) {
+                if (grants.get(provider.id) !== access || foreground() !== access.account) {
                     closeWrite(current);
                     return null;
                 }
                 return { result: write.result, close: () => closeWrite(current) };
             }
         };
+    }
+
+    const prepareWasmRestore: PrepareSunbirdWasmRestore = preferences => {
+        const plans = [];
+        for (const provider of wasmSettingsProviders) {
+            if (!Object.hasOwn(preferences, provider.plugin)) continue;
+            const requested = preferences[provider.plugin];
+            if (!requested || typeof requested !== "object") continue;
+            const access = grants.get(provider.id);
+            const current = access && read(provider);
+            if (!access || !current) continue;
+            for (const field of provider.fields) {
+                if (!field.writable || !Object.hasOwn(requested, field.option)) continue;
+                const next = requested[field.option];
+                if (!isSharedSettingValue(field.kind, next)) continue;
+                const plan = planRestore(provider, field, access, current[field.option], next);
+                if (plan) plans.push(plan);
+            }
+        }
+        return plans;
     };
 
     host.onAccountSwitch(revokeAll);
@@ -162,7 +214,7 @@ export function registerWasmSettingsBackup(host: Host) {
     return {
         title: "Réglages des modules Rust",
         description: "Autorise les modules à inclure leurs réglages dans les exports locaux et les sauvegardes Cloud en envoi uniquement.",
-        prepareVolumeRestore: requestWrite && prepareVolumeRestore,
+        prepareWasmRestore: requestWrite && prepareWasmRestore,
         readOnlySettings: Object.fromEntries(wasmSettingsProviders.flatMap(provider =>
             provider.fields.map(field => [field.key, {
                 title: field.title,

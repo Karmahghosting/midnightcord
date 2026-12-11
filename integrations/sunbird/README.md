@@ -138,7 +138,7 @@ Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, com
 
 Avec **--wasm** et le SDK candidat, Backpack peut inclure le volume des notifications, les filtres du journal vocal et les deux placements de l’état vocal dans les exports locaux et les sauvegardes Cloud en mode envoi uniquement. Sunbird demande un accord par module pour la session en cours. Le journal et l’état vocal restent limités à l’appel actif sur Sunbird.
 
-Pour rétablir un volume sauvegardé, autorise la lecture du volume dans Backpack, puis choisis **Volume des notifications** lors d’une réception Cloud manuelle ou **Restaurer le volume des notifications** dans l’import JSON. Sunbird affiche la valeur actuelle et la valeur sauvegardée avant de confirmer l’application sur l’appareil.
+Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’état vocal, autorise la lecture du module dans Backpack. Choisis ensuite **Réglages Rust** lors d’une réception Cloud manuelle, ou sélectionne le réglage dans l’import JSON. Sunbird affiche l’ancienne et la nouvelle valeur avant de confirmer leur application sur l’appareil, réglage par réglage.
 
 **SaveFavoriteGIFs** exporte les liens des favoris Discord au format texte Classic, compatible avec l’import Teams GIF. Active le module puis sélectionne `/midnightcord-exporter-gifs` ou le bouton d’export dans Backpack. L’enregistrement local demande les capacités Sunbird de lecture des favoris et de sélection d’un fichier de destination.
 

@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, spotify } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -48,6 +48,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         } }),
         settings: {
             ...(requestSidecarRead && { requestSidecarRead }),
+            ...(requestSidecarWrite && { requestSidecarWrite }),
             define(schema) {
                 assert.equal(descriptor, undefined, "one native settings page per bundle");
                 descriptor = schema;
@@ -290,6 +291,39 @@ test("the built desktop bundle announces the installed package version after an 
     assert.equal(f.privatePages[0].title, "Nouveautés · v1.32.5");
     assert.match(f.privatePages[0].sections[0].text, /Texte de la fixture/);
     assert.equal(seen.get(key), "1.32.5");
+});
+
+test("the desktop bundle restores only the approved and selected voice switch", async () => {
+    const id = "Midnightcord-VoiceChannelLog";
+    const snapshot = { logJoinLeave: true, logMuteDeafen: true, logVideo: true, logStream: true };
+    const writes = [];
+    let closed = 0;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        requestSidecarRead(peer) {
+            assert.equal(peer, id);
+            return { approved: Promise.resolve(true), read: () => snapshot, close() {} };
+        },
+        requestSidecarWrite(...args) {
+            writes.push(args);
+            return { result: Promise.resolve("applied"), close() { closed++; } };
+        }
+    });
+    const restore = () => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
+            plugins: { VoiceChannelLog: { logVideo: false, logStream: false }, UserVoiceShow: { showInMessages: false } }
+        })) } },
+        reply() {}
+    });
+    await restore();
+    assert.deepEqual(writes, []);
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    const actions = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    actions.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    await restore();
+    assert.deepEqual(writes, [[id, "logVideo", true, false]]);
+    assert.equal(closed, 1);
 });
 
 test("the built desktop bundle exports only the authorized WASM notification volume", async () => {

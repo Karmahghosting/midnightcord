@@ -129,21 +129,22 @@ test("a volume import compares the own approved snapshot and revokes an outstand
         onAccountSwitch(handler) { onSwitch = handler; },
         onUnload() {}
     });
-    assert.equal(module.prepareVolumeRestore(0), undefined, "host capability alone cannot access the volume");
+    const volumePlan = notificationVolume => module.prepareWasmRestore({ NotificationVolume: { notificationVolume } })[0];
+    assert.equal(volumePlan(0), undefined, "host capability alone cannot access the volume");
     module.buttons.find(button => button.label === "Inclure le volume dans mes sauvegardes").onPress();
     await setImmediate();
-    assert.equal(module.prepareVolumeRestore(42), undefined);
-    assert.equal(module.prepareVolumeRestore("20"), undefined);
-    assert.equal(module.prepareVolumeRestore(101), undefined);
-    assert.equal(module.prepareVolumeRestore(Number.NaN), undefined);
+    assert.equal(volumePlan(42), undefined);
+    assert.equal(volumePlan("20"), undefined);
+    assert.equal(volumePlan(101), undefined);
+    assert.equal(volumePlan(Number.NaN), undefined);
 
-    const stale = module.prepareVolumeRestore(0);
+    const stale = volumePlan(0);
     value = 55;
     assert.equal(stale.isUnchanged(), false);
     assert.equal(stale.begin(), null);
     assert.deepEqual(writes, []);
 
-    const plan = module.prepareVolumeRestore(0);
+    const plan = volumePlan(0);
     const operation = plan.begin();
     assert.deepEqual(writes[0].args, [id, "notificationVolume", 55, 0]);
     assert.equal(plan.begin(), null);
@@ -153,5 +154,58 @@ test("a volume import compares the own approved snapshot and revokes an outstand
     operation.close();
     assert.equal(writes[0].closes, 1);
     assert.equal(plan.isUnchanged(), false);
-    assert.equal(module.prepareVolumeRestore(0), undefined);
+    assert.equal(volumePlan(0), undefined);
+});
+
+
+test("prepares separate voice restores with Boolean values and binds each write to its approved provider", async () => {
+    let account = "123456789012345678";
+    let switched;
+    const writes = [];
+    const snapshots = {
+        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logMuteDeafen: false, logVideo: true, logStream: false },
+        "Midnightcord-UserVoiceShow": { showInMemberList: true, showInMessages: true }
+    };
+    const module = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(id) { return { approved: Promise.resolve(true), read: () => snapshots[id], close() {} }; },
+            requestSidecarWrite(...args) {
+                const result = Promise.withResolvers();
+                const record = { args, closed: 0, result };
+                writes.push(record);
+                return { result: result.promise, close() { record.closed++; result.resolve("denied"); } };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: account }) },
+        onAccountSwitch(handler) { switched = handler; },
+        onUnload() {}
+    });
+    const restore = () => module.prepareWasmRestore({
+        VoiceChannelLog: { logJoinLeave: "false", logMuteDeafen: false, logVideo: false, logStream: true, undeclared: true },
+        UserVoiceShow: { showInMemberList: false }
+    });
+    assert.deepEqual(restore(), []);
+    module.buttons.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
+    await setImmediate();
+
+    const [video, stream] = restore();
+    assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream"]);
+    assert.equal(video.preview, "Journal vocal · Caméras · activé → désactivé");
+    const running = video.begin();
+    assert.equal(stream.begin(), null);
+    assert.deepEqual(writes[0].args, ["Midnightcord-VoiceChannelLog", "logVideo", true, false]);
+    writes[0].result.resolve("applied");
+    assert.equal(await running.result, "applied");
+    running.close();
+
+    module.buttons.find(button => button.label === "Inclure les réglages de l’état vocal dans mes sauvegardes").onPress();
+    await setImmediate();
+    const members = restore().find(plan => plan.key === "sunbirdVoiceShowMembers");
+    const memberWrite = members.begin();
+    assert.deepEqual(writes[1].args, ["Midnightcord-UserVoiceShow", "showInMemberList", true, false]);
+    account = "223456789012345678";
+    switched();
+    assert.equal(await memberWrite.result, "denied");
+    assert.deepEqual(writes.map(write => write.closed), [1, 1]);
+    assert.deepEqual(restore(), []);
 });

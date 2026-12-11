@@ -349,9 +349,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let teamsCloudAccess;
     if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
         const readOnlySettings = Object.assign({}, ...desktopTools.map(([module]) => module?.readOnlySettings));
-        const volumeModule = desktopTools.find(([module]) => typeof module?.prepareVolumeRestore === "function")?.[0];
+        const wasmModule = desktopTools.find(([module]) => typeof module?.prepareWasmRestore === "function")?.[0];
         const cloud = registerCloudSettingsImport(
-            host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings, volumeModule?.prepareVolumeRestore
+            host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings, wasmModule?.prepareWasmRestore
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;

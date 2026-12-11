@@ -63,7 +63,7 @@ test("shares only the named module's approved setting declarations", () => {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
         assert.deepEqual(JSON.parse(enriched)["settings-share"], {
             suite: "org.midnightcord.display", coordinator: stem,
-            keys: keys.map(key => ({ key, kind: { type: "switch" } }))
+            keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true }))
         });
     }
     assert.throws(() => addSettingsShare(core, stem, "Midnightcord-CallTimer"), /inconnu/);
