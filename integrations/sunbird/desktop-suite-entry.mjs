@@ -4,6 +4,7 @@
  */
 
 import { registerChannelBadges } from "./channel-badges.mts";
+import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerFindReply } from "./find-reply.mts";
@@ -28,6 +29,7 @@ function registerDesktopTools(pluginHost) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     return [
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],

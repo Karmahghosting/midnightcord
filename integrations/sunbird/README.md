@@ -128,6 +128,8 @@ Pour rétablir un volume sauvegardé, autorise la lecture du volume dans Backpac
 
 **ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis le format texte ou JSON. Les messages contenant des spoilers ou des secrets détectés sont masqués.
 
+**CopyProfileColors** copie les deux couleurs du profil global depuis le menu utilisateur lorsque Sunbird peut lire le profil du compte sélectionné.
+
 **SaveProfile** exporte les champs disponibles dans le cache du profil actif avec `/midnightcord-sauvegarder-profil`. Le JSON local contient le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. La réapplication d’un profil dépend des capacités natives de Sunbird.
 
 **SaveVideos** enregistre une vidéo MP4 ou WebM jointe au message sélectionné, jusqu’à 8 Mio. Le menu du message ouvre le choix de la pièce jointe, puis le sélecteur d’enregistrement de Sunbird.

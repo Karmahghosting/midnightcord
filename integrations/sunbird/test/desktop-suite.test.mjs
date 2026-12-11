@@ -105,12 +105,14 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
     const f = await startFixture("desktop-suite-entry.mjs");
     assert.equal(f.values.previewMessageEnabled, false);
+    assert.equal(f.values.copyProfileColorsEnabled, false);
     assert.equal(f.values.memberCountEnabled, false);
     assert.equal(f.values.memberCountToolTip, true);
     assert.deepEqual(f.registered, { channelBadges: 0, serverTooltip: 0 });
     const data = new TextEncoder().encode(JSON.stringify({
         plugins: {
             PreviewMessage: { enabled: true },
+            CopyProfileColors: { enabled: true },
             PermissionsViewer: { enabled: true },
             SaveProfile: { enabled: true },
             FindReply: { enabled: true, includePings: true },
@@ -128,6 +130,7 @@ test("the desktop bundle restores and exports the optional modules through one C
         reply() { return "local"; }
     });
     assert.equal(f.values.previewMessageEnabled, true);
+    assert.equal(f.values.copyProfileColorsEnabled, true);
     assert.equal(f.values.findReplyIncludePings, true);
     assert.equal(f.values.channelBadgesShowText, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
