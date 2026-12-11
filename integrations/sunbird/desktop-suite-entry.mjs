@@ -12,6 +12,7 @@ import { startMidnightcord } from "./index.mjs";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
+import { registerPetPet } from "./petpet.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
@@ -36,6 +37,7 @@ function registerDesktopTools(pluginHost) {
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
+        [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],

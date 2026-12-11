@@ -96,6 +96,14 @@ Active **GifConvertor** dans les réglages Midnightcord, puis démarre le compag
 
 La commande **/midnightcord-convertir-gif** prend un fichier local et le code temporaire du compagnon. Elle accepte les images PNG, JPEG ou WebP statiques et les vidéos MP4 ou WebM de 15 secondes maximum. Le résultat conserve la durée de lecture à environ 10 images par seconde pour une vidéo, jusqu’à 320 px sur son plus grand côté. Une image statique peut atteindre 512 px. Le fichier d’origine et la copie GIF sont limités à 8 Mio. Vérifie l’aperçu avant d’enregistrer la copie, que tu peux ensuite joindre dans le composeur. Le compagnon tourne sans fenêtre sur 127.0.0.1:43922 pendant 30 minutes.
 
+### PetPet
+
+Active **PetPet** dans les réglages de la suite de bureau Sunbird, puis démarre le compagnon local.
+
+    node --import tsx integrations/sunbird/petpet-companion.mjs
+
+Dans **/petpet**, choisis une image locale PNG, JPEG ou WebP et saisis le code temporaire du compagnon. Le GIF utilise les dix images originales de la main, avec une taille de 128 px et un délai de 20 ms par défaut. Tu peux modifier ces deux valeurs. Le compagnon tourne hors ligne côté rendu et le sélecteur Sunbird permet d’enregistrer le GIF sur Windows. [Crédits des images](./petpet-frames/ATTRIBUTION.md)
+
 ## Compilation et tests
 
 Compiler et vérifier depuis la racine du dépôt.
