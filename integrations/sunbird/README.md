@@ -4,7 +4,7 @@ Ce build compile un plugin pour l’API native de Sunbird v0.8.1. Backpack ouvre
 
 ## Modules en test
 
-- **MessageReminders** ajoute des rappels au menu des messages et permet de les gérer depuis Backpack. Les rappels sont stockés par compte avec les identifiants du message et son échéance. Ils sont traités quand Sunbird identifie le compte actif. Si le compte n’est pas encore connu au démarrage, ouvre Backpack ou utilise l’action de rappel.
+- **MessageReminders** ajoute des rappels au menu des messages et permet de les gérer depuis Backpack. Pour une date précise, sélectionne **Choisir une date…** puis utilise `/midnightcord-rappel-date` dans le même salon. Backpack permet aussi de reporter un rappel à demain 9 h. Les rappels sont stockés par compte avec les identifiants du message et son échéance. Ils sont traités quand Sunbird identifie le compte actif. Si le compte n’est pas encore connu au démarrage, ouvre Backpack ou utilise l’action de rappel.
 - **SecretGuard** examine localement le texte des nouveaux messages avant l’envoi et affiche un avertissement sans recopier le texte détecté. Ce port couvre les nouveaux envois de texte.
 - **CopyEmojiMarkdown** copie le code des émojis personnalisés présents dans le texte du message sélectionné. Les codes Discord statiques et animés sont pris en charge.
 

@@ -24,9 +24,10 @@ const valid = {
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start } = {}) {
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true } = {}) {
     let clock = initialTime;
     let registered;
+    let command;
     let schema;
     let switchAccount;
     let unload;
@@ -59,6 +60,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
                 storage.set(key, structuredClone(value));
             }
         },
+        commands: withCommands ? { register(value) { command = value; } } : undefined,
         ui: {
             addMessageAction(action) {
                 registered = action;
@@ -107,8 +109,16 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
         await setImmediate();
     }
     return {
-        module, schema, action: registered, storage, reads, writes, pages, toasts, notices, links, sleeps, menu, button, press, manager, wake,
+        module, schema, action: registered, command, storage, reads, writes, pages, toasts, notices, links, sleeps, menu, button, press, manager, wake,
         switchAccount, unload, removals: () => actionRemovals,
+        async date(value, context = valid) {
+            const replies = [];
+            assert.equal(await command.execute("", {
+                channelId: context.channelId, currentUserId: context.currentUserId, options: { date: value },
+                reply(message) { replies.push(message); return "local-id"; }
+            }), undefined, "a returned text would be posted to the channel");
+            return replies;
+        },
         toggle(value) {
             values.messageRemindersEnabled = value;
             schema.onChange(value);
@@ -226,6 +236,50 @@ test("snoozes an existing reminder to 9 a.m. on the next local calendar day", as
         notifiedAt: null
     }]);
     assert.match(f.pages.at(-1).sections[0].title, /2027-01-01 à 09:00/);
+});
+
+test("schedules the selected message at the submitted local date without sending to Discord", async () => {
+    const f = fixture({ enabled: true, initialTime: new Date(2026, 11, 11, 14).getTime() });
+    const page = await f.menu();
+    assert.equal(f.command.name, "midnightcord-rappel-date");
+    await f.press(page, "Choisir une date…");
+    const guidance = f.pages.at(-1);
+    assert.match(guidance.sections[0].text, /\/midnightcord-rappel-date/);
+    assert.equal(page.closed, true);
+    assert.deepEqual(f.writes, []);
+    await f.press(guidance, "Retour au composeur");
+    assert.equal(guidance.closed, true);
+
+    for (const invalid of ["2026-02-29 12:00", "2026-12-11 13:59", "2026-12-13 25:00", "2028-01-03 12:00"]) {
+        assert.match((await f.date(invalid))[0], /date et une heure locales valides/);
+    }
+    assert.match((await f.date("2026-12-12 08:15", { ...valid, channelId }))[0], /dans le salon où tu as choisi le rappel/);
+    assert.deepEqual(await f.date("2026-12-12 08:15", { ...valid, currentUserId: accountB }), []);
+    assert.deepEqual(f.writes, []);
+
+    assert.deepEqual(await f.date("2026-12-12 08:15"), ["Rappel programmé."]);
+    assert.equal(f.state()[0].dueAt, new Date(2026, 11, 12, 8, 15).getTime());
+    assert.equal(f.state()[0].messageId, messageId);
+    assert.equal(f.state()[0].channelId, channelId);
+    assert.match((await f.date("2026-12-12 08:16"))[0], /Choisis une date depuis le menu/);
+    assert.equal(f.writes.length, 1);
+});
+
+test("expires custom date selections and invalidates them on account switch or disabled commands", async () => {
+    const f = fixture({ enabled: true });
+    await f.press(await f.menu(), "Choisir une date…");
+    f.advance(5 * 60_000);
+    assert.match((await f.date("2026-12-12 08:15"))[0], /Choisis une date depuis le menu/);
+    await f.press(await f.menu(), "Choisir une date…");
+    f.switchAccount(accountB);
+    await setImmediate();
+    assert.deepEqual(await f.date("2026-12-12 08:15"), []);
+    assert.match((await f.date("2026-12-12 08:15", { ...valid, currentUserId: accountB }))[0], /Choisis une date depuis le menu/);
+    assert.deepEqual(f.writes, []);
+
+    const withoutCommands = fixture({ enabled: true, withCommands: false });
+    const schedule = await withoutCommands.menu();
+    assert.deepEqual(schedule.sections[1].buttons.map(({ label }) => label), ["Dans une heure", "Demain à 9 h"]);
 });
 
 test("switching accounts, disabling and unloading invalidate pages, actions and notifications", async () => {

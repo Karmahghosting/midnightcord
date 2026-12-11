@@ -6,18 +6,21 @@
 import * as stateModule from "../../src/midnightcordplugins/messageReminders/state.js";
 import type { Reminder, ReminderSource } from "../../src/midnightcordplugins/messageReminders/state.js";
 
-const fallback: Pick<typeof stateModule, "localDateTime" | "ReminderService" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
-const { localDateTime, ReminderService, tomorrowMorning } = fallback ?? stateModule;
+const fallback: Pick<typeof stateModule, "localDateTime" | "MAX_DELAY" | "ReminderService" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
+const { localDateTime, MAX_DELAY, ReminderService, tomorrowMorning } = fallback ?? stateModule;
 const title = "Rappels de messages";
 const hour = 60 * 60_000;
 const pollInterval = 15_000;
 const pageSize = 8;
+const customDateCommand = "midnightcord-rappel-date";
+const customDateWindow = 5 * 60_000;
 
 interface AccountContext {
     currentUserId?: string | null;
 }
 
 interface MessageContext extends AccountContext {
+    channelId?: string | null;
     messageId: string;
     message?: { id: string; channel_id: string; guild_id?: string; channel_type?: number; };
 }
@@ -26,6 +29,17 @@ interface Button { label: string; onPress(): void; }
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
 interface Page { title: string; sections: Section[]; }
 interface PageHandle { close(): void; }
+interface CustomDateContext extends AccountContext {
+    channelId?: string | null;
+    options?: { date?: unknown; };
+    reply(message: string): string;
+}
+interface CustomDateSelection {
+    source: ReminderSource;
+    channelId: string;
+    expiresAt: number;
+    saving: boolean;
+}
 
 interface Host {
     settings: {
@@ -36,6 +50,14 @@ interface Host {
     storage: {
         get(key: string): unknown;
         set(key: string, value: unknown): void;
+    };
+    commands?: {
+        register(command: {
+            name: string;
+            description: string;
+            options: [{ name: string; description: string; type: "string"; required: true; minLength: number; maxLength: number; }];
+            execute(args: string, context: CustomDateContext): Promise<void>;
+        }): void;
     };
     ui: {
         addMessageAction(action: {
@@ -75,7 +97,15 @@ function messageUrl(source: ReminderSource) {
     return "https://discord.com/channels/" + (source.guildId ?? "@me") + "/" + source.channelId + "/" + source.messageId;
 }
 
+function reminderDate(value: unknown, now: number) {
+    if (typeof value !== "string" || value.length !== 16 || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(value)) return;
+    const local = value.replace(" ", "T");
+    const timestamp = new Date(local).getTime();
+    if (timestamp > now && timestamp <= now + MAX_DELAY && localDateTime(timestamp) === local) return timestamp;
+}
+
 export function registerMessageReminders(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+    const commands = typeof host.commands?.register === "function" ? host.commands : undefined;
     let unloaded = false;
     let account: string | null = null;
     let accountKnown = false;
@@ -85,6 +115,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     let activation = Promise.resolve();
     let waiting = false;
     let sequence = 0;
+    let customDate: CustomDateSelection | undefined;
     const dismissNotices: (() => void)[] = [];
 
     const settings = host.settings.define({
@@ -183,6 +214,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
 
     function restart() {
         generation++;
+        customDate = undefined;
         closePage();
         for (const dismiss of dismissNotices.splice(0)) {
             try { dismiss(); } catch { }
@@ -303,6 +335,8 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             return;
         }
 
+        customDate = undefined;
+        const { channelId } = context;
         renderPage(expectedView => [
             { type: "text", text: "Quand veux-tu revenir à ce message ?" },
             { type: "buttons", buttons: [
@@ -317,10 +351,62 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                         closePage();
                         toast("Rappel programmé.");
                     });
-                } }
+                } },
+                ...(commands && isSnowflake(channelId) ? [{
+                    label: "Choisir une date…",
+                    onPress() {
+                        if (!current(expected) || view !== expectedView) return;
+                        customDate = { source, channelId, expiresAt: now() + customDateWindow, saving: false };
+                        renderPage(customView => [
+                            { type: "text", text: "Dans ce salon, utilise /" + customDateCommand
+                                + " avec une date au format AAAA-MM-JJ HH:MM. La sélection reste valable cinq minutes." },
+                            { type: "buttons", buttons: [{ label: "Retour au composeur", onPress() {
+                                if (current(expected) && view === customView) closePage();
+                            } }] }
+                        ]);
+                    }
+                }] : [])
             ] }
         ]);
     }
+
+    commands?.register({
+        name: customDateCommand,
+        description: "Programmer le rappel du message sélectionné",
+        options: [{ name: "date", description: "Date locale AAAA-MM-JJ HH:MM", type: "string", required: true, minLength: 16, maxLength: 16 }],
+        async execute(_args, context) {
+            const expected = generation;
+            if (!current(expected) || context.currentUserId !== account) return;
+            const selected = customDate;
+            const currentTime = now();
+            if (!selected || selected.expiresAt <= currentTime) {
+                customDate = undefined;
+                context.reply("Choisis une date depuis le menu du message à rappeler.");
+                return;
+            }
+            if (context.channelId !== selected.channelId) {
+                context.reply("Utilise cette commande dans le salon où tu as choisi le rappel.");
+                return;
+            }
+            if (selected.saving) return;
+            const dueAt = reminderDate(context.options?.date, currentTime);
+            if (dueAt === undefined) {
+                context.reply("Entre une date et une heure locales valides dans les 366 prochains jours (AAAA-MM-JJ HH:MM).");
+                return;
+            }
+            selected.saving = true;
+            try {
+                await service.add(selected.source, dueAt);
+                if (!current(expected)) return;
+                scheduleCheck();
+                if (customDate !== selected) return;
+                customDate = undefined;
+                context.reply("Rappel programmé.");
+            } catch {
+                if (current(expected) && customDate === selected) context.reply("Impossible d’enregistrer le rappel.");
+            } finally { selected.saving = false; }
+        }
+    });
 
     const removeAction = host.ui.addMessageAction({
         label: "Me rappeler ce message",
