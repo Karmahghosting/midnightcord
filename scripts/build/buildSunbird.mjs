@@ -280,6 +280,10 @@ if (restoreJson) {
             description: "Midnightcord · Compteurs locaux d’amis en ligne et de serveurs"
         },
         {
+            entry: "secret-guard-edits-entry.mjs", name: "Midnightcord-SecretGuardEdits.js", permissions: "discord-write", platform: "desktop",
+            description: "Midnightcord · Vérification locale du texte des modifications de messages"
+        },
+        {
             entry: "channel-badges-entry.mjs", name: "Midnightcord-ChannelBadges.js", permissions: "gateway",
             description: "Midnightcord · Badges des salons visibles",
             define: { MIDNIGHTCORD_SUNBIRD_CHANNEL_BADGES: JSON.stringify(ChannelBadges ?? {}) }
@@ -339,6 +343,7 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(basePreferences).length + " plugin(s) avec des réglages importés).");
     console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ServerListIndicators.js (compteurs optionnels).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-SecretGuardEdits.js (contrôle optionnel des modifications).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MessageNotifier.js (alertes optionnelles, avec l’API du salon actif).");
     console.log("Sunbird : dist/sunbird/Midnightcord-FindReply.js (navigation dans les réponses en cache).");

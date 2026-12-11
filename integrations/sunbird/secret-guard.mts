@@ -6,12 +6,9 @@
 import { sha256 } from "@noble/hashes/sha2";
 import { base64 } from "@scure/base";
 
-import * as detectorModule from "../../src/midnightcordplugins/secretGuard/detector.ts";
 import type { SecretKind } from "../../src/midnightcordplugins/secretGuard/detector.ts";
 import { isSnowflake } from "./portable-settings.mjs";
-
-const detectorCommonJs: Pick<typeof detectorModule, "scanSecrets"> | undefined = Reflect.get(detectorModule, "default");
-const { scanSecrets } = detectorCommonJs ?? detectorModule;
+import { describeSecretKinds, inspectSecretText } from "./secret-guard-detector.mjs";
 
 interface Host {
     settings: {
@@ -34,15 +31,6 @@ interface Attempt {
     approved: boolean;
 }
 
-const labels: Record<SecretKind, string> = {
-    discord: "jeton Discord",
-    apiKey: "clé API",
-    privateKey: "clé privée",
-    assignment: "valeur sensible",
-    credentialUrl: "identifiants dans une URL"
-};
-
-const decodeBase64 = (padded: string) => String.fromCharCode(...base64.decode(padded));
 const approvalMs = 30_000;
 
 function exactDigest(original: string, transformed: string) {
@@ -90,9 +78,9 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
 
     function inspect(text: string) {
         try {
-            const result = scanSecrets(text, decodeBase64);
-            if (result.tooLong) return block("SecretGuard a bloqué l’envoi. Le texte à vérifier est trop long.");
-            return result.findings.map(({ kind }) => kind);
+            const result = inspectSecretText(text);
+            if (result === "tooLong") return block("SecretGuard a bloqué l’envoi. Le texte à vérifier est trop long.");
+            return result;
         } catch {
             return block("SecretGuard a bloqué l’envoi. Le texte n’a pas pu être vérifié.");
         }
@@ -120,7 +108,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
     }
 
     function hardBlock(kinds: SecretKind[]) {
-        const types = kinds.map(kind => labels[kind]).join(", ");
+        const types = describeSecretKinds(kinds);
         return block(`SecretGuard a bloqué l’envoi (détection possible de ${types}). Retire le texte sensible avant de réessayer.`);
     }
 
@@ -161,7 +149,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
         }
         const current = { ...scope, digest, openedAt: Date.now(), approved: false };
         attempt = current;
-        void prompt(current, kinds.map(kind => labels[kind]).join(", "));
+        void prompt(current, describeSecretKinds(kinds));
         return false;
     });
     host.onAccountSwitch?.(invalidate);

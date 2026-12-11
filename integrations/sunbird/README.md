@@ -10,6 +10,8 @@ Ce build compile un plugin pour l’API native de Sunbird v0.8.1. Backpack ouvre
 
 Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird « messages » utilisé par SecretGuard.
 
+Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la même détection locale au texte des messages modifiés. Il vérifie les modifications JSON et bloque celles qu’il ne peut pas lire, y compris les formulaires multipart. Il nécessite le droit Sunbird `discord-write` pour annuler une modification détectée avant son envoi.
+
 ## Profils, messages et apparence
 
 - **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. ShowID affiche aussi l’identifiant dans l’onglet principal du profil quand le SDK le fournit.
