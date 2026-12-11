@@ -18,6 +18,7 @@ import { registerQuoter } from "./quoter.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
+import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 
 function registerDesktopTools(pluginHost) {
@@ -44,6 +45,7 @@ function registerDesktopTools(pluginHost) {
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
+        [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
             ? registerWasmSettingsBackup(host) : undefined]
     ];

@@ -129,7 +129,7 @@ function messageMetadata(message: CachedMessage) {
     };
 }
 
-export function registerMessageInspection(host: Host, preferences: Preferences = {}) {
+export function registerMessageInspection(host: Host, preferences: Preferences = {}, useRawVariant = () => false) {
     const settings = host.settings.define({
         copyStickerLinksEnabled: {
             type: "switch", title: "Afficher les liens de stickers dans le menu des messages", default: preferences.CopyStickerLinks?.enabled === true
@@ -146,7 +146,8 @@ export function registerMessageInspection(host: Host, preferences: Preferences =
     host.onUnload?.(() => { active = false; });
 
     function selectedMessage(context: MessageContext, key: SettingKey, openedIn = generation) {
-        if (!active || openedIn !== generation || !settings[key]
+        const enabled = settings[key] || (key === "viewRawEnabled" && useRawVariant());
+        if (!active || openedIn !== generation || !enabled
             || (currentUserId !== undefined && context.currentUserId !== currentUserId)) return;
         const { messageId, message } = context;
         if (isSnowflake(messageId) && message?.id === messageId && isSnowflake(message.channel_id)) return message;

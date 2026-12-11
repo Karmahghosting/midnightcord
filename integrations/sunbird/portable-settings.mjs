@@ -41,6 +41,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ShowID: "showIdEnabled",
     CopyStickerLinks: "copyStickerLinksEnabled",
     ViewRaw: "viewRawEnabled",
+    ViewRawVariant: "viewRawVariantEnabled",
     VoiceDownload: "voiceDownloadEnabled",
     Unindent: "unindentEnabled",
     TalkInReverse: "talkInReverseEnabled",

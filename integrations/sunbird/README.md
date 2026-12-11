@@ -144,6 +144,8 @@ Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’�
 
 **ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis le format texte ou JSON. Les messages contenant des spoilers ou des secrets détectés sont masqués.
 
+**ViewRawVariant** ouvre une vue JSON du cache depuis le menu d’un utilisateur, du salon actif ou du serveur actif. Le menu des messages utilise le même aperçu que ViewRaw. La copie des données de profil, de salon ou de serveur revérifie le cache et le compte actif.
+
 **CopyProfileColors** copie les deux couleurs du profil global depuis le menu utilisateur lorsque Sunbird peut lire le profil du compte sélectionné.
 
 **SaveProfile** exporte les champs disponibles dans le cache du profil actif avec `/midnightcord-sauvegarder-profil`. Le JSON local contient le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. La réapplication d’un profil dépend des capacités natives de Sunbird.

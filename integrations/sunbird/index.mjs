@@ -158,7 +158,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(registerCopyEmojiMarkdown(pluginHost, preferences.CopyEmojiMarkdown), "copyEmojiMarkdownEnabled");
     addModule(registerImageFilename(pluginHost, preferences.ImageFilename), "imageFilenameEnabled");
     for (const module of registerUserContextTools(pluginHost, preferences)) addModule(module);
-    for (const module of registerMessageInspection(pluginHost, preferences)) addModule(module);
+    for (const module of registerMessageInspection(pluginHost, preferences, () => storedSettings?.viewRawVariantEnabled === true)) addModule(module);
     addModule(compactMode?.module, "compactModeLayout", "compact");
     addModule(hideChatButtons?.module, "hideChatButtonsEnabled");
     if (stealthMode) {

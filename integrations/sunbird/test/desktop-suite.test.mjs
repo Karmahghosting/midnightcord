@@ -114,6 +114,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     const data = new TextEncoder().encode(JSON.stringify({
         plugins: {
             PreviewMessage: { enabled: true },
+            ViewRawVariant: { enabled: true },
             CopyProfileColors: { enabled: true },
             PermissionsViewer: { enabled: true },
             SaveProfile: { enabled: true },
@@ -133,6 +134,14 @@ test("the desktop bundle restores and exports the optional modules through one C
     });
     assert.equal(f.values.previewMessageEnabled, true);
     assert.equal(f.values.copyProfileColorsEnabled, true);
+    assert.equal(f.values.viewRawVariantEnabled, true);
+    assert.equal(f.values.viewRawEnabled, false);
+    const raw = f.messageActions.filter(action => action.label === "Voir les données du message");
+    assert.equal(raw.length, 1);
+    const channel = "223456789012345678";
+    const message = "723456789012345678";
+    assert.equal(raw[0].visible({ currentUserId: account, channelId: channel, messageId: message,
+        message: { id: message, channel_id: channel } }), true);
     assert.equal(f.values.findReplyIncludePings, true);
     assert.equal(f.values.channelBadgesShowText, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
