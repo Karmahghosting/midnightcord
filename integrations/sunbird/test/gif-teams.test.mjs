@@ -282,11 +282,12 @@ test("a lost create response does not trigger a retry or disclose the pairing cr
     assert.ok(!f.replies.at(-1).includes(membershipToken));
 });
 
-test("viewers see received collections without their own shares and can return to actual preceding offsets", async () => {
+test("viewers get fresh received collections and can return to actual preceding offsets", async () => {
     const newest = { ...member, id: "J".repeat(24), role: "member", displayName: "Jo", gifCount: 4, updatedAt: "2026-12-11T15:00:00.000Z" };
     const other = { ...newest, id: "K".repeat(24), displayName: "Clem", updatedAt: "2026-12-11T14:00:00.000Z" };
+    let members = [member];
     const f = fixture(url => {
-        if (url === base + "/" + teamId) return response({ ...summary, memberCount: 3, ownerId: memberId, members: [member, other, newest] });
+        if (url === base + "/" + teamId) return response({ ...summary, memberCount: members.length, ownerId: memberId, members });
         if (!url.includes("/gifs?")) return;
         const offset = Number(new URL(url).searchParams.get("offset"));
         const count = offset === 0 ? 2 : 1;
@@ -298,10 +299,11 @@ test("viewers see received collections without their own shares and can return t
     await f.execute();
     await f.open();
     await f.press(name);
+    members = [member, other, newest];
     await f.press("GIF reçus");
-    const rows = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []);
-    assert.deepEqual(rows.map(row => row.label), ["Revenir à la team", "Jo · 4", "Clem · 4"]);
-    assert.equal(f.calls.length, 3);
+    const labels = () => f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).map(row => row.label);
+    assert.deepEqual(labels(), ["Revenir à la team", "Jo · 4", "Clem · 4"]);
+    assert.equal(f.calls.filter(call => call.url === `${base}/${teamId}`).length, 2);
     await f.press("Jo · 4");
     await f.press("Page suivante");
     await f.press("Page suivante");
@@ -309,6 +311,39 @@ test("viewers see received collections without their own shares and can return t
     const pages = f.calls.slice(-4).map(({ url }) => new URL(url).searchParams);
     assert.deepEqual(pages.map(page => page.get("offset")), ["0", "2", "3", "2"]);
     assert.ok(pages.every(page => page.get("member") === newest.id));
+
+    members = [member, { ...other, gifCount: 6 }];
+    await f.press("Retour");
+    assert.deepEqual(labels(), ["Revenir à la team", "Clem · 6"]);
+    assert.equal(f.calls.filter(call => call.url === `${base}/${teamId}`).length, 3);
+});
+
+test("a delayed received collection cannot reopen a Team GIF view after switching accounts", async () => {
+    const loading = Promise.withResolvers();
+    const other = { ...member, id: "J".repeat(24), role: "member", displayName: "Jo" };
+    const detail = response({ ...summary, memberCount: 2, ownerId: memberId, members: [member, other] });
+    let teamReads = 0;
+    const f = fixture(url => {
+        if (url === `${base}/${teamId}`) return ++teamReads === 1 ? detail : loading.promise;
+    });
+
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("GIF reçus");
+    assert.equal(teamReads, 2);
+
+    f.switchAccount("234567890123456789");
+    await f.open();
+    const currentPage = f.pages.at(-1);
+    assert.equal(currentPage.spec.title, "Teams GIF");
+    loading.resolve(detail);
+    await f.flush();
+
+    assert.equal(f.pages.at(-1), currentPage);
+    assert.ok(currentPage.open);
+    assert.ok(f.pages.slice(0, -1).every(page => !page.open));
+    assert.deepEqual(f.toasts, []);
 });
 
 test("a confirmed invitation is generated once, copied only on request, and can be revoked", async () => {

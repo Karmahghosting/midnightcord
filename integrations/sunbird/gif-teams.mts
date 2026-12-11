@@ -923,14 +923,15 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         });
     }
 
-    function showReceived(team: TeamDetail, viewerId: string) {
+    function showReceived(teamId: string, viewerId: string) {
         void open(async () => {
+            const team = await client.getTeam(teamId);
             const members = getReceivedGifMembers(team, viewerId);
-            const showAgain = () => showReceived(team, viewerId);
+            const showAgain = () => showReceived(teamId, viewerId);
             return { title: "GIF reçus", sections: [
-                { type: "buttons", buttons: [{ label: "Revenir à la team", onPress: () => showTeam(team.id, viewerId) }] },
+                { type: "buttons", buttons: [{ label: "Revenir à la team", onPress: () => showTeam(teamId, viewerId) }] },
                 ...(members.length ? buttonList("Derniers partages mis à jour", members.map(member => ({
-                    label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(team.id, member.displayName, 0, showAgain, member.id)
+                    label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(teamId, member.displayName, 0, showAgain, member.id)
                 }))) : [{ type: "text" as const, text: "Aucun autre membre ne partage de GIF." }])
             ] };
         });
@@ -943,7 +944,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const sections: Section[] = [
                 { type: "buttons", buttons: [
                     { label: "Mes teams", onPress: showTeams },
-                    { label: "GIF reçus", onPress: () => showReceived(team, viewerId) },
+                    { label: "GIF reçus", onPress: () => showReceived(teamId, viewerId) },
                     { label: `Tous les GIF · ${team.gifCount}`, onPress: () => showGifs(teamId, team.name, 0, back) }
                 ] },
                 ...buttonList("Membres", team.members.map(member => ({
