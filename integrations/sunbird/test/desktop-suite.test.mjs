@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, native = false) {
+async function startFixture(entry, { native = false, fetchBytes } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -27,12 +27,16 @@ async function startFixture(entry, native = false) {
     const commands = new Map();
     const composer = [];
     const pages = [];
+    const privatePages = [];
+    const messageActions = [];
+    const clipboard = [];
     const copies = [];
     const queryCalls = [];
     const sheets = [];
     const registered = { channelBadges: 0, serverTooltip: 0 };
     const phoenix = {
         platform: "windows",
+        ...(fetchBytes && { fetchBytes }),
         ...(native && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
@@ -67,7 +71,7 @@ async function startFixture(entry, native = false) {
         },
         ui: {
             addComposerButton(options) { composer.push(options); return () => {}; },
-            addMessageAction() { return () => {}; },
+            addMessageAction(options) { messageActions.push(options); return () => {}; },
             addMenuAction() { return () => {}; },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
             addServerTooltip() {
@@ -76,17 +80,20 @@ async function startFixture(entry, native = false) {
             },
             currentPlace() { return { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" }; },
             openPage(options) { pages.push(options); return { close() {} }; },
-            openRevocablePage() { return { revoke() {} }; },
+            openRevocablePage(options) {
+                privatePages.push(options);
+                return { revoke() {} };
+            },
             offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
             toast() {},
-            copy(value) { copies.push(JSON.parse(value)); },
+            copy(value) { clipboard.push(value); if (value.startsWith("{")) copies.push(JSON.parse(value)); },
             async showSheet(options) { sheets.push(options); return 0; }
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { descriptor, commands, values, composer, pages, copies, sheets, registered, queryCalls };
+    return { descriptor, commands, values, composer, pages, privatePages, messageActions, clipboard, copies, sheets, registered, queryCalls };
 }
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
@@ -148,7 +155,7 @@ test("the original bundle keeps the cache-dependent settings outside its registr
 });
 
 test("Classic encryption preferences round-trip with numeric presets and no passphrase", async () => {
-    const f = await startFixture("desktop-suite-entry.mjs", true);
+    const f = await startFixture("desktop-suite-entry.mjs", { native: true });
     const plugin = { enabled: true, pbkdf2Iterations: 310_000, urlSafeBase64: false, acceptLegacyPayloads: false };
     const data = new TextEncoder().encode(JSON.stringify({
         plugins: { EncryptedMessage: { ...plugin, encryptionPassword: "fixture local secret" } }
@@ -164,4 +171,35 @@ test("Classic encryption preferences round-trip with numeric presets and no pass
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.EncryptedMessage, plugin);
     assert.doesNotMatch(JSON.stringify(f.copies.at(-1)), /fixture local secret/);
+});
+
+test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {
+    const channelId = "223456789012345678";
+    const messageId = "423456789012345678";
+    const attachmentId = "523456789012345678";
+    const filename = "notes.txt";
+    const url = "https://cdn.discordapp.com/attachments/" + channelId + "/" + attachmentId + "/" + filename;
+    const file = "Texte **littéral**.";
+    const body = new TextEncoder().encode(file);
+    const requests = [];
+    const f = await startFixture("desktop-suite-entry.mjs", { async fetchBytes(address, { maxBytes }) {
+        requests.push({ address, maxBytes });
+        return { status: 200, body };
+    } });
+    const menu = f.messageActions.find(action => action.label === "Copier le texte d’une pièce jointe");
+    const context = { currentUserId: account, channelId, messageId, message: {
+        id: messageId, channel_id: channelId,
+        attachments: [{ id: attachmentId, filename, url, size: body.length, content_type: "text/plain" }]
+    } };
+    assert.equal(menu.visible(context), false);
+    f.values.copyFileContentsEnabled = true;
+    assert.equal(menu.visible(context), true);
+    assert.deepEqual(requests, []);
+    menu.onPress(context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{ address: url, maxBytes: body.length }]);
+    assert.equal(f.privatePages[0].sections[0].text, file);
+    assert.deepEqual(f.clipboard, []);
+    f.privatePages[0].sections[1].buttons[0].onPress();
+    assert.deepEqual(f.clipboard, [file]);
 });
