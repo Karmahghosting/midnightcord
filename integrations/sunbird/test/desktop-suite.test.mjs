@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion } = {}) {
+async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion, requestSidecarRead } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -20,6 +20,7 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+            MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
     });
@@ -44,6 +45,7 @@ async function startFixture(entry, { native = false, fetchBytes, storage, instal
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
         } }),
         settings: {
+            ...(requestSidecarRead && { requestSidecarRead }),
             define(schema) {
                 assert.equal(descriptor, undefined, "one native settings page per bundle");
                 descriptor = schema;
@@ -231,4 +233,43 @@ test("the built desktop bundle announces the installed package version after an 
     assert.equal(f.privatePages[0].title, "Nouveautés · v1.32.5");
     assert.match(f.privatePages[0].sections[0].text, /Texte de la fixture/);
     assert.equal(seen.get(key), "1.32.5");
+});
+
+test("the built desktop bundle exports only the authorized WASM notification volume", async () => {
+    let reads = 0, requests = 0, closes = 0;
+    const approval = Promise.withResolvers();
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        requestSidecarRead(id) {
+            assert.equal(id, "Midnightcord-NotificationVolume");
+            requests++;
+            return {
+                approved: approval.promise,
+                read() { reads++; return { notificationVolume: 42, other: 15 }; },
+                close() { closes++; }
+            };
+        }
+    });
+    function buttons() {
+        f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+        return f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    }
+    const click = (list, label) => list.find(button => button.label === label).onPress();
+    const initial = buttons();
+    click(initial, "Copier mes réglages");
+    assert.equal(f.copies.at(-1).plugins.NotificationVolume, undefined);
+    assert.equal(reads, 0);
+    assert.equal(requests, 0);
+    click(initial, "Inclure le volume dans mes sauvegardes");
+    click(initial, "Copier mes réglages");
+    assert.equal(reads, 0);
+    assert.equal(f.copies.at(-1).plugins.NotificationVolume, undefined);
+    approval.resolve(true);
+    await new Promise(resolve => setImmediate(resolve));
+    const consented = buttons();
+    click(consented, "Copier mes réglages");
+    assert.deepEqual(f.copies.at(-1).plugins.NotificationVolume, { notificationVolume: 42 });
+    click(consented, "Retirer le volume des sauvegardes");
+    click(consented, "Copier mes réglages");
+    assert.equal(closes, 1);
+    assert.equal(f.copies.at(-1).plugins.NotificationVolume, undefined);
 });

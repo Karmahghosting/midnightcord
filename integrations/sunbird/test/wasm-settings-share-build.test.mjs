@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { addNotificationVolumeSettingsShare } from "../../../scripts/build/buildSunbirdWasm.mjs";
+
+const stem = "Midnightcord-DesktopSuite";
+const header = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+const original = '{ "description": "Volume déjà prêt", "version":"0.1.0", "author":"Midnightcord", "platform":["desktop"], "extra":{ "label":"Été" } }\n';
+
+function leb(length) {
+    const output = [];
+    do {
+        const remaining = length >>> 7;
+        output.push((length & 127) | (remaining ? 128 : 0));
+        length = remaining;
+    } while (length);
+    return Buffer.from(output);
+}
+
+function custom(name, text) {
+    const label = Buffer.from(name);
+    const payload = Buffer.concat([leb(label.length), label, Buffer.from(text)]);
+    return Buffer.concat([Buffer.from([0]), leb(payload.length), payload]);
+}
+
+const manifest = custom("sunbird:manifest", original);
+
+function metadata(moduleBytes, name) {
+    return WebAssembly.Module.customSections(new WebAssembly.Module(moduleBytes), name).map(payload => Buffer.from(payload));
+}
+
+test("enriches only the compiler manifest and preserves original metadata and every other section", () => {
+    const prefix = custom("first", Buffer.from([0xff, 0, 0x02]));
+    const suffix = custom("last", "inconnu");
+    const input = Buffer.concat([header, prefix, manifest, suffix]);
+    const previous = Buffer.from(input);
+    const enriched = addNotificationVolumeSettingsShare(input, stem);
+    assert.deepEqual(input, previous);
+    assert.deepEqual(enriched.core.subarray(0, header.length + prefix.length), Buffer.concat([header, prefix]));
+    assert.deepEqual(enriched.core.subarray(-suffix.length), suffix);
+    assert.deepEqual(metadata(enriched.core, "first"), metadata(input, "first"));
+    const [rewritten] = metadata(enriched.core, "sunbird:manifest");
+    assert.deepEqual(rewritten, enriched.manifest);
+    const { "settings-share": sharing, ...preserved } = JSON.parse(rewritten);
+    assert.deepEqual(preserved, JSON.parse(original));
+    assert.deepEqual(sharing, { suite: "org.midnightcord.display", coordinator: stem, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 } }] });
+    assert.ok(rewritten.toString().startsWith(original.slice(0, original.lastIndexOf("}"))));
+});
+
+test("rejects unsafe stems and missing, duplicated, oversized or malformed compiler manifests", () => {
+    const core = Buffer.concat([header, manifest]);
+    for (const bad of ["../Midnightcord-DesktopSuite", "Midnightcord-DesktopSuite.js", "Midnightcord-Foo\n", "", 42]) {
+        assert.throws(() => addNotificationVolumeSettingsShare(core, bad), /coordinateur/);
+    }
+    for (const artifact of [
+        header, Buffer.concat([header, manifest, manifest]), Buffer.concat([header, custom("sunbird:manifest", "null")]),
+        Buffer.concat([header, custom("sunbird:manifest", Buffer.from([0xff]))]),
+        Buffer.concat([header, custom("sunbird:manifest", original + " ".repeat(17_000))]),
+        Buffer.concat([core, Buffer.from([0, 0x80])]), Buffer.concat([core, Buffer.from([0, 255, 255, 255, 255, 0x20])]),
+        Buffer.concat([header, custom("sunbird:manifest", JSON.stringify({ ...JSON.parse(original), "settings-share": null }))])
+    ]) assert.throws(() => addNotificationVolumeSettingsShare(artifact, stem), /Manifeste/);
+});
+
+test("componentizes and validates a real pinned NotificationVolume core offline", {
+    skip: !process.env.MIDNIGHTCORD_NOTIFICATION_CORE || !process.env.MIDNIGHTCORD_WASM_TOOLS
+}, async t => {
+    const input = await readFile(process.env.MIDNIGHTCORD_NOTIFICATION_CORE);
+    const directory = await mkdtemp(join(tmpdir(), "midnightcord-settings-wasm-test-"));
+    const core = join(directory, "volume.core.wasm");
+    const component = join(directory, "volume.wasm");
+    t.after(async () => {
+        for (const path of [core, component]) await unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+        await rmdir(directory);
+    });
+    const enriched = addNotificationVolumeSettingsShare(input, stem);
+    await writeFile(core, enriched.core, { flag: "wx" });
+    const wasm = (...args) => {
+        const result = spawnSync(process.env.MIDNIGHTCORD_WASM_TOOLS, args, { encoding: "utf8", windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+        assert.equal(result.status, 0, result.stderr || String(result.error));
+        return result.stdout;
+    };
+    wasm("component", "new", core, "-o", component);
+    wasm("validate", "--features", "component-model", component);
+    const verified = await readFile(component);
+    assert.ok(verified.includes(enriched.manifest));
+    assert.deepEqual(await readFile(process.env.MIDNIGHTCORD_NOTIFICATION_CORE), input);
+});

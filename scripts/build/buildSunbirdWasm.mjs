@@ -4,8 +4,97 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rename, rmdir, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+
+const notificationVolumeArtifact = "Midnightcord-NotificationVolume.wasm";
+const notificationVolumePackage = "midnightcord-notification-volume";
+const manifestName = Buffer.from("sunbird:manifest");
+const coreHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+const componentHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 0x0d, 0, 1, 0]);
+const maxManifestBytes = 16 * 1024;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function manifestError() {
+    return new Error("Manifeste WASM Sunbird invalide ou ambigu.");
+}
+
+function readU32(bytes, offset, end) {
+    let value = 0;
+    for (let shift = 0; shift <= 28 && offset < end; shift += 7) {
+        const byte = bytes[offset++];
+        if (shift === 28 && byte > 15) break;
+        value += (byte & 0x7f) * 2 ** shift;
+        if (!(byte & 0x80)) return { value, offset };
+    }
+    throw manifestError();
+}
+
+function writeU32(value) {
+    const bytes = [];
+    while (value >= 128) {
+        bytes.push((value % 128) | 0x80);
+        value = Math.floor(value / 128);
+    }
+    bytes.push(value);
+    return Buffer.from(bytes);
+}
+
+function* manifests(bytes, component, depth = 0) {
+    const header = component ? componentHeader : coreHeader;
+    if (depth > 16 || !bytes.subarray(0, header.length).equals(header)) throw manifestError();
+    for (let start = header.length; start < bytes.length;) {
+        const kind = bytes[start];
+        const size = readU32(bytes, start + 1, bytes.length);
+        const end = size.offset + size.value;
+        if (end > bytes.length) throw manifestError();
+        if (kind === 0) {
+            const name = readU32(bytes, size.offset, end);
+            const payload = name.offset + name.value;
+            if (payload > end) throw manifestError();
+            if (bytes.subarray(name.offset, payload).equals(manifestName)) {
+                if (end === payload || end - payload > maxManifestBytes) throw manifestError();
+                yield { start, end, sectionPrefix: bytes.subarray(size.offset, payload), data: bytes.subarray(payload, end) };
+            }
+        } else if (component && (kind === 1 || kind === 4)) {
+            yield* manifests(bytes.subarray(size.offset, end), kind === 4, depth + 1);
+        }
+        start = end;
+    }
+}
+
+function oneManifest(bytes, component = false) {
+    const found = manifests(bytes, component);
+    const first = found.next().value;
+    if (!first || !found.next().done) throw manifestError();
+    return first;
+}
+
+function validateCoordinator(coordinator) {
+    if (typeof coordinator !== "string" || !/^Midnightcord-[A-Za-z][A-Za-z0-9-]{0,80}(?![\s\S])/.test(coordinator)) {
+        throw new Error("Nom de fichier du coordinateur Sunbird invalide.");
+    }
+}
+
+export function addNotificationVolumeSettingsShare(core, coordinator) {
+    validateCoordinator(coordinator);
+    const { start, end, sectionPrefix, data } = oneManifest(core);
+    let text, manifest;
+    try { text = utf8.decode(data); manifest = JSON.parse(text); } catch { throw manifestError(); }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || Object.hasOwn(manifest, "settings-share")
+        || typeof manifest.description !== "string" || typeof manifest.version !== "string" || typeof manifest.author !== "string"
+        || !Array.isArray(manifest.platform) || !manifest.platform.length || !manifest.platform.every(variant => typeof variant === "string")) {
+        throw manifestError();
+    }
+
+    const share = { suite: "org.midnightcord.display", coordinator, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 } }] };
+    const closing = text.lastIndexOf("}");
+    const updatedManifest = Buffer.from(text.slice(0, closing) + ',"settings-share":' + JSON.stringify(share) + text.slice(closing));
+    if (updatedManifest.length > maxManifestBytes) throw manifestError();
+    const section = Buffer.concat([Buffer.from([0]), writeU32(sectionPrefix.length + updatedManifest.length), sectionPrefix, updatedManifest]);
+    return { core: Buffer.concat([core.subarray(0, start), section, core.subarray(end)]), manifest: updatedManifest };
+}
 
 function run(root, command, args, capture = false) {
     const result = spawnSync(command, args, {
@@ -27,7 +116,8 @@ function artifactName(crate) {
     return "Midnightcord-" + title + ".wasm";
 }
 
-export async function buildSunbirdWasm(root) {
+export async function buildSunbirdWasm(root, coordinator) {
+    if (coordinator !== undefined) validateCoordinator(coordinator);
     const manifest = resolve(root, "integrations/sunbird/Cargo.toml");
     const manifestArg = ["--manifest-path", manifest, "--locked"];
     const output = resolve(root, "dist/sunbird");
@@ -40,6 +130,8 @@ export async function buildSunbirdWasm(root) {
         return [plugin.id, artifactName(target.name)];
     }));
     if (!targets.size || targets.size !== members.size || new Set(targets.values()).size !== targets.size) throw new Error("Catalogue des composants Sunbird invalide.");
+    if (coordinator !== undefined && !metadata.packages.some(plugin => plugin.name === notificationVolumePackage
+        && targets.get(plugin.id) === notificationVolumeArtifact)) throw new Error("Composant NotificationVolume introuvable.");
 
     const build = run(root, "cargo", [
         "build", ...manifestArg, "--workspace", "--release", "--target", "wasm32-unknown-unknown", "--message-format", "json-render-diagnostics"
@@ -58,18 +150,33 @@ export async function buildSunbirdWasm(root) {
 
     await mkdir(output, { recursive: true });
     const staging = await mkdtemp(join(output, ".sunbird-wasm-"));
+    const stagedCore = join(staging, "notification-volume.core.wasm");
+    let notificationVolumeSha256;
     try {
         for (const name of names) {
             const component = join(staging, name);
-            run(root, "wasm-tools", ["component", "new", compiled.get(name), "-o", component]);
+            let core = compiled.get(name);
+            let expected;
+            if (coordinator !== undefined && name === notificationVolumeArtifact) {
+                const enriched = addNotificationVolumeSettingsShare(await readFile(core), coordinator);
+                await writeFile(stagedCore, enriched.core, { flag: "wx" });
+                core = stagedCore;
+                expected = enriched.manifest;
+            }
+            run(root, "wasm-tools", ["component", "new", core, "-o", component]);
             run(root, "wasm-tools", ["validate", "--features", "component-model", component]);
+            if (expected) {
+                const validated = await readFile(component);
+                if (!oneManifest(validated, true).data.equals(expected)) throw manifestError();
+                notificationVolumeSha256 = createHash("sha256").update(validated).digest("hex");
+            }
         }
         for (const name of names) await rename(join(staging, name), join(output, name));
     } finally {
-        for (const name of names) await unlink(join(staging, name)).catch(error => {
+        for (const path of [stagedCore, ...names.map(name => join(staging, name))]) await unlink(path).catch(error => {
             if (error.code !== "ENOENT") throw error;
         });
         await rmdir(staging);
     }
-    return names;
+    return coordinator === undefined ? names : { names, notificationVolumeSha256 };
 }

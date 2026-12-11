@@ -345,24 +345,28 @@ if (restoreJson) {
             }
         });
     }
-    builds.push({
+    const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
         name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
         permissions: nativeEntropy ? "http messages discord-read gateway native" : "http messages discord-read gateway",
         platform: nativeEntropy ? "windows-x86_64" : "windows",
         description: "Midnightcord pour Sunbird · Backpack et modules de bureau avec les réglages Cloud",
+        sidecarDeclarations: [],
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null),
             MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }
-    });
+    };
+    builds.push(desktopSuite);
     if (values.wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
-        const components = await buildSunbirdWasm(root);
-        console.log("Sunbird : " + components.length + " composants Rust validés dans dist/sunbird.");
+        const { names, notificationVolumeSha256 } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3));
+        desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_VOLUME = "true";
+        desktopSuite.sidecarDeclarations.push("// @sidecar-read org.midnightcord.display Midnightcord-NotificationVolume " + notificationVolumeSha256);
+        console.log("Sunbird : " + names.length + " composants Rust validés dans dist/sunbird.");
     }
-    await Promise.all(builds.map(({ entry, name, permissions, description, define, platform = "windows" }) => build({
+    await Promise.all(builds.map(({ entry, name, permissions, description, define, platform = "windows", sidecarDeclarations = [] }) => build({
         absWorkingDir: root,
         entryPoints: ["integrations/sunbird/" + entry],
         outfile: resolve(root, "dist/sunbird", name),
@@ -378,7 +382,8 @@ if (restoreJson) {
             "// @author Midnightcord contributors",
             "// @platform " + platform,
             "// @permissions " + permissions,
-            "// @enabled false"
+            "// @enabled false",
+            ...sidecarDeclarations
         ].join("\n") }
     })));
     if (!values["desktop-suite"]) console.log("Sunbird : dist/sunbird/Midnightcord-DesktopSuite.js (réglages Cloud réunis pour les modules de bureau).");

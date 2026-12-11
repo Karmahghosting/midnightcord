@@ -27,6 +27,7 @@ type SettingDefinition = {
     options?: readonly { value: string; label?: string; }[];
     onChange?(value: Value): void;
 };
+type ReadOnlySettings = Partial<Record<string, { title: string; default?: Value; read(): Value | undefined; }>>;
 interface CommandContext {
     currentUserId: string | null;
     channelId?: string | null;
@@ -97,7 +98,8 @@ export function registerCloudSettingsImport(
     definitions: Partial<Record<string, SettingDefinition>>,
     settings: Record<string, Value | undefined>,
     nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>,
-    canPresentOnboarding?: () => boolean
+    canPresentOnboarding?: () => boolean,
+    readOnlySettings: ReadOnlySettings = {}
 ) {
     let unloaded = false;
     let activeAccount: string | undefined;
@@ -105,6 +107,10 @@ export function registerCloudSettingsImport(
 
     function isActiveAccount(userId: string | null) {
         return !unloaded && Boolean(userId && /^\d{17,20}$/.test(userId) && (activeAccount === undefined || activeAccount === userId));
+    }
+
+    function readLocalSetting(key: string) {
+        return settings[key] ?? readOnlySettings[key]?.read();
     }
 
     function plan(preferences: Preferences) {
@@ -168,8 +174,10 @@ export function registerCloudSettingsImport(
     function readSyncSetting(field: SettingField, uploadOnly: boolean) {
         const { key } = field;
         const property = Object.getOwnPropertyDescriptor(settings, key);
-        if (uploadOnly ? !property || !Object.hasOwn(definitions, key) || !definitions[key] : !property?.set) return;
-        const local = settings[key];
+        if (uploadOnly) {
+            if ((!property || !Object.hasOwn(definitions, key) || !definitions[key]) && !readOnlySettings[key]) return;
+        } else if (!property?.set) return;
+        const local = uploadOnly ? readLocalSetting(key) : settings[key];
         const stored = backupValue(field, local);
         if (local !== undefined && stored !== undefined) return { local, stored };
     }
@@ -186,8 +194,8 @@ export function registerCloudSettingsImport(
     function prepareInitialSettings() {
         const available: { field: SettingField; definition: SettingDefinition; local: Value; value: Value; }[] = [];
         for (const field of portableSettingFields) {
-            const definition = definitions[field.key];
-            const local = settings[field.key];
+            const definition = definitions[field.key] ?? readOnlySettings[field.key];
+            const local = readLocalSetting(field.key);
             const value = backupValue(field, local);
             if (definition && local !== undefined && value !== undefined) available.push({ field, definition, local, value });
         }
@@ -202,7 +210,7 @@ export function registerCloudSettingsImport(
                 preferences,
                 preview: selected.map(({ field, definition, local }) =>
                     field.plugin + " · " + definition.title + " · " + choice(local, definition)).join("\n"),
-                isUnchanged: () => selected.every(({ field, local }) => settings[field.key] === local)
+                isUnchanged: () => selected.every(({ field, local }) => readLocalSetting(field.key) === local)
             };
         }
 
@@ -519,7 +527,7 @@ export function registerCloudSettingsImport(
                     const plugins: Preferences = {};
                     for (const field of portableSettingFields) {
                         const { plugin, key } = field;
-                        const value = backupValue(field, settings[key]);
+                        const value = backupValue(field, readLocalSetting(key));
                         if (value !== undefined) {
                             writePortableSetting(plugins[plugin] ??= {}, field, value);
                         }

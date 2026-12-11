@@ -238,6 +238,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         let value = false;
         if (field.validateText) value = longestText[field.plugin];
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
+        else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.validateNumber) value = Number.MAX_VALUE;
         else if (field.choices) value = field.choices.reduce((a, b) =>
             Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b);

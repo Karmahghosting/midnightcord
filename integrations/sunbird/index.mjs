@@ -109,6 +109,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         onUnload: typeof host.onUnload === "function" ? cleanup => host.onUnload(cleanup) : undefined,
         onAccountSwitch: typeof host.onAccountSwitch === "function" ? handler => host.onAccountSwitch(handler) : undefined,
         settings: {
+            requestSidecarRead: typeof host.settings.requestSidecarRead === "function"
+                ? host.settings.requestSidecarRead.bind(host.settings) : undefined,
             define(schema) {
                 const accessors = {};
                 for (const [key, spec] of Object.entries(schema)) {
@@ -341,7 +343,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     fontLoader?.refresh();
     let teamsCloudAccess;
     if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
-        const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden());
+        const readOnlySettings = Object.assign({}, ...desktopTools.map(([module]) => module?.readOnlySettings));
+        const cloud = registerCloudSettingsImport(host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings);
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);

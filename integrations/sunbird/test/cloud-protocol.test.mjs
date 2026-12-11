@@ -1068,6 +1068,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
             enabledThemes: ["fixture.theme.css"],
             plugins: { UnitConverter: { myUnits: "metric" }, GoogleThat: { defaultEngine: "DuckDuckGo" },
                 ViewIcons: { format: "webp" }, Unindent: { enabled: true, classicOption: "keep me" },
+                NotificationVolume: { notificationVolume: 50, classicOption: "keep volume options" },
                 ClassicOnly: { enabled: true } }
         }
     };
@@ -1092,6 +1093,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
     let engine = "Google";
     let iconFormat = "png";
     let unindentEnabled = true;
+    let notificationVolume = 70;
     let lateEnabled;
     let unregistered = false;
     let firstManifest = true;
@@ -1146,7 +1148,9 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
         get unindentEnabled() { return unindentEnabled; },
         get secretGuardEnabled() { return lateEnabled; },
         get pinIconEnabled() { return unregistered; }
-    }, { prepareNonceSource: async () => () => randomBytes(12) });
+    }, { prepareNonceSource: async () => () => randomBytes(12) }, undefined, {
+        sunbirdNotificationVolume: { title: "Volume des notifications", default: 100, read: () => notificationVolume }
+    });
     t.after(() => cleanups.forEach(cleanup => cleanup()));
 
     const started = cycle.promise;
@@ -1177,6 +1181,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
 
     engine = "Ecosia";
     unindentEnabled = false;
+    notificationVolume = 42;
     lateEnabled = false;
     css = ".local two {}";
     await advance();
@@ -1190,6 +1195,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
                 ...original.settings.plugins,
                 GoogleThat: { defaultEngine: "Ecosia" },
                 Unindent: { enabled: false, classicOption: "keep me" },
+                NotificationVolume: { notificationVolume: 42, classicOption: "keep volume options" },
                 SecretGuard: { enabled: false }
             }
         }
@@ -1197,6 +1203,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
     assert.equal(quickCss.text, ".local two {}");
     assert.deepEqual(setters, []);
 
+    notificationVolume = undefined;
     engine = "Bing";
     css = ".local conflict {}";
     const competing = JSON.parse(settings.text);
