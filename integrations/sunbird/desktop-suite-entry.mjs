@@ -18,6 +18,7 @@ import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerMusicControls } from "./music-controls.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
@@ -33,12 +34,14 @@ import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 function registerDesktopTools(pluginHost, readViewIconOptions) {
     const host = {
         ...pluginHost,
+        native: phoenix.native,
         discord: phoenix.discord,
         gateway: phoenix.gateway,
         stores: phoenix.stores,
         on: typeof phoenix.on === "function" ? phoenix.on.bind(phoenix) : undefined
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
+    const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     registerViewIconsMenus(host, readViewIconOptions);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
@@ -55,6 +58,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerMusicControls(host, mediaLibrary, preferences.MusicControls), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],

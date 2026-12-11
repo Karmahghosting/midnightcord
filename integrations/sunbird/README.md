@@ -77,6 +77,17 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **Abbreviation** développe les abréviations à l’envoi, par mot ou pour le message entier. Saisis la liste dans les réglages natifs avec les champs JSON « abbrev » et « phrase ».
 - **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
 
+### Contrôles de lecture sous Windows
+
+MusicControls affiche le titre, l’artiste, l’album et la progression publiés par le lecteur choisi dans Backpack. Les boutons natifs permettent de lancer, mettre en pause ou changer de morceau quand le lecteur les expose. Le réglage Classic du bouton Précédent peut revenir au début du morceau si la position dépasse trois secondes et que le lecteur autorise le déplacement.
+
+Compile la bibliothèque depuis une invite Rust x64 avec les outils MSVC et publie le fichier à une adresse HTTPS. Le bundle vérifie l’empreinte de la bibliothèque avant son chargement. Ajoute aussi les options Cloud de ton build habituel pour garder les deux fonctions dans la même suite de bureau.
+
+    .\integrations\sunbird\native-media\build.ps1 -OutputDirectory .\dist\sunbird\native
+    corepack pnpm buildSunbird --native-media-library-url "https://ton-hebergement.example/Midnightcord-Media-x64.dll"
+
+Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises, puis choisis le lecteur Windows dans Backpack. Le choix reste limité à la session du compte actif. La bibliothèque n’utilise que les contrôles multimédias locaux de l’OS. Les paroles et les actions propres aux services restent à porter. [Contrôles multimédias Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)
+
 ### Alertes par mot-clé
 
 Active **KeywordNotify** dans la suite de bureau et saisis un tableau JSON dans **Règles de mots-clés au format JSON**. Par exemple, `[{"regex":"livraison|colis","ignoreCase":true,"ignoreBots":true}]` détecte ces deux mots dans les nouveaux messages visibles. Les listes `whitelist` et `blacklist` acceptent des identifiants Discord de salons, de serveurs ou d’utilisateurs au format texte. Pour utiliser des règles de Classic, copie leur tableau JSON dans ce champ. Le moteur rejette les références arrière et les assertions de contexte.

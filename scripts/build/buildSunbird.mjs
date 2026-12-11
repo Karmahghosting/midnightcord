@@ -35,6 +35,7 @@ const { values } = parseArgs({ options: {
     "teams-sharing": { type: "boolean" },
     "teams-management": { type: "boolean" },
     "native-cloud-library-url": { type: "string" },
+    "native-media-library-url": { type: "string" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "restore-json": { type: "boolean" },
@@ -53,6 +54,7 @@ if (values.help) {
     console.log("Utilise --teams-management avec --teams-code pour aussi quitter une team ou gérer les membres des teams qui t’appartiennent.");
     console.log("Ajoute --native-cloud-library-url <https://…/Midnightcord-CloudEntropy-x64.dll> à la compilation pour produire la variante Cloud bidirectionnelle.");
     console.log("Ajoute --desktop-suite à --native-cloud-library-url pour réunir les outils de bureau dans le fichier Cloud bidirectionnel existant.");
+    console.log("Ajoute --native-media-library-url <https://…/Midnightcord-Media-x64.dll> pour inclure MusicControls dans la suite de bureau.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     process.exit(0);
 }
@@ -79,6 +81,18 @@ if (values["native-cloud-library-url"] !== undefined) {
     }
     if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"]) {
         throw new Error("L’option --native-cloud-library-url s’utilise pendant la compilation du plugin.");
+    }
+}
+let nativeMediaLibraryUrl;
+if (values["native-media-library-url"] !== undefined) {
+    try { nativeMediaLibraryUrl = new URL(values["native-media-library-url"]); } catch { }
+    if (nativeMediaLibraryUrl?.protocol !== "https:" || nativeMediaLibraryUrl.username || nativeMediaLibraryUrl.password
+        || nativeMediaLibraryUrl.port || nativeMediaLibraryUrl.search || nativeMediaLibraryUrl.hash
+        || !nativeMediaLibraryUrl.pathname.toLowerCase().endsWith("/midnightcord-media-x64.dll")) {
+        throw new Error("Indique l’adresse HTTPS de Midnightcord-Media-x64.dll, sans paramètres.");
+    }
+    if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"]) {
+        throw new Error("L’option --native-media-library-url s’utilise pendant la compilation du plugin.");
     }
 }
 if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
@@ -345,16 +359,27 @@ if (restoreJson) {
             }
         });
     }
+    let nativeMedia = null;
+    if (nativeMediaLibraryUrl) {
+        const path = resolve(root, "dist/sunbird/native/Midnightcord-Media-x64.dll");
+        const file = await stat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size < 1_024 || file.size > 8 * 1024 * 1024) {
+            throw new Error("Compile d’abord Midnightcord-Media-x64.dll avec integrations/sunbird/native-media/build.ps1.");
+        }
+        nativeMedia = { url: nativeMediaLibraryUrl.href, sha256: createHash("sha256").update(await readFile(path)).digest("hex") };
+    }
+    const desktopNative = Boolean(nativeEntropy || nativeMedia);
     const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
         name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
-        permissions: nativeEntropy ? "http messages discord-read gateway native" : "http messages discord-read gateway",
-        platform: nativeEntropy ? "windows-x86_64" : "windows",
+        permissions: desktopNative ? "http messages discord-read gateway native" : "http messages discord-read gateway",
+        platform: desktopNative ? "windows-x86_64" : "windows",
         description: "Midnightcord pour Sunbird · Backpack et modules de bureau avec les réglages Cloud",
         sidecarDeclarations: [],
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null),
+            MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: JSON.stringify(nativeMedia),
             MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }
     };

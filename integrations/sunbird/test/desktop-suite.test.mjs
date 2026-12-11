@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -20,6 +20,8 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: nativeMedia
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: "b".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
@@ -44,7 +46,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         ...(fetchBytes && { fetchBytes }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
-        ...(native && { native: {
+        ...((native || nativeMedia) && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
         } }),
@@ -83,6 +85,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             addMenuAction(options) { menuActions.push(options); return () => {}; },
             addProfileTab(options) { profileTabs.push(options); return () => {}; },
+            addUserPanel() { assert.fail("Restoring a music option must not attach a player"); },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
             addServerTooltip() {
                 registered.serverTooltip++;
@@ -296,6 +299,22 @@ test("the desktop bundle rebuilds the native mutual groups tab from the stored s
     const blocks = f.profileTabs[0].render({ currentUserId: account, userId: "423456789012345678" });
     assert.equal(blocks[0].buttons[0].label, "Voir les groupes en commun");
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("the desktop bundle restores portable MusicControls choices without querying Windows", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { nativeMedia: true });
+    const music = { enabled: true, showSpotifyControls: false, showTidalControls: true, previousButtonRestartsTrack: false };
+    const data = new TextEncoder().encode(JSON.stringify({ plugins: { MusicControls: music } }));
+    assert.equal(f.values.musicControlsEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    assert.equal(f.values.musicControlsEnabled, true);
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.MusicControls, music);
 });
 
 test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {
