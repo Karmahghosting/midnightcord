@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
+import { encryptedMessageIterations } from "../encrypted-message-options.mjs";
 import { registerMessageLatency } from "../message-latency.mts";
 import { registerPolishWording } from "../polish-wording.mts";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
@@ -236,6 +237,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
     for (const field of portableSettingFields) {
         let value = false;
         if (field.validateText) value = longestText[field.plugin];
+        else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.validateNumber) value = Number.MAX_VALUE;
         else if (field.choices) value = field.choices.reduce((a, b) =>
             Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b);
