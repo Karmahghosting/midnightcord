@@ -15,6 +15,7 @@ members = [
     "repeat-messages",
     "server-info",
     "timestamp-picker",
+    "typing-indicator",
     "user-voice-show",
     "valid-user",
     "voice-channel-log",

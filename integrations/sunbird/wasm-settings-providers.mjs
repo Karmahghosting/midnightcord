@@ -51,6 +51,14 @@ export const wasmSettingsProviders = [
             switchSetting("showInMemberList", "sunbirdVoiceShowMembers", "Afficher dans la liste des membres"),
             switchSetting("showInMessages", "sunbirdVoiceShowMessages", "Afficher à côté des auteurs de messages")
         ]
+    },
+    {
+        id: "Midnightcord-TypingIndicator",
+        package: "midnightcord-typing-indicator",
+        plugin: "TypingIndicator",
+        title: "Indicateur de saisie",
+        consentLabel: "les réglages de l’indicateur de saisie",
+        fields: [switchSetting("includeCurrentChannel", "sunbirdTypingIncludeCurrentChannel", "Afficher dans le salon ouvert")]
     }
 ];
 

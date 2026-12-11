@@ -58,6 +58,7 @@ test("shares only the named module's approved setting declarations", () => {
     const core = Buffer.concat([header, manifest]);
     for (const [component, keys] of [
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
+        ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
         ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream"]]
     ]) {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
