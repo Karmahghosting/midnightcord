@@ -5,6 +5,7 @@
 
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { isCloudAccountId, isProtectedCloudKey, isRememberableCloudKey, isSunbirdCloudMode, type SunbirdCloudMode } from "./cloud-remembered.mjs";
+import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 
 interface HostNative {
     load(url: string, sha256: string): Promise<number>;
@@ -17,7 +18,6 @@ interface EntropyLibrary {
 }
 
 const hexDigits = "0123456789abcdef";
-const messageIterations = new Set([100_000, 200_000, 310_000, 600_000]);
 
 function encodeHex(bytes: Uint8Array) {
     let result = "";
@@ -110,7 +110,7 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
                 },
                 deriveKey(password: Uint8Array, salt: Uint8Array, iterations: number) {
                     if (!(password instanceof Uint8Array) || password.length < 1 || password.length > 1024
-                        || !(salt instanceof Uint8Array) || salt.length !== 32 || !messageIterations.has(iterations)) {
+                        || !(salt instanceof Uint8Array) || salt.length !== 32 || !isEncryptedMessageIterations(iterations)) {
                         throw new Error("Paramètres de chiffrement du message invalides.");
                     }
                     const argument = `${iterations}:${encodeHex(salt)}:${encodeHex(password)}`;

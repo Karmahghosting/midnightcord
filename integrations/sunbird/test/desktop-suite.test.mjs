@@ -11,13 +11,14 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry) {
+async function startFixture(entry, native = false) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
-            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
         }
     });
@@ -32,6 +33,10 @@ async function startFixture(entry) {
     const registered = { channelBadges: 0, serverTooltip: 0 };
     const phoenix = {
         platform: "windows",
+        ...(native && { native: {
+            load() { assert.fail("Importing encryption preferences must never load the DLL"); },
+            call() { assert.fail("Importing encryption preferences must not call native crypto"); }
+        } }),
         settings: {
             define(schema) {
                 assert.equal(descriptor, undefined, "one native settings page per bundle");
@@ -137,4 +142,23 @@ test("the original bundle keeps the cache-dependent settings outside its registr
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("Classic encryption preferences round-trip with numeric presets and no passphrase", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", true);
+    const plugin = { enabled: true, pbkdf2Iterations: 310_000, urlSafeBase64: false, acceptLegacyPayloads: false };
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { EncryptedMessage: { ...plugin, encryptionPassword: "fixture local secret" } }
+    }));
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: null, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    assert.equal(f.values.encryptedMessageIterations, "310000");
+    assert.equal(f.values.encryptedMessageUrlSafeBase64, false);
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.EncryptedMessage, plugin);
+    assert.doesNotMatch(JSON.stringify(f.copies.at(-1)), /fixture local secret/);
 });

@@ -24,7 +24,7 @@ const crypto = {
 function fixture(prepareCrypto = async () => crypto) {
     let place = { channelId: channel, currentUserId: account };
     let command, action, changeAccount, unload, schema;
-    const prefs = { encryptedMessageEnabled: true };
+    const prefs = {};
     const pages = [];
     const copied = [];
     const replies = [];
@@ -32,7 +32,12 @@ function fixture(prepareCrypto = async () => crypto) {
     const timers = [];
     let registrations = 0;
     const host = {
-        settings: { define(values) { schema = values; return prefs; } },
+        settings: { define(values) {
+            schema = values;
+            for (const [key, spec] of Object.entries(schema)) prefs[key] = spec.default;
+            prefs.encryptedMessageEnabled = true;
+            return prefs;
+        } },
         commands: { register(value) { command = value; registrations++; return () => { registrations--; }; } },
         ui: {
             currentPlace: () => place,
@@ -62,6 +67,7 @@ function fixture(prepareCrypto = async () => crypto) {
         setPlace(next) { place = { ...place, ...next }; },
         switchAccount(next) { place = { ...place, currentUserId: next }; changeAccount(next); },
         toggle(value) { prefs.encryptedMessageEnabled = value; schema.encryptedMessageEnabled.onChange(); },
+        set(key, value) { prefs[key] = value; schema[key].onChange?.(); },
         get registrations() { return registrations; },
         async command(operation, attachment, scope = {}) {
             const result = await command.execute("", {
@@ -145,6 +151,26 @@ test("a stale native library load, expired session or missing foreground match c
     await f.command("chiffrer", f.file(plaintext));
     assert.match(f.replies.at(-1), /Ouvre d’abord/);
     assert.deepEqual(f.pages, []);
+});
+
+test("encryption uses the selected Classic preset and local legacy preference", async () => {
+    const f = fixture();
+    await f.command("ouvrir", f.file(password));
+    f.set("encryptedMessageIterations", "100000");
+    f.set("encryptedMessageUrlSafeBase64", false);
+    await f.command("chiffrer", f.file(plaintext));
+    f.pages[0].options.sections[1].buttons[0].onPress();
+    const encoded = f.copied[0].slice(3, -3);
+    const raw = Buffer.from(encoded, "base64");
+    assert.equal(raw.toString("base64"), encoded);
+    assert.equal(raw.readUInt32BE(1), 100_000);
+    const legacy = Buffer.alloc(61);
+    legacy[0] = 1;
+    const message = sourceMessage("SC:" + legacy.toString("base64url") + ":SC");
+    assert.equal(f.action.visible(message), true);
+    f.set("encryptedMessageAcceptLegacy", false);
+    assert.equal(f.action.visible(message), false);
+    assert.equal(f.pages[0].revoked, true);
 });
 
 test("invalid files, malformed UTF-8, setting changes and unload leave no usable page", async () => {

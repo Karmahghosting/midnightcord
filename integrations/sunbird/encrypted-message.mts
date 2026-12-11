@@ -2,6 +2,7 @@
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import { decryptMessageBytes, encryptMessageBytes, type EncryptedMessageCrypto, parseEncryptedMessage } from "./encrypted-message-codec.mts";
+import { defaultEncryptedMessageIterations, encryptedMessageIterations, isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { takeLocalPassphrase } from "./local-passphrase.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -16,11 +17,24 @@ interface CommandContext extends Context {
     reply(text: string): void;
 }
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type IterationSelect = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; };
 type Page = { revoke(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Unregister = (() => void) | void;
 interface Host {
-    settings: { define(schema: { encryptedMessageEnabled: Switch; }): { readonly encryptedMessageEnabled: boolean; }; };
+    settings: {
+        define(schema: {
+            encryptedMessageEnabled: Switch;
+            encryptedMessageIterations: IterationSelect;
+            encryptedMessageUrlSafeBase64: Switch;
+            encryptedMessageAcceptLegacy: Switch;
+        }): {
+            readonly encryptedMessageEnabled: boolean;
+            readonly encryptedMessageIterations: string;
+            readonly encryptedMessageUrlSafeBase64: boolean;
+            readonly encryptedMessageAcceptLegacy: boolean;
+        };
+    };
     commands?: {
         register(options: {
             name: string;
@@ -47,6 +61,7 @@ interface ChannelGuard extends Scope {
     pending?: { password: Uint8Array; };
     lease?: Lease;
 }
+interface Preferences { enabled?: boolean; pbkdf2Iterations?: number; urlSafeBase64?: boolean; acceptLegacyPayloads?: boolean; }
 
 const commandName = "midnightcord-message-secret";
 const sessionMs = 10 * 60_000;
@@ -78,7 +93,7 @@ function takeLocalMessage(file: unknown) {
     } finally { data.fill(0); }
 }
 
-export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promise<EncryptedMessageCrypto>, defaults: { enabled?: boolean; } = {}) {
+export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promise<EncryptedMessageCrypto>, defaults: Preferences = {}) {
     const { ui, commands, sleep } = host;
     if (typeof commands?.register !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function" || typeof ui.copy !== "function"
@@ -93,7 +108,18 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     let account: string | null | undefined;
     let view: { guard: ChannelGuard; page: Page; } | undefined;
     const settings = host.settings.define({
-        encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange: reset }
+        encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange: reset },
+        encryptedMessageIterations: {
+            type: "select", title: "Itérations PBKDF2",
+            default: String(isEncryptedMessageIterations(defaults.pbkdf2Iterations) ? defaults.pbkdf2Iterations : defaultEncryptedMessageIterations),
+            options: encryptedMessageIterations.map(value => ({ label: (value / 1000) + " 000", value: String(value) }))
+        },
+        encryptedMessageUrlSafeBase64: {
+            type: "switch", title: "Utiliser le format Base64 URL", default: defaults.urlSafeBase64 !== false, onChange: clearPage
+        },
+        encryptedMessageAcceptLegacy: {
+            type: "switch", title: "Accepter les messages chiffrés en version 1", default: defaults.acceptLegacyPayloads !== false, onChange: clearPage
+        }
     });
 
     function enabled() { return active && settings.encryptedMessageEnabled === true; }
@@ -147,7 +173,11 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     }
 
     function prepareMessage(guard: ChannelGuard, lease: Lease, plaintext: Uint8Array) {
-        const encrypted = encryptMessageBytes(lease.crypto, lease.password, plaintext);
+        const selected = Number(settings.encryptedMessageIterations);
+        const encrypted = encryptMessageBytes(lease.crypto, lease.password, plaintext, {
+            iterations: isEncryptedMessageIterations(selected) ? selected : defaultEncryptedMessageIterations,
+            urlSafe: settings.encryptedMessageUrlSafeBase64 !== false
+        });
         let page: typeof view;
         page = present(guard, lease, "Message chiffré", [
             { type: "text", text: "Copie le texte chiffré pour l’envoyer depuis le composeur Discord." },
@@ -167,7 +197,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         const message = context.message;
         if (!guard || !lease || !isSnowflake(context.messageId) || message?.id !== context.messageId
             || message.channel_id !== scope.channel || (typeof message.flags === "number" && (message.flags & ephemeral) !== 0)
-            || typeof message.content !== "string" || !parseEncryptedMessage(message.content)) return;
+            || typeof message.content !== "string" || !parseEncryptedMessage(message.content, settings.encryptedMessageAcceptLegacy !== false)) return;
         return { guard, lease, content: message.content };
     }
 
@@ -180,7 +210,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
             clearPage();
             let plaintext: Uint8Array | undefined;
             try {
-                plaintext = decryptMessageBytes(message.lease.crypto, message.lease.password, message.content);
+                plaintext = decryptMessageBytes(message.lease.crypto, message.lease.password, message.content, settings.encryptedMessageAcceptLegacy !== false);
                 if (!isHere(message.guard) || currentLease(message.guard) !== message.lease) return;
                 present(message.guard, message.lease, "Message déchiffré", [{ type: "text", text: decodeSunbirdCloudText(plaintext) }]);
             } catch {

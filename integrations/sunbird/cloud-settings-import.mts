@@ -74,6 +74,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
     const stored = readPortableSetting(preferences[field.plugin], field);
     if (!isPortableSettingValue(field, stored)) return;
     if (field.nativeBoolean && typeof stored === "boolean") return stored ? field.nativeBoolean.on : field.nativeBoolean.off;
+    if (field.nativeNumericSelect && typeof stored === "number") return String(stored);
     return stored;
 }
 
@@ -82,6 +83,11 @@ function backupValue(field: SettingField, native: unknown): Value | undefined {
         if (native === field.nativeBoolean.on) return true;
         if (native === field.nativeBoolean.off) return false;
         return;
+    }
+    if (field.nativeNumericSelect) {
+        if (typeof native !== "string" || !/^[1-9]\d*(?![\s\S])/.test(native)) return;
+        const number = Number(native);
+        return isPortableSettingValue(field, number) ? number : undefined;
     }
     return isPortableSettingValue(field, native) ? native : undefined;
 }

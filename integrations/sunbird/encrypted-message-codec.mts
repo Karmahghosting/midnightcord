@@ -5,6 +5,9 @@
 
 import { gcm } from "@noble/ciphers/aes";
 import { base64, base64urlnopad } from "@scure/base";
+import { defaultEncryptedMessageIterations, isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
+
+export { encryptedMessageIterations } from "./encrypted-message-options.mjs";
 
 export interface EncryptedMessageCrypto {
     deriveKey(password: Uint8Array, salt: Uint8Array, iterations: number): Uint8Array;
@@ -23,12 +26,6 @@ const passwordLimit = 1024;
 const messageLimit = 2000;
 const headerLength = 5 + saltLength + nonceLength;
 const additionalData = Uint8Array.from("Securecord:v2", character => character.charCodeAt(0));
-export const encryptedMessageIterations = [100_000, 200_000, 310_000, 600_000] as const;
-type Iterations = typeof encryptedMessageIterations[number];
-
-function supportedIterations(value: unknown): value is Iterations {
-    return encryptedMessageIterations.includes(value as Iterations);
-}
 
 function markerValue(text: string) {
     if (text.length > messageLimit) return;
@@ -61,7 +58,7 @@ export function parseEncryptedMessage(text: string, acceptLegacy = true) {
     const ciphertextOffset = nonceOffset + nonceLength;
     if (bytes.length < ciphertextOffset + tagLength) return;
     const iterations = current ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1) : legacyIterations;
-    if (!supportedIterations(iterations)) return;
+    if (!isEncryptedMessageIterations(iterations)) return;
     return {
         version, iterations,
         salt: bytes.subarray(saltOffset, nonceOffset),
@@ -81,9 +78,9 @@ function withKey<T>(crypto: EncryptedMessageCrypto, password: Uint8Array, salt: 
 
 export function encryptMessageBytes(
     crypto: EncryptedMessageCrypto, password: Uint8Array, plaintext: Uint8Array,
-    { iterations = legacyIterations, urlSafe = true, allowEmpty = false }: { iterations?: number; urlSafe?: boolean; allowEmpty?: boolean; } = {}
+    { iterations = defaultEncryptedMessageIterations, urlSafe = true, allowEmpty = false }: { iterations?: number; urlSafe?: boolean; allowEmpty?: boolean; } = {}
 ) {
-    if (!supportedIterations(iterations)) throw new RangeError("Nombre d’itérations de chiffrement invalide.");
+    if (!isEncryptedMessageIterations(iterations)) throw new RangeError("Nombre d’itérations de chiffrement invalide.");
     if (!plaintext.length && !allowEmpty) throw new RangeError("Le message est vide.");
     const length = headerLength + plaintext.length + tagLength;
     const encodedLength = urlSafe ? Math.ceil(4 * length / 3) : 4 * Math.ceil(length / 3);

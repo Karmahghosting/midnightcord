@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
+
 export const maxPortableSettingsBytes = 8_192;
 
 /** @param {string} text */
@@ -110,6 +112,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
  *     choices?: readonly string[],
  *     validateText?: (value: unknown) => boolean,
  *     validateNumber?: (value: number) => boolean,
+ *     nativeNumericSelect?: boolean,
  *     nativeBoolean?: { on: string, off: string }
  * }} PortableSettingField
  */
@@ -210,6 +213,10 @@ export const portableSettingFields = [
     { plugin: "FindReply", option: "includeAuthor", key: "findReplyIncludeAuthor" },
     { plugin: "FindReply", option: "hideButtonIfNoReply", key: "findReplyHideButtonIfNoReply" },
     { plugin: "SaveFavoriteGIFs", option: "showToolboxButton", key: "saveFavoriteGifsShowToolboxButton" },
+    { plugin: "EncryptedMessage", option: "pbkdf2Iterations", key: "encryptedMessageIterations",
+        validateNumber: isEncryptedMessageIterations, nativeNumericSelect: true },
+    { plugin: "EncryptedMessage", option: "urlSafeBase64", key: "encryptedMessageUrlSafeBase64" },
+    { plugin: "EncryptedMessage", option: "acceptLegacyPayloads", key: "encryptedMessageAcceptLegacy" },
     { plugin: "HideChatButtons", option: "open", key: "hideChatButtonsOpen", legacyOption: "Open" },
     { plugin: "HideChatButtons", option: "color", key: "hideChatButtonsColor", legacyOption: "Color" },
     { plugin: "MidnightcordHelper", option: "noBulletPoints", key: "midnightcordHelperNoBulletPoints" },
