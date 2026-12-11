@@ -93,7 +93,9 @@ function fixture(preferences = {}) {
 const selected = {
     MessageLatency: { enabled: true, showMillis: true, ignoreSelf: true },
     SendTimestamps: { enabled: true, replaceMessageContents: false },
-    PolishWording: { enabled: true, fixApostrophes: false, expandContractions: true, fixCapitalization: false, fixPunctuation: false }
+    PolishWording: {
+        enabled: true, quickDisable: false, blockedWords: "", fixApostrophes: false, expandContractions: true, fixCapitalization: false, fixPunctuation: false
+    }
 };
 
 test("reads only matching Classic fields and applies the saved native startup behavior", () => {
@@ -101,7 +103,7 @@ test("reads only matching Classic fields and applies the saved native startup be
         plugins: {
             MessageLatency: { ...selected.MessageLatency, latency: 1, detectDiscordKotlin: false },
             SendTimestamps: selected.SendTimestamps,
-            PolishWording: { ...selected.PolishWording, quickDisable: true, blockedWords: "sample" }
+            PolishWording: { ...selected.PolishWording, fixPunctuationFrequency: 25 }
         }
     });
     assert.deepEqual(preferences, selected);
@@ -143,7 +145,7 @@ test("merges sparse message preferences without overwriting unsupported or inval
     const remote = {
         MessageLatency: { showMillis: false, ignoreSelf: false, latency: 1, detectDiscordKotlin: true },
         SendTimestamps: { replaceMessageContents: true },
-        PolishWording: { fixApostrophes: true, expandContractions: false, quickDisable: true, blockedWords: "sample" }
+        PolishWording: { fixApostrophes: true, expandContractions: false, quickDisable: true, blockedWords: "sample", fixPunctuationFrequency: 25 }
     };
     const patch = readSunbirdPreferencesFromObject({
         plugins: {
@@ -152,18 +154,18 @@ test("merges sparse message preferences without overwriting unsupported or inval
             PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: false, blockedWords: "other" }
         }
     }, { preserveMissing: true });
-    assert.equal(mergeSunbirdPreferences(remote, patch), 4);
+    assert.equal(mergeSunbirdPreferences(remote, patch), 6);
     assert.deepEqual(remote, {
         MessageLatency: { showMillis: true, ignoreSelf: false, latency: 1, detectDiscordKotlin: true },
         SendTimestamps: { replaceMessageContents: false },
-        PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: true, blockedWords: "sample" }
+        PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: false, blockedWords: "other", fixPunctuationFrequency: 25 }
     });
     assert.equal(mergeSunbirdPreferences(remote, patch), 0);
 });
 
 test("the matching text tools preserve validated startup, live restore and Classic backup values", async () => {
     const backup = {
-        PolishWording: { enabled: true, fixApostrophes: false, expandContractions: false, fixCapitalization: true, fixPunctuation: true },
+        PolishWording: { enabled: true, quickDisable: false, blockedWords: "toto", fixApostrophes: false, expandContractions: false, fixCapitalization: true, fixPunctuation: true },
         ToneIndicators: { enabled: true, prefix: "~" },
         WriteUpperCase: { enabled: true, blockedWords: "bonjour, ok" }
     };
@@ -173,7 +175,7 @@ test("the matching text tools preserve validated startup, live restore and Class
     assert.equal(tool.upperCase("bonjour. tant mieux"), "bonjour. Tant mieux");
 
     const patch = {
-        PolishWording: { fixCapitalization: false, fixPunctuation: false },
+        PolishWording: { quickDisable: true, blockedWords: "bonjour, salut", fixCapitalization: false, fixPunctuation: false },
         ToneIndicators: { prefix: "!" },
         WriteUpperCase: { blockedWords: "tant, bravo" }
     };
@@ -191,12 +193,13 @@ test("the matching text tools preserve validated startup, live restore and Class
 
     const classic = structuredClone(backup);
     classic.PolishWording.fixPunctuationFrequency = 25;
-    assert.equal(mergeSunbirdPreferences(classic, patch), 4);
+    assert.equal(mergeSunbirdPreferences(classic, patch), 6);
     assert.equal(classic.PolishWording.fixPunctuationFrequency, 25);
     assert.deepEqual(classic.ToneIndicators, copied.ToneIndicators);
     assert.deepEqual(classic.WriteUpperCase, copied.WriteUpperCase);
     assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: {
-        ToneIndicators: { prefix: "bad prefix" }, WriteUpperCase: { blockedWords: "bonjour,ok" }, PolishWording: { fixCapitalization: "true" }
+        ToneIndicators: { prefix: "bad prefix" }, WriteUpperCase: { blockedWords: "bonjour,ok" },
+        PolishWording: { fixCapitalization: "true", quickDisable: "true", blockedWords: "hello world, no" }
     } }, { preserveMissing: true }), {});
 });
 
@@ -205,6 +208,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const longestText = {
         ToneIndicators: "時".repeat(16),
         WriteUpperCase: Array(5).fill("a".repeat(24)).join(", "),
+        PolishWording: Array(5).fill("a".repeat(24)).join(", "),
         CustomTimestamps: "時".repeat(80),
         MessageNotifier: Array(32).fill("18446744073709551615").join(", ")
     };

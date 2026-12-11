@@ -35,7 +35,7 @@ Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird �
 - **Ingtoninator** ajoute sa terminaison à un mot à l’envoi. Le bouton du composeur met le module en pause si l’option d’affichage du bouton est activée.
 - **MidnightcordHelper** préserve les puces en texte à l’envoi lorsque l’option correspondante est activée.
 - **GoogleThat** prévisualise un lien de recherche avec `/midnightcord-googlethat`. Le port reprend les dix moteurs prédéfinis et les quatre formats.
-- **PolishWording** rétablit les apostrophes de contractions anglaises à l’envoi, avec des options pour les développer et ajuster les majuscules et la ponctuation. Le code et les liens reconnus sont préservés.
+- **PolishWording** rétablit les apostrophes de contractions anglaises à l’envoi, avec des options pour les développer et ajuster les majuscules et la ponctuation. Tu peux mettre la mise en forme en pause et renseigner les mots à laisser en minuscules en début de phrase. Le code et les liens reconnus sont préservés.
 - **NoPendingCount** masque indépendamment les compteurs des demandes d’amis et de messages. Les demandes restent accessibles. Le compteur des offres Nitro nécessite une autre API.
 - **HideChatButtons** regroupe les boutons Midnightcord du composeur derrière une icône œil. Backpack reste accessible directement, et le module propose d’afficher les boutons par défaut ou de colorer l’icône en rouge lorsqu’ils sont affichés.
 - **DisableCallIdle** désactive le raccrochage automatique d’un appel privé en solo ainsi que le déplacement et la déconnexion pour inactivité en vocal de serveur, lorsque Sunbird expose le contrôle natif.

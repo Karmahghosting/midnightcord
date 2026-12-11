@@ -174,7 +174,7 @@ test("the restore command accepts a formatted multibyte export up to the shared 
     const plugins = {};
     const textSettings = {
         ToneIndicators: "!", WriteUpperCase: "http, https, ok", CustomTimestamps: "[日] YYYY-MM-DD " + "時".repeat(60),
-        MessageNotifier: "222222222222222221"
+        MessageNotifier: "222222222222222221", PolishWording: "ok,brb"
     };
     for (const field of portableSettingFields) {
         const value = field.validateText ? textSettings[field.plugin] : field.choices ? field.choices[0] : false;

@@ -123,6 +123,12 @@ export function isPortableUpperCaseBlockedWords(value) {
 }
 
 /** @param {unknown} value @returns {value is string} */
+export function isPortablePolishBlockedWords(value) {
+    return typeof value === "string" && value.length <= 128 && (value === ""
+        || /^[A-Za-z0-9_][A-Za-z0-9_'-]{0,23}(?:, ?[A-Za-z0-9_][A-Za-z0-9_'-]{0,23})*(?![\s\S])/.test(value));
+}
+
+/** @param {unknown} value @returns {value is string} */
 export function isSnowflake(value) {
     return typeof value === "string" && /^[1-9]\d{16,19}(?![\s\S])/.test(value)
         && (value.length < 20 || value <= "18446744073709551615");
@@ -163,6 +169,8 @@ export const portableSettingFields = [
     { plugin: "MessageLatency", option: "showMillis", key: "messageLatencyShowMillis" },
     { plugin: "MessageLatency", option: "ignoreSelf", key: "messageLatencyIgnoreSelf" },
     { plugin: "SendTimestamps", option: "replaceMessageContents", key: "sendTimestampsReplace" },
+    { plugin: "PolishWording", option: "quickDisable", key: "polishWordingQuickDisable" },
+    { plugin: "PolishWording", option: "blockedWords", key: "polishWordingBlockedWords", validateText: isPortablePolishBlockedWords },
     { plugin: "PolishWording", option: "fixApostrophes", key: "polishWordingFixApostrophes" },
     { plugin: "PolishWording", option: "expandContractions", key: "polishWordingExpandContractions" },
     { plugin: "PolishWording", option: "fixCapitalization", key: "polishWordingFixCapitalization" },

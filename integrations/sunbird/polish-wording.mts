@@ -5,12 +5,14 @@
  */
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
+import { isPortablePolishBlockedWords } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; };
 interface Host {
     settings: {
         define(schema: {
             polishWordingEnabled: Switch;
+            polishWordingQuickDisable: Switch;
             polishWordingFixApostrophes: Switch;
             polishWordingExpandContractions: Switch;
             polishWordingFixCapitalization: Switch;
@@ -19,6 +21,7 @@ interface Host {
             polishWordingBlockedWords: { type: "text"; title: string; default: string; };
         }): {
             readonly polishWordingEnabled: boolean;
+            readonly polishWordingQuickDisable: boolean;
             readonly polishWordingFixApostrophes: boolean;
             readonly polishWordingExpandContractions: boolean;
             readonly polishWordingFixCapitalization: boolean;
@@ -168,6 +171,8 @@ function formatProse(text: string, formatting: Formatting, startOfMessage: boole
 
 interface Preferences {
     enabled?: boolean;
+    quickDisable?: boolean;
+    blockedWords?: string;
     fixApostrophes?: boolean;
     expandContractions?: boolean;
     fixCapitalization?: boolean;
@@ -179,6 +184,9 @@ export function registerPolishWording(host: Host, defaults: Preferences = {}) {
         polishWordingEnabled: {
             type: "switch", title: "Activer la mise en forme de mes messages", default: defaults.enabled === true
         },
+        polishWordingQuickDisable: {
+            type: "switch", title: "Mettre la mise en forme en pause", default: defaults.quickDisable === true
+        },
         polishWordingFixApostrophes: {
             type: "switch", title: "Rétablir les apostrophes des contractions anglaises", default: defaults.fixApostrophes !== false
         },
@@ -189,7 +197,8 @@ export function registerPolishWording(host: Host, defaults: Preferences = {}) {
             type: "switch", title: "Commencer les phrases par une majuscule", default: defaults.fixCapitalization === true
         },
         polishWordingBlockedWords: {
-            type: "text", title: "Mots à laisser en minuscules, séparés par des virgules", default: ""
+            type: "text", title: "Mots à laisser en minuscules, séparés par des virgules",
+            default: isPortablePolishBlockedWords(defaults.blockedWords) ? defaults.blockedWords : ""
         },
         polishWordingFixPunctuation: {
             type: "switch", title: "Ajouter un point à la fin des lignes de texte", default: defaults.fixPunctuation === true
@@ -207,7 +216,8 @@ export function registerPolishWording(host: Host, defaults: Preferences = {}) {
             description: "Corrige les contractions anglaises et applique les majuscules et la ponctuation choisies à l’envoi."
         },
         transform(text: string) {
-            if (settings.polishWordingEnabled !== true || !text || text.length > maxMessageLength) return text;
+            if (settings.polishWordingEnabled !== true || settings.polishWordingQuickDisable === true
+                || !text || text.length > maxMessageLength) return text;
             const blockedWords = settings.polishWordingBlockedWords;
             if (blockedWords !== blockedSource) {
                 blockedSource = blockedWords;

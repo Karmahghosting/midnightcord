@@ -41,6 +41,22 @@ test("optional expansion supports curly apostrophes, original casing and unpunct
     assert.equal(tool.transform("I’m sure theyre here. DON'T panic. They'd help."), "I am sure they are here. DO NOT panic. They would help.");
 });
 
+test("the Classic pause and word list preserve the enabled plugin and its configured formatting", () => {
+    const tool = fixture({
+        enabled: true, quickDisable: true, blockedWords: "ok,o'neil", fixCapitalization: true, fixPunctuation: true
+    });
+    const source = "ok. o'neil dont know";
+    assert.equal(tool.transform(source), source);
+    tool.settings.polishWordingQuickDisable = false;
+    assert.equal(tool.transform(source), "ok. o'neil don't know.");
+    assert.equal(tool.settings.polishWordingEnabled, true);
+    assert.equal(tool.settings.polishWordingFixCapitalization, true);
+    assert.equal(tool.settings.polishWordingFixPunctuation, true);
+    tool.settings.polishWordingBlockedWords = "";
+    assert.equal(tool.transform(source), "Ok. O'neil don't know.");
+    assert.equal(fixture({ blockedWords: "one,  two" }).settings.polishWordingBlockedWords, "");
+});
+
 test("capitalization respects live exclusions, sentence breaks, initials, abbreviations and decimal values", () => {
     const tool = fixture({ enabled: true });
     tool.settings.polishWordingFixCapitalization = true;
