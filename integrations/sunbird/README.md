@@ -110,6 +110,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-MessageNotifier.js* affiche une 
 
 Le fichier optionnel *dist/sunbird/Midnightcord-FindReply.js* ajoute **Aller à la réponse** au menu des messages. Il cherche dans le cache du salon ouvert avec l’autorisation `gateway`. Il ouvre la réponse la plus ancienne par lien Discord et affiche une liste pour naviguer entre plusieurs résultats. Les réglages permettent d’inclure les mentions de l’auteur et les réponses à ses autres messages. Les valeurs d’une sauvegarde Classic peuvent servir de réglages initiaux.
 
+Le fichier optionnel *dist/sunbird/Midnightcord-PreviewMessage.js* ouvre **Aperçu de la conversation** depuis le menu d’un salon visible du serveur actif. Il affiche jusqu’à cinq messages texte déjà en cache, avec les spoilers masqués. Il nécessite le droit Sunbird **gateway**, la lecture de l’emplacement actif et les pages révocables du SDK candidat. La page se ferme au changement de compte, à la désactivation du module ou après vingt secondes. La compilation peut reprendre l’interrupteur depuis une sauvegarde Classic.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-MemberCount.js* affiche les nombres approximatifs de membres et de personnes en ligne dans l’infobulle du serveur survolé. La compilation peut reprendre le réglage de l’infobulle depuis une sauvegarde Classic. Cette variante utilise l’autorisation Sunbird `discord-read` et nécessite `ui.currentPlace().currentUserId` dans le SDK local. Le compteur de la liste des membres et celui des salons vocaux nécessitent d’autres interfaces.
 
 Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.

@@ -24,6 +24,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ChannelBadges: "channelBadgesEnabled",
     MessageNotifier: "messageNotifierEnabled",
     FindReply: "findReplyEnabled",
+    PreviewMessage: "previewMessageEnabled",
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     CopyFileContents: "copyFileContentsEnabled",
