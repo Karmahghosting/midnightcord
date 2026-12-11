@@ -457,12 +457,25 @@ export function registerSunbirdCloudDirect<Baseline>(
         return current.manual || current.uploadOnly || Boolean(current.settingsCheckpoint);
     }
 
-    async function runManualTransfer(direction: "upload" | "download") {
+    function isWasmForeground(current: Session) {
+        const { ui } = host;
+        return typeof ui.currentPlace === "function"
+            && resolveSunbirdCommandAccount(ui, { currentUserId: current.accountId }) === current.accountId;
+    }
+
+    function canDownloadWasm(current: Session) {
+        return !current.manual && !current.uploadOnly && typeof host.prepareWasmRestore === "function" && isWasmForeground(current);
+    }
+
+    async function runManualTransfer(direction: "upload" | "download" | "downloadWasm", expected?: Session) {
         const current = session;
-        if (!current || !(direction === "upload" ? canUploadManually(current) : current.manual)
-            || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        if (!current || (expected && expected !== current) || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        const onlyWasm = direction === "downloadWasm";
+        if (direction === "upload" && !canUploadManually(current)) return;
+        if (direction === "download" && !current.manual) return;
+        if (onlyWasm && !canDownloadWasm(current)) return;
         current.actionOpen = true;
-        const active = () => isCurrent(current) && canPair(current.accountId);
+        const active = () => isCurrent(current) && canPair(current.accountId) && (!onlyWasm || isWasmForeground(current));
         try {
             await current.receiving;
             if (!active()) return;
@@ -485,10 +498,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await checkpoint.save(result.revision);
             } else {
                 await runManualCloudDownload({
-                    cloud, crypto, themes, prepareSettingsDownload: prepareSettingsDownload ?? (() => undefined),
-                    prepareWasmRestore,
-                    isWasmActive: () => typeof ui.currentPlace === "function"
-                        && resolveSunbirdCommandAccount(ui, { currentUserId: current.accountId }) === current.accountId,
+                    cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm,
+                    isWasmActive: () => isWasmForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },
                     ui, active
                 });
@@ -940,6 +951,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
             return [
                 ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") }] : []),
+                ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
                     ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
             ];

@@ -10,6 +10,7 @@ import { type createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./clou
 import { readSunbirdCloudJsonQuickCss, readSunbirdCloudSettingsSnapshot } from "./cloud-json-restore.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
+import { isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
 
 type Cloud = Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getManifest" | "getSettings" | "getQuickCss">;
 type Crypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt">;
@@ -24,7 +25,8 @@ interface DownloadOptions {
     cloud: Cloud;
     crypto: Crypto;
     themes?: Partial<SunbirdQuickCssHost>;
-    prepareSettingsDownload(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
+    onlyWasm?: boolean;
+    prepareSettingsDownload?(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
     prepareWasmRestore?: PrepareSunbirdWasmRestore;
     isWasmActive?(): boolean;
     setWasmCleanup?(close: (() => void) | undefined): void;
@@ -68,23 +70,41 @@ function sameRevision(entry: CloudManifestEntry, current: CloudManifestEntry | u
     return current?.etag === entry.etag && current.version === entry.version && current.size === entry.size && current.updatedAt === entry.updatedAt;
 }
 
+function writableWasmPreferences(preferences: SunbirdPreferences) {
+    const selected: SunbirdPreferences = {};
+    for (const { plugin, fields } of wasmSettingsProviders) {
+        if (!Object.hasOwn(preferences, plugin)) continue;
+        const source = preferences[plugin];
+        for (const field of fields) {
+            const value = source[field.option];
+            if (field.writable && isSharedSettingValue(field.kind, value)) {
+                (selected[plugin] ??= {})[field.option] = value;
+            }
+        }
+    }
+    return selected;
+}
+
 export async function runManualCloudDownload({
-    cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, isWasmActive, setWasmCleanup, ui, active
+    cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, isWasmActive, setWasmCleanup, ui, active
 }: DownloadOptions) {
-    if (!active()) return;
-    let restoringWasm = false;
+    let restoringWasm = onlyWasm;
     const activeForSelection = () => active() && (!restoringWasm || isWasmActive?.() !== false);
+    if (onlyWasm && (!prepareWasmRestore || !isWasmActive)) return;
+    if (!activeForSelection()) return;
     try {
-        const quickCss = getQuickCssHost(themes);
+        const quickCss = onlyWasm ? undefined : getQuickCssHost(themes);
         const { entries } = await cloud.getManifest();
-        if (!active()) return;
+        if (!activeForSelection()) return;
         const settingsEntry = entries.find(entry => entry.key === "settings");
-        const choices = [
-            { label: "Réglages", entry: settingsEntry },
-            { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss") },
-            { label: "Réglages Rust", entry: prepareWasmRestore && settingsEntry, wasm: true }
-        ].flatMap(({ label, entry, wasm }) => entry ? [{ label, entry, wasm }] : []);
+        const wasmChoice = { label: "Réglages Rust", entry: prepareWasmRestore && settingsEntry, wasm: true };
+        const choices = (onlyWasm ? [wasmChoice] : [
+            { label: "Réglages", entry: settingsEntry, wasm: false },
+            { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss"), wasm: false },
+            wasmChoice
+        ]).flatMap(({ label, entry, wasm }) => entry ? [{ label, entry, wasm }] : []);
         if (!choices.length) {
+            if (onlyWasm) return ui.toast("Aucune sauvegarde de réglages Cloud disponible pour les modules Rust.");
             return ui.toast(entries.some(entry => entry.key === "quickCss")
                 ? "Cette version de Sunbird ne peut pas appliquer le QuickCSS Cloud."
                 : "Aucune sauvegarde Cloud disponible à recevoir.");
@@ -110,8 +130,8 @@ export async function runManualCloudDownload({
         if (entry.key === "settings") {
             const { preferences } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
             if (!activeForSelection()) return;
-            if (wasm) wasmPlans = prepareWasmRestore?.(preferences) ?? [];
-            else plan = prepareSettingsDownload(preferences);
+            if (wasm) wasmPlans = prepareWasmRestore?.(writableWasmPreferences(preferences)) ?? [];
+            else plan = prepareSettingsDownload?.(preferences);
         } else if (quickCss) {
             const css = await readSunbirdCloudJsonQuickCss(cloud, session, entry);
             if (!active()) return;
