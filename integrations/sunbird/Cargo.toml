@@ -13,6 +13,7 @@ members = [
     "quick-mention",
     "quiet-hours",
     "server-info",
+    "timestamp-picker",
     "user-voice-show",
     "valid-user",
     "voice-channel-log",

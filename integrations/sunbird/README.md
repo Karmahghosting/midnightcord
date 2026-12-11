@@ -160,6 +160,8 @@ La commande valide les composants WASM avant de les copier dans *dist/sunbird*. 
 
     cargo test --manifest-path integrations/sunbird/Cargo.toml --locked --workspace
 
+**SendTimestamps** retrouve son sélecteur dans le composeur après activation de `Midnightcord-TimestampPicker.wasm` dans Sunbird. Renseigne la date et l’heure locales au format AAAA-MM-JJ HH:MM, choisis un des dix formats et confirme l’insertion au curseur après avoir vérifié l’aperçu. [Formats Discord](https://docs.discord.com/developers/reference#message-formatting)
+
 **VoiceChatDoubleClick** utilise une version de Sunbird qui expose le contrôle des demandes de connexion vocale. [Compatibilité du composant](./voice-chat-double-click/README.md)
 
 Le fichier produit est *dist/sunbird/Midnightcord.js*. Il s’importe comme fichier de plugin dans une installation Sunbird compatible et s’active dans ses réglages. La compilation et les tests automatisés fonctionnent sans ouvrir Discord. Les manifestes Sunbird stable et préversion listent Phoenix Windows 2.0.100825. Un essai sur Stable 2.0.101321 sous Windows signale des pannes du composeur, des réglages et des menus GIF. La validation des correctifs sur ce build reste nécessaire. [Manifeste stable](https://assets.sunbird.tools/discord.json) · [Manifeste préversion](https://assets.sunbird.tools/prerelease/discord.json) · [Rapport Windows](https://github.com/sunbird-tools/sunbird/issues/606)
