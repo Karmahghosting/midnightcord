@@ -279,6 +279,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         let value = false;
         if (field.key === "signatureName") value = "時".repeat(256);
         else if (field.key === "signatureHeader") value = "時".repeat(32);
+        else if (field.key === "showMeYourNameIncludedNames") value = "{nick}" + "　".repeat(244) + "{user}";
+        else if (field.key === "showMeYourNameNameSeparator") value = "時".repeat(16);
         else if (field.validateText) value = longestText[field.plugin];
         else if (field.key === "anonymiseFileNamesMethod") value = 3;
         else if (field.key === "anonymiseFileNamesRandomisedLength") value = 32;
@@ -307,22 +309,30 @@ test("the Signature settings retain Classic text, prefix and separate startup an
     assert.deepEqual(previous, { Signature: { ...settings.Signature, contextMenu: false } });
 });
 
-test("restores and exports the supported author-name switches without overwriting other Classic settings", async () => {
-    const classic = { ShowMeYourName: { enabled: true, discriminators: false, messages: true } };
+test("round-trips the author-name format and supported switches while preserving other Classic settings", async () => {
+    const format = { includedNames: "{custom, friend, nick} [{display}] (@{user})", nameSeparator: " · " };
+    const classic = { ShowMeYourName: { enabled: true, discriminators: false, ...format, messages: true } };
     const preferences = readSunbirdPreferencesFromObject({ plugins: classic }, { preserveMissing: true });
-    assert.deepEqual(preferences, { ShowMeYourName: { enabled: true, discriminators: false } });
+    assert.deepEqual(preferences, { ShowMeYourName: { enabled: true, discriminators: false, ...format } });
     const tool = fixture(preferences);
-    assert.deepEqual(tool.copy().ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: true });
+    assert.deepEqual(tool.copy().ShowMeYourName, {
+        enabled: true, discriminators: false, removeDuplicates: true, ...format
+    });
 
+    const change = { removeDuplicates: false, nameSeparator: "", includedNames: "{display, user} ({nick})" };
     const patch = readSunbirdPreferencesFromObject({
-        plugins: { ShowMeYourName: { discriminators: "true", removeDuplicates: false } }
+        plugins: { ShowMeYourName: { discriminators: "true", ...change } }
     }, { preserveMissing: true });
-    assert.deepEqual(patch, { ShowMeYourName: { removeDuplicates: false } });
+    assert.deepEqual(patch, { ShowMeYourName: change });
     const pending = tool.restore(patch);
     assert.equal(tool.previews.length, 1);
     tool.previews[0].confirm(0);
     await pending;
-    assert.deepEqual(tool.copy().ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: false });
-    assert.equal(mergeSunbirdPreferences(classic, patch), 1);
-    assert.deepEqual(classic.ShowMeYourName, { enabled: true, discriminators: false, removeDuplicates: false, messages: true });
+    assert.deepEqual(tool.copy().ShowMeYourName, { enabled: true, discriminators: false, ...change });
+    assert.equal(mergeSunbirdPreferences(classic, patch), 3);
+    assert.deepEqual(classic.ShowMeYourName, { enabled: true, discriminators: false, ...change, messages: true });
+
+    assert.deepEqual(readSunbirdPreferencesFromObject({
+        plugins: { ShowMeYourName: { includedNames: "{unknown}", nameSeparator: "\u202e" } }
+    }, { preserveMissing: true }), {});
 });

@@ -4,6 +4,7 @@ import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeF
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
+import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 export const maxPortableSettingsBytes = 16_384;
@@ -202,6 +203,8 @@ export const portableSettingFields = [
     { plugin: "MessageColors", option: "enableShortHexCodes", key: "messageColorsEnableShortHexCodes" },
     { plugin: "ShowMeYourName", option: "discriminators", key: "showMeYourNameDiscriminators" },
     { plugin: "ShowMeYourName", option: "removeDuplicates", key: "showMeYourNameRemoveDuplicates" },
+    { plugin: "ShowMeYourName", option: "includedNames", key: "showMeYourNameIncludedNames", validateText: isAuthorNameTemplate },
+    { plugin: "ShowMeYourName", option: "nameSeparator", key: "showMeYourNameNameSeparator", validateText: isAuthorNameSeparator },
     { plugin: "MarkdownTables", option: "hideToggle", key: "markdownTablesHideToggle" },
     { plugin: "Declutter", option: "removeGiftButton", key: "declutterRemoveGiftButton" },
     { plugin: "Declutter", option: "removeShopAboveDms", key: "declutterRemoveShopAboveDms", legacyOption: "removeShopAboveDM" },
