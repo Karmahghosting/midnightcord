@@ -21,6 +21,7 @@ import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
@@ -40,6 +41,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     const host = {
         ...pluginHost,
         native: phoenix.native,
+        fetchLoopback: typeof phoenix.fetchLoopback === "function" ? phoenix.fetchLoopback.bind(phoenix) : undefined,
         supportsFetchBytesUserAgent: phoenix.supportsFetchBytesUserAgent === true,
         discord: phoenix.discord,
         gateway: phoenix.gateway,
@@ -65,6 +67,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerMidnightcordAI(host, preferences.MidnightcordAI), "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],

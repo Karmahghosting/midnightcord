@@ -242,6 +242,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         if (field.validateText) value = longestText[field.plugin];
         else if (field.key === "anonymiseFileNamesMethod") value = 3;
         else if (field.key === "anonymiseFileNamesRandomisedLength") value = 32;
+        else if (field.key === "midnightcordAITemperature") value = 0.7;
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;

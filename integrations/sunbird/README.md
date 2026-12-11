@@ -90,11 +90,19 @@ Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises
 
 Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du client, active **Paroles Spotify via LRCLIB** ou **Paroles TIDAL via LRCLIB**, puis choisis **Paroles** sur le lecteur. Tu peux autoriser une recherche ou les morceaux suivants jusqu’à la fin de la session sur ce lecteur. LRCLIB reçoit le titre, l’artiste, l’album et la durée disponibles. Les paroles synchronisées suivent la lecture, gardent le décalage Classic de −2500 à +2500 ms et s’affichent avant ou après l’artiste. Le réglage et les paroles s’utilisent indépendamment du Cloud. [API LRCLIB](https://lrclib.net/docs)
 
-### Alertes par mention ou DM
+### Étiquettes et fuseaux horaires
 
 **FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur et de les retrouver via `/midnightcord-etiquettes`. Les étiquettes sont locales et séparées par compte.
 
 **Timezones** permet d’attribuer un fuseau IANA depuis le menu utilisateur et d’afficher l’heure locale de l’auteur à la date d’envoi d’un message. Les associations restent locales, séparées par compte.
+
+### Midnightcord AI
+
+Le panneau s’ouvre depuis Backpack avec le SDK Windows qui fournit `fetchLoopback` et les pages révocables. Démarre le compagnon avec `node integrations/sunbird/ai-companion.mjs --provider ollama --model NOM_DU_MODÈLE`, puis utilise `/midnightcord-ai connecter` avec le code affiché dans le terminal. Pour Groq, OpenAI, NanoGPT, Mistral ou un fournisseur personnalisé, configure `MIDNIGHTCORD_AI_API_KEY` dans le terminal du compagnon. Le mode personnalisé prend aussi `--base-url` avec l’URL HTTPS de base de l’API compatible OpenAI. Le choix du modèle et la configuration du fournisseur déterminent où le calcul a lieu.
+
+Le fournisseur reçoit le texte que tu saisis ou confirmes dans le menu d’un message ainsi que l’historique de cette conversation. La conservation de l’historique sur l’appareil est facultative et séparée par compte, salon et fournisseur. Le réglage de créativité peut suivre la sauvegarde Cloud. Les réponses se consultent et se copient dans le panneau Midnightcord AI.
+
+### Alertes par mention ou DM
 
 **PingNotifications** affiche des notifications locales pour les mentions directes, les DM individuels et les DM de groupe vérifiés dans le cache du compte actif. Règle séparément les mentions, les DM et le salon déjà ouvert. Les alertes affichent un libellé générique.
 

@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -45,6 +45,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         platform: "windows",
         ...(fetch && { fetch }),
         ...(fetchBytes && { fetchBytes }),
+        ...(fetchLoopback && { fetchLoopback }),
         ...(supportsFetchBytesUserAgent && { supportsFetchBytesUserAgent }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
@@ -194,6 +195,28 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.JumpTo, { enabled: true });
     assert.equal(exported.ChannelBadges.showTextBadge, false);
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("AI restores only its switch and creativity when the local transport is available", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        fetchLoopback() { assert.fail("Importing AI settings must never connect to the companion"); }
+    });
+    const restore = f.commands.get("midnightcord-restaurer");
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { MidnightcordAI: { enabled: true, temperature: 0.5, provider: "custom", systemPrompt: "Local preference" } }
+    }));
+    await restore.execute("", {
+        currentUserId: null, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() { return "local"; }
+    });
+    assert.equal(f.values.midnightcordAIEnabled, true);
+    assert.equal(f.values.midnightcordAIKeepHistory, false);
+    assert.equal(f.values.midnightcordAITemperature, "0.5");
+    assert.ok(f.commands.has("midnightcord-ai"));
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.MidnightcordAI, { enabled: true, temperature: 0.5 });
 });
 
 test("the desktop ViewIcons menus follow the shared setting without reading the cache during menu creation", async () => {
