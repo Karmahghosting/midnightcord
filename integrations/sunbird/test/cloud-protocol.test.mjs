@@ -1,0 +1,1226 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+
+import { build } from "esbuild";
+
+import { createCloudServer } from "../../../services/cloud-api/server.mjs";
+import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
+import { readCloudBackupPreferences, readCloudBackupSnapshot, readCloudQuickCss, writeCloudBackupPreferences } from "../cloud-backup.mts";
+import { createSunbirdCloudCrypto, encodeSunbirdBase64Url } from "../cloud-crypto.mts";
+import { prepareSunbirdQuickCss } from "../cloud-direct-css.mts";
+import { createSunbirdCloudJsonClient } from "../cloud-json-client.mts";
+import { readSunbirdCloudJsonPreferences, updateSunbirdCloudJsonPreferences } from "../cloud-json-restore.mts";
+import { startSunbirdCloudLoopback } from "../cloud-loopback.mjs";
+import { createSunbirdGifTeamsClient } from "../gif-teams-client.mts";
+import { createSunbirdNativeGifSharing } from "../gif-teams-native-favorites.mts";
+import { startMidnightcord } from "../index.mjs";
+
+const { checksumBytes, createCloudKey, deriveCloudAuthorization, deriveGifTeamsAuthorization, encryptCloudPayload } = cloudCrypto;
+const cloudOrigin = "https://api.midnightcord.fr";
+const manifestPath = "/v1/cloud/manifest";
+const settingsPath = "/v1/cloud/data/settings";
+const quickCssPath = "/v1/cloud/data/quickCss";
+const teamsPath = "/v1/cloud/gif-teams";
+const nativeSessionPath = `${teamsPath}/native-session`;
+
+async function localCloud(t) {
+    const temporaryRoot = await realpath(tmpdir());
+    const directoryPrefix = "midnightcord-sunbird-protocol-";
+    const dataDir = await mkdtemp(join(temporaryRoot, directoryPrefix));
+    const server = createCloudServer({
+        dataDir,
+        env: {},
+        fetchImpl: () => assert.fail("The fixture must never contact an external service")
+    });
+    t.after(async () => {
+        if (server.listening) {
+            const closed = once(server, "close");
+            server.close();
+            server.closeAllConnections();
+            await closed;
+        }
+
+        const target = await realpath(dataDir);
+        assert.equal(dirname(target), temporaryRoot);
+        assert.equal(relative(temporaryRoot, target), basename(target));
+        assert.ok(basename(target).startsWith(directoryPrefix));
+        await rm(target, { recursive: true, force: true });
+    });
+
+    const listening = once(server, "listening");
+    server.listen(0, "127.0.0.1");
+    await listening;
+    const origin = `http://127.0.0.1:${server.address().port}`;
+
+    const request = (pathname, init = {}, search = "") => {
+        const target = new URL(origin);
+        target.pathname = pathname;
+        target.search = search;
+        return fetch(target, { ...init, redirect: "error" });
+    };
+
+    return {
+        request,
+        async transport(url, init) {
+            const target = new URL(url);
+            assert.equal(target.origin, cloudOrigin);
+            assert.equal(target.username, "");
+            assert.equal(target.password, "");
+            assert.ok(init.method === "GET" || init.method === "PUT" && [settingsPath, quickCssPath].includes(target.pathname));
+            return request(target.pathname, init, target.search);
+        }
+    };
+}
+
+test("Sunbird restores the separate encrypted QuickCSS item from the real loopback API", async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const authorization = await deriveCloudAuthorization(key);
+    const css = "/* Préférences locales */\r\n.fixture { color: #fed; }\r\n";
+    const payload = await encryptCloudPayload(key, css);
+    const saved = await request(quickCssPath, {
+        method: "PUT",
+        headers: {
+            Authorization: "Bearer " + authorization,
+            "Content-Type": "application/octet-stream",
+            "If-Match": "*",
+            "X-Midnightcord-Checksum": await checksumBytes(payload)
+        },
+        body: payload
+    });
+    assert.equal(saved.status, 201);
+    assert.equal((await saved.json()).key, "quickCss");
+    const reads = [];
+    assert.equal(await readCloudQuickCss(key, (url, init) => {
+        reads.push(new URL(url).pathname);
+        return transport(url, init);
+    }), css);
+    assert.deepEqual(reads, [manifestPath, quickCssPath]);
+});
+
+test("the persisted QuickCSS overlay syncs encrypted edits and clears independently of the base theme", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const session = createSunbirdCloudCrypto(key);
+    t.after(() => session.close());
+    const sent = [];
+    const alerts = [];
+    const applied = [];
+    let quickCss = ":root { --radius-scale: 1.2; }";
+    let raceWithLocalEdit;
+    const sync = prepareSunbirdQuickCss({
+        supported: () => true,
+        quickCss: () => quickCss,
+        setQuickCss(next, expected) {
+            if (raceWithLocalEdit) {
+                quickCss = raceWithLocalEdit;
+                raceWithLocalEdit = undefined;
+            }
+            if (quickCss !== expected) return false;
+            applied.push(next);
+            quickCss = next;
+            return true;
+        }
+    }, message => alerts.push(message));
+    const cloud = createSunbirdCloudJsonClient(async (url, init) => {
+        const response = await transport(url, init);
+        const text = await response.text();
+        if (init.method === "PUT") {
+            assert.equal(new URL(url).pathname, quickCssPath);
+            sent.push([init.headers["If-Match"], response.status]);
+            if (sent.length === 1) throw new Error("Fixture suppressed the response after writing the CSS.");
+        }
+        return { status: response.status, ok: response.ok, text: () => text };
+    }, session.getAuthorization);
+    const poll = async () => {
+        const { entries } = await cloud.getManifest();
+        await sync(cloud, session, entries.find(entry => entry.key === "quickCss") ?? null, () => new Uint8Array(randomBytes(12)), () => true);
+    };
+    const headers = { Authorization: "Bearer " + session.getAuthorization(), "Content-Type": "application/octet-stream" };
+    async function readRemote() {
+        const response = await request(quickCssPath, { headers });
+        const css = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        return { css, etag: response.headers.get("etag") };
+    }
+    async function updateRemote(css) {
+        const { etag } = await readRemote();
+        const body = await encryptCloudPayload(key, css);
+        const response = await request(quickCssPath, {
+            method: "PUT",
+            headers: { ...headers, "If-Match": etag, "X-Midnightcord-Checksum": await checksumBytes(body) },
+            body
+        });
+        assert.equal(response.status, 200);
+    }
+
+    await poll();
+    assert.deepEqual(sent, []);
+    quickCss = ":root { --accent-color: teal; }";
+    await assert.rejects(poll(), { code: "unavailable" });
+    const created = await readRemote();
+    assert.equal(created.css, quickCss);
+    assert.deepEqual(sent, [["*", 201]]);
+
+    quickCss = "";
+    await poll();
+    assert.deepEqual(sent, [["*", 201], [created.etag, 200]]);
+    assert.equal((await readRemote()).css, "");
+
+    const remoteCss = ":root { --radius-scale: 1.8; }";
+    await updateRemote(remoteCss);
+    await poll();
+    assert.equal(quickCss, remoteCss);
+    assert.deepEqual(applied, [remoteCss]);
+
+    await updateRemote("");
+    await poll();
+    assert.deepEqual(applied, [remoteCss, ""]);
+
+    quickCss = ".local {}";
+    await updateRemote(".remote {}");
+    await poll();
+    assert.equal(quickCss, ".local {}");
+    assert.equal((await readRemote()).css, ".remote {}");
+    assert.match(alerts.at(-1), /a divergé/);
+
+    await updateRemote(quickCss);
+    await poll();
+    await updateRemote(".next-remote {}");
+    raceWithLocalEdit = ".edit-during-apply {}";
+    await poll();
+    assert.equal(quickCss, ".edit-during-apply {}");
+    assert.equal((await readRemote()).css, ".next-remote {}");
+    assert.equal(sent.length, 2);
+    assert.match(alerts.at(-1), /a divergé/);
+});
+
+test("the native session receives live encrypted settings and QuickCSS directly and preserves local edits", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const authorization = await deriveCloudAuthorization(key);
+    const account = "123456789012345678";
+    const revisions = new Map();
+    async function writeRemote(path, text) {
+        const payload = await encryptCloudPayload(key, text);
+        const previous = revisions.get(path);
+        const response = await request(path, {
+            method: "PUT",
+            headers: {
+                Authorization: "Bearer " + authorization,
+                "Content-Type": "application/octet-stream",
+                "If-Match": previous ?? "*",
+                "X-Midnightcord-Checksum": await checksumBytes(payload)
+            },
+            body: payload
+        });
+        assert.equal(response.status, previous ? 200 : 201);
+        revisions.set(path, (await response.json()).etag);
+    }
+    const backup = (units, format) => JSON.stringify({ settings: {
+        enabledThemes: ["Night.theme.css", "Missing.theme.css"],
+        plugins: { UnitConverter: { myUnits: units }, ViewIcons: { format }, UnknownPlugin: { enabled: true } }
+    } });
+    await writeRemote(settingsPath, backup("metric", "webp"));
+    await writeRemote(quickCssPath, ".remote-first { color: red; }");
+
+    const commands = new Map();
+    const settings = {};
+    const cleanups = [];
+    const toasts = [];
+    const requests = [];
+    const activeCss = [];
+    const appliedThemes = [];
+    let activeTheme;
+    let backpack;
+    let openedPage;
+    const confirm = Promise.withResolvers();
+    let quickCss = ".initial {}";
+    let cycle = Promise.withResolvers();
+    const accountListeners = [];
+    let deferFetch;
+    startMidnightcord({
+        commands: { register(command) { commands.set(command.name, command); } },
+        settings: { define(schema) {
+            for (const [name, spec] of Object.entries(schema)) {
+                let value = spec.default;
+                Object.defineProperty(settings, name, {
+                    get: () => value,
+                    ...(spec.type === "select" && { set(next) { value = next; } })
+                });
+            }
+            return settings;
+        } },
+        themes: {
+            supported: () => true,
+            list: () => [
+                { id: "Night.theme.css", name: "Night", active: activeTheme === "Night.theme.css" },
+                { id: "Day.theme.css", name: "Day", active: activeTheme === "Day.theme.css" }
+            ],
+            apply(id) { activeTheme = id; appliedThemes.push(id); },
+            quickCss: () => quickCss,
+            setQuickCss(css, expected) {
+                if (quickCss !== expected) return false;
+                activeCss.push(css);
+                quickCss = css;
+                return true;
+            },
+            setCss() { assert.fail("Receiving QuickCSS must not replace the base theme"); }
+        },
+        ui: {
+            addComposerButton(options) { if (options.label === "Backpack") backpack = options; },
+            addMessageAction() {},
+            openPage(options) { openedPage = options; return { close() {} }; },
+            copy() {},
+            toast(message) { toasts.push(message); },
+            showSheet() { return confirm.promise; }
+        },
+        async fetch(url, init) {
+            assert.equal(init.method, "GET");
+            assert.equal(init.body, undefined);
+            assert.equal(init.headers.Authorization, "Bearer " + authorization);
+            const target = new URL(url);
+            assert.equal(target.search, "");
+            assert.ok([manifestPath, settingsPath, quickCssPath].includes(target.pathname));
+            const response = await transport(url, init);
+            const body = await response.text();
+            requests.push(target.pathname);
+            if (deferFetch) {
+                deferFetch.entered.resolve();
+                await deferFetch.release.promise;
+            }
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const finished = cycle;
+            cycle = Promise.withResolvers();
+            finished.resolve(pause.resolve);
+            return pause.promise;
+        },
+        onAccountSwitch(handler) { accountListeners.push(handler); },
+        onUnload(cleanup) { cleanups.push(cleanup); }
+    }, { ThemeLibrary: { enabled: true } });
+    t.after(() => cleanups.splice(0).forEach(cleanup => cleanup()));
+    const context = {
+        currentUserId: account,
+        options: { fichier: { data: Buffer.from(key) } },
+        reply() { assert.fail("The key entry must not produce a message in Discord."); }
+    };
+    const started = cycle.promise;
+    const starting = commands.get("midnightcord-cloud-direct").execute("", context);
+    assert.deepEqual(requests, []);
+    confirm.resolve(1);
+    await starting;
+    let wake = await started;
+    assert.deepEqual(requests, [manifestPath, settingsPath, quickCssPath]);
+    assert.equal(settings.unitConverterUnits, "metric");
+    assert.deepEqual(activeCss, [".remote-first { color: red; }"]);
+    const pageButtons = () => openedPage.sections.flatMap(section => section.buttons ?? []);
+    backpack.onPress(context);
+    pageButtons().find(button => button.label === "Voir mes thèmes Cloud").onPress();
+    assert.deepEqual(pageButtons().map(button => button.label), ["Activer Night"]);
+    assert.deepEqual(appliedThemes, []);
+    pageButtons()[0].onPress();
+    assert.deepEqual(appliedThemes, ["Night.theme.css"]);
+
+    async function nextPoll() {
+        const done = cycle.promise;
+        wake();
+        wake = await done;
+    }
+    await nextPoll();
+    assert.deepEqual(requests.slice(3), [manifestPath]);
+    await commands.get("midnightcord-cloud-demarrer").execute("", { currentUserId: account });
+    assert.match(toasts.at(-1), /opération Cloud est déjà en cours/);
+
+    settings.viewIconsFormat = "jpg";
+    quickCss = ".local-edit {}";
+    await writeRemote(settingsPath, backup("imperial", "png"));
+    await writeRemote(quickCssPath, ".remote-second {}");
+    await nextPoll();
+    assert.equal(settings.unitConverterUnits, "imperial");
+    assert.equal(settings.viewIconsFormat, "jpg");
+    assert.equal(quickCss, ".local-edit {}");
+    assert.match(toasts.at(-1), /QuickCSS modifié/);
+
+    await writeRemote(settingsPath, backup("metric", "png"));
+    const before = requests.length;
+    deferFetch = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+    wake();
+    await deferFetch.entered.promise;
+    for (const listener of accountListeners) listener("223456789012345678");
+    deferFetch.release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests.slice(before), [manifestPath]);
+    assert.equal(settings.unitConverterUnits, "imperial");
+    assert.equal(activeCss.length, 1);
+    backpack.onPress({ currentUserId: "223456789012345678" });
+    assert.equal(pageButtons().some(button => button.label === "Voir mes thèmes Cloud"), false);
+    await commands.get("midnightcord-cloud-direct").execute("", context);
+    assert.match(toasts.at(-1), /Compte Discord indisponible/);
+    assert.ok(toasts.every(message => !message.includes(key) && !message.includes(authorization)));
+});
+
+test("the native bidirectional session recovers a lost write, preserves other fields, and respects a concurrent edit", { timeout: 8000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const authorization = await deriveCloudAuthorization(key);
+    const url = "https://midnightcord.example/Midnightcord-CloudEntropy-x64.dll";
+    const sha256 = "a".repeat(64);
+    const backup = {
+        settings: { plugins: {
+            UnitConverter: { myUnits: "metric", enabled: true },
+            CustomTimestamps: { enabled: true, formats: {
+                cozyFormat: "[Départ] YYYY", sameDayFormat: "[Aujourd’hui à] HH:mm", compactFormat: "HH:mm:ss"
+            } },
+            GoogleThat: { defaultEngine: "Google", customEngineURL: "https://private.example/" },
+            Unrelated: { enabled: true }
+        } },
+        quickCss: ".keep {}"
+    };
+    const headers = { Authorization: "Bearer " + authorization, "Content-Type": "application/octet-stream" };
+    const putRemote = async (value, previous) => {
+        const body = await encryptCloudPayload(key, JSON.stringify(value));
+        return request(settingsPath, {
+            method: "PUT", headers: { ...headers, "If-Match": previous, "X-Midnightcord-Checksum": await checksumBytes(body) }, body
+        });
+    };
+    const readRemote = async () => {
+        const response = await request(settingsPath, { headers });
+        const plaintext = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        return { backup: JSON.parse(plaintext), revision: response.headers.get("etag") };
+    };
+    assert.equal((await putRemote(backup, "*")).status, 201);
+
+    const commands = new Map();
+    const settings = {};
+    const cleanup = [];
+    const writes = [];
+    const toasts = [];
+    const nonces = [];
+    const sheets = [];
+    let loaded = 0;
+    let replaceBeforeNextWrite;
+    let cycle = Promise.withResolvers();
+    startMidnightcord({
+        platform: "windows",
+        native: {
+            async load(...args) {
+                assert.deepEqual(args, [url, sha256]);
+                loaded++;
+                return 1;
+            },
+            call(...args) {
+                assert.deepEqual(args, [1, "midnightcord_cloud_nonce"]);
+                const nonce = randomBytes(12).toString("hex");
+                nonces.push(nonce);
+                return nonce;
+            }
+        },
+        commands: { register(command) { commands.set(command.name, command); } },
+        settings: { define(schema) {
+            for (const [name, spec] of Object.entries(schema)) {
+                let value = spec.default;
+                Object.defineProperty(settings, name, {
+                    get: () => value,
+                    ...((spec.type === "select" || spec.type === "text") && { set(next) { value = next; } })
+                });
+            }
+            return settings;
+        } },
+        ui: {
+            addComposerButton() {}, addMessageAction() {}, addMessageAccessory() { return () => {}; }, openPage() {}, copy() {},
+            toast(value) { toasts.push(value); },
+            async showSheet(sheet) {
+                assert.equal(loaded, 0);
+                sheets.push(sheet);
+                return sheet.options.indexOf("Envoyer et recevoir les réglages");
+            }
+        },
+        async fetch(target, init) {
+            if (init.method === "PUT" && replaceBeforeNextWrite) {
+                await replaceBeforeNextWrite();
+                replaceBeforeNextWrite = undefined;
+            }
+            const response = await transport(target, init);
+            const body = await response.text();
+            if (init.method === "PUT") {
+                assert.equal(Buffer.from(JSON.parse(init.body).data, "base64url").subarray(1, 13).toString("hex"), nonces.at(-1));
+                writes.push(response.status);
+                if (writes.length === 1) throw new Error("Fixture lost the HTTP response after the Cloud write");
+            }
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const finished = cycle;
+            cycle = Promise.withResolvers();
+            finished.resolve(pause.resolve);
+            return pause.promise;
+        },
+        onAccountSwitch() {},
+        onUnload(handler) { cleanup.push(handler); }
+    }, {}, { url, sha256 });
+    t.after(() => cleanup.forEach(handler => handler()));
+    assert.equal(loaded, 0);
+    const started = cycle.promise;
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: "123456789012345678", options: { fichier: { data: Buffer.from(key) } }
+    });
+    let wake = await started;
+    assert.equal(loaded, 1);
+    assert.equal(sheets.length, 1);
+    assert.equal(settings.unitConverterUnits, "metric");
+    assert.equal(settings.customTimestampsCozyFormat, "[Départ] YYYY");
+    assert.equal(settings.customTimestampsSameDayFormat, "[Aujourd’hui à] HH:mm");
+    assert.equal(writes.length, 0);
+
+    async function nextPoll() {
+        const done = cycle.promise;
+        wake();
+        wake = await done;
+    }
+
+    settings.unitConverterUnits = "imperial";
+    settings.customTimestampsCozyFormat = "DD/MM/YYYY HH:mm";
+    await nextPoll();
+    assert.deepEqual(writes, [200]);
+    const savedPlugins = (await readRemote()).backup.settings.plugins;
+    assert.equal(savedPlugins.UnitConverter.myUnits, "imperial");
+    assert.deepEqual(savedPlugins.CustomTimestamps, {
+        enabled: true, formats: { ...backup.settings.plugins.CustomTimestamps.formats, cozyFormat: "DD/MM/YYYY HH:mm" }
+    });
+
+    settings.unitConverterUnits = "metric";
+    settings.customTimestampsCozyFormat = "[Départ] YYYY";
+    await nextPoll();
+    assert.deepEqual(writes, [200, 200]);
+    assert.deepEqual((await readRemote()).backup, backup);
+
+    settings.googleThatEngine = "Ecosia";
+    replaceBeforeNextWrite = async () => {
+        const { backup, revision } = await readRemote();
+        backup.settings.plugins.GoogleThat.defaultEngine = "DuckDuckGo";
+        assert.equal((await putRemote(backup, revision)).status, 200);
+    };
+    await nextPoll();
+    assert.deepEqual(writes, [200, 200, 412]);
+    await nextPoll();
+    assert.deepEqual(writes, [200, 200, 412]);
+    assert.equal(settings.googleThatEngine, "Ecosia");
+    assert.equal((await readRemote()).backup.settings.plugins.GoogleThat.defaultEngine, "DuckDuckGo");
+    assert.equal(new Set(nonces).size, 3);
+    assert.match(toasts.at(-1), /modifiés des deux côtés/);
+    assert.ok(toasts.every(value => !value.includes(key) && !value.includes(authorization)));
+});
+
+test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {
+    const { request } = await localCloud(t);
+    const key = createCloudKey();
+    const userId = "123456789012345678";
+    const cloudCredential = await deriveCloudAuthorization(key);
+    const teamsCredential = await deriveGifTeamsAuthorization(key, userId);
+    const created = await request(teamsPath, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + teamsCredential, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Team locale", displayName: "Auteur local" })
+    });
+    assert.equal(created.status, 201);
+
+    const commands = new Map();
+    const cleanups = [];
+    const calls = [];
+    const replies = [];
+    const opening = Promise.withResolvers();
+    const polled = Promise.withResolvers();
+    let activeGrant;
+    startMidnightcord({
+        settings: { define(schema) { return Object.fromEntries(Object.entries(schema).map(([key, spec]) => [key, spec.default])); } },
+        commands: { register(command) { commands.set(command.name, command); } },
+        ui: {
+            addComposerButton() { return () => {}; },
+            addMessageAction() { return () => {}; },
+            openPage(spec) {
+                if (spec.title === "Teams GIF") opening.resolve(spec);
+                return { close() {} };
+            },
+            copy() {},
+            toast() {},
+            async showSheet(sheet) {
+                return sheet.options.includes("Consulter mes teams et leurs GIF") ? sheet.options.indexOf("Consulter mes teams et leurs GIF") : 0;
+            }
+        },
+        async fetch(url, init) {
+            const route = new URL(url);
+            assert.equal(route.origin, cloudOrigin);
+            calls.push([route.pathname, init.method]);
+            if (route.pathname === manifestPath) assert.equal(init.headers.Authorization, "Bearer " + cloudCredential);
+            else if (route.pathname === nativeSessionPath) {
+                assert.equal(init.headers.Authorization, "Bearer " + teamsCredential);
+                assert.equal(init.body, undefined);
+            } else if (route.pathname === nativeSessionPath + "/redeem") {
+                assert.equal(init.headers.Authorization, undefined);
+            } else if (route.pathname === teamsPath) {
+                activeGrant = init.headers.Authorization;
+                assert.match(activeGrant, /^Bearer mct1\.[A-Za-z0-9_-]{43}$/);
+            } else assert.fail("Unexpected path in a direct Teams GIF pairing");
+            const response = await request(route.pathname, init, route.search);
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        sleep() {
+            polled.resolve();
+            return new Promise(() => {});
+        },
+        onAccountSwitch() {},
+        onUnload(handler) { cleanups.push(handler); }
+    });
+    t.after(() => cleanups.forEach(handler => handler()));
+    const context = { currentUserId: userId, reply(message) { replies.push(message); return "local"; } };
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        ...context, options: { fichier: { data: Buffer.from(key) } }
+    });
+    await polled.promise;
+    await commands.get("midnightcord-teams-cloud").execute("", { ...context, currentUserId: "223456789012345678" });
+    assert.deepEqual(calls, [[manifestPath, "GET"]]);
+
+    await commands.get("midnightcord-teams-cloud").execute("", context);
+    const page = await opening.promise;
+    assert.ok(page.sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Team locale"));
+    assert.deepEqual(calls, [
+        [manifestPath, "GET"], [nativeSessionPath, "POST"], [nativeSessionPath + "/redeem", "POST"], [teamsPath, "GET"]
+    ]);
+    assert.equal((await request(manifestPath, { headers: { Authorization: activeGrant } })).status, 401);
+    assert.ok(replies.every(message => !message.includes(key) && !message.includes(teamsCredential) && !message.includes(activeGrant)));
+});
+
+test("Sunbird reads an encrypted backup and receives another member's GIFs through the real loopback API", async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const backupCredential = await deriveCloudAuthorization(key);
+    const ownerCredential = await deriveGifTeamsAuthorization(key, "12345678901234567");
+    const otherCredential = await deriveGifTeamsAuthorization(key, "12345678901234568");
+    const recipientCredential = await deriveGifTeamsAuthorization(key, "12345678901234569");
+    assert.notEqual(backupCredential, ownerCredential);
+    assert.notEqual(ownerCredential, otherCredential);
+
+    const payload = await encryptCloudPayload(key, JSON.stringify({
+        settings: {
+            plugins: {
+                UnitConverter: { myUnits: "metric", enabled: true, credential: "fixture-private-data" },
+                NormalizeMessageLinks: { enabled: false },
+                GifTeams: { enabled: true, hiddenLabel: "fixture-private-data" }
+            }
+        },
+        quickCss: ".fixture {}"
+    }));
+    const uploaded = await request(settingsPath, {
+        method: "PUT",
+        headers: {
+            Authorization: `Bearer ${backupCredential}`,
+            "Content-Type": "application/octet-stream",
+            "If-Match": "*",
+            "X-Midnightcord-Checksum": await checksumBytes(payload)
+        },
+        body: payload
+    });
+    assert.equal(uploaded.status, 201);
+    assert.equal((await uploaded.json()).key, "settings");
+
+    const backupReads = [];
+    assert.deepEqual(await readCloudBackupPreferences(key, async (url, init) => {
+        backupReads.push(new URL(url).pathname);
+        return transport(url, init);
+    }), {
+        UnitConverter: { myUnits: "metric", enabled: true },
+        NormalizeMessageLinks: { enabled: false }
+    });
+    assert.deepEqual(backupReads, [manifestPath, settingsPath]);
+
+    const cloudTextFetch = async (url, init) => {
+        const response = await transport(url, init);
+        const text = await response.text();
+        return { status: response.status, ok: response.ok, text: () => text };
+    };
+    const expectedPreferences = {
+        UnitConverter: { myUnits: "metric", enabled: true },
+        NormalizeMessageLinks: { enabled: false }
+    };
+    assert.deepEqual(await readSunbirdCloudJsonPreferences(cloudTextFetch, key), expectedPreferences);
+
+    // Check the ESM bundle independently of the tsx loader used by the CLI.
+    const { outputFiles } = await build({
+        entryPoints: [fileURLToPath(new URL("../cloud-json-restore.mts", import.meta.url))],
+        bundle: true,
+        format: "iife",
+        globalName: "cloudPort",
+        platform: "neutral",
+        write: false
+    });
+    const inBundle = await runInNewContext(
+        outputFiles[0].text + "\ncloudPort.readSunbirdCloudJsonPreferences(hostFetch, fixtureKey)",
+        { hostFetch: cloudTextFetch, fixtureKey: key }
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(inBundle)), expectedPreferences);
+
+    const textCloud = createSunbirdCloudJsonClient(cloudTextFetch, () => backupCredential);
+    const manifest = await textCloud.getManifest();
+    const previous = await textCloud.getSettings(manifest.entries[0]);
+    const updatedBytes = await encryptCloudPayload(key, JSON.stringify({
+        settings: { plugins: { UnitConverter: { myUnits: "imperial", enabled: false } } }
+    }));
+    const update = {
+        data: encodeSunbirdBase64Url(updatedBytes),
+        checksum: await checksumBytes(updatedBytes),
+        ifMatch: previous.entry.etag
+    };
+    const updated = await textCloud.putSettings(update);
+    assert.equal(updated.version, previous.entry.version + 1);
+    await assert.rejects(textCloud.putSettings(update), { code: "version_conflict" });
+    assert.deepEqual(await readCloudBackupPreferences(key, transport), {
+        UnitConverter: { myUnits: "imperial", enabled: false }
+    });
+
+    async function membershipClient(credential, scope = "membership") {
+        const headers = { Authorization: "Bearer " + credential };
+        assert.equal((await request(nativeSessionPath, { method: "POST", headers })).status, 404);
+        const issue = await request(nativeSessionPath, { method: "POST", headers }, "?scope=" + scope);
+        assert.equal(issue.status, 200);
+        const { code } = await issue.json();
+        assert.match(code, scope === "invitations" ? /^mct-host\.[A-Za-z0-9_-]{22}$/ : /^mct-team\.[A-Za-z0-9_-]{22}$/);
+        const redemption = await request(nativeSessionPath + "/redeem", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code })
+        });
+        assert.equal(redemption.status, 200);
+        const { token } = await redemption.json();
+        assert.match(token, scope === "invitations" ? /^mct3\.[A-Za-z0-9_-]{43}$/ : /^mct2\.[A-Za-z0-9_-]{43}$/);
+        const client = createSunbirdGifTeamsClient(async (url, init) => {
+            const target = new URL(url);
+            assert.equal(target.origin, cloudOrigin);
+            const inviteRoute = target.pathname.startsWith(teamsPath + "/") && target.pathname.endsWith("/invites");
+            assert.ok(inviteRoute || [teamsPath, teamsPath + "/join"].includes(target.pathname));
+            const result = await request(target.pathname, init, target.search);
+            const text = await result.text();
+            return { status: result.status, ok: result.ok, text: () => text };
+        }, () => token);
+        return { client, headers: { Authorization: "Bearer " + token } };
+    }
+
+    const owner = await membershipClient(ownerCredential);
+    const ownerInvites = await membershipClient(ownerCredential, "invitations");
+    const { id, ownerId } = await owner.client.createTeam("Team de test", "Membre de test");
+    const ownerHeaders = { Authorization: `Bearer ${ownerCredential}`, "Content-Type": "application/json" };
+    const recipientHeaders = { Authorization: `Bearer ${recipientCredential}`, "Content-Type": "application/json" };
+    const recipient = await membershipClient(recipientCredential, "invitations");
+    const expiredInvite = await ownerInvites.client.createInvite(id);
+    await ownerInvites.client.revokeInvite(id);
+    await assert.rejects(recipient.client.joinTeam(expiredInvite.code, "Destinataire de test"), { code: "not_found" });
+    const invite = await ownerInvites.client.createInvite(id);
+    const joined = await recipient.client.joinTeam(invite.code, "Destinataire de test");
+    const recipientId = joined.members.find(member => member.role === "member").id;
+    assert.notEqual(recipientId, ownerId);
+    await assert.rejects(recipient.client.createInvite(id), { code: "invitation_forbidden" });
+    await assert.rejects(recipient.client.revokeInvite(id), { code: "invitation_forbidden" });
+    for (const [path, method] of [[teamsPath + "/" + id + "/invites", "POST"], [teamsPath + "/" + id + "/membership", "DELETE"],
+        [teamsPath + "/" + id + "/sharing", "PUT"], [teamsPath + "/account", "DELETE"]]) {
+        assert.equal((await request(path, { method, headers: owner.headers })).status, 405);
+    }
+    assert.equal((await request(manifestPath, { headers: owner.headers })).status, 401);
+    const exampleGif = {
+        url: "https://tenor.com/view/exemple-mc",
+        src: "https://media.tenor.com/exemple-mc.gif",
+        title: "GIF de test",
+        width: 320,
+        height: 240,
+        format: 1
+    };
+    const sharedWebp = {
+        ...exampleGif, url: "https://fxtwitter.com/exemple/status/123",
+        src: "https://gif.fxtwitter.com/tweet_video/exemple.webp", title: "GIF WebP de test"
+    };
+    const shared = await request(`${teamsPath}/${id}/sharing`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ mode: "manual", gifs: [exampleGif, sharedWebp], revision: 0, displayName: "Membre de test" })
+    });
+    assert.equal(shared.status, 200);
+    await shared.json();
+
+    const issued = await request(nativeSessionPath, { method: "POST", headers: recipientHeaders });
+    assert.equal(issued.status, 200);
+    const { code, expiresAt: codeExpiresAt } = await issued.json();
+    assert.match(code, /^mct-link\.[A-Za-z0-9_-]{22}$/);
+
+    const redeem = () => request(`${nativeSessionPath}/redeem`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code })
+    });
+    const redeemed = await redeem();
+    assert.equal(redeemed.status, 200);
+    const { token, expiresAt: sessionExpiresAt } = await redeemed.json();
+    assert.match(token, /^mct1\.[A-Za-z0-9_-]{43}$/);
+    assert.ok(Date.parse(sessionExpiresAt) > Date.parse(codeExpiresAt));
+    const replay = await redeem();
+    assert.equal(replay.status, 404);
+    assert.equal((await replay.json()).error, "native_code_expired");
+
+    const teamReads = [];
+    const hostFetch = async (url, init) => {
+        teamReads.push(new URL(url).pathname);
+        const response = await transport(url, init);
+        const text = await response.text();
+        return { status: response.status, ok: response.ok, text: () => text };
+    };
+    const teams = createSunbirdGifTeamsClient(hostFetch, () => token);
+    const { viewerId, teams: list } = await teams.listTeams();
+    assert.equal(viewerId, recipientId);
+    assert.deepEqual(list.map(({ id, gifCount }) => ({ id, gifCount })), [{ id, gifCount: 2 }]);
+    assert.equal((await teams.getTeam(id)).members[0].displayName, "Membre de test");
+    const gifs = await teams.getSharedGifs(id, { limit: 2, memberId: ownerId });
+    assert.ok(gifs.items.every(item => item.memberId === ownerId));
+    assert.deepEqual({ ...gifs, items: gifs.items.map(({ id, memberId, displayName, ...gif }) => gif) }, {
+        items: [exampleGif, sharedWebp], total: 2, offset: 0, nextOffset: null
+    });
+    assert.deepEqual(teamReads, [teamsPath, `${teamsPath}/${id}`, `${teamsPath}/${id}/gifs`]);
+
+    const scopedHeaders = { Authorization: `Bearer ${token}` };
+    for (const [path, method] of [[teamsPath, "POST"], [`${teamsPath}/${id}/sharing`, "PUT"], [`${teamsPath}/${id}`, "DELETE"]]) {
+        const forbidden = await request(path, { method, headers: scopedHeaders });
+        assert.equal(forbidden.status, 405);
+        assert.equal(forbidden.headers.get("allow"), "GET");
+        assert.equal((await forbidden.json()).error, "method_not_allowed");
+    }
+    const hiddenSharing = await request(`${teamsPath}/${id}/sharing`, { headers: scopedHeaders });
+    assert.equal(hiddenSharing.status, 403);
+    assert.equal((await hiddenSharing.json()).error, "native_scope_forbidden");
+    for (const path of [manifestPath, settingsPath]) {
+        const forbidden = await request(path, { headers: scopedHeaders });
+        assert.equal(forbidden.status, 401);
+        assert.equal((await forbidden.json()).error, "unauthorized");
+    }
+
+    for (const other of [backupCredential, otherCredential]) {
+        const outsider = createSunbirdGifTeamsClient(hostFetch, () => other);
+        assert.deepEqual((await outsider.listTeams()).teams, []);
+        await assert.rejects(outsider.getTeam(id), { code: "not_found" });
+    }
+    const foreignBackup = await request(manifestPath, { headers: ownerHeaders });
+    assert.equal(foreignBackup.status, 200);
+    assert.deepEqual(await foreignBackup.json(), { schema: 1, entries: [] });
+});
+
+test("the native sharing grant publishes manual and automatic collections through revision-checked writes", { timeout: 6000 }, async t => {
+    const { request } = await localCloud(t);
+    const key = createCloudKey();
+    const accountId = "12345678901234567";
+    const auth = { Authorization: "Bearer " + await deriveGifTeamsAuthorization(key, accountId) };
+    const created = await request(teamsPath, {
+        method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Team locale", displayName: "Auteur local" })
+    });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+    const issued = await request(nativeSessionPath, { method: "POST", headers: auth }, "?scope=sharing");
+    assert.equal(issued.status, 200);
+    const { code } = await issued.json();
+    assert.match(code, /^mct-gifs\.[A-Za-z0-9_-]{22}$/);
+    const paired = await request(nativeSessionPath + "/redeem", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code })
+    });
+    assert.equal(paired.status, 200);
+    const { token } = await paired.json();
+    const sharing = teamsPath + "/" + id + "/sharing";
+    const transport = async (url, init) => {
+        const target = new URL(url);
+        assert.equal(target.origin, cloudOrigin);
+        assert.equal(target.pathname, sharing);
+        const result = await request(target.pathname, init);
+        const body = await result.text();
+        return { status: result.status, ok: result.ok, text: () => body };
+    };
+    const client = createSunbirdGifTeamsClient(transport, () => token);
+    assert.deepEqual(await client.getSharing(id), { mode: "off", count: 0, revision: 0 });
+    const url = "https://gif.fxtwitter.com/tweet_video/exemple.webp";
+    const folderGif = {
+        url: "https://tenor.com/view/exemple-123",
+        src: "https://media.tenor.com/exemple.mp4",
+        width: 120,
+        height: 100,
+        format: 2
+    };
+    assert.deepEqual(await client.replaceSharing(id, [url, folderGif], 0, "Auteur local"), { mode: "manual", count: 2, revision: 1 });
+    await assert.rejects(client.replaceSharing(id, null, 0, "Auteur local"), { code: "sharing_conflict" });
+    const raw = await request(sharing, { headers: auth });
+    assert.equal(raw.status, 200);
+    const { mode, revision, gifs } = await raw.json();
+    assert.equal(mode, "manual");
+    assert.equal(revision, 1);
+    assert.equal(gifs.length, 2);
+    assert.equal(gifs[0].src, url);
+    for (const [field, value] of Object.entries(folderGif)) assert.equal(gifs[1][field], value);
+
+    assert.deepEqual(await client.replaceSharing(id, [folderGif], 1, "Auteur local", "auto"), { mode: "auto", count: 1, revision: 2 });
+    await assert.rejects(client.replaceSharing(id, [url], 1, "Auteur depuis un autre appareil", "auto"), { code: "sharing_conflict" });
+    const current = await request(sharing, { headers: auth });
+    assert.equal(current.status, 200);
+    const automatic = await current.json();
+    assert.equal(automatic.mode, "auto");
+    assert.equal(automatic.revision, 2);
+    assert.equal(automatic.gifs.length, 1);
+    for (const [field, value] of Object.entries(folderGif)) assert.equal(automatic.gifs[0][field], value);
+
+    assert.deepEqual(await client.replaceSharing(id, [], 2, "Auteur local", "auto"), { mode: "auto", count: 0, revision: 3 });
+    assert.deepEqual(await client.getSharing(id), { mode: "auto", count: 0, revision: 3 });
+    assert.deepEqual(await client.replaceSharing(id, null, 3, "Auteur local"), { mode: "off", count: 0, revision: 4 });
+    assert.deepEqual(await client.getSharing(id), { mode: "off", count: 0, revision: 4 });
+
+    const otherFavorite = { url, src: url, width: 120, height: 100, format: 1 };
+    const wakes = [];
+    let selected = folderGif.url;
+    let pendingWrite;
+    const publisher = createSunbirdNativeGifSharing({
+        async me() { return { id: accountId }; },
+        async favoriteGifs() { return [folderGif, otherFavorite]; }
+    }, delay => {
+        assert.equal(delay, 60_000);
+        return new Promise(resolve => wakes.push(resolve));
+    }, async (teamId, selectedGifs, expected, displayName, mode) => {
+        try {
+            const result = await client.replaceSharing(teamId, mode === "manual" && !selectedGifs.length ? null : selectedGifs, expected, displayName, mode);
+            pendingWrite?.resolve(result);
+            return result;
+        } catch (error) {
+            pendingWrite?.reject(error);
+            throw error;
+        }
+    }, () => false, message => pendingWrite?.reject(new Error(message)));
+    t.after(() => {
+        publisher.clear();
+        wakes.splice(0).forEach(wake => wake());
+    });
+    assert.equal(await publisher.start({
+        accountId, teamId: id, displayName: "Auteur local", revision: 4, valid: () => true,
+        select: rows => rows.filter(row => row.url === selected)
+    }, () => true), 1);
+    const firstFolder = await request(sharing, { headers: auth });
+    const initialFolderShare = await firstFolder.json();
+    assert.equal(initialFolderShare.mode, "manual");
+    assert.deepEqual(initialFolderShare.gifs.map(row => row.url), [folderGif.url]);
+    selected = otherFavorite.url;
+    pendingWrite = Promise.withResolvers();
+    assert.equal(wakes.length, 1);
+    wakes.shift()();
+    assert.deepEqual(await pendingWrite.promise, { mode: "manual", count: 1, revision: 6 });
+    pendingWrite = undefined;
+    const updatedFolder = await request(sharing, { headers: auth });
+    assert.deepEqual((await updatedFolder.json()).gifs.map(row => row.url), [otherFavorite.url]);
+    selected = "";
+    pendingWrite = Promise.withResolvers();
+    assert.equal(wakes.length, 1);
+    wakes.shift()();
+    assert.deepEqual(await pendingWrite.promise, { mode: "off", count: 0, revision: 7 });
+    pendingWrite = undefined;
+    assert.deepEqual(await client.getSharing(id), { mode: "off", count: 0, revision: 7 });
+
+    const headers = { Authorization: "Bearer " + token };
+    assert.equal((await request(teamsPath + "/" + id, { method: "DELETE", headers })).status, 405);
+    assert.equal((await request(manifestPath, { headers })).status, 401);
+});
+
+test("the native management grant supports leaving and owner moderation without bypassing team roles", async t => {
+    const { request } = await localCloud(t);
+    async function manage(discordId) {
+        const key = createCloudKey();
+        const credential = await deriveGifTeamsAuthorization(key, discordId);
+        const issue = await request(nativeSessionPath, {
+            method: "POST", headers: { Authorization: "Bearer " + credential }
+        }, "?scope=management");
+        assert.equal(issue.status, 200);
+        const { code } = await issue.json();
+        assert.match(code, /^mct-mgmt\.[A-Za-z0-9_-]{22}$/);
+        const redeem = await request(nativeSessionPath + "/redeem", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code })
+        });
+        assert.equal(redeem.status, 200);
+        const { token } = await redeem.json();
+        assert.match(token, /^mct5\.[A-Za-z0-9_-]{43}$/);
+        const headers = { Authorization: "Bearer " + token };
+        const client = createSunbirdGifTeamsClient(async (url, init) => {
+            const target = new URL(url);
+            assert.equal(target.origin, cloudOrigin);
+            assert.ok(target.pathname === teamsPath || target.pathname.startsWith(teamsPath + "/"));
+            const result = await request(target.pathname, init, target.search);
+            const body = await result.text();
+            return { status: result.status, ok: result.ok, text: () => body };
+        }, () => token);
+        return { headers, client };
+    }
+
+    const owner = await manage("12345678901234567");
+    const member = await manage("12345678901234568");
+    const { id, ownerId } = await owner.client.createTeam("Team locale", "Propriétaire");
+    const invitation = await owner.client.createInvite(id);
+    await member.client.joinTeam(invitation.code, "Membre");
+    const { viewerId } = await member.client.listTeams();
+    await assert.rejects(member.client.deleteTeam(id), { code: "management_forbidden" });
+    await assert.rejects(member.client.removeMember(id, ownerId), { code: "management_forbidden" });
+    await assert.rejects(owner.client.leaveTeam(id), { code: "management_forbidden" });
+    assert.equal((await owner.client.getTeam(id)).memberCount, 2);
+
+    await member.client.leaveTeam(id);
+    await assert.rejects(member.client.getTeam(id), { code: "not_found" });
+    const secondInvite = await owner.client.createInvite(id);
+    await member.client.joinTeam(secondInvite.code, "Membre");
+    await owner.client.removeMember(id, viewerId);
+    await assert.rejects(member.client.getTeam(id), { code: "not_found" });
+    assert.deepEqual((await owner.client.getTeam(id)).members.map(person => person.id), [ownerId]);
+
+    await owner.client.deleteTeam(id);
+    assert.deepEqual((await owner.client.listTeams()).teams, []);
+    assert.equal((await request(teamsPath + "/account", { method: "DELETE", headers: owner.headers })).status, 405);
+    assert.equal((await request(manifestPath, { headers: owner.headers })).status, 401);
+});
+
+test("Sunbird merges portable options without erasing other settings or racing another device", async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const credential = await deriveCloudAuthorization(key);
+    const original = {
+        settings: {
+            plugins: {
+                UnitConverter: { myUnits: "imperial", enabled: true, extra: "keep me" },
+                NormalizeMessageLinks: { enabled: false },
+                MessageReminders: { enabled: false, other: "keep me" },
+                SecretGuard: { enabled: true },
+                AnotherPlugin: { enabled: true }
+            }
+        },
+        quickCss: ".keep {}",
+        dataStore: { example: ["kept"] }
+    };
+
+    async function putBinary(backup, ifMatch) {
+        const payload = await encryptCloudPayload(key, JSON.stringify(backup));
+        return request(settingsPath, {
+            method: "PUT",
+            headers: {
+                Authorization: "Bearer " + credential,
+                "Content-Type": "application/octet-stream",
+                "If-Match": ifMatch,
+                "X-Midnightcord-Checksum": await checksumBytes(payload)
+            },
+            body: payload
+        });
+    }
+
+    assert.equal((await putBinary(original, "*")).status, 201);
+    let writes = 0;
+    let concurrentEdit;
+    const fetchText = async (url, init) => {
+        if (init.method === "PUT") {
+            writes++;
+            if (concurrentEdit) {
+                const other = await putBinary(concurrentEdit, init.headers["If-Match"]);
+                assert.equal(other.status, 200);
+            }
+        }
+        const response = await transport(url, init);
+        const text = await response.text();
+        return { status: response.status, ok: response.ok, text: () => text };
+    };
+
+    const local = JSON.stringify({ plugins: {
+        UnitConverter: { myUnits: "metric", extra: "do not upload" },
+        NormalizeMessageLinks: { enabled: true },
+        MessageReminders: { enabled: true, other: "do not upload" },
+        SecretGuard: { enabled: false },
+        CopyEmojiMarkdown: { enabled: true, credential: "do not upload" },
+        AnotherPlugin: { enabled: false }
+    } });
+    assert.deepEqual(await updateSunbirdCloudJsonPreferences(fetchText, key, local, encryptCloudPayload), { changed: 5, version: 2 });
+    assert.deepEqual(await updateSunbirdCloudJsonPreferences(fetchText, key, local, encryptCloudPayload), { changed: 0, version: 2 });
+    assert.equal(writes, 1);
+
+    const restoreBinary = async () => {
+        const response = await request(settingsPath, { headers: { Authorization: "Bearer " + credential } });
+        assert.equal(response.status, 200);
+        return JSON.parse(await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer())));
+    };
+    const merged = structuredClone(original);
+    merged.settings.plugins.UnitConverter.myUnits = "metric";
+    merged.settings.plugins.NormalizeMessageLinks.enabled = true;
+    merged.settings.plugins.MessageReminders.enabled = true;
+    merged.settings.plugins.SecretGuard.enabled = false;
+    merged.settings.plugins.CopyEmojiMarkdown = { enabled: true };
+    assert.deepEqual(await restoreBinary(), merged);
+    assert.deepEqual(await readSunbirdCloudJsonPreferences(fetchText, key), {
+        UnitConverter: { myUnits: "metric", enabled: true },
+        NormalizeMessageLinks: { enabled: true },
+        MessageReminders: { enabled: true },
+        SecretGuard: { enabled: false },
+        CopyEmojiMarkdown: { enabled: true }
+    });
+
+    concurrentEdit = structuredClone(merged);
+    concurrentEdit.settings.plugins.AnotherPlugin.enabled = false;
+    await assert.rejects(updateSunbirdCloudJsonPreferences(fetchText, key, JSON.stringify({
+        plugins: { UnitConverter: { enabled: false } }
+    }), encryptCloudPayload), { code: "version_conflict" });
+    assert.equal(writes, 2);
+    assert.deepEqual(await restoreBinary(), concurrentEdit);
+});
+
+test("the two-way companion uses binary CAS against a real Cloud server and preserves unrelated data", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const cloudHeaders = { Authorization: "Bearer " + await deriveCloudAuthorization(key) };
+    const saved = {
+        settings: { plugins: {
+            UnitConverter: { myUnits: "imperial", enabled: true }, AnotherPlugin: { enabled: false },
+            GoogleThat: { defaultEngine: "DuckDuckGo", customEngineURL: "https://example.invalid/?q=" },
+            Ingtoninator: { isEnabled: false }
+        } },
+        quickCss: ".keep {}"
+    };
+    async function putFromAnotherDevice(expected) {
+        const payload = await encryptCloudPayload(key, JSON.stringify(saved));
+        return request(settingsPath, {
+            method: "PUT",
+            headers: {
+                ...cloudHeaders, "Content-Type": "application/octet-stream", "If-Match": expected,
+                "X-Midnightcord-Checksum": await checksumBytes(payload)
+            },
+            body: payload
+        });
+    }
+
+    assert.equal((await putFromAnotherDevice("*")).status, 201);
+    const companion = await startSunbirdCloudLoopback(() => readCloudBackupSnapshot(key, transport), {
+        port: 0,
+        savePreferences: (patch, revision, signal) => writeCloudBackupPreferences(key, revision, patch, transport, signal)
+    });
+    t.after(() => companion.close());
+    const url = "http://127.0.0.1:" + companion.port + "/v1/settings";
+    const localHeaders = { Authorization: "Bearer " + companion.code };
+    const snapshot = () => fetch(url, { headers: localHeaders }).then(response => response.json());
+    const send = revision => fetch(url, {
+        method: "PUT",
+        headers: { ...localHeaders, "Content-Type": "application/json", "If-Match": revision },
+        body: JSON.stringify({ schema: 1, plugins: { UnitConverter: { myUnits: "metric" } } })
+    });
+
+    const first = await snapshot();
+    assert.equal(first.write, true);
+    assert.deepEqual(first.plugins, {
+        UnitConverter: { myUnits: "imperial", enabled: true },
+        GoogleThat: { defaultEngine: "DuckDuckGo" },
+        Ingtoninator: { isEnabled: false }
+    });
+    saved.settings.plugins.AnotherPlugin.enabled = true;
+    assert.equal((await putFromAnotherDevice(first.revision)).status, 200);
+    assert.equal((await send(first.revision)).status, 412);
+
+    const latest = await snapshot();
+    assert.notEqual(latest.revision, first.revision);
+    const response = await send(latest.revision);
+    assert.equal(response.status, 200);
+    const updated = await snapshot();
+    assert.equal((await response.json()).revision, updated.revision);
+    assert.equal(updated.plugins.UnitConverter.myUnits, "metric");
+    const binary = await request(settingsPath, { headers: cloudHeaders });
+    const restored = JSON.parse(await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await binary.arrayBuffer())));
+    saved.settings.plugins.UnitConverter.myUnits = "metric";
+    assert.deepEqual(restored, saved);
+
+    // Exercise the plugin, companion and encrypted server together after a lost PUT response.
+    const commands = new Map();
+    const settings = {};
+    const cleanups = [];
+    const writes = [];
+    let cycle = Promise.withResolvers();
+    startMidnightcord({
+        commands: { register(command) { commands.set(command.name, command); } },
+        messages: { onSend() {} },
+        settings: { define(schema) {
+            for (const [name, spec] of Object.entries(schema)) {
+                let value = spec.default;
+                Object.defineProperty(settings, name, {
+                    get: () => value,
+                    ...(spec.type === "select" && { set(next) { value = next; } })
+                });
+            }
+            return settings;
+        } },
+        ui: {
+            addComposerButton() {}, addMessageAction() {}, openPage() {}, copy() {}, toast() {},
+            async showSheet() { return 0; }
+        },
+        async fetch(target, init) {
+            assert.equal(target, "http://127.0.0.1:43919/v1/settings");
+            const result = await fetch(url, { ...init, redirect: "error" });
+            const text = await result.text();
+            if (init.method === "PUT") {
+                writes.push(result.status);
+                if (writes.length === 1) throw new Error("Fixture dropped response after the Cloud write");
+            }
+            return { status: result.status, ok: result.ok, text: () => text };
+        },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const finished = cycle;
+            cycle = Promise.withResolvers();
+            finished.resolve(pause.resolve);
+            return pause.promise;
+        },
+        onAccountSwitch() {},
+        onUnload(cleanup) { cleanups.push(cleanup); }
+    });
+    const stop = () => cleanups.splice(0).forEach(cleanup => cleanup());
+    t.after(stop);
+    const started = cycle.promise;
+    await commands.get("midnightcord-cloud-demarrer").execute("", {
+        currentUserId: "123456789012345678", options: { code: companion.code }
+    });
+    let wake = await started;
+    assert.equal(settings.unitConverterUnits, "metric");
+    assert.equal(settings.googleThatEngine, "DuckDuckGo");
+    assert.equal(settings.ingtoninatorMode, "paused");
+
+    async function nextPoll() {
+        const done = cycle.promise;
+        wake();
+        wake = await done;
+    }
+
+    settings.unitConverterUnits = "imperial";
+    settings.googleThatEngine = "Ecosia";
+    settings.ingtoninatorMode = "active";
+    await nextPoll();
+    assert.deepEqual(writes, [200]);
+    const firstWrite = (await snapshot()).plugins;
+    assert.equal(firstWrite.UnitConverter.myUnits, "imperial");
+    assert.deepEqual(firstWrite.GoogleThat, { defaultEngine: "Ecosia" });
+    assert.deepEqual(firstWrite.Ingtoninator, { isEnabled: true });
+
+    settings.unitConverterUnits = "metric";
+    settings.googleThatEngine = "DuckDuckGo";
+    settings.ingtoninatorMode = "paused";
+    await nextPoll();
+    assert.deepEqual(writes, [200, 200]);
+    assert.equal(settings.unitConverterUnits, "metric");
+    const finalBackup = await request(settingsPath, { headers: cloudHeaders });
+    const finalData = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await finalBackup.arrayBuffer()));
+    assert.deepEqual(JSON.parse(finalData), saved);
+    stop();
+    wake();
+});

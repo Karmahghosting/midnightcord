@@ -1,0 +1,286 @@
+/*
+ * Midnightcord, a Discord client mod
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { build } from "esbuild";
+
+const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL("../cloud-json-client.mts", import.meta.url))], bundle: true, write: false, format: "esm", platform: "neutral"
+});
+const { createSunbirdCloudJsonClient, SunbirdCloudJsonError } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString("base64")}`);
+
+const origin = "https://api.midnightcord.fr";
+const mediaType = "application/vnd.midnightcord.cloud+json";
+const credential = `mc1.${"H".repeat(42)}A`;
+const ciphertext = Buffer.alloc(29);
+ciphertext[0] = 1;
+
+const checksumBytes = bytes => createHash("sha256").update(bytes).digest("base64url");
+const data = ciphertext.toString("base64url");
+const checksum = checksumBytes(ciphertext);
+const updatedAt = "2026-12-11T12:00:00.000Z";
+
+function entry(key = "settings", version = 1, bytes = ciphertext) {
+    const checksum = checksumBytes(bytes);
+    return { key, version, checksum, size: bytes.length, updatedAt, etag: `"${version}-${checksum}"` };
+}
+
+function response(data, status = 200) {
+    return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
+}
+
+function fixture(fetch, digest = undefined) {
+    const calls = [];
+    let active = credential;
+    const client = createSunbirdCloudJsonClient(async (url, init) => {
+        calls.push({ url, init });
+        return fetch(url, init);
+    }, () => active, digest);
+    return { client, calls, setCredential(value) { active = value; } };
+}
+
+function errorCode(code) {
+    return error => error instanceof SunbirdCloudJsonError && error.code === code
+        && !error.message.includes(credential) && !error.message.includes("upstream-private");
+}
+
+test("construction has no network side effects and reads only the authorized Cloud manifest", async () => {
+    const manifest = { schema: 1, entries: [entry(), entry("quickCss", 9)] };
+    const { client, calls } = fixture(() => response({ ...manifest, unneeded: "ignored" }));
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await client.getManifest(), manifest);
+    assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/manifest`, init: { method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` } } }]);
+});
+
+test("reads settings as canonical base64url and independently verifies its envelope and SHA-256", async () => {
+    const { client, calls } = fixture(() => response({ entry: entry(), data }));
+    const result = await client.getSettings(entry());
+    assert.deepEqual(result.entry, entry());
+    assert.deepEqual(result.ciphertext, Uint8Array.from(ciphertext));
+    assert.equal(result.data, data);
+    assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/data/settings`, init: { method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` } } }]);
+});
+
+test("reads QuickCSS from its allowlisted endpoint using the selected manifest revision", async () => {
+    const expected = entry("quickCss", 7);
+    const { client, calls } = fixture(() => response({ entry: expected, data }));
+    assert.deepEqual(await client.getQuickCss(expected), { entry: expected, data, ciphertext: Uint8Array.from(ciphertext) });
+    assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/data/quickCss`, init: {
+        method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` }
+    } }]);
+
+    await assert.rejects(client.getQuickCss(), errorCode("invalid_request"));
+    await assert.rejects(client.getQuickCss(entry()), errorCode("invalid_request"));
+    assert.equal(calls.length, 1);
+});
+
+test("does not substitute a different QuickCSS revision or a settings payload", async () => {
+    const expected = entry("quickCss", 3);
+    for (const [actual, result] of [
+        [entry("quickCss", 4), "version_conflict"],
+        [entry("settings", 3), "invalid_response"],
+        [{ ...expected, size: expected.size + 1 }, "integrity"]
+    ]) {
+        const { client } = fixture(() => response({ entry: actual, data }));
+        await assert.rejects(client.getQuickCss(expected), errorCode(result));
+    }
+    const { client } = fixture(() => response({ entry: expected, data: `${data}=` }));
+    await assert.rejects(client.getQuickCss(expected), errorCode("invalid_response"));
+});
+
+test("bounds the QuickCSS JSON body and envelope without rejecting larger manifest entries", async () => {
+    const limit = 256 * 1024 + 29;
+    const largest = Buffer.alloc(limit);
+    largest[0] = 1;
+    const valid = entry("quickCss", 4, largest);
+    const oversized = { ...valid, size: limit + 1 };
+    const { client, calls } = fixture(url => url.endsWith("/manifest")
+        ? response({ schema: 1, entries: [entry(), oversized] })
+        : response({ entry: valid, data: largest.toString("base64url") }));
+    assert.deepEqual((await client.getManifest()).entries, [entry(), oversized]);
+    await assert.rejects(client.getQuickCss(oversized), errorCode("capacity"));
+    assert.equal(calls.length, 1);
+    assert.equal((await client.getQuickCss(valid)).ciphertext.length, limit);
+
+    const oversizedBody = fixture(() => ({ status: 200, ok: true, text: () => "{".repeat(351_000) }));
+    await assert.rejects(oversizedBody.client.getQuickCss(valid), errorCode("invalid_response"));
+});
+
+test("rejects malformed, duplicate or unrecognized manifest entries", async () => {
+    for (const entries of [[entry(), entry()], [entry("unexpected")], [{ ...entry(), size: 2_097_153 }],
+        [{ ...entry(), updatedAt: "not a date" }], [{ ...entry(), etag: `W/${entry().etag}` }], [{ ...entry(), version: 0 }]]) {
+        const { client } = fixture(() => response({ schema: 1, entries }));
+        await assert.rejects(client.getManifest(), errorCode("invalid_response"));
+    }
+});
+
+test("rejects a stale manifest precondition without substituting a newer settings package", async () => {
+    const { client, calls } = fixture(() => response({ entry: entry("settings", 2), data }));
+    await assert.rejects(client.getSettings(entry()), errorCode("version_conflict"));
+    assert.equal(calls.length, 1);
+    await assert.rejects(client.getSettings(entry("quickCss")), errorCode("invalid_request"));
+    assert.equal(calls.length, 1);
+});
+
+test("rejects noncanonical encoding and mismatched size, checksum and ciphertext version", async () => {
+    const incorrectVersion = Buffer.from(ciphertext);
+    incorrectVersion[0] = 2;
+    const incorrectHash = Buffer.from(ciphertext);
+    incorrectHash[1] = 7;
+    const cases = [
+        [{ entry: entry(), data: `${data}=` }, "invalid_response"],
+        [{ entry: entry(), data: `${data.slice(0, -1)}B` }, "invalid_response"],
+        [{ entry: entry(), data: `${data}\n` }, "invalid_response"],
+        [{ entry: entry(), data: "A".repeat(Math.ceil(2_097_153 * 4 / 3)) }, "invalid_response"],
+        [{ entry: { ...entry(), size: ciphertext.length + 1 }, data }, "integrity"],
+        [{ entry: entry("settings", 1, incorrectHash), data }, "integrity"],
+        [{ entry: entry("settings", 1, incorrectVersion), data: incorrectVersion.toString("base64url") }, "integrity"]
+    ];
+    for (const [payload, code] of cases) {
+        const { client } = fixture(() => response(payload));
+        await assert.rejects(client.getSettings(), errorCode(code));
+    }
+});
+
+test("uses the required conditional write and checks the published revision for update and creation", async () => {
+    const existing = fixture(() => response(entry("settings", 8)));
+    assert.deepEqual(await existing.client.putSettings({ data, checksum, ifMatch: entry("settings", 7).etag }), entry("settings", 8));
+    assert.deepEqual(existing.calls, [{ url: `${origin}/v1/cloud/data/settings`, init: { method: "PUT", headers: {
+        Accept: mediaType, Authorization: `Bearer ${credential}`, "Content-Type": mediaType,
+        "If-Match": entry("settings", 7).etag, "X-Midnightcord-Checksum": checksum
+    }, body: JSON.stringify({ data }) } }]);
+
+    const create = fixture(() => response(entry(), 201));
+    assert.deepEqual(await create.client.putSettings({ data, checksum, ifMatch: "*" }), entry());
+    assert.equal(create.calls[0].init.headers["If-Match"], "*");
+
+    const wrongVersion = fixture(() => response(entry("settings", 9)));
+    await assert.rejects(wrongVersion.client.putSettings({ data, checksum, ifMatch: entry("settings", 7).etag }), errorCode("invalid_response"));
+});
+
+test("uploads the QuickCSS envelope only to its existing revision and verifies the returned metadata", async () => {
+    const bytes = Buffer.concat([ciphertext, Buffer.from([1])]);
+    const original = entry("quickCss", 7);
+    const updated = entry("quickCss", 8, bytes);
+    const upload = { data: bytes.toString("base64url"), checksum: updated.checksum, ifMatch: original.etag };
+    const { client, calls } = fixture(() => response(updated));
+    assert.deepEqual(await client.putQuickCss(upload), updated);
+    assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/data/quickCss`, init: { method: "PUT", headers: {
+        Accept: mediaType, Authorization: `Bearer ${credential}`, "Content-Type": mediaType,
+        "If-Match": original.etag, "X-Midnightcord-Checksum": updated.checksum
+    }, body: JSON.stringify({ data: upload.data }) } }]);
+
+    for (const invalid of [entry("settings", 8, bytes), entry("quickCss", 9, bytes), { ...updated, size: updated.size + 1 }, original]) {
+        const { client } = fixture(() => response(invalid));
+        await assert.rejects(client.putQuickCss(upload), errorCode("invalid_response"));
+    }
+});
+
+test("accepts a QuickCSS creation only with the initial committed revision, including a cleared envelope", async () => {
+    const upload = { data, checksum, ifMatch: "*" };
+    const expected = entry("quickCss");
+    const { client, calls } = fixture(() => response(expected, 201));
+    assert.deepEqual(await client.putQuickCss(upload), expected);
+    assert.equal(calls[0].init.headers["If-Match"], "*");
+
+    const wrongVersion = fixture(() => response(entry("quickCss", 2), 201));
+    await assert.rejects(wrongVersion.client.putQuickCss(upload), errorCode("invalid_response"));
+    const changedStatus = fixture(() => response(expected, 200));
+    await assert.rejects(changedStatus.client.putQuickCss(upload), errorCode("unavailable"));
+});
+
+test("rejects QuickCSS without a valid precondition and oversized envelopes before fetching", async () => {
+    const bytes = Buffer.concat([ciphertext, Buffer.from([1])]);
+    const { client, calls } = fixture(() => assert.fail("unexpected request"));
+    const upload = { data: bytes.toString("base64url"), checksum: checksumBytes(bytes), ifMatch: entry("quickCss").etag };
+    for (const invalid of [
+        { ...upload, ifMatch: "" },
+        { ...upload, ifMatch: `W/${entry("quickCss").etag}` },
+        { ...upload, data: "A".repeat(Math.ceil((256 * 1024 + 30) * 4 / 3)) }
+    ]) await assert.rejects(client.putQuickCss(invalid), errorCode("invalid_request"));
+    assert.deepEqual(calls, []);
+});
+
+test("does not retry a QuickCSS conflict, dispatch a stale request, or return a stale acknowledgment", async () => {
+    const bytes = Buffer.concat([ciphertext, Buffer.from([1])]);
+    const updated = entry("quickCss", 8, bytes);
+    const upload = { data: bytes.toString("base64url"), checksum: updated.checksum, ifMatch: entry("quickCss", 7).etag };
+    const conflict = fixture(() => ({ status: 412, ok: false, text: () => assert.fail("conflict body read") }));
+    await assert.rejects(conflict.client.putQuickCss(upload), errorCode("version_conflict"));
+    assert.equal(conflict.calls.length, 1);
+
+    let active = true;
+    let finishHash;
+    const stale = fixture(() => assert.fail("stale request"), () => new Promise(resolve => { finishHash = resolve; }));
+    const pending = stale.client.putQuickCss(upload, () => active);
+    active = false;
+    finishHash(updated.checksum);
+    await assert.rejects(pending, errorCode("credential_changed"));
+    assert.deepEqual(stale.calls, []);
+
+    active = true;
+    const inFlight = fixture(() => { active = false; return response(updated); });
+    await assert.rejects(inFlight.client.putQuickCss(upload, () => active), errorCode("credential_changed"));
+    assert.equal(inFlight.calls.length, 1);
+});
+
+test("rejects invalid ciphertext, checksum or preconditions before sending any PUT", async () => {
+    const { client, calls } = fixture(() => assert.fail("unexpected request"));
+    for (const ifMatch of ["", `W/${entry().etag}`, `${entry().etag}\n`, '"9007199254740991-' + checksum + '"']) {
+        await assert.rejects(client.putSettings({ data, checksum, ifMatch }), errorCode("invalid_request"));
+    }
+    const otherChecksum = checksumBytes(new Uint8Array([0]));
+    await assert.rejects(client.putSettings({ data, checksum: otherChecksum, ifMatch: "*" }), errorCode("integrity"));
+    await assert.rejects(client.putSettings({ data: `${data}=`, checksum, ifMatch: "*" }), errorCode("invalid_request"));
+    assert.deepEqual(calls, []);
+});
+
+test("reports optimistic conflicts without reading error bodies or retrying", async () => {
+    const { client, calls } = fixture(() => ({ status: 412, ok: false, text: () => assert.fail("conflict body read") }));
+    await assert.rejects(client.putSettings({ data, checksum, ifMatch: entry().etag }), errorCode("version_conflict"));
+    assert.equal(calls.length, 1);
+});
+
+test("discards stale reads and prevents a credential switch during checksum verification from issuing a PUT", async () => {
+    let releaseResponse, releaseHash;
+    const read = fixture(() => new Promise(resolve => { releaseResponse = resolve; }));
+    const pendingRead = read.client.getSettings();
+    read.setCredential(null);
+    releaseResponse({ status: 200, ok: true, text: () => assert.fail("stale body read") });
+    await assert.rejects(pendingRead, errorCode("credential_changed"));
+
+    const write = fixture(() => assert.fail("unexpected request"), () => new Promise(resolve => { releaseHash = resolve; }));
+    const pendingWrite = write.client.putSettings({ data, checksum, ifMatch: "*" });
+    write.setCredential(`mc1.${"J".repeat(42)}A`);
+    releaseHash(checksum);
+    await assert.rejects(pendingWrite, errorCode("credential_changed"));
+    assert.equal(write.calls.length, 0);
+
+    let active = true;
+    const stopped = fixture(() => assert.fail("stopped settings session"), () => new Promise(resolve => { releaseHash = resolve; }));
+    const pendingSettings = stopped.client.putSettings({ data, checksum, ifMatch: "*" }, () => active);
+    active = false;
+    releaseHash(checksum);
+    await assert.rejects(pendingSettings, errorCode("credential_changed"));
+    assert.equal(stopped.calls.length, 0);
+});
+
+test("redacts transport, digest and body errors and rejects credentials of the wrong scope", async () => {
+    const transport = fixture(() => { throw Error(`upstream-private ${credential}`); });
+    await assert.rejects(transport.client.getManifest(), errorCode("unavailable"));
+    const digest = fixture(() => response({ entry: entry(), data }), () => { throw Error(`upstream-private ${credential}`); });
+    await assert.rejects(digest.client.getSettings(), errorCode("integrity"));
+    const body = fixture(() => ({ status: 200, ok: true, text: () => `upstream-private ${credential}` }));
+    await assert.rejects(body.client.getManifest(), errorCode("invalid_response"));
+    for (const value of ["bad-token", `mct1.${"k".repeat(43)}`, `mcc1-${"Z".repeat(43)}`, `${credential}\n`, null]) {
+        body.setCredential(value);
+        await assert.rejects(body.client.getManifest(), errorCode("credential_required"));
+    }
+    assert.equal(body.calls.length, 1);
+});

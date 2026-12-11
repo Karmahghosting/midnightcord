@@ -1,0 +1,327 @@
+/*
+ * Midnightcord plugin bundle for an existing Sunbird host
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { build } from "esbuild";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { copyFile, link, mkdtemp, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+import { readCloudBackupPreferences, readCloudQuickCss } from "../../integrations/sunbird/cloud-backup.mts";
+import { readSunbirdCloudJsonPreferences, updateSunbirdCloudJsonPreferences } from "../../integrations/sunbird/cloud-json-restore.mts";
+import { createSunbirdGifTeamsClient } from "../../integrations/sunbird/gif-teams-client.mts";
+import preferencesModule from "../../integrations/sunbird/preferences.ts";
+import cloudCrypto from "../../src/api/SettingsSync/cloudCrypto.ts";
+import migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+
+const { readSunbirdPreferences } = preferencesModule;
+const { MAX_JSON_BYTES } = migrationEngine;
+
+const { values } = parseArgs({ options: {
+    settings: { type: "string" },
+    "cloud-key-stdin": { type: "boolean" },
+    "cloud-loopback": { type: "boolean" },
+    "cloud-loopback-write": { type: "boolean" },
+    "cloud-json": { type: "boolean" },
+    "cloud-json-update-settings": { type: "string" },
+    "cloud-quickcss": { type: "string" },
+    "teams-discord-id": { type: "string" },
+    "teams-code": { type: "boolean" },
+    "teams-membership": { type: "boolean" },
+    "teams-invitations": { type: "boolean" },
+    "teams-sharing": { type: "boolean" },
+    "teams-management": { type: "boolean" },
+    "native-cloud-library-url": { type: "string" },
+    "restore-json": { type: "boolean" },
+    help: { type: "boolean" }
+} });
+
+if (values.help) {
+    console.log("Usage: corepack pnpm buildSunbird [--settings <Midnightcord settings JSON> | --cloud-key-stdin [--cloud-json [--cloud-json-update-settings <Midnightcord settings JSON>] | --cloud-quickcss <nouveau-fichier.css> | --cloud-loopback [--cloud-loopback-write] | --teams-discord-id <id> [--teams-code [--teams-membership | --teams-invitations | --teams-sharing | --teams-management]]]]");
+    console.log("Ajoute --restore-json à --settings ou à une lecture Cloud pour afficher uniquement les réglages importables, sans construire le plugin.");
+    console.log("Utilise --cloud-key-stdin --cloud-quickcss <nouveau-fichier.css> pour restaurer le QuickCSS du Cloud dans un nouveau fichier local.");
+    console.log("Utilise --cloud-key-stdin --cloud-loopback pour lire temporairement la sauvegarde Cloud dans Sunbird.");
+    console.log("Ajoute --cloud-loopback-write pour autoriser aussi l’envoi automatique des réglages pris en charge vers le Cloud.");
+    console.log("Ajoute --teams-membership à --teams-code pour créer ou rejoindre une team depuis Sunbird.");
+    console.log("Utilise --teams-invitations avec --teams-code pour aussi gérer les invitations de tes teams.");
+    console.log("Utilise --teams-sharing avec --teams-code pour aussi publier ou désactiver ton partage manuel de GIF.");
+    console.log("Utilise --teams-management avec --teams-code pour aussi quitter une team ou gérer les membres des teams qui t’appartiennent.");
+    console.log("Ajoute --native-cloud-library-url <https://…/Midnightcord-CloudEntropy-x64.dll> à la compilation pour produire la variante Cloud bidirectionnelle.");
+    process.exit(0);
+}
+
+if (values.settings !== undefined && values["cloud-key-stdin"]) {
+    throw new Error("Choisis un fichier de réglages ou une sauvegarde Cloud.");
+}
+
+const discordId = values["teams-discord-id"];
+const restoreJson = values["restore-json"];
+const cloudLoopback = values["cloud-loopback"];
+const cloudLoopbackWrite = values["cloud-loopback-write"];
+const quickCssFile = values["cloud-quickcss"];
+let nativeCloudLibraryUrl;
+if (values["native-cloud-library-url"] !== undefined) {
+    try { nativeCloudLibraryUrl = new URL(values["native-cloud-library-url"]); } catch { }
+    if (nativeCloudLibraryUrl?.protocol !== "https:" || nativeCloudLibraryUrl.username || nativeCloudLibraryUrl.password
+        || nativeCloudLibraryUrl.port || nativeCloudLibraryUrl.search || nativeCloudLibraryUrl.hash
+        || !nativeCloudLibraryUrl.pathname.toLowerCase().endsWith("/midnightcord-cloudentropy-x64.dll")) {
+        throw new Error("Indique l’adresse HTTPS de Midnightcord-CloudEntropy-x64.dll, sans paramètres.");
+    }
+    if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json-update-settings"] !== undefined) {
+        throw new Error("L’option --native-cloud-library-url s’utilise pendant la compilation du plugin.");
+    }
+}
+if (quickCssFile !== undefined) {
+    if (!values["cloud-key-stdin"] || restoreJson || cloudLoopback || cloudLoopbackWrite || values["cloud-json"]
+        || values["cloud-json-update-settings"] !== undefined || discordId !== undefined || values["teams-code"]
+        || values["teams-membership"] || values["teams-invitations"] || values["teams-sharing"] || values["teams-management"]) {
+        throw new Error("--cloud-quickcss s’utilise avec --cloud-key-stdin, indépendamment des autres modes Cloud.");
+    }
+    if (extname(quickCssFile).toLowerCase() !== ".css") throw new Error("Choisis un nouveau fichier de destination .css.");
+}
+if (cloudLoopbackWrite && (!cloudLoopback || !values["cloud-key-stdin"])) {
+    throw new Error("--cloud-loopback-write requiert --cloud-loopback et --cloud-key-stdin.");
+}
+
+if (cloudLoopback && (!values["cloud-key-stdin"] || values.settings !== undefined || values["cloud-json"]
+    || values["cloud-json-update-settings"] !== undefined || restoreJson || discordId !== undefined || values["teams-code"])) {
+    throw new Error("--cloud-loopback s’utilise uniquement avec --cloud-key-stdin.");
+}
+
+if (restoreJson && ((!values.settings && !values["cloud-key-stdin"]) || discordId !== undefined
+    || values["teams-code"] || values["cloud-json-update-settings"] !== undefined)) {
+    throw new Error("--restore-json requiert --settings ou une lecture Cloud, sans Teams GIF ni mise à jour Cloud.");
+}
+
+if (discordId !== undefined && (!values["cloud-key-stdin"] || !/^\d{17,20}$/.test(discordId))) {
+    throw new Error("Le contrôle Teams GIF requiert --cloud-key-stdin et un ID Discord valide.");
+}
+
+if (values["teams-code"] && !discordId) throw new Error("--teams-code requiert --teams-discord-id.");
+const teamScopes = ["membership", "invitations", "sharing", "management"].filter(scope => values["teams-" + scope]);
+if (teamScopes.length > 1 || (teamScopes.length && !values["teams-code"])) {
+    throw new Error("Choisis un seul type de session Teams GIF avec --teams-code.");
+}
+if (values["cloud-json"] && (!values["cloud-key-stdin"] || discordId !== undefined)) {
+    throw new Error("--cloud-json requiert --cloud-key-stdin et s’utilise indépendamment de Teams GIF.");
+}
+if (values["cloud-json-update-settings"] !== undefined && (!values["cloud-json"] || !values["cloud-json-update-settings"])) {
+    throw new Error("--cloud-json-update-settings requiert --cloud-json et un fichier de réglages.");
+}
+
+async function readSettingsFile(filePath) {
+    const file = await stat(filePath);
+    if (!file.isFile() || file.size > MAX_JSON_BYTES) throw new Error("La sauvegarde doit être un fichier JSON de 8 Mio maximum.");
+    return readFile(filePath, "utf8");
+}
+
+async function writeRestoredQuickCss(filePath, css) {
+    const destination = resolve(filePath);
+    let staging;
+    let stagedFile;
+    try {
+        staging = await mkdtemp(join(dirname(destination), ".midnightcord-quickcss-"));
+        stagedFile = join(staging, "quickcss.css");
+        await writeFile(stagedFile, css, { flag: "wx", mode: 0o600 });
+        // Prefer atomic publication and keep the no-overwrite guarantee on volumes that reject hard links.
+        try {
+            await link(stagedFile, destination);
+        } catch (error) {
+            if (!["EINVAL", "ENOTSUP", "EPERM", "EXDEV"].includes(error?.code)) throw error;
+            await copyFile(stagedFile, destination, constants.COPYFILE_EXCL);
+        }
+    } catch (error) {
+        if (error?.code === "EEXIST") throw new Error("Le fichier QuickCSS de destination existe déjà.");
+        throw new Error("Impossible d’enregistrer le QuickCSS dans le fichier demandé.");
+    } finally {
+        if (stagedFile) await unlink(stagedFile).catch(() => { });
+        if (staging) await rmdir(staging).catch(() => { });
+    }
+}
+
+function requestCloud(url, options) {
+    return fetch(url, {
+        ...options, redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15_000)
+    });
+}
+
+async function fetchCloudText(url, options) {
+    const response = await requestCloud(url, options);
+    const text = response.ok ? await response.text() : "";
+    return { status: response.status, ok: response.ok, text: () => text };
+}
+
+async function readKeyFromPipe() {
+    if (process.stdin.isTTY) throw new Error("Fournis la clé Cloud via un flux d’entrée non interactif.");
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of process.stdin) {
+        length += chunk.length;
+        if (length > 128) throw new Error("L’entrée standard doit contenir une seule clé Cloud.");
+        chunks.push(chunk);
+    }
+    const key = Buffer.concat(chunks).toString("utf8").trim();
+    if (!/^mcc1-[A-Za-z0-9_-]{43}$/.test(key)) throw new Error("L’entrée standard doit contenir une clé Cloud Midnightcord valide.");
+    return key;
+}
+
+async function runCloudLoopback(key, writeEnabled) {
+    const { startSunbirdCloudLoopback } = await import("../../integrations/sunbird/cloud-loopback.mjs");
+    let bridge;
+    if (writeEnabled) {
+        const { readCloudBackupSnapshot, writeCloudBackupPreferences } = await import("../../integrations/sunbird/cloud-backup.mts");
+        bridge = await startSunbirdCloudLoopback(() => readCloudBackupSnapshot(key), {
+            savePreferences: (patch, expected, signal) => writeCloudBackupPreferences(key, expected, patch, undefined, signal)
+        });
+    } else {
+        bridge = await startSunbirdCloudLoopback(() => readCloudBackupPreferences(key, undefined, { preserveMissing: true }));
+    }
+
+    let interrupt;
+    const interrupted = new Promise(resolve => { interrupt = resolve; });
+    const onInterrupt = () => interrupt(130);
+    const onTerminate = () => interrupt(143);
+    process.once("SIGINT", onInterrupt);
+    process.once("SIGTERM", onTerminate);
+    try {
+        console.log(writeEnabled ? "La réception et l’envoi automatiques des réglages compatibles sont activés." : "La session Cloud est en lecture seule.");
+        console.log("Dans Sunbird, sélectionne la commande locale /midnightcord-cloud-demarrer dans le composeur.");
+        console.log("Port : " + bridge.port + " · Code : " + bridge.code);
+        console.log("Garde ce terminal ouvert. La liaison se ferme après 30 minutes ou avec Ctrl+C.");
+
+        const signalExitCode = await Promise.race([bridge.closed.then(() => undefined), interrupted]);
+        if (signalExitCode !== undefined) process.exitCode = signalExitCode;
+    } finally {
+        process.off("SIGINT", onInterrupt);
+        process.off("SIGTERM", onTerminate);
+        await bridge.close();
+    }
+}
+
+const preferenceOptions = restoreJson ? { preserveMissing: true } : undefined;
+let preferences = {};
+if (values.settings) {
+    preferences = readSunbirdPreferences(await readSettingsFile(values.settings), preferenceOptions);
+} else if (values["cloud-key-stdin"]) {
+    const key = await readKeyFromPipe();
+    if (quickCssFile !== undefined) {
+        await writeRestoredQuickCss(quickCssFile, await readCloudQuickCss(key));
+        console.log("QuickCSS restauré dans le fichier demandé. Dans Sunbird, sélectionne ce fichier via /midnightcord-quickcss.");
+        process.exit(0);
+    } else if (cloudLoopback) {
+        try { await runCloudLoopback(key, cloudLoopbackWrite); } catch { throw new Error("Impossible de maintenir la liaison Cloud locale."); }
+    } else if (values["cloud-json"]) {
+        const source = values["cloud-json-update-settings"];
+        if (source !== undefined) {
+            const backup = await readSettingsFile(source);
+            const { changed, version } = await updateSunbirdCloudJsonPreferences(fetchCloudText, key, backup, cloudCrypto.encryptCloudPayload);
+            console.log("Cloud Midnightcord : " + changed + " réglage(s) mis à jour, révision " + version + ".");
+            process.exit(0);
+        }
+        preferences = await readSunbirdCloudJsonPreferences(fetchCloudText, key, preferenceOptions);
+    } else if (!discordId) {
+        preferences = await readCloudBackupPreferences(key, undefined, preferenceOptions);
+    } else {
+        const bearer = await cloudCrypto.deriveGifTeamsAuthorization(key, discordId);
+
+        if (values["teams-code"]) {
+            const scope = teamScopes[0] ?? "read";
+            let code;
+            try {
+                const url = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session" + (scope === "read" ? "" : "?scope=" + scope);
+                const response = await requestCloud(url, {
+                    method: "POST",
+                    headers: { Authorization: "Bearer " + bearer }
+                });
+                if (!response.ok) throw new Error();
+                ({ code } = await response.json());
+                const prefix = { management: "mct-mgmt.", sharing: "mct-gifs.", invitations: "mct-host.", membership: "mct-team.", read: "mct-link." }[scope];
+                if (typeof code !== "string" || !code.startsWith(prefix) || !/^[A-Za-z0-9_-]{22}$/.test(code.slice(prefix.length))) throw new Error();
+            } catch {
+                throw new Error("Impossible de créer une session Teams GIF. Vérifie que le service accepte les sessions natives.");
+            }
+            console.log(code);
+        } else {
+            const teams = createSunbirdGifTeamsClient(fetchCloudText, () => bearer);
+            const { teams: available } = await teams.listTeams();
+            console.log("Teams GIF : " + available.length + " équipe(s) accessibles.");
+        }
+        process.exit(0);
+    }
+}
+
+if (restoreJson) {
+    console.log(JSON.stringify({ plugins: preferences }));
+} else if (!cloudLoopback) {
+    const root = resolve(import.meta.dirname, "../..");
+    const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
+    const defaults = {
+        MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
+        MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
+        MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
+    };
+    const builds = [
+        {
+            entry: "entry.mjs", name: "Midnightcord.js", permissions: "http messages",
+            description: "Midnightcord pour Sunbird (Backpack et outils natifs portés)",
+            define: defaults
+        },
+        {
+            entry: "entry.mjs", name: "Midnightcord-TeamsGifNative.js", permissions: "http messages discord-read",
+            description: "Midnightcord pour Sunbird avec partage des favoris GIF Discord",
+            define: { ...defaults, MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "true" }
+        },
+        {
+            entry: "server-list-entry.mjs", name: "Midnightcord-ServerListIndicators.js", permissions: "discord-write",
+            description: "Midnightcord · Compteurs locaux d’amis en ligne et de serveurs"
+        },
+        {
+            entry: "channel-badges-entry.mjs", name: "Midnightcord-ChannelBadges.js", permissions: "gateway",
+            description: "Midnightcord · Badges des salons visibles"
+        }
+    ];
+    if (nativeCloudLibraryUrl) {
+        const path = resolve(root, "dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll");
+        const file = await stat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size < 256 || file.size > 65_536) {
+            throw new Error("Compile d’abord Midnightcord-CloudEntropy-x64.dll avec integrations/sunbird/native-entropy/build.ps1.");
+        }
+        const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
+        builds.push({
+            entry: "entry.mjs", name: "Midnightcord-CloudBidirectional.js", permissions: "http messages native discord-read", platform: "windows-x86_64",
+            description: "Midnightcord pour Sunbird avec synchronisation Cloud bidirectionnelle",
+            define: {
+                ...defaults,
+                MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "true",
+                MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify({ url: nativeCloudLibraryUrl.href, sha256 })
+            }
+        });
+    }
+    await Promise.all(builds.map(({ entry, name, permissions, description, define, platform = "windows" }) => build({
+        absWorkingDir: root,
+        entryPoints: ["integrations/sunbird/" + entry],
+        outfile: resolve(root, "dist/sunbird", name),
+        bundle: true,
+        format: "iife",
+        platform: "neutral",
+        target: "es2020",
+        legalComments: "inline",
+        define,
+        banner: { js: [
+            "// @description " + description,
+            "// @version " + version,
+            "// @author Midnightcord contributors",
+            "// @platform " + platform,
+            "// @permissions " + permissions,
+            "// @enabled false"
+        ].join("\n") }
+    })));
+    console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(preferences).length + " plugin(s) avec des réglages importés).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-ServerListIndicators.js (compteurs optionnels).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
+    if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
+}

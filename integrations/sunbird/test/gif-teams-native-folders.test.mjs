@@ -1,0 +1,484 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import test from "node:test";
+
+import { registerSunbirdGifFolders, SunbirdGifFolderRemovedError } from "../gif-teams-native-folders.mts";
+
+const firstAccount = "1290070000000000001";
+const secondAccount = "1290070000000000002";
+const commandPrefix = "midnightcord-dossier-";
+const storagePrefix = "gifTeamsFolders.v1.";
+
+function gif(number, query = "") {
+    return Object.freeze({
+        url: `https://tenor.com/view/gif-${number}${query}`,
+        src: `https://media.tenor.com/gif-${number}.mp4`,
+        width: 120, height: 80, format: 2
+    });
+}
+
+function fingerprint({ url }) {
+    return createHash("sha256").update(url, "ascii").digest("base64url");
+}
+
+function fixture(initial = {}, { nativeMenu = false } = {}) {
+    const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
+    const commands = new Map();
+    const dialogs = [];
+    const writes = [];
+    const replies = [];
+    const favorites = new Map();
+    const favoriteReads = [];
+    const accountReads = [];
+    const toasts = [];
+    const menuActions = [];
+    let activeAccount = firstAccount;
+    let nativeAccount = firstAccount;
+    let accountSwitch;
+    let unload;
+    function enqueue(kind, sheet) {
+        const deferred = Promise.withResolvers();
+        dialogs.push({ kind, sheet, resolve: deferred.resolve });
+        return deferred.promise;
+    }
+
+    const controller = registerSunbirdGifFolders({
+        storage: {
+            get: key => structuredClone(stored.get(key)),
+            set(key, value) {
+                stored.set(key, structuredClone(value));
+                writes.push({ key, value: structuredClone(value) });
+            }
+        },
+        commands: { register(command) { commands.set(command.name, command); } },
+        ui: {
+            choose: sheet => enqueue("choice", sheet),
+            showSheet: sheet => enqueue("confirmation", sheet),
+            toast: message => toasts.push(message),
+            ...(nativeMenu && {
+                addGifAction(action) {
+                    menuActions.push(action);
+                    return () => { menuActions.splice(menuActions.indexOf(action), 1); };
+                }
+            })
+        },
+        onAccountSwitch(callback) { accountSwitch = callback; },
+        onUnload(callback) { unload = callback; }
+    }, {
+        async me() {
+            accountReads.push(nativeAccount);
+            return { id: nativeAccount };
+        },
+        async favoriteGifs() {
+            favoriteReads.push(nativeAccount);
+            return favorites.get(nativeAccount) ?? [];
+        }
+    }, accountId => accountId === activeAccount);
+
+    async function takeDialog(kind, title) {
+        await setImmediate();
+        const dialog = dialogs.shift();
+        assert.ok(dialog, "expected a local dialog");
+        assert.equal(dialog.kind, kind);
+        assert.match(dialog.sheet.title, title);
+        return dialog;
+    }
+    function select(dialog, option) {
+        const index = dialog.sheet.options.findIndex(label => typeof option === "string" ? label === option : option.test(label));
+        assert.notEqual(index, -1, "expected dialog option to be present");
+        dialog.resolve(index);
+    }
+
+    function registry(account) {
+        return structuredClone(stored.get(storagePrefix + account));
+    }
+
+    return {
+        commands, controller, writes, replies, favoriteReads, accountReads, dialogs, takeDialog, select, unload, toasts, menuActions,
+        registry,
+        folders(account) {
+            const value = registry(account);
+            return Array.isArray(value) ? value : value?.folders.map(({ name, selected }) => ({ name, selected }));
+        },
+        replaceFolders: (account, folders) => stored.set(storagePrefix + account, structuredClone(folders)),
+        setFavorites: (account, rows) => favorites.set(account, rows),
+        switchTo(account) {
+            activeAccount = nativeAccount = account;
+            accountSwitch(account);
+        },
+        setNativeAccount(account) { nativeAccount = account; },
+        run(name, options = {}, accountId = activeAccount) {
+            return commands.get(commandPrefix + name).execute("", {
+                options, currentUserId: accountId, reply(message) { replies.push(message); return "fixture-reply"; }
+            });
+        },
+        async choose(title, option) {
+            const dialog = await takeDialog("choice", title);
+            select(dialog, option);
+            return dialog.sheet;
+        }
+    };
+}
+
+test("the native GIF context menu adds and removes an existing favorite only after confirmation", async () => {
+    const favorite = gif(1);
+    const untouched = gif(2);
+    const tool = fixture({}, { nativeMenu: true });
+    tool.setFavorites(firstAccount, [favorite, untouched]);
+    await tool.run("creer", { nom: "GIF du soir" });
+    assert.deepEqual(tool.menuActions.map(action => action.label), ["Ranger dans un dossier GIF"]);
+    assert.deepEqual(tool.favoriteReads, []);
+    const [action] = tool.menuActions;
+
+    action.onPress({ ...favorite, url: favorite.url + "#already-local" });
+    await tool.choose(/^Mes dossiers GIF$/, "GIF du soir · 0 GIF");
+    const adding = await tool.takeDialog("confirmation", /^GIF du soir$/);
+    assert.match(adding.sheet.text, /sélection partagée sera mise à jour/);
+    assert.deepEqual(tool.folders(firstAccount)[0].selected, []);
+    tool.select(adding, "Ajouter le GIF");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount)[0].selected, [fingerprint(favorite)]);
+    assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+    assert.match(tool.toasts.at(-1), /GIF ajouté/);
+
+    action.onPress(favorite);
+    await tool.choose(/^Mes dossiers GIF$/, "GIF du soir · 1 GIF");
+    const removing = await tool.takeDialog("confirmation", /^GIF du soir$/);
+    tool.select(removing, "Retirer le GIF");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount)[0].selected, []);
+    assert.match(tool.toasts.at(-1), /GIF retiré/);
+    assert.doesNotMatch(JSON.stringify(tool.writes), /https:|tenor\.com/);
+    tool.unload();
+    assert.deepEqual(tool.menuActions, []);
+});
+
+test("the GIF menu ignores a non-favorite, a revoked favorite and a previous account's choice", async () => {
+    const favorite = gif(1);
+    const tool = fixture({}, { nativeMenu: true });
+    tool.setFavorites(firstAccount, [favorite]);
+    await tool.run("creer", { nom: "Sélection" });
+    const [action] = tool.menuActions;
+
+    action.onPress(gif(2));
+    await setImmediate();
+    assert.deepEqual(tool.dialogs, []);
+    assert.match(tool.toasts.at(-1), /Ajoutez d’abord ce GIF à vos favoris/);
+    assert.equal(tool.writes.length, 1);
+
+    action.onPress(favorite);
+    await tool.choose(/^Mes dossiers GIF$/, "Sélection · 0 GIF");
+    const stale = await tool.takeDialog("confirmation", /^Sélection$/);
+    tool.setFavorites(firstAccount, []);
+    tool.select(stale, "Ajouter le GIF");
+    await setImmediate();
+    assert.equal(tool.writes.length, 1);
+    assert.match(tool.toasts.at(-1), /a été retiré de vos favoris/);
+
+    tool.setFavorites(firstAccount, [favorite]);
+    action.onPress(favorite);
+    await tool.choose(/^Mes dossiers GIF$/, "Sélection · 0 GIF");
+    const pending = await tool.takeDialog("confirmation", /^Sélection$/);
+    tool.switchTo(secondAccount);
+    tool.select(pending, "Ajouter le GIF");
+    await setImmediate();
+    assert.equal(tool.writes.length, 1);
+    assert.equal(tool.registry(secondAccount), undefined);
+    assert.deepEqual(tool.folders(firstAccount)[0].selected, []);
+    tool.unload();
+});
+
+test("creates a named folder, edits selections across pages, and stores fingerprints only", async () => {
+    const tool = fixture();
+    assert.deepEqual([...tool.commands.keys()], ["creer", "modifier", "renommer", "supprimer"].map(name => commandPrefix + name));
+    const rows = Object.freeze(Array.from({ length: 28 }, (_, index) => gif(index, index === 25 ? "?sample=local-label-secret" : "")));
+    tool.setFavorites(firstAccount, rows);
+    await tool.run("creer", { nom: " E\u0301quipe " });
+    await tool.run("creer", { nom: "éQUIPE" });
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Équipe", selected: [] }]);
+    assert.equal(tool.writes.length, 1);
+    assert.match(tool.replies.at(-1), /déjà ce nom/);
+
+    const initial = tool.run("modifier");
+    await tool.choose(/^Mes dossiers GIF$/, "Équipe · 0 GIF");
+    await tool.choose(/Page 1$/, "Page suivante");
+    const secondPage = await tool.choose(/Page 2$/, "tenor.com/view/gif-25");
+    assert.ok(secondPage.options.every(option => !option.includes("sample=") && !option.includes("local-label-secret")));
+    await tool.choose(/Page 2$/, "Page précédente");
+    await tool.choose(/Page 1$/, "tenor.com/view/gif-2");
+    await tool.choose(/2 GIF sélectionnés/, "Enregistrer");
+    await initial;
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Équipe", selected: [fingerprint(rows[25]), fingerprint(rows[2])] }]);
+
+    const update = tool.run("modifier");
+    await tool.choose(/^Mes dossiers GIF$/, "Équipe · 2 GIF");
+    const firstPage = await tool.choose(/Page 1$/, "Page suivante");
+    assert.ok(firstPage.options.includes("✓ tenor.com/view/gif-2"));
+    await tool.choose(/Page 2$/, "✓ tenor.com/view/gif-25");
+    await tool.choose(/Page 2$/, "tenor.com/view/gif-26");
+    await tool.choose(/2 GIF sélectionnés/, "Enregistrer");
+    await update;
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Équipe", selected: [fingerprint(rows[2]), fingerprint(rows[26])] }]);
+    assert.doesNotMatch(JSON.stringify(tool.writes), /https?:|tenor\.com|local-label-secret/);
+    assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+});
+
+test("cancelling an edit or switching accounts during the chooser leaves local folders alone", async () => {
+    const tool = fixture();
+    tool.setFavorites(firstAccount, [gif(1), gif(2)]);
+    await tool.run("creer", { nom: "Mes GIF" });
+    const cancelled = tool.run("modifier");
+    await tool.choose(/^Mes dossiers GIF$/, "Mes GIF · 0 GIF");
+    await tool.choose(/Page 1$/, "tenor.com/view/gif-1");
+    await tool.choose(/Page 1$/, "Annuler");
+    await cancelled;
+    assert.equal(tool.writes.length, 1);
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Mes GIF", selected: [] }]);
+
+    const stale = tool.run("modifier");
+    await tool.choose(/^Mes dossiers GIF$/, "Mes GIF · 0 GIF");
+    await tool.choose(/Page 1$/, "tenor.com/view/gif-2");
+    const previousAccount = await tool.takeDialog("choice", /Page 1$/);
+    tool.switchTo(secondAccount);
+    await tool.run("creer", { nom: "Mes GIF" });
+    tool.select(previousAccount, "Enregistrer");
+    await stale;
+
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Mes GIF", selected: [] }]);
+    assert.deepEqual(tool.folders(secondAccount), [{ name: "Mes GIF", selected: [] }]);
+    assert.deepEqual(tool.writes.map(({ key }) => key), [storagePrefix + firstAccount, storagePrefix + secondAccount]);
+    await tool.run("creer", { nom: "Hors compte" }, firstAccount);
+    tool.setNativeAccount(firstAccount);
+    await tool.run("creer", { nom: "Session incompatible" }, secondAccount);
+    assert.equal(tool.writes.length, 2);
+});
+
+test("deleting after confirmation removes only the chosen local folder in the active account", async () => {
+    const selected = gif(1);
+    const folders = [{ name: "Travail", selected: [fingerprint(selected)] }, { name: "Détente", selected: [] }];
+    const tool = fixture({ [firstAccount]: folders, [secondAccount]: folders });
+    const originalFavorites = Object.freeze([selected, gif(2)]);
+    tool.setFavorites(firstAccount, originalFavorites);
+
+    const cancelled = tool.run("supprimer", { nom: "Travail" });
+    const cancelDialog = await tool.takeDialog("confirmation", /^Travail$/);
+    assert.match(cancelDialog.sheet.text, /favoris Discord et vos partages existants seront conservés/);
+    assert.deepEqual(tool.folders(firstAccount), folders);
+    tool.select(cancelDialog, "Annuler");
+    await cancelled;
+    assert.deepEqual(tool.writes, []);
+
+    const confirmed = tool.run("supprimer", { nom: "TRAVAIL" });
+    const deletion = await tool.takeDialog("confirmation", /^Travail$/);
+    tool.select(deletion, "Supprimer le dossier");
+    await confirmed;
+    assert.deepEqual(tool.folders(firstAccount), [folders[1]]);
+    assert.deepEqual(tool.folders(secondAccount), folders);
+    assert.deepEqual(tool.favoriteReads, []);
+    assert.deepEqual(originalFavorites, [selected, gif(2)]);
+    assert.deepEqual(tool.writes.map(({ key }) => key), [storagePrefix + firstAccount]);
+    assert.match(tool.replies.at(-1), /Dossier supprimé/);
+});
+
+test("sharing resolves only selected, still-shareable favorites without altering local folders", async () => {
+    const selected = gif(1);
+    const removed = gif(2);
+    const other = gif(3);
+    const protectedAsset = { url: "https://cdn.discordapp.com/attachments/42/43/demo.gif?ex=sample&is=sample&hm=sample" };
+    const folders = [
+        { name: "Sélection", selected: [fingerprint(selected), fingerprint(removed), fingerprint(protectedAsset)] },
+        { name: "Autres GIF", selected: [fingerprint(other)] },
+        { name: "Vide", selected: [] }
+    ];
+    const tool = fixture({ [firstAccount]: folders, [secondAccount]: [{ name: "Autre compte", selected: [fingerprint(other)] }] });
+    tool.setFavorites(firstAccount, [other, selected, protectedAsset]);
+    const result = tool.controller.chooseForSharing(firstAccount, () => true);
+    const chooser = await tool.choose(/^Dossier de GIF à partager$/, "Sélection · 3 GIF");
+    assert.deepEqual(chooser.options, ["Sélection · 3 GIF", "Autres GIF · 1 GIF"]);
+    assert.deepEqual(await result, { name: "Sélection", gifs: [selected], skipped: 2 });
+    assert.deepEqual(tool.folders(firstAccount), folders);
+    assert.deepEqual(tool.writes, []);
+
+    const another = tool.controller.chooseForSharing(firstAccount, () => true);
+    await tool.choose(/^Dossier de GIF à partager$/, "Autres GIF · 1 GIF");
+    assert.deepEqual(await another, { name: "Autres GIF", gifs: [other], skipped: 0 });
+    assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+});
+
+test("stale delete and share decisions preserve a folder edited during the decision", async () => {
+    const first = gif(1);
+    const latest = gif(2);
+    const original = [{ name: "Sélection", selected: [fingerprint(first)] }];
+    const changed = [{ name: "Sélection", selected: [fingerprint(latest)] }];
+    const tool = fixture({ [firstAccount]: original });
+    tool.setFavorites(firstAccount, [first, latest]);
+
+    const deletion = tool.run("supprimer", { nom: "Sélection" });
+    const confirmation = await tool.takeDialog("confirmation", /^Sélection$/);
+    tool.replaceFolders(firstAccount, changed);
+    tool.select(confirmation, "Supprimer le dossier");
+    await deletion;
+    assert.deepEqual(tool.folders(firstAccount), changed);
+    assert.match(tool.replies.at(-1), /Le dossier a changé/);
+
+    const sharing = tool.controller.chooseForSharing(firstAccount, () => true);
+    const dialog = await tool.takeDialog("choice", /^Dossier de GIF à partager$/);
+    tool.replaceFolders(firstAccount, original);
+    tool.select(dialog, "Sélection · 1 GIF");
+    await assert.rejects(sharing, /Le dossier a changé/);
+    assert.deepEqual(tool.folders(firstAccount), original);
+    assert.deepEqual(tool.writes, []);
+});
+
+test("a legacy folder keeps its live identity on first mutation, rename, and membership edits", async () => {
+    const first = gif(1);
+    const second = gif(2);
+    const other = gif(3);
+    const legacy = [
+        { name: "Sélection", selected: [fingerprint(first)] },
+        { name: "Autres", selected: [fingerprint(other)] },
+        { name: "Vide", selected: [] }
+    ];
+    const tool = fixture({ [firstAccount]: legacy });
+    tool.setFavorites(firstAccount, [first, second, other]);
+    let choosing = true;
+    const opening = tool.controller.chooseForAutomaticSharing(firstAccount, () => choosing);
+    const menu = await tool.choose(/^Dossier de GIF à partager$/, "Sélection · 1 GIF");
+    const source = await opening;
+    assert.deepEqual(menu.options, ["Sélection · 1 GIF", "Autres · 1 GIF"]);
+    assert.match(source.id, /^l[A-Za-z0-9_-]{43}$/);
+    assert.equal(source.name, "Sélection");
+    assert.deepEqual(source.select([other, first, second]), [first]);
+    assert.deepEqual(tool.registry(firstAccount), legacy);
+    assert.deepEqual(tool.writes, []);
+    assert.deepEqual(tool.favoriteReads, []);
+    choosing = false;
+
+    await tool.run("renommer", { nom: "Sélection", nouveau: "Renommé" });
+    const migrated = tool.registry(firstAccount);
+    assert.equal(migrated.version, 1);
+    assert.equal(migrated.nextId, 1);
+    assert.equal(new Set(migrated.folders.map(({ id }) => id)).size, 3);
+    assert.deepEqual(tool.folders(firstAccount), [{ ...legacy[0], name: "Renommé" }, ...legacy.slice(1)]);
+    assert.deepEqual(source.select([other, first, second]), [first]);
+    await tool.run("renommer", { nom: "Renommé", nouveau: "autres" });
+    assert.equal(tool.writes.length, 1);
+
+    const edit = tool.run("modifier");
+    await tool.choose(/^Mes dossiers GIF$/, "Renommé · 1 GIF");
+    await tool.choose(/Page 1$/, "✓ tenor.com/view/gif-1");
+    await tool.choose(/Page 1$/, "tenor.com/view/gif-2");
+    await tool.choose(/Page 1$/, "Enregistrer");
+    await edit;
+    assert.equal(tool.registry(firstAccount).folders[0].id, migrated.folders[0].id);
+    assert.deepEqual(source.select([first, other, second]), [second]);
+    assert.deepEqual(source.select([first, other]), []);
+    assert.doesNotMatch(JSON.stringify(tool.registry(firstAccount)), /https?:|tenor\.com/);
+
+    const restarted = fixture({ [firstAccount]: tool.registry(firstAccount) });
+    const restored = restarted.controller.resumeAutomaticSharing(firstAccount, source.id);
+    assert.equal(restored.id, source.id);
+    assert.equal(restored.name, "Renommé");
+    assert.deepEqual(restored.select([first, other, second]), [second]);
+    assert.deepEqual(restarted.accountReads, []);
+    assert.deepEqual(restarted.favoriteReads, []);
+    assert.deepEqual(restarted.dialogs, []);
+    assert.deepEqual(restarted.writes, []);
+});
+
+test("resuming a selected legacy folder uses only its local ID and current generation", async () => {
+    const selected = gif(1);
+    const unrelated = gif(2);
+    const legacy = [{ name: "Sélection", selected: [fingerprint(selected)] }];
+    const original = fixture({ [firstAccount]: legacy });
+    const opening = original.controller.chooseForAutomaticSharing(firstAccount, () => true);
+    await original.choose(/^Dossier de GIF à partager$/, "Sélection · 1 GIF");
+    const { id } = await opening;
+
+    const restarted = fixture({ [firstAccount]: legacy, [secondAccount]: legacy });
+    assert.equal(restarted.controller.resumeAutomaticSharing(firstAccount, "Sélection"), undefined);
+    assert.equal(restarted.controller.resumeAutomaticSharing("invalid", id), undefined);
+    assert.equal(restarted.controller.resumeAutomaticSharing(secondAccount, id), undefined);
+    const source = restarted.controller.resumeAutomaticSharing(firstAccount, id);
+    assert.equal(source.id, id);
+    assert.equal(source.name, "Sélection");
+    assert.deepEqual(source.select([unrelated, selected]), [selected]);
+    restarted.switchTo(secondAccount);
+    assert.equal(restarted.controller.resumeAutomaticSharing(firstAccount, id), undefined);
+    restarted.switchTo(firstAccount);
+    assert.throws(() => source.select([selected]), SunbirdGifFolderRemovedError);
+
+    const afterSwitch = restarted.controller.resumeAutomaticSharing(firstAccount, id);
+    assert.deepEqual(afterSwitch.select([selected]), [selected]);
+    restarted.unload();
+    assert.throws(() => afterSwitch.select([selected]), SunbirdGifFolderRemovedError);
+    assert.equal(restarted.controller.resumeAutomaticSharing(firstAccount, id), undefined);
+    assert.deepEqual(restarted.accountReads, []);
+    assert.deepEqual(restarted.favoriteReads, []);
+    assert.deepEqual(restarted.dialogs, []);
+    assert.deepEqual(restarted.writes, []);
+    assert.deepEqual(restarted.registry(firstAccount), legacy);
+});
+
+test("deleting and recreating the same name and selection cannot retarget an automatic share", async () => {
+    const selected = gif(1);
+    const tool = fixture();
+    tool.setFavorites(firstAccount, [selected]);
+
+    async function createAndSelect() {
+        await tool.run("creer", { nom: "Dossier" });
+        const editor = tool.run("modifier");
+        await tool.choose(/^Mes dossiers GIF$/, "Dossier · 0 GIF");
+        await tool.choose(/Page 1$/, "tenor.com/view/gif-1");
+        await tool.choose(/Page 1$/, "Enregistrer");
+        await editor;
+    }
+
+    await createAndSelect();
+    const initial = tool.registry(firstAccount);
+    const opening = tool.controller.chooseForAutomaticSharing(firstAccount, () => true);
+    await tool.choose(/^Dossier de GIF à partager$/, "Dossier · 1 GIF");
+    const source = await opening;
+    assert.equal(source.id, initial.folders[0].id);
+    assert.deepEqual(source.select([selected]), [selected]);
+
+    const deletion = tool.run("supprimer", { nom: "Dossier" });
+    const confirmation = await tool.takeDialog("confirmation", /^Dossier$/);
+    tool.select(confirmation, "Supprimer le dossier");
+    await deletion;
+    assert.deepEqual(tool.registry(firstAccount), { ...initial, folders: [] });
+    await createAndSelect();
+    assert.notEqual(tool.registry(firstAccount).folders[0].id, initial.folders[0].id);
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Dossier", selected: [fingerprint(selected)] }]);
+    assert.throws(() => source.select([selected]), SunbirdGifFolderRemovedError);
+    const restarted = fixture({ [firstAccount]: tool.registry(firstAccount) });
+    assert.equal(restarted.controller.resumeAutomaticSharing(firstAccount, source.id), undefined);
+    assert.deepEqual(restarted.favoriteReads, []);
+    assert.deepEqual(restarted.writes, []);
+});
+
+test("automatic selection stops after invalid local storage or a changed account", async () => {
+    const selected = gif(1);
+    const legacy = [{ name: "Sélection", selected: [fingerprint(selected)] }];
+    const tool = fixture({ [firstAccount]: legacy, [secondAccount]: legacy });
+
+    const first = tool.controller.chooseForAutomaticSharing(firstAccount, () => true);
+    await tool.choose(/^Dossier de GIF à partager$/, "Sélection · 1 GIF");
+    const source = await first;
+    tool.replaceFolders(firstAccount, { version: 1, nextId: 0, folders: [] });
+    assert.throws(() => source.select([selected]), SunbirdGifFolderRemovedError);
+    assert.equal(tool.controller.resumeAutomaticSharing(firstAccount, source.id), undefined);
+    tool.replaceFolders(firstAccount, legacy);
+    assert.throws(() => source.select([selected]), SunbirdGifFolderRemovedError);
+
+    const second = tool.controller.chooseForAutomaticSharing(firstAccount, () => true);
+    await tool.choose(/^Dossier de GIF à partager$/, "Sélection · 1 GIF");
+    const next = await second;
+    tool.switchTo(secondAccount);
+    tool.switchTo(firstAccount);
+    assert.throws(() => next.select([selected]), SunbirdGifFolderRemovedError);
+    assert.deepEqual(tool.writes, []);
+});

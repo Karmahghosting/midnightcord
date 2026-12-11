@@ -1,0 +1,220 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
+import { registerMessageLatency } from "../message-latency.mts";
+import { registerPolishWording } from "../polish-wording.mts";
+import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
+import preferencesModule from "../preferences.ts";
+import { registerSendTimestamps } from "../send-timestamps.mts";
+import { registerToneIndicators } from "../tone-indicators.mts";
+import { registerWriteUpperCase } from "../write-upper-case.mts";
+
+const { mergeSunbirdPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
+const account = "1290070000000000001";
+const anotherAccount = "1290070000000000002";
+const local = new Date(2026, 11, 12, 14, 30);
+const sent = 375_000_000_000;
+const snowflake = time => (BigInt(time) << 22n).toString();
+const message = { id: snowflake(sent + 2_450), nonce: snowflake(sent), author: { id: account } };
+
+function fixture(preferences = {}) {
+    const definitions = {};
+    const values = {};
+    const settings = {};
+    const commands = new Map();
+    const copies = [];
+    const previews = [];
+    let accessory;
+    const host = {
+        settings: {
+            define(schema) {
+                for (const [key, spec] of Object.entries(schema)) {
+                    definitions[key] = spec;
+                    values[key] = spec.default;
+                    Object.defineProperty(settings, key, {
+                        get: () => values[key],
+                        set(value) { values[key] = value; }
+                    });
+                }
+                return settings;
+            }
+        },
+        commands: { register(command) { commands.set(command.name, command); } },
+        ui: {
+            addMessageAccessory(options) { accessory = options; return { update() { } }; },
+            copy(text) { copies.push(text); },
+            showSheet(sheet) {
+                const pending = Promise.withResolvers();
+                previews.push({ sheet, confirm: pending.resolve });
+                return pending.promise;
+            }
+        },
+        onAccountSwitch() { },
+        onUnload() { }
+    };
+    registerMessageLatency(host, preferences.MessageLatency);
+    const latency = accessory;
+    let tone;
+    if (preferences.ToneIndicators) {
+        registerToneIndicators(host, preferences.ToneIndicators);
+        tone = accessory;
+    }
+    const upperCase = preferences.WriteUpperCase && registerWriteUpperCase(host, preferences.WriteUpperCase);
+    const timestamps = registerSendTimestamps(host, preferences.SendTimestamps, () => local);
+    const polish = registerPolishWording(host, preferences.PolishWording);
+    const cloud = registerCloudSettingsImport(host, definitions, settings);
+    return {
+        previews,
+        latency: currentUserId => latency.render({ message, currentUserId }),
+        tone: content => tone.render({ message: { ...message, content }, messageId: message.id }),
+        upperCase: upperCase?.transform,
+        timestamp: timestamps.transform,
+        polish: polish.transform,
+        restore(plugins) {
+            return commands.get("midnightcord-restaurer").execute("", {
+                currentUserId: account, options: { fichier: { data: Buffer.from(JSON.stringify({ plugins })) } },
+                reply() { return "fixture-reply"; }
+            });
+        },
+        copy() {
+            cloud.buttons[0].onPress();
+            return JSON.parse(copies.at(-1)).plugins;
+        },
+        manualTimestamp() {
+            commands.get("midnightcord-horodatage").execute("", { options: { date: "2026-12-12 16:00" }, reply() { } });
+            return copies.at(-1);
+        }
+    };
+}
+
+const selected = {
+    MessageLatency: { enabled: true, showMillis: true, ignoreSelf: true },
+    SendTimestamps: { enabled: true, replaceMessageContents: false },
+    PolishWording: { enabled: true, fixApostrophes: false, expandContractions: true, fixCapitalization: false, fixPunctuation: false }
+};
+
+test("reads only matching Classic fields and applies the saved native startup behavior", () => {
+    const preferences = readSunbirdPreferencesFromObject({
+        plugins: {
+            MessageLatency: { ...selected.MessageLatency, latency: 1, detectDiscordKotlin: false },
+            SendTimestamps: selected.SendTimestamps,
+            PolishWording: { ...selected.PolishWording, quickDisable: true, blockedWords: "sample" }
+        }
+    });
+    assert.deepEqual(preferences, selected);
+    const tool = fixture(preferences);
+    assert.equal(tool.latency(account), undefined);
+    assert.match(tool.latency(anotherAccount), /2\.45 s$/);
+    assert.equal(tool.timestamp("Vers `16:00`"), "Vers `16:00`");
+    const manual = Math.floor(new Date(2026, 11, 12, 16, 0).getTime() / 1000);
+    assert.equal(tool.manualTimestamp(), `<t:${manual}:f>`);
+    assert.equal(tool.polish("we dont agree"), "we do not agree");
+    assert.deepEqual(tool.copy(), selected);
+});
+
+test("live restore changes the exact mapped switches after confirmation and preserves absent options", async () => {
+    const tool = fixture({
+        MessageLatency: { enabled: true, showMillis: false },
+        SendTimestamps: { enabled: true },
+        PolishWording: { enabled: true, expandContractions: false }
+    });
+    const pending = tool.restore({
+        MessageLatency: { showMillis: true, ignoreSelf: true, detectDiscordKotlin: false },
+        SendTimestamps: { replaceMessageContents: false },
+        PolishWording: { fixApostrophes: false }
+    });
+    assert.match(tool.latency(account), /2 s$/);
+    assert.equal(tool.polish("we dont agree"), "we don't agree");
+    assert.equal(tool.previews.length, 1);
+    tool.previews[0].confirm(0);
+    await pending;
+    assert.equal(tool.latency(account), undefined);
+    assert.equal(tool.timestamp("Vers `16:00`"), "Vers `16:00`");
+    assert.equal(tool.polish("we dont agree"), "we dont agree");
+    assert.deepEqual(tool.copy(), {
+        ...selected, PolishWording: { ...selected.PolishWording, expandContractions: false }
+    });
+});
+
+test("merges sparse message preferences without overwriting unsupported or invalid Classic values", () => {
+    const remote = {
+        MessageLatency: { showMillis: false, ignoreSelf: false, latency: 1, detectDiscordKotlin: true },
+        SendTimestamps: { replaceMessageContents: true },
+        PolishWording: { fixApostrophes: true, expandContractions: false, quickDisable: true, blockedWords: "sample" }
+    };
+    const patch = readSunbirdPreferencesFromObject({
+        plugins: {
+            MessageLatency: { showMillis: true, ignoreSelf: "true", detectDiscordKotlin: false },
+            SendTimestamps: { replaceMessageContents: false },
+            PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: false, blockedWords: "other" }
+        }
+    }, { preserveMissing: true });
+    assert.equal(mergeSunbirdPreferences(remote, patch), 4);
+    assert.deepEqual(remote, {
+        MessageLatency: { showMillis: true, ignoreSelf: false, latency: 1, detectDiscordKotlin: true },
+        SendTimestamps: { replaceMessageContents: false },
+        PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: true, blockedWords: "sample" }
+    });
+    assert.equal(mergeSunbirdPreferences(remote, patch), 0);
+});
+
+test("the matching text tools preserve validated startup, live restore and Classic backup values", async () => {
+    const backup = {
+        PolishWording: { enabled: true, fixApostrophes: false, expandContractions: false, fixCapitalization: true, fixPunctuation: true },
+        ToneIndicators: { enabled: true, prefix: "~" },
+        WriteUpperCase: { enabled: true, blockedWords: "bonjour, ok" }
+    };
+    const tool = fixture(readSunbirdPreferencesFromObject({ plugins: backup }, { preserveMissing: true }));
+    assert.equal(tool.polish("bonjour"), "Bonjour.");
+    assert.equal(tool.tone("~j"), "~j — Joking");
+    assert.equal(tool.upperCase("bonjour. tant mieux"), "bonjour. Tant mieux");
+
+    const patch = {
+        PolishWording: { fixCapitalization: false, fixPunctuation: false },
+        ToneIndicators: { prefix: "!" },
+        WriteUpperCase: { blockedWords: "tant, bravo" }
+    };
+    const pending = tool.restore(patch);
+    assert.equal(tool.previews.length, 1);
+    tool.previews[0].confirm(0);
+    await pending;
+    assert.equal(tool.polish("bonjour"), "bonjour");
+    assert.equal(tool.tone("!j"), "!j — Joking");
+    assert.equal(tool.upperCase("bonjour. tant mieux"), "Bonjour. tant mieux");
+    const copied = tool.copy();
+    assert.deepEqual(copied.PolishWording, { ...backup.PolishWording, ...patch.PolishWording });
+    assert.deepEqual(copied.ToneIndicators, { ...backup.ToneIndicators, ...patch.ToneIndicators });
+    assert.deepEqual(copied.WriteUpperCase, { ...backup.WriteUpperCase, ...patch.WriteUpperCase });
+
+    const classic = structuredClone(backup);
+    classic.PolishWording.fixPunctuationFrequency = 25;
+    assert.equal(mergeSunbirdPreferences(classic, patch), 4);
+    assert.equal(classic.PolishWording.fixPunctuationFrequency, 25);
+    assert.deepEqual(classic.ToneIndicators, copied.ToneIndicators);
+    assert.deepEqual(classic.WriteUpperCase, copied.WriteUpperCase);
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: {
+        ToneIndicators: { prefix: "bad prefix" }, WriteUpperCase: { blockedWords: "bonjour,ok" }, PolishWording: { fixCapitalization: "true" }
+    } }, { preserveMissing: true }), {});
+});
+
+test("the full current portable schema fits the bounded companion envelope", () => {
+    const plugins = {};
+    const longestText = {
+        ToneIndicators: "時".repeat(16),
+        WriteUpperCase: Array(5).fill("a".repeat(24)).join(", "),
+        CustomTimestamps: "時".repeat(80)
+    };
+    for (const field of portableSettingFields) {
+        const value = field.validateText ? longestText[field.plugin] : field.choices
+            ? field.choices.reduce((a, b) => Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b)
+            : false;
+        assert.ok(isPortableSettingValue(field, value));
+        writePortableSetting(plugins[field.plugin] ??= {}, field, value);
+    }
+    const revision = '"9007199254740991-' + "A".repeat(43) + '"';
+    const envelope = JSON.stringify({ schema: 1, write: true, revision, plugins });
+    assert.ok(Buffer.byteLength(envelope) <= maxPortableSettingsBytes, `companion envelope is ${Buffer.byteLength(envelope)} bytes`);
+});

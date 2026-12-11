@@ -1,0 +1,197 @@
+/*
+ * Midnightcord Cloud v1 settings using the text-only host transport
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
+import * as migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+import { checksumSunbirdBytes, createSunbirdCloudCrypto, decodeSunbirdCloudText, encodeSunbirdBase64Url } from "./cloud-crypto.mjs";
+import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
+import { createSunbirdCloudJsonClient, maxSunbirdCloudQuickCssBytes, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
+import * as preferencesModule from "./preferences.ts";
+import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
+import { readSunbirdThemeSelection } from "./theme-library.mjs";
+
+// The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
+const migrationCommonJs: Pick<typeof migrationEngine, "parseBackupObject"> | undefined =
+    Reflect.get(migrationEngine, "default");
+const preferencesCommonJs: Pick<typeof preferencesModule, "readSunbirdPreferences" | "readSunbirdPreferencesFromObject" | "mergeSunbirdPreferences"> | undefined =
+    Reflect.get(preferencesModule, "default");
+const { parseBackupObject } = migrationCommonJs ?? migrationEngine;
+const { readSunbirdPreferences, readSunbirdPreferencesFromObject, mergeSunbirdPreferences } = preferencesCommonJs ?? preferencesModule;
+
+type HostFetch = Parameters<typeof createSunbirdCloudJsonClient>[0];
+type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
+type DecryptSession = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt">;
+type WriteSession = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt" | "encrypt">;
+type Encrypt = (key: string, plaintext: string) => Promise<Uint8Array>;
+
+async function readSettingsBackup(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
+    if (!entry || entry.key !== "settings") throw new SunbirdCloudJsonError("invalid_request");
+    const { ciphertext } = await cloud.getSettings(entry);
+    const plaintext = session.decrypt(ciphertext);
+    try {
+        return JSON.parse(decodeSunbirdCloudText(plaintext)) as unknown;
+    } catch {
+        throw new Error("Les réglages de la sauvegarde Cloud sont invalides.");
+    } finally {
+        plaintext.fill(0);
+    }
+}
+
+async function readExistingBackup(cloud: Cloud, session: DecryptSession) {
+    const manifest = await cloud.getManifest();
+    const entry = manifest.entries.find(item => item.key === "settings");
+    if (!entry) throw new Error("Aucune sauvegarde de réglages Cloud n’est disponible pour cette clé.");
+    return { backup: await readSettingsBackup(cloud, session, entry), entry };
+}
+
+function portablePreferences(backup: unknown, options?: SunbirdPreferenceOptions) {
+    try {
+        return readSunbirdPreferencesFromObject(backup, options);
+    } catch {
+        throw new Error("Les réglages de la sauvegarde Cloud sont invalides.");
+    }
+}
+
+export async function readSunbirdCloudJsonSettings(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
+    return (await readSunbirdCloudSettingsSnapshot(cloud, session, entry)).preferences;
+}
+
+export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
+    const backup = await readSettingsBackup(cloud, session, entry);
+    const preferences = portablePreferences(backup, { preserveMissing: true });
+    // portablePreferences has validated the Classic export envelope and its settings object.
+    const envelope = backup as Record<string, unknown>;
+    const settings = (Object.hasOwn(envelope, "settings") ? envelope.settings : envelope) as Record<string, unknown>;
+    return { preferences, enabledThemes: readSunbirdThemeSelection(settings.enabledThemes) };
+}
+
+export async function readSunbirdCloudJsonQuickCss(cloud: Pick<Cloud, "getQuickCss">, session: DecryptSession, entry: CloudManifestEntry) {
+    const { ciphertext } = await cloud.getQuickCss(entry);
+    const plaintext = session.decrypt(ciphertext);
+    try {
+        if (plaintext.byteLength > maxSunbirdCloudQuickCssBytes) throw new Error();
+        const css = decodeSunbirdCloudText(plaintext);
+        if (css.includes("\0")) throw new Error();
+        return css.trim() ? css : "";
+    } catch {
+        throw new Error("La sauvegarde QuickCSS du Cloud est invalide.");
+    } finally {
+        plaintext.fill(0);
+    }
+}
+
+export async function readSunbirdCloudJsonPreferences(hostFetch: HostFetch, cloudKey: string, options?: SunbirdPreferenceOptions) {
+    const session = createSunbirdCloudCrypto(cloudKey);
+    try {
+        const cloud = createSunbirdCloudJsonClient(hostFetch, session.getAuthorization);
+        const { backup } = await readExistingBackup(cloud, session);
+        return portablePreferences(backup, options);
+    } finally {
+        session.close();
+    }
+}
+
+function encryptedUpload(ciphertext: Uint8Array, ifMatch: string) {
+    return { data: encodeSunbirdBase64Url(ciphertext), checksum: checksumSunbirdBytes(ciphertext), ifMatch };
+}
+
+async function putSettings(cloud: Pick<Cloud, "putSettings">, entry: CloudManifestEntry, ciphertext: Uint8Array, isCurrent?: () => boolean) {
+    try {
+        if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        const updated = await cloud.putSettings(encryptedUpload(ciphertext, entry.etag), isCurrent);
+        if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        return updated;
+    } finally {
+        ciphertext.fill(0);
+    }
+}
+
+export async function writeSunbirdCloudJsonSettings(
+    cloud: Pick<Cloud, "getSettings" | "putSettings">,
+    session: WriteSession,
+    entry: CloudManifestEntry,
+    preferences: SunbirdPreferences,
+    nonceSource: SunbirdCloudNonceSource,
+    isCurrent: () => boolean
+) {
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    const backup = await readSettingsBackup(cloud, session, entry);
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    const { settings: { plugins } } = parseBackupObject(backup);
+    const changes = readSunbirdPreferencesFromObject({ plugins: preferences }, { preserveMissing: true });
+    if (!mergeSunbirdPreferences(plugins, changes)) return entry.etag;
+    const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
+    return (await putSettings(cloud, entry, ciphertext, isCurrent)).etag;
+}
+
+function normalizedQuickCss(css: string) {
+    if (typeof css !== "string") throw new SunbirdCloudJsonError("invalid_request");
+    if (css.length > maxSunbirdCloudQuickCssBytes) throw new SunbirdCloudJsonError("capacity");
+    if (css.includes("\0")) throw new SunbirdCloudJsonError("invalid_request");
+
+    // UTF-16 code units need an explicit check so the byte limit and malformed input
+    // handling are identical with and without the host's optional TextEncoder.
+    let bytes = 0;
+    for (let index = 0; index < css.length; index++) {
+        const code = css.charCodeAt(index);
+        if (code <= 0x7f) bytes++;
+        else if (code <= 0x7ff) bytes += 2;
+        else if (code < 0xd800 || code > 0xdfff) bytes += 3;
+        else {
+            const trail = css.charCodeAt(++index);
+            if (code > 0xdbff || !(trail >= 0xdc00 && trail <= 0xdfff)) {
+                throw new SunbirdCloudJsonError("invalid_request");
+            }
+            bytes += 4;
+        }
+        if (bytes > maxSunbirdCloudQuickCssBytes) throw new SunbirdCloudJsonError("capacity");
+    }
+    return css.trim() ? css : "";
+}
+
+export async function writeSunbirdCloudJsonQuickCss(
+    cloud: Pick<Cloud, "putQuickCss">,
+    session: Pick<WriteSession, "encrypt">,
+    entry: CloudManifestEntry | null,
+    css: string,
+    nonceSource: SunbirdCloudNonceSource,
+    isCurrent: () => boolean
+) {
+    if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+    if (entry !== null && (!entry || entry.key !== "quickCss" || entry.etag !== `"${entry.version}-${entry.checksum}"`)) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+    const revision = entry === null ? "*" : entry.etag;
+    const text = normalizedQuickCss(css);
+
+    const ciphertext = session.encrypt(text, nonceSource);
+    try {
+        if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        const updated = await cloud.putQuickCss(encryptedUpload(ciphertext, revision), isCurrent);
+        if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
+        return updated.etag;
+    } finally {
+        ciphertext.fill(0);
+    }
+}
+
+export async function updateSunbirdCloudJsonPreferences(hostFetch: HostFetch, cloudKey: string, source: string, encrypt: Encrypt) {
+    const preferences = readSunbirdPreferences(source, { preserveMissing: true });
+    const session = createSunbirdCloudCrypto(cloudKey);
+    try {
+        const cloud = createSunbirdCloudJsonClient(hostFetch, session.getAuthorization);
+        const { backup, entry } = await readExistingBackup(cloud, session);
+        const { settings: { plugins } } = parseBackupObject(backup);
+
+        const changed = mergeSunbirdPreferences(plugins, preferences);
+        if (!changed) return { changed, version: entry.version };
+
+        const ciphertext = await encrypt(cloudKey, JSON.stringify(backup));
+        const updated = await putSettings(cloud, entry, ciphertext);
+        return { changed, version: updated.version };
+    } finally {
+        session.close();
+    }
+}

@@ -74,6 +74,14 @@ export async function deriveCloudAuthorization(cloudKey: string): Promise<string
     return `mc1.${toBase64Url(bytes)}`;
 }
 
+// A separate credential for each Discord account keeps Teams GIF and Cloud
+// backup data in independent account namespaces.
+export async function deriveGifTeamsAuthorization(cloudKey: string, discordId: string): Promise<string> {
+    if (!/^\d{17,20}$/.test(discordId)) throw new Error("Compte Discord indisponible.");
+    const cloudAuthorization = await deriveCloudAuthorization(cloudKey);
+    return "mc1." + await digestCloudText("midnightcord-gif-teams-v1:" + discordId + ":" + cloudAuthorization);
+}
+
 export async function getCloudFingerprint(cloudKey: string): Promise<string> {
     const authorization = await deriveCloudAuthorization(cloudKey);
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", toCloudArrayBuffer(new TextEncoder().encode(authorization))));

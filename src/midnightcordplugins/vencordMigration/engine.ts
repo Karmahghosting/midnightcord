@@ -40,6 +40,10 @@ export function parseBackup(text: string): { settings: JsonObject; quickCss: str
     if (new TextEncoder().encode(text).length > MAX_JSON_BYTES) throw new Error("Le fichier JSON dépasse 8 Mio.");
     let data: unknown;
     try { data = JSON.parse(text); } catch { throw new Error("Le fichier JSON est invalide."); }
+    return parseBackupObject(data);
+}
+
+export function parseBackupObject(data: unknown): { settings: JsonObject; quickCss: string; } {
     assertSafeTree(data);
     if (!isObject(data)) throw new Error("Sauvegarde Vencord invalide.");
     // Official Vencord export: { settings, quickCss }. Also accepts settings/settings.json.

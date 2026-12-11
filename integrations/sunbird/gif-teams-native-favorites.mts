@@ -1,0 +1,199 @@
+/*
+ * Midnightcord, a Discord client mod
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
+import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
+import { maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
+import { SunbirdGifTeamsError } from "./gif-teams-client.mjs";
+
+export interface SunbirdNativeGifReader {
+    me(): Promise<{ id: string; } | null>;
+    favoriteGifs(): Promise<readonly unknown[]>;
+}
+
+interface Share {
+    accountId: string;
+    teamId: string;
+    displayName: string;
+    revision: number;
+    select?(favorites: readonly GifInput[]): GifInput[];
+    onConfirmed?(publication: { revision: number; digest: string; }): void;
+    onStopped?(): void;
+    valid(): boolean;
+}
+
+interface Favorites {
+    gifs: GifInput[];
+    digest: string;
+}
+
+interface Job extends Share {
+    digest: string;
+    capacityWarned?: boolean;
+}
+
+const pollInterval = 60_000;
+export const maxSunbirdNativeFavoriteRows = 5_000;
+
+export class SunbirdNativeGifError extends Error { }
+class SunbirdNativeGifCapacityError extends SunbirdNativeGifError { }
+
+export async function readSunbirdNativeGifRows(reader: SunbirdNativeGifReader, accountId: string, valid: () => boolean, maxRows: number) {
+    if (!valid() || (await reader.me())?.id !== accountId || !valid()) return;
+    let rows: readonly unknown[];
+    try { rows = await reader.favoriteGifs(); }
+    catch { throw new SunbirdNativeGifError("La lecture des favoris Discord a échoué. Le partage précédent est conservé."); }
+    if (!valid() || (await reader.me())?.id !== accountId || !valid()) return;
+    if (!Array.isArray(rows)) throw new SunbirdNativeGifError("Discord n’a pas renvoyé la liste des favoris.");
+    if (rows.length > maxRows) throw new SunbirdNativeGifError(`La liste dépasse la limite de ${maxRows} GIF.`);
+    const result = normalizeSunbirdGifRows(rows);
+    if (rows.length && !result.gifs.length) throw new SunbirdNativeGifError("La liste contient uniquement des liens non partageables.");
+    return { ...result, rowCount: rows.length };
+}
+
+type NativeRows = NonNullable<Awaited<ReturnType<typeof readSunbirdNativeGifRows>>>;
+
+function prepareSelection(rows: NativeRows, share: Share): Favorites {
+    const gifs = share.select ? share.select(rows.gifs) : rows.gifs;
+    if ((share.select ? gifs.length : rows.rowCount) > maxSunbirdGifShareItems) {
+        throw new SunbirdNativeGifCapacityError("La sélection dépasse la limite de 1 000 GIF par team.");
+    }
+    const serialized = JSON.stringify(gifs);
+    if (serialized.length > maxSunbirdGifSelectionLength) throw new SunbirdNativeGifCapacityError("La sélection dépasse la taille maximale d’un partage Teams GIF.");
+    // The normalized URLs and numeric metadata serialize to ASCII.
+    return { gifs, digest: checksumSunbirdBytes(Uint8Array.from(serialized, letter => letter.charCodeAt(0))) };
+}
+
+export function createSunbirdNativeGifSharing(
+    reader: SunbirdNativeGifReader,
+    sleep: (delay: number) => Promise<void>,
+    replace: (teamId: string, gifs: GifInput[], revision: number, displayName: string, mode: "manual" | "auto") => Promise<{ count: number; revision: number; }>,
+    isBusy: () => boolean,
+    report: (message: string) => void
+) {
+    const jobs = new Map<string, Job>();
+    let running = false;
+    let readFailed = false;
+
+    function publish(share: Share, gifs: GifInput[]) {
+        // Classic interprets auto as the full library. A folder always stays a selection on the server.
+        return replace(share.teamId, gifs, share.revision, share.displayName, share.select ? "manual" : "auto");
+    }
+
+    function current(job: Job) {
+        if (jobs.get(job.teamId) !== job) return false;
+        if (job.valid()) return true;
+        jobs.delete(job.teamId);
+        return false;
+    }
+
+    function remember(job: Job, revision: number, digest: string) {
+        job.revision = revision;
+        job.digest = digest;
+        job.onConfirmed?.({ revision, digest });
+    }
+
+    function finish(job: Job, message: string) {
+        jobs.delete(job.teamId);
+        job.onStopped?.();
+        report(message);
+    }
+
+    async function refresh() {
+        if (isBusy()) return;
+        const snapshot = [...jobs.values()].filter(current);
+        if (!snapshot.length) return;
+        const { accountId } = snapshot[0];
+        const selected = snapshot.filter(job => job.accountId === accountId);
+        const valid = () => !isBusy() && selected.some(current);
+        const rowLimit = selected.some(job => job.select) ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems;
+        let rows: NativeRows | undefined;
+        try {
+            rows = await readSunbirdNativeGifRows(reader, accountId, valid, rowLimit);
+        } catch (error) {
+            if (!readFailed && valid()) {
+                readFailed = true;
+                report(error instanceof SunbirdNativeGifError ? error.message : "Impossible de vérifier le compte Discord actif.");
+            }
+            return;
+        }
+        if (!rows) return;
+        readFailed = false;
+        for (const job of selected) {
+            if (isBusy() || !current(job)) continue;
+            let favorites: Favorites;
+            try {
+                favorites = prepareSelection(rows, job);
+                job.capacityWarned = false;
+            } catch (error) {
+                if (error instanceof SunbirdNativeGifCapacityError) {
+                    if (!job.capacityWarned) report(error.message);
+                    job.capacityWarned = true;
+                } else {
+                    finish(job, error instanceof SunbirdNativeGifError ? error.message : "Publication automatique du dossier arrêtée.");
+                }
+                continue;
+            }
+            if (!current(job) || job.digest === favorites.digest) continue;
+            try {
+                const updated = await publish(job, favorites.gifs);
+                if (!current(job)) continue;
+                remember(job, updated.revision, favorites.digest);
+            } catch (error) {
+                if (!current(job)) continue;
+                finish(job, error instanceof SunbirdGifTeamsError && error.code === "sharing_conflict"
+                    ? "Publication automatique arrêtée. Votre partage a été modifié ailleurs."
+                    : "Publication automatique arrêtée. Vérifiez le dernier partage dans la team.");
+            }
+        }
+    }
+
+    async function poll() {
+        running = true;
+        try {
+            while (jobs.size) {
+                await sleep(pollInterval);
+                await refresh();
+            }
+        } catch {
+            if (jobs.size) report("Publication automatique des favoris arrêtée.");
+            jobs.clear();
+        } finally {
+            running = false;
+        }
+    }
+
+    return {
+        has(teamId: string) { return jobs.has(teamId); },
+        stop(teamId: string) { jobs.delete(teamId); },
+        clear() {
+            jobs.clear();
+            readFailed = false;
+        },
+        restore(share: Share, digest: string) {
+            if (!share.valid() || jobs.has(share.teamId)) return;
+            jobs.set(share.teamId, { ...share, digest });
+            if (!running) void poll();
+        },
+        async start(share: Share, valid: () => boolean) {
+            const check = () => valid() && share.valid();
+            const rows = await readSunbirdNativeGifRows(reader, share.accountId, check,
+                share.select ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems);
+            if (!rows || !check()) return;
+            const favorites = prepareSelection(rows, share);
+            if (share.select && !favorites.gifs.length) {
+                throw new SunbirdNativeGifError("Ce dossier ne contient aucun favori Discord partageable.");
+            }
+            if (!check()) return;
+            const updated = await publish(share, favorites.gifs);
+            if (!share.valid()) return;
+            const job = { ...share, digest: favorites.digest };
+            jobs.set(share.teamId, job);
+            remember(job, updated.revision, favorites.digest);
+            if (!running) void poll();
+            return updated.count;
+        }
+    };
+}

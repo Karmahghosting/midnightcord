@@ -1,0 +1,219 @@
+# Midnightcord pour Sunbird
+
+Ce build compile un plugin pour l’API native de Sunbird v0.8.1. Backpack ouvre la liste des modules Midnightcord depuis le composeur. Les outils déjà portés incluent le convertisseur d’unités, la copie du lien canonique et la liste Teams GIF après association d’une session.
+
+## Modules en test
+
+- **MessageReminders** ajoute des rappels au menu des messages et permet de les gérer depuis Backpack. Les rappels sont stockés par compte avec les identifiants du message et son échéance. Ils sont traités quand Sunbird identifie le compte actif. Si le compte n’est pas encore connu au démarrage, ouvre Backpack ou utilise l’action de rappel.
+- **SecretGuard** examine localement le texte des nouveaux messages avant l’envoi et affiche un avertissement sans recopier le texte détecté. Ce port couvre les nouveaux envois de texte.
+- **CopyEmojiMarkdown** copie le code des émojis personnalisés présents dans le texte du message sélectionné. Les codes Discord statiques et animés sont pris en charge.
+
+Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird « messages » utilisé par SecretGuard.
+
+## Profils, messages et apparence
+
+- **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. ShowID affiche aussi l’identifiant dans l’onglet principal du profil quand le SDK le fournit.
+- **CopyStickerLinks** et **ViewRaw** s’ouvrent depuis le menu d’un message. Le premier donne accès aux stickers visibles. ViewRaw affiche les métadonnées et le texte du message chargé. Les signatures d’URL sont retirées et les secrets détectés sont masqués.
+- **Unindent**, **TalkInReverse**, **WriteUpperCase** et **SendTimestamps** traitent le texte au moment de l’envoi. TalkInReverse se contrôle depuis la zone de saisie. `/midnightcord-horodatage` permet aussi de copier un horodatage complet. SecretGuard vérifie le texte initial comme le texte transformé.
+- **MessageLatency** affiche le délai estimé dans l’en-tête quand Discord fournit un nonce exploitable. **ReplyTimestamp** ajoute l’heure du message cité à l’en-tête de la réponse quand l’original est en cache.
+- **QuickCSS** copie la feuille enregistrée depuis Backpack. L’import avec `/midnightcord-quickcss` nécessite l’API `themes.setQuickCss` pour modifier la feuille au-dessus du thème de base.
+- **ThemeLibrary** liste les thèmes installés dans Backpack et applique le thème choisi à la demande.
+- **ClearURLs** retire les paramètres de suivi courants avant l’envoi à partir d’une liste locale. Les blocs de code et les liens authentifiés restent intacts.
+- **ToneIndicators** explique les marqueurs comme `/srs` et `/j` sous le message, avec un préfixe et des définitions personnalisables.
+- **ViewIcons** ouvre ou copie l’avatar global de l’auteur depuis le menu de son message. Une option ajoute les actions Copier et Enregistrer à la visionneuse native d’avatars si Sunbird la prend en charge. Les bannières et les avatars propres au serveur demandent d’autres données du client.
+- **MoreCommands** fournit dix outils locaux sous `/midnightcord-outils`, dont le tirage au sort, le comptage de mots et le morse. `/midnightcord-compte-a-rebours` compte de 1 à 10 secondes. Leurs résultats s’affichent uniquement pour toi.
+- **FontLoader** utilise les polices installées pour le texte de Discord et les blocs de code lorsque Sunbird prend en charge les polices natives.
+- **TextReplace** accepte le tableau JSON `stringRules` pour remplacer du texte à l’envoi. Les règles littérales gardent leur ordre et s’appliquent en dehors du code et des liens.
+- **Signature** ajoute le texte défini dans les réglages aux nouveaux messages. Le bouton du composeur ou `/midnightcord-signature` met la signature en pause pour la session.
+- **PinIcon** ajoute une épingle aux messages signalés comme épinglés par le client.
+- **CustomCommands** gère les modèles locaux du compte avec `/midnightcord-tags`. Les aperçus et les paramètres de modèle restent locaux, et la copie se fait sur demande.
+- **ClientDiagnostics** affiche à la demande les interfaces Sunbird exposées et les modules Midnightcord enregistrés. La vérification des thèmes et des polices utilise les déclarations de l’hôte.
+- **ImageFilename** affiche les noms des images visibles et les adresses des GIF depuis le menu des messages. Les adresses sont affichées sans leurs paramètres.
+- **UncompressedImages** ouvre à la demande l’image jointe originale depuis le menu d’un message. Les miniatures restent dans la conversation et les pièces jointes masquées sont exclues.
+- **ImageLink** affiche sous un message composé d’un seul lien vers une image intégrée l’adresse sans ses paramètres. Le menu du message permet de la copier.
+- **BetterGifAltText** affiche sous les GIF visibles les libellés lisibles qu’il peut déduire du cache, en préservant les descriptions renseignées et les spoilers.
+- **Ingtoninator** ajoute sa terminaison à un mot à l’envoi. Le bouton du composeur met le module en pause si l’option d’affichage du bouton est activée.
+- **MidnightcordHelper** préserve les puces en texte à l’envoi lorsque l’option correspondante est activée.
+- **GoogleThat** prévisualise un lien de recherche avec `/midnightcord-googlethat`. Le port reprend les dix moteurs prédéfinis et les quatre formats.
+- **PolishWording** rétablit les apostrophes de contractions anglaises à l’envoi, avec des options pour les développer et ajuster les majuscules et la ponctuation. Le code et les liens reconnus sont préservés.
+- **NoPendingCount** masque indépendamment les compteurs des demandes d’amis et de messages. Les demandes restent accessibles. Le compteur des offres Nitro nécessite une autre API.
+- **HideChatButtons** regroupe les boutons Midnightcord du composeur derrière une icône œil. Backpack reste accessible directement, et le module propose d’afficher les boutons par défaut ou de colorer l’icône en rouge lorsqu’ils sont affichés.
+- **DisableCallIdle** désactive le raccrochage automatique d’un appel privé en solo ainsi que le déplacement et la déconnexion pour inactivité en vocal de serveur, lorsque Sunbird expose le contrôle natif.
+- **Declutter** propose trois options sur bureau pour masquer le bouton Cadeau dans le composeur ainsi que Nitro, Boutique et Quêtes dans la liste des messages privés.
+- **SaveThem** garde jusqu’à 32 notes locales par compte depuis le profil natif ou la commande `/midnightcord-contacts`. Ce port sauvegarde la note et l’identifiant Discord du contact.
+- **RealtimeTimestamps** affiche l’heure précise à côté de l’horodatage Discord avec les quatre formats d’origine, dont ceux avec millisecondes.
+- **CustomTimestamps** ajoute dans l’en-tête du message une date au format choisi. Les modes calendrier et relatif sont aussi disponibles.
+- **ShowBadgesInChat** affiche les libellés des badges de profil Discord publics fournis par le cache de Sunbird dans l’en-tête du message.
+- **ShowMeYourName** affiche les noms de l’auteur depuis le menu du message, uniquement sur demande.
+- **MessageColors** affiche sous le message un aperçu de sa première couleur visible en HEX, RGB, RGBA ou HSL.
+- **MarkdownTables** ouvre un tableau aligné depuis le menu du message, avec une option pour consulter le Markdown brut.
+- **ShikiCodeblocks** ouvre les blocs de code complets depuis le menu du message dans le lecteur coloré de Sunbird et copie leur source sur demande.
+- **MessageLinkTooltip** ouvre un aperçu local d’un message cité ou transféré déjà présent dans le cache. Les spoilers restent masqués.
+- **CompactMode** regroupe les boutons de Midnightcord derrière **Ouvrir les actions regroupées** dans Backpack, avec un réglage pour réafficher les boutons séparément.
+- **StealthMode** masque les boutons Midnightcord, Backpack compris. Le raccourci Ctrl+Maj+H ou le réglage **Mode discret Midnightcord** réaffiche les boutons. Les commandes et les modules restent actifs.
+- **ZipPreview** liste les fichiers et leurs tailles dans une archive ZIP choisie avec `/midnightcord-zip`. L’archive reste sur l’appareil.
+- **CopyFileContents** prévisualise un fichier texte local complet sur `/midnightcord-copier-fichier` et permet de copier son contenu sur demande.
+- **VoiceDownload** ouvre le fichier d’un vocal dans le navigateur depuis le menu du message.
+- **RichMagnetLinks** affiche le nom des liens magnet visibles et permet leur copie depuis le menu du message.
+- **ReverseImageSearch** propose une recherche inversée depuis le menu d’une image externe visible. Choisis le moteur avant de lui transmettre l’adresse.
+- **RevealAllSpoilers** affiche les spoilers texte du message sélectionné dans une vue locale accessible depuis son menu.
+- **MoreUserTags** affiche un libellé personnalisé pour les messages envoyés par webhook, avec un réglage pour les annonces suivies.
+- **ShowTimeoutDuration** affiche la fin du timeout fournie avec le message, dans son en-tête ou dans son menu.
+- **DeArrow** compare le titre YouTube original au titre communautaire depuis le menu d’un message. DeArrow reçoit uniquement l’identifiant sélectionné.
+- **SpotifyCrack** conserve l’activité Spotify pendant l’inactivité si l’option est activée. La visibilité configurée dans Discord continue à s’appliquer.
+- **Abbreviation** développe les abréviations à l’envoi, par mot ou pour le message entier. Saisis la liste dans les réglages natifs avec les champs JSON « abbrev » et « phrase ».
+- **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
+
+### OCR hors ligne
+
+Active **LocalOCR** dans les réglages Midnightcord. Lance le compagnon depuis le dépôt pour utiliser les modèles français et anglais déjà fournis par la compilation bureau.
+
+    node --import tsx integrations/sunbird/ocr-companion.mjs
+
+Ouvre la commande locale `/midnightcord-ocr`. Choisis un fichier PNG de 4 Mio et 12 mégapixels maximum, puis saisis le code temporaire du compagnon. Le moteur tourne sur cet appareil et le texte reste dans l’aperçu jusqu’à ce que tu choisisses de le copier. Le compagnon écoute sur `127.0.0.1:43920` et expire au bout de 30 minutes.
+
+## Compilation et tests
+
+Compiler et vérifier depuis la racine du dépôt.
+
+    corepack pnpm buildSunbird
+    corepack pnpm test:sunbird
+
+Le fichier produit est *dist/sunbird/Midnightcord.js*. Il s’importe comme fichier de plugin dans une installation Sunbird compatible et s’active dans ses réglages. La compilation et les tests automatisés fonctionnent sans ouvrir Discord. Les manifestes Sunbird stable et préversion listent Phoenix Windows 2.0.100825. Un essai sur Stable 2.0.101321 sous Windows signale des pannes du composeur, des réglages et des menus GIF. La validation des correctifs sur ce build reste nécessaire. [Manifeste stable](https://assets.sunbird.tools/discord.json) · [Manifeste préversion](https://assets.sunbird.tools/prerelease/discord.json) · [Rapport Windows](https://github.com/sunbird-tools/sunbird/issues/606)
+
+Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
+
+Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. L’autorisation `gateway` donne accès à la lecture du cache local. Le module lit uniquement les propriétés de badge des salons visibles.
+
+Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.
+
+Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
+
+Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
+
+Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages.
+
+Le composant optionnel *dist/sunbird/Midnightcord-QuickMention.wasm* ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. L’action insère la mention dans le brouillon pour que tu puisses l’envoyer quand tu le souhaites.
+
+Le composant optionnel *dist/sunbird/Midnightcord-FavouriteAnything.wasm* affiche l’étoile native de favoris GIF sur les images, les liens d’images et les vidéos, sur Windows et Linux x86-64.
+
+Le composant optionnel *dist/sunbird/Midnightcord-ValidUser.wasm* permet d’ouvrir le profil natif d’une mention Discord encore inconnue au clic, lorsque Sunbird expose cette option sur le client de bureau.
+
+Le composant optionnel *dist/sunbird/Midnightcord-MessageClickActions.wasm* reprend les actions de double-clic classiques. Il ouvre l’éditeur pour tes messages et un brouillon de réponse pour les autres. Le réglage peut demander Ctrl/Cmd ou Maj.
+
+Le composant optionnel *dist/sunbird/Midnightcord-CustomFolderIcons.wasm* personnalise les dossiers de serveurs repliés. Ajoute dans les réglages l’identifiant du dossier et une adresse d’image PNG du CDN Discord, une paire par ligne. Retirer une ligne rétablit l’icône du dossier.
+
+Le composant optionnel *dist/sunbird/Midnightcord-CallTimer.wasm* affiche la durée de ton appel dans le panneau Sunbird. Il propose les formats chronomètre et texte, avec les secondes en option. Le suivi commence quand le module reçoit la connexion de ton compte Discord.
+
+Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. Il affiche les informations disponibles dans le cache du compte actif, dont la date de création, l’identifiant du propriétaire et le niveau de vérification. Il utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
+
+Le composant optionnel *dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm* laisse Discord rejoindre un salon vocal après deux sélections du même salon en 500 ms. L’interface native traite les demandes de la même façon quelle que soit leur méthode de saisie. Ce composant exige la nouvelle interface **hook-voice-join-requests**, absente de v0.8.1. [Révision Sunbird utilisée](https://github.com/sunbird-tools/sunbird/commit/e97acae83b985a7ac5d8018110741623c130ecea)
+
+Pour compiler un composant WASM avec Rust et `wasm-tools`, installe la cible `wasm32-unknown-unknown`, puis compile et convertis son module. Exemple pour QuickMention.
+
+    rustup target add wasm32-unknown-unknown
+    cargo build --manifest-path integrations/sunbird/quick-mention/Cargo.toml --release --target wasm32-unknown-unknown
+    wasm-tools component new integrations/sunbird/quick-mention/target/wasm32-unknown-unknown/release/midnightcord_quick_mention.wasm -o dist/sunbird/Midnightcord-QuickMention.wasm
+    wasm-tools validate --features component-model dist/sunbird/Midnightcord-QuickMention.wasm
+
+## Import de réglages
+
+À partir d’une sauvegarde JSON exportée par Midnightcord, le build peut reprendre l’activation des modules pris en charge ainsi que des options comme les unités, le format des horodatages et des avatars ou le moteur GoogleThat prédéfini.
+
+    corepack pnpm buildSunbird --settings "chemin/vers/sauvegarde.json"
+
+Les valeurs importées servent de valeurs initiales. Sunbird conserve les choix déjà enregistrés dans le plugin. Le fichier compilé contient uniquement les valeurs prises en charge. Garde le build personnalisé dans ton profil et utilise la commande sans *--settings* pour un build de distribution.
+
+La construction peut aussi lire une sauvegarde Cloud existante avec `corepack pnpm buildSunbird --cloud-key-stdin`. Transmets la clé par l’entrée standard depuis un gestionnaire de secrets. Le script vérifie la version et l’intégrité, déchiffre la sauvegarde en mémoire et conserve uniquement les préférences prises en charge.
+
+Le mode `--cloud-key-stdin --cloud-json` utilise le transport JSON sur un serveur Cloud qui le prend en charge. La sauvegarde reste chiffrée, son format et sa révision sont vérifiés, et le déchiffrement s’effectue localement.
+
+Pour mettre à jour une sauvegarde Cloud existante depuis un export JSON, transmets la clé par l’entrée standard comme pour la restauration.
+
+    corepack pnpm buildSunbird --cloud-key-stdin --cloud-json --cloud-json-update-settings "chemin/vers/sauvegarde.json"
+
+La commande applique les préférences présentes et prises en charge. Elle chiffre les modifications localement, conserve les autres données de la sauvegarde et refuse l’écriture si un autre appareil a modifié la révision entre-temps. En cas de conflit, récupère la version récente avant de relancer.
+
+### Restaurer les réglages dans Sunbird
+
+L’option `--restore-json` fournit un fichier contenant les préférences prises en charge. Avec PowerShell, tu peux produire ce fichier depuis un export local.
+
+    corepack pnpm --silent run buildSunbird --settings "sauvegarde.json" --restore-json |
+        Set-Content -Encoding utf8 -LiteralPath ".\midnightcord-sunbird.json"
+
+Pour lire une sauvegarde Cloud, fournis la clé sur l’entrée standard de `corepack pnpm --silent run buildSunbird --cloud-key-stdin --restore-json` depuis ton gestionnaire de secrets, et enregistre la sortie JSON de la même façon. Le fichier contient uniquement les préférences sélectionnées.
+
+Dans le composeur Discord, sélectionne la commande locale `/midnightcord-restaurer` dans la section Sunbird. Choisis le fichier dans le sélecteur et vérifie l’aperçu avant de confirmer l’application à cette installation. Sunbird v0.8.1 permet de restaurer les listes de choix prises en charge. L’application des interrupteurs par import dépend du support des interrupteurs modifiables dans Sunbird. [PR Sunbird pour les interrupteurs](https://github.com/sunbird-tools/sunbird/pull/626)
+
+Les formats de date de **CustomTimestamps** sont repris depuis `formats` dans la sauvegarde. Le build peut les utiliser comme valeurs initiales. L’import en direct et la synchronisation nécessitent un hôte Sunbird qui expose un setter pour les champs texte. Les autres champs de date restent conservés dans la sauvegarde Cloud.
+
+Le bouton **Copier mes réglages** dans Backpack produit un JSON compatible avec `--cloud-json-update-settings`. Enregistre-le dans un fichier pour envoyer ces valeurs dans une sauvegarde Cloud existante via la commande de mise à jour.
+
+### Restaurer le QuickCSS du Cloud
+
+Fournis la clé par l’entrée standard de `corepack pnpm buildSunbird --cloud-key-stdin --cloud-quickcss "quickcss-restaure.css"`. Le compagnon vérifie et déchiffre la feuille QuickCSS existante, jusqu’à 256 Kio, puis l’écrit dans un nouveau fichier local. Une sauvegarde absente ou vide laisse le CSS actif en place. Avec l’API `themes.setQuickCss`, choisis ce fichier avec `/midnightcord-quickcss`, puis confirme pour l’appliquer.
+
+Après la lecture d’une sauvegarde par la synchro Cloud directe, **Voir mes thèmes Cloud** dans Backpack affiche les thèmes de cette sauvegarde déjà installés dans Sunbird. Sélectionne celui que tu veux activer. Sunbird applique un thème de base à la fois, avec le QuickCSS par-dessus.
+
+### Synchroniser automatiquement les réglages Cloud
+
+Dans le composeur, `/midnightcord-cloud-direct` ouvre une session de réception sans compagnon. Sélectionne localement un petit fichier contenant uniquement la clé Cloud de ton gestionnaire de secrets, puis confirme. Tu peux inclure le QuickCSS si Sunbird fournit `themes.setQuickCss`. La clé sert uniquement à ouvrir une session en mémoire. Le fichier reste sur cet appareil.
+
+La réception directe vérifie les nouvelles révisions environ chaque minute. Elle préserve les réglages modifiés sur cet appareil pendant la session. Si tu modifies le QuickCSS, sa réception s’arrête pour cette session. Une révision QuickCSS vide efface uniquement la feuille enregistrée. La session se termine après 30 minutes, après un changement de compte, ou via **Arrêter la synchro Cloud directe** dans Backpack.
+
+### Envoyer et recevoir les réglages directement sous Windows x64
+
+La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque native pour tirer les nonces du chiffrement et protéger la clé si tu choisis de la garder sur ce PC. Depuis Developer PowerShell pour Visual Studio configuré en x64, compile la DLL, rends-la disponible à une adresse HTTPS de publication et construis la variante avec cette adresse.
+
+    .\integrations\sunbird\native-entropy\build.ps1 -OutputDirectory .\dist\sunbird\native
+    corepack pnpm buildSunbird --native-cloud-library-url "https://ton-hebergement.example/Midnightcord-CloudEntropy-x64.dll"
+
+Le bundle fixe la somme SHA-256 de la DLL compilée. Pour cette variante, importe **Midnightcord-CloudBidirectional.js** après avoir retiré le bundle Midnightcord standard de Sunbird, puis accepte l’autorisation native proposée par Sunbird. Dans `/midnightcord-cloud-direct`, sélectionne **Envoyer et recevoir les réglages** ou **Envoyer et recevoir avec QuickCSS** si le SDK prend ce réglage en charge. Après la première lecture, les éléments compatibles modifiés sur cet appareil sont envoyés. Un conflit conserve les deux valeurs. Un envoi déjà reçu par le serveur peut se terminer après l’arrêt de la session.
+
+**Reprendre sur ce PC** est une option à confirmer séparément. Windows protège la clé et la lie au compte Discord et au mode de synchronisation choisi. Sunbird n’enregistre que cette clé protégée et le mode choisi. La variante utilise l’autorisation `discord-read` pour identifier le compte courant dans le cache de Discord. La synchronisation reprend au lancement ou au retour sur ce compte. **Arrêter la synchro Cloud directe** retire la clé enregistrée du compte actif. **Pour cette session** ouvre une session temporaire de 30 minutes.
+
+### Synchroniser avec le compagnon local
+
+Fournis la clé Cloud sur l’entrée standard de `corepack pnpm --silent run buildSunbird --cloud-key-stdin --cloud-loopback` depuis ton gestionnaire de secrets. Garde le compagnon ouvert. Il écoute sur `127.0.0.1:43919` et affiche un code temporaire.
+
+Sélectionne la commande locale `/midnightcord-cloud-demarrer` dans la section Sunbird, saisis le code du compagnon, puis confirme. Le plugin vérifie les réglages environ chaque minute. Il ignore les réglages non modifiables et préserve les changements locaux qu’il détecte pendant la session. Le compagnon déchiffre la sauvegarde en mémoire et transmet seulement les préférences prises en charge au plugin.
+
+Pour recevoir et envoyer, ajoute `--cloud-loopback-write` à la commande du compagnon et confirme le mode bidirectionnel dans Sunbird. La première lecture applique les réglages compatibles de la sauvegarde existante. Ensuite, le compagnon chiffre et envoie uniquement les champs modifiés dans Sunbird. Si le même réglage diverge entre les deux appareils, la synchro conserve les deux valeurs et signale le conflit. Les autres réglages continuent à se synchroniser.
+
+La session dure jusqu’à 30 minutes. Le bouton **Arrêter la synchro Cloud**, un changement de compte ou la fermeture du compagnon arrête les nouveaux échanges. Une écriture que le serveur a déjà reçue peut se terminer. Avec Sunbird v0.8.1, le mode automatique couvre les listes prises en charge, dont les unités, le format et la taille des avatars, le format des horodatages, la portée des abréviations et le moteur GoogleThat prédéfini. Les interrupteurs nécessitent leur prise en charge par le SDK. [PR Sunbird pour les interrupteurs](https://github.com/sunbird-tools/sunbird/pull/626)
+
+## Teams GIF natif
+
+Avec une session Cloud directe déjà active, ouvre Teams GIF dans Backpack et choisis **Associer avec le Cloud**. Tu peux aussi utiliser la commande locale `/midnightcord-teams-cloud`. Choisis le niveau d’accès souhaité. Midnightcord associe le même compte Discord au moyen d’une session Teams GIF autorisée pour vingt minutes.
+
+Si tu as choisi **Reprendre sur ce PC** pour le Cloud, tu peux aussi choisir **Reprendre automatiquement** pour Teams GIF. Le même accès reprend avec le même compte et se renouvelle lorsque sa session expire. **Dissocier Teams GIF** retire le choix automatique. Si aucune session Teams ne s’ouvre, utilise **Oublier l’association automatique**.
+
+Avec l’API Cloud mise à niveau, `corepack pnpm buildSunbird --cloud-key-stdin --teams-discord-id <id> --teams-code` génère un code à usage unique valable cinq minutes. Transmets la clé Cloud de la même façon que pour l’import. Saisis uniquement le code dans la commande locale `/midnightcord-teams`. La session en mémoire dure vingt minutes. La page Teams GIF du Backpack liste les éléments partagés. Elle permet de copier le lien de la page ou, lorsqu’elle est disponible, l’adresse directe du média. Le serveur vérifie l’appartenance à l’équipe à chaque lecture.
+
+Ajoute `--teams-membership` à cette commande de génération pour autoriser aussi la création et l’adhésion. Associe le code dans `/midnightcord-teams`, puis utilise `/midnightcord-team-creer` ou `/midnightcord-team-rejoindre` dans le composeur. Avec `--teams-invitations`, le propriétaire peut aussi créer et révoquer les invitations depuis la page de sa team. La session lie les actions au compte Discord qui a saisi le code.
+
+La rubrique **GIF reçus** liste les collections des autres membres par dernière mise à jour. Elle ouvre chaque collection directement et permet de revenir aux pages déjà parcourues.
+
+Avec `--teams-sharing`, la commande locale `/midnightcord-team-partager` accepte le fichier texte de **SaveFavoriteGIFs** ou l’export JSON de **GifCollections** (1 Mio au maximum). Pour le JSON, sélectionne un dossier, puis choisis la team et confirme le remplacement de ton partage. Seuls les liens et les aperçus publics du dossier choisi sont envoyés. Le bouton **Désactiver mon partage** retire ta collection de la team après confirmation. Chaque mise à jour vérifie la révision actuelle pour préserver les modifications faites sur un autre appareil.
+
+La variante **Midnightcord-TeamsGifNative.js** remplace le bundle standard et utilise `discord-read` pour lire les favoris du compte Discord actif. La variante Cloud bidirectionnelle inclut aussi cette option. Le bouton **Partager automatiquement mes favoris** demande une confirmation dans chaque team avec un accès de partage. Le plugin publie les liens admissibles et vérifie les changements une fois par minute. Avec une association Cloud enregistrée, le partage reprend après le renouvellement de la session Teams GIF si le compte et l’autorisation correspondent toujours.
+
+**Arrêter la publication automatique** conserve le dernier partage. Avec un code temporaire, la publication s’arrête à son expiration. Avec une session Cloud enregistrée sur ce PC et l’association Teams GIF en reprise automatique, tu peux choisir **Partager et reprendre sur ce PC**. La reprise vérifie le compte, la team et la dernière révision publiée. Un changement de compte suspend les mises à jour. La révocation du Cloud ou une modification du partage depuis un autre appareil annule la reprise de la publication.
+
+Avec cette variante, `/midnightcord-dossier-creer` crée un dossier local. **Mes dossiers GIF** dans Teams GIF ou `/midnightcord-dossier-modifier` permet d’y sélectionner des favoris Discord. Dans une team où tu as l’accès de partage, **Partager un dossier GIF** publie la sélection après confirmation. Les favoris retirés de Discord sont ignorés. `/midnightcord-dossier-supprimer` retire le dossier local et laisse le partage existant disponible.
+
+Avec l’API JavaScript `ui.addGifAction` du SDK local, **Ranger dans un dossier GIF** apparaît au clic droit dans le sélecteur. L’action vérifie que le GIF fait partie de tes favoris et demande le dossier à modifier.
+
+**Synchroniser un dossier GIF** suit uniquement le dossier choisi pour cette team. Les changements apportés à sa sélection et les retraits de favoris sont répercutés dans le même partage. `/midnightcord-dossier-renommer` conserve cette association. Supprimer le dossier arrête les mises à jour et conserve la dernière collection publiée.
+
+Le Cloud enregistre ce partage comme une sélection manuelle. Discord classique lit ce mode comme une sélection de GIF.
+
+Cette option exige l’API **favorite-gifs** de Sunbird et son équivalent JavaScript **discord.favoriteGifs()**, ainsi que l’API Cloud mise à niveau. Le binding JavaScript est disponible dans le checkout SDK local. Sunbird v0.8.1 ne fournit pas cette API. [Interface de lecture WIT](https://github.com/sunbird-tools/sunbird/commit/50f181fe527d12de46e8a8d9a70d2dba88e75ac1)
+
+Avec `--teams-management`, la page d’une team permet aussi à un membre de la quitter. Le propriétaire peut retirer un membre ou supprimer la team après confirmation.
+
+## Portage intégral
+
+Les tests simulent l’hôte Sunbird et vérifient les échanges avec un serveur Cloud isolé. Le lancement sur le client Windows cible reste à valider. L’ajout des GIF reçus aux favoris Discord attend une API native d’écriture. Les modules audio, vidéo et ceux qui modifient les vues ou les flux d’Electron ont besoin des capacités équivalentes côté Sunbird. [API des plugins Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/crates/runtime/phoenix.d.ts)
+
+La copie directe du texte d’une pièce jointe reçue demande un accès à son contenu depuis le menu du message. **Unindent** intervient avant l’envoi. Son application aux messages modifiés et au rendu des messages reçus dépend de points d’intégration supplémentaires.

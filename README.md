@@ -16,7 +16,7 @@ Midnightcord injecte son interface et ses plugins dans l’application Discord o
 
 Le projet dérive de Nightcord, Equicord, Vesktop et Vencord.
 
-## Installation recommandée
+## Installation recommandée pour Discord Electron
 
 Téléchargez **Midnightcord-Installer** pour votre système depuis les [releases GitHub](https://github.com/Karmahghosting/midnightcord/releases/latest).
 
@@ -31,6 +31,10 @@ Cochez les installations souhaitées parmi **Stable, PTB, Canary et Development*
 Les archives **Midnightcord-Native** avec leurs scripts en ligne de commande restent disponibles.
 
 Consultez [la documentation native](./docs/NATIVE.md) pour les options, la mise à jour et la restauration, ainsi que [la documentation de confidentialité](./docs/PRIVACY.md).
+
+## Discord Rust
+
+Le port en développement utilise le SDK de Sunbird. Le [guide Discord Rust](./integrations/sunbird/README.md) détaille les modules et les versions compatibles. Compilez le plugin avec `corepack pnpm buildSunbird`. Le bundle est généré dans `dist/sunbird/Midnightcord.js`. Les essais sur Discord Rust Windows 2.0.101321 restent à faire.
 
 ## Construire depuis les sources
 

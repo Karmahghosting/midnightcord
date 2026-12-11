@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+export const maxPortableSettingsBytes = 8_192;
+
+/** @param {string} text */
+export function isWithinPortableSettingsLimit(text) {
+    if (text.length > maxPortableSettingsBytes) return false;
+    let bytes = 0;
+    for (const character of text) {
+        const code = character.codePointAt(0) ?? 0;
+        if (code <= 0x7f) bytes += 1;
+        else if (code <= 0x7ff) bytes += 2;
+        else if (code <= 0xffff) bytes += 3;
+        else bytes += 4;
+        if (bytes > maxPortableSettingsBytes) return false;
+    }
+    return true;
+}
+
+const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
+    NormalizeMessageLinks: "normalizeMessageLinksEnabled",
+    MessageReminders: "messageRemindersEnabled",
+    SecretGuard: "secretGuardEnabled",
+    CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
+    CopyFileContents: "copyFileContentsEnabled",
+    CopyUserMention: "copyUserMentionEnabled",
+    CopyUserURLs: "copyUserUrlsEnabled",
+    ShowID: "showIdEnabled",
+    CopyStickerLinks: "copyStickerLinksEnabled",
+    ViewRaw: "viewRawEnabled",
+    VoiceDownload: "voiceDownloadEnabled",
+    Unindent: "unindentEnabled",
+    TalkInReverse: "talkInReverseEnabled",
+    SendTimestamps: "sendTimestampsEnabled",
+    MessageLatency: "messageLatencyEnabled",
+    ReplyTimestamp: "replyTimestampEnabled",
+    WriteUpperCase: "writeUpperCaseEnabled",
+    ClearURLs: "clearUrlsEnabled",
+    ToneIndicators: "toneIndicatorsEnabled",
+    ViewIcons: "viewIconsEnabled",
+    MoreCommands: "moreCommandsEnabled",
+    MoreUserTags: "moreUserTagsEnabled",
+    FontLoader: "fontLoaderEnabled",
+    TextReplace: "textReplaceEnabled",
+    ThemeLibrary: "themeLibraryEnabled",
+    Signature: "signatureEnabled",
+    PinIcon: "pinIconEnabled",
+    CustomCommands: "customCommandsEnabled",
+    ClientDiagnostics: "clientDiagnosticsEnabled",
+    ImageFilename: "imageFilenameEnabled",
+    UncompressedImages: "uncompressedImagesEnabled",
+    ImageLink: "imageLinkEnabled",
+    BetterGifAltText: "betterGifAltTextEnabled",
+    GoogleThat: "googleThatEnabled",
+    PolishWording: "polishWordingEnabled",
+    LocalOCR: "localOcrEnabled",
+    NoPendingCount: "noPendingCountEnabled",
+    DisableCallIdle: "disableCallIdleEnabled",
+    Declutter: "declutterEnabled",
+    HideChatButtons: "hideChatButtonsEnabled",
+    SaveThem: "saveThemEnabled",
+    RealtimeTimestamps: "realtimeTimestampsEnabled",
+    CustomTimestamps: "customTimestampsEnabled",
+    CommandPalette: "commandPaletteCalculatorEnabled",
+    Ingtoninator: "ingtoninatorEnabled",
+    ShowBadgesInChat: "showBadgesInChatEnabled",
+    ShowMeYourName: "showMeYourNameEnabled",
+    ShowTimeoutDuration: "showTimeoutDurationEnabled",
+    Abbreviation: "abbreviationEnabled",
+    MessageColors: "messageColorsEnabled",
+    MarkdownTables: "markdownTablesEnabled",
+    ShikiCodeblocks: "shikiCodeblocksEnabled",
+    MessageLinkTooltip: "messageLinkTooltipEnabled",
+    ZipPreview: "zipPreviewEnabled",
+    RichMagnetLinks: "richMagnetLinksEnabled",
+    RevealAllSpoilers: "revealAllSpoilersEnabled",
+    ReverseImageSearch: "reverseImageSearchEnabled"
+}));
+
+export const portableChoices = Object.freeze(/** @type {const} */ ({
+    UnitConverter: { myUnits: ["imperial", "metric"] },
+    ViewIcons: { format: ["webp", "png", "jpg"], imgSize: ["128", "256", "512", "1024", "2048", "4096"] },
+    RealtimeTimestamps: { format: ["HH:mm:ss", "HH:mm:ss.SSS", "h:mm:ss A", "h:mm:ss.SSS A"] },
+    ShowTimeoutDuration: { displayStyle: ["ssalggnikool", "tooltip"] },
+    Abbreviation: { matchMode: ["word", "exact"] },
+    GoogleThat: { defaultEngine: [
+        "Google", "Bing", "Yahoo", "DuckDuckGo", "Baidu", "Yandex", "Ecosia", "Ask", "AOL", "LetMeGoogleThatForYou"
+    ] }
+}));
+
+/**
+ * @typedef {{
+ *     plugin: string,
+ *     option: string,
+ *     key: string,
+ *     group?: string,
+ *     legacyOption?: string,
+ *     choices?: readonly string[],
+ *     validateText?: (value: unknown) => boolean,
+ *     nativeBoolean?: { on: string, off: string }
+ * }} PortableSettingField
+ */
+
+/** @param {unknown} value @returns {value is string} */
+export function isPortableTimestampFormat(value) {
+    return typeof value === "string" && value.trim().length > 0 && value.length <= 80
+        && !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF\p{Bidi_Control}]/u.test(value);
+}
+
+/** @param {unknown} value @returns {value is string} */
+export function isPortableToneIndicatorPrefix(value) {
+    return typeof value === "string" && value.length > 0 && value.length <= 16 && !/[\s\p{C}]/u.test(value);
+}
+
+/** @param {unknown} value @returns {value is string} */
+export function isPortableUpperCaseBlockedWords(value) {
+    return typeof value === "string" && value.length <= 128
+        && /^[A-Za-z0-9._-]{1,24}(?:, [A-Za-z0-9._-]{1,24})*(?![\s\S])/.test(value);
+}
+
+/** @type {PortableSettingField[]} */
+export const portableSettingFields = [
+    { plugin: "UnitConverter", option: "enabled", key: "unitConverterEnabled" },
+    { plugin: "UnitConverter", option: "myUnits", key: "unitConverterUnits", choices: portableChoices.UnitConverter.myUnits },
+    ...Object.entries(booleanSettingKeys).map(([plugin, key]) => ({ plugin, option: "enabled", key })),
+    { plugin: "ViewIcons", option: "format", key: "viewIconsFormat", choices: portableChoices.ViewIcons.format },
+    { plugin: "ViewIcons", option: "imgSize", key: "viewIconsImgSize", choices: portableChoices.ViewIcons.imgSize },
+    { plugin: "RealtimeTimestamps", option: "format", key: "realtimeTimestampsFormat", choices: portableChoices.RealtimeTimestamps.format },
+    ...["cozyFormat", "sameDayFormat", "lastDayFormat", "lastWeekFormat", "sameElseFormat"].map(option => ({
+        plugin: "CustomTimestamps", group: "formats", option,
+        key: "customTimestamps" + option[0].toUpperCase() + option.slice(1),
+        validateText: isPortableTimestampFormat
+    })),
+    { plugin: "ShowTimeoutDuration", option: "displayStyle", key: "showTimeoutDurationDisplayStyle", choices: portableChoices.ShowTimeoutDuration.displayStyle },
+    { plugin: "Abbreviation", option: "matchMode", key: "abbreviationMatchMode", choices: portableChoices.Abbreviation.matchMode },
+    { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },
+    { plugin: "Abbreviation", option: "caseSensitive", key: "abbreviationCaseSensitive" },
+    { plugin: "MessageColors", option: "enableShortHexCodes", key: "messageColorsEnableShortHexCodes" },
+    { plugin: "MarkdownTables", option: "hideToggle", key: "markdownTablesHideToggle" },
+    { plugin: "Declutter", option: "removeGiftButton", key: "declutterRemoveGiftButton" },
+    { plugin: "Declutter", option: "removeShopAboveDms", key: "declutterRemoveShopAboveDms", legacyOption: "removeShopAboveDM" },
+    { plugin: "Declutter", option: "removeQuestsAboveDms", key: "declutterRemoveQuestsAboveDms", legacyOption: "removeQuestsAboveDM" },
+    { plugin: "NoPendingCount", option: "hideFriendRequestsCount", key: "noPendingCountFriendRequests" },
+    { plugin: "NoPendingCount", option: "hideMessageRequestsCount", key: "noPendingCountMessageRequests" },
+    { plugin: "MessageLatency", option: "showMillis", key: "messageLatencyShowMillis" },
+    { plugin: "MessageLatency", option: "ignoreSelf", key: "messageLatencyIgnoreSelf" },
+    { plugin: "SendTimestamps", option: "replaceMessageContents", key: "sendTimestampsReplace" },
+    { plugin: "PolishWording", option: "fixApostrophes", key: "polishWordingFixApostrophes" },
+    { plugin: "PolishWording", option: "expandContractions", key: "polishWordingExpandContractions" },
+    { plugin: "PolishWording", option: "fixCapitalization", key: "polishWordingFixCapitalization" },
+    { plugin: "PolishWording", option: "fixPunctuation", key: "polishWordingFixPunctuation" },
+    { plugin: "ToneIndicators", option: "prefix", key: "toneIndicatorsPrefix", validateText: isPortableToneIndicatorPrefix },
+    { plugin: "WriteUpperCase", option: "blockedWords", key: "writeUpperCaseBlockedWords", validateText: isPortableUpperCaseBlockedWords },
+    { plugin: "HideChatButtons", option: "open", key: "hideChatButtonsOpen", legacyOption: "Open" },
+    { plugin: "HideChatButtons", option: "color", key: "hideChatButtonsColor", legacyOption: "Color" },
+    { plugin: "MidnightcordHelper", option: "noBulletPoints", key: "midnightcordHelperNoBulletPoints" },
+    { plugin: "Ingtoninator", option: "showIcon", key: "ingtoninatorShowIcon" },
+    { plugin: "Ingtoninator", option: "isEnabled", key: "ingtoninatorMode", nativeBoolean: { on: "active", off: "paused" } },
+    { plugin: "MoreUserTags", option: "showWebhookTagFully", key: "moreUserTagsShowWebhookTagFully" },
+    { plugin: "MessageLinkTooltip", option: "onReply", key: "messageLinkTooltipOnReply" },
+    { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" }
+];
+
+/**
+ * @param {PortableSettingField} field
+ * @param {unknown} value
+ * @returns {value is boolean | string}
+ */
+export function isPortableSettingValue(field, value) {
+    if (field.validateText) return typeof value === "string" && field.validateText(value);
+    return field.choices ? typeof value === "string" && field.choices.includes(value) : typeof value === "boolean";
+}
+
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** @param {unknown} settings @param {PortableSettingField} field */
+export function readPortableSetting(settings, field) {
+    if (!isRecord(settings)) return;
+    if (field.group && !Object.hasOwn(settings, field.group)) return;
+    const source = field.group ? settings[field.group] : settings;
+    if (!isRecord(source)) return;
+    if (Object.hasOwn(source, field.option)) return source[field.option];
+    if (field.legacyOption && Object.hasOwn(source, field.legacyOption)) return source[field.legacyOption];
+}
+
+/** @param {Record<string, unknown>} settings @param {PortableSettingField} field @param {boolean | string} value */
+export function writePortableSetting(settings, field, value) {
+    if (!field.group) {
+        settings[field.option] = value;
+        return;
+    }
+    const group = Object.hasOwn(settings, field.group) ? settings[field.group] : undefined;
+    if (isRecord(group)) {
+        group[field.option] = value;
+    } else {
+        settings[field.group] = { [field.option]: value };
+    }
+}

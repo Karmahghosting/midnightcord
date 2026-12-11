@@ -1,0 +1,1119 @@
+/*
+ * Midnightcord, a Discord client mod
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { build } from "esbuild";
+
+const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL("../gif-teams.mts", import.meta.url))], bundle: true, write: false, format: "esm", platform: "neutral"
+});
+const { registerGifTeams } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString("base64")}`);
+
+const base = "https://api.midnightcord.fr/v1/cloud/gif-teams";
+const code = `mct-link.${"A".repeat(22)}`;
+const token = `mct1.${"B".repeat(43)}`;
+const teamId = "C".repeat(22);
+const memberId = "D".repeat(24);
+const account = "123456789012345678";
+const membershipCode = "mct-team." + "M".repeat(22);
+const membershipToken = "mct2." + "N".repeat(43);
+const ownerCode = "mct-host." + "O".repeat(22);
+const ownerToken = "mct3." + "P".repeat(43);
+const sharingCode = "mct-gifs." + "F".repeat(22);
+const sharingToken = "mct4." + "G".repeat(43);
+const managementCode = "mct-mgmt." + "H".repeat(22);
+const managementToken = "mct5." + "I".repeat(43);
+const inviteCode = "mgt1." + teamId + "." + "S".repeat(43);
+const updatedAt = "2026-12-11T12:00:00.000Z";
+const name = "Les amis";
+const displayName = "Léon";
+const summary = { id: teamId, name, role: "owner", mode: "manual", memberCount: 1, gifCount: 2, sharingRevision: 0, updatedAt };
+const list = { viewerId: memberId, teams: [summary], limits: { maxTeams: 10, maxGifs: 1000, maxMembers: 25 } };
+const member = { id: memberId, displayName, mode: "manual", role: "owner", gifCount: 2, updatedAt };
+const gifUrl = "https://tenor.com/view/exemple-123";
+const gif = { id: "E".repeat(43), url: gifUrl, src: "https://media.tenor.com/exemple.gif", title: "Exemple", displayName, memberId, format: 1, width: 120, height: 100 };
+
+function response(data, status = 200) {
+    return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
+}
+
+function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, enableNativeGifSharing } = {}) {
+    const calls = [];
+    const pages = [];
+    const replies = [];
+    const copied = [];
+    const toasts = [];
+    const commands = new Map();
+    const accountListeners = [];
+    const cleanup = [];
+
+    const module = registerGifTeams({
+        sleep,
+        discord,
+        storage,
+        onAccountSwitch(listener) { accountListeners.push(listener); },
+        onUnload(listener) { cleanup.push(listener); },
+        commands: { register(registered) { commands.set(registered.name, registered); } },
+        ui: {
+            showSheet,
+            choose,
+            openPage(spec) {
+                const page = { spec, open: true };
+                pages.push(page);
+                return { close() { page.open = false; } };
+            },
+            copy(url) { copied.push(url); },
+            toast(text) { toasts.push(text); }
+        },
+        async fetch(url, init) {
+            calls.push({ url, init });
+            const fakeResponse = override?.(url, init);
+            if (fakeResponse !== undefined) return fakeResponse;
+            if (url === `${base}/native-session/redeem`) return response({ token, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (url === base) return response(list);
+            if (url === `${base}/${teamId}`) return response({ ...summary, ownerId: memberId, members: [member] });
+            if (url.startsWith(`${base}/${teamId}/gifs?offset=0`)) return response({ items: [gif], total: 2, offset: 0, nextOffset: 1 });
+            if (url.startsWith(`${base}/${teamId}/gifs?offset=1`)) return response({ items: [gif], total: 2, offset: 1, nextOffset: null });
+            assert.fail(`unexpected path ${url}`);
+        }
+    }, cloudAccess, enableNativeGifSharing);
+
+    async function flush() { await new Promise(resolve => setImmediate(resolve)); }
+    async function open() { module.buttons[0].onPress(); await flush(); }
+    function button(label) {
+        const found = pages.at(-1)?.spec.sections.flatMap(section => section.buttons ?? []).find(item => item.label === label);
+        assert.ok(found, `missing button ${label}`);
+        return found;
+    }
+    async function press(label) { button(label).onPress(); await flush(); }
+    function run(command, options, currentUserId = account) {
+        return commands.get(command).execute("ignored raw args", { currentUserId, options, reply(text) { replies.push(text); return "local"; } });
+    }
+    const execute = (value = code) => run("midnightcord-teams", { code: value });
+    const switchAccount = userId => accountListeners.forEach(listener => listener(userId));
+    const unload = () => cleanup.splice(0).forEach(listener => listener());
+    return { calls, pages, replies, copied, toasts, command: commands.get("midnightcord-teams"), open, button, press, execute, run, flush, switchAccount, unload };
+}
+
+function temporaryCloud(getAuthorization) {
+    return {
+        get(id) {
+            const authorization = getAuthorization(id);
+            return authorization && { authorization, persistent: false, signConsent: () => null };
+        },
+        onSession() { return () => {}; }
+    };
+}
+
+test("Cloud pairing asks for scope and sends the derived identity only to the matching grant route", async () => {
+    const staged = Promise.withResolvers();
+    const derived = "mc1." + "A".repeat(43);
+    const f = fixture((url, init) => {
+        if (url === base + "/native-session?scope=sharing") {
+            assert.deepEqual(init.headers, { Accept: "application/json", Authorization: "Bearer " + derived, "X-Midnightcord-Client": "gif-teams-v1" });
+            assert.equal(init.body, undefined);
+            return response({ code: sharingCode, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        }
+        if (url === base + "/native-session/redeem") {
+            assert.equal(init.headers.Authorization, undefined);
+            assert.deepEqual(JSON.parse(init.body), { code: sharingCode });
+            return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        }
+        assert.equal(url, base);
+        assert.equal(init.headers.Authorization, "Bearer " + sharingToken);
+    }, () => staged.promise, undefined, undefined, temporaryCloud(accountId => accountId === account ? () => derived : undefined));
+
+    await f.run("midnightcord-teams-cloud", {}, "223456789012345678");
+    assert.deepEqual(f.calls, []);
+    const pending = f.run("midnightcord-teams-cloud", {});
+    assert.deepEqual(f.calls, []);
+    staged.resolve(3);
+    await pending;
+    await f.flush();
+    assert.deepEqual(f.calls.map(({ url }) => url), [base + "/native-session?scope=sharing", base + "/native-session/redeem", base]);
+    assert.match(f.replies.at(-1), /Teams GIF associé/);
+    assert.ok(f.pages.at(-1).open);
+    assert.ok(f.replies.every(value => !value.includes(derived) && !value.includes(sharingCode) && !value.includes(sharingToken)));
+});
+
+test("cancellation, revoked Cloud access, and mismatched grant scopes never redeem the returned code", async () => {
+    for (const outcome of ["cancel", "switch", "stopped", "wrong-scope"]) {
+        const received = Promise.withResolvers();
+        let authorized = true;
+        const f = fixture((url, init) => {
+            assert.equal(url, base + "/native-session");
+            assert.equal(init.method, "POST");
+            return received.promise;
+        }, async () => outcome === "cancel" ? -1 : 0, undefined, undefined,
+        temporaryCloud(() => () => authorized ? "mc1." + "A".repeat(43) : null));
+        const pairing = f.run("midnightcord-teams-cloud", {});
+        await f.flush();
+        if (outcome === "switch") f.switchAccount("223456789012345678");
+        if (outcome === "stopped") authorized = false;
+        received.resolve(response({
+            code: outcome === "wrong-scope" ? sharingCode : code,
+            expiresAt: new Date(Date.now() + 60_000).toISOString()
+        }));
+        await pairing;
+        assert.equal(f.calls.length, outcome === "cancel" ? 0 : 1);
+        assert.equal(f.pages.length, 0);
+    }
+});
+
+test("remembered Teams GIF resumes after reload and renews only its consented Cloud scope", async t => {
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    const values = new Map();
+    const key = "gifTeamsCloudConsent.v1." + account;
+    const proof = "A".repeat(43);
+    const identity = "mc1." + "B".repeat(42) + "A";
+    const storage = {
+        get: name => values.get(name),
+        set: (name, value) => values.set(name, value),
+        delete: name => values.delete(name)
+    };
+    const listeners = new Set();
+    let cloudActive = true;
+    const cloud = {
+        get: id => id === account && cloudActive ? {
+            persistent: true,
+            authorization: () => cloudActive ? identity : null,
+            signConsent: scope => cloudActive && scope === "sharing" ? proof : null
+        } : undefined,
+        onSession(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        }
+    };
+    function pairResponse(url, init) {
+        if (url === base + "/native-session?scope=sharing") {
+            assert.equal(init.headers.Authorization, "Bearer " + identity);
+            return response({ code: sharingCode, expiresAt: new Date(clock + 60_000).toISOString() });
+        }
+        if (url === base + "/native-session/redeem") {
+            assert.equal(init.headers.Authorization, undefined);
+            return response({ token: sharingToken, expiresAt: new Date(clock + 60_000).toISOString() });
+        }
+        assert.equal(url, base);
+    }
+
+    const first = fixture(pairResponse, async sheet => sheet.options.includes("Reprendre automatiquement") ? 1 : 3,
+        undefined, undefined, cloud, storage);
+    await first.run("midnightcord-teams-cloud", {});
+    await first.flush();
+    assert.deepEqual(values.get(key), { scope: "sharing", proof });
+    assert.doesNotMatch(JSON.stringify([...values]), /mc1\.|mct-/);
+    first.unload();
+    assert.equal(listeners.size, 0);
+
+    const wake = [];
+    const restarted = fixture(pairResponse, async () => assert.fail("A saved scope should not ask again."),
+        () => new Promise(resolve => wake.push(resolve)), undefined, cloud, storage);
+    for (const listener of listeners) listener(account);
+    await restarted.flush();
+    assert.deepEqual(restarted.calls.map(({ url }) => url), [base + "/native-session?scope=sharing", base + "/native-session/redeem"]);
+    await restarted.open();
+    assert.ok(restarted.pages.at(-1).open);
+    clock += 60_001;
+    wake.shift()();
+    await restarted.flush();
+    assert.deepEqual(restarted.calls.filter(({ url }) => url.includes("?scope=")).map(({ url }) => url), [
+        base + "/native-session?scope=sharing", base + "/native-session?scope=sharing"
+    ]);
+    assert.equal(restarted.pages.at(-1).open, false);
+    await restarted.open();
+    await restarted.press("Dissocier Teams GIF");
+    assert.equal(values.has(key), false);
+    restarted.unload();
+
+    values.set(key, { scope: "management", proof });
+    const changed = fixture(pairResponse, undefined, undefined, undefined, cloud, storage);
+    for (const listener of listeners) listener(account);
+    await changed.flush();
+    assert.deepEqual(changed.calls, []);
+    cloudActive = false;
+    changed.unload();
+});
+
+test("the legacy pairing authorizes reading only and makes no membership request", async () => {
+    const f = fixture();
+    await f.execute();
+    assert.equal(await f.run("midnightcord-team-creer", { nom: "Team", pseudo: "Moi" }), undefined);
+    assert.match(f.replies.at(-1), /un code Teams GIF autorisant/);
+    assert.equal(f.calls.length, 1);
+});
+
+test("only a scoped, current-account command creates or joins a team, using one request", async () => {
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: membershipToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (init.method === "POST") return response({ ...summary, ownerId: memberId, members: [member] }, url === base ? 201 : 200);
+    });
+    await f.execute(membershipCode);
+    await f.run("midnightcord-team-creer", { nom: "Les amis", pseudo: "Moi" }, "223456789012345678");
+    assert.equal(f.calls.length, 1);
+    await f.run("midnightcord-team-creer", { nom: " Les amis ", pseudo: "Moi" });
+    assert.match(f.replies.at(-1), /Team créée/);
+    assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { name: "Les amis", displayName: "Moi" });
+    assert.equal(f.calls.at(-1).init.headers.Authorization, "Bearer " + membershipToken);
+
+    await f.run("midnightcord-team-rejoindre", { invitation: "invalide", pseudo: "Moi" });
+    assert.equal(f.calls.length, 2);
+    await f.run("midnightcord-team-rejoindre", { invitation: "mgt1." + teamId + "." + "S".repeat(43), pseudo: "Moi" });
+    assert.match(f.replies.at(-1), /Team rejointe/);
+    assert.equal(f.calls.at(-1).url, base + "/join");
+    assert.equal(f.calls.length, 3);
+});
+
+test("a lost create response does not trigger a retry or disclose the pairing credential", async () => {
+    const f = fixture(url => {
+        if (url.endsWith("/redeem")) return response({ token: membershipToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base) throw Error(membershipToken);
+    });
+    await f.execute(membershipCode);
+    await f.run("midnightcord-team-creer", { nom: "Team", pseudo: "Moi" });
+    assert.equal(f.calls.length, 2);
+    assert.match(f.replies.at(-1), /Vérifiez la liste de vos teams/);
+    assert.ok(!f.replies.at(-1).includes(membershipToken));
+});
+
+test("viewers see received collections without their own shares and can return to actual preceding offsets", async () => {
+    const newest = { ...member, id: "J".repeat(24), role: "member", displayName: "Jo", gifCount: 4, updatedAt: "2026-12-11T15:00:00.000Z" };
+    const other = { ...newest, id: "K".repeat(24), displayName: "Clem", updatedAt: "2026-12-11T14:00:00.000Z" };
+    const f = fixture(url => {
+        if (url === base + "/" + teamId) return response({ ...summary, memberCount: 3, ownerId: memberId, members: [member, other, newest] });
+        if (!url.includes("/gifs?")) return;
+        const offset = Number(new URL(url).searchParams.get("offset"));
+        const count = offset === 0 ? 2 : 1;
+        return response({
+            items: Array.from({ length: count }, () => ({ ...gif, memberId: newest.id })),
+            total: 4, offset, nextOffset: offset + count < 4 ? offset + count : null
+        });
+    });
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("GIF reçus");
+    const rows = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []);
+    assert.deepEqual(rows.map(row => row.label), ["Revenir à la team", "Jo · 4", "Clem · 4"]);
+    assert.equal(f.calls.length, 3);
+    await f.press("Jo · 4");
+    await f.press("Page suivante");
+    await f.press("Page suivante");
+    await f.press("Page précédente");
+    const pages = f.calls.slice(-4).map(({ url }) => new URL(url).searchParams);
+    assert.deepEqual(pages.map(page => page.get("offset")), ["0", "2", "3", "2"]);
+    assert.ok(pages.every(page => page.get("member") === newest.id));
+});
+
+test("a confirmed invitation is generated once, copied only on request, and can be revoked", async () => {
+    const decisions = [1, 0, 0, 0];
+    const sheets = [];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: ownerToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url.endsWith("/invites")) {
+            if (init.method === "DELETE") return { status: 204, ok: true, text() { assert.fail("No JSON body for 204"); } };
+            return response({ code: inviteCode, expiresAt: new Date(Date.now() + 60_000).toISOString() }, 201);
+        }
+    }, async sheet => { sheets.push(sheet); return decisions.shift(); });
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    assert.equal(f.calls.length, 3);
+    assert.deepEqual(f.copied, []);
+    await f.press("Créer une invitation");
+    assert.deepEqual(f.copied, [inviteCode]);
+    assert.equal(sheets[2].monospace, true);
+    await f.press("Révoquer l’invitation");
+    assert.deepEqual(f.calls.filter(call => call.url.endsWith("/invites")).map(call => call.init.method), ["POST", "DELETE"]);
+    assert.equal(f.toasts.at(-1), "Invitation révoquée.");
+    assert.ok(f.replies.every(reply => !reply.includes(inviteCode)));
+});
+
+test("an account switch discards an invitation created after confirmation", async () => {
+    let finish;
+    const f = fixture(url => {
+        if (url.endsWith("/redeem")) return response({ token: ownerToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url.endsWith("/invites")) return new Promise(resolve => { finish = resolve; });
+    }, async () => 0);
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    f.switchAccount("234567890123456789");
+    finish(response({ code: inviteCode, expiresAt: new Date(Date.now() + 60_000).toISOString() }, 201));
+    await f.flush();
+    assert.deepEqual(f.copied, []);
+    assert.ok(f.pages.every(page => !page.open));
+});
+
+test("publishes only the chosen file's validated URLs after confirming a team and its revision", async () => {
+    const confirmations = [1, 0];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.equal(init.method, "PUT");
+            const body = JSON.parse(init.body);
+            assert.equal(body.mode, "manual");
+            assert.equal(body.revision, 0);
+            assert.equal(body.displayName, displayName);
+            assert.deepEqual(body.gifs.map(item => item.url), ["https://tenor.com/view/exemple-123", "https://media.tenor.com/exemple.gif"]);
+            return response({ mode: "manual", gifs: body.gifs, revision: 1 });
+        }
+    }, async sheet => {
+        assert.match(sheet.text, /remplacera votre collection partagée actuelle/);
+        return confirmations.shift();
+    }, undefined, async sheet => {
+        assert.deepEqual(sheet.options, ["1. " + name]);
+        return 0;
+    });
+    const file = lines => ({ fichier: { data: Buffer.from(lines) } });
+    await f.execute(sharingCode);
+    await f.run("midnightcord-team-partager", file("https://media.tenor.com/exemple.gif\nhttp://other.example/x"));
+    assert.equal(f.calls.length, 1);
+    assert.match(f.replies.at(-1), /un par ligne/);
+    const links = "\uFEFFhttps://tenor.com/view/exemple-123#first\r\nhttps://media.tenor.com/exemple.gif\r\nhttps://tenor.com/view/exemple-123";
+    await f.run("midnightcord-team-partager", file(links));
+    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 0);
+    await f.run("midnightcord-team-partager", file(links));
+    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+    assert.match(f.replies.at(-1), /2 GIF publié/);
+});
+
+test("the native favorites control is opt-in and only publishes to the confirmed team", async () => {
+    let reads = 0;
+    const writes = [];
+    const wakes = [];
+    const decisions = [1, 0];
+    const reader = {
+        async me() { return { id: account }; },
+        async favoriteGifs() {
+            reads++;
+            return [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height }];
+        }
+    };
+    const override = (url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.equal(url, `${base}/${teamId}/sharing`);
+            assert.equal(init.method, "PUT");
+            assert.equal(init.headers.Authorization, "Bearer " + sharingToken);
+            const body = JSON.parse(init.body);
+            writes.push(body);
+            return response({ mode: "auto", gifs: body.gifs, revision: body.revision + 1 });
+        }
+    };
+    const confirm = async sheet => {
+        assert.equal(sheet.title, name);
+        assert.equal(sheet.options[0], "Partager automatiquement");
+        return decisions.shift();
+    };
+    const sleep = delay => new Promise(resolve => wakes.push({ delay, resolve }));
+    const getLabels = f => f.pages.at(-1).spec.sections.flatMap(section => (section.buttons ?? []).map(({ label }) => label));
+    const start = "Partager automatiquement mes favoris";
+    const stop = "Arrêter la publication automatique";
+
+    for (const options of [{ discord: reader }, { enableNativeGifSharing: true }]) {
+        const f = fixture(override, confirm, sleep, undefined, undefined, undefined, options);
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        assert.ok(!getLabels(f).includes(start));
+        f.unload();
+    }
+
+    const f = fixture(override, confirm, sleep, undefined, undefined, undefined, { discord: reader, enableNativeGifSharing: true });
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    assert.equal(reads, 0);
+    await f.press(start);
+    assert.equal(reads, 0);
+    await f.press(start);
+    assert.equal(reads, 1);
+    assert.deepEqual(writes, [{
+        mode: "auto", revision: 0, displayName,
+        gifs: [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: 1 }]
+    }]);
+    await f.press(stop);
+    wakes.filter(({ delay }) => delay === 60_000).forEach(({ resolve }) => resolve());
+    await f.flush();
+    assert.equal(reads, 1);
+    assert.equal(writes.length, 1);
+    assert.ok(getLabels(f).includes(start));
+    f.unload();
+});
+
+test("native favorites pause during grant renewal and resume under the same signed Cloud association", async t => {
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    const lifetime = 120_000;
+    const renewal = Promise.withResolvers();
+    const wakes = [];
+    const values = new Map();
+    const proof = "A".repeat(43);
+    const identity = "mc1." + "J".repeat(42) + "A";
+    const renewedToken = "mct4." + "K".repeat(43);
+    const extra = { url: "https://gif.fxtwitter.com/tweet_video/new.webp", src: "", width: 120, height: 100 };
+    const bearer = () => cloudActive ? identity : null;
+    let cloudActive = true;
+    let issues = 0;
+    let redeems = 0;
+    let reads = 0;
+    let rows = [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height }];
+    const writes = [];
+    const storage = {
+        get: key => values.get(key),
+        set: (key, value) => values.set(key, value),
+        delete: key => values.delete(key)
+    };
+    const cloud = {
+        get: id => id === account && cloudActive ? {
+            authorization: bearer, persistent: true,
+            signConsent: scope => cloudActive && scope === "sharing" ? proof : null
+        } : undefined,
+        onSession() { return () => {}; }
+    };
+    const issue = () => response({ code: sharingCode, expiresAt: new Date(clock + lifetime).toISOString() });
+    const f = fixture((url, init) => {
+        if (url.endsWith("/native-session?scope=sharing")) {
+            assert.equal(init.headers.Authorization, "Bearer " + identity);
+            return ++issues === 1 ? issue() : renewal.promise;
+        }
+        if (url.endsWith("/redeem")) {
+            return response({ token: ++redeems === 1 ? sharingToken : renewedToken, expiresAt: new Date(clock + lifetime).toISOString() });
+        }
+        if (url.endsWith("/sharing")) {
+            const body = JSON.parse(init.body);
+            writes.push({ body, authorization: init.headers.Authorization });
+            return response({ mode: "auto", revision: body.revision + 1, gifs: body.gifs });
+        }
+    }, async sheet => {
+        if (sheet.options[0] === "Partager automatiquement") return 0;
+        if (sheet.options.includes("Reprendre automatiquement")) return 1;
+        return 3;
+    }, delay => new Promise(resolve => wakes.push({ delay, resolve })), undefined, cloud, storage, {
+        enableNativeGifSharing: true, discord: {
+            async me() { return { id: account }; },
+            async favoriteGifs() { reads++; return rows; }
+        }
+    });
+    async function wake(delay) {
+        const index = wakes.findIndex(item => item.delay === delay);
+        assert.ok(index >= 0, "missing wake for " + delay);
+        wakes.splice(index, 1)[0].resolve();
+        await f.flush();
+    }
+
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    await f.press(name);
+    await f.press("Partager automatiquement mes favoris");
+    assert.equal(reads, 1);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].authorization, "Bearer " + sharingToken);
+
+    rows = [extra, ...rows];
+    clock += lifetime + 1;
+    await wake(60_000);
+    assert.equal(issues, 2);
+    await wake(lifetime);
+    assert.equal(reads, 1);
+    assert.equal(writes.length, 1);
+    assert.equal(f.pages.at(-1).open, false);
+    await f.open();
+
+    renewal.resolve(issue());
+    await f.flush();
+    assert.equal(redeems, 2);
+    f.button(name);
+    await wake(60_000);
+    assert.equal(reads, 2);
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].authorization, "Bearer " + renewedToken);
+    assert.equal(writes[1].body.revision, 1);
+    assert.deepEqual(writes[1].body.gifs.map(item => item.url), [extra.url, gif.url]);
+
+    cloudActive = false;
+    rows = [];
+    await wake(60_000);
+    assert.equal(reads, 2);
+    assert.equal(writes.length, 2);
+    f.unload();
+});
+
+test("a folder made from the native favorites only shares the confirmed subset", async () => {
+    const folderName = "GIF préférés";
+    const storage = new Map();
+    const confirmations = [1, 0];
+    const writes = [];
+    const excluded = "https://gif.fxtwitter.com/tweet_video/excluded.webp";
+    const savedGif = { url: gif.url, src: gif.src, width: gif.width, height: gif.height };
+    const choices = [
+        folderName,
+        "exemple-123",
+        "Enregistrer",
+        folderName,
+        folderName
+    ];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.equal(url, `${base}/${teamId}/sharing`);
+            assert.equal(init.method, "PUT");
+            const body = JSON.parse(init.body);
+            writes.push(body);
+            return response({ mode: "manual", gifs: body.gifs, revision: body.revision + 1 });
+        }
+    }, async sheet => {
+        assert.match(sheet.text, /sélection du dossier « GIF préférés » \(1 GIF\)/);
+        assert.doesNotMatch(sheet.text, /excluded/);
+        return confirmations.shift();
+    }, undefined, async sheet => {
+        const selected = choices.shift();
+        const index = sheet.options.findIndex(value => value.includes(selected));
+        assert.ok(index >= 0, "missing folder choice " + selected);
+        return index;
+    }, undefined, storage, {
+        enableNativeGifSharing: true,
+        discord: {
+            async me() { return { id: account }; },
+            async favoriteGifs() { return [savedGif, { url: excluded, src: excluded, width: 100, height: 100 }]; }
+        }
+    });
+
+    await f.run("midnightcord-dossier-creer", { nom: folderName });
+    await f.run("midnightcord-dossier-modifier", {});
+    assert.match(f.replies.at(-1), /Dossier enregistré/);
+    assert.deepEqual(f.calls, []);
+    assert.doesNotMatch(JSON.stringify([...storage.entries()]), /https:/);
+
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Partager un dossier GIF");
+    assert.deepEqual(writes, []);
+    await f.press("Partager un dossier GIF");
+    assert.deepEqual(writes, [{ mode: "manual", revision: 0, displayName, gifs: [{ ...savedGif, format: 1 }] }]);
+    assert.equal(choices.length, 0);
+    f.unload();
+});
+
+test("the selected live folder updates only its team and stops when the folder is deleted", async () => {
+    const folderName = "GIF du soir";
+    const kept = { url: gif.url, src: gif.src, width: gif.width, height: gif.height };
+    const extra = { url: "https://gif.fxtwitter.com/tweet_video/new-gif.webp", src: "", width: 100, height: 100 };
+    const outsider = { url: "https://i.imgur.com/not-shared.gif", src: "", width: 100, height: 100 };
+    const choices = [
+        folderName, "exemple-123", "Enregistrer",
+        folderName,
+        folderName, "new-gif", "exemple-123", "Enregistrer"
+    ];
+    const wakes = [];
+    const writes = [];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.equal(url, `${base}/${teamId}/sharing`);
+            assert.equal(init.method, "PUT");
+            const body = JSON.parse(init.body);
+            assert.equal(body.mode, "manual");
+            assert.equal(body.revision, writes.length);
+            writes.push(body);
+            return response({ mode: "manual", gifs: body.gifs, revision: body.revision + 1 });
+        }
+    }, async sheet => {
+        if (sheet.options[0] !== "Supprimer le dossier") {
+            assert.equal(sheet.title, name);
+            assert.match(sheet.text, /dossier « GIF du soir »/);
+        }
+        return 0;
+    }, delay => new Promise(resolve => wakes.push({ delay, resolve })), async sheet => {
+        const selected = choices.shift();
+        const index = sheet.options.findIndex(value => value.includes(selected));
+        assert.ok(index >= 0, "missing folder choice " + selected);
+        return index;
+    }, undefined, new Map(), {
+        enableNativeGifSharing: true,
+        discord: {
+            async me() { return { id: account }; },
+            async favoriteGifs() { return [kept, extra, outsider]; }
+        }
+    });
+    async function poll() {
+        const index = wakes.findIndex(wake => wake.delay === 60_000);
+        assert.ok(index >= 0);
+        wakes.splice(index, 1)[0].resolve();
+        await f.flush();
+    }
+
+    await f.run("midnightcord-dossier-creer", { nom: folderName });
+    await f.run("midnightcord-dossier-modifier", {});
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Synchroniser un dossier GIF");
+    assert.deepEqual(writes.map(item => item.gifs.map(row => row.url)), [[kept.url]]);
+
+    await f.run("midnightcord-dossier-modifier", {});
+    await poll();
+    assert.deepEqual(writes.map(item => item.gifs.map(row => row.url)), [[kept.url], [extra.url]]);
+    await f.run("midnightcord-dossier-supprimer", { nom: folderName });
+    await poll();
+    assert.equal(writes.length, 2);
+    assert.match(f.toasts.at(-1), /dossier/i);
+    await f.open();
+    await f.press(name);
+    f.button("Synchroniser un dossier GIF");
+    assert.equal(choices.length, 0);
+    f.unload();
+});
+
+test("saved publication resumes silently and respects a later edit or Cloud revocation", async t => {
+    for (const outcome of ["revoke", "stop button", "remote change", "renamed folder"]) {
+        await t.test(outcome, async () => {
+            const isFolder = outcome === "renamed folder";
+            const folderName = "GIF du bureau";
+            const choices = [];
+            const values = new Map();
+            const sessions = new Set();
+            const revocations = new Set();
+            const identity = "mc1." + "J".repeat(42) + "A";
+            const storage = {
+                get: key => values.get(key),
+                set: (key, value) => values.set(key, value),
+                delete: key => values.delete(key)
+            };
+            const cloud = {
+                get: id => id === account ? {
+                    accountId: id, authorization: () => identity, persistent: true,
+                    signConsent: scope => scope === "sharing" ? "A".repeat(43) : null,
+                    signPublication: record => createHash("sha256").update(JSON.stringify([
+                        id, record.teamId, record.folderId, record.scope, record.revision, record.digest
+                    ])).digest("base64url")
+                } : undefined,
+                onSession(listener) { sessions.add(listener); return () => sessions.delete(listener); },
+                onPublicationRevoked(listener) { revocations.add(listener); return () => revocations.delete(listener); }
+            };
+            const original = { url: gif.url, src: gif.src, width: gif.width, height: gif.height };
+            const added = { url: "https://i.imgur.com/new-favorite.gif", src: "", width: 100, height: 100 };
+            let rows = [original];
+            let published = { mode: "manual", revision: 0, gifs: [] };
+            const writes = [];
+            const transport = (url, init) => {
+                if (url.endsWith("/native-session?scope=sharing")) {
+                    return response({ code: sharingCode, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+                }
+                if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+                const current = { ...summary, mode: published.mode, sharingRevision: published.revision, gifCount: published.gifs.length };
+                if (url === base) return response({ ...list, teams: [current] });
+                if (url.endsWith("/sharing")) {
+                    const body = JSON.parse(init.body);
+                    assert.equal(body.mode, isFolder ? "manual" : "auto");
+                    assert.equal(body.revision, published.revision);
+                    writes.push(body);
+                    published = { mode: body.mode, revision: body.revision + 1, gifs: body.gifs };
+                    return response(published);
+                }
+                if (url === `${base}/${teamId}`) return response({ ...current, ownerId: memberId,
+                    members: [{ ...member, mode: published.mode, gifCount: published.gifs.length }]
+                });
+            };
+            function clientWithClock(showSheet) {
+                const wakes = [];
+                const f = fixture(transport, showSheet, delay => new Promise(resolve => wakes.push({ delay, resolve })),
+                    async sheet => {
+                        const selected = choices.shift();
+                        const index = sheet.options.findIndex(value => value.includes(selected));
+                        assert.ok(index >= 0, "missing folder choice " + selected);
+                        return index;
+                    }, cloud, storage, {
+                        enableNativeGifSharing: true, discord: {
+                            async me() { return { id: account }; },
+                            async favoriteGifs() { return rows; }
+                        }
+                    });
+                return {
+                    ...f,
+                    countPolls: () => wakes.filter(wake => wake.delay === 60_000).length,
+                    async poll() {
+                        const index = wakes.findIndex(wake => wake.delay === 60_000);
+                        assert.ok(index >= 0);
+                        wakes.splice(index, 1)[0].resolve();
+                        await f.flush();
+                    }
+                };
+            }
+            const first = clientWithClock(async sheet => {
+                if (sheet.options[0] === "Partager pour cette session") {
+                    assert.equal(sheet.options[1], "Partager et reprendre sur ce PC");
+                    return 1;
+                }
+                return sheet.options.includes("Reprendre automatiquement") ? 1 : 3;
+            });
+            if (isFolder) {
+                choices.push(folderName, "exemple-123", "Enregistrer");
+                await first.run("midnightcord-dossier-creer", { nom: folderName });
+                await first.run("midnightcord-dossier-modifier", {});
+            }
+            await first.run("midnightcord-teams-cloud", {});
+            await first.flush();
+            await first.press(name);
+            if (isFolder) {
+                choices.push(folderName);
+                await first.press("Synchroniser un dossier GIF");
+            } else await first.press("Partager automatiquement mes favoris");
+            assert.equal(writes.length, 1);
+            assert.equal(values.size, isFolder ? 3 : 2);
+            assert.doesNotMatch(JSON.stringify([...values.values()]), /https:|mct[1-5]\.|mc1\./);
+            first.unload();
+
+            const resumed = clientWithClock(async () => assert.fail("consent must not open a sheet at restart"));
+            for (const listener of sessions) listener(account);
+            await resumed.flush();
+            assert.deepEqual(resumed.pages, []);
+            assert.equal(writes.length, 1);
+            assert.equal(resumed.countPolls(), 1);
+            await resumed.poll();
+            assert.equal(writes.length, 1, "the stored digest skips an unchanged collection after restart");
+            rows = [original, added];
+            if (isFolder) {
+                const renamed = "GIF du soir";
+                await resumed.run("midnightcord-dossier-renommer", { nom: folderName, nouveau: renamed });
+                choices.push(renamed, "exemple-123", "new-favorite", "Enregistrer");
+                await resumed.run("midnightcord-dossier-modifier", {});
+            }
+            await resumed.poll();
+            assert.deepEqual(writes.at(-1).gifs.map(row => row.url), isFolder ? [added.url] : [original.url, added.url]);
+            assert.equal(writes.length, 2);
+
+            if (outcome === "revoke") {
+                for (const listener of revocations) listener(account);
+                rows = [];
+                await resumed.poll();
+                assert.equal(writes.length, 2);
+            } else if (outcome === "stop button") {
+                await resumed.open();
+                await resumed.press(name);
+                await resumed.press("Arrêter la publication automatique");
+                rows = [];
+                await resumed.poll();
+                assert.equal(writes.length, 2);
+            } else {
+                published = { mode: "manual", revision: published.revision + 1, gifs: [original] };
+            }
+            resumed.unload();
+            const stopped = clientWithClock(async () => assert.fail("unexpected sheet"));
+            for (const listener of sessions) listener(account);
+            await stopped.flush();
+            assert.equal(stopped.countPolls(), 0);
+            assert.equal(writes.length, 2);
+            assert.equal(values.size, isFolder ? 2 : 1, "the Cloud association remains but the stale publication receipt is gone");
+            stopped.unload();
+        });
+    }
+});
+
+test("publishes only the explicitly selected exported GIF folder with its preview metadata", async () => {
+    const privateFolder = "https://media.tenor.com/other.gif";
+    const picked = { url: gifUrl, src: gif.src, width: gif.width, height: gif.height, format: 1 };
+    const file = {
+        filename: "gif-collections.json",
+        data: Buffer.from(JSON.stringify({
+            collections: [
+                { type: "Category", name: "Personnel", src: privateFolder, format: 1, gifs: [{ id: "desktop-0", url: privateFolder, src: privateFolder, width: 40, height: 50 }] },
+                { type: "Category", name: "À partager", src: gif.src, format: 1, gifs: [{ ...picked, id: "desktop-1" }] }
+            ]
+        }))
+    };
+    const choices = [-1, 1, 0];
+    const confirmations = [];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.equal(init.method, "PUT");
+            const body = JSON.parse(init.body);
+            assert.deepEqual(body, { mode: "manual", gifs: [picked], revision: 0, displayName });
+            return response({ mode: "manual", gifs: body.gifs, revision: 1 });
+        }
+    }, async sheet => {
+        confirmations.push(sheet.text);
+        return 0;
+    }, undefined, async sheet => {
+        if (sheet.title === "Dossier à partager") {
+            assert.deepEqual(sheet.options, ["1. Personnel · 1 GIF", "2. À partager · 1 GIF"]);
+        } else {
+            assert.deepEqual(sheet.options, ["1. " + name]);
+        }
+        return choices.shift();
+    });
+    await f.execute(sharingCode);
+    await f.run("midnightcord-team-partager", { fichier: file });
+    assert.equal(f.calls.length, 1);
+    await f.run("midnightcord-team-partager", { fichier: file });
+    assert.deepEqual(confirmations, ["La sélection du dossier « À partager » (1 GIF) remplacera votre collection partagée actuelle (2 GIF)."]);
+    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+    assert.ok(f.calls.every(call => !call.init.body?.includes(privateFolder)));
+    assert.match(f.replies.at(-1), /1 GIF publié/);
+});
+
+test("stopping a share uses latest member revision and does not retry on a concurrent change", async () => {
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url.endsWith("/sharing")) {
+            assert.deepEqual(JSON.parse(init.body), { mode: "off", gifs: [], revision: 0, displayName });
+            return response({ error: "version_conflict" }, 409);
+        }
+    }, async sheet => {
+        assert.match(sheet.text, /actuellement seront retirés/);
+        return 0;
+    });
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Désactiver mon partage");
+    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+    assert.match(f.toasts.at(-1), /a changé sur un autre appareil/);
+});
+
+test("owner management updates the right team and member only after confirmation", async () => {
+    const toRemove = { ...member, id: "J".repeat(24), role: "member", displayName: "Jo" };
+    const decisions = [1, 0, 0];
+    let removed = false;
+    let deleted = false;
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: managementToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (init.method === "DELETE") {
+            if (url.endsWith("/members/" + toRemove.id)) removed = true;
+            else if (url === base + "/" + teamId) deleted = true;
+            else return assert.fail("Unexpected DELETE");
+            return { status: 204, ok: true, text() { assert.fail("No JSON body for 204"); } };
+        }
+        if (url === base && deleted) return response({ ...list, teams: [] });
+        if (url === base + "/" + teamId) {
+            return response({ ...summary, ownerId: memberId, memberCount: removed ? 1 : 2, members: removed ? [member] : [member, toRemove] });
+        }
+    }, async sheet => {
+        assert.ok(sheet.options.includes("Annuler"));
+        return decisions.shift();
+    }, undefined, async sheet => {
+        assert.deepEqual(sheet.options, ["1. Jo"]);
+        return 0;
+    });
+    await f.execute(managementCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Supprimer la team");
+    assert.equal(f.calls.filter(call => call.init.method === "DELETE").length, 0);
+    await f.press("Retirer un membre");
+    assert.equal(removed, true);
+    assert.match(f.toasts.at(-1), /Membre retiré/);
+    assert.ok(!f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).some(action => action.label.includes("Jo")));
+    await f.press("Supprimer la team");
+    assert.equal(deleted, true);
+    assert.equal(f.pages.at(-1).spec.title, "Teams GIF");
+    assert.deepEqual(f.calls.filter(call => call.init.method === "DELETE").map(call => call.url), [
+        base + "/" + teamId + "/members/" + toRemove.id, base + "/" + teamId
+    ]);
+});
+
+test("ordinary members can leave with the management grant and see no owner controls", async () => {
+    const viewer = { ...member, id: "J".repeat(24), role: "member", displayName: "Jo" };
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: managementToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (init.method === "DELETE") {
+            assert.equal(url, base + "/" + teamId + "/membership");
+            return { status: 204, ok: true };
+        }
+        if (url === base) return response({ ...list, viewerId: viewer.id, teams: [{ ...summary, role: "member", memberCount: 2 }] });
+        if (url === base + "/" + teamId) return response({ ...summary, role: "member", memberCount: 2, ownerId: memberId, members: [member, viewer] });
+    }, async () => 0);
+    await f.execute(managementCode);
+    await f.open();
+    await f.press(name);
+    const labels = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).map(action => action.label);
+    assert.ok(!labels.includes("Supprimer la team"));
+    assert.ok(!labels.includes("Retirer un membre"));
+    await f.press("Quitter la team");
+    assert.match(f.toasts.at(-1), /quitté la team/);
+    assert.equal(f.calls.filter(call => call.init.method === "DELETE").length, 1);
+});
+
+test("registers the local command and redeems the code without sending a chat reply or storing it", async () => {
+    const f = fixture();
+    assert.equal(f.command.name, "midnightcord-teams");
+    assert.equal(f.command.options[0].name, "code");
+    await f.open();
+    assert.match(f.pages[0].spec.sections[0].text, /\/midnightcord-teams/);
+    assert.deepEqual(f.calls, []);
+    assert.equal(await f.execute(), undefined);
+    assert.equal(f.pages[0].open, false);
+    assert.deepEqual(f.calls, [{ url: `${base}/native-session/redeem`, init: {
+        method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json", "X-Midnightcord-Client": "gif-teams-v1" }, body: JSON.stringify({ code })
+    } }]);
+    assert.equal(f.replies.length, 1);
+    assert.ok(!f.replies[0].includes(code) && !f.replies[0].includes(token));
+    await f.open();
+    assert.equal(f.calls[1].init.headers.Authorization, `Bearer ${token}`);
+    assert.equal(f.pages.at(-1).spec.title, "Teams GIF");
+});
+
+test("browses teams, filters a member, pages the list and only copies on explicit interaction", async () => {
+    const f = fixture();
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press(`${displayName} · 2`);
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12&member=${memberId}`);
+    assert.deepEqual(f.copied, []);
+    await f.press("Page suivante");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=1&limit=12&member=${memberId}`);
+    assert.equal(f.pages.filter(page => page.open).length, 1);
+    await f.press(`Exemple · ${displayName}`);
+    assert.deepEqual(f.copied, [gifUrl]);
+    assert.ok(f.calls.every(call => call.url.startsWith(base)));
+});
+
+test("lets the user copy the shared page or direct media address without loading either resource", async () => {
+    const choices = [0, 1, -1];
+    const src = `${gif.src}?quality=medium`;
+    const f = fixture(path => path.includes("/gifs?") ? response({ items: [{ ...gif, src }], total: 1, offset: 0, nextOffset: null }) : undefined, async sheet => {
+        assert.deepEqual(sheet.options, ["Copier le lien d’origine", "Copier le lien du média"]);
+        return choices.shift();
+    });
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    const requests = f.calls.length;
+    await f.press(`Exemple · ${displayName}`);
+    await f.press(`Exemple · ${displayName}`);
+    await f.press(`Exemple · ${displayName}`);
+    assert.deepEqual(f.copied, [gifUrl, src]);
+    assert.equal(f.calls.length, requests);
+});
+
+test("copies the original directly when the media URL is absent, indirect, or identical", async () => {
+    const mediaCases = ["", "https://media.tenor.com/examples", "https://media.tenor.com/exemple.gif"];
+    for (const src of mediaCases) {
+        const url = src.endsWith(".gif") ? src : gifUrl;
+        const f = fixture(path => path.includes("/gifs?") ? response({ items: [{ ...gif, url, src }], total: 1, offset: 0, nextOffset: null }) : undefined,
+            async () => assert.fail("no media choice should be offered"));
+        await f.execute();
+        await f.open();
+        await f.press(name);
+        await f.press("Tous les GIF · 2");
+        await f.press(`Exemple · ${displayName}`);
+        assert.deepEqual(f.copied, [url]);
+    }
+});
+
+test("ignores a pending media choice after the Discord account changes", async () => {
+    let select;
+    const f = fixture(undefined, () => new Promise(resolve => { select = resolve; }));
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    await f.press(`Exemple · ${displayName}`);
+    f.switchAccount("another-host-account");
+    select(1);
+    await f.flush();
+    assert.deepEqual(f.copied, []);
+    assert.ok(f.pages.every(page => !page.open));
+});
+
+test("rejects malformed pairing codes and a normal mc1 bearer from the redeem route", async () => {
+    const f = fixture(() => response({ token: `mc1.${"B".repeat(43)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }));
+    assert.equal(await f.execute("invalid"), undefined);
+    assert.deepEqual(f.calls, []);
+    assert.equal(await f.execute(), undefined);
+    assert.equal(f.calls.length, 1);
+    await f.open();
+    assert.equal(f.calls.length, 1);
+    assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+});
+
+test("an account switch discards a late pairing response and never displays the previous data", async () => {
+    let finish;
+    const f = fixture(() => new Promise(resolve => { finish = resolve; }));
+    const pairing = f.execute();
+    f.switchAccount("per-account-state-held-by-host");
+    finish(response({ token, expiresAt: new Date(Date.now() + 60_000).toISOString() }));
+    assert.equal(await pairing, undefined);
+    assert.deepEqual(f.replies, []);
+    await f.open();
+    assert.equal(f.calls.length, 1);
+    assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+});
+
+test("unloading closes private pages and disables stale UI actions", async () => {
+    const f = fixture();
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    const copy = f.button(`Exemple · ${displayName}`);
+    f.unload();
+    copy.onPress();
+    await f.open();
+    assert.ok(f.pages.every(page => !page.open));
+    assert.deepEqual(f.copied, []);
+    assert.equal(f.calls.length, 4);
+});
+
+test("temporary API failures use redacted notifications and leave the last page usable", async () => {
+    let failed = false;
+    const f = fixture(url => {
+        if (url === `${base}/${teamId}` && !failed) {
+            failed = true;
+            throw Error(`upstream-private ${token}`);
+        }
+    });
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    assert.equal(f.toasts.length, 1);
+    assert.ok(!f.toasts[0].includes(token) && !f.toasts[0].includes("upstream-private"));
+    await f.press(name);
+    assert.equal(f.pages.at(-1).spec.title, name);
+});
+
+test("closes private pages as soon as the active session expires", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-11T12:00:00Z") });
+    const waits = [];
+    const f = fixture(undefined, undefined, milliseconds => new Promise(resolve => { waits.push({ milliseconds, resolve }); }));
+    await f.execute();
+    assert.equal(waits[0].milliseconds, 60_000);
+    await f.open();
+    const privatePage = f.pages.at(-1);
+    const oldButton = f.button(name);
+    assert.equal(privatePage.open, true);
+
+    t.mock.timers.tick(60_000);
+    waits[0].resolve();
+    await f.flush();
+    assert.equal(privatePage.open, false);
+    oldButton.onPress();
+    await f.open();
+    assert.equal(f.calls.length, 2);
+    assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+});
+
+test("closes private pages on a revoked session and allows pairing again", async () => {
+    const f = fixture(url => url === base + "/" + teamId ? response({ error: "unauthorized" }, 401) : undefined);
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    assert.ok(f.pages.every(page => !page.open));
+    assert.match(f.toasts.at(-1), /plus autorisée/);
+    await f.open();
+    assert.equal(f.calls.length, 3);
+    assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+});

@@ -32,14 +32,14 @@ function plausibleValue(value: string) {
     return new Set(trimmed).size >= 6;
 }
 
-function discordUserSegment(value: string) {
+function discordUserSegment(value: string, decodeBase64?: (value: string) => string) {
     try {
         const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
-        return /^\d{16,22}$/.test(atob(padded));
+        return /^\d{16,22}$/.test(decodeBase64 ? decodeBase64(padded) : atob(padded));
     } catch { return false; }
 }
 
-export function scanSecrets(text: string): ScanResult {
+export function scanSecrets(text: string, decodeBase64?: (value: string) => string): ScanResult {
     if (typeof text !== "string") throw new TypeError("Invalid outgoing text");
     if (text.length > MAX_TEXT_LENGTH) return { findings: [], tooLong: true };
     const counts = new Map<SecretKind, number>();
@@ -53,7 +53,7 @@ export function scanSecrets(text: string): ScanResult {
         }
         pattern.lastIndex = 0;
     };
-    scan(DISCORD_TOKEN, "discord", match => discordUserSegment(match[1]) && plausibleValue(match[0]));
+    scan(DISCORD_TOKEN, "discord", match => discordUserSegment(match[1], decodeBase64) && plausibleValue(match[0]));
     scan(MFA_TOKEN, "discord", match => plausibleValue(match[0].slice(4)));
     scan(API_KEY, "apiKey", match => plausibleValue(match[0]));
     scan(PRIVATE_KEY_HEADER, "privateKey", match => {

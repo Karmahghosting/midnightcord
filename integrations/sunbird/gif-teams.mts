@@ -1,0 +1,1060 @@
+/*
+ * Midnightcord, a Discord client mod
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
+import { isCloudAccountId } from "./cloud-remembered.mjs";
+import { readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
+import { createSunbirdGifTeamsClient, readSunbirdGifSelection, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
+import {
+    createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sunbirdGifTeamsScopes,
+    type SunbirdGifPublicationReceipt, type SunbirdGifTeamsCloudAccess, type SunbirdGifTeamsCloudSession,
+    type SunbirdGifTeamsConsentStorage, type SunbirdGifTeamsScope
+} from "./gif-teams-cloud.mjs";
+import { createSunbirdNativeGifSharing, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
+import { registerSunbirdGifFolders, type SunbirdGifMenu } from "./gif-teams-native-folders.mjs";
+import { getReceivedGifMembers } from "./gif-teams-received.mjs";
+
+const title = "Teams GIF";
+const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session";
+const pageSize = 12;
+const maxSessionMs = 20 * 60_000;
+
+interface Button {
+    label: string;
+    onPress(): void;
+}
+
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
+interface Page { title: string; sections: Section[]; }
+interface PageHandle { close(): void; }
+interface CommandContext { currentUserId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
+interface Host {
+    fetch(url: string, init: { method: "GET" | "POST" | "PUT" | "DELETE"; headers: Record<string, string>; body?: string; }): Promise<{
+        status: number;
+        ok: boolean;
+        text(): string;
+    }>;
+    sleep?(milliseconds: number): Promise<void>;
+    discord?: Partial<SunbirdNativeGifReader>;
+    storage?: Partial<SunbirdGifTeamsConsentStorage>;
+    commands: {
+        register(command: {
+            name: string;
+            description: string;
+            options: readonly (
+                { name: string; description: string; type: "string"; required: true; minLength: number; maxLength: number; }
+                | { name: string; description: string; type: "attachment"; required: true; }
+            )[];
+            execute(args: string, context: CommandContext): Promise<void>;
+        }): void;
+    };
+    onAccountSwitch(listener: (userId: string) => void): void;
+    onUnload(cleanup: () => void): void;
+    ui: SunbirdGifMenu & {
+        openPage(page: Page): PageHandle;
+        choose?(sheet: { title: string; options: string[]; }): Promise<number>;
+        showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
+        copy(text: string): void;
+        toast(text: string): void;
+    };
+}
+
+interface Session { token: string; expiresAt: number; }
+interface SessionLink {
+    cloud?: SunbirdGifTeamsCloudSession;
+    resumeScope?: SunbirdGifTeamsScope;
+}
+interface BoundSession extends Session { accountId?: string; link: SessionLink; }
+interface PublicationAuthority {
+    accountId: string;
+    cloud: SunbirdGifTeamsCloudSession;
+    scope: SunbirdGifPublicationReceipt["scope"];
+}
+interface ShareSelection {
+    gifs: readonly (string | GifInput)[];
+    name?: string;
+    skipped?: number;
+}
+
+function validPairingCode(code: unknown): code is string {
+    return typeof code === "string" && code.length === 31 && /^mct-(?:link|team|host|gifs|mgmt)\.[A-Za-z0-9_-]{22}$/.test(code);
+}
+
+function futureExpiry(expiresAt: unknown) {
+    if (typeof expiresAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(expiresAt)) return;
+    const expiry = Date.parse(expiresAt);
+    if (Number.isFinite(expiry) && expiry > Date.now() && new Date(expiry).toISOString() === expiresAt) return expiry;
+}
+
+function readNativeResponse(response: Awaited<ReturnType<Host["fetch"]>>) {
+    if (response.status !== 200 || !response.ok) return;
+    const body = response.text();
+    if (typeof body !== "string" || body.length > 1024) return;
+    const result: unknown = JSON.parse(body);
+    if (result && typeof result === "object" && !Array.isArray(result)) return result as Record<string, unknown>;
+}
+
+function isFolderExport(file: unknown) {
+    if (!file || typeof file !== "object") return false;
+    return ("filename" in file && typeof file.filename === "string" && /\.json$/i.test(file.filename))
+        || ("contentType" in file && file.contentType === "application/json");
+}
+
+function buttonList(title: string, buttons: Button[]): Section[] {
+    return buttons.map((button, index) => ({ type: "buttons", title: index === 0 ? title : undefined, buttons: [button] }));
+}
+
+async function redeem(host: Host, code: string): Promise<Session | null> {
+    const response = await host.fetch(nativeSessionUrl + "/redeem", {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json", "X-Midnightcord-Client": "gif-teams-v1" },
+        body: JSON.stringify({ code })
+    });
+    const data = readNativeResponse(response);
+    if (!data) return null;
+    const expectedAccess = sunbirdGifTeamsScopes.findIndex(({ prefix }) => code.startsWith(prefix)) + 1;
+    const token = data.token;
+    if (!expectedAccess || typeof token !== "string" || token.length !== 48 || sunbirdGifTeamsAccess(token) !== expectedAccess) return null;
+    const expiry = futureExpiry(data.expiresAt);
+    return expiry ? { token, expiresAt: Math.min(expiry, Date.now() + maxSessionMs) } : null;
+}
+
+class GifTeamsPairError extends Error { }
+
+async function requestCloudSession(host: Host, cloud: SunbirdGifTeamsCloudSession, scope: SunbirdGifTeamsScope, current: () => boolean) {
+    const authorization = cloud.authorization();
+    if (!authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
+    if (!/^mc1\.[A-Za-z0-9_-]{43}$/.test(authorization) || authorization.length !== 47) throw new Error();
+    const suffix = scope.scope === "read" ? "" : "?scope=" + scope.scope;
+    const response = await host.fetch(nativeSessionUrl + suffix, {
+        method: "POST",
+        headers: { Accept: "application/json", Authorization: "Bearer " + authorization, "X-Midnightcord-Client": "gif-teams-v1" }
+    });
+    if (!current()) return;
+    if (cloud.authorization() !== authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
+    if (response.status === 404 && scope.scope === "read") {
+        throw new GifTeamsPairError("Aucune team n’est associée à ce compte. Choisissez un accès permettant de créer ou rejoindre une team.");
+    }
+    if (response.status === 429) throw new GifTeamsPairError("Trop de tentatives d’association. Patientez avant de réessayer.");
+    const issued = readNativeResponse(response);
+    if (!issued || !validPairingCode(issued.code) || !issued.code.startsWith(scope.prefix) || !futureExpiry(issued.expiresAt)) throw new Error();
+    const next = await redeem(host, issued.code);
+    if (!current()) return;
+    if (cloud.authorization() !== authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
+    if (!next) throw new Error();
+    return next;
+}
+
+export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudAccess, enableNativeGifSharing = false) {
+    let active = true;
+    let session: BoundSession | null = null;
+    let pairing: object | null = null;
+    let renewing: { link: SessionLink; requestedView: boolean; } | undefined;
+    let activeAccount: string | undefined;
+    let backpackAccount: string | undefined;
+    let teamAction: object | null = null;
+    let currentPage: PageHandle | null = null;
+    let view = 0;
+    let displayedView = 0;
+    let sessionVersion = 0;
+    const consent = cloudAccess && createSunbirdGifTeamsConsent(host.storage);
+    const publicationConsent = cloudAccess && createSunbirdGifPublicationConsent(host.storage);
+    let restoringPublications: SessionLink | undefined;
+    let retryAfter = 0;
+
+    function closePage() {
+        const page = currentPage;
+        currentPage = null;
+        displayedView = 0;
+        try { page?.close(); } catch { }
+    }
+
+    function expireSession(keepPublication = false) {
+        session = null;
+        if (!keepPublication) {
+            renewing = undefined;
+            autoShare?.clear();
+        }
+        teamAction = null;
+        sessionVersion++;
+        view++;
+        closePage();
+    }
+
+    function clearSession() {
+        pairing = null;
+        expireSession();
+    }
+
+    function getCredential() {
+        if (session && session.expiresAt <= Date.now()) {
+            const previous = session;
+            const renew = Boolean(previous.link.resumeScope && previous.accountId && !pairing);
+            expireSession(renew);
+            if (renew && previous.accountId) void renewSession(previous.link, previous.accountId);
+        }
+        return session?.token;
+    }
+
+    async function watchExpiry(version: number, expiresAt: number) {
+        if (typeof host.sleep !== "function") return;
+        try { await host.sleep(Math.max(0, expiresAt - Date.now())); }
+        catch { return; }
+        if (active && sessionVersion === version) getCredential();
+    }
+
+    const client = createSunbirdGifTeamsClient((url, init) => host.fetch(url, init), getCredential);
+    const discord = enableNativeGifSharing ? host.discord : undefined;
+    const reader = typeof discord?.favoriteGifs === "function" && typeof discord.me === "function"
+        ? { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) }
+        : undefined;
+    const folderTools = reader && registerSunbirdGifFolders(host, reader,
+        accountId => active && (activeAccount === undefined || activeAccount === accountId));
+    const autoShare = reader && typeof host.sleep === "function"
+        ? createSunbirdNativeGifSharing(
+            reader,
+            host.sleep.bind(host),
+            (teamId, gifs, revision, name, mode) =>
+                client.replaceSharing(teamId, mode === "manual" && !gifs.length ? null : gifs, revision, name, mode),
+            () => {
+                getCredential();
+                return Boolean(teamAction || renewing);
+            },
+            toast
+        )
+        : undefined;
+
+    host.onAccountSwitch(accountId => {
+        activeAccount = accountId;
+        backpackAccount = undefined;
+        retryAfter = 0;
+        clearSession();
+    });
+    host.onUnload(() => {
+        active = false;
+        clearSession();
+    });
+
+    function reply(context: CommandContext, message: string) {
+        try { context.reply(message); } catch { }
+    }
+
+    function currentAccount(context: CommandContext) {
+        const id = context.currentUserId;
+        if (isCloudAccountId(id) && (activeAccount === undefined || activeAccount === id)) return id;
+    }
+
+    function activeLink(link: SessionLink, accountId: string) {
+        return active && (activeAccount === undefined || activeAccount === accountId)
+            && (!link.cloud || Boolean(link.cloud.authorization()))
+            && (renewing?.link === link || (session?.link === link && session.expiresAt > Date.now()));
+    }
+
+    function publicationAuthority(link: SessionLink, accountId: string): PublicationAuthority | undefined {
+        const { cloud, resumeScope } = link;
+        const scope = resumeScope?.scope;
+        if (publicationConsent && autoShare && cloud?.persistent && cloud.accountId === accountId
+            && typeof cloud.signPublication === "function" && (scope === "sharing" || scope === "management")) {
+            return { accountId, cloud, scope };
+        }
+    }
+
+    function forgetPublication(accountId: string | undefined, teamId?: string) {
+        if (!accountId || !publicationConsent) return true;
+        try {
+            publicationConsent.forget(accountId, teamId);
+            return true;
+        } catch {
+            toast("La reprise automatique n’a pas pu être retirée de cet appareil.");
+            return false;
+        }
+    }
+
+    function savedPublications(authority: PublicationAuthority) {
+        try {
+            return publicationConsent?.readAll(authority.accountId, authority.cloud).filter(receipt => receipt.scope === authority.scope) ?? [];
+        } catch { return []; }
+    }
+
+    function publicationCallbacks(authority: PublicationAuthority, teamId: string, folderId: string | null) {
+        let saving = true;
+        return {
+            onConfirmed(update: Pick<SunbirdGifPublicationReceipt, "digest" | "revision">) {
+                if (!saving) return;
+                try {
+                    if (publicationConsent?.remember(authority.accountId, authority.cloud, {
+                        teamId, folderId, scope: authority.scope, ...update
+                    })) return;
+                } catch { }
+                saving = false;
+                forgetPublication(authority.accountId, teamId);
+                toast("Publication active pour cette session. La reprise n’a pas pu être enregistrée.");
+            },
+            onStopped() { forgetPublication(authority.accountId, teamId); }
+        };
+    }
+
+    async function restorePublications(accountId: string, link: SessionLink) {
+        const authority = publicationAuthority(link, accountId);
+        if (!authority || !reader || !autoShare || restoringPublications === link) return;
+        const valid = () => session?.link === link && activeLink(link, accountId);
+        const saved = savedPublications(authority).filter(receipt => !autoShare.has(receipt.teamId));
+        if (!saved.length || !valid()) return;
+        restoringPublications = link;
+        try {
+            if ((await reader.me())?.id !== accountId || !valid()) return;
+            const { teams, viewerId } = await client.listTeams();
+            if (!valid()) return;
+            const unchanged = (receipt: SunbirdGifPublicationReceipt) => savedPublications(authority).some(current =>
+                current.teamId === receipt.teamId && current.folderId === receipt.folderId
+                && current.revision === receipt.revision && current.digest === receipt.digest);
+            const matches = (entry: Pick<TeamDetail, "mode" | "sharingRevision">, receipt: SunbirdGifPublicationReceipt) =>
+                entry.sharingRevision === receipt.revision
+                && (receipt.folderId === null ? entry.mode === "auto" : entry.mode === "manual" || entry.mode === "off");
+            for (const receipt of saved) {
+                if (!valid()) return;
+                const { teamId, folderId, revision, digest } = receipt;
+                if (!unchanged(receipt) || autoShare.has(teamId)) continue;
+                const summary = teams.find(team => team.id === teamId);
+                const source = folderId === null ? undefined : folderTools?.resumeAutomaticSharing(accountId, folderId);
+                if (!summary || !matches(summary, receipt) || (folderId !== null && !source)) {
+                    forgetPublication(accountId, teamId);
+                    continue;
+                }
+                let team: TeamDetail;
+                try { team = await client.getTeam(teamId); }
+                catch (error) {
+                    if (error instanceof SunbirdGifTeamsError && error.code === "not_found") {
+                        if (valid() && unchanged(receipt)) forgetPublication(accountId, teamId);
+                        continue;
+                    }
+                    throw error;
+                }
+                if (!valid()) return;
+                if (!unchanged(receipt)) continue;
+                const member = team.members.find(item => item.id === viewerId);
+                if (!member || !matches(team, receipt)) {
+                    forgetPublication(accountId, teamId);
+                    continue;
+                }
+                autoShare.restore({
+                    accountId, teamId, revision, displayName: member.displayName, select: source?.select,
+                    valid: () => activeLink(link, accountId), ...publicationCallbacks(authority, teamId, folderId)
+                }, digest);
+            }
+        } catch {
+            // A transient failure leaves the signed receipts available when Teams GIF is opened again.
+        } finally {
+            if (restoringPublications === link) restoringPublications = undefined;
+        }
+    }
+
+    function bindSession(next: Session, accountId: string | undefined, link: SessionLink = {}) {
+        if (renewing?.link === link) pairing = null;
+        else clearSession();
+        session = { ...next, accountId, link };
+        void watchExpiry(sessionVersion, next.expiresAt);
+    }
+
+    async function renewSession(link: SessionLink, accountId: string) {
+        const renewal = { link, requestedView: false };
+        renewing = renewal;
+        try {
+            await resumeRemembered(accountId, false, link);
+        } finally {
+            if (renewing === renewal) {
+                renewing = undefined;
+                if (session?.link !== link) autoShare?.clear();
+                else if (renewal.requestedView) showTeamList();
+            }
+        }
+    }
+
+    async function resumeRemembered(accountId: string, reopen = false, previous?: SessionLink) {
+        if (!active || pairing || !consent || (activeAccount !== undefined && activeAccount !== accountId)
+            || (session && session.expiresAt > Date.now()) || Date.now() < retryAfter) return;
+        const attempt = {};
+        pairing = attempt;
+        const current = () => active && pairing === attempt;
+        try {
+            const cloud = cloudAccess?.get(accountId);
+            if (!cloud?.persistent) return;
+            const scope = consent.read(accountId, cloud);
+            if (!scope) return;
+            const sameAssociation = () => {
+                if (!previous) return true;
+                const authorization = previous.cloud?.authorization();
+                return Boolean(authorization && authorization === cloud.authorization() && previous.resumeScope === scope);
+            };
+            if (!sameAssociation()) return;
+            const next = await requestCloudSession(host, cloud, scope, current);
+            if (!next || !current() || consent.read(accountId, cloud) !== scope || !sameAssociation()) return;
+            const link = previous ?? { cloud, resumeScope: scope };
+            bindSession(next, accountId, link);
+            if (!previous) void restorePublications(accountId, link);
+            if (reopen) showTeamList();
+        } catch {
+            if (current()) retryAfter = Date.now() + 60_000;
+        } finally {
+            if (pairing === attempt) pairing = null;
+        }
+    }
+
+    if (consent && cloudAccess) {
+        const unwatch = cloudAccess.onSession(accountId => { void resumeRemembered(accountId); });
+        host.onUnload(unwatch);
+        const unrevoke = cloudAccess.onPublicationRevoked?.(accountId => {
+            forgetPublication(accountId);
+            if ((session?.accountId === accountId && session.link.cloud) || renewing?.link.cloud?.accountId === accountId) {
+                clearSession();
+            }
+        });
+        if (unrevoke) host.onUnload(unrevoke);
+    }
+
+    async function pairWithCloud(accountId: string, report: (message: string) => void) {
+        if (!active || (activeAccount !== undefined && activeAccount !== accountId)) return;
+        if (pairing) return report("Une association Teams GIF est déjà en cours.");
+        const cloud = cloudAccess?.get(accountId);
+        if (!cloud) return report("Démarrez la synchronisation directe Midnightcord Cloud avec ce compte.");
+        const showSheet = host.ui.showSheet;
+        if (!showSheet) return;
+
+        const attempt = {};
+        pairing = attempt;
+        const current = () => active && pairing === attempt;
+        try {
+            const choice = await showSheet.call(host.ui, {
+                title: "Associer Teams GIF avec le Cloud",
+                text: "Choisissez les actions à autoriser pendant cette session. Midnightcord Cloud associera Teams GIF au compte Discord actif.",
+                options: [...sunbirdGifTeamsScopes.map(({ label }) => label), "Annuler"]
+            });
+            const scope = sunbirdGifTeamsScopes[choice];
+            if (!current() || !scope) return;
+            let remember = false;
+            const canRemember = cloud.persistent && Boolean(consent);
+            if (canRemember) {
+                const lifetime = await showSheet.call(host.ui, {
+                    title: "Reprendre Teams GIF sur ce PC",
+                    text: "Le niveau d’accès choisi pourra reprendre avec la session Cloud de ce compte. Un accès temporaire remplace tout choix automatique précédent.",
+                    options: ["Pour cette session", "Reprendre automatiquement", "Annuler"]
+                });
+                if (!current() || (lifetime !== 0 && lifetime !== 1)) return;
+                remember = lifetime === 1;
+            }
+            const next = await requestCloudSession(host, cloud, scope, current);
+            if (!next || !current()) return;
+            let automatic = false;
+            let changedChoice = true;
+            if (canRemember) {
+                try {
+                    if (remember) automatic = consent?.remember(accountId, cloud, scope) === true;
+                    else consent?.forget(accountId);
+                } catch { changedChoice = false; }
+            }
+            const link = { cloud, resumeScope: automatic ? scope : undefined };
+            if (!automatic) forgetPublication(accountId);
+            bindSession(next, accountId, link);
+            report(changedChoice && (!remember || automatic)
+                ? (automatic ? "Teams GIF associé. La reprise automatique est activée." : "Teams GIF associé à partir de Midnightcord Cloud.")
+                : "Teams GIF associé pour cette session. Le choix de reprise n’a pas pu être enregistré.");
+            showTeams();
+        } catch (error) {
+            if (current()) report(error instanceof GifTeamsPairError ? error.message : "Impossible d’associer Teams GIF avec cette session Cloud.");
+        } finally {
+            if (pairing === attempt) pairing = null;
+        }
+    }
+
+    if (cloudAccess && typeof host.ui.showSheet === "function") {
+        host.commands.register({
+            name: "midnightcord-teams-cloud",
+            description: "Associer Teams GIF à la session Cloud de ce compte",
+            options: [],
+            async execute(_args, context) {
+                if (!active) return;
+                const accountId = currentAccount(context);
+                if (!accountId) return reply(context, "Compte Discord actif indisponible.");
+                await pairWithCloud(accountId, message => reply(context, message));
+            }
+        });
+    }
+
+    host.commands.register({
+        name: "midnightcord-teams",
+        description: "Associer Teams GIF à cette session Phoenix",
+        options: [{ name: "code", description: "Code d’association Teams GIF", type: "string", required: true, minLength: 31, maxLength: 31 }],
+        async execute(_args, context) {
+            if (!active) return;
+            if (pairing) return reply(context, "Une association Teams GIF est déjà en cours.");
+            const code = context.options?.code;
+            if (!validPairingCode(code)) {
+                return reply(context, "Saisissez un code d’association de Teams GIF dans l’option code.");
+            }
+            const accountId = currentAccount(context);
+            if (!code.startsWith("mct-link.") && !accountId) return reply(context, "Compte Discord actif indisponible.");
+            const attempt = {};
+            pairing = attempt;
+            try {
+                const next = await redeem(host, code);
+                if (!active || pairing !== attempt) return;
+                if (!next) return reply(context, "Le code n’a pas pu être utilisé. Générez-en un nouveau depuis Teams GIF.");
+                bindSession(next, accountId);
+                reply(context, "Teams GIF associé. Ouvrez Teams GIF dans Midnightcord Backpack.");
+            } catch {
+                if (active && pairing === attempt) reply(context, "L’association Teams GIF a échoué. Réessayez depuis la commande locale.");
+            } finally {
+                if (pairing === attempt) pairing = null;
+            }
+        }
+    });
+
+    const displayOption = {
+        name: "pseudo", description: "Nom affiché dans la team", type: "string", required: true, minLength: 1, maxLength: 80
+    } as const;
+    async function manageMembership(context: CommandContext, action: "create" | "join") {
+        if (!active) return;
+        const credential = getCredential();
+        if (sunbirdGifTeamsAccess(credential) < 2) {
+            return reply(context, "Associez un code Teams GIF autorisant la création et l’ajout aux teams.");
+        }
+        const accountId = currentAccount(context);
+        if (!accountId || session?.accountId !== accountId) return reply(context, "Compte Discord actif indisponible.");
+        if (teamAction) return reply(context, "Une action Teams GIF est déjà en cours.");
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && teamAction === ticket;
+        try {
+            const { nom, invitation, pseudo } = context.options ?? {};
+            if (action === "create") await client.createTeam(nom, pseudo);
+            else await client.joinTeam(invitation, pseudo);
+            if (valid()) reply(context, action === "create" ? "Team créée. Actualisez la liste de vos teams." : "Team rejointe. Actualisez la liste de vos teams.");
+        } catch (error) {
+            if (!valid()) return;
+            if (error instanceof SunbirdGifTeamsError) {
+                if (error.code === "unauthorized") expireSession();
+                if (error.code === "invalid_request") return reply(context, "Vérifiez les options saisies pour cette team.");
+                if (error.code === "not_found") return reply(context, "Invitation introuvable, expirée ou déjà utilisée.");
+                if (error.code !== "unavailable" && error.code !== "invalid_response") return reply(context, error.message);
+            }
+            reply(context, "Impossible de confirmer l’action. Vérifiez la liste de vos teams avant de réessayer.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    host.commands.register({
+        name: "midnightcord-team-creer",
+        description: "Créer une team GIF",
+        options: [{ name: "nom", description: "Nom de la team", type: "string", required: true, minLength: 1, maxLength: 64 }, displayOption],
+        execute(_args, context) { return manageMembership(context, "create"); }
+    });
+
+    host.commands.register({
+        name: "midnightcord-team-rejoindre",
+        description: "Rejoindre une team GIF avec son invitation",
+        options: [{ name: "invitation", description: "Code d’invitation à la team", type: "string", required: true, minLength: 71, maxLength: 71 }, displayOption],
+        execute(_args, context) { return manageMembership(context, "join"); }
+    });
+
+    function toast(message: string) {
+        try { host.ui.toast(message); } catch { }
+    }
+
+    async function manageInvite(teamId: string, revoke: boolean) {
+        const credential = getCredential();
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!active || sunbirdGifTeamsAccess(credential) < 3 || !showSheet || !selectedView || selectedView !== view || teamAction) return;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        const action = revoke ? "Révoquer" : "Créer";
+        try {
+            const choice = await showSheet({
+                title: action + " une invitation",
+                text: revoke ? "Le code existant expirera immédiatement. Les membres gardent leur accès."
+                    : "Le nouveau code remplacera l’invitation en cours. Il sera valable 24 heures et utilisable une fois.",
+                options: [action, "Annuler"]
+            });
+            if (choice !== 0 || !valid()) return;
+            if (revoke) {
+                await client.revokeInvite(teamId);
+                if (valid()) toast("Invitation révoquée.");
+                return;
+            }
+            const invite = await client.createInvite(teamId);
+            if (!valid()) return;
+            const selected = await showSheet({
+                title: "Code d’invitation",
+                text: invite.code,
+                monospace: true,
+                options: ["Copier le code", "Fermer"]
+            });
+            if (selected === 0 && valid()) host.ui.copy(invite.code);
+        } catch (error) {
+            if (!valid()) return;
+            if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+            toast(error instanceof SunbirdGifTeamsError && error.code !== "unavailable" && error.code !== "invalid_response"
+                ? error.message : "Impossible de confirmer l’action sur l’invitation.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    async function applySharing(teamId: string, viewerId: string, selection: ShareSelection | null, valid: () => boolean, report: (message: string) => void) {
+        const team = await client.getTeam(teamId);
+        if (!valid()) return;
+        const member = team.members.find(item => item.id === viewerId);
+        if (!member) return report("Cette team n’est plus accessible avec cette session.");
+        if (selection === null && member.mode === "off") return report("Ce partage est déjà désactivé.");
+        let prompt = "Les GIF que vous partagez actuellement seront retirés de cette team.";
+        if (selection) {
+            const source = selection.name ? `La sélection du dossier « ${selection.name} » (${selection.gifs.length} GIF)` : `La liste de ${selection.gifs.length} GIF du fichier`;
+            prompt = `${source} remplacera votre collection partagée actuelle (${member.gifCount} GIF).`;
+            if (selection.skipped) prompt += `\n\n${selection.skipped} GIF indisponible(s) ou non partageable(s) seront ignorés.`;
+        }
+        const choice = await host.ui.showSheet?.({
+            title: team.name, text: prompt, options: [selection ? "Publier" : "Désactiver le partage", "Annuler"]
+        });
+        if (choice !== 0 || !valid()) return;
+        autoShare?.stop(teamId);
+        forgetPublication(session?.accountId, teamId);
+        const updated = await client.replaceSharing(teamId, selection?.gifs ?? null, team.sharingRevision, member.displayName);
+        if (valid()) report(selection ? `${updated.count} GIF publié(s) dans cette team.` : "Partage désactivé.");
+    }
+
+    function sharingError(error: unknown, report: (message: string) => void) {
+        if (error instanceof SunbirdNativeGifError) return report(error.message);
+        if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+        report(error instanceof SunbirdGifTeamsError && error.code !== "unavailable" && error.code !== "invalid_response"
+            ? error.message : "Impossible de confirmer la mise à jour. Vérifiez le partage dans la team avant de réessayer.");
+    }
+
+    if (typeof host.ui.choose === "function" && typeof host.ui.showSheet === "function") {
+        host.commands.register({
+            name: "midnightcord-team-partager",
+            description: "Partager dans une team les GIF d’un fichier de favoris",
+            options: [{ name: "fichier", description: "Export SaveFavoriteGIFs (.txt) ou GifCollections (.json)", type: "attachment", required: true }],
+            async execute(_args, context) {
+                if (!active) return;
+                const credential = getCredential();
+                if (sunbirdGifTeamsAccess(credential) < 4) return reply(context, "Associez un code autorisant le partage de GIF.");
+                if (!session?.accountId || currentAccount(context) !== session.accountId) return reply(context, "Compte Discord actif indisponible.");
+                if (teamAction) return reply(context, "Une action Teams GIF est déjà en cours.");
+                const ticket = {};
+                teamAction = ticket;
+                const valid = () => active && getCredential() === credential && teamAction === ticket;
+                const report = (message: string) => reply(context, message);
+                try {
+                    const file = context.options?.fichier;
+                    let selection: ShareSelection;
+                    if (isFolderExport(file)) {
+                        let exported: ReturnType<typeof readSunbirdGifFolderExport>;
+                        try { exported = readSunbirdGifFolderExport(file); }
+                        catch (error) {
+                            return report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire cet export GifCollections.");
+                        }
+                        if (!exported.folders.length) return report("Cet export ne contient aucun dossier GIF.");
+                        const folderIndex = await host.ui.choose?.({
+                            title: "Dossier à partager",
+                            options: exported.folders.map(({ name, count }, index) => `${index + 1}. ${name} · ${count} GIF`)
+                        });
+                        if (!valid() || folderIndex === undefined || !Number.isInteger(folderIndex) || !exported.folders[folderIndex]) return;
+                        try { selection = exported.selectFolder(exported.folders[folderIndex].index); }
+                        catch (error) {
+                            return report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire ce dossier GIF.");
+                        }
+                    } else {
+                        try { selection = { gifs: readSunbirdGifSelection(file) }; }
+                        catch { return report("Choisissez un fichier texte contenant de 1 à 1 000 liens HTTPS, un par ligne."); }
+                    }
+                    const { viewerId, teams } = await client.listTeams();
+                    if (!valid()) return;
+                    if (!teams.length) return report("Créez ou rejoignez une team pour partager des GIF.");
+                    const chosen = await host.ui.choose?.({
+                        title: "Partager des GIF",
+                        options: teams.map((team, index) => `${index + 1}. ${team.name}`)
+                    });
+                    if (!valid() || chosen === undefined || !Number.isInteger(chosen) || chosen < 0 || !teams[chosen]) return;
+                    await applySharing(teams[chosen].id, viewerId, selection, valid, report);
+                } catch (error) {
+                    if (valid()) sharingError(error, report);
+                } finally {
+                    if (teamAction === ticket) teamAction = null;
+                }
+            }
+        });
+    }
+
+    async function stopSharing(teamId: string, viewerId: string) {
+        const credential = getCredential();
+        const selectedView = displayedView;
+        if (!active || sunbirdGifTeamsAccess(credential) < 4 || !selectedView || selectedView !== view || teamAction) return;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        try {
+            await applySharing(teamId, viewerId, null, valid, toast);
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    async function shareNativeFolder(teamId: string, viewerId: string) {
+        const credential = getCredential();
+        const accountId = session?.accountId;
+        const selectedView = displayedView;
+        if (!active || !folderTools || !accountId || sunbirdGifTeamsAccess(credential) < 4
+            || !selectedView || selectedView !== view || teamAction) return;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && selectedView === view
+            && selectedView === displayedView && teamAction === ticket;
+        try {
+            const selection = await folderTools.chooseForSharing(accountId, valid);
+            if (selection && valid()) await applySharing(teamId, viewerId, selection, valid, toast);
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    async function startNativeSharing(team: TeamDetail, viewerId: string, fromFolder = false) {
+        const credential = getCredential();
+        const linkedSession = session;
+        const accountId = linkedSession?.accountId;
+        const member = team.members.find(item => item.id === viewerId);
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!active || !autoShare || !accountId || !member || !showSheet || sunbirdGifTeamsAccess(credential) < 4
+            || !selectedView || selectedView !== view || teamAction || autoShare.has(team.id)) return;
+        const { link } = linkedSession;
+        if (link.cloud && !link.cloud.authorization()) return toast("Réassociez Teams GIF avec le Cloud pour publier vos favoris.");
+        const ticket = {};
+        teamAction = ticket;
+        const linked = () => activeLink(link, accountId);
+        const valid = () => linked() && session === linkedSession && selectedView === view
+            && selectedView === displayedView && teamAction === ticket;
+        try {
+            const source = fromFolder ? await folderTools?.chooseForAutomaticSharing(accountId, valid) : undefined;
+            if (!valid() || (fromFolder && !source)) return;
+            const description = source
+                ? `Les favoris du dossier « ${source.name} » remplaceront votre partage dans cette team. Les modifications de ce dossier y seront répercutées`
+                : "Les liens publics de vos favoris Discord remplaceront votre partage dans cette team. Vos ajouts et retraits y seront répercutés";
+            const authority = publicationAuthority(link, accountId);
+            const choice = await showSheet({
+                title: team.name,
+                text: description + " tant que cette association est active. Arrêter la publication conserve le dernier partage."
+                    + (authority ? "\n\nLa reprise sur ce PC continue après redémarrage avec la même association Cloud." : ""),
+                options: authority
+                    ? ["Partager pour cette session", "Partager et reprendre sur ce PC", "Annuler"]
+                    : ["Partager automatiquement", "Annuler"]
+            });
+            if ((choice !== 0 && !(choice === 1 && authority)) || !valid()) return;
+            if (!forgetPublication(accountId, team.id)) return;
+            const count = await autoShare.start({
+                accountId, teamId: team.id, displayName: member.displayName, revision: team.sharingRevision,
+                select: source?.select, valid: linked,
+                ...(authority && choice === 1 ? publicationCallbacks(authority, team.id, source?.id ?? null) : {})
+            }, valid);
+            if (!valid()) return;
+            if (count === undefined) toast("Le compte Discord actif n’a pas pu être vérifié.");
+            else {
+                toast(`Publication automatique activée · ${count} GIF.`);
+                showTeam(team.id, viewerId);
+            }
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    async function manageTeam(team: TeamDetail, viewerId: string, action: "leave" | "remove" | "delete") {
+        const credential = getCredential();
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!active || sunbirdGifTeamsAccess(credential) < 5 || !showSheet || !selectedView || selectedView !== view || teamAction) return;
+        if (action === "leave" ? team.role !== "member" : team.role !== "owner") return;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        try {
+            const members = team.members.filter(member => member.role === "member" && member.id !== viewerId);
+            let member: (typeof members)[number] | undefined;
+            if (action === "remove") {
+                if (!members.length) return;
+                const index = await host.ui.choose?.({
+                    title: "Choisir le membre à retirer",
+                    options: members.map((item, index) => `${index + 1}. ${item.displayName}`)
+                });
+                if (index === undefined || !Number.isInteger(index) || index < 0 || !valid()) return;
+                member = members[index];
+                if (!member) return;
+            }
+            const label = action === "delete" ? "Supprimer la team" : action === "leave" ? "Quitter la team" : "Retirer le membre";
+            const text = action === "delete"
+                ? "La team et les collections qu’elle héberge seront supprimées pour tous ses membres."
+                : member ? `${member.displayName} perdra l’accès à cette team et sa collection partagée y sera retirée.`
+                    : "Votre collection partagée dans cette team sera retirée. Pour revenir, une nouvelle invitation sera nécessaire.";
+            const confirmed = await showSheet({ title: team.name, text, options: [label, "Annuler"] });
+            if (confirmed !== 0 || !valid()) return;
+            if (action !== "remove") {
+                autoShare?.stop(team.id);
+                forgetPublication(session?.accountId, team.id);
+            }
+            if (action === "delete") await client.deleteTeam(team.id);
+            else if (action === "leave") await client.leaveTeam(team.id);
+            else if (member) await client.removeMember(team.id, member.id);
+            if (!valid()) return;
+            toast(action === "delete" ? "Team supprimée." : action === "leave" ? "Vous avez quitté la team." : "Membre retiré.");
+            closePage();
+            if (action === "remove") showTeam(team.id, viewerId);
+            else showTeams();
+        } catch (error) {
+            if (!valid()) return;
+            if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+            toast(error instanceof SunbirdGifTeamsError && error.code !== "unavailable" && error.code !== "invalid_response"
+                ? error.message : "Impossible de confirmer cette action. Vérifiez la liste de vos teams avant de réessayer.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+    }
+
+    function present(page: Page, expectedView: number) {
+        closePage();
+        currentPage = host.ui.openPage({
+            title: page.title,
+            sections: page.sections.map(section => section.type === "text" ? section : {
+                ...section,
+                buttons: section.buttons.map(button => ({ ...button, onPress() { if (active && displayedView === expectedView) button.onPress(); } }))
+            })
+        });
+        displayedView = expectedView;
+    }
+
+    async function open(load: () => Promise<Page>) {
+        if (!active) return;
+        const token = getCredential();
+        const nextView = ++view;
+        try {
+            const page = token ? await load() : {
+                title,
+                sections: pairingSections()
+            };
+            if (active && view === nextView && getCredential() === token) present(page, nextView);
+        } catch (error) {
+            if (active && view === nextView && getCredential() === token) {
+                if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+                try { host.ui.toast(error instanceof SunbirdGifTeamsError ? error.message : "Impossible d’ouvrir Teams GIF."); } catch { }
+            }
+        }
+    }
+
+    function folderButtons(accountId: string | undefined): Button[] {
+        if (!folderTools || !accountId) return [];
+        return [{
+            label: "Mes dossiers GIF",
+            onPress() {
+                const selectedView = displayedView;
+                void folderTools.edit(accountId, () => active && selectedView === view && selectedView === displayedView, toast);
+            }
+        }];
+    }
+
+    function pairingSections(): Section[] {
+        const accountId = backpackAccount;
+        const folders = folderButtons(accountId);
+        const cloud = accountId && cloudAccess?.get(accountId);
+        if (accountId && cloud && typeof host.ui.showSheet === "function") {
+            const buttons: Button[] = [{
+                label: "Associer avec le Cloud",
+                onPress() { void pairWithCloud(accountId, toast); }
+            }];
+            try {
+                if (consent?.read(accountId, cloud)) buttons.push({
+                    label: "Oublier l’association automatique",
+                    onPress: () => disconnect(accountId)
+                });
+            } catch { }
+            return [{ type: "buttons", buttons: [...buttons, ...folders] }];
+        }
+        const text = cloudAccess && typeof host.ui.showSheet === "function"
+            ? "Utilisez la commande locale /midnightcord-teams-cloud avec une session Cloud directe, ou /midnightcord-teams avec un code d’association."
+            : "Utilisez la commande locale /midnightcord-teams dans le composeur avec un code d’association.";
+        return [{ type: "text", text }, ...buttonList("Favoris Discord", folders)];
+    }
+
+    function showTeams() {
+        if (!getCredential()) {
+            if (renewing) renewing.requestedView = true;
+            else if (backpackAccount) void resumeRemembered(backpackAccount, true);
+        } else if (session?.accountId) void restorePublications(session.accountId, session.link);
+        showTeamList();
+    }
+
+    function disconnect(accountId: string | undefined) {
+        if (accountId) {
+            try { consent?.forget(accountId); }
+            catch { toast("Association arrêtée. Le choix de reprise n’a pas pu être retiré."); }
+            forgetPublication(accountId);
+        }
+        clearSession();
+        showTeamList();
+    }
+
+    function showTeamList() {
+        void open(async () => {
+            const { viewerId, teams } = await client.listTeams();
+            const sections: Section[] = teams.length
+                ? buttonList("Mes teams", teams.map(team => ({ label: team.name, onPress: () => showTeam(team.id, viewerId) })))
+                : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
+            sections.push({ type: "buttons", buttons: [{
+                label: session?.link.resumeScope ? "Dissocier Teams GIF" : "Dissocier cette session",
+                onPress() { disconnect(session?.accountId); }
+            }, ...folderButtons(session?.accountId ?? backpackAccount)] });
+            return { title, sections };
+        });
+    }
+
+    function showReceived(team: TeamDetail, viewerId: string) {
+        void open(async () => {
+            const members = getReceivedGifMembers(team, viewerId);
+            const showAgain = () => showReceived(team, viewerId);
+            return { title: "GIF reçus", sections: [
+                { type: "buttons", buttons: [{ label: "Revenir à la team", onPress: () => showTeam(team.id, viewerId) }] },
+                ...(members.length ? buttonList("Derniers partages mis à jour", members.map(member => ({
+                    label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(team.id, member.displayName, 0, showAgain, member.id)
+                }))) : [{ type: "text" as const, text: "Aucun autre membre ne partage de GIF." }])
+            ] };
+        });
+    }
+
+    function showTeam(teamId: string, viewerId: string) {
+        void open(async () => {
+            const team = await client.getTeam(teamId);
+            const back = () => showTeam(teamId, viewerId);
+            const sections: Section[] = [
+                { type: "buttons", buttons: [
+                    { label: "Mes teams", onPress: showTeams },
+                    { label: "GIF reçus", onPress: () => showReceived(team, viewerId) },
+                    { label: `Tous les GIF · ${team.gifCount}`, onPress: () => showGifs(teamId, team.name, 0, back) }
+                ] },
+                ...buttonList("Membres", team.members.map(member => ({
+                    label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(teamId, member.displayName, 0, back, member.id)
+                })))
+            ];
+            const access = sunbirdGifTeamsAccess(getCredential());
+            if (team.role === "owner" && access >= 3 && typeof host.ui.showSheet === "function") {
+                sections.push({ type: "buttons", title: "Invitation", buttons: [
+                    { label: "Créer une invitation", onPress() { void manageInvite(teamId, false); } },
+                    { label: "Révoquer l’invitation", onPress() { void manageInvite(teamId, true); } }
+                ] });
+            }
+            if (access >= 4 && typeof host.ui.showSheet === "function") {
+                const buttons: Button[] = [];
+                if (folderTools && session?.accountId) buttons.push({
+                    label: "Partager un dossier GIF",
+                    onPress() { void shareNativeFolder(teamId, viewerId); }
+                });
+                if (autoShare && session?.accountId) {
+                    const { accountId, link } = session;
+                    const authority = publicationAuthority(link, accountId);
+                    const remembered = authority && savedPublications(authority).some(receipt => receipt.teamId === teamId);
+                    if (autoShare.has(teamId) || remembered) buttons.push({
+                        label: "Arrêter la publication automatique",
+                        onPress() {
+                            autoShare.stop(teamId);
+                            forgetPublication(accountId, teamId);
+                            back();
+                        }
+                    });
+                    else {
+                        buttons.push({
+                            label: "Partager automatiquement mes favoris",
+                            onPress() { void startNativeSharing(team, viewerId); }
+                        });
+                        if (folderTools) buttons.push({
+                            label: "Synchroniser un dossier GIF",
+                            onPress() { void startNativeSharing(team, viewerId, true); }
+                        });
+                    }
+                }
+                if (team.mode !== "off") buttons.push({
+                    label: "Désactiver mon partage",
+                    onPress() { void stopSharing(teamId, viewerId); }
+                });
+                if (buttons.length) sections.push({ type: "buttons", title: "Mon partage", buttons });
+            }
+            if (access >= 5 && typeof host.ui.showSheet === "function") {
+                sections.push({ type: "buttons", title: "Gestion de la team", buttons: team.role === "owner" ? [
+                    ...(typeof host.ui.choose === "function" && team.members.some(member => member.role === "member")
+                        ? [{ label: "Retirer un membre", onPress() { void manageTeam(team, viewerId, "remove"); } }] : []),
+                    { label: "Supprimer la team", onPress() { void manageTeam(team, viewerId, "delete"); } }
+                ] : [{ label: "Quitter la team", onPress() { void manageTeam(team, viewerId, "leave"); } }] });
+            }
+            return { title: team.name, sections };
+        });
+    }
+
+    function copyGifLink(url: string) {
+        try { host.ui.copy(url); host.ui.toast("Lien du GIF copié."); } catch { }
+    }
+
+    async function chooseGifLink(gif: GifPage["items"][number]) {
+        const credential = getCredential();
+        if (!credential) return;
+        const hasDirectMedia = gif.src !== gif.url && /\.(?:gif|webp|avif|png|jpe?g|mp4|webm)$/i.test(gif.src.split("?", 1)[0]);
+        if (!host.ui.showSheet || !hasDirectMedia) {
+            copyGifLink(gif.url);
+            return;
+        }
+
+        const previousView = displayedView;
+        let selection: number;
+        try {
+            selection = await host.ui.showSheet({
+                title: "Copier un lien de GIF",
+                text: "Copiez l’adresse partagée par le membre ou l’adresse directe du fichier.",
+                options: ["Copier le lien d’origine", "Copier le lien du média"]
+            });
+        } catch { return; }
+        if (!active || displayedView !== previousView || getCredential() !== credential) return;
+        if (selection === 0) copyGifLink(gif.url);
+        if (selection === 1) copyGifLink(gif.src);
+    }
+
+    function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, memberId?: string, history: number[] = []) {
+        void open(async () => {
+            const result = await client.getSharedGifs(teamId, { offset, limit: pageSize, memberId });
+            const navigation: Button[] = [{ label: "Retour", onPress: back }];
+            const previousOffset = history.at(-1);
+            if (previousOffset !== undefined) navigation.push({
+                label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, memberId, history.slice(0, -1))
+            });
+            const { nextOffset } = result;
+            if (nextOffset !== null) navigation.push({
+                label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, memberId, [...history, offset])
+            });
+            const sections: Section[] = [{ type: "buttons", buttons: navigation }];
+            if (!result.items.length) sections.push({ type: "text", text: "Aucun GIF partagé sur cette page." });
+            else sections.push(...buttonList("Copier un lien de GIF", result.items.map((gif, index) => ({
+                label: `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`,
+                onPress() { void chooseGifLink(gif); }
+            }))));
+            return { title: pageTitle, sections };
+        });
+    }
+
+    return {
+        title, description: "Retrouvez les GIF que vos teams partagent avec vous.",
+        observeAccount(context: CommandContext) { backpackAccount = currentAccount(context); },
+        buttons: [{ label: "Ouvrir Teams GIF", onPress: showTeams }]
+    };
+}

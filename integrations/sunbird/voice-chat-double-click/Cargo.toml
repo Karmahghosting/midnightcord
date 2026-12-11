@@ -1,0 +1,20 @@
+[package]
+name = "midnightcord-voice-chat-double-click"
+description = "Midnightcord VoiceChatDoubleClick for Sunbird"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "e97acae83b985a7ac5d8018110741623c130ecea" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = true

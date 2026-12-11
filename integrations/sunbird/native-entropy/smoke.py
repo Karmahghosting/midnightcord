@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import base64
+import ctypes
+from hashlib import sha256
+from pathlib import Path
+import re
+from secrets import token_bytes
+import subprocess
+import sys
+
+
+dll = Path(sys.argv[1]).resolve(strict=True)
+library = ctypes.CDLL(str(dll))
+library.sunbird_native_init.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+library.sunbird_native_init.restype = ctypes.c_int
+assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(1))) == 0
+assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(0))) != 0
+assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(2))) != 0
+assert library.sunbird_native_init(None) != 0
+
+Reply = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+for name in ("nonce", "protect", "unprotect"):
+    operation = getattr(library, f"midnightcord_cloud_{name}")
+    operation.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
+    operation.restype = None
+received = []
+
+
+@Reply
+def collect(slot, data, size):
+    received.append((slot, size, ctypes.string_at(data, size)))
+
+
+library.midnightcord_cloud_nonce(None, 1, collect, 123)
+library.midnightcord_cloud_nonce(None, 0, Reply(), None)
+assert not received
+
+
+@Reply
+def collect_once_during_reentry(slot, data, size):
+    library.midnightcord_cloud_nonce(None, 0, collect, 456)
+    collect(slot, data, size)
+
+
+library.midnightcord_cloud_nonce(None, 0, collect_once_during_reentry, 123)
+assert len(received) == 1
+for _ in range(255):
+    library.midnightcord_cloud_nonce(None, 0, collect, 123)
+
+assert len(received) == 256
+assert all(slot == 123 and size == 24 and re.fullmatch(rb"[0-9a-f]{24}", value) for slot, size, value in received)
+assert len({value for _, _, value in received}) == len(received)
+print("PASS: Windows x64 ABI, malformed and overlapping requests ignored, 256 unique 12-byte nonces")
+
+
+def call(operation, data):
+    received.clear()
+    payload = ctypes.create_string_buffer(data)
+    operation(payload, len(data), collect, 123)
+    assert payload.raw[:len(data)] == data
+    if not received:
+        return None
+    assert len(received) == 1
+    slot, size, value = received[0]
+    assert slot == 123 and size == len(value)
+    return value
+
+
+protect = library.midnightcord_cloud_protect
+unprotect = library.midnightcord_cloud_unprotect
+account = b"18446744073709551615"
+other_account = b"987654321098765432"
+key = b"mcc1-" + base64.urlsafe_b64encode(token_bytes(32)).rstrip(b"=")
+modes = (b"receive", b"css", b"write", b"writeCss")
+
+
+def wire(owner, mode, payload):
+    return b":".join((owner, mode, payload))
+
+
+blobs = {}
+for mode in modes:
+    protected = call(protect, wire(account, mode, key))
+    assert protected and len(protected) <= 2048 and len(protected) % 2 == 0
+    assert re.fullmatch(rb"[0-9a-f]+", protected)
+    blobs[mode] = protected
+    for metadata_mode in modes:
+        recovered = call(unprotect, wire(account, metadata_mode, protected))
+        assert recovered == (key if metadata_mode == mode else None)
+
+protected = blobs[b"receive"]
+assert call(unprotect, wire(other_account, b"receive", protected)) is None
+assert call(unprotect, wire(account, b"receive", protected.upper())) is None
+assert call(unprotect, wire(account, b"receive", protected[:-1])) is None
+assert call(unprotect, wire(account, b"receive", b"0" * 2050)) is None
+assert call(protect, wire(account, b"receive", key[:-1] + b"B")) is None
+assert call(protect, wire(account, b"receive", key + b"=")) is None
+assert call(protect, wire(b"18446744073709551616", b"receive", key)) is None
+assert call(protect, wire(b"01234567890123456", b"receive", key)) is None
+assert call(protect, wire(b"1234", b"receive", key)) is None
+assert call(protect, b"12345678901234567x" + key) is None
+assert call(protect, account + b":" + key) is None
+assert call(unprotect, account + b":" + protected) is None
+for invalid_mode in (b"", b"READ", b"receive-extra", b"Write", b"writeCSS", b"css\x00", b"css:write"):
+    assert call(protect, wire(account, invalid_mode, key)) is None
+    assert call(unprotect, wire(account, invalid_mode, protected)) is None
+
+tampered = bytearray.fromhex(protected.decode("ascii"))
+tampered[-1] ^= 0x80
+assert call(unprotect, wire(account, b"receive", tampered.hex().encode("ascii"))) is None
+assert call(unprotect, wire(account, b"receive", protected)) == key
+
+process_check = r"""
+import ctypes
+from hashlib import sha256
+import sys
+
+library = ctypes.CDLL(sys.argv[1])
+library.sunbird_native_init.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+library.sunbird_native_init.restype = ctypes.c_int
+assert library.sunbird_native_init(ctypes.byref(ctypes.c_uint32(1))) == 0
+Reply = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+library.midnightcord_cloud_unprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
+library.midnightcord_cloud_unprotect.restype = None
+payload, digest = sys.stdin.buffer.read().split(b'\n')
+check = []
+
+@Reply
+def collect(slot, data, size):
+    check.append(sha256(ctypes.string_at(data, size)).hexdigest().encode('ascii') == digest)
+
+library.midnightcord_cloud_unprotect(ctypes.create_string_buffer(payload), len(payload), collect, None)
+assert check == [True]
+"""
+subprocess.run([sys.executable, "-B", "-c", process_check, str(dll)], check=True,
+               input=wire(account, b"receive", protected) + b"\n" + sha256(key).hexdigest().encode("ascii"),
+               creationflags=subprocess.CREATE_NO_WINDOW)
+print(f"PASS: DPAPI same-user restart, account and consent mode binding, malformed and tampered inputs rejected (blob {len(protected) // 2} bytes)")
