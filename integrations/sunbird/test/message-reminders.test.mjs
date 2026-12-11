@@ -24,8 +24,8 @@ const valid = {
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map() } = {}) {
-    let clock = start;
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start } = {}) {
+    let clock = initialTime;
     let registered;
     let schema;
     let switchAccount;
@@ -204,6 +204,30 @@ test("checks within the host timer limit, notifies once and lets users reschedul
     assert.deepEqual(f.state(), []);
 });
 
+test("snoozes an existing reminder to 9 a.m. on the next local calendar day", async () => {
+    const f = fixture({ enabled: true, initialTime: new Date(2026, 11, 31, 13, 15).getTime() });
+    await f.press(await f.menu(), "Dans une heure");
+    f.advance(hour);
+    await f.wake();
+    assert.equal(f.notices.length, 1);
+    const previous = f.state()[0];
+
+    const stale = await f.manager();
+    const active = await f.manager();
+    assert.equal(stale.closed, true);
+    await f.press(stale, "Demain à 9 h");
+    assert.deepEqual(f.state(), [previous]);
+
+    await f.press(active, "Demain à 9 h");
+    assert.equal(active.closed, true);
+    assert.deepEqual(f.state(), [{
+        ...previous,
+        dueAt: new Date(2027, 0, 1, 9).getTime(),
+        notifiedAt: null
+    }]);
+    assert.match(f.pages.at(-1).sections[0].title, /2027-01-01 à 09:00/);
+});
+
 test("switching accounts, disabling and unloading invalidate pages, actions and notifications", async () => {
     const f = fixture({ enabled: true });
     await f.press(await f.menu(), "Dans une heure");
@@ -216,7 +240,10 @@ test("switching accounts, disabling and unloading invalidate pages, actions and 
     assert.equal(notice.dismissed, true);
     assert.equal(stale.closed, true);
     notice.onPress();
+    const writeCount = f.writes.length;
+    await f.press(stale, "Demain à 9 h");
     await f.press(stale, "Terminer le rappel");
+    assert.equal(f.writes.length, writeCount);
     assert.deepEqual(f.links, []);
     assert.equal(f.state(accountA).length, 1);
     assert.deepEqual(f.state(accountB), []);

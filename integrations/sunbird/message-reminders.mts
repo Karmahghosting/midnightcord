@@ -249,6 +249,9 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                     { label: "Reporter d’une heure", onPress: () => {
                         void change(expected, expectedView, () => service.snooze(record.id, now() + hour), () => showManager(expected, index));
                     } },
+                    { label: "Demain à 9 h", onPress: () => {
+                        void change(expected, expectedView, () => service.snooze(record.id, tomorrowMorning(now())), () => showManager(expected, index));
+                    } },
                     { label: "Terminer le rappel", onPress: () => {
                         void change(expected, expectedView, () => service.dismiss(record.id), () => showManager(expected, index));
                     } }
