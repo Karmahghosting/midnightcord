@@ -1,0 +1,310 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+use std::collections::{BTreeMap, VecDeque};
+
+const MAX_ENTRIES: usize = 48;
+const MAX_PARTICIPANTS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Room {
+    pub(crate) channel: u64,
+    pub(crate) guild: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Location {
+    Joined(Room),
+    Left(Option<u64>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Flags {
+    pub(crate) muted: Option<bool>,
+    pub(crate) deafened: Option<bool>,
+    pub(crate) video: Option<bool>,
+    pub(crate) stream: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Joined,
+    Left,
+    Muted(bool),
+    Deafened(bool),
+    Video(bool),
+    Stream(bool),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Filters {
+    pub(crate) join_leave: bool,
+    pub(crate) mute_deafen: bool,
+    pub(crate) video: bool,
+    pub(crate) stream: bool,
+}
+
+impl Filters {
+    fn logs(self, action: Action) -> bool {
+        match action {
+            Action::Joined | Action::Left => self.join_leave,
+            Action::Muted(_) | Action::Deafened(_) => self.mute_deafen,
+            Action::Video(_) => self.video,
+            Action::Stream(_) => self.stream,
+        }
+    }
+}
+
+struct Member {
+    name: Option<String>,
+    flags: Flags,
+    present: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub(crate) elapsed_ms: u64,
+    pub(crate) user: u64,
+    pub(crate) name: Option<String>,
+    pub(crate) action: Action,
+}
+
+#[derive(Default)]
+pub(crate) struct Journal {
+    account: Option<u64>,
+    device: Option<u64>,
+    room: Option<Room>,
+    started: u64,
+    members: BTreeMap<u64, Member>,
+    entries: VecDeque<Entry>,
+    revision: u64,
+}
+
+impl Journal {
+    fn clear(&mut self) {
+        self.members.clear();
+        self.entries.clear();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn set_account(&mut self, account: Option<u64>) {
+        if self.account != account {
+            self.account = account;
+            self.device = None;
+            self.room = None;
+            self.clear();
+        }
+    }
+
+    pub(crate) fn ready(&mut self, account: u64, device: u64) {
+        if self.account == Some(account) && self.device != Some(device) {
+            self.device = Some(device);
+            self.room = None;
+            self.clear();
+        }
+    }
+
+    pub(crate) fn own_state(&mut self, account: u64, device: u64, location: Location, now: u64) {
+        if self.account != Some(account) || self.device != Some(device) {
+            return;
+        }
+        let next = match location {
+            Location::Joined(room) => Some(room),
+            Location::Left(guild) if self.room.is_some_and(|room| room.guild == guild) => None,
+            Location::Left(_) => return,
+        };
+        if self.room != next {
+            self.room = next;
+            self.started = now;
+            self.clear();
+        }
+    }
+
+    pub(crate) fn room(&self, account: Option<u64>) -> Option<Room> {
+        if account.is_some() && self.account == account { self.room } else { None }
+    }
+
+    pub(crate) fn observes(&self, user: u64, location: Location) -> bool {
+        let Some(room) = self.room else { return false };
+        match location {
+            Location::Joined(next) if next == room => true,
+            Location::Joined(next) if next.guild == room.guild => self.members.get(&user).is_some_and(|member| member.present),
+            Location::Left(guild) if guild == room.guild => self.members.get(&user).is_some_and(|member| member.present),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, user: u64, voice: Location, flags: Flags, name: Option<String>, now: u64, filters: Filters) {
+        let Some(room) = self.room else { return };
+        if self.account == Some(user) {
+            return;
+        }
+        let present = match voice {
+            Location::Joined(next) if next.guild == room.guild => next == room,
+            Location::Left(guild) if guild == room.guild => false,
+            _ => return,
+        };
+        let at_capacity = self.members.len() >= MAX_PARTICIPANTS;
+        let Some(member) = self.members.get_mut(&user) else {
+            // An untracked event could be an update for a person already here.
+            if present && !at_capacity {
+                self.members.insert(user, Member { name, flags, present });
+            }
+            return;
+        };
+
+        if present && name.is_some() { member.name = name; }
+        let mut actions = [None; 4];
+        if present != member.present {
+            actions[0] = Some(if present { Action::Joined } else { Action::Left });
+            member.present = present;
+            member.flags = flags;
+        } else if present {
+            actions = [
+                observed_change(&mut member.flags.muted, flags.muted, Action::Muted),
+                observed_change(&mut member.flags.deafened, flags.deafened, Action::Deafened),
+                observed_change(&mut member.flags.video, flags.video, Action::Video),
+                observed_change(&mut member.flags.stream, flags.stream, Action::Stream),
+            ];
+        }
+        for action in actions.into_iter().flatten().filter(|action| filters.logs(*action)) {
+            if self.entries.len() >= MAX_ENTRIES {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(Entry {
+                elapsed_ms: now.saturating_sub(self.started),
+                user,
+                name: member.name.clone(),
+                action,
+            });
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 { self.revision }
+
+    pub(crate) fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
+        self.entries.iter()
+    }
+}
+
+fn observed_change(previous: &mut Option<bool>, next: Option<bool>, action: fn(bool) -> Action) -> Option<Action> {
+    let next = next?;
+    let old = previous.replace(next)?;
+    (old != next).then(|| action(next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: Room = Room { channel: 100, guild: Some(11) };
+    const SECOND: Room = Room { channel: 200, guild: Some(11) };
+    const FILTERS: Filters = Filters { join_leave: true, mute_deafen: true, video: true, stream: true };
+
+    fn joined() -> Journal {
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_000);
+        journal
+    }
+
+    fn actions(journal: &Journal) -> Vec<Action> {
+        journal.entries().map(|entry| entry.action).collect()
+    }
+
+    #[test]
+    fn requires_both_account_and_matching_device() {
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(2, 123);
+        journal.own_state(1, 123, Location::Joined(ROOM), 0);
+        assert_eq!(journal.room(Some(1)), None);
+        journal.ready(1, 20);
+        journal.own_state(1, 123, Location::Joined(ROOM), 0);
+        assert_eq!(journal.room(Some(1)), None);
+        journal.own_state(1, 20, Location::Joined(ROOM), 0);
+        assert_eq!(journal.room(Some(1)), Some(ROOM));
+        assert_eq!(journal.room(Some(2)), None);
+        journal.own_state(1, 20, Location::Left(None), 0);
+        assert_eq!(journal.room(Some(1)), Some(ROOM));
+    }
+
+    #[test]
+    fn seeds_silently_then_records_real_changes_and_rejoins() {
+        let mut journal = joined();
+        let revision = journal.revision();
+        let flags = Flags { deafened: Some(false), stream: Some(false), ..Flags::default() };
+        journal.observe(2, Location::Joined(ROOM), flags, Some("Test".into()), 1_100, FILTERS);
+        assert!(actions(&journal).is_empty());
+        assert!(journal.observes(2, Location::Left(ROOM.guild)));
+        assert!(!journal.observes(3, Location::Left(ROOM.guild)));
+        journal.observe(2, Location::Joined(ROOM), Flags { deafened: Some(true), stream: Some(true), ..flags }, None, 1_300, FILTERS);
+        journal.observe(2, Location::Joined(ROOM), Flags { deafened: Some(true), stream: Some(true), ..flags }, None, 1_350, FILTERS);
+        journal.observe(2, Location::Left(ROOM.guild), Flags::default(), None, 1_400, FILTERS);
+        journal.observe(2, Location::Joined(ROOM), flags, None, 1_500, FILTERS);
+        assert_eq!(actions(&journal), [Action::Deafened(true), Action::Stream(true), Action::Left, Action::Joined]);
+        let first = journal.entries().next().unwrap();
+        assert_eq!((first.elapsed_ms, first.user, first.name.as_deref()), (300, 2, Some("Test")));
+        assert_eq!(journal.revision(), revision + 4);
+    }
+
+    #[test]
+    fn ignores_outside_events_and_absent_flags() {
+        let mut journal = joined();
+        let other_guild = Room { channel: 300, guild: Some(12) };
+        for (location, flags) in [
+            (Location::Joined(SECOND), Flags { muted: Some(false), ..Flags::default() }),
+            (Location::Joined(ROOM), Flags { muted: Some(false), ..Flags::default() }),
+            (Location::Joined(other_guild), Flags::default()),
+            (Location::Left(None), Flags::default()),
+            (Location::Joined(ROOM), Flags::default()),
+            (Location::Joined(ROOM), Flags { muted: Some(true), ..Flags::default() }),
+        ] {
+            journal.observe(3, location, flags, None, 1_400, FILTERS);
+        }
+        assert_eq!(journal.members.len(), 1);
+        assert_eq!(actions(&journal), [Action::Muted(true)]);
+    }
+
+    #[test]
+    fn clears_history_on_room_account_and_device_change() {
+        let mut journal = joined();
+        journal.observe(2, Location::Joined(ROOM), Flags::default(), None, 1_100, FILTERS);
+        journal.observe(2, Location::Left(ROOM.guild), Flags::default(), None, 1_200, FILTERS);
+        assert_eq!(actions(&journal), [Action::Left]);
+        journal.own_state(1, 123, Location::Joined(SECOND), 2_000);
+        assert!(actions(&journal).is_empty());
+        journal.ready(1, 456);
+        assert_eq!(journal.room(Some(1)), None);
+        journal.own_state(1, 456, Location::Joined(SECOND), 3_000);
+        journal.set_account(Some(2));
+        assert_eq!(journal.room(Some(2)), None);
+        assert!(actions(&journal).is_empty());
+    }
+
+    #[test]
+    fn bounds_both_roster_and_log_and_keeps_most_recent_entries() {
+        let mut journal = joined();
+        for user in 2..400 {
+            journal.observe(user, Location::Joined(ROOM), Flags { video: Some(false), ..Flags::default() }, None, 1_001, FILTERS);
+        }
+        assert_eq!(journal.members.len(), MAX_PARTICIPANTS);
+        for step in 1..100 {
+            let flags = Flags { video: Some(step % 2 == 1), ..Flags::default() };
+            journal.observe(2, Location::Joined(ROOM), flags, None, 1_000 + step, FILTERS);
+        }
+        assert_eq!(journal.entries().count(), MAX_ENTRIES);
+        assert_eq!(journal.entries().next_back().unwrap().elapsed_ms, 99);
+    }
+
+    #[test]
+    fn disabled_filters_do_not_create_retroactive_changes() {
+        let mut journal = joined();
+        let disabled = Filters { video: false, ..FILTERS };
+        journal.observe(2, Location::Joined(ROOM), Flags { video: Some(false), ..Flags::default() }, None, 1_001, disabled);
+        journal.observe(2, Location::Joined(ROOM), Flags { video: Some(true), ..Flags::default() }, None, 1_002, disabled);
+        journal.observe(2, Location::Joined(ROOM), Flags { video: Some(true), ..Flags::default() }, None, 1_003, FILTERS);
+        assert!(actions(&journal).is_empty());
+    }
+}
