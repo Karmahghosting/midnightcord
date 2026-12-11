@@ -1,0 +1,19 @@
+# Alias d’émojis sur Sunbird
+
+Active **Midnightcord Emoji Aliases** dans Sunbird sur un client de bureau compatible. Gère tes alias depuis le composeur.
+
+- `/midnightcord-emoji-alias ajouter` prend un `nom` et un `emoji` Unicode. Un nouveau nom pour le même émoji remplace son alias précédent.
+- `/midnightcord-emoji-alias lister` affiche les alias enregistrés pour le compte actif.
+- `/midnightcord-emoji-alias retirer` supprime l’alias donné dans `nom`.
+
+Saisis `:` puis le début d’un alias pour l’insérer dans ton brouillon. Les alias sont conservés localement, avec un maximum de 32 par compte.
+
+## Compilation
+
+Le composant cible le SDK Sunbird de bureau **v0.8.1**, révision `771cf46b92cd22ccdd1e31ce1d4a046fb4559639`.
+
+    rustup target add wasm32-unknown-unknown
+    cargo test --manifest-path integrations/sunbird/emoji-aliases/Cargo.toml
+    cargo build --manifest-path integrations/sunbird/emoji-aliases/Cargo.toml --release --target wasm32-unknown-unknown
+    wasm-tools component new integrations/sunbird/emoji-aliases/target/wasm32-unknown-unknown/release/midnightcord_emoji_aliases.wasm -o dist/sunbird/Midnightcord-EmojiAliases.wasm
+    wasm-tools validate --features component-model dist/sunbird/Midnightcord-EmojiAliases.wasm

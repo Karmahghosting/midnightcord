@@ -99,6 +99,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien
 
 Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages.
 
+Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Utilise `/midnightcord-emoji-alias ajouter`, `lister` ou `retirer` pour gérer les alias de ton compte. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
+
 Le composant optionnel *dist/sunbird/Midnightcord-QuickMention.wasm* ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. L’action insère la mention dans le brouillon pour que tu puisses l’envoyer quand tu le souhaites.
 
 Le composant optionnel *dist/sunbird/Midnightcord-FavouriteAnything.wasm* affiche l’étoile native de favoris GIF sur les images, les liens d’images et les vidéos, sur Windows et Linux x86-64.
