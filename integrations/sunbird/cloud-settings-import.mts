@@ -12,6 +12,7 @@ import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
@@ -28,6 +29,7 @@ type SettingDefinition = {
 };
 interface CommandContext {
     currentUserId: string | null;
+    channelId?: string | null;
     options?: Record<string, unknown>;
     reply(text: string): string;
 }
@@ -39,7 +41,7 @@ interface Host {
             options: ({
                 name: string; type: "attachment"; required: true; description: string;
             } | {
-                name: string; type: "string"; required: true; description: string; minLength: number; maxLength: number;
+                name: string; type: "text"; required: true; description: string; minLength: number; maxLength: number;
             })[];
             execute(args: string, context: CommandContext): Promise<void>;
         }): void;
@@ -56,7 +58,7 @@ interface Host {
     ui: {
         copy(text: string): void;
         toast?(text: string): void;
-        currentPlace?(): { currentUserId?: string | null; };
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
 }
@@ -343,7 +345,10 @@ export function registerCloudSettingsImport(
         commands: host.commands,
         fetch: host.fetch.bind(host),
         sleep: host.sleep.bind(host),
-        ui: { showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui) }
+        ui: {
+            currentPlace: host.ui.currentPlace?.bind(host.ui),
+            showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui)
+        }
     } : undefined;
     let direct: ReturnType<typeof registerSunbirdCloudDirect> | undefined;
     let firstRun: ReturnType<typeof registerSunbirdCloudFirstRun>;
@@ -396,7 +401,8 @@ export function registerCloudSettingsImport(
             const reply = (message: string) => {
                 try { context.reply(message); } catch { }
             };
-            if (!isActiveAccount(context.currentUserId)) {
+            const accountId = resolveSunbirdCommandAccount(host.ui, context);
+            if (!isActiveAccount(accountId)) {
                 return reply("Compte Discord indisponible. Relance la commande depuis le compte actif.");
             }
             if (pending) return reply("Une restauration est déjà en cours.");
@@ -411,7 +417,8 @@ export function registerCloudSettingsImport(
             const ticket = {};
             pending = ticket;
             try {
-                const active = () => pending === ticket && isActiveAccount(context.currentUserId);
+                const active = () => pending === ticket && isActiveAccount(accountId)
+                    && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
                 let exportData: unknown;
                 let preferences;
                 try {
@@ -452,10 +459,7 @@ export function registerCloudSettingsImport(
                 })];
                 if (!active() || !selected) return;
                 if (selected.theme && theme) {
-                    const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), () => {
-                        if (!active()) return false;
-                        return typeof host.ui.currentPlace !== "function" || host.ui.currentPlace()?.currentUserId === context.currentUserId;
-                    });
+                    const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
                     if (!active() || outcome === "cancelled") return;
                     if (outcome === "stale") return reply("Le thème actif ou le fichier choisi a changé pendant l’aperçu. Relance la restauration.");
                     if (outcome === "failed") return reply("Impossible de confirmer le changement. Vérifie le thème actif dans Sunbird.");

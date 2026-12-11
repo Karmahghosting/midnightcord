@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isWithinPortableSettingsLimit } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 
@@ -26,6 +27,7 @@ interface LoopbackResponse {
 }
 interface CommandContext {
     currentUserId: string | null;
+    channelId?: string | null;
     options?: Record<string, unknown>;
     reply(text: string): string;
 }
@@ -34,13 +36,14 @@ interface Host {
         register(command: {
             name: string;
             description: string;
-            options: { name: string; type: "string"; required: true; minLength: number; maxLength: number; description: string; }[];
+            options: { name: string; type: "text"; required: true; minLength: number; maxLength: number; description: string; }[];
             execute(args: string, context: CommandContext): Promise<void>;
         }): void;
     };
     fetch(url: string, init: { method: "GET" | "PUT"; headers: Record<string, string>; body?: string; }): Promise<LoopbackResponse>;
     sleep(ms: number): Promise<void>;
     ui: {
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast(text: string): void;
     };
@@ -160,9 +163,9 @@ export function registerSunbirdCloudLoopback<Baseline>(
     host.commands.register({
         name: "midnightcord-cloud-demarrer",
         description: "Associer le compagnon Cloud local à cette session Sunbird",
-        options: [{ name: "code", type: "string", required: true, minLength: 48, maxLength: 48, description: "Code de session du compagnon local" }],
+        options: [{ name: "code", type: "text", required: true, minLength: 48, maxLength: 48, description: "Code de session du compagnon local" }],
         async execute(_args, context) {
-            if (!canPair(context.currentUserId)) return status("Compte Discord indisponible.");
+            if (!canPair(resolveSunbirdCommandAccount(host.ui, context))) return status("Compte Discord indisponible.");
             if (isActive() || !canBegin()) return status("Une opération Cloud est déjà en cours.");
             const code = context.options?.code;
             if (typeof code !== "string" || !codePattern.test(code)) return status("Le code du compagnon local est invalide.");

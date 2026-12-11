@@ -103,7 +103,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     }));
     const restore = f.commands.get("midnightcord-restaurer");
     await restore.execute("", {
-        currentUserId: account,
+        currentUserId: null, channelId: "223456789012345678",
         options: { fichier: { filename: "midnightcord.json", data } },
         reply() { return "local"; }
     });

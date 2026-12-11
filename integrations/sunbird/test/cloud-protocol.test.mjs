@@ -586,6 +586,7 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
             }
         },
         ui: {
+            currentPlace: () => ({ currentUserId: activeAccount, channelId: "223456789012345678" }),
             toast(value) { messages.push(value); },
             async showSheet(sheet) {
                 views.push(sheet);
@@ -602,9 +603,17 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
 
     const start = async () => {
         nextPoll = Promise.withResolvers();
+        const rejectedFile = Buffer.from(key);
         await commands.get("midnightcord-cloud-direct").execute("", {
-            currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+            currentUserId: null, channelId: "323456789012345678", options: { fichier: { data: rejectedFile } }
         });
+        assert.ok(rejectedFile.every(byte => byte === 0));
+        assert.equal(registration.isActive(), false);
+        const selectedFile = Buffer.from(key);
+        await commands.get("midnightcord-cloud-direct").execute("", {
+            currentUserId: null, channelId: "223456789012345678", options: { fichier: { data: selectedFile } }
+        });
+        assert.ok(selectedFile.every(byte => byte === 0));
         await nextPoll.promise;
     };
     await start();

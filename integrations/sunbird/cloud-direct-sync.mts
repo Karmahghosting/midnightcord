@@ -14,6 +14,7 @@ import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudCheckpointItem, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
 import { createUploadCheckpoint } from "./cloud-upload-checkpoint.mjs";
 import { createSunbirdUploadProgress, type SunbirdUploadItem, type SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferences } from "./preferences.ts";
@@ -44,6 +45,7 @@ interface InitialSelection {
 
 interface CommandContext {
     currentUserId: string | null;
+    channelId?: string | null;
     options?: Record<string, unknown>;
 }
 
@@ -66,14 +68,14 @@ interface Host {
     prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast(text: string): void;
         copy?(text: string): void;
     };
 }
 
-function readKeyFile(file: unknown) {
-    const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
+function readKeyFile(data: unknown) {
     if (!(data instanceof Uint8Array) || data.byteLength < 48 || data.byteLength > maxKeyFileBytes) {
         throw new Error("Clé Cloud invalide.");
     }
@@ -877,18 +879,25 @@ export function registerSunbirdCloudDirect<Baseline>(
         description: "Synchroniser les réglages chiffrés directement avec Midnightcord Cloud",
         options: [{ name: "fichier", type: "attachment", required: true, description: "Fichier local contenant uniquement la clé Cloud Midnightcord" }],
         async execute(_args, context) {
-            const current = beginPairing(context.currentUserId);
-            if (!current) return;
+            const file = context.options?.fichier;
+            const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
+            let current: Pairing | undefined;
             try {
+                current = beginPairing(resolveSunbirdCommandAccount(host.ui, context));
+                if (!current) return;
                 let cloudKey: string;
                 try {
-                    cloudKey = readKeyFile(context.options?.fichier);
+                    cloudKey = readKeyFile(data);
                     current.crypto = createSunbirdCloudCrypto(cloudKey);
                 } catch { return status("Choisis un fichier local contenant uniquement une clé Cloud Midnightcord valide."); }
+                finally { if (data instanceof Uint8Array) data.fill(0); }
                 await configure(current, cloudKey);
             } catch {
-                if (canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
-            } finally { releasePairing(current); }
+                if (current && canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
+            } finally {
+                if (!current && data instanceof Uint8Array) data.fill(0);
+                if (current) releasePairing(current);
+            }
         }
     });
 
