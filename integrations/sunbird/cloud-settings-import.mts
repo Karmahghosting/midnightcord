@@ -132,6 +132,24 @@ export function registerCloudSettingsImport(
         return { applied: true, needsRestart };
     }
 
+    function previewPlan({ changes, unavailable }: ReturnType<typeof plan>) {
+        return changes.map(({ previous, value, definition }) =>
+            definition.title + " · " + choice(previous, definition) + " → " + choice(value, definition)
+        ).join("\n") + (unavailable.length ? "\n\nRéglages indisponibles pour cet import\n" + unavailable.join("\n") : "");
+    }
+
+    function prepareSettingsDownload(preferences: Preferences) {
+        const proposed = plan(preferences);
+        const { changes } = proposed;
+        if (!changes.length) return;
+        const isUnchanged = () => changes.every(({ key, previous }) => settings[key] === previous);
+        return {
+            preview: previewPlan(proposed),
+            isUnchanged,
+            apply: () => isUnchanged() ? apply(changes) : { applied: false, needsRestart: false }
+        };
+    }
+
     function capture() {
         const baseline = new Map<string, Value>();
         for (const field of portableSettingFields) {
@@ -243,7 +261,7 @@ export function registerCloudSettingsImport(
         const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
         const remembered = nativeCloud && createSunbirdRememberedCloud(host.storage, nativeCloud, getAccount);
         direct = registerSunbirdCloudDirect(
-            { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered, prepareInitialSettings },
+            { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered, prepareInitialSettings, prepareSettingsDownload },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile
         );
     }
@@ -295,18 +313,16 @@ export function registerCloudSettingsImport(
                     return reply("Le fichier de réglages Sunbird est illisible.");
                 }
 
-                const { changes, unavailable } = plan(preferences);
+                const proposed = plan(preferences);
+                const { changes, unavailable } = proposed;
 
                 const unavailableText = unavailable.length ? "\n\nRéglages indisponibles pour cet import\n" + unavailable.join("\n") : "";
                 if (!changes.length) {
                     return reply(unavailable.length ? "Aucun réglage modifiable sur cette version." + unavailableText : "Aucun réglage à modifier.");
                 }
-                const preview = changes.map(({ previous, value, definition }) =>
-                    definition.title + " · " + choice(previous, definition) + " → " + choice(value, definition)
-                ).join("\n");
                 const selected = await host.ui.showSheet({
                     title,
-                    text: "Ces réglages seront appliqués à cette installation Sunbird.\n\n" + preview + unavailableText,
+                    text: "Ces réglages seront appliqués à cette installation Sunbird.\n\n" + previewPlan(proposed),
                     options: ["Appliquer", "Annuler"]
                 });
                 if (pending !== ticket || selected !== 0) return;
@@ -334,21 +350,23 @@ export function registerCloudSettingsImport(
         description: "Sélectionne /midnightcord-restaurer dans les commandes locales Sunbird pour appliquer un fichier de réglages exporté depuis Midnightcord Cloud.",
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         readThemeSelection: direct?.readThemeSelection,
-        buttons: [{
-            label: "Copier mes réglages",
-            onPress() {
-                if (unloaded) return;
-                const plugins: Preferences = {};
-                for (const field of portableSettingFields) {
-                    const { plugin, key } = field;
-                    const value = backupValue(field, settings[key]);
-                    if (value !== undefined) {
-                        writePortableSetting(plugins[plugin] ??= {}, field, value);
+        get buttons() {
+            return [{
+                label: "Copier mes réglages",
+                onPress() {
+                    if (unloaded) return;
+                    const plugins: Preferences = {};
+                    for (const field of portableSettingFields) {
+                        const { plugin, key } = field;
+                        const value = backupValue(field, settings[key]);
+                        if (value !== undefined) {
+                            writePortableSetting(plugins[plugin] ??= {}, field, value);
+                        }
                     }
+                    host.ui.copy(JSON.stringify({ plugins }, null, 2));
+                    host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
-                host.ui.copy(JSON.stringify({ plugins }, null, 2));
-                host.ui.toast?.("Réglages Midnightcord copiés.");
-            }
-        }, ...(sync ? [sync.stopButton] : []), ...(direct ? [direct.historyButton, direct.stopButton] : [])]
+            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [...direct.manualButtons, direct.historyButton, direct.stopButton] : [])];
+        }
     };
 }

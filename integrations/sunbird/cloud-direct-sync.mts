@@ -9,6 +9,8 @@ import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
+import { runManualCloudDownload } from "./cloud-manual-download.mjs";
+import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudMode } from "./cloud-remembered.mjs";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import * as preferencesModule from "./preferences.ts";
@@ -25,6 +27,7 @@ const startupRetryMs = [1_000, 3_000, 10_000, 20_000, 30_000];
 
 type CloudSession = ReturnType<typeof createSunbirdCloudCrypto>;
 type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
+type DirectMode = SunbirdCloudMode | "manual";
 interface PendingWrite {
     plugins: SunbirdPreferences;
     acknowledge(): void;
@@ -55,6 +58,7 @@ interface Host {
     themes?: Partial<SunbirdQuickCssHost>;
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
     prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
+    prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
@@ -84,11 +88,12 @@ export function registerSunbirdCloudDirect<Baseline>(
     interface Session {
         accountId: string;
         persistent: boolean;
+        manual: boolean;
         crypto: CloudSession;
         cloud: Cloud;
         deadline: number;
         settings: Baseline;
-        historyOpen?: boolean;
+        actionOpen?: boolean;
         receiving?: Promise<boolean>;
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
         nonceSource?: SunbirdCloudNonceSource;
@@ -108,7 +113,10 @@ export function registerSunbirdCloudDirect<Baseline>(
         try { host.ui.toast(message); } catch { }
     }
 
-    function isActive() { return Boolean(session || pairing); }
+    function isActive() {
+        if (session && !isCurrent(session)) stop();
+        return Boolean(session || pairing);
+    }
 
     function stop() {
         startup = undefined;
@@ -143,7 +151,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         },
         onSession(listener) {
             teamsListeners.add(listener);
-            if (session && isCurrent(session)) listener(session.accountId);
+            if (session && !session.manual && isCurrent(session)) listener(session.accountId);
             return () => { teamsListeners.delete(listener); };
         },
         onPublicationRevoked(listener) {
@@ -163,14 +171,15 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
-    async function prepareMode(mode: SunbirdCloudMode, css: ReturnType<typeof prepareSunbirdQuickCss>) {
+    async function prepareMode(mode: DirectMode, css: ReturnType<typeof prepareSunbirdQuickCss>) {
+        if (mode === "manual") return { manual: true };
         if ((mode === "css" || mode === "writeCss") && !css) {
             throw new Error("Ce mode Cloud nécessite l’API QuickCSS de Sunbird.");
         }
         const writes = mode === "write" || mode === "writeCss";
         const nonceSource = writes ? await host.prepareNonceSource?.() : undefined;
         if (writes && !nonceSource) throw new Error("La source d’aléa Cloud est indisponible.");
-        return { nonceSource, css: mode === "css" || mode === "writeCss" ? css : undefined };
+        return { manual: false, nonceSource, css: mode === "css" || mode === "writeCss" ? css : undefined };
     }
 
     function startSession(current: Pairing, settings: Baseline, options: Awaited<ReturnType<typeof prepareMode>>, persistent: boolean) {
@@ -182,9 +191,21 @@ export function registerSunbirdCloudDirect<Baseline>(
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
         };
         pairing = undefined;
-        void poll(session);
-        for (const listener of teamsListeners) {
-            try { listener(accountId); } catch { }
+        if (session.manual) {
+            void expireManual(session);
+        } else {
+            void poll(session);
+            for (const listener of teamsListeners) {
+                try { listener(accountId); } catch { }
+            }
+        }
+    }
+
+    async function expireManual(current: Session) {
+        try { await host.sleep(Math.max(0, current.deadline - Date.now())); } catch { }
+        if (session === current && !isCurrent(current)) {
+            stop();
+            status("La session Cloud manuelle a expiré.");
         }
     }
 
@@ -300,7 +321,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     async function poll(current: Session) {
         let hadError = false;
         while (isCurrent(current)) {
-            let success = current.historyOpen === true;
+            let success = current.actionOpen === true;
             try {
                 if (!success) {
                     current.receiving = receive(current);
@@ -325,6 +346,35 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (session === current) {
             stop();
             status("Synchronisation Cloud directe arrêtée.");
+        }
+    }
+
+    async function runManualTransfer(direction: "upload" | "download") {
+        const current = session;
+        if (!current?.manual || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        current.actionOpen = true;
+        const active = () => isCurrent(current) && canPair(current.accountId);
+        try {
+            const { cloud, crypto } = current;
+            const { themes, prepareInitialSettings, prepareSettingsDownload, ui } = host;
+            if (direction === "upload") {
+                const nonceSource = await host.prepareNonceSource?.();
+                if (!active()) return;
+                if (!nonceSource) return status("Le chiffrement des envois Cloud n’est pas disponible sur cet appareil.");
+                await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes, prepareInitialSettings, ui, active });
+            } else {
+                await runManualCloudDownload({
+                    cloud, crypto, themes, prepareSettingsDownload: prepareSettingsDownload ?? (() => undefined), ui, active
+                });
+            }
+        } catch (error) {
+            if (!active()) return;
+            if (isUnauthorized(error)) {
+                stop();
+                status("La clé a été refusée. La session Cloud manuelle est arrêtée.");
+            } else status("Le transfert Cloud n’a pas pu être terminé.");
+        } finally {
+            current.actionOpen = false;
         }
     }
 
@@ -369,8 +419,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (!current || !isCurrent(current) || !canPair(current.accountId)) {
             return status("Démarre la synchronisation directe pour consulter l’historique Cloud.");
         }
-        if (current.historyOpen) return;
-        current.historyOpen = true;
+        if (current.actionOpen) return;
+        current.actionOpen = true;
         const active = () => isCurrent(current) && canPair(current.accountId);
         const versionLabel = (entry: CloudManifestEntry) => "v" + entry.version + " · " + entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
         try {
@@ -378,7 +428,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!active()) return;
 
             let key: CloudManifestEntry["key"] = "settings";
-            if (current.css) {
+            if (current.css || (current.manual && typeof host.themes?.quickCss === "function")) {
                 const choice = await host.ui.showSheet({
                     title: historyTitle, text: "Choisis la sauvegarde dont tu veux voir les versions.",
                     options: ["Réglages", "QuickCSS", "Annuler"]
@@ -455,7 +505,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 ? "La sauvegarde a changé sur un autre appareil. Rouvre l’historique avant de réessayer."
                 : "Impossible de consulter ou de restaurer cette version Cloud.");
         } finally {
-            current.historyOpen = false;
+            current.actionOpen = false;
         }
     }
 
@@ -480,7 +530,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             pairing = current;
             try {
                 const css = prepareSunbirdQuickCss(host.themes, status);
-                const modes: { label: string; kind: SunbirdCloudMode; }[] = [
+                const modes: { label: string; kind: DirectMode; }[] = [
                     { label: "Recevoir les réglages", kind: "receive" },
                 ];
                 if (css) modes.push({ label: "Inclure le QuickCSS", kind: "css" });
@@ -488,10 +538,12 @@ export function registerSunbirdCloudDirect<Baseline>(
                     modes.push({ label: "Envoyer et recevoir les réglages", kind: "write" });
                     if (css) modes.push({ label: "Envoyer et recevoir avec QuickCSS", kind: "writeCss" });
                 }
+                modes.push({ label: "Transferts manuels", kind: "manual" });
                 const choice = await host.ui.showSheet({
                     title,
                     text: "La première lecture applique les réglages compatibles. Les modes QuickCSS synchronisent la feuille enregistrée par Sunbird."
-                        + (host.prepareNonceSource ? "\n\nEn mode bidirectionnel, les changements apportés ensuite aux éléments sélectionnés sont envoyés au Cloud." : ""),
+                        + (host.prepareNonceSource ? "\n\nEn mode bidirectionnel, les changements apportés ensuite aux éléments sélectionnés sont envoyés au Cloud." : "")
+                        + "\n\nUtilise les boutons de Backpack pour déclencher chaque transfert en mode manuel.",
                     options: [...modes.map(({ label }) => label), "Annuler"]
                 });
                 const mode = modes[choice]?.kind;
@@ -501,15 +553,17 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (remembered) {
                     const lifetime = await host.ui.showSheet({
                         title,
-                        text: "Windows peut protéger la clé pour que cette synchronisation reprenne après un redémarrage, sur ce PC et pour ce compte. Le mode temporaire oublie toute clé précédemment enregistrée pour ce compte.",
-                        options: ["Pour cette session", "Reprendre sur ce PC", "Annuler"]
+                        text: mode === "manual"
+                            ? "Les transferts manuels sont disponibles pendant 30 minutes. Continuer retire la reprise automatique enregistrée pour ce compte."
+                            : "Windows peut protéger la clé pour que cette synchronisation reprenne après un redémarrage, sur ce PC et pour ce compte. Le mode temporaire oublie toute clé précédemment enregistrée pour ce compte.",
+                        options: mode === "manual" ? ["Pour cette session", "Annuler"] : ["Pour cette session", "Reprendre sur ce PC", "Annuler"]
                     });
-                    if (!canContinue(current) || (lifetime !== 0 && lifetime !== 1)) return;
-                    persistent = lifetime === 1;
+                    if (!canContinue(current) || (lifetime !== 0 && (mode === "manual" || lifetime !== 1))) return;
+                    persistent = mode !== "manual" && lifetime === 1;
                 }
                 const options = await prepareMode(mode, css);
                 if (!canContinue(current)) return;
-                if (remembered && persistent) {
+                if (remembered && persistent && mode !== "manual") {
                     if (!await remembered.remember(accountId, mode, cloudKey, () => canContinue(current))) return;
                 } else if (remembered?.forget(accountId)) {
                     revokePublication(accountId);
@@ -530,6 +584,14 @@ export function registerSunbirdCloudDirect<Baseline>(
         resumeOnStartup,
         gifTeamsCloudAccess,
         historyButton: { label: historyTitle, onPress: openHistory },
+        get manualButtons() {
+            const current = session;
+            if (!current?.manual || !isCurrent(current) || !canPair(current.accountId)) return [];
+            return [
+                { label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") },
+                ...(host.prepareNonceSource ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : [])
+            ];
+        },
         readThemeSelection() {
             const current = session;
             if (current && isCurrent(current) && canPair(current.accountId)) return current.settingsSnapshot?.enabledThemes?.slice();

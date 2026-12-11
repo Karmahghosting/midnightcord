@@ -1,0 +1,136 @@
+/*
+ * Review one encrypted Cloud backup before applying it to this device.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
+import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
+import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
+import { type createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
+import { readSunbirdCloudJsonQuickCss, readSunbirdCloudSettingsSnapshot } from "./cloud-json-restore.mjs";
+import type { SunbirdPreferences } from "./preferences.ts";
+
+type Cloud = Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getManifest" | "getSettings" | "getQuickCss">;
+type Crypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt">;
+
+export interface SunbirdManualSettingsDownload {
+    preview: string;
+    isUnchanged(): boolean;
+    apply(): { applied: boolean; needsRestart: boolean; };
+}
+
+interface DownloadOptions {
+    cloud: Cloud;
+    crypto: Crypto;
+    themes?: Partial<SunbirdQuickCssHost>;
+    prepareSettingsDownload(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
+    ui: {
+        showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        toast(message: string): void;
+    };
+    active(): boolean;
+}
+
+const title = "Recevoir maintenant";
+const changedRemote = "La sauvegarde Cloud a changé. Relance la réception pour examiner la nouvelle version.";
+const maxCssPreview = 1_200;
+
+function getQuickCssHost(themes: DownloadOptions["themes"]) {
+    if (typeof themes?.quickCss !== "function" || typeof themes.setQuickCss !== "function"
+        || typeof themes.supported !== "function") return;
+    const supported = themes.supported.bind(themes);
+    try { if (!supported()) return; } catch { return; }
+    return { supported, read: themes.quickCss.bind(themes), write: themes.setQuickCss.bind(themes) };
+}
+
+function prepareQuickCssDownload(host: NonNullable<ReturnType<typeof getQuickCssHost>>, css: string): SunbirdManualSettingsDownload | undefined {
+    const original = host.read();
+    if (typeof original !== "string" || (original.trim() ? original : "") === css) return;
+    let preview = "Cette version contient une feuille vide. L’appliquer effacera le QuickCSS local.";
+    if (css) {
+        const excerpt = css.slice(0, maxCssPreview).replace(/[\p{Bidi_Control}\p{Cc}\uD800-\uDFFF]/gu,
+            character => "\n\r\t".includes(character) ? character : "�");
+        preview = "Cette feuille remplacera ton QuickCSS local.\n\n"
+            + (css.length > maxCssPreview ? "Début du QuickCSS Cloud" : "QuickCSS Cloud") + "\n\n" + excerpt;
+    }
+    return {
+        preview,
+        isUnchanged: () => host.supported() && host.read() === original,
+        apply: () => ({ applied: host.write(css, original), needsRestart: false })
+    };
+}
+
+function sameRevision(entry: CloudManifestEntry, current: CloudManifestEntry | undefined) {
+    return current?.etag === entry.etag && current.size === entry.size && current.updatedAt === entry.updatedAt;
+}
+
+export async function runManualCloudDownload({ cloud, crypto, themes, prepareSettingsDownload, ui, active }: DownloadOptions) {
+    if (!active()) return;
+    try {
+        const quickCss = getQuickCssHost(themes);
+        const { entries } = await cloud.getManifest();
+        if (!active()) return;
+        const choices = [
+            { label: "Réglages", entry: entries.find(entry => entry.key === "settings") },
+            { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss") }
+        ].flatMap(({ label, entry }) => entry ? [{ label, entry }] : []);
+        if (!choices.length) {
+            return ui.toast(entries.some(entry => entry.key === "quickCss")
+                ? "Cette version de Sunbird ne peut pas appliquer le QuickCSS Cloud."
+                : "Aucune sauvegarde Cloud disponible à recevoir.");
+        }
+        const choice = choices.length === 1 ? 0 : await ui.showSheet({
+            title, text: "Choisis la sauvegarde à appliquer sur cet appareil.",
+            options: [...choices.map(({ label }) => label), "Annuler"]
+        });
+        const selected = choices[choice];
+        if (!active() || !selected) return;
+
+        const session: Crypto = {
+            decrypt(ciphertext) {
+                if (!active()) throw new SunbirdCloudJsonError("credential_changed");
+                return crypto.decrypt(ciphertext);
+            }
+        };
+        const { entry, label } = selected;
+        let plan: SunbirdManualSettingsDownload | undefined;
+        if (entry.key === "settings") {
+            const { preferences } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
+            if (!active()) return;
+            plan = prepareSettingsDownload(preferences);
+        } else if (quickCss) {
+            const css = await readSunbirdCloudJsonQuickCss(cloud, session, entry);
+            if (!active()) return;
+            plan = prepareQuickCssDownload(quickCss, css);
+        }
+        if (!plan) return ui.toast(entry.key === "settings"
+            ? "Aucun réglage compatible à modifier sur cet appareil."
+            : "Le QuickCSS Cloud correspond déjà à la feuille locale.");
+        const version = "v" + entry.version;
+        const date = entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
+        const confirmed = await ui.showSheet({
+            title: label + " Cloud · " + version,
+            text: "Sauvegarde du " + date + "\n\n" + plan.preview,
+            options: ["Appliquer sur cet appareil", "Annuler"]
+        });
+        if (confirmed !== 0 || !active()) return;
+        const latest = (await cloud.getManifest()).entries.find(item => item.key === entry.key);
+        if (!active()) return;
+        if (!sameRevision(entry, latest)) return ui.toast(changedRemote);
+        const unchanged = plan.isUnchanged();
+        if (!active()) return;
+        if (!unchanged) return ui.toast("Les valeurs locales ont changé pendant l’aperçu. Relance la réception.");
+        const { applied, needsRestart } = plan.apply();
+        if (!active()) return;
+        if (!applied) return ui.toast("Impossible d’appliquer la sauvegarde. Relance la réception si les valeurs locales ont changé.");
+        const result = entry.key === "settings" ? "Réglages reçus" : "QuickCSS reçu";
+        ui.toast(result + " sur cet appareil · " + version + (needsRestart ? ". Redémarre Sunbird pour terminer." : "."));
+    } catch (error) {
+        if (!active()) return;
+        if (error instanceof SunbirdCloudJsonError) {
+            if (error.code === "unauthorized") throw error;
+            if (error.code === "version_conflict" || error.code === "not_found") return ui.toast(changedRemote);
+        }
+        ui.toast("Impossible de recevoir cette sauvegarde Cloud.");
+    }
+}

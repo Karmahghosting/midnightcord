@@ -772,6 +772,110 @@ test("Sunbird seeds an empty Cloud with confirmed Classic-compatible settings an
     assert.deepEqual(await readSettings(), winningBackup);
 });
 
+test("manual direct mode transfers only from Backpack and keeps Classic settings outside the selection", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const key = createCloudKey();
+    const authorization = "Bearer " + await deriveCloudAuthorization(key);
+    const headers = { Authorization: authorization, "Content-Type": "application/octet-stream" };
+    const original = {
+        settings: { plugins: { UnitConverter: { myUnits: "metric" }, ClassicOnly: { enabled: true } } }
+    };
+    const bytes = await encryptCloudPayload(key, JSON.stringify(original));
+    const stored = await request(settingsPath, { method: "PUT", headers: {
+        ...headers, "If-Match": "*", "X-Midnightcord-Checksum": await checksumBytes(bytes)
+    }, body: bytes });
+    assert.equal(stored.status, 201);
+    const initialEntry = await stored.json();
+
+    let units = "imperial";
+    let nonceSources = 0;
+    let switched;
+    let onConfirmation;
+    const requests = [];
+    const commands = new Map();
+    const messages = [];
+    const cleanups = [];
+    const host = {
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch(change) { switched = change; },
+        onUnload(cleanup) { cleanups.push(cleanup); },
+        sleep() { return new Promise(() => {}); },
+        async fetch(url, init) {
+            const response = await transport(url, init);
+            requests.push({ path: new URL(url).pathname, method: init.method, match: init.headers["If-Match"] });
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        ui: {
+            copy() {},
+            toast(value) { messages.push(value); },
+            async showSheet(sheet) {
+                for (const label of ["Transferts manuels", "Réglages modifiés"]) {
+                    if (sheet.options.includes(label)) return sheet.options.indexOf(label);
+                }
+                if (sheet.options.includes("Appliquer sur cet appareil") || sheet.options.includes("Confirmer l’envoi")) {
+                    onConfirmation?.(sheet);
+                    return 0;
+                }
+                return -1;
+            }
+        }
+    };
+    const module = registerCloudSettingsImport(host, {
+        unitConverterUnits: { title: "Unités", default: "metric" }
+    }, {
+        get unitConverterUnits() { return units; },
+        set unitConverterUnits(value) { units = value; }
+    }, { prepareNonceSource: async () => { nonceSources++; return () => randomBytes(12); } });
+    t.after(() => cleanups.forEach(cleanup => cleanup()));
+    assert.equal(module.buttons.some(button => button.label === "Télécharger du Cloud"), false);
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+    });
+    assert.deepEqual(requests, []);
+    assert.equal(units, "imperial");
+    assert.equal(nonceSources, 0);
+
+    const { onPress: receive } = module.buttons.find(button => button.label === "Télécharger du Cloud");
+    const { onPress: send } = module.buttons.find(button => button.label === "Envoyer vers le Cloud");
+    onConfirmation = sheet => {
+        assert.match(sheet.title, /v1/);
+        assert.match(sheet.text, /Unités · impérial → métrique/);
+    };
+    await receive();
+    assert.equal(units, "metric");
+    assert.deepEqual(requests.map(({ path, method }) => [method, path]), [
+        ["GET", manifestPath], ["GET", settingsPath], ["GET", manifestPath]
+    ]);
+    assert.equal(nonceSources, 0);
+
+    units = "imperial";
+    onConfirmation = sheet => {
+        assert.match(sheet.text, /Cloud est la v1/);
+        assert.match(sheet.text, /Unités · impérial/);
+    };
+    await send();
+    assert.equal(nonceSources, 1);
+    assert.deepEqual(requests.at(-1), { path: settingsPath, method: "PUT", match: initialEntry.etag });
+    const response = await request(settingsPath, { headers });
+    const plaintext = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+    assert.deepEqual(JSON.parse(plaintext), {
+        settings: { plugins: { UnitConverter: { myUnits: "imperial" }, ClassicOnly: { enabled: true } } }
+    });
+    assert.equal(response.headers.get("x-midnightcord-version"), "2");
+
+    units = "metric";
+    onConfirmation = () => switched("223456789012345678");
+    await receive();
+    assert.equal(units, "metric");
+    assert.equal(module.buttons.some(button => button.label === "Télécharger du Cloud"), false);
+    const requestCount = requests.length;
+    await send();
+    assert.equal(requests.length, requestCount);
+    assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
+});
+
 test("the current Cloud account can pair Teams GIF inside Sunbird using the real isolated API", { timeout: 5000 }, async t => {
     const { request } = await localCloud(t);
     const key = createCloudKey();
