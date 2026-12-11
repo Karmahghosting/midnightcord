@@ -44,7 +44,7 @@ interface Host {
             name: string;
             description: string;
             options: readonly (
-                { name: string; description: string; type: "string"; required: true; minLength: number; maxLength: number; }
+                { name: string; description: string; type: "string"; required: boolean; minLength: number; maxLength: number; }
                 | { name: string; description: string; type: "attachment"; required: true; }
             )[];
             execute(args: string, context: CommandContext): Promise<void>;

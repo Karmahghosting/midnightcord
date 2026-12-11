@@ -24,6 +24,13 @@ function fingerprint({ url }) {
     return createHash("sha256").update(url, "ascii").digest("base64url");
 }
 
+function exportFile(...folders) {
+    return {
+        filename: "gif-collections.json",
+        data: Buffer.from(JSON.stringify({ collections: folders.map(folder => ({ type: "Category", ...folder })) }))
+    };
+}
+
 function fixture(initial = {}, { nativeMenu = false } = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
@@ -123,6 +130,77 @@ function fixture(initial = {}, { nativeMenu = false } = {}) {
     };
 }
 
+test("imports one Classic collection as a reusable local folder with only existing native favorites", async () => {
+    const first = gif(1);
+    const second = gif(2);
+    const missing = gif(3, "?tag=private-fixture");
+    const signed = { ...gif(4), url: "https://cdn.discordapp.com/attachments/1/2/img.webp?hm=fixture-signed" };
+    const file = exportFile(
+        { name: "Autre dossier", gifs: [gif(5)] },
+        { name: "Collection Classic", gifs: [second, missing, first, second, signed] }
+    );
+    const f = fixture({ [firstAccount]: [{ name: "Déjà présent", selected: [] }] });
+    f.setFavorites(firstAccount, [first, second, gif(5)]);
+    assert.deepEqual(f.commands.get(commandPrefix + "importer").options.map(({ name, type, required }) => [name, type, required]),
+        [["fichier", "attachment", true], ["nom", "string", false]]);
+
+    const pending = f.run("importer", { fichier: file, nom: "Mes GIF importés" });
+    const choosing = await f.takeDialog("choice", /Dossier GifCollections à importer/);
+    assert.deepEqual(f.favoriteReads, []);
+    f.select(choosing, /^Collection Classic/);
+    const confirmation = await f.takeDialog("confirmation", /^Mes GIF importés$/);
+    assert.match(confirmation.sheet.text, /2 GIF déjà dans vos favoris Discord/);
+    assert.match(confirmation.sheet.text, /2 GIF absents ou non partageables/);
+    assert.doesNotMatch(confirmation.sheet.text, /https|private-fixture|fixture-signed/);
+    assert.deepEqual(f.writes, []);
+    f.select(confirmation, "Créer le dossier");
+    await pending;
+
+    assert.deepEqual(f.folders(firstAccount), [
+        { name: "Déjà présent", selected: [] },
+        { name: "Mes GIF importés", selected: [fingerprint(second), fingerprint(first)] }
+    ]);
+    assert.deepEqual(f.favoriteReads, [firstAccount, firstAccount]);
+    assert.equal(f.writes.length, 1);
+    assert.doesNotMatch(JSON.stringify(f.writes), /https|private-fixture|fixture-signed/);
+    assert.equal(f.registry(secondAccount), undefined);
+    assert.match(f.replies.at(-1), /Dossier importé · 2 GIF/);
+    const imported = f.registry(firstAccount).folders.at(-1);
+    assert.deepEqual(f.controller.resumeAutomaticSharing(firstAccount, imported.id).select([first, second, missing]), [first, second]);
+});
+
+test("folder import declines a cancelled, stale or conflicting selection", async () => {
+    const existing = gif(1);
+    const file = exportFile({ name: "Collection Classic", gifs: [existing] });
+    for (const outcome of ["cancel", "account", "favorites", "duplicate"]) {
+        const f = fixture();
+        f.setFavorites(firstAccount, [existing]);
+        const pending = f.run("importer", { fichier: file });
+        f.select(await f.takeDialog("choice", /Dossier GifCollections/), /^Collection Classic/);
+        const confirm = await f.takeDialog("confirmation", /^Collection Classic$/);
+        if (outcome === "account") f.switchTo(secondAccount);
+        if (outcome === "favorites") f.setFavorites(firstAccount, []);
+        if (outcome === "duplicate") f.replaceFolders(firstAccount, [{ name: "Collection Classic", selected: [fingerprint(existing)] }]);
+        f.select(confirm, outcome === "cancel" ? "Annuler" : "Créer le dossier");
+        await pending;
+        assert.deepEqual(f.writes, [], outcome);
+        if (outcome === "favorites") assert.match(f.replies.at(-1), /Les favoris Discord ont changé/);
+        else if (outcome === "duplicate") assert.match(f.replies.at(-1), /Un dossier porte déjà ce nom/);
+        else assert.deepEqual(f.replies, []);
+    }
+});
+
+test("an exported collection without matching native favorites cannot create a misleading empty folder", async () => {
+    const f = fixture();
+    f.setFavorites(firstAccount, [gif(2)]);
+    const pending = f.run("importer", { fichier: exportFile({ name: "Collections Classic", gifs: [gif(1)] }) });
+    f.select(await f.takeDialog("choice", /Dossier GifCollections/), /^Collections Classic/);
+    await pending;
+    assert.match(f.replies.at(-1), /Aucun GIF de ce dossier ne figure dans les favoris Discord/);
+    assert.deepEqual(f.dialogs, []);
+    assert.deepEqual(f.writes, []);
+});
+
 test("the native GIF context menu adds and removes an existing favorite only after confirmation", async () => {
     const favorite = gif(1);
     const untouched = gif(2);
@@ -193,7 +271,7 @@ test("the GIF menu ignores a non-favorite, a revoked favorite and a previous acc
 
 test("creates a named folder, edits selections across pages, and stores fingerprints only", async () => {
     const tool = fixture();
-    assert.deepEqual([...tool.commands.keys()], ["creer", "modifier", "renommer", "supprimer"].map(name => commandPrefix + name));
+    assert.deepEqual([...tool.commands.keys()], ["creer", "importer", "modifier", "renommer", "supprimer"].map(name => commandPrefix + name));
     const rows = Object.freeze(Array.from({ length: 28 }, (_, index) => gif(index, index === 25 ? "?sample=local-label-secret" : "")));
     tool.setFavorites(firstAccount, rows);
     await tool.run("creer", { nom: " E\u0301quipe " });

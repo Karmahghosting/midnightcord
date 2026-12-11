@@ -6,7 +6,10 @@
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
-import { maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
+import {
+    maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
+    readSunbirdGifFolderExport, SunbirdGifFolderImportError
+} from "./gif-folder-import.mjs";
 import { maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
 
 type IsCurrent = () => boolean;
@@ -14,7 +17,8 @@ interface Folder { id: string; name: string; selected: string[]; }
 interface FolderRegistry { version: 1; nextId: number; folders: Folder[]; }
 interface Storage { get(key: string): unknown; set(key: string, value: unknown): void; }
 interface CommandContext { currentUserId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
-interface NameOption { name: string; description: string; type: "string"; required: true; minLength: number; maxLength: number; }
+interface NameOption { name: string; description: string; type: "string"; required: boolean; minLength: number; maxLength: number; }
+interface FileOption { name: string; description: string; type: "attachment"; required: true; }
 interface PickedGif { url: string; src?: string; width: number; height: number; }
 export interface SunbirdGifMenu {
     addGifAction?(options: { label: string; onPress(gif: PickedGif): void; }): () => void;
@@ -24,7 +28,7 @@ interface Host {
     onAccountSwitch(listener: (userId: string) => void): void;
     onUnload(listener: () => void): void;
     commands: { register(command: {
-        name: string; description: string; options: readonly NameOption[];
+        name: string; description: string; options: readonly (NameOption | FileOption)[];
         execute(args: string, context: CommandContext): Promise<void>;
     }): void; };
     ui: SunbirdGifMenu & {
@@ -153,6 +157,20 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         set(storagePrefix + accountId, registry);
     }
 
+    function checkNewFolder(registry: FolderRegistry, name: string) {
+        if (matchingFolder(registry.folders, name)) throw new SunbirdNativeGifError("Un dossier porte déjà ce nom.");
+        if (registry.folders.length >= maxFolders) throw new SunbirdNativeGifError("Vous avez atteint la limite de 32 dossiers GIF.");
+        if (registry.nextId === Number.MAX_SAFE_INTEGER) throw new SunbirdNativeGifError("Impossible de créer un nouveau dossier GIF sur ce compte.");
+    }
+
+    function createFolder(accountId: string, name: string, selected: string[] = []) {
+        const registry = load(accountId);
+        checkNewFolder(registry, name);
+        registry.folders.push({ id: "f" + registry.nextId, name, selected });
+        registry.nextId++;
+        save(accountId, registry);
+    }
+
     function accountAvailable(accountId: string, generation: number) {
         return active && generation === accountGeneration && accountIsCurrent(accountId);
     }
@@ -247,6 +265,51 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         }
     }
 
+    async function importFolder(accountId: string, valid: IsCurrent, options: Record<string, unknown>) {
+        try {
+            const exported = readSunbirdGifFolderExport(options.fichier);
+            const folders = exported.folders.filter(folder => folder.count > 0);
+            if (!folders.length) return "Cet export ne contient aucun dossier GIF à importer.";
+            const chosen = await choose({
+                title: "Dossier GifCollections à importer",
+                options: folders.map(({ name, count }) => `${name.replace(/[\uD800-\uDFFF]/gu, "�")} · ${count} GIF`)
+            });
+            const selectedFolder = Number.isSafeInteger(chosen) ? folders[chosen] : undefined;
+            if (!selectedFolder || !valid()) return;
+            const name = folderName(options.nom ?? selectedFolder.name);
+            if (!name) return "Renseignez l’option nom pour choisir un nom de dossier valide de 1 à 64 caractères.";
+            checkNewFolder(load(accountId), name);
+            const { gifs, skipped } = exported.selectFolder(selectedFolder.index);
+
+            async function matchFavorites() {
+                const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                if (!snapshot || !valid()) return;
+                const favorites = new Set(snapshot.gifs.map(gif => gif.url));
+                return gifs.filter(gif => favorites.has(gif.url)).map(favoriteFingerprint);
+            }
+
+            const selected = await matchFavorites();
+            if (!selected || !valid()) return;
+            if (!selected.length) return "Aucun GIF de ce dossier ne figure dans les favoris Discord partageables de ce compte.";
+            const omitted = gifs.length - selected.length + skipped;
+            const confirmed = await showSheet({
+                title: name,
+                text: `${selected.length} GIF déjà dans vos favoris Discord seront rangés dans un nouveau dossier sur cet appareil.`
+                    + (omitted ? `\n${omitted} GIF absents ou non partageables seront ignorés.` : ""),
+                options: ["Créer le dossier", "Annuler"]
+            });
+            if (confirmed !== 0 || !valid()) return;
+            const latest = await matchFavorites();
+            if (!latest || !valid()) return;
+            if (JSON.stringify(latest) !== JSON.stringify(selected)) return "Les favoris Discord ont changé. Relancez l’import pour vérifier la sélection.";
+            createFolder(accountId, name, latest);
+            return `Dossier importé · ${latest.length} GIF.`;
+        } catch (error) {
+            if (error instanceof SunbirdGifFolderImportError) return error.message;
+            throw error;
+        }
+    }
+
     const nameOption: NameOption = { name: "nom", description: "Nom du dossier GIF", type: "string", required: true, minLength: 1, maxLength: maxName };
     async function runForAccount(accountId: string, current: IsCurrent,
         run: (valid: IsCurrent) => string | undefined | Promise<string | undefined>, report: (text: string) => void) {
@@ -324,7 +387,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         } catch { }
     }
 
-    function command(name: string, description: string, options: readonly NameOption[],
+    function command(name: string, description: string, options: readonly (NameOption | FileOption)[],
         run: (accountId: string, valid: IsCurrent, options: Record<string, unknown>) => string | undefined | Promise<string | undefined>) {
         host.commands.register({
             name, description, options,
@@ -340,15 +403,14 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
     command("midnightcord-dossier-creer", "Créer un dossier de favoris GIF sur cet appareil", [nameOption], (accountId, _valid, options) => {
         const name = folderName(options.nom);
         if (!name) return "Choisissez un nom de dossier valide de 1 à 64 caractères.";
-        const registry = load(accountId);
-        if (matchingFolder(registry.folders, name)) return "Un dossier porte déjà ce nom.";
-        if (registry.folders.length >= maxFolders) return "Vous avez atteint la limite de 32 dossiers GIF.";
-        if (registry.nextId === Number.MAX_SAFE_INTEGER) return "Impossible de créer un nouveau dossier GIF sur ce compte.";
-        registry.folders.push({ id: "f" + registry.nextId, name, selected: [] });
-        registry.nextId++;
-        save(accountId, registry);
+        createFolder(accountId, name);
         return "Dossier créé. Ouvrez /midnightcord-dossier-modifier pour choisir ses favoris.";
     });
+
+    command("midnightcord-dossier-importer", "Créer un dossier local à partir d’un export GifCollections", [
+        { name: "fichier", description: "Export JSON GifCollections", type: "attachment", required: true },
+        { ...nameOption, description: "Nouveau nom facultatif du dossier", required: false }
+    ], importFolder);
 
     command("midnightcord-dossier-modifier", "Sélectionner les favoris Discord à ranger dans un dossier", [], editFolder);
     command("midnightcord-dossier-renommer", "Renommer un dossier GIF sur cet appareil",
