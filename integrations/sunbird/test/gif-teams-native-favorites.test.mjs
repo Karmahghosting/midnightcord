@@ -27,11 +27,16 @@ const second = Object.freeze({
 const signed = Object.freeze({ url: "https://cdn.discordapp.com/attachments/42/43/demo.gif?ex=sample&is=sample&hm=sample" });
 const ephemeral = Object.freeze({ url: "https://media.discordapp.net/ephemeral-attachments/42/43/demo.gif" });
 
-function fixture(initialRows = [first]) {
+function fixture(initialRows = [first], { recover = false } = {}) {
     let rows = initialRows;
     let activeAccount = accountId;
     let authorized = true;
     const revisions = new Map();
+    const publications = new Map();
+    const confirmations = [];
+    const verified = [];
+    let failedWrite, failedRead;
+    let pendingSharingRead;
     let favoritesReads = 0;
     let pendingRead;
     const timers = [];
@@ -54,15 +59,34 @@ function fixture(initialRows = [first]) {
         const timer = Promise.withResolvers();
         timers.push(timer);
         return timer.promise;
-    }, async (id, gifs, revision, displayName) => {
+    }, async (id, gifs, revision, displayName, mode) => {
         const operation = { id, gifs, revision, displayName };
         attempts.push(operation);
         const currentRevision = revisions.get(id) ?? baseRevision;
         if (revision !== currentRevision) throw new SunbirdGifTeamsError("sharing_conflict");
+        const failure = failedWrite;
+        failedWrite = undefined;
+        if (failure === "not-committed") throw new SunbirdGifTeamsError("unavailable");
         revisions.set(id, currentRevision + 1);
         writes.push(operation);
+        publications.set(id, { teamId: id, mode: mode === "manual" && !gifs.length ? "off" : mode,
+            revision: currentRevision + 1, gifs: structuredClone(gifs), skipped: 0 });
+        if (failure === "committed") throw new SunbirdGifTeamsError("unavailable");
         return { count: gifs.length, revision: currentRevision + 1 };
-    }, () => false, message => { reports.push(message); });
+    }, () => false, message => { reports.push(message); }, undefined, recover ? async id => {
+        verified.push(id);
+        if (failedRead) {
+            failedRead = false;
+            throw new SunbirdGifTeamsError("unavailable");
+        }
+        const pending = pendingSharingRead;
+        if (pending) {
+            pendingSharingRead = undefined;
+            pending.started.resolve();
+            await pending.release.promise;
+        }
+        return structuredClone(publications.get(id));
+    } : undefined);
 
     function advance() {
         assert.equal(timers.length, 1, "poll waits for a single manual timer");
@@ -70,13 +94,26 @@ function fixture(initialRows = [first]) {
     }
 
     return {
-        sharing, attempts, writes, reports, advance,
+        sharing, attempts, writes, reports, confirmations, verified, advance,
         get timerCount() { return timers.length; },
         get favoritesReads() { return favoritesReads; },
         setRows(next) { rows = next; },
         setActiveAccount(next) { activeAccount = next; },
         invalidate() { authorized = false; },
         changeRemoteRevision() { revisions.set(teamId, (revisions.get(teamId) ?? baseRevision) + 1); },
+        failWrite(state) { failedWrite = state; },
+        failRead() { failedRead = true; },
+        editRemote(gifs) {
+            const previous = publications.get(teamId);
+            const revision = previous.revision + 1;
+            publications.set(teamId, { ...previous, gifs, revision });
+            revisions.set(teamId, revision);
+        },
+        pauseSharingRead() {
+            const started = Promise.withResolvers(), release = Promise.withResolvers();
+            pendingSharingRead = { started, release };
+            return { started: started.promise, finish: release.resolve };
+        },
         pauseNativeRead() {
             const started = Promise.withResolvers();
             const result = Promise.withResolvers();
@@ -85,7 +122,8 @@ function fixture(initialRows = [first]) {
         },
         start(valid = () => true, select, id = teamId) {
             return sharing.start({
-                accountId, teamId: id, displayName: publishedName, revision: baseRevision, select, valid: () => authorized
+                accountId, teamId: id, displayName: publishedName, revision: baseRevision, select, valid: () => authorized,
+                onConfirmed: ack => confirmations.push(ack)
             }, valid);
         },
         async tick() {
@@ -101,6 +139,94 @@ function fixture(initialRows = [first]) {
         }
     };
 }
+
+test("reconciles an exact committed lost ACK and advances revision without re-sending the collection", async () => {
+    const tool = fixture([first], { recover: true });
+    await tool.start();
+    tool.setRows([first, second]);
+    tool.failWrite("committed");
+    await tool.tick();
+    assert.equal(tool.sharing.has(teamId), true);
+    assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1]);
+    assert.equal(tool.attempts.length, 2);
+
+    tool.failRead();
+    await tool.tick();
+    assert.equal(tool.attempts.length, 2);
+    assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1]);
+    await tool.tick();
+    assert.deepEqual(tool.verified, [teamId, teamId]);
+    assert.equal(tool.attempts.length, 2);
+    assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1, baseRevision + 2]);
+
+    tool.setRows([second]);
+    await tool.tick();
+    assert.equal(tool.attempts.at(-1).revision, baseRevision + 2);
+    assert.equal(tool.reports.length, 0);
+    await tool.close();
+});
+
+test("retries an uncommitted update only after verifying the original revision and payload", async () => {
+    const tool = fixture([first], { recover: true });
+    await tool.start();
+    tool.setRows([second]);
+    tool.failWrite("not-committed");
+    await tool.tick();
+    assert.equal(tool.attempts.length, 2);
+    assert.equal(tool.writes.length, 1);
+    await tool.tick();
+    assert.deepEqual(tool.verified, [teamId]);
+    assert.deepEqual(tool.attempts.map(item => item.revision), [baseRevision, baseRevision + 1, baseRevision + 1]);
+    assert.deepEqual(tool.writes.at(-1).gifs, [second]);
+    assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1, baseRevision + 2]);
+    await tool.close();
+});
+
+test("does not adopt someone else’s content at the attempted revision or write after consent is withdrawn", async () => {
+    for (const situation of ["conflict", "revoked"]) {
+        const tool = fixture([first], { recover: true });
+        await tool.start();
+        tool.setRows([first, second]);
+        tool.failWrite("not-committed");
+        await tool.tick();
+        if (situation === "conflict") {
+            tool.editRemote([second]);
+            await tool.tick();
+            assert.match(tool.reports.at(-1), /modifié ailleurs/);
+        } else {
+            const read = tool.pauseSharingRead();
+            tool.advance();
+            await read.started;
+            tool.invalidate();
+            read.finish();
+            await setImmediate();
+            assert.deepEqual(tool.reports, []);
+        }
+        assert.equal(tool.sharing.has(teamId), false);
+        assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1]);
+        assert.equal(tool.attempts.length, 2);
+        await tool.close();
+    }
+});
+
+test("a confirmed empty tracked folder recovers as off, and remains linked to its next local edit", async () => {
+    const tool = fixture([first], { recover: true });
+    let keep = true;
+    await tool.start(() => true, favorites => keep ? favorites.slice() : []);
+    keep = false;
+    tool.failWrite("committed");
+    await tool.tick();
+    assert.equal(tool.attempts.length, 2);
+    assert.deepEqual(tool.writes.at(-1).gifs, []);
+    await tool.tick();
+    assert.deepEqual(tool.confirmations.map(item => item.revision), [baseRevision + 1, baseRevision + 2]);
+    assert.equal(tool.attempts.length, 2);
+    keep = true;
+    await tool.tick();
+    assert.deepEqual(tool.writes.at(-1).gifs, [first]);
+    assert.equal(tool.writes.at(-1).revision, baseRevision + 2);
+    await tool.close();
+});
 
 test("publishes sanitized native favorites and skips unchanged normalized polls", async () => {
     const publicPageWithPrivatePreview = { url: "https://tenor.com/view/public", src: signed.url, width: -1, height: 30 };

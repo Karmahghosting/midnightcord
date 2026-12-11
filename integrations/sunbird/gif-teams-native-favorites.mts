@@ -6,7 +6,7 @@
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
-import { SunbirdGifTeamsError } from "./gif-teams-client.mjs";
+import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-client.mjs";
 
 export interface SunbirdNativeGifReader {
     me(): Promise<{ id: string; } | null>;
@@ -34,6 +34,7 @@ type AutomaticFilter = (accountId: string, gifs: readonly GifInput[]) => GifInpu
 interface Job extends Share {
     digest: string;
     capacityWarned?: boolean;
+    unconfirmed?: { digest: string; mode: SunbirdOwnGifSharing["mode"]; };
 }
 
 const pollInterval = 60_000;
@@ -57,6 +58,25 @@ export async function readSunbirdNativeGifRows(reader: SunbirdNativeGifReader, a
 
 type NativeRows = NonNullable<Awaited<ReturnType<typeof readSunbirdNativeGifRows>>>;
 
+function hashSelection(serialized: string) {
+    // The normalized URLs and numeric metadata serialize to ASCII.
+    return checksumSunbirdBytes(Uint8Array.from(serialized, letter => letter.charCodeAt(0)));
+}
+
+const emptySelectionDigest = hashSelection("[]");
+const publicationConflict = "Publication automatique arrêtée. Votre partage a été modifié ailleurs.";
+const publicationUnconfirmed = "Publication automatique arrêtée. Vérifiez le dernier partage dans la team.";
+
+function publicationMode(share: Share, digest: string): SunbirdOwnGifSharing["mode"] {
+    if (!share.select) return "auto";
+    return digest === emptySelectionDigest ? "off" : "manual";
+}
+
+function retryableSharingError(error: unknown) {
+    return error instanceof SunbirdGifTeamsError
+        && (error.code === "unavailable" || error.code === "invalid_response" || error.code === "rate_limited" || error.code === "credential_changed");
+}
+
 function prepareSelection(rows: NativeRows, share: Share, filterAutomatic?: AutomaticFilter): Favorites {
     const gifs = share.select ? share.select(rows.gifs) : filterAutomatic?.(share.accountId, rows.gifs) ?? rows.gifs;
     const count = share.select ? gifs.length : rows.rowCount - (rows.gifs.length - gifs.length);
@@ -65,8 +85,7 @@ function prepareSelection(rows: NativeRows, share: Share, filterAutomatic?: Auto
     }
     const serialized = JSON.stringify(gifs);
     if (serialized.length > maxSunbirdGifSelectionLength) throw new SunbirdNativeGifCapacityError("La sélection dépasse la taille maximale d’un partage Teams GIF.");
-    // The normalized URLs and numeric metadata serialize to ASCII.
-    return { gifs, digest: checksumSunbirdBytes(Uint8Array.from(serialized, letter => letter.charCodeAt(0))) };
+    return { gifs, digest: hashSelection(serialized) };
 }
 
 export function createSunbirdNativeGifSharing(
@@ -75,7 +94,8 @@ export function createSunbirdNativeGifSharing(
     replace: (teamId: string, gifs: GifInput[], revision: number, displayName: string, mode: "manual" | "auto") => Promise<{ count: number; revision: number; }>,
     isBusy: () => boolean,
     report: (message: string) => void,
-    filterAutomatic?: AutomaticFilter
+    filterAutomatic?: AutomaticFilter,
+    readOwnSharing?: (teamId: string) => Promise<SunbirdOwnGifSharing>
 ) {
     const jobs = new Map<string, Job>();
     let running = false;
@@ -105,6 +125,31 @@ export function createSunbirdNativeGifSharing(
         report(message);
     }
 
+    async function reconcileUnconfirmed(job: Job) {
+        const pending = job.unconfirmed;
+        if (!pending || !readOwnSharing) return true;
+        try {
+            const snapshot = await readOwnSharing(job.teamId);
+            if (isBusy() || !current(job)) return false;
+            if (snapshot.teamId !== job.teamId || snapshot.skipped !== 0) {
+                finish(job, publicationUnconfirmed);
+                return false;
+            }
+            const digest = hashSelection(JSON.stringify(snapshot.gifs));
+            if (snapshot.revision === job.revision + 1 && snapshot.mode === pending.mode && digest === pending.digest) {
+                remember(job, snapshot.revision, digest);
+            } else if (snapshot.revision !== job.revision || snapshot.mode !== publicationMode(job, job.digest) || digest !== job.digest) {
+                finish(job, publicationConflict);
+                return false;
+            }
+            job.unconfirmed = undefined;
+            return true;
+        } catch (error) {
+            if (!isBusy() && current(job) && !retryableSharingError(error)) finish(job, publicationUnconfirmed);
+            return false;
+        }
+    }
+
     async function refresh() {
         if (isBusy()) return;
         const snapshot = [...jobs.values()].filter(current);
@@ -127,6 +172,8 @@ export function createSunbirdNativeGifSharing(
         readFailed = false;
         for (const job of selected) {
             if (isBusy() || !current(job)) continue;
+            if (job.unconfirmed && !await reconcileUnconfirmed(job)) continue;
+            if (isBusy() || !current(job)) continue;
             let favorites: Favorites;
             try {
                 favorites = prepareSelection(rows, job, filterAutomatic);
@@ -147,9 +194,12 @@ export function createSunbirdNativeGifSharing(
                 remember(job, updated.revision, favorites.digest);
             } catch (error) {
                 if (!current(job)) continue;
+                if (readOwnSharing && retryableSharingError(error)) {
+                    job.unconfirmed = { digest: favorites.digest, mode: publicationMode(job, favorites.digest) };
+                    continue;
+                }
                 finish(job, error instanceof SunbirdGifTeamsError && error.code === "sharing_conflict"
-                    ? "Publication automatique arrêtée. Votre partage a été modifié ailleurs."
-                    : "Publication automatique arrêtée. Vérifiez le dernier partage dans la team.");
+                    ? publicationConflict : publicationUnconfirmed);
             }
         }
     }

@@ -237,7 +237,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 return Boolean(teamAction || renewing);
             },
             toast,
-            importLedger?.filterAutomatic
+            importLedger?.filterAutomatic,
+            client.getOwnSharing
         )
         : undefined;
 
