@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-interface Attachment {
+export interface Attachment {
     id: string;
     filename: string;
     url: string;
@@ -64,6 +64,17 @@ function hasVisibleFlags(flags: number | undefined, hiddenFlags: number) {
     return flags === undefined || (Number.isInteger(flags) && flags >= 0 && flags <= 0xffffffff && !(flags & hiddenFlags));
 }
 
+export function hasVisibleMessageFlags(flags: number | undefined) {
+    return hasVisibleFlags(flags, unsupportedMessageFlags);
+}
+
+export function isVisibleAttachment(attachment: Attachment) {
+    return attachment && isSnowflake(attachment.id) && typeof attachment.filename === "string"
+        && !/^SPOILER_/i.test(attachment.filename) && !/[/\\%\u0000-\u001f\u007f]/.test(attachment.filename)
+        && !attachment.ephemeral && !attachment.is_spoiler && !attachment.is_thumbnail
+        && hasVisibleFlags(attachment.flags, hiddenAttachmentFlags);
+}
+
 function hasDimension(value: number | null | undefined) {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
@@ -88,7 +99,7 @@ function originalQuery(query: string | undefined) {
     if (signature.length === 3) return "?" + signature.join("&");
 }
 
-function originalUrl(value: unknown, channelId: string, attachment: Attachment) {
+export function originalUrl(value: unknown, channelId: string, attachment: Attachment) {
     // The target stays on Discord's CDN and the requested attachment path is bound to the cached record.
     if (typeof value !== "string" || value.length > 2048 || /[\s\\\u0000-\u001f\u007f]/.test(value)) return;
     const match = discordAttachment.exec(value);
@@ -103,15 +114,11 @@ function originalUrl(value: unknown, channelId: string, attachment: Attachment) 
 
 function imagesFrom({ messageId, message }: MessageContext) {
     if (!isSnowflake(messageId) || message?.id !== messageId || !isSnowflake(message.channel_id)
-        || !hasVisibleFlags(message.flags, unsupportedMessageFlags) || !Array.isArray(message.attachments)) return [];
+        || !hasVisibleMessageFlags(message.flags) || !Array.isArray(message.attachments)) return [];
 
     const images = [];
     for (const attachment of message.attachments.slice(0, maxAttachments)) {
-        if (!attachment || !isSnowflake(attachment.id) || typeof attachment.filename !== "string"
-            || /^SPOILER_/i.test(attachment.filename) || /[/\\%\u0000-\u001f\u007f]/.test(attachment.filename)
-            || attachment.ephemeral || attachment.is_spoiler || attachment.is_thumbnail
-            || !hasVisibleFlags(attachment.flags, hiddenAttachmentFlags)
-            || !hasDimension(attachment.width) || !hasDimension(attachment.height) || !imageExtension.test(attachment.filename)
+        if (!isVisibleAttachment(attachment) || !hasDimension(attachment.width) || !hasDimension(attachment.height) || !imageExtension.test(attachment.filename)
             || (attachment.content_type !== undefined && !imageType.test(attachment.content_type))) continue;
         const address = originalUrl(attachment.url, message.channel_id, attachment)
             ?? originalUrl(attachment.proxy_url, message.channel_id, attachment);

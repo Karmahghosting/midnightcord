@@ -57,7 +57,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **CompactMode** regroupe les boutons de Midnightcord derrière **Ouvrir les actions regroupées** dans Backpack, avec un réglage pour réafficher les boutons séparément.
 - **StealthMode** masque les boutons Midnightcord, Backpack compris. Le raccourci Ctrl+Maj+H ou le réglage **Mode discret Midnightcord** réaffiche les boutons. Les commandes et les modules restent actifs.
 - **ZipPreview** liste les fichiers et leurs tailles dans une archive ZIP choisie avec `/midnightcord-zip`. L’archive reste sur l’appareil.
-- **CopyFileContents** prévisualise un fichier texte local complet sur `/midnightcord-copier-fichier` et permet de copier son contenu sur demande.
+- **CopyFileContents** prévisualise un fichier texte local complet sur `/midnightcord-copier-fichier`. Avec l’API `fetchBytes` du SDK candidat et les pages révocables, le menu d’un message permet aussi de prévisualiser et copier le texte d’une pièce jointe visible de 24 Kio au maximum.
 - **VoiceDownload** ouvre le fichier d’un vocal dans le navigateur depuis le menu du message.
 - **RichMagnetLinks** affiche le nom des liens magnet visibles et permet leur copie depuis le menu du message.
 - **ReverseImageSearch** propose une recherche inversée depuis le menu d’une image externe visible. Choisis le moteur avant de lui transmettre l’adresse.
@@ -296,4 +296,4 @@ Avec `--teams-management`, la page d’une team permet aussi à un membre de la 
 
 Les tests simulent l’hôte Sunbird et vérifient les échanges avec un serveur Cloud isolé. Le lancement sur le client Windows cible reste à valider. L’ajout des GIF reçus aux favoris Discord attend une API native d’écriture. Les modules audio, vidéo et ceux qui modifient les vues ou les flux d’Electron ont besoin des capacités équivalentes côté Sunbird. [API des plugins Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/crates/runtime/phoenix.d.ts)
 
-La copie directe du texte d’une pièce jointe reçue demande un accès à son contenu depuis le menu du message. **Unindent** intervient avant l’envoi. Son application aux messages modifiés et au rendu des messages reçus dépend de points d’intégration supplémentaires.
+**Unindent** intervient avant l’envoi. Son application aux messages modifiés et au rendu des messages reçus dépend de points d’intégration supplémentaires.
