@@ -105,7 +105,7 @@ function validMetadata(team) {
 }
 
 /** One process owns the data directory, matching the Cloud systemd service. */
-export function createGifTeams({ dataDir, now, writeAtomic, readBody, send, jsonError, isAllowedOrigin, clientAddress }) {
+export function createGifTeams({ dataDir, now, writeAtomic, readBody, send, jsonError, isAllowedOrigin, clientAddress, onEraseAccount }) {
     const directory = join(dataDir, "gif-teams", "teams");
     const teams = new Map();
     const memberships = new Map();
@@ -267,6 +267,7 @@ export function createGifTeams({ dataDir, now, writeAtomic, readBody, send, json
                 if (team.owner === accountId) await removeTeam(team);
                 else await removeMember(team, accountId);
             }
+            onEraseAccount?.(accountId);
         });
     }
 
@@ -455,5 +456,9 @@ export function createGifTeams({ dataDir, now, writeAtomic, readBody, send, json
         }
         return true;
     }
-    return { handle, eraseAccount };
+    function hasMembership(accountId) {
+        return locked(() => Boolean(memberships.get(accountId)?.size));
+    }
+
+    return { handle, eraseAccount, hasMembership };
 }

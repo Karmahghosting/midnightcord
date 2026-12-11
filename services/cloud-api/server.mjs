@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createGifTeams } from "./gif-teams.mjs";
+import { createGifTeamsNativeAccess } from "./gif-teams-native-access.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA_DIR = join(ROOT, "data");
@@ -15,6 +16,9 @@ const CHECKSUM_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_ITEM_BYTES = 2 * 1024 * 1024;
 const MAX_ACCOUNT_BYTES = 6 * 1024 * 1024;
 const MAX_REQUEST_BYTES = MAX_ITEM_BYTES + 1;
+const CLOUD_JSON_TYPE = "application/vnd.midnightcord.cloud+json";
+const CLOUD_BINARY_TYPE = "application/octet-stream";
+const MAX_CLOUD_JSON_BYTES = Math.ceil(MAX_ITEM_BYTES * 4 / 3) + 128;
 const MAX_HISTORY_VERSIONS = 5;
 const STATS_TTL_MS = 60_000;
 const STATS_READ_CONCURRENCY = 8;
@@ -205,6 +209,51 @@ function publicEntry(key, entry) {
     };
 }
 
+function acceptQuality(accept, type) {
+    for (const range of accept.toLowerCase().split(",")) {
+        const [mediaType, ...parameters] = range.split(";").map(value => value.trim());
+        if (mediaType !== type) continue;
+        const quality = parameters.find(value => value.startsWith("q="))?.slice(2);
+        if (quality === undefined) return 1;
+        return /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(quality) ? Number(quality) : 0;
+    }
+    return 0;
+}
+
+function sendCloudPayload(request, response, key, entry, body) {
+    const accept = request.headers.accept ?? "";
+    const jsonQuality = acceptQuality(accept, CLOUD_JSON_TYPE);
+    const headers = {
+        Vary: "Origin, Accept",
+        ETag: entry.etag,
+        "X-Midnightcord-Checksum": entry.checksum,
+        "X-Midnightcord-Version": String(entry.version)
+    };
+    if (jsonQuality > 0 && jsonQuality >= acceptQuality(accept, CLOUD_BINARY_TYPE)) {
+        send(request, response, 200, { data: body.toString("base64url"), entry: publicEntry(key, entry) }, {
+            ...headers,
+            "Content-Type": CLOUD_JSON_TYPE
+        });
+        return;
+    }
+
+    response.writeHead(200, {
+        ...baseHeaders(request),
+        ...headers,
+        "Content-Length": body.length,
+        "Content-Type": CLOUD_BINARY_TYPE
+    });
+    response.end(request.method === "HEAD" ? undefined : body);
+}
+
+function decodeCloudJson(body) {
+    // Accept exactly one direct base64url string, without escapes, padding or extra fields.
+    const data = /^[ \t\r\n]*\{[ \t\r\n]*"data"[ \t\r\n]*:[ \t\r\n]*"([A-Za-z0-9_-]*)"[ \t\r\n]*\}[ \t\r\n]*$/.exec(body.toString("utf8"))?.[1];
+    if (data === undefined) return null;
+    const decoded = Buffer.from(data, "base64url");
+    return decoded.toString("base64url") === data ? decoded : null;
+}
+
 function withAccountLock(accountId, operation) {
     const previous = locks.get(accountId) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(operation);
@@ -306,7 +355,15 @@ async function fetchWithTimeout(fetchImpl, input, init = {}) {
 }
 
 export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DATA_DIR, env = process.env, fetchImpl = fetch, now = Date.now } = {}) {
-    const gifTeams = createGifTeams({ dataDir, now, writeAtomic, readBody, send, jsonError, isAllowedOrigin, clientAddress });
+    const nativeGifTeams = createGifTeamsNativeAccess({
+        now, clientAddress, readBody, send, jsonError, isAllowedOrigin,
+        hasMembership: accountId => gifTeams.hasMembership(accountId),
+        serveTeams: (request, response, url, accountId) => gifTeams.handle(request, response, url, accountId)
+    });
+    const gifTeams = createGifTeams({
+        dataDir, now, writeAtomic, readBody, send, jsonError, isAllowedOrigin, clientAddress,
+        onEraseAccount: accountId => nativeGifTeams.forgetAccount(accountId)
+    });
     const communityFlows = new Map();
     const communityTickets = new Map();
     const communityAttempts = new Map();
@@ -607,6 +664,14 @@ export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DA
             else response.destroy();
             return;
         }
+        try {
+            if (await nativeGifTeams.handle(request, response, url)) return;
+        } catch {
+            if (!response.headersSent) jsonError(request, response, 503, "native_session_unavailable", "Les sessions Teams GIF sont momentanément indisponibles.");
+            else response.destroy();
+            return;
+        }
+
         const auth = authenticate(request);
         if (!auth) {
             jsonError(request, response, 401, "unauthorized", "A valid Midnightcord Cloud credential is required.", {
@@ -623,6 +688,11 @@ export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DA
         const paths = accountPaths(dataDir, auth.accountId);
 
         try {
+            if (url.pathname === "/v1/cloud/gif-teams/native-session") {
+                const scopes = url.searchParams.getAll("scope");
+                await nativeGifTeams.issue(request, response, auth.accountId, scopes.length > 1 ? null : scopes[0]);
+                return;
+            }
             if (await gifTeams.handle(request, response, url, auth.accountId)) return;
 
             if (url.pathname === "/v1/cloud/community" && (request.method === "GET" || request.method === "HEAD")) {
@@ -721,15 +791,7 @@ export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DA
                     return;
                 }
                 const body = await readFile(paths.data(entry.file));
-                response.writeHead(200, {
-                    ...baseHeaders(request),
-                    "Content-Length": body.length,
-                    "Content-Type": "application/octet-stream",
-                    ETag: entry.etag,
-                    "X-Midnightcord-Checksum": entry.checksum,
-                    "X-Midnightcord-Version": String(entry.version)
-                });
-                response.end(request.method === "HEAD" ? undefined : body);
+                sendCloudPayload(request, response, historyRoute.key, entry, body);
                 return;
             }
 
@@ -742,15 +804,7 @@ export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DA
                     return;
                 }
                 const body = await readFile(paths.data(entry.file));
-                response.writeHead(200, {
-                    ...baseHeaders(request),
-                    "Content-Length": body.length,
-                    "Content-Type": "application/octet-stream",
-                    ETag: entry.etag,
-                    "X-Midnightcord-Checksum": entry.checksum,
-                    "X-Midnightcord-Version": String(entry.version)
-                });
-                response.end(request.method === "HEAD" ? undefined : body);
+                sendCloudPayload(request, response, key, entry, body);
                 return;
             }
 
@@ -760,7 +814,23 @@ export function createCloudServer({ dataDir = process.env.DATA_DIR || DEFAULT_DA
                     jsonError(request, response, 400, "invalid_checksum", "A valid payload checksum is required.");
                     return;
                 }
-                const body = await readBody(request);
+                const contentType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+                const jsonPayload = contentType === CLOUD_JSON_TYPE;
+                if (!jsonPayload && /(?:\/|\+)json$/.test(contentType ?? "")) {
+                    jsonError(request, response, 415, "unsupported_media_type", `Encrypted JSON payloads require ${CLOUD_JSON_TYPE}.`);
+                    return;
+                }
+                if (jsonPayload && Number(request.headers["content-length"]) > MAX_CLOUD_JSON_BYTES) {
+                    jsonError(request, response, 413, "payload_too_large", "The encrypted payload is too large.");
+                    return;
+                }
+                const raw = await readBody(jsonPayload ? request.iterator({ destroyOnReturn: false }) : request,
+                    jsonPayload ? MAX_CLOUD_JSON_BYTES : MAX_REQUEST_BYTES);
+                const body = jsonPayload ? decodeCloudJson(raw) : raw;
+                if (!body) {
+                    jsonError(request, response, 400, "invalid_encrypted_payload", "Expected a canonical base64url encrypted payload.");
+                    return;
+                }
                 if (!body.length || body.length > MAX_ITEM_BYTES) {
                     jsonError(request, response, 413, "payload_too_large", "Cloud items must be between 1 byte and 2 MiB.");
                     return;

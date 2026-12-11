@@ -60,6 +60,20 @@ GIF team data lives under `DATA_DIR/gif-teams/teams`. Metadata and immutable col
 
 Only the live shared links, labels and membership records remain until a user stops sharing, leaves, is removed, or deletes their GIF teams account. Server backups can retain deleted data for the existing 14-day retention period and now contain these readable shared links alongside encrypted Cloud backup payloads; keep the backup directory private. `DELETE /v1/cloud/account` also erases any GIF teams using that exact credential. The plugin uses a domain-separated GIF credential, so its separate **Delete my GIF teams data** action calls `/v1/cloud/gif-teams/account`; deleting an unrelated Cloud credential does not identify or revoke derived credentials automatically. GIF-only accounts do not inflate the public encrypted-backup statistics.
 
+## Encrypted Cloud JSON transport
+
+Clients with a text-only HTTP API can request the `application/vnd.midnightcord.cloud+json` media type when reading the current backup or a retained revision. The response includes a Base64URL string `data` and the existing public metadata `entry`. The same encrypted bytes, checksum, authentication and revision rules apply to both media types.
+
+To upload in this format, use the same media type as `Content-Type` and send a JSON object with the `data` string. `If-Match`, checksums and quotas still apply to the decoded bytes. Keep the Cloud data route's Nginx body limit at 3 MiB to accommodate the encoding of a 2 MiB payload.
+
+## Native Teams GIF sessions
+
+An account with an existing team membership can use its dedicated Teams bearer to request a five-minute, single-use code with `POST /v1/cloud/gif-teams/native-session`. The native plugin redeems it with `POST /v1/cloud/gif-teams/native-session/redeem` and a JSON object containing `code`.
+
+The resulting session expires after 20 minutes. Its default bearer grants read access to team lists, details and shared GIF pages for the linked account. To create or join a first team, request a separate code with `POST /v1/cloud/gif-teams/native-session?scope=membership`. The resulting session also permits `POST /v1/cloud/gif-teams` and `POST /v1/cloud/gif-teams/join`. The explicit `scope=invitations` also permits the team owner to create and revoke invitations on `/v1/cloud/gif-teams/{id}/invites`. The explicit `scope=sharing` additionally permits reading and replacing the linked member’s own collection on `/v1/cloud/gif-teams/{id}/sharing`, using a revision check and automatic, manual or off mode. Every read applies current membership checks. The code and bearer are stored as hashes in memory and disappear at restart or account deletion. The API does not include them in logs. Keep the existing Nginx Teams GIF rate limit in front of these routes.
+
+The explicit `scope=management` additionally permits a member to leave a team and the owner to remove members or delete their team. The server checks team membership and the owner's role for each operation. The native session is limited to the Teams GIF routes listed above.
+
 ## Optional community join
 
 The community join flow is disabled unless all of these systemd environment variables are set in `/etc/midnightcord-cloud/community-oauth.env`:
