@@ -20,6 +20,7 @@ export function isWithinPortableSettingsLimit(text) {
 const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     NormalizeMessageLinks: "normalizeMessageLinksEnabled",
     MessageReminders: "messageRemindersEnabled",
+    MemberCount: "memberCountEnabled",
     MessageNotifier: "messageNotifierEnabled",
     FindReply: "findReplyEnabled",
     SecretGuard: "secretGuardEnabled",
@@ -168,6 +169,7 @@ export const portableSettingFields = [
     { plugin: "ToneIndicators", option: "prefix", key: "toneIndicatorsPrefix", validateText: isPortableToneIndicatorPrefix },
     { plugin: "WriteUpperCase", option: "blockedWords", key: "writeUpperCaseBlockedWords", validateText: isPortableUpperCaseBlockedWords },
     { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
+    { plugin: "MemberCount", option: "toolTip", key: "memberCountToolTip" },
     { plugin: "FindReply", option: "includePings", key: "findReplyIncludePings" },
     { plugin: "FindReply", option: "includeAuthor", key: "findReplyIncludeAuthor" },
     { plugin: "FindReply", option: "hideButtonIfNoReply", key: "findReplyHideButtonIfNoReply" },

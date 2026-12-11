@@ -258,7 +258,7 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
-    const { FindReply, MessageNotifier, ...basePreferences } = preferences;
+    const { FindReply, MemberCount, MessageNotifier, ...basePreferences } = preferences;
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
@@ -292,6 +292,11 @@ if (restoreJson) {
             entry: "find-reply-entry.mjs", name: "Midnightcord-FindReply.js", permissions: "gateway",
             description: "Midnightcord · Navigation dans les réponses en cache",
             define: { MIDNIGHTCORD_SUNBIRD_FIND_REPLY: JSON.stringify(FindReply ?? {}) }
+        },
+        {
+            entry: "member-count-entry.mjs", name: "Midnightcord-MemberCount.js", permissions: "discord-read",
+            description: "Midnightcord · Compteurs dans les infobulles des serveurs",
+            define: { MIDNIGHTCORD_SUNBIRD_MEMBER_COUNT: JSON.stringify(MemberCount ?? {}) }
         }
     ];
     if (nativeCloudLibraryUrl) {
@@ -336,5 +341,6 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MessageNotifier.js (alertes optionnelles, avec l’API du salon actif).");
     console.log("Sunbird : dist/sunbird/Midnightcord-FindReply.js (navigation dans les réponses en cache).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-MemberCount.js (comptage dans les infobulles).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
 }
