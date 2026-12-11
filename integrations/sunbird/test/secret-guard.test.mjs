@@ -88,7 +88,7 @@ test("the single send interceptor checks both the original and the transformed m
 
 const scope = { currentUserId: "123456789012345678", channelId: "223456789012345678" };
 
-function nativeFixture(transform) {
+function nativeFixture(transform, currentPlace) {
     let interceptor;
     let switchAccount;
     let unload;
@@ -111,6 +111,7 @@ function nativeFixture(transform) {
             }
         },
         ui: {
+            ...(currentPlace && { currentPlace }),
             choose(options) {
                 const choice = Promise.withResolvers();
                 prompts.push({ options, ...choice });
@@ -148,6 +149,27 @@ test("the native prompt is redacted and approves only one manual retry of the ex
     assert.equal(f.interceptor(text, scope), false);
     assert.equal(f.prompts.length, 2);
     assert(f.notices.every(notice => !notice.includes(payload) && !notice.includes("private note")));
+});
+
+test("desktop confirmations with no cached sender are bound to the native foreground account and channel", async () => {
+    let place = { ...scope };
+    const f = nativeFixture(undefined, () => place);
+    const text = "ghp_" + payload;
+    const commandContext = { currentUserId: null, channelId: scope.channelId };
+    assert.equal(f.interceptor(text, { ...commandContext, channelId: "323456789012345678" }), false);
+    assert.equal(f.prompts.length, 0);
+
+    assert.equal(f.interceptor(text, commandContext), false);
+    place = { ...scope, currentUserId: "423456789012345678" };
+    await f.settle(0, 1);
+    place = { ...scope };
+    assert.equal(f.interceptor(text, commandContext), false);
+    assert.equal(f.prompts.length, 2);
+
+    await f.settle(1, 1);
+    assert.equal(f.interceptor(text, commandContext), undefined);
+    assert.equal(f.interceptor(text, commandContext), false);
+    assert.equal(f.prompts.length, 3);
 });
 
 test("the approval checks both original and transformed text and ignores superseded modal results", async () => {

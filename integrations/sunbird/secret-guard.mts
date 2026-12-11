@@ -7,6 +7,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { base64 } from "@scure/base";
 
 import type { SecretKind } from "../../src/midnightcordplugins/secretGuard/detector.ts";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { describeSecretKinds, inspectSecretText } from "./secret-guard-detector.mjs";
 
@@ -16,6 +17,7 @@ interface Host {
     };
     messages: { onSend(interceptor: (text: string, context?: SendContext) => string | false | void): () => void; };
     ui: {
+        currentPlace?(): SendContext;
         toast(text: string): void;
         choose?(options: { title: string; message: string; options: string[]; }): Promise<number>;
     };
@@ -43,11 +45,12 @@ function exactDigest(original: string, transformed: string) {
     try { return base64.encode(sha256(bytes)); } finally { bytes.fill(0); }
 }
 
-function scopeFrom(context: SendContext | undefined) {
+function scopeFrom(ui: Host["ui"], context: SendContext | undefined) {
     try {
-        const account = context?.currentUserId;
         const channel = context?.channelId;
-        if (typeof account === "string" && typeof channel === "string" && isSnowflake(account) && isSnowflake(channel)) return { account, channel };
+        if (!context || !isSnowflake(channel)) return;
+        const account = resolveSunbirdCommandAccount(ui, context);
+        if (account) return { account, channel };
     } catch { }
 }
 
@@ -100,6 +103,9 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
             });
             if (attempt !== current) return;
             if (choice !== 1 || !active || !settings.secretGuardEnabled || !fresh(current)) return invalidate();
+            if (resolveSunbirdCommandAccount(host.ui, { currentUserId: current.account, channelId: current.channel }) !== current.account) {
+                return invalidate();
+            }
             current.approved = true;
             notice("Ce message exact peut être renvoyé une fois dans les 30 secondes suivant l’avertissement.");
         } catch {
@@ -123,7 +129,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
 
         const before = inspect(text);
         if (before === false) return false;
-        let scope = before.length && choose ? scopeFrom(context) : undefined;
+        let scope = before.length && choose ? scopeFrom(host.ui, context) : undefined;
         if (before.length && !scope) return hardBlock(before);
 
         let next: string;
@@ -137,7 +143,7 @@ export function registerSecretGuard(host: Host, defaults: { enabled?: boolean; }
         }
 
         const kinds = [...new Set([...before, ...after])];
-        if (!scope && choose) scope = scopeFrom(context);
+        if (!scope && choose) scope = scopeFrom(host.ui, context);
         if (!scope) return hardBlock(kinds);
         let digest: string;
         try { digest = exactDigest(text, next); }
