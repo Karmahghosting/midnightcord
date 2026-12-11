@@ -3,9 +3,11 @@
 #[derive(Default)]
 pub(crate) struct CallTimer {
     account: Option<u64>,
-    device: Option<u64>,
+    gateway_session: Option<u64>,
     call: Option<Call>,
+    pending: Option<JoinRequest>,
     enabled: bool,
+    local_requests: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -22,14 +24,32 @@ pub(crate) enum VoiceUpdate {
 struct Call {
     location: Location,
     started: u64,
+    voice_session: u64,
 }
 
+#[derive(Clone, Copy)]
+struct JoinRequest {
+    channel: u64,
+    selected_at: u64,
+}
+
+const JOIN_CONFIRMATION_MS: u64 = 15_000;
+
 impl CallTimer {
+    pub(crate) fn set_local_requests(&mut self, available: bool) {
+        if self.local_requests != available {
+            self.local_requests = available;
+            self.call = None;
+            self.pending = None;
+        }
+    }
+
     pub(crate) fn set_account(&mut self, account: Option<u64>) {
         if self.account != account {
             self.account = account;
-            self.device = None;
+            self.gateway_session = None;
             self.call = None;
+            self.pending = None;
         }
     }
 
@@ -37,28 +57,52 @@ impl CallTimer {
         self.enabled = enabled;
         if !enabled {
             self.call = None;
+            self.pending = None;
         }
     }
 
-    pub(crate) fn ready(&mut self, account: u64, device: u64) {
-        if self.account == Some(account) && self.device != Some(device) {
-            self.device = Some(device);
+    pub(crate) fn ready(&mut self, account: u64, session: u64) {
+        if self.account == Some(account) && self.gateway_session != Some(session) {
+            self.gateway_session = Some(session);
             self.call = None;
+            self.pending = None;
         }
     }
 
-    pub(crate) fn observe(&mut self, account: u64, device: u64, update: VoiceUpdate, now: u64) {
-        if !self.enabled || self.account != Some(account) || self.device != Some(device) {
+    #[cfg(any(test, feature = "local-voice-intent"))]
+    pub(crate) fn requested_join(&mut self, account: u64, channel: u64, now: u64) {
+        if !self.local_requests || !self.enabled || self.account != Some(account) || channel == 0 {
             return;
         }
+        self.pending = self.call.as_ref().is_none_or(|call| call.location.channel != channel)
+            .then_some(JoinRequest { channel, selected_at: now });
+    }
+
+    pub(crate) fn observe(&mut self, account: u64, voice_session: u64, update: VoiceUpdate, now: u64) {
+        if !self.enabled || self.account != Some(account)
+            || (!self.local_requests && self.gateway_session != Some(voice_session))
+        {
+            return;
+        }
+        self.pending = self.pending.filter(|pending| {
+            now.checked_sub(pending.selected_at).is_some_and(|age| age <= JOIN_CONFIRMATION_MS)
+        });
+        let current_session = self.call.as_ref().is_some_and(|call| call.voice_session == voice_session);
         match update {
             VoiceUpdate::Joined(location) => {
-                if self.call.as_ref().is_none_or(|call| call.location != location) {
-                    self.call = Some(Call { location, started: now });
+                if current_session && self.call.as_ref().is_some_and(|call| call.location == location) {
+                    return;
+                }
+                if !self.local_requests || self.pending.is_some_and(|pending| pending.channel == location.channel) {
+                    self.pending = None;
+                    self.call = Some(Call { location, started: now, voice_session });
+                } else if current_session {
+                    // A server-side move was not selected in this client.
+                    self.call = None;
                 }
             }
             VoiceUpdate::Left { guild } => {
-                if self.call.as_ref().is_some_and(|call| call.location.guild == guild) {
+                if current_session && self.call.as_ref().is_some_and(|call| call.location.guild == guild) {
                     self.call = None;
                 }
             }
@@ -174,6 +218,83 @@ mod tests {
         timer.observe(2, 22, joined(4, None), 211);
         timer.observe(2, 22, VoiceUpdate::Left { guild: None }, 212);
         assert_eq!(timer.elapsed(213), None);
+    }
+
+    #[test]
+    fn observed_local_selection_confirms_a_distinct_voice_session_and_ignores_unrelated_events() {
+        let mut timer = tracker();
+        timer.set_local_requests(true);
+        timer.observe(1, 21, joined(4, Some(9)), 100);
+        timer.observe(1, 82, joined(4, Some(9)), 101);
+        assert_eq!(timer.elapsed(102), None);
+
+        timer.requested_join(1, 4, 103);
+        timer.observe(2, 82, joined(4, Some(9)), 104);
+        timer.observe(1, 82, joined(5, Some(9)), 105);
+        assert_eq!(timer.elapsed(106), None);
+        timer.observe(1, 82, joined(4, Some(9)), 107);
+        assert_eq!(timer.elapsed(117), Some(10));
+
+        timer.observe(1, 21, VoiceUpdate::Left { guild: Some(9) }, 118);
+        timer.observe(1, 82, joined(4, Some(9)), 119);
+        assert_eq!(timer.elapsed(127), Some(20));
+        timer.observe(1, 82, VoiceUpdate::Left { guild: Some(9) }, 128);
+        assert_eq!(timer.elapsed(129), None);
+    }
+
+    #[test]
+    fn different_accounts_rollback_expired_requests_and_restarts_require_a_new_selection() {
+        let mut timer = tracker();
+        timer.set_local_requests(true);
+        timer.requested_join(2, 4, 100);
+        timer.observe(1, 82, joined(4, None), 101);
+        timer.requested_join(1, 0, 102);
+        timer.observe(1, 82, joined(4, None), 103);
+        assert_eq!(timer.elapsed(104), None);
+
+        timer.requested_join(1, 4, 200);
+        timer.observe(1, 82, joined(4, None), 200 + JOIN_CONFIRMATION_MS + 1);
+        assert_eq!(timer.elapsed(201 + JOIN_CONFIRMATION_MS), None);
+        timer.requested_join(1, 4, 300);
+        timer.observe(1, 82, joined(4, None), 299);
+        assert_eq!(timer.elapsed(301), None);
+
+        timer.requested_join(1, 4, 400);
+        timer.set_account(Some(2));
+        timer.observe(2, 82, joined(4, None), 401);
+        timer.set_account(Some(1));
+        timer.observe(1, 82, joined(4, None), 402);
+        assert_eq!(timer.elapsed(403), None);
+        timer.ready(1, 21);
+        timer.requested_join(1, 4, 404);
+        timer.ready(1, 22);
+        timer.observe(1, 82, joined(4, None), 405);
+        assert_eq!(timer.elapsed(406), None);
+
+        timer.requested_join(1, 4, 407);
+        timer.set_enabled(false);
+        timer.set_enabled(true);
+        timer.observe(1, 82, joined(4, None), 408);
+        assert_eq!(timer.elapsed(409), None);
+    }
+
+    #[test]
+    fn selected_moves_restart_the_timer_but_spontaneous_moves_clear_it() {
+        let mut timer = tracker();
+        timer.set_local_requests(true);
+        timer.requested_join(1, 4, 100);
+        timer.observe(1, 82, joined(4, Some(9)), 101);
+        timer.requested_join(1, 5, 102);
+        timer.requested_join(1, 6, 105);
+        timer.observe(1, 91, joined(5, Some(9)), 106);
+        assert_eq!(timer.elapsed(107), Some(6));
+        timer.observe(1, 91, joined(6, Some(9)), 108);
+        timer.observe(1, 82, VoiceUpdate::Left { guild: Some(9) }, 109);
+        assert_eq!(timer.elapsed(113), Some(5));
+        timer.observe(1, 91, joined(7, Some(9)), 114);
+        assert_eq!(timer.elapsed(115), None);
+        timer.observe(1, 91, joined(7, Some(9)), 116);
+        assert_eq!(timer.elapsed(117), None);
     }
 
     #[test]

@@ -38,6 +38,7 @@ const { values } = parseArgs({ options: {
     "native-media-library-url": { type: "string" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
+    "wasm-voice-intent": { type: "boolean" },
     "restore-json": { type: "boolean" },
     help: { type: "boolean" }
 } });
@@ -56,6 +57,7 @@ if (values.help) {
     console.log("Ajoute --desktop-suite à --native-cloud-library-url pour réunir les outils de bureau dans le fichier Cloud bidirectionnel existant.");
     console.log("Ajoute --native-media-library-url <https://…/Midnightcord-Media-x64.dll> pour inclure MusicControls dans la suite de bureau.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
+    console.log("Utilise --wasm-voice-intent pour inclure CallTimer avec sélection native du salon dans les SDK compatibles.");
     process.exit(0);
 }
 
@@ -68,7 +70,8 @@ const restoreJson = values["restore-json"];
 const cloudLoopback = values["cloud-loopback"];
 const cloudLoopbackWrite = values["cloud-loopback-write"];
 const quickCssFile = values["cloud-quickcss"];
-if (values.wasm && (restoreJson || cloudLoopback || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"])) {
+const wasm = values.wasm || values["wasm-voice-intent"];
+if (wasm && (restoreJson || cloudLoopback || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"])) {
     throw new Error("L’option --wasm s’utilise pendant la compilation du plugin.");
 }
 let nativeCloudLibraryUrl;
@@ -384,10 +387,12 @@ if (restoreJson) {
         }
     };
     builds.push(desktopSuite);
-    if (values.wasm) {
+    if (wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
         const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
-        const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3));
+        const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3), {
+            localVoiceIntent: values["wasm-voice-intent"] === true
+        });
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
         for (const { id, sha256, writable, syncable } of settingsSidecars) {
             const peer = wasmSettingsSuite + " " + id + " " + sha256;

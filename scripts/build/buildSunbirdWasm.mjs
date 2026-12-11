@@ -124,7 +124,7 @@ function artifactName(crate) {
     return "Midnightcord-" + title + ".wasm";
 }
 
-export async function buildSunbirdWasm(root, coordinator) {
+export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = false } = {}) {
     if (coordinator !== undefined) validateCoordinator(coordinator);
     const manifest = resolve(root, "integrations/sunbird/Cargo.toml");
     const manifestArg = ["--manifest-path", manifest, "--locked"];
@@ -146,8 +146,10 @@ export async function buildSunbirdWasm(root, coordinator) {
         }
     }
 
+    const features = localVoiceIntent ? ["--features", "midnightcord-call-timer/local-voice-intent"] : [];
     const build = run(root, "cargo", [
-        "build", ...manifestArg, "--workspace", "--release", "--target", "wasm32-unknown-unknown", "--message-format", "json-render-diagnostics"
+        "build", ...manifestArg, "--workspace", "--release", "--target", "wasm32-unknown-unknown",
+        ...features, "--message-format", "json-render-diagnostics"
     ], true);
     const compiled = new Map();
     for (const line of build.trim().split(/\r?\n/)) {

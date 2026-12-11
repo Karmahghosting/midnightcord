@@ -12,7 +12,7 @@ use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
     json::{Kind, Value},
-    ui::{Panel, UserPanel, add_user_panel},
+    ui::{Mounted, Panel, UserPanel, add_user_panel},
 };
 use sunbird_sdk::Event;
 use crate::timer::{CallTimer, Location, VoiceUpdate, format_time};
@@ -20,6 +20,8 @@ use crate::timer::{CallTimer, Location, VoiceUpdate, format_time};
 const READY: u32 = 0;
 const VOICE: u32 = 1;
 const TICK: u32 = 2;
+#[cfg(feature = "local-voice-intent")]
+const JOIN_REQUEST: u32 = 3;
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum DurationFormat {
@@ -47,6 +49,7 @@ struct State {
     options: Option<Options>,
     rendered: Option<String>,
     ticking: bool,
+    _local_join: Option<Mounted>,
 }
 
 impl State {
@@ -128,6 +131,8 @@ fn update_state(update: impl FnOnce(&mut State, Option<u64>, u64)) {
 
 struct MidnightcordCallTimer;
 
+macro_rules! define_call_timer {
+    ($($join_handler:tt)*) => {
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [gateway],
@@ -140,6 +145,10 @@ impl Plugin for MidnightcordCallTimer {
     async fn init() -> Result<(), String> {
         let scope = Filter { channel: None, guild: None, author: None };
         let panel = add_user_panel(None)?;
+        #[cfg(feature = "local-voice-intent")]
+        let local_join = sunbird::plugin::ui::hook_voice_join_requests(JOIN_REQUEST).ok();
+        #[cfg(not(feature = "local-voice-intent"))]
+        let local_join = None;
         let subscriptions = vec![
             subscribe(READY, Event::Ready.name(), scope)?,
             subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?,
@@ -147,6 +156,8 @@ impl Plugin for MidnightcordCallTimer {
         update_state(|state, _, _| {
             state.subscriptions = subscriptions;
             state.panel = Some(panel);
+            state.timer.set_local_requests(local_join.is_some());
+            state._local_join = local_join;
             state.set_options(Options::load());
         });
         Ok(())
@@ -159,6 +170,8 @@ impl Plugin for MidnightcordCallTimer {
     async fn account_switched(_user: u64) {
         update_state(|_, _, _| {});
     }
+
+    $($join_handler)*
 
     async fn gateway_event(tag: u32, payload: &Payload) {
         update_state(|state, account, now| {
@@ -199,5 +212,24 @@ impl Plugin for MidnightcordCallTimer {
             let Some(wait) = wait else { break };
             host::sleep(wait).await;
         }
+    }
+}
+    };
+}
+
+#[cfg(not(feature = "local-voice-intent"))]
+define_call_timer!();
+
+#[cfg(feature = "local-voice-intent")]
+define_call_timer! {
+    fn voice_join_requested(tag: u32, channel: u64) -> exports::sunbird::plugin::voice_join_handler::Verdict {
+        if tag == JOIN_REQUEST && let Some(account) = current_account() {
+            let now = host::now();
+            STATE.with_borrow_mut(|state| {
+                state.timer.set_account(Some(account));
+                state.timer.requested_join(account, channel, now);
+            });
+        }
+        exports::sunbird::plugin::voice_join_handler::Verdict::Keep
     }
 }
