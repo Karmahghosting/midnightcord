@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetchBytes } = {}) {
+async function startFixture(entry, { native = false, fetchBytes, storage, installedVersion } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -19,7 +19,8 @@ async function startFixture(entry, { native = false, fetchBytes } = {}) {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
-            MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
+            MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+            MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
     });
     let descriptor;
@@ -37,6 +38,7 @@ async function startFixture(entry, { native = false, fetchBytes } = {}) {
     const phoenix = {
         platform: "windows",
         ...(fetchBytes && { fetchBytes }),
+        ...(storage && { storage }),
         ...(native && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
@@ -207,4 +209,26 @@ test("the built desktop bundle passes the optional bounded attachment reader to 
     assert.deepEqual(f.clipboard, []);
     f.privatePages[0].sections[1].buttons[0].onPress();
     assert.deepEqual(f.clipboard, [file]);
+});
+
+test("the built desktop bundle announces the installed package version after an update", async () => {
+    const key = "midnightcord.releaseNotes.seen.v1";
+    const seen = new Map([[key, "1.32.4"]]);
+    const repository = "Karmahghosting/midnightcord";
+    const api = "https://api.github.com/repos/" + repository + "/releases";
+    const source = "https://github.com/" + repository + "/releases/tag/v1.32.5";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        installedVersion: "1.32.5", storage: seen,
+        async fetchBytes(address) {
+            assert.equal(address, api + "/tags/v1.32.5");
+            return { status: 200, body: new TextEncoder().encode(JSON.stringify({
+                id: 1, url: api + "/1", html_url: source, tag_name: "v1.32.5", draft: false, prerelease: false,
+                published_at: "2026-12-03T08:42:46Z", body: "## Correctifs\n- Texte de la fixture"
+            })) };
+        }
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.privatePages[0].title, "Nouveautés · v1.32.5");
+    assert.match(f.privatePages[0].sections[0].text, /Texte de la fixture/);
+    assert.equal(seen.get(key), "1.32.5");
 });

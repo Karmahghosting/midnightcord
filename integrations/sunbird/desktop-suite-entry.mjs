@@ -38,4 +38,5 @@ function registerDesktopTools(pluginHost) {
     ];
 }
 
-startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools);
+const installedVersion = typeof MIDNIGHTCORD_SUNBIRD_VERSION === "string" ? MIDNIGHTCORD_SUNBIRD_VERSION : undefined;
+startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools, installedVersion);

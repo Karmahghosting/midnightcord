@@ -7,4 +7,5 @@ import { startMidnightcord } from "./index.mjs";
 
 const nativeEntropy = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY === "undefined" ? null : MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY;
 const enableNativeGifSharing = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS !== "undefined" && MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS;
-startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, nativeEntropy, enableNativeGifSharing);
+const installedVersion = typeof MIDNIGHTCORD_SUNBIRD_VERSION === "string" ? MIDNIGHTCORD_SUNBIRD_VERSION : undefined;
+startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, nativeEntropy, enableNativeGifSharing, undefined, installedVersion);

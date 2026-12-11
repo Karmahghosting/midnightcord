@@ -269,10 +269,12 @@ if (restoreJson) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
     const { ChannelBadges, FindReply, MemberCount, MessageNotifier, PermissionsViewer, PreviewMessage, ...basePreferences } = preferences;
+    const installedVersion = JSON.stringify(version);
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
-        MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
+        MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+        MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
     };
     const builds = [
         {
@@ -351,7 +353,8 @@ if (restoreJson) {
         description: "Midnightcord pour Sunbird · Backpack et modules de bureau avec les réglages Cloud",
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
-            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null)
+            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null),
+            MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }
     });
     if (values.wasm) {

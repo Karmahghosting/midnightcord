@@ -49,6 +49,7 @@ import { registerRealtimeTimestamps } from "./realtime-timestamps.mts";
 import { registerRevealAllSpoilers } from "./reveal-all-spoilers.mts";
 import { registerReplyTimestamp } from "./reply-timestamp.mts";
 import { registerReportServer } from "./report-server.mts";
+import { registerReleaseNotes } from "./release-notes.mts";
 import { registerReverseImageSearch } from "./reverse-image-search.mts";
 import { registerRichMagnetLinks } from "./rich-magnet-links.mts";
 import { registerSaveThem } from "./save-them.mts";
@@ -79,7 +80,7 @@ import { registerZipPreview } from "./zip-preview.mts";
 // Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
 
-export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools) {
+export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion) {
     if (typeof host?.ui?.addComposerButton !== "function"
         || typeof host.ui.openPage !== "function"
         || typeof host.ui.addMessageAction !== "function"
@@ -349,5 +350,6 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function") {
         addModule(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
     }
+    if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
     registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState);
 }
