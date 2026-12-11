@@ -97,8 +97,8 @@ function reverseOutsideTokens(text: string) {
     return result + reversePlainText(text.slice(start));
 }
 
-export function transformOutsideCode(text: string, plain: (text: string) => string, fence?: (text: string) => string) {
-    if (!text.includes("`")) return plain(text);
+export function transformOutsideCode(text: string, plain: (text: string, offset: number) => string, fence?: (text: string) => string) {
+    if (!text.includes("`")) return plain(text, 0);
 
     // Pair full backtick runs to leave inline code and longer fences intact.
     // Escaped backticks never start or close a code span.
@@ -130,18 +130,18 @@ export function transformOutsideCode(text: string, plain: (text: string) => stri
         const opening = markers[index];
         const closingIndex = closings[index];
         if (closingIndex === undefined) {
-            if (opening[0].length >= 3) return result + plain(text.slice(start, opening.index)) + text.slice(opening.index);
+            if (opening[0].length >= 3) return result + plain(text.slice(start, opening.index), start) + text.slice(opening.index);
             continue;
         }
 
         const closing = markers[closingIndex];
         const content = text.slice(opening.index + opening[0].length, closing.index);
         const rewritten = fence && opening[0].length >= 3 ? fence(content) : content;
-        result += plain(text.slice(start, opening.index)) + opening[0] + rewritten + closing[0];
+        result += plain(text.slice(start, opening.index), start) + opening[0] + rewritten + closing[0];
         start = closing.index + closing[0].length;
         index = closingIndex;
     }
-    return result + plain(text.slice(start));
+    return result + plain(text.slice(start), start);
 }
 
 function transformCodeAndText(text: string, unindent: boolean, reverse: boolean) {

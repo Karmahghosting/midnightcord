@@ -67,6 +67,7 @@ import { registerSignature } from "./signature.mts";
 import { registerSpotifyIdleActivity, registerSpotifyVoicePlayback } from "./spotify-idle-activity.mts";
 import { registerStealthMode } from "./stealth-mode.mts";
 import { registerVoiceDownload } from "./voice-download.mts";
+import { registerTextReplaceRegex } from "./text-replace-regex.mts";
 import { registerTextReplace } from "./text-replace.mts";
 import { registerThemeLibrary } from "./theme-library.mts";
 import { registerToneIndicators } from "./tone-indicators.mts";
@@ -280,6 +281,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const upperCase = registerWriteUpperCase(pluginHost, preferences.WriteUpperCase);
         const clearUrls = registerClearUrls(pluginHost, preferences.ClearURLs);
         const textReplace = registerTextReplace(pluginHost, preferences.TextReplace);
+        const regexReplace = registerTextReplaceRegex(pluginHost, preferences.TextReplace ?? {}, textReplace.enabled);
         const abbreviation = registerAbbreviation(pluginHost, preferences.Abbreviation);
         const noBulletPoints = registerNoBulletPoints(pluginHost, preferences.MidnightcordHelper ?? preferences.EquicordHelper);
         const polishWording = registerPolishWording(pluginHost, preferences.PolishWording);
@@ -288,7 +290,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         signature = registerSignature(pluginHost, preferences.Signature);
         const transform = (text, context) => {
             if (encryptedMessage && parseEncryptedMessage(text)) return text;
-            const replaced = textReplaceExemptChannels.has(context?.channelId) ? text : textReplace.transform(text);
+            const replaced = textReplaceExemptChannels.has(context?.channelId)
+                ? text
+                : regexReplace.transform(textReplace.transform(text));
             const expanded = abbreviation.transform(replaced);
             const formatted = timestamps.transform(upperCase.transform(polishWording.transform(expanded)));
             const outgoing = ington.transform(outgoingText.transform(formatted, context));

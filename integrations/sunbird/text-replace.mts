@@ -62,14 +62,14 @@ function readRules(value: unknown): Rule[] {
     return rules;
 }
 
-function replaceOutsideTokens(text: string, replace: (value: string) => string) {
+export function replaceOutsideTokens(text: string, replace: (value: string, offset: number) => string) {
     let cursor = 0;
     let result = "";
     for (const token of text.matchAll(protectedTokens)) {
-        result += replace(text.slice(cursor, token.index)) + token[0];
+        result += replace(text.slice(cursor, token.index), cursor) + token[0];
         cursor = token.index + token[0].length;
     }
-    return result + replace(text.slice(cursor));
+    return result + replace(text.slice(cursor), cursor);
 }
 
 function replaceWithLimit(text: string, rule: Rule, limit: number) {
@@ -123,8 +123,9 @@ export function registerTextReplace(host: Host, defaults: { enabled?: boolean; }
     return {
         module: {
             title: "Remplacement de texte",
-            description: "Applique tes règles de remplacement littéral à l’envoi. Les liens et les blocs de code sont préservés."
+            description: "Applique tes règles de remplacement à l’envoi. Les liens et les blocs de code sont préservés."
         },
+        enabled() { return settings.textReplaceEnabled === true; },
         transform(text: string) {
             if (settings.textReplaceEnabled !== true || !text || text.length > extendedMessageLimit) return text;
             const rawRules = settings.textReplaceStringRules;

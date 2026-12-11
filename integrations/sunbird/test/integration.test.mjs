@@ -310,6 +310,11 @@ test("the compiled plugin runs the new adapters with imported settings and no br
     assert.equal(preSend("Bonjour"), undefined);
     const demoKey = "ghp_aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY";
     assert.equal(preSend(demoKey), false);
+    settings.textReplaceEnabled = true;
+    settings.textReplaceStringRules = JSON.stringify([{ find: "draftMarker", replace: "native-marker" }]);
+    settings.textReplaceRegexRules = JSON.stringify([{ find: "/^native-marker$/i", replace: demoKey }]);
+    assert.equal(preSend("draftMarker", context), false, "SecretGuard checks the final transformed draft");
+    assert.equal(preSend("draftMarker", { ...context, channelId: "1102784112584040479" }), undefined);
     assert.match(notices.at(-1), /clé API/);
     assert(!notices.at(-1).includes(demoKey));
     settings.secretGuardEnabled = false;
