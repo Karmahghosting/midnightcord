@@ -152,7 +152,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         });
     }
 
-    const desktopTools = registerDesktopTools?.(pluginHost) ?? [];
+    const desktopTools = registerDesktopTools?.(pluginHost, () => {
+        if (storedSettings?.viewIconsEnabled !== true) return;
+        return { format: storedSettings.viewIconsFormat, imgSize: storedSettings.viewIconsImgSize };
+    }) ?? [];
     for (const [module, setting] of desktopTools) addModule(module, setting);
 
     addModule(registerUnitConverter(pluginHost, preferences.UnitConverter), "unitConverterEnabled");

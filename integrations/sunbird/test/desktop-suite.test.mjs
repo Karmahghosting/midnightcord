@@ -31,6 +31,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
     const pages = [];
     const privatePages = [];
     const messageActions = [];
+    const menuActions = [];
     const clipboard = [];
     const copies = [];
     const queryCalls = [];
@@ -79,7 +80,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         ui: {
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
-            addMenuAction() { return () => {}; },
+            addMenuAction(options) { menuActions.push(options); return () => {}; },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
             addServerTooltip() {
                 registered.serverTooltip++;
@@ -101,7 +102,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { descriptor, commands, values, composer, pages, privatePages, messageActions, clipboard, copies, sheets, registered, queryCalls };
+    return { descriptor, commands, values, composer, pages, privatePages, messageActions, menuActions, clipboard, copies, sheets, registered, queryCalls };
 }
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
@@ -165,6 +166,17 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
     assert.equal(exported.FindReply.includePings, true);
     assert.equal(exported.ChannelBadges.showTextBadge, false);
+    assert.deepEqual(f.queryCalls, []);
+});
+
+test("the desktop ViewIcons menus follow the shared setting without reading the cache during menu creation", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs");
+    const action = f.menuActions.find(menu => menu.label === "Images du profil");
+    const id = "423456789012345678";
+    const context = { currentUserId: account, target: "user", id, userId: id };
+    assert.equal(action.visible(context), false);
+    f.values.viewIconsEnabled = true;
+    assert.equal(action.visible(context), true);
     assert.deepEqual(f.queryCalls, []);
 });
 

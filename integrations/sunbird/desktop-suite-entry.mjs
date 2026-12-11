@@ -18,10 +18,11 @@ import { registerQuoter } from "./quoter.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
+import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 
-function registerDesktopTools(pluginHost) {
+function registerDesktopTools(pluginHost, readViewIconOptions) {
     const host = {
         ...pluginHost,
         discord: phoenix.discord,
@@ -30,6 +31,7 @@ function registerDesktopTools(pluginHost) {
         on: typeof phoenix.on === "function" ? phoenix.on.bind(phoenix) : undefined
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
+    registerViewIconsMenus(host, readViewIconOptions);
     return [
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
