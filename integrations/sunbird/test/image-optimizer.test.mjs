@@ -16,7 +16,7 @@ import { registerImageOptimizer } from "../image-optimizer.mts";
 const source = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=", "base64");
 const user = "123456789012345678";
 
-async function setup(t, choose) {
+async function setup(t, choose, waitForResize) {
     const directory = await mkdtemp(join(tmpdir(), "midnightcord-image-test-"));
     t.after(async () => {
         for (const filename of await readdir(directory)) await unlink(join(directory, filename));
@@ -28,6 +28,7 @@ async function setup(t, choose) {
             assert.deepEqual(image, source);
             assert.deepEqual(options, { maximum: 1920, format: "image/png", quality: 0.85, background: "#ffffff" });
             count++;
+            if (waitForResize) await waitForResize;
             return { width: 1, height: 1, originalWidth: 1, originalHeight: 1, mime: "image/png", image };
         }
     };
@@ -63,6 +64,7 @@ async function setup(t, choose) {
             return state;
         } },
         commands: { register(spec) { command = spec; } },
+        async sleep() {},
         onAccountSwitch(handler) { accountSwitch = handler; },
         onUnload(handler) { unload = handler; },
         ui: {
@@ -99,7 +101,7 @@ test("exports only after confirmation and preserves a file with the same name", 
     assert.equal(view.module.title, "ImageOptimizer");
     await writeFile(join(view.directory, "image-optimisee.png"), "original copy");
     assert.match((await view.run()).at(-1), /image-optimisee-2\.png/);
-    assert.deepEqual(view.methods, ["POST", "PUT", "DELETE"]);
+    assert.deepEqual(view.methods, ["POST", "GET", "PUT", "DELETE"]);
     assert.equal(view.count(), 1);
     assert.match(view.dialog[0].text, /1 × 1 → 1 × 1/);
     assert.equal(await readFile(join(view.directory, "image-optimisee.png"), "utf8"), "original copy");
@@ -111,7 +113,7 @@ test("cancel, account change and unload leave no output file", async t => {
         ({ unload }) => { unload(); return 0; }]) {
         const view = await setup(t, outcome);
         assert.deepEqual(await view.run(), ["Préparation locale de l’image…"]);
-        assert.deepEqual(view.methods, ["POST", "DELETE"]);
+        assert.deepEqual(view.methods, ["POST", "GET", "DELETE"]);
         assert.deepEqual(await readdir(view.directory), []);
     }
 });
@@ -132,4 +134,27 @@ test("companion requires a loopback host and paired client; job ids cannot name 
     assert.equal((await view.call("POST", "/v1/image", { headers: { Authorization: "Bearer invalid" } })).status, 401);
     assert.equal((await view.call("PUT", "/v1/image/..%2Fnote.txt")).status, 404);
     assert.equal(view.count(), 0);
+});
+
+test("the companion acknowledges a slow job promptly and only exports a finished copy", async t => {
+    let release;
+    const view = await setup(t, undefined, new Promise(resolve => { release = resolve; }));
+    const response = await view.call("POST", "/v1/image", {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            data: source.toString("base64url"), filename: "image.png", maximum: 1920,
+            format: "image/png", quality: 0.85, background: "#ffffff"
+        })
+    });
+    try {
+        assert.equal(response.status, 202);
+        const job = "/v1/image/" + JSON.parse(response.text()).id;
+        assert.equal((await view.call("GET", job)).status, 202);
+        assert.equal((await view.call("PUT", job)).status, 425);
+        assert.deepEqual(await readdir(view.directory), []);
+        release();
+        assert.equal((await view.call("GET", job)).status, 200);
+        assert.equal((await view.call("PUT", job)).status, 200);
+        assert.deepEqual(await readFile(join(view.directory, "image-optimisee.png")), source);
+    } finally { release(); }
 });

@@ -50,8 +50,9 @@ interface Host {
     ui?: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
+    sleep?(milliseconds: number): Promise<void>;
     fetch?(url: string, init: {
-        method: "POST" | "PUT" | "DELETE";
+        method: "POST" | "GET" | "PUT" | "DELETE";
         headers: Record<string, string>;
         body?: string;
     }): Promise<Response>;
@@ -67,6 +68,9 @@ const jobId = /^[a-f0-9]{32}$/;
 const pairingCode = /^mci1\.[A-Za-z0-9_-]{43}$/;
 const accountId = /^\d{17,20}$/;
 const imageFormats = ["image/webp", "image/jpeg", "image/png"] as const;
+const pollDelay = 250;
+const maxPolls = 120;
+const waitExpired = "La préparation locale a dépassé le délai imparti.";
 const filesize = (bytes: number) => (bytes / 1024).toFixed(1) + " Kio";
 const responseErrors: Record<number, string> = {
     401: "Le code du compagnon est invalide ou expiré.",
@@ -105,9 +109,10 @@ function readReceipt(data: Record<string, unknown>, maximum: number): Receipt | 
 export function registerImageOptimizer(host: Host, preferences: { enabled?: boolean; } = {}) {
     const { commands, ui } = host;
     if (typeof commands?.register !== "function" || typeof ui?.showSheet !== "function"
-        || typeof host.fetch !== "function" || typeof host.onAccountSwitch !== "function"
+        || typeof host.fetch !== "function" || typeof host.sleep !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof host.onUnload !== "function") return;
     const fetch = host.fetch.bind(host);
+    const sleep = host.sleep.bind(host);
     let account: string | undefined;
     let active = true;
     let pending: Job | undefined;
@@ -118,7 +123,7 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
         }
     });
 
-    function request(method: "POST" | "PUT" | "DELETE", code: string, id?: string, body?: string) {
+    function request(method: "POST" | "GET" | "PUT" | "DELETE", code: string, id?: string, body?: string) {
         return fetch(id ? endpoint + "/" + id : endpoint, {
             method, headers: {
                 Authorization: "Bearer " + code,
@@ -191,11 +196,22 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
                     data: base64urlnopad.encode(image.data), filename: image.filename,
                     maximum: taille, format, quality: qualite / 100, background: fond
                 }));
-                const result = responseObject(response, 201);
-                if (typeof result.id === "string" && jobId.test(result.id)) job.id = result.id;
+                const { id } = responseObject(response, 202);
+                if (typeof id !== "string" || !jobId.test(id)) throw new Error("Réponse locale invalide.");
+                job.id = id;
+                let receipt: Receipt | undefined;
+                for (let poll = 0; poll < maxPolls && canShow(); poll++) {
+                    await sleep(pollDelay);
+                    if (!canShow()) return;
+                    const progress = await request("GET", code, id);
+                    if (!canShow()) return;
+                    if (progress.status === 202) continue;
+                    receipt = readReceipt(responseObject(progress, 200), taille);
+                    if (!receipt || receipt.id !== id) throw new Error("Réponse locale invalide.");
+                    break;
+                }
                 if (!canShow()) return;
-                const receipt = readReceipt(result, taille);
-                if (!receipt) throw new Error("Réponse locale invalide.");
+                if (!receipt) throw new Error(waitExpired);
                 const name = outputName(image.filename, receipt.mime);
                 const change = receipt.bytes < image.data.length
                     ? "Réduction de " + ((1 - receipt.bytes / image.data.length) * 100).toFixed(1) + " %."
@@ -216,7 +232,7 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
             } catch (error) {
                 if (canShow()) {
                     const message = error instanceof Error ? error.message : "";
-                    const known = message === "Réponse locale invalide." || message === "Le compagnon ImageOptimizer a rencontré une erreur."
+                    const known = message === waitExpired || message === "Réponse locale invalide." || message === "Le compagnon ImageOptimizer a rencontré une erreur."
                         || Object.values(responseErrors).includes(message);
                     context.reply(known ? message : "Impossible de joindre le compagnon ImageOptimizer.");
                 }

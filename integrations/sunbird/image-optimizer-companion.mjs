@@ -159,26 +159,44 @@ export async function startImageOptimizerCompanion(runtime, folder, { port = 439
         active = undefined;
     }
 
+    async function resize(job, input) {
+        try {
+            const result = await runtime.resize(input.image, input.options);
+            if (closing || active !== job) return;
+            if (result.tooLarge || result.image.length > MAX_INPUT_BYTES) {
+                job.error = 413;
+                return;
+            }
+            const { width, height, originalWidth, originalHeight, mime, image } = result;
+            const output = inspectBytes(image);
+            if (output.width !== width || output.height !== height || output.mime !== mime) {
+                job.error = 422;
+                return;
+            }
+            job.copy = { filename: outputName(input.filename, mime), image };
+            job.receipt = { id: job.id, width, height, originalWidth, originalHeight, mime, bytes: image.length };
+        } catch { job.error = 422; }
+        finally { processing = false; }
+    }
+
     async function prepare(request, response) {
         if (processing || active) return send(response, 409);
         processing = true;
+        let handedOff = false;
         try {
             const input = await parseRequest(request);
             if (input.status) return send(response, input.status);
             if (closing || response.destroyed) return;
-            const result = await runtime.resize(input.image, input.options);
-            if (closing || response.destroyed) return;
-            if (result.tooLarge || result.image.length > MAX_INPUT_BYTES) return send(response, 413);
-            const { width, height, originalWidth, originalHeight, mime, image } = result;
-            const output = inspectBytes(image);
-            if (output.width !== width || output.height !== height || output.mime !== mime) return send(response, 422);
-            const job = { id: randomBytes(16).toString("hex"), filename: outputName(input.filename, mime), image };
+            const job = { id: randomBytes(16).toString("hex") };
             active = job;
             expiry = setTimeout(() => expire(job), jobLifetime);
             expiry.unref();
-            send(response, 201, { id: job.id, width, height, originalWidth, originalHeight, mime, bytes: image.length });
-        } catch { send(response, 422); }
-        finally { processing = false; }
+            send(response, 202, { id: job.id });
+            handedOff = true;
+            void resize(job, input);
+        } finally {
+            if (!handedOff) processing = false;
+        }
     }
 
     async function handle(request, response) {
@@ -198,9 +216,12 @@ export async function startImageOptimizerCompanion(runtime, folder, { port = 439
             expire(job);
             return send(response, 204);
         }
+        if (job.error) return send(response, job.error);
+        if (request.method === "GET") return job.receipt ? send(response, 200, job.receipt) : send(response, 202);
         if (request.method !== "PUT" || Number(request.headers["content-length"] ?? 0) > 0
             || request.headers["transfer-encoding"] !== undefined) return send(response, 405);
-        job.saving ??= saveCopy(directory, job.filename, job.image, () => !closing && active === job);
+        if (!job.copy) return send(response, 425);
+        job.saving ??= saveCopy(directory, job.copy.filename, job.copy.image, () => !closing && active === job);
         try {
             const filename = await job.saving;
             if (!filename) return send(response, 410);
