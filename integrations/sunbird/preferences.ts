@@ -6,8 +6,8 @@
 import { isObject, parseBackup, parseBackupObject, type JsonObject } from "../../src/midnightcordplugins/vencordMigration/engine";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 
-type PreferenceValue = boolean | string;
-export type SunbirdPreferences = Record<string, Record<string, PreferenceValue | Record<string, PreferenceValue>>>;
+export type SunbirdPreferenceValue = boolean | number | string;
+export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
 export interface SunbirdPreferenceOptions { preserveMissing?: boolean; }
 
 export function includesSunbirdPreferences(preferences: SunbirdPreferences, patch: SunbirdPreferences) {

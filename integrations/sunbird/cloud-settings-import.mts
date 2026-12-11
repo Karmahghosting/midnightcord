@@ -11,10 +11,10 @@ import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
+import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
-type Value = boolean | string;
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 type SettingField = typeof portableSettingFields[number];
 type SettingDefinition = {
@@ -59,6 +59,7 @@ interface Host {
 
 function choice(value: Value, definition: SettingDefinition) {
     if (typeof value === "boolean") return value ? "activé" : "désactivé";
+    if (typeof value === "number") return String(value);
     const label = definition.options?.find(option => option.value === value)?.label;
     return label ?? (value === "metric" ? "métrique" : value === "imperial" ? "impérial" : value);
 }

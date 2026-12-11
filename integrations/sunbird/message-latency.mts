@@ -44,6 +44,8 @@ function formatDelay(milliseconds: number, precision: boolean) {
 
 interface Preferences {
     enabled?: boolean;
+    latency?: number;
+    detectDiscordKotlin?: boolean;
     showMillis?: boolean;
     ignoreSelf?: boolean;
 }
@@ -54,10 +56,10 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
     const redraw = () => { accessory?.update?.(); };
     const settings = host.settings.define({
         messageLatencyEnabled: { type: "switch", title: "Afficher le délai des messages", default: defaults.enabled === true, onChange: redraw },
-        messageLatencyThreshold: { type: "number", title: "Seuil du délai en secondes", default: 2, onChange: redraw },
+        messageLatencyThreshold: { type: "number", title: "Seuil du délai en secondes", default: latencyThreshold(defaults.latency), onChange: redraw },
         messageLatencyShowMillis: { type: "switch", title: "Afficher les millisecondes", default: defaults.showMillis === true, onChange: redraw },
         messageLatencyIgnoreSelf: { type: "switch", title: "Masquer le délai de mes messages", default: defaults.ignoreSelf === true, onChange: redraw },
-        messageLatencyDetectLegacy: { type: "switch", title: "Identifier les anciens clients Android", default: true, onChange: redraw }
+        messageLatencyDetectLegacy: { type: "switch", title: "Identifier les anciens clients Android", default: defaults.detectDiscordKotlin !== false, onChange: redraw }
     });
 
     accessory = host.ui.addMessageAccessory({
@@ -75,8 +77,7 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
             const legacy = applyLegacyOffset && settings.messageLatencyDetectLegacy === true;
             const corrected = applyLegacyOffset ? rounded + legacyAndroidOffset : rounded;
             const displayDelay = Math.abs(corrected);
-            const inputThreshold = settings.messageLatencyThreshold;
-            const threshold = typeof inputThreshold === "number" && Number.isFinite(inputThreshold) && inputThreshold >= 0 ? inputThreshold : 2;
+            const threshold = latencyThreshold(settings.messageLatencyThreshold);
             if (displayDelay < threshold * 1000) return legacy ? "Ancien client Android probable" : undefined;
 
             const formatted = formatDelay(displayDelay, showMillis);
@@ -89,4 +90,8 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
         title: "Délai des messages",
         description: "Estime le délai d’envoi lorsque Discord fournit le nonce du message."
     };
+}
+
+function latencyThreshold(value: unknown) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 2;
 }

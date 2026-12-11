@@ -101,6 +101,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
  *     legacyOption?: string,
  *     choices?: readonly string[],
  *     validateText?: (value: unknown) => boolean,
+ *     validateNumber?: (value: number) => boolean,
  *     nativeBoolean?: { on: string, off: string }
  * }} PortableSettingField
  */
@@ -170,6 +171,8 @@ export const portableSettingFields = [
     { plugin: "NoPendingCount", option: "hideMessageRequestsCount", key: "noPendingCountMessageRequests" },
     { plugin: "MessageLatency", option: "showMillis", key: "messageLatencyShowMillis" },
     { plugin: "MessageLatency", option: "ignoreSelf", key: "messageLatencyIgnoreSelf" },
+    { plugin: "MessageLatency", option: "detectDiscordKotlin", key: "messageLatencyDetectLegacy" },
+    { plugin: "MessageLatency", option: "latency", key: "messageLatencyThreshold", validateNumber: value => value >= 0 },
     { plugin: "SendTimestamps", option: "replaceMessageContents", key: "sendTimestampsReplace" },
     { plugin: "PolishWording", option: "quickDisable", key: "polishWordingQuickDisable" },
     { plugin: "PolishWording", option: "blockedWords", key: "polishWordingBlockedWords", validateText: isPortablePolishBlockedWords },
@@ -211,10 +214,11 @@ export const portableSettingFields = [
 /**
  * @param {PortableSettingField} field
  * @param {unknown} value
- * @returns {value is boolean | string}
+ * @returns {value is boolean | number | string}
  */
 export function isPortableSettingValue(field, value) {
     if (field.validateText) return typeof value === "string" && field.validateText(value);
+    if (field.validateNumber) return typeof value === "number" && Number.isFinite(value) && field.validateNumber(value);
     return field.choices ? typeof value === "string" && field.choices.includes(value) : typeof value === "boolean";
 }
 
@@ -233,7 +237,7 @@ export function readPortableSetting(settings, field) {
     if (field.legacyOption && Object.hasOwn(source, field.legacyOption)) return source[field.legacyOption];
 }
 
-/** @param {Record<string, unknown>} settings @param {PortableSettingField} field @param {boolean | string} value */
+/** @param {Record<string, unknown>} settings @param {PortableSettingField} field @param {boolean | number | string} value */
 export function writePortableSetting(settings, field, value) {
     if (!field.group) {
         settings[field.option] = value;

@@ -21,7 +21,7 @@ const sent = 375_000_000_000;
 const snowflake = time => (BigInt(time) << 22n).toString();
 const message = { id: snowflake(sent + 2_450), nonce: snowflake(sent), author: { id: account } };
 
-function fixture(preferences = {}) {
+function fixture(preferences = {}, { writableNumbers = true } = {}) {
     const definitions = {};
     const values = {};
     const settings = {};
@@ -37,7 +37,7 @@ function fixture(preferences = {}) {
                     values[key] = spec.default;
                     Object.defineProperty(settings, key, {
                         get: () => values[key],
-                        set(value) { values[key] = value; }
+                        set: spec.type !== "number" || writableNumbers ? value => { values[key] = value; } : undefined
                     });
                 }
                 return settings;
@@ -71,7 +71,7 @@ function fixture(preferences = {}) {
     const cloud = registerCloudSettingsImport(host, definitions, settings);
     return {
         previews,
-        latency: currentUserId => latency.render({ message, currentUserId }),
+        latency: (currentUserId, sample = message) => latency.render({ message: sample, currentUserId }),
         tone: content => tone.render({ message: { ...message, content }, messageId: message.id }),
         upperCase: upperCase?.transform,
         timestamp: timestamps.transform,
@@ -94,7 +94,7 @@ function fixture(preferences = {}) {
 }
 
 const selected = {
-    MessageLatency: { enabled: true, showMillis: true, ignoreSelf: true },
+    MessageLatency: { enabled: true, showMillis: true, ignoreSelf: true, latency: 1, detectDiscordKotlin: false },
     SendTimestamps: { enabled: true, replaceMessageContents: false },
     PolishWording: {
         enabled: true, quickDisable: false, blockedWords: "", fixApostrophes: false, expandContractions: true, fixCapitalization: false, fixPunctuation: false
@@ -104,7 +104,7 @@ const selected = {
 test("reads only matching Classic fields and applies the saved native startup behavior", () => {
     const preferences = readSunbirdPreferencesFromObject({
         plugins: {
-            MessageLatency: { ...selected.MessageLatency, latency: 1, detectDiscordKotlin: false },
+            MessageLatency: selected.MessageLatency,
             SendTimestamps: selected.SendTimestamps,
             PolishWording: { ...selected.PolishWording, fixPunctuationFrequency: 25 }
         }
@@ -113,6 +113,8 @@ test("reads only matching Classic fields and applies the saved native startup be
     const tool = fixture(preferences);
     assert.equal(tool.latency(account), undefined);
     assert.match(tool.latency(anotherAccount), /2\.45 s$/);
+    assert.match(tool.latency(anotherAccount, { ...message, id: snowflake(sent + 1_250) }), /1\.25 s$/);
+    assert.equal(tool.latency(anotherAccount, { ...message, id: snowflake(sent - 1_471_228_928) }), undefined);
     assert.equal(tool.timestamp("Vers `16:00`"), "Vers `16:00`");
     const manual = Math.floor(new Date(2026, 11, 12, 16, 0).getTime() / 1000);
     assert.equal(tool.manualTimestamp(), `<t:${manual}:f>`);
@@ -120,14 +122,14 @@ test("reads only matching Classic fields and applies the saved native startup be
     assert.deepEqual(tool.copy(), selected);
 });
 
-test("live restore changes the exact mapped switches after confirmation and preserves absent options", async () => {
+test("live restore changes the exact mapped options after confirmation and preserves absent options", async () => {
     const tool = fixture({
         MessageLatency: { enabled: true, showMillis: false },
         SendTimestamps: { enabled: true },
         PolishWording: { enabled: true, expandContractions: false }
     });
     const pending = tool.restore({
-        MessageLatency: { showMillis: true, ignoreSelf: true, detectDiscordKotlin: false },
+        MessageLatency: { showMillis: true, ignoreSelf: true, latency: 3.5, detectDiscordKotlin: false },
         SendTimestamps: { replaceMessageContents: false },
         PolishWording: { fixApostrophes: false }
     });
@@ -137,11 +139,27 @@ test("live restore changes the exact mapped switches after confirmation and pres
     tool.previews[0].confirm(0);
     await pending;
     assert.equal(tool.latency(account), undefined);
+    assert.equal(tool.latency(anotherAccount), undefined);
     assert.equal(tool.timestamp("Vers `16:00`"), "Vers `16:00`");
     assert.equal(tool.polish("we dont agree"), "we dont agree");
     assert.deepEqual(tool.copy(), {
-        ...selected, PolishWording: { ...selected.PolishWording, expandContractions: false }
+        ...selected, MessageLatency: { ...selected.MessageLatency, latency: 3.5 },
+        PolishWording: { ...selected.PolishWording, expandContractions: false }
     });
+});
+
+test("exports the native latency threshold when the host only provides a getter", async () => {
+    const tool = fixture({ MessageLatency: { enabled: true, latency: 1.5 } }, { writableNumbers: false });
+    const pending = tool.restore({ MessageLatency: { latency: 0, detectDiscordKotlin: false } });
+    assert.match(tool.previews[0].sheet.text, /Réglages indisponibles pour cet import\nSeuil du délai en secondes/);
+    tool.previews[0].confirm(0);
+    await pending;
+    assert.equal(tool.copy().MessageLatency.latency, 1.5);
+    assert.equal(tool.copy().MessageLatency.detectDiscordKotlin, false);
+
+    const threshold = portableSettingFields.find(field => field.key === "messageLatencyThreshold");
+    assert.equal(isPortableSettingValue(threshold, 0), true);
+    for (const invalid of [-1, Infinity, NaN, "0", true]) assert.equal(isPortableSettingValue(threshold, invalid), false);
 });
 
 test("merges sparse message preferences without overwriting unsupported or invalid Classic values", () => {
@@ -152,14 +170,14 @@ test("merges sparse message preferences without overwriting unsupported or inval
     };
     const patch = readSunbirdPreferencesFromObject({
         plugins: {
-            MessageLatency: { showMillis: true, ignoreSelf: "true", detectDiscordKotlin: false },
+            MessageLatency: { showMillis: true, ignoreSelf: "true", latency: -1, detectDiscordKotlin: false },
             SendTimestamps: { replaceMessageContents: false },
             PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: false, blockedWords: "other" }
         }
     }, { preserveMissing: true });
-    assert.equal(mergeSunbirdPreferences(remote, patch), 6);
+    assert.equal(mergeSunbirdPreferences(remote, patch), 7);
     assert.deepEqual(remote, {
-        MessageLatency: { showMillis: true, ignoreSelf: false, latency: 1, detectDiscordKotlin: true },
+        MessageLatency: { showMillis: true, ignoreSelf: false, latency: 1, detectDiscordKotlin: false },
         SendTimestamps: { replaceMessageContents: false },
         PolishWording: { fixApostrophes: false, expandContractions: true, quickDisable: false, blockedWords: "other", fixPunctuationFrequency: 25 }
     });
@@ -216,9 +234,11 @@ test("the full current portable schema fits the bounded companion envelope", () 
         MessageNotifier: Array(32).fill("18446744073709551615").join(", ")
     };
     for (const field of portableSettingFields) {
-        const value = field.validateText ? longestText[field.plugin] : field.choices
-            ? field.choices.reduce((a, b) => Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b)
-            : false;
+        let value = false;
+        if (field.validateText) value = longestText[field.plugin];
+        else if (field.validateNumber) value = Number.MAX_VALUE;
+        else if (field.choices) value = field.choices.reduce((a, b) =>
+            Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b);
         assert.ok(isPortableSettingValue(field, value));
         writePortableSetting(plugins[field.plugin] ??= {}, field, value);
     }
