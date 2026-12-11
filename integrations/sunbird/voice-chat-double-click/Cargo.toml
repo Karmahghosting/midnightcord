@@ -11,10 +11,3 @@ crate-type = ["cdylib"]
 
 [dependencies]
 sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "e97acae83b985a7ac5d8018110741623c130ecea" }
-
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = "z"
-panic = "abort"
-strip = true

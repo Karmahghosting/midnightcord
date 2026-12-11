@@ -7,6 +7,6 @@ Le composant cible le [SDK public Sunbird v0.8.1](https://github.com/sunbird-too
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path integrations/sunbird/call-timer/Cargo.toml --release --target wasm32-unknown-unknown
-wasm-tools component new integrations/sunbird/call-timer/target/wasm32-unknown-unknown/release/midnightcord_call_timer.wasm -o dist/sunbird/Midnightcord-CallTimer.wasm
+wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_call_timer.wasm -o dist/sunbird/Midnightcord-CallTimer.wasm
 wasm-tools validate --features component-model dist/sunbird/Midnightcord-CallTimer.wasm
 ```

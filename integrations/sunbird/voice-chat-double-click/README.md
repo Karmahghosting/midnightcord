@@ -7,6 +7,6 @@ Le composant cible le SDK public [Sunbird `e97acae`](https://github.com/sunbird-
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path integrations/sunbird/voice-chat-double-click/Cargo.toml --release --target wasm32-unknown-unknown
-wasm-tools component new integrations/sunbird/voice-chat-double-click/target/wasm32-unknown-unknown/release/midnightcord_voice_chat_double_click.wasm -o dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm
+wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_voice_chat_double_click.wasm -o dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm
 wasm-tools validate --features component-model dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm
 ```

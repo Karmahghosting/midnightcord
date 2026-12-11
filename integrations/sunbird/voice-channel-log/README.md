@@ -7,6 +7,6 @@ Le suivi exige le même identifiant de session dans `READY` et dans l’événem
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path integrations/sunbird/voice-channel-log/Cargo.toml --release --target wasm32-unknown-unknown
-wasm-tools component new integrations/sunbird/voice-channel-log/target/wasm32-unknown-unknown/release/midnightcord_voice_channel_log.wasm -o dist/sunbird/Midnightcord-VoiceChannelLog.wasm
+wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_voice_channel_log.wasm -o dist/sunbird/Midnightcord-VoiceChannelLog.wasm
 wasm-tools validate --features component-model dist/sunbird/Midnightcord-VoiceChannelLog.wasm
 ```

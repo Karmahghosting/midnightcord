@@ -93,6 +93,13 @@ Compiler et vérifier depuis la racine du dépôt.
     corepack pnpm buildSunbird
     corepack pnpm test:sunbird
 
+Pour compiler en plus tous les composants Rust dans *dist/sunbird*, rends Cargo et wasm-tools accessibles dans le PATH, installe la cible **wasm32-unknown-unknown**, puis lance la compilation complète.
+
+    rustup target add wasm32-unknown-unknown
+    corepack pnpm buildSunbird --wasm
+
+La commande valide les composants WASM avant de les copier dans *dist/sunbird*. **VoiceChatDoubleClick** utilise une version de Sunbird qui expose le contrôle des demandes de connexion vocale. [Compatibilité du composant](./voice-chat-double-click/README.md)
+
 Le fichier produit est *dist/sunbird/Midnightcord.js*. Il s’importe comme fichier de plugin dans une installation Sunbird compatible et s’active dans ses réglages. La compilation et les tests automatisés fonctionnent sans ouvrir Discord. Les manifestes Sunbird stable et préversion listent Phoenix Windows 2.0.100825. Un essai sur Stable 2.0.101321 sous Windows signale des pannes du composeur, des réglages et des menus GIF. La validation des correctifs sur ce build reste nécessaire. [Manifeste stable](https://assets.sunbird.tools/discord.json) · [Manifeste préversion](https://assets.sunbird.tools/prerelease/discord.json) · [Rapport Windows](https://github.com/sunbird-tools/sunbird/issues/606)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
@@ -143,7 +150,7 @@ Pour compiler un composant WASM avec Rust et `wasm-tools`, installe la cible `wa
 
     rustup target add wasm32-unknown-unknown
     cargo build --manifest-path integrations/sunbird/quick-mention/Cargo.toml --release --target wasm32-unknown-unknown
-    wasm-tools component new integrations/sunbird/quick-mention/target/wasm32-unknown-unknown/release/midnightcord_quick_mention.wasm -o dist/sunbird/Midnightcord-QuickMention.wasm
+    wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_quick_mention.wasm -o dist/sunbird/Midnightcord-QuickMention.wasm
     wasm-tools validate --features component-model dist/sunbird/Midnightcord-QuickMention.wasm
 
 ## Import de réglages

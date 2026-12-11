@@ -6,5 +6,5 @@ Sunbird baisse les sons et les sonneries du client à zéro pendant la plage. La
 
     rustup target add wasm32-unknown-unknown
     cargo build --manifest-path integrations/sunbird/quiet-hours/Cargo.toml --release --target wasm32-unknown-unknown
-    wasm-tools component new integrations/sunbird/quiet-hours/target/wasm32-unknown-unknown/release/midnightcord_quiet_hours_sounds.wasm -o dist/sunbird/Midnightcord-QuietHoursSounds.wasm
+    wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_quiet_hours_sounds.wasm -o dist/sunbird/Midnightcord-QuietHoursSounds.wasm
     wasm-tools validate --features component-model dist/sunbird/Midnightcord-QuietHoursSounds.wasm

@@ -7,6 +7,6 @@ Le composant suit l’appel après un état vocal explicite du compte actif, pui
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path integrations/sunbird/user-voice-show/Cargo.toml --release --target wasm32-unknown-unknown
-wasm-tools component new integrations/sunbird/user-voice-show/target/wasm32-unknown-unknown/release/midnightcord_user_voice_show.wasm -o dist/sunbird/Midnightcord-UserVoiceShow.wasm
+wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_user_voice_show.wasm -o dist/sunbird/Midnightcord-UserVoiceShow.wasm
 wasm-tools validate --features component-model dist/sunbird/Midnightcord-UserVoiceShow.wasm
 ```

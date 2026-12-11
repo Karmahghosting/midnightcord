@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "call-timer",
+    "custom-folder-icons",
+    "emoji-aliases",
+    "favourite-anything",
+    "gif-paste",
+    "message-click-actions",
+    "more-quick-reactions",
+    "no-f1",
+    "notification-volume",
+    "quick-mention",
+    "quiet-hours",
+    "server-info",
+    "user-voice-show",
+    "valid-user",
+    "voice-channel-log",
+    "voice-channel-search",
+    "voice-chat-double-click",
+]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = true

@@ -15,5 +15,5 @@ Le composant cible le SDK Sunbird de bureau **v0.8.1**, révision `771cf46b92cd2
     rustup target add wasm32-unknown-unknown
     cargo test --manifest-path integrations/sunbird/emoji-aliases/Cargo.toml
     cargo build --manifest-path integrations/sunbird/emoji-aliases/Cargo.toml --release --target wasm32-unknown-unknown
-    wasm-tools component new integrations/sunbird/emoji-aliases/target/wasm32-unknown-unknown/release/midnightcord_emoji_aliases.wasm -o dist/sunbird/Midnightcord-EmojiAliases.wasm
+    wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_emoji_aliases.wasm -o dist/sunbird/Midnightcord-EmojiAliases.wasm
     wasm-tools validate --features component-model dist/sunbird/Midnightcord-EmojiAliases.wasm

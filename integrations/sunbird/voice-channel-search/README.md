@@ -7,6 +7,6 @@ Le composant utilise le sélecteur du client pour respecter les salons affichés
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo build --manifest-path integrations/sunbird/voice-channel-search/Cargo.toml --release --target wasm32-unknown-unknown
-wasm-tools component new integrations/sunbird/voice-channel-search/target/wasm32-unknown-unknown/release/midnightcord_voice_channel_search.wasm -o dist/sunbird/Midnightcord-VoiceChannelSearch.wasm
+wasm-tools component new integrations/sunbird/target/wasm32-unknown-unknown/release/midnightcord_voice_channel_search.wasm -o dist/sunbird/Midnightcord-VoiceChannelSearch.wasm
 wasm-tools validate --features component-model dist/sunbird/Midnightcord-VoiceChannelSearch.wasm
 ```

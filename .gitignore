@@ -69,3 +69,6 @@ flatpak/build-dir/
 flatpak/repo/
 .flatpak-builder/
 *.flatpak
+
+# Sunbird WASM components
+/integrations/sunbird/target/

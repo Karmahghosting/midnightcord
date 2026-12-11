@@ -35,6 +35,7 @@ const { values } = parseArgs({ options: {
     "teams-sharing": { type: "boolean" },
     "teams-management": { type: "boolean" },
     "native-cloud-library-url": { type: "string" },
+    "wasm": { type: "boolean" },
     "restore-json": { type: "boolean" },
     help: { type: "boolean" }
 } });
@@ -50,6 +51,7 @@ if (values.help) {
     console.log("Utilise --teams-sharing avec --teams-code pour aussi publier ou désactiver ton partage manuel de GIF.");
     console.log("Utilise --teams-management avec --teams-code pour aussi quitter une team ou gérer les membres des teams qui t’appartiennent.");
     console.log("Ajoute --native-cloud-library-url <https://…/Midnightcord-CloudEntropy-x64.dll> à la compilation pour produire la variante Cloud bidirectionnelle.");
+    console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     process.exit(0);
 }
 
@@ -62,6 +64,9 @@ const restoreJson = values["restore-json"];
 const cloudLoopback = values["cloud-loopback"];
 const cloudLoopbackWrite = values["cloud-loopback-write"];
 const quickCssFile = values["cloud-quickcss"];
+if (values.wasm && (restoreJson || cloudLoopback || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"])) {
+    throw new Error("L’option --wasm s’utilise pendant la compilation du plugin.");
+}
 let nativeCloudLibraryUrl;
 if (values["native-cloud-library-url"] !== undefined) {
     try { nativeCloudLibraryUrl = new URL(values["native-cloud-library-url"]); } catch { }
@@ -320,6 +325,11 @@ if (restoreJson) {
                 MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify({ url: nativeCloudLibraryUrl.href, sha256 })
             }
         });
+    }
+    if (values.wasm) {
+        const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
+        const components = await buildSunbirdWasm(root);
+        console.log("Sunbird : " + components.length + " composants Rust validés dans dist/sunbird.");
     }
     await Promise.all(builds.map(({ entry, name, permissions, description, define, platform = "windows" }) => build({
         absWorkingDir: root,
