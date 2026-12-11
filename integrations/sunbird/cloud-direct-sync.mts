@@ -117,7 +117,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         settingsCheckpoint?: SunbirdUploadItem;
         cssCheckpoint?: SunbirdUploadItem;
     }
-    interface Pairing { accountId: string; crypto?: CloudSession; }
+    interface Pairing { accountId: string; crypto?: CloudSession; isForeground?(): boolean; }
     let pairing: Pairing | undefined;
     let session: Session | undefined;
     let knownAccount: string | undefined;
@@ -214,7 +214,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     };
 
     function canContinue(current: Pairing) {
-        return pairing === current && canPair(current.accountId) && canBegin();
+        return pairing === current && canPair(current.accountId) && canBegin() && current.isForeground?.() !== false;
     }
 
     function releasePairing(current: Pairing) {
@@ -739,7 +739,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
-    function beginPairing(accountId: string | null): Pairing | undefined {
+    function beginPairing(accountId: string | null, isForeground?: () => boolean): Pairing | undefined {
         if (!isCloudAccountId(accountId) || !canPair(accountId)) {
             status("Compte Discord indisponible.");
             return;
@@ -750,7 +750,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
         knownAccount = accountId;
         startup = undefined;
-        return pairing = { accountId };
+        return pairing = { accountId, isForeground };
     }
 
     async function configure(current: Pairing, cloudKey: string, newKey = false) {
@@ -883,7 +883,8 @@ export function registerSunbirdCloudDirect<Baseline>(
             const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
             let current: Pairing | undefined;
             try {
-                current = beginPairing(resolveSunbirdCommandAccount(host.ui, context));
+                const accountId = resolveSunbirdCommandAccount(host.ui, context);
+                current = beginPairing(accountId, () => resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId);
                 if (!current) return;
                 let cloudKey: string;
                 try {

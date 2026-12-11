@@ -554,10 +554,12 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
     const account = "123456789012345678";
     let activeAccount = account;
     let css = "";
+    let foreground = account;
     let units = "imperial";
     let selectedItem = "settings";
     let syncMode = "Inclure le QuickCSS";
     let confirm;
+    let confirmSetup;
     let nextPoll = Promise.withResolvers();
     const commands = new Map();
     const messages = [];
@@ -586,11 +588,11 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
             }
         },
         ui: {
-            currentPlace: () => ({ currentUserId: activeAccount, channelId: "223456789012345678" }),
+            currentPlace: () => ({ currentUserId: foreground, channelId: "223456789012345678" }),
             toast(value) { messages.push(value); },
             async showSheet(sheet) {
                 views.push(sheet);
-                if (sheet.options.includes(syncMode)) return sheet.options.indexOf(syncMode);
+                if (sheet.options.includes(syncMode)) return confirmSetup ? confirmSetup.promise : sheet.options.indexOf(syncMode);
                 if (sheet.options.includes("Réglages")) return selectedItem === "settings" ? 0 : 1;
                 if (sheet.options.includes("Restaurer")) return confirm ? confirm() : 0;
                 return sheet.options.findIndex(label => label.startsWith("v1 "));
@@ -600,6 +602,18 @@ test("direct Cloud history restores Classic ciphertext and rejects a conflicting
         if (units === baseline && preferences.UnitConverter?.myUnits) units = preferences.UnitConverter.myUnits;
     });
     t.after(() => registration.stop());
+
+    confirmSetup = Promise.withResolvers();
+    const pendingSetup = commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: null, channelId: "223456789012345678", options: { fichier: { data: Buffer.from(key) } }
+    });
+    foreground = "423456789012345678";
+    confirmSetup.resolve(1);
+    await pendingSetup;
+    assert.equal(registration.isActive(), false);
+    assert.equal(views.length, 1);
+    foreground = account;
+    confirmSetup = undefined;
 
     const start = async () => {
         nextPoll = Promise.withResolvers();
