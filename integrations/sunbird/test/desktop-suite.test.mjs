@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -32,6 +32,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
     const privatePages = [];
     const messageActions = [];
     const menuActions = [];
+    const profileTabs = [];
     const clipboard = [];
     const copies = [];
     const queryCalls = [];
@@ -55,7 +56,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
                 descriptor = schema;
                 const storage = {};
                 for (const [key, spec] of Object.entries(schema)) {
-                    values[key] = spec.default;
+                    values[key] = initialSettings[key] ?? spec.default;
                     Object.defineProperty(storage, key, {
                         enumerable: true,
                         get: () => values[key],
@@ -81,6 +82,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             addMenuAction(options) { menuActions.push(options); return () => {}; },
+            addProfileTab(options) { profileTabs.push(options); return () => {}; },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
             addServerTooltip() {
                 registered.serverTooltip++;
@@ -102,7 +104,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, storage,
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { descriptor, commands, values, composer, pages, privatePages, messageActions, menuActions, clipboard, copies, sheets, registered, queryCalls };
+    return { descriptor, commands, values, composer, pages, privatePages, messageActions, menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls };
 }
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
@@ -285,6 +287,15 @@ test("the desktop bundle restores the guild archive option without fetching serv
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.GuildPickerDumper, { enabled: true });
+});
+
+test("the desktop bundle rebuilds the native mutual groups tab from the stored switch", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { initialSettings: { mutualGroupDmsEnabled: true } });
+    assert.equal(f.values.mutualGroupDmsEnabled, true);
+    assert.equal(f.profileTabs.length, 1);
+    const blocks = f.profileTabs[0].render({ currentUserId: account, userId: "423456789012345678" });
+    assert.equal(blocks[0].buttons[0].label, "Voir les groupes en commun");
+    assert.deepEqual(f.queryCalls, []);
 });
 
 test("the built desktop bundle passes the optional bounded attachment reader to CopyFileContents", async () => {

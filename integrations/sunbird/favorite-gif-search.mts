@@ -23,7 +23,8 @@ type Context = {
     reply(text: string): void;
 };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 
 interface Host {
@@ -42,6 +43,7 @@ interface Host {
     }): (() => void) | void; };
     discord?: Partial<SunbirdNativeGifReader>;
     ui: {
+        supportsRevocablePageInput?: true;
         currentPlace?(): { currentUserId: string | null; channelId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
         copy?(text: string): void;
@@ -159,29 +161,46 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
 
-    function resultPages(gifs: readonly GifInput[], filter: SearchOption, valid: () => boolean) {
+    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean) {
+        let term = query;
+        let gifs = find(favorites, term, filter);
         // Every callback also checks that its page still owns the active view.
-        function show(heading: string, build: (button: (label: string, run: () => void) => Button) => Section[]) {
+        type Guard = <T>(run: (value: T) => void) => (value: T) => void;
+        function show(heading: string, build: (button: (label: string, run: () => void) => Button, guard: Guard) => Section[]) {
             if (!valid()) return;
             closePage();
             let panel: Page | undefined;
-            const button = (label: string, run: () => void) => ({ label, onPress() {
+            const guard: Guard = run => value => {
                 if (!panel || page !== panel) return;
                 if (!valid()) return closePage();
-                try { run(); } catch { notice("Impossible de réaliser cette action."); }
-            } });
-            try { panel = page = open({ title: heading, sections: build(button) }); }
+                try { run(value); } catch { notice("Impossible de réaliser cette action."); }
+            };
+            const button = (label: string, run: () => void) => {
+                const press = guard(run);
+                return { label, onPress() { press(undefined); } };
+            };
+            try { panel = page = open({ title: heading, sections: build(button, guard) }); }
             catch { if (valid()) notice("Impossible d’afficher les résultats GIF."); }
         }
 
         function results(offset: number) {
-            show("GIF favoris Discord", button => {
+            show("GIF favoris Discord", (button, guard) => {
                 const totalPages = Math.ceil(gifs.length / pageSize);
                 const sections: Section[] = [
                     { type: "text", text: gifs.length
                         ? `${gifs.length} GIF · page ${offset / pageSize + 1}/${totalPages} · ${modeLabels[filter]}`
                         : "Aucun GIF ne correspond à cette recherche." }
                 ];
+                if (ui.supportsRevocablePageInput === true) sections.unshift({
+                    type: "input", label: "Rechercher dans les favoris…", initial: term, maxLength: maxQuery,
+                    onSubmit: guard(value => {
+                        const next = searchQuery(value);
+                        if (next === undefined) return notice("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+                        term = next;
+                        gifs = find(favorites, term, filter);
+                        results(0);
+                    })
+                });
                 for (const gif of gifs.slice(offset, offset + pageSize)) {
                     sections.push({ type: "buttons", buttons: [button(rowLabel(gif), () => preview(gif, offset))] });
                 }
@@ -221,7 +240,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         try {
             const rows = await readSunbirdNativeGifRows(reader, id, valid, maxSunbirdNativeFavoriteRows);
             if (!valid()) return;
-            if (rows) resultPages(find(rows.gifs, query, filter), filter, valid);
+            if (rows) resultPages(rows.gifs, filter, query, valid);
             else report("Impossible de vérifier les GIF favoris de ce compte.");
         } catch {
             if (valid()) report("Impossible de lire les GIF favoris Discord.");

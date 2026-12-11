@@ -51,6 +51,7 @@ function fixture(defaults, options = {}) {
             }
         },
         ui: {
+            ...(options.input && { supportsRevocablePageInput: true }),
             currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
             openRevocablePage(data) {
                 const page = { ...data, revoked: false, revoke() { this.revoked = true; } };
@@ -133,6 +134,28 @@ test("native search is opt-in and uses the original URL, path, and host/path fil
     assert.match(buttons(f.calls.pages.at(-1))[0].label, /Sunset Cat 7\.gif/);
     assert.deepEqual(f.calls.copies, []);
     assert.deepEqual(f.calls.opened, []);
+});
+
+test("the optional native input filters the active account's results in place and revokes older callbacks", async () => {
+    const f = fixture({ enabled: true }, { input: true });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const first = f.calls.pages.at(-1);
+    const input = first.sections.find(section => section.type === "input");
+    assert.equal(input.initial, "");
+    assert.equal(input.maxLength, 120);
+    input.onSubmit("sunset cat");
+    const result = f.calls.pages.at(-1);
+    assert.equal(first.revoked, true);
+    assert.equal(f.calls.favorites, 1);
+    assert.equal(result.sections[0].initial, "sunset cat");
+    assert.match(buttons(result)[0].label, /Sunset Cat 7\.gif/);
+    input.onSubmit("other search");
+    assert.equal(f.calls.pages.at(-1), result);
+    f.switch(otherUser);
+    result.sections[0].onSubmit("kitten");
+    assert.equal(result.revoked, true);
+    assert.equal(f.calls.pages.length, 2);
 });
 
 test("results stage the cleared favorite link and only offer a validated preview on a separate click", async () => {

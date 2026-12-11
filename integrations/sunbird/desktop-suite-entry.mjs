@@ -18,6 +18,7 @@ import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
@@ -54,6 +55,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],

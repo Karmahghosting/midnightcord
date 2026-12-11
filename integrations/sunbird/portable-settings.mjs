@@ -28,6 +28,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MemberCount: "memberCountEnabled",
     ChannelBadges: "channelBadgesEnabled",
     MessageNotifier: "messageNotifierEnabled",
+    MutualGroupDMs: "mutualGroupDmsEnabled",
     FindReply: "findReplyEnabled",
     JumpTo: "jumpToEnabled",
     KeywordNotify: "keywordNotifyEnabled",
