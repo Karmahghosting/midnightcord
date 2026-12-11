@@ -122,7 +122,8 @@ test("rejects malformed, oversized or animated PNGs and sensitive or out-of-poli
         assert.equal((await f.send({ ...fixture, avatar: invalid })).status, 422);
     }
     assert.equal((await f.send({ ...fixture, avatar: "A".repeat(Math.ceil(4 * maxQuoteAvatarBytes / 3) + 1) })).status, 413);
-    assert.equal((await f.send(fixture, { raw: " ".repeat(400_000) })).status, 413);
+    // A declared oversized body is rejected before the uploader has to send it.
+    assert.equal((await f.send(fixture, { raw: "", headers: { "Content-Length": "400000" } })).status, 413);
     for (const bad of [
         { text: "x\n".repeat(26) + "x" }, { displayName: "nom\u202einvisible" }, { format: "svg" },
         { watermark: "x".repeat(33) }, { quoteFont: "autre" }, { text: "mot\n\n" },
