@@ -1,0 +1,133 @@
+/*
+ * Authenticate the portable baseline of a remembered Cloud upload-only session.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
+import { isCloudAccountId, isProtectedCloudKey } from "./cloud-remembered.mjs";
+import { portableSettingFields } from "./portable-settings.mjs";
+
+type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
+
+export type UploadCheckpointMode = "push" | "pushCss";
+export type UploadCheckpointItem = "settings" | "quickCss";
+
+export interface UploadCheckpointBinding {
+    accountId: string;
+    mode: UploadCheckpointMode;
+    protectedKey: string;
+    item?: UploadCheckpointItem;
+}
+
+export interface UploadCheckpointField {
+    local: string;
+    remote: string;
+    conflict?: true;
+}
+
+export interface UploadCheckpointSnapshot {
+    etag: string;
+    fields: Record<string, UploadCheckpointField>;
+}
+
+const version = 1;
+const maxCheckpointLength = 32 * 1024;
+const maxValueLength = 256 * 1024;
+const settingsKeys = new Set(portableSettingFields.map(({ key }) => key));
+const quickCssKeys = new Set(["quickCss"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isProof(value: unknown): value is string {
+    return typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+}
+
+function equalProofs(first: string, second: string) {
+    let difference = 0;
+    for (let index = 0; index < first.length; index++) difference |= first.charCodeAt(index) ^ second.charCodeAt(index);
+    return difference === 0;
+}
+
+function isEtag(value: unknown): value is string {
+    if (typeof value !== "string" || value.length > 62) return false;
+    const match = /^"([1-9]\d{0,15})-[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]"(?![\s\S])/.exec(value);
+    return match !== null && Number.isSafeInteger(Number(match[1]));
+}
+
+function readSnapshot(value: unknown, allowed: ReadonlySet<string>): UploadCheckpointSnapshot | null {
+    if (!isRecord(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, "etag") || !Object.hasOwn(value, "fields")) return null;
+    const { etag, fields } = value;
+    if (!isEtag(etag) || !isRecord(fields)) return null;
+
+    const keys = Object.keys(fields);
+    if (keys.length > allowed.size) return null;
+    const normalized: UploadCheckpointSnapshot["fields"] = {};
+    for (const key of keys.sort()) {
+        const field = fields[key];
+        if (!allowed.has(key) || !isRecord(field) || !Object.hasOwn(field, "local") || !Object.hasOwn(field, "remote")) return null;
+        const { local, remote, conflict } = field;
+        const hasConflict = Object.hasOwn(field, "conflict");
+        if (!isProof(local) || !isProof(remote) || Object.keys(field).length !== (hasConflict ? 3 : 2)
+            || (hasConflict && conflict !== true)) return null;
+        normalized[key] = hasConflict ? { local, remote, conflict: true } : { local, remote };
+    }
+    return { etag, fields: normalized };
+}
+
+function isValue(value: unknown): value is boolean | number | string | null {
+    return value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))
+        || (typeof value === "string" && value.length <= maxValueLength);
+}
+
+export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, binding: UploadCheckpointBinding) {
+    const { accountId, mode, protectedKey, item = "settings" } = binding;
+    if (!isCloudAccountId(accountId) || !isProtectedCloudKey(protectedKey)
+        || (mode !== "push" && mode !== "pushCss")
+        || (item !== "settings" && (item !== "quickCss" || mode !== "pushCss"))) {
+        throw new Error("Association Cloud invalide.");
+    }
+    // DPAPI randomizes its blob, so re-pairing the same Cloud key cannot reuse this checkpoint.
+    const scope = JSON.stringify([accountId, mode, protectedKey, item]);
+    const allowed = item === "settings" ? settingsKeys : quickCssKeys;
+
+    function sign(kind: "value" | "snapshot", payload: string) {
+        return cloudCrypto.signUploadCheckpoint(kind + ":" + scope + ":" + payload);
+    }
+
+    return {
+        fingerprint(fieldId: string, value: boolean | number | string | null) {
+            if (!allowed.has(fieldId) || !isValue(value)) throw new Error("Valeur Cloud invalide.");
+            const proof = sign("value", JSON.stringify([fieldId, value]));
+            if (!isProof(proof)) throw new Error("Session Cloud fermée.");
+            return proof;
+        },
+        encode(snapshot: UploadCheckpointSnapshot) {
+            const normalized = readSnapshot(snapshot, allowed);
+            if (!normalized) throw new Error("Point de reprise Cloud invalide.");
+            const record = { version, ...normalized };
+            const proof = sign("snapshot", JSON.stringify(record));
+            if (!isProof(proof)) throw new Error("Session Cloud fermée.");
+            const stored = JSON.stringify({ ...record, proof });
+            if (stored.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
+            return stored;
+        },
+        decode(stored: unknown): UploadCheckpointSnapshot | null {
+            if (typeof stored !== "string" || stored.length > maxCheckpointLength) return null;
+            try {
+                const value: unknown = JSON.parse(stored);
+                if (!isRecord(value) || value.version !== version || !isProof(value.proof)) return null;
+                const { etag, fields, proof } = value;
+                const normalized = readSnapshot({ etag, fields }, allowed);
+                if (!normalized) return null;
+                const record = { version, ...normalized };
+                if (JSON.stringify({ ...record, proof }) !== stored) return null;
+                const expected = sign("snapshot", JSON.stringify(record));
+                return isProof(expected) && equalProofs(expected, proof) ? normalized : null;
+            } catch {
+                return null;
+            }
+        }
+    };
+}

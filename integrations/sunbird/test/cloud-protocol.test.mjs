@@ -1058,6 +1058,256 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
     assert.deepEqual(setters, []);
 });
 
+test("remembered send-only Cloud resumes local edits and retains both conflicts across cold restarts", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const otherAccount = "223456789012345678";
+    const profileKey = "cloudDirectProfile.v1." + account;
+    const protectedKey = "a7".repeat(32);
+    const key = createCloudKey();
+    const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key), "Content-Type": "application/octet-stream" };
+    const storage = new Map();
+    const writes = [];
+    const toasts = [];
+    const cleanups = [];
+    let unlocks = 0;
+    let cssApplications = 0;
+    let activeAccount = account;
+    let switchOnNextNonce = false;
+    let editAfterCreation = false;
+    let unindentEnabled = true;
+    let engine = "Google";
+    let css = ".baseline {}";
+
+    const backup = (enabled, defaultEngine) => ({
+        settings: {
+            enabledThemes: ["classic.theme.css"],
+            plugins: { Unindent: { enabled, classicOnly: true }, GoogleThat: { defaultEngine } }
+        }
+    });
+    const put = async (path, text, match = "*") => {
+        const bytes = await encryptCloudPayload(key, text);
+        const response = await request(path, { method: "PUT", headers: {
+            ...headers, "If-Match": match, "X-Midnightcord-Checksum": await checksumBytes(bytes)
+        }, body: bytes });
+        assert.equal(response.status, match === "*" ? 201 : 200);
+        return response.json();
+    };
+    const read = async path => {
+        const response = await request(path, { headers });
+        assert.equal(response.status, 200);
+        const text = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        return { text, etag: response.headers.get("etag") };
+    };
+    t.after(() => cleanups.forEach(close => close()));
+
+    async function startClient(restarting = false) {
+        const commands = new Map();
+        let nextCycle = Promise.withResolvers();
+        const firstCycle = nextCycle.promise;
+        let unload;
+        let wake;
+        let closed = false;
+        const close = () => {
+            if (closed) return;
+            closed = true;
+            unload?.();
+            wake?.();
+        };
+        cleanups.push(close);
+
+        const module = registerCloudSettingsImport({
+            commands: { register(command) { commands.set(command.name, command); } },
+            onAccountSwitch() {},
+            onUnload(fn) { unload = fn; },
+            discord: { async me() { return { id: activeAccount }; } },
+            storage: {
+                get: storage.get.bind(storage), set: (name, value) => storage.set(name, structuredClone(value)),
+                delete: storage.delete.bind(storage), keys: () => [...storage.keys()]
+            },
+            sleep() {
+                const sleeping = Promise.withResolvers();
+                const waiters = nextCycle;
+                nextCycle = Promise.withResolvers();
+                waiters.resolve(sleeping.resolve);
+                return sleeping.promise;
+            },
+            async fetch(url, init) {
+                const write = init.method === "PUT" ? { path: new URL(url).pathname, match: init.headers["If-Match"] } : undefined;
+                if (write) writes.push(write);
+                const response = await transport(url, init);
+                if (write) write.status = response.status;
+                const body = await response.text();
+                if (editAfterCreation && write?.path === settingsPath && write.match === "*" && response.status === 201) {
+                    editAfterCreation = false;
+                    unindentEnabled = false;
+                }
+                return { status: response.status, ok: response.ok, text: () => body };
+            },
+            themes: { quickCss: () => css, setQuickCss() { cssApplications++; return false; } },
+            ui: {
+                copy() {},
+                toast(value) { toasts.push(value); },
+                async showSheet(sheet) {
+                    if (editAfterCreation) {
+                        return sheet.options.findIndex(value => ["Réglages", "Tous les réglages compatibles", "Créer la sauvegarde"].includes(value));
+                    }
+                    assert.equal(restarting, false, "Cold resume must not prompt for revised consent");
+                    return sheet.options.findIndex(value => value === "Envoyer uniquement, avec QuickCSS" || value === "Reprendre sur ce PC");
+                }
+            }
+        }, {
+            unindentEnabled: { title: "Désindenter", default: true },
+            googleThatEngine: { title: "Moteur de recherche", default: "Google" }
+        }, {
+            get unindentEnabled() { return unindentEnabled; },
+            get googleThatEngine() { return engine; }
+        }, {
+            prepareNonceSource: async () => () => {
+                if (switchOnNextNonce) {
+                    switchOnNextNonce = false;
+                    activeAccount = otherAccount;
+                }
+                return randomBytes(12);
+            },
+            async protect(id, mode, supplied, active) {
+                assert.equal(restarting, false);
+                assert.equal(id, account);
+                assert.equal(mode, "pushCss");
+                assert.equal(supplied, key);
+                assert.equal(active(), true);
+                return protectedKey;
+            },
+            async unprotect(id, mode, supplied, active) {
+                assert.equal(restarting, true);
+                assert.equal(id, account);
+                assert.equal(mode, "pushCss");
+                assert.equal(supplied, protectedKey);
+                assert.equal(active(), true);
+                unlocks++;
+                return key;
+            }
+        });
+
+        if (!restarting) {
+            await commands.get("midnightcord-cloud-direct").execute("", {
+                currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+            });
+        }
+        wake = await firstCycle;
+        assert.equal(module.readThemeSelection(), undefined);
+        return {
+            close,
+            history: module.buttons.find(button => button.label === "Historique Cloud").onPress,
+            async advance() {
+                const waiting = nextCycle.promise;
+                wake();
+                wake = await waiting;
+            }
+        };
+    }
+
+    const originalSettings = await put(settingsPath, JSON.stringify(backup(true, "DuckDuckGo")));
+    const originalCss = await put(quickCssPath, css);
+    const first = await startClient();
+    assert.deepEqual(writes, []);
+    const originalProfile = storage.get(profileKey);
+    assert.equal(originalProfile.protectedKey, protectedKey);
+    assert.equal(originalProfile.mode, "pushCss");
+    assert.deepEqual(Object.keys(originalProfile.checkpoints).sort(), ["quickCss", "settings"]);
+    assert.doesNotMatch(JSON.stringify(originalProfile.checkpoints), /DuckDuckGo|baseline|mcc1-/);
+    first.close();
+
+    unindentEnabled = false;
+    css = ".local after restart {}";
+    const unrelatedEdit = await put(settingsPath, JSON.stringify(backup(true, "Ecosia")), originalSettings.etag);
+    // Simulate the account changing during encryption, before the account-switch event reaches the plugin.
+    switchOnNextNonce = true;
+    const second = await startClient(true);
+    assert.equal(unlocks, 1);
+    assert.equal(activeAccount, otherAccount);
+    assert.deepEqual(writes, [], "Neither upload may reach the transport after the active account changes");
+    assert.equal((await read(settingsPath)).etag, unrelatedEdit.etag);
+    assert.equal((await read(quickCssPath)).etag, originalCss.etag);
+
+    activeAccount = account;
+    await second.advance();
+    assert.deepEqual(writes, [
+        { path: settingsPath, match: unrelatedEdit.etag, status: 200 },
+        { path: quickCssPath, match: originalCss.etag, status: 200 }
+    ]);
+    const afterRestartSettings = await read(settingsPath);
+    const afterRestartCss = await read(quickCssPath);
+    assert.deepEqual(JSON.parse(afterRestartSettings.text), backup(false, "Ecosia"));
+    assert.equal(afterRestartCss.text, css);
+    assert.equal(engine, "Google");
+
+    engine = "Bing";
+    css = ".local conflict {}";
+    const conflictSettings = await put(settingsPath, JSON.stringify(backup(false, "Yahoo")), afterRestartSettings.etag);
+    const conflictCss = await put(quickCssPath, ".remote conflict {}", afterRestartCss.etag);
+    await second.advance();
+    assert.equal(writes.length, 2);
+    assert.ok(toasts.some(value => /des deux côtés/.test(value)));
+    assert.ok(toasts.some(value => /QuickCSS a divergé/.test(value)));
+    second.close();
+
+    // The remote values return to their pre-conflict baselines while Midnightcord is off.
+    // Sticky conflicts still require a deliberate resolution instead of sending the next edit.
+    engine = "DuckDuckGo";
+    css = ".local later {}";
+    const resetSettings = await put(settingsPath, afterRestartSettings.text, conflictSettings.etag);
+    const resetCss = await put(quickCssPath, afterRestartCss.text, conflictCss.etag);
+    const third = await startClient(true);
+    assert.equal(unlocks, 2);
+    assert.equal(writes.length, 2);
+    assert.equal((await read(settingsPath)).etag, resetSettings.etag);
+    assert.equal((await read(quickCssPath)).etag, resetCss.etag);
+    assert.equal(engine, "DuckDuckGo");
+    assert.equal(css, ".local later {}");
+
+    for (const [path, entry] of [[settingsPath, resetSettings], [quickCssPath, resetCss]]) {
+        assert.equal((await request(path, { method: "DELETE", headers: { ...headers, "If-Match": entry.etag } })).status, 204);
+    }
+    await third.advance();
+    assert.deepEqual(storage.get(profileKey), { mode: "pushCss", protectedKey });
+    third.close();
+
+    unindentEnabled = true;
+    css = ".local after deletion {}";
+    const fourth = await startClient(true);
+    assert.equal(unlocks, 3);
+    assert.equal(writes.length, 2);
+    assert.equal(cssApplications, 0);
+    assert.equal((await request(settingsPath, { headers })).status, 404);
+    assert.equal((await request(quickCssPath, { headers })).status, 404);
+
+    // The user's next edit lands after the server accepted the confirmed first upload.
+    // A cold resume must compare it to the sent snapshot instead of taking it as a new baseline.
+    editAfterCreation = true;
+    await fourth.history();
+    assert.equal(editAfterCreation, false);
+    assert.equal(unindentEnabled, false);
+    assert.deepEqual(writes.slice(2), [{ path: settingsPath, match: "*", status: 201 }]);
+    const firstUpload = await read(settingsPath);
+    assert.deepEqual(JSON.parse(firstUpload.text), {
+        settings: { plugins: { Unindent: { enabled: true }, GoogleThat: { defaultEngine: engine } } }
+    });
+    assert.ok(storage.get(profileKey).checkpoints.settings);
+    fourth.close();
+
+    await startClient(true);
+    assert.equal(unlocks, 4);
+    assert.deepEqual(writes.slice(2), [
+        { path: settingsPath, match: "*", status: 201 },
+        { path: settingsPath, match: firstUpload.etag, status: 200 }
+    ]);
+    assert.deepEqual(JSON.parse((await read(settingsPath)).text), {
+        settings: { plugins: { Unindent: { enabled: false }, GoogleThat: { defaultEngine: engine } } }
+    });
+    assert.equal((await request(quickCssPath, { headers })).status, 404);
+});
+
 test("Cloud management confirms exact revisions, preserves local values, and forgets the erased Cloud identity", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const account = "123456789012345678";

@@ -7,6 +7,7 @@ import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import type { createSunbirdCloudCrypto, SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { type createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { readSunbirdCloudJsonQuickCss, writeSunbirdCloudJsonQuickCss } from "./cloud-json-restore.mjs";
+import type { SunbirdUploadItem } from "./cloud-upload-progress.mjs";
 
 export interface SunbirdQuickCssHost {
     supported(): boolean;
@@ -25,7 +26,8 @@ type SyncQuickCss = (
     entry: CloudManifestEntry | null,
     nonceSource: SunbirdCloudNonceSource | undefined,
     isCurrent: () => boolean,
-    restoredCss?: string
+    restoredCss?: string,
+    checkpoint?: SunbirdUploadItem
 ) => Promise<void>;
 
 function normalize(css: string) {
@@ -42,12 +44,14 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
     let unacknowledged: typeof last;
     let conflict = false;
 
-    return async function uploadQuickCss(cloud, crypto, entry, nonceSource, isCurrent) {
+    return async function uploadQuickCss(cloud, crypto, entry, nonceSource, isCurrent, _restoredCss, checkpoint) {
         if (!isCurrent()) return;
         if (!entry) {
             // A missing item can only be created again through the explicit upload flow.
             last = undefined;
             unacknowledged = undefined;
+            checkpoint?.progress.clear();
+            if (checkpoint && !await checkpoint.save()) throw new SunbirdCloudJsonError("credential_changed");
             return;
         }
 
@@ -59,25 +63,35 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
         if (!isCurrent()) return;
         const local = normalize(quickCss());
 
-        if (unacknowledged && revision !== unacknowledged.revision && incoming.css === unacknowledged.css) {
+        const reseeded = checkpoint?.progress.begin(revision);
+        if (!reseeded && unacknowledged && revision !== unacknowledged.revision && incoming.css === unacknowledged.css) {
             // A write can succeed even when we lose the reply. Verify the Cloud copy before
             // treating the attempted value as the new local baseline.
             baseline = unacknowledged.css;
             previous = incoming;
+            checkpoint?.progress.record("quickCss", incoming.css);
         }
         unacknowledged = undefined;
         last = incoming;
 
-        if (local === incoming.css) {
-            baseline = local;
-            conflict = false;
-            return;
-        }
-        if (local === baseline || conflict || !nonceSource) return;
-        if (!previous || previous.css !== incoming.css) {
-            conflict = true;
-            notify("Le QuickCSS a divergé. La feuille locale et la sauvegarde Cloud sont conservées.");
-            return;
+        const divergence = "Le QuickCSS a divergé. La feuille locale et la sauvegarde Cloud sont conservées.";
+        if (checkpoint) {
+            const action = checkpoint.progress.observe("quickCss", local, incoming.css, baseline);
+            if (action === "unverified" || action === "conflict") notify(divergence);
+            if (!await checkpoint.save(revision)) throw new SunbirdCloudJsonError("credential_changed");
+            if (action !== "send" || !nonceSource || !isCurrent()) return;
+        } else {
+            if (local === incoming.css) {
+                baseline = local;
+                conflict = false;
+                return;
+            }
+            if (local === baseline || conflict || !nonceSource) return;
+            if (!previous || previous.css !== incoming.css) {
+                conflict = true;
+                notify(divergence);
+                return;
+            }
         }
 
         unacknowledged = { revision, css: local };
@@ -86,6 +100,10 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
             if (!isCurrent()) return;
             baseline = local;
             last = { revision: saved, css: local };
+            if (checkpoint) {
+                checkpoint.progress.record("quickCss", local);
+                if (!await checkpoint.save(saved)) throw new SunbirdCloudJsonError("credential_changed");
+            }
         } catch (error) {
             if (!(error instanceof SunbirdCloudJsonError) || error.code !== "version_conflict") throw error;
         }

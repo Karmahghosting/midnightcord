@@ -21,6 +21,7 @@ const gifTeamsConsentDomain = "midnightcord-gif-teams-consent-v1:";
 const gifTeamsConsentScopes = new Set(["read", "membership", "invitations", "sharing", "management"]);
 const gifTeamsPublicationInfo = ascii("gif-teams-publication-hmac-v1");
 const gifTeamsPublicationDomain = "midnightcord-gif-teams-publication-v1:";
+const uploadCheckpointInfo = ascii("cloud-upload-checkpoint-hmac-v1");
 const ivLength = 12;
 const tagLength = 16;
 const envelopeVersion = 1;
@@ -123,6 +124,7 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
     const secret = decodeSunbirdBase64Url(key.slice(5));
     let authorization: string | null = null;
     let encryptionKey: Uint8Array;
+    let uploadCheckpointKey: Uint8Array | undefined;
     const usedNonces = new Set<string>();
     try {
         const authBytes = hkdf(sha256, secret, salt, authInfo, 32);
@@ -165,6 +167,18 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
             const message = gifTeamsPublicationDomain + JSON.stringify([discordId, teamId, folderId, scope, revision, digest]);
             return signGifTeamsRecord(encryptionKey, gifTeamsPublicationInfo, message);
         },
+        signUploadCheckpoint(payload: string) {
+            if (!authorization) return null;
+            uploadCheckpointKey ??= hkdf(sha256, encryptionKey, salt, uploadCheckpointInfo, 32);
+            const bytes = encodePlaintext(payload);
+            try {
+                const proof = hmac(sha256, uploadCheckpointKey, bytes);
+                try { return encodeSunbirdBase64Url(proof); }
+                finally { proof.fill(0); }
+            } finally {
+                bytes.fill(0);
+            }
+        },
         decrypt(bytes: Uint8Array) {
             if (!authorization) throw new Error("Session Cloud fermée.");
             const start = 1 + ivLength;
@@ -202,6 +216,8 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
         close() {
             authorization = null;
             encryptionKey.fill(0);
+            uploadCheckpointKey?.fill(0);
+            uploadCheckpointKey = undefined;
             usedNonces.clear();
         }
     };

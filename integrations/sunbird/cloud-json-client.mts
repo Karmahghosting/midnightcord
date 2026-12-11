@@ -134,8 +134,9 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         let response: Awaited<ReturnType<HostFetch>>;
         try {
             response = await hostFetch(origin + path, { ...init, headers });
-        } catch {
+        } catch (error) {
             requireCurrent(credential, isCurrent);
+            if (error instanceof SunbirdCloudJsonError && error.code === "credential_changed") throw error;
             throw new SunbirdCloudJsonError("unavailable");
         }
         requireCurrent(credential, isCurrent);
@@ -207,7 +208,7 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
         const ciphertext = decodeCiphertext(data, "invalid_request", maxBytes);
         await verifyChecksum(credential, ciphertext, checksum);
         if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
-        const rawEntry = await request(credential, `/v1/cloud/data/${key}`, maxMetadataLength, { data, checksum, ifMatch });
+        const rawEntry = await request(credential, `/v1/cloud/data/${key}`, maxMetadataLength, { data, checksum, ifMatch }, isCurrent);
         if (isCurrent && !isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
         const entry = parseEntry(rawEntry);
         if (!entry || entry.key !== key || entry.version !== version || entry.checksum !== checksum || entry.size !== ciphertext.byteLength) {

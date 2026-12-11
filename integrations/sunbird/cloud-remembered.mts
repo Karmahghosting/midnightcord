@@ -4,8 +4,10 @@
  */
 
 const profilePrefix = "cloudDirectProfile.v1.";
+const maxCheckpointLength = 32 * 1024;
 
 export type SunbirdCloudMode = "receive" | "css" | "write" | "writeCss" | "push" | "pushCss";
+export type SunbirdCloudCheckpointItem = "settings" | "quickCss";
 
 export interface CloudKeyProtection {
     protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean): Promise<string>;
@@ -15,6 +17,7 @@ export interface CloudKeyProtection {
 export interface SunbirdCloudProfile {
     mode: SunbirdCloudMode;
     protectedKey: string;
+    checkpoints?: Partial<Record<SunbirdCloudCheckpointItem, string>>;
 }
 
 interface Storage {
@@ -43,6 +46,14 @@ export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
         || value === "push" || value === "pushCss";
 }
 
+function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointItem) {
+    return (mode === "push" || mode === "pushCss") && (item === "settings" || (mode === "pushCss" && item === "quickCss"));
+}
+
+function isCheckpoint(value: unknown): value is string {
+    return typeof value === "string" && value.length > 0 && value.length <= maxCheckpointLength && !/[^!-~]/.test(value);
+}
+
 export function createSunbirdRememberedCloud(
     storage: Partial<Storage> | undefined,
     protection: CloudKeyProtection,
@@ -60,18 +71,55 @@ export function createSunbirdRememberedCloud(
         const value = get(profilePrefix + accountId);
         if (!value || typeof value !== "object" || !("mode" in value) || !isSunbirdCloudMode(value.mode)
             || !("protectedKey" in value) || !isProtectedCloudKey(value.protectedKey)) return;
-        return { mode: value.mode, protectedKey: value.protectedKey };
+        const { mode, protectedKey } = value;
+        const profile: SunbirdCloudProfile = { mode, protectedKey };
+        const checkpoints = "checkpoints" in value ? value.checkpoints : undefined;
+        if (checkpoints && typeof checkpoints === "object" && !Array.isArray(checkpoints)) {
+            for (const item of ["settings", "quickCss"] as const) {
+                if (!allowsCheckpoint(mode, item) || !Object.hasOwn(checkpoints, item)) continue;
+                const checkpoint: unknown = Reflect.get(checkpoints, item);
+                if (isCheckpoint(checkpoint)) (profile.checkpoints ??= {})[item] = checkpoint;
+            }
+        }
+        return profile;
     }
+
+    const currentAccount = async () => {
+        const user = await getAccount();
+        return isCloudAccountId(user?.id) ? user.id : undefined;
+    };
 
     return {
         anyConfigured() {
             return keys().some(key => key.startsWith(profilePrefix) && isCloudAccountId(key.slice(profilePrefix.length)));
         },
-        async currentAccount() {
-            const user = await getAccount();
-            return isCloudAccountId(user?.id) ? user.id : undefined;
-        },
+        currentAccount,
         read,
+        // Checkpoints are opaque authenticated envelopes produced by the sync controller.
+        async persistCheckpoint(
+            accountId: string,
+            expected: Pick<SunbirdCloudProfile, "mode" | "protectedKey">,
+            item: SunbirdCloudCheckpointItem,
+            checkpoint: string | undefined,
+            isCurrent: () => boolean
+        ) {
+            if (!expected || !isCloudAccountId(accountId)) return false;
+            const { mode, protectedKey } = expected;
+            if (!allowsCheckpoint(mode, item) || !isProtectedCloudKey(protectedKey)
+                || (checkpoint !== undefined && !isCheckpoint(checkpoint)) || !isCurrent()) return false;
+            if (await currentAccount() !== accountId || !isCurrent()) return false;
+
+            // Re-read after the await. The other item may have been saved while the account was being checked.
+            const current = read(accountId);
+            if (current?.mode !== mode || current.protectedKey !== protectedKey || !isCurrent()) return false;
+            if (current.checkpoints?.[item] === checkpoint) return true;
+
+            const checkpoints = { ...current.checkpoints };
+            if (checkpoint === undefined) delete checkpoints[item];
+            else checkpoints[item] = checkpoint;
+            set(profilePrefix + accountId, { mode, protectedKey, ...(Object.keys(checkpoints).length ? { checkpoints } : {}) });
+            return true;
+        },
         async unlock(accountId: string, profile: SunbirdCloudProfile, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(profile?.mode) || !isProtectedCloudKey(profile?.protectedKey)) {
                 throw new Error("Association Cloud invalide.");

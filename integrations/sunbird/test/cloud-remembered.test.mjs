@@ -51,6 +51,89 @@ test("forgetting an erased Cloud identity preserves a replacement profile for th
     assert.equal(remembered.read(owner), undefined);
 });
 
+function checkpointManager(storage, getAccount = async () => ({ id: owner })) {
+    return createSunbirdRememberedCloud(storage, {
+        protect: () => assert.fail("checkpoint storage must leave consent protection intact"),
+        unprotect: () => assert.fail("checkpoint storage must never unlock the Cloud key")
+    }, getAccount);
+}
+
+test("remembered upload-only profiles ignore invalid checkpoint slots without hiding the profile", async () => {
+    const old = { mode: "pushCss", protectedKey: blob };
+    const storage = memory([[profileKey(owner), old]]);
+    const remembered = checkpointManager(storage);
+    assert.deepEqual(remembered.read(owner), old);
+
+    for (const bad of ["", "abcd\n", "é", "x".repeat(32 * 1024 + 1), false, [], {}]) {
+        storage.set(profileKey(owner), { ...old, checkpoints: { settings: bad, quickCss: "mcp1.good" } });
+        assert.deepEqual(remembered.read(owner), { ...old, checkpoints: { quickCss: "mcp1.good" } });
+        assert.equal(await remembered.persistCheckpoint(owner, old, "settings", bad, () => true), false);
+    }
+    assert.equal(await remembered.persistCheckpoint(owner, old, "__proto__", "mcp1.bad", () => true), false);
+    for (const mode of ["receive", "css", "write", "writeCss", "push"]) {
+        const profile = { mode, protectedKey: blob };
+        storage.set(profileKey(owner), { ...profile, checkpoints: { quickCss: "mcp1.old" } });
+        assert.deepEqual(remembered.read(owner), profile);
+        assert.equal(await remembered.persistCheckpoint(owner, profile, "quickCss", "mcp1.new", () => true), false);
+        if (mode !== "push") assert.equal(await remembered.persistCheckpoint(owner, profile, "settings", "mcp1.new", () => true), false);
+    }
+});
+
+test("remembered checkpoints preserve independent slots and clear without rewriting no-ops", async () => {
+    const stored = { mode: "pushCss", protectedKey: blob };
+    const storage = memory([[profileKey(owner), stored]]);
+    const store = storage.set;
+    let writes = 0;
+    storage.set = (key, value) => { writes++; store(key, value); };
+    const account = Promise.withResolvers();
+    const remembered = checkpointManager(storage, () => account.promise);
+    const expected = remembered.read(owner);
+    const current = () => true;
+    const maxLength = "a".repeat(32 * 1024);
+    const settings = remembered.persistCheckpoint(owner, expected, "settings", maxLength, current);
+    const css = remembered.persistCheckpoint(owner, expected, "quickCss", "mcp1.css", current);
+    account.resolve({ id: owner });
+
+    assert.deepEqual(await Promise.all([settings, css]), [true, true]);
+    assert.equal(writes, 2);
+    assert.deepEqual(remembered.read(owner).checkpoints, { settings: maxLength, quickCss: "mcp1.css" });
+    assert.equal(await remembered.persistCheckpoint(owner, expected, "settings", maxLength, current), true);
+    assert.equal(writes, 2);
+    assert.equal(await remembered.persistCheckpoint(owner, expected, "settings", undefined, current), true);
+    assert.deepEqual(remembered.read(owner), { ...stored, checkpoints: { quickCss: "mcp1.css" } });
+    assert.equal(await remembered.persistCheckpoint(owner, expected, "settings", undefined, current), true);
+    assert.equal(writes, 3);
+    assert.equal(await remembered.persistCheckpoint(owner, expected, "quickCss", undefined, current), true);
+    assert.deepEqual(storage.get(profileKey(owner)), stored);
+    assert.equal(writes, 4);
+});
+
+test("a delayed checkpoint cannot mutate a replaced profile or a different active account", async () => {
+    const stored = { mode: "push", protectedKey: blob };
+    const storage = memory([[profileKey(owner), stored], [profileKey(other), stored]]);
+    const account = Promise.withResolvers();
+    const remembered = checkpointManager(storage, () => account.promise);
+    const expected = remembered.read(owner);
+    let active = true;
+    const current = () => active;
+    const staleProfile = remembered.persistCheckpoint(owner, expected, "settings", "mcp1.settings", current);
+    const wrongAccount = remembered.persistCheckpoint(other, stored, "settings", "mcp1.other", current);
+    const replacement = { mode: "push", protectedKey: "ab" };
+    storage.set(profileKey(owner), replacement);
+    expected.protectedKey = replacement.protectedKey;
+    account.resolve({ id: owner });
+
+    assert.equal(await staleProfile, false);
+    assert.equal(await wrongAccount, false);
+    assert.deepEqual(remembered.read(owner), replacement);
+    assert.deepEqual(remembered.read(other), stored);
+
+    const staleSession = remembered.persistCheckpoint(owner, replacement, "settings", "mcp1.session", current);
+    active = false;
+    assert.equal(await staleSession, false);
+    assert.deepEqual(remembered.read(owner), replacement);
+});
+
 function fixture(storage, firstAccount = owner, loadGate) {
     const commands = new Map();
     const requests = [];

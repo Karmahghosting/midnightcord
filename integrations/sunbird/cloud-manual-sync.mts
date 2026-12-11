@@ -111,14 +111,17 @@ export async function prepareManualCloudUpload({ cloud, crypto, nonceSource, the
         if (selected) {
             if (entry) {
                 const revision = await writeSunbirdCloudJsonSettings(cloud, crypto, entry, selected.preferences, nonceSource, canSend);
-                if (revision === entry.etag) return notify("Ces réglages figurent déjà dans la sauvegarde Cloud.");
-            } else {
-                await createSunbirdCloudJsonSettings(cloud, crypto, selected.preferences, nonceSource, canSend);
+                notify(revision === entry.etag ? "Ces réglages figurent déjà dans la sauvegarde Cloud." : "Sauvegarde chiffrée envoyée au Cloud.");
+                return { item: "settings" as const, preferences: selected.preferences, revision, created: false };
             }
+            const { entry: saved, preferences } = await createSunbirdCloudJsonSettings(cloud, crypto, selected.preferences, nonceSource, canSend);
+            notify("Sauvegarde chiffrée envoyée au Cloud.");
+            return { item: "settings" as const, preferences, revision: saved.etag, created: true };
         } else if (css) {
-            await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry ?? null, css.value, nonceSource, canSend);
+            const revision = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry ?? null, css.value, nonceSource, canSend);
+            notify("Sauvegarde chiffrée envoyée au Cloud.");
+            return { item: "quickCss" as const, css: css.value, revision, created: !entry };
         }
-        notify("Sauvegarde chiffrée envoyée au Cloud.");
     } catch (error) {
         if (!active()) return;
         if (error instanceof SunbirdCloudJsonError) {

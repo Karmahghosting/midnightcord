@@ -8,6 +8,7 @@ import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
+import type { SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 
@@ -197,7 +198,49 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true) {
+    function reconcileUpload(preferences: Preferences, state: ReturnType<typeof capture>, progress: SunbirdUploadProgress) {
+        const plugins: Preferences = {};
+        const sent = new Map<string, Value>();
+        let changedBeforeVerification = false;
+        let newConflict = false;
+        for (const field of portableSettingFields) {
+            const { plugin, key } = field;
+            const value = readSyncSetting(field, true);
+            if (!value) {
+                state.baseline.delete(key);
+                progress.omit(key);
+                continue;
+            }
+            const { local, stored } = value;
+            const action = progress.observe(key, local, preferenceValue(preferences, field) ?? null, state.baseline.get(key));
+            state.baseline.set(key, local);
+            if (action === "unverified") changedBeforeVerification = true;
+            if (action === "conflict") newConflict = true;
+            if (action !== "send") continue;
+            writePortableSetting(plugins[plugin] ??= {}, field, stored);
+            sent.set(key, local);
+        }
+        if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
+        if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
+        if (!sent.size) return;
+        return {
+            plugins,
+            acknowledge() {
+                for (const [key, value] of sent) progress.record(key, value);
+            }
+        };
+    }
+
+    function recordSettingsUpload(preferences: Preferences, progress: SunbirdUploadProgress, initial?: ReturnType<typeof capture>) {
+        for (const field of portableSettingFields) {
+            const remote = preferenceValue(preferences, field);
+            const local = initial ? initial.baseline.get(field.key) : remote;
+            if (local !== undefined) progress.record(field.key, local, remote ?? null);
+        }
+    }
+
+    function reconcile(preferences: Preferences, state: ReturnType<typeof capture>, canWrite: boolean, applyIncoming = true, progress?: SunbirdUploadProgress) {
+        if (progress && !applyIncoming) return reconcileUpload(preferences, state, progress);
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};
@@ -286,7 +329,7 @@ export function registerCloudSettingsImport(
         const remembered = nativeCloud && createSunbirdRememberedCloud(host.storage, nativeCloud, getAccount);
         direct = registerSunbirdCloudDirect(
             { ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, remembered, prepareInitialSettings, prepareSettingsDownload },
-            isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile
+            isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile, recordSettingsUpload
         );
     }
 
