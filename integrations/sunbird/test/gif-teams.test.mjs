@@ -21,6 +21,7 @@ const token = `mct1.${"B".repeat(43)}`;
 const teamId = "C".repeat(22);
 const memberId = "D".repeat(24);
 const account = "123456789012345678";
+const channel = "323456789012345678";
 const membershipCode = "mct-team." + "M".repeat(22);
 const membershipToken = "mct2." + "N".repeat(43);
 const ownerCode = "mct-host." + "O".repeat(22);
@@ -43,7 +44,7 @@ function response(data, status = 200) {
     return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
 }
 
-function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, enableNativeGifSharing } = {}) {
+function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, enableNativeGifSharing, nativeCommands = false } = {}) {
     const calls = [];
     const pages = [];
     const replies = [];
@@ -52,6 +53,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
     const commands = new Map();
     const accountListeners = [];
     const cleanup = [];
+    const place = { currentUserId: account, channelId: channel };
 
     const module = registerGifTeams({
         sleep,
@@ -61,6 +63,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
         onUnload(listener) { cleanup.push(listener); },
         commands: { register(registered) { commands.set(registered.name, registered); } },
         ui: {
+            ...(nativeCommands && { currentPlace: () => ({ ...place }) }),
             showSheet,
             choose,
             openPage(spec) {
@@ -92,13 +95,13 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
         return found;
     }
     async function press(label) { button(label).onPress(); await flush(); }
-    function run(command, options, currentUserId = account) {
-        return commands.get(command).execute("ignored raw args", { currentUserId, options, reply(text) { replies.push(text); return "local"; } });
+    function run(command, options, currentUserId = nativeCommands ? null : account, channelId = nativeCommands ? channel : undefined) {
+        return commands.get(command).execute("ignored raw args", { currentUserId, channelId, options, reply(text) { replies.push(text); return "local"; } });
     }
     const execute = (value = code) => run("midnightcord-teams", { code: value });
     const switchAccount = userId => accountListeners.forEach(listener => listener(userId));
     const unload = () => cleanup.splice(0).forEach(listener => listener());
-    return { calls, pages, replies, copied, toasts, command: commands.get("midnightcord-teams"), open, button, press, execute, run, flush, switchAccount, unload };
+    return { calls, pages, replies, copied, toasts, commands, command: commands.get("midnightcord-teams"), place, open, button, press, execute, run, flush, switchAccount, unload };
 }
 
 function temporaryCloud(getAuthorization) {
@@ -111,7 +114,7 @@ function temporaryCloud(getAuthorization) {
     };
 }
 
-test("Cloud pairing asks for scope and sends the derived identity only to the matching grant route", async () => {
+test("native Cloud pairing with a null command account asks for scope and uses only the matching grant route", async () => {
     const staged = Promise.withResolvers();
     const derived = "mc1." + "A".repeat(43);
     const f = fixture((url, init) => {
@@ -127,7 +130,8 @@ test("Cloud pairing asks for scope and sends the derived identity only to the ma
         }
         assert.equal(url, base);
         assert.equal(init.headers.Authorization, "Bearer " + sharingToken);
-    }, () => staged.promise, undefined, undefined, temporaryCloud(accountId => accountId === account ? () => derived : undefined));
+    }, () => staged.promise, undefined, undefined, temporaryCloud(accountId => accountId === account ? () => derived : undefined),
+    undefined, { nativeCommands: true });
 
     await f.run("midnightcord-teams-cloud", {}, "223456789012345678");
     assert.deepEqual(f.calls, []);
@@ -142,8 +146,8 @@ test("Cloud pairing asks for scope and sends the derived identity only to the ma
     assert.ok(f.replies.every(value => !value.includes(derived) && !value.includes(sharingCode) && !value.includes(sharingToken)));
 });
 
-test("cancellation, revoked Cloud access, and mismatched grant scopes never redeem the returned code", async () => {
-    for (const outcome of ["cancel", "switch", "stopped", "wrong-scope"]) {
+test("cancellation, a changed foreground, revoked Cloud access, and mismatched scopes never redeem the returned code", async () => {
+    for (const outcome of ["cancel", "switch", "native-moved", "stopped", "wrong-scope"]) {
         const received = Promise.withResolvers();
         let authorized = true;
         const f = fixture((url, init) => {
@@ -151,10 +155,11 @@ test("cancellation, revoked Cloud access, and mismatched grant scopes never rede
             assert.equal(init.method, "POST");
             return received.promise;
         }, async () => outcome === "cancel" ? -1 : 0, undefined, undefined,
-        temporaryCloud(() => () => authorized ? "mc1." + "A".repeat(43) : null));
+        temporaryCloud(() => () => authorized ? "mc1." + "A".repeat(43) : null), undefined, { nativeCommands: outcome === "native-moved" });
         const pairing = f.run("midnightcord-teams-cloud", {});
         await f.flush();
         if (outcome === "switch") f.switchAccount("223456789012345678");
+        if (outcome === "native-moved") f.place.channelId = "423456789012345678";
         if (outcome === "stopped") authorized = false;
         received.resolve(response({
             code: outcome === "wrong-scope" ? sharingCode : code,
@@ -243,10 +248,49 @@ test("remembered Teams GIF resumes after reload and renews only its consented Cl
 
 test("the legacy pairing authorizes reading only and makes no membership request", async () => {
     const f = fixture();
-    await f.execute();
+    await f.run("midnightcord-teams", { code }, null);
     assert.equal(await f.run("midnightcord-team-creer", { nom: "Team", pseudo: "Moi" }), undefined);
     assert.match(f.replies.at(-1), /un code Teams GIF autorisant/);
     assert.equal(f.calls.length, 1);
+});
+
+test("native command options are text and null command accounts use only the matching foreground channel", async () => {
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: membershipToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base && init.method === "POST") return response({ ...summary, ownerId: memberId, members: [member] }, 201);
+    }, undefined, undefined, undefined, undefined, undefined, { nativeCommands: true });
+
+    assert.deepEqual(f.command.options.map(({ name, type }) => [name, type]), [["code", "text"]]);
+    assert.deepEqual(f.commands.get("midnightcord-team-creer").options.map(({ name, type }) => [name, type]),
+        [["nom", "text"], ["pseudo", "text"]]);
+    assert.deepEqual(f.commands.get("midnightcord-team-rejoindre").options.map(({ name, type }) => [name, type]),
+        [["invitation", "text"], ["pseudo", "text"]]);
+    await f.run("midnightcord-teams", { code }, account, "423456789012345678");
+    await f.run("midnightcord-teams", { code }, "223456789012345678");
+    assert.deepEqual(f.calls, []);
+    assert.match(f.replies.at(-1), /Compte Discord actif indisponible/);
+    await f.execute(membershipCode);
+    assert.equal(f.calls.length, 1);
+    await f.run("midnightcord-team-creer", { nom: "Team", pseudo: "Moi" });
+    assert.equal(f.calls.length, 2);
+    assert.match(f.replies.at(-1), /Team créée/);
+});
+
+test("a native share confirmation cannot use an account or channel which no longer matches the command", async () => {
+    let approve;
+    const f = fixture(url => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    }, () => new Promise(resolve => { approve = resolve; }), undefined, async () => 0,
+    undefined, undefined, { nativeCommands: true });
+    await f.execute(sharingCode);
+    const sharing = f.run("midnightcord-team-partager", { fichier: { data: Buffer.from(gifUrl) } });
+    await f.flush();
+    assert.equal(typeof approve, "function");
+    f.place.channelId = "423456789012345678";
+    approve(0);
+    await sharing;
+    assert.ok(f.calls.some(({ url }) => url === `${base}/${teamId}`));
+    assert.equal(f.calls.filter(({ init }) => init.method === "PUT").length, 0);
 });
 
 test("only a scoped, current-account command creates or joins a team, using one request", async () => {

@@ -9,6 +9,7 @@ import { registerSunbirdGifFolders, SunbirdGifFolderRemovedError } from "../gif-
 
 const firstAccount = "1290070000000000001";
 const secondAccount = "1290070000000000002";
+const commandChannel = "1290070000000000003";
 const commandPrefix = "midnightcord-dossier-";
 const storagePrefix = "gifTeamsFolders.v1.";
 
@@ -31,7 +32,7 @@ function exportFile(...folders) {
     };
 }
 
-function fixture(initial = {}, { nativeMenu = false } = {}) {
+function fixture(initial = {}, { nativeMenu = false, nativeCommands = false } = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
     const dialogs = [];
@@ -44,6 +45,7 @@ function fixture(initial = {}, { nativeMenu = false } = {}) {
     const menuActions = [];
     let activeAccount = firstAccount;
     let nativeAccount = firstAccount;
+    let activeChannel = commandChannel;
     let accountSwitch;
     let unload;
     function enqueue(kind, sheet) {
@@ -62,6 +64,7 @@ function fixture(initial = {}, { nativeMenu = false } = {}) {
         },
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
+            ...(nativeCommands && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
             choose: sheet => enqueue("choice", sheet),
             showSheet: sheet => enqueue("confirmation", sheet),
             toast: message => toasts.push(message),
@@ -117,9 +120,10 @@ function fixture(initial = {}, { nativeMenu = false } = {}) {
             accountSwitch(account);
         },
         setNativeAccount(account) { nativeAccount = account; },
-        run(name, options = {}, accountId = activeAccount) {
+        setActiveChannel(channel) { activeChannel = channel; },
+        run(name, options = {}, accountId = nativeCommands ? null : activeAccount, channelId = nativeCommands ? commandChannel : undefined) {
             return commands.get(commandPrefix + name).execute("", {
-                options, currentUserId: accountId, reply(message) { replies.push(message); return "fixture-reply"; }
+                options, currentUserId: accountId, channelId, reply(message) { replies.push(message); return "fixture-reply"; }
             });
         },
         async choose(title, option) {
@@ -129,6 +133,30 @@ function fixture(initial = {}, { nativeMenu = false } = {}) {
         }
     };
 }
+
+test("native folder commands accept a null command account only on the confirmed foreground channel", async () => {
+    const f = fixture({}, { nativeCommands: true });
+    const nameOption = f.commands.get(commandPrefix + "creer").options[0];
+    assert.deepEqual([nameOption.name, nameOption.type, nameOption.required], ["nom", "text", true]);
+    assert.deepEqual(f.commands.get(commandPrefix + "renommer").options.map(({ name, type }) => [name, type]),
+        [["nom", "text"], ["nouveau", "text"]]);
+    await f.run("creer", { nom: "Compte contradictoire" }, secondAccount);
+    await f.run("creer", { nom: "Salon contradictoire" }, null, "1290070000000000004");
+    assert.deepEqual(f.accountReads, []);
+    assert.deepEqual(f.writes, []);
+
+    await f.run("creer", { nom: "Mes GIF" });
+    assert.deepEqual(f.folders(firstAccount), [{ name: "Mes GIF", selected: [] }]);
+    assert.equal(f.writes.length, 1);
+
+    const removal = f.run("supprimer", { nom: "Mes GIF" });
+    const decision = await f.takeDialog("confirmation", /^Mes GIF$/);
+    f.setActiveChannel("1290070000000000004");
+    f.select(decision, "Supprimer le dossier");
+    await removal;
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.folders(firstAccount), [{ name: "Mes GIF", selected: [] }]);
+});
 
 test("imports one Classic collection as a reusable local folder with only existing native favorites", async () => {
     const first = gif(1);
@@ -142,7 +170,7 @@ test("imports one Classic collection as a reusable local folder with only existi
     const f = fixture({ [firstAccount]: [{ name: "Déjà présent", selected: [] }] });
     f.setFavorites(firstAccount, [first, second, gif(5)]);
     assert.deepEqual(f.commands.get(commandPrefix + "importer").options.map(({ name, type, required }) => [name, type, required]),
-        [["fichier", "attachment", true], ["nom", "string", false]]);
+        [["fichier", "attachment", true], ["nom", "text", false]]);
 
     const pending = f.run("importer", { fichier: file, nom: "Mes GIF importés" });
     const choosing = await f.takeDialog("choice", /Dossier GifCollections à importer/);

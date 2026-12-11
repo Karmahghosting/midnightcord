@@ -5,6 +5,7 @@
 
 import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import { readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import {
@@ -29,7 +30,7 @@ interface Button {
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
 interface Page { title: string; sections: Section[]; }
 interface PageHandle { close(): void; }
-interface CommandContext { currentUserId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
+interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
 interface Host {
     fetch(url: string, init: { method: "GET" | "POST" | "PUT" | "DELETE"; headers: Record<string, string>; body?: string; }): Promise<{
         status: number;
@@ -44,7 +45,7 @@ interface Host {
             name: string;
             description: string;
             options: readonly (
-                { name: string; description: string; type: "string"; required: boolean; minLength: number; maxLength: number; }
+                { name: string; description: string; type: "text"; required: boolean; minLength: number; maxLength: number; }
                 | { name: string; description: string; type: "attachment"; required: true; }
             )[];
             execute(args: string, context: CommandContext): Promise<void>;
@@ -53,6 +54,7 @@ interface Host {
     onAccountSwitch(listener: (userId: string) => void): void;
     onUnload(cleanup: () => void): void;
     ui: SunbirdGifMenu & {
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
         openPage(page: Page): PageHandle;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
@@ -242,7 +244,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function currentAccount(context: CommandContext) {
-        const id = context.currentUserId;
+        const id = resolveSunbirdCommandAccount(host.ui, context);
         if (isCloudAccountId(id) && (activeAccount === undefined || activeAccount === id)) return id;
     }
 
@@ -414,8 +416,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (unrevoke) host.onUnload(unrevoke);
     }
 
-    async function pairWithCloud(accountId: string, report: (message: string) => void) {
-        if (!active || (activeAccount !== undefined && activeAccount !== accountId)) return;
+    async function pairWithCloud(accountId: string, report: (message: string) => void, commandIsCurrent = () => true) {
+        if (!active || (activeAccount !== undefined && activeAccount !== accountId) || !commandIsCurrent()) return;
         if (pairing) return report("Une association Teams GIF est déjà en cours.");
         const cloud = cloudAccess?.get(accountId);
         if (!cloud) return report("Démarrez la synchronisation directe Midnightcord Cloud avec ce compte.");
@@ -424,7 +426,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
         const attempt = {};
         pairing = attempt;
-        const current = () => active && pairing === attempt;
+        const current = () => active && pairing === attempt && commandIsCurrent();
         try {
             const choice = await showSheet.call(host.ui, {
                 title: "Associer Teams GIF avec le Cloud",
@@ -477,7 +479,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 if (!active) return;
                 const accountId = currentAccount(context);
                 if (!accountId) return reply(context, "Compte Discord actif indisponible.");
-                await pairWithCloud(accountId, message => reply(context, message));
+                await pairWithCloud(accountId, message => reply(context, message), () => currentAccount(context) === accountId);
             }
         });
     }
@@ -485,7 +487,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     host.commands.register({
         name: "midnightcord-teams",
         description: "Associer Teams GIF à cette session Phoenix",
-        options: [{ name: "code", description: "Code d’association Teams GIF", type: "string", required: true, minLength: 31, maxLength: 31 }],
+        options: [{ name: "code", description: "Code d’association Teams GIF", type: "text", required: true, minLength: 31, maxLength: 31 }],
         async execute(_args, context) {
             if (!active) return;
             if (pairing) return reply(context, "Une association Teams GIF est déjà en cours.");
@@ -494,17 +496,19 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 return reply(context, "Saisissez un code d’association de Teams GIF dans l’option code.");
             }
             const accountId = currentAccount(context);
-            if (!code.startsWith("mct-link.") && !accountId) return reply(context, "Compte Discord actif indisponible.");
+            const legacyReadOnly = code.startsWith("mct-link.") && typeof host.ui.currentPlace !== "function" && context.currentUserId == null;
+            if (!accountId && !legacyReadOnly) return reply(context, "Compte Discord actif indisponible.");
             const attempt = {};
             pairing = attempt;
+            const current = () => active && pairing === attempt && currentAccount(context) === accountId;
             try {
                 const next = await redeem(host, code);
-                if (!active || pairing !== attempt) return;
+                if (!current()) return;
                 if (!next) return reply(context, "Le code n’a pas pu être utilisé. Générez-en un nouveau depuis Teams GIF.");
                 bindSession(next, accountId);
                 reply(context, "Teams GIF associé. Ouvrez Teams GIF dans Midnightcord Backpack.");
             } catch {
-                if (active && pairing === attempt) reply(context, "L’association Teams GIF a échoué. Réessayez depuis la commande locale.");
+                if (current()) reply(context, "L’association Teams GIF a échoué. Réessayez depuis la commande locale.");
             } finally {
                 if (pairing === attempt) pairing = null;
             }
@@ -512,7 +516,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     });
 
     const displayOption = {
-        name: "pseudo", description: "Nom affiché dans la team", type: "string", required: true, minLength: 1, maxLength: 80
+        name: "pseudo", description: "Nom affiché dans la team", type: "text", required: true, minLength: 1, maxLength: 80
     } as const;
     async function manageMembership(context: CommandContext, action: "create" | "join") {
         if (!active) return;
@@ -525,7 +529,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (teamAction) return reply(context, "Une action Teams GIF est déjà en cours.");
         const ticket = {};
         teamAction = ticket;
-        const valid = () => active && getCredential() === credential && teamAction === ticket;
+        const valid = () => active && getCredential() === credential && teamAction === ticket && currentAccount(context) === accountId;
         try {
             const { nom, invitation, pseudo } = context.options ?? {};
             if (action === "create") await client.createTeam(nom, pseudo);
@@ -548,14 +552,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     host.commands.register({
         name: "midnightcord-team-creer",
         description: "Créer une team GIF",
-        options: [{ name: "nom", description: "Nom de la team", type: "string", required: true, minLength: 1, maxLength: 64 }, displayOption],
+        options: [{ name: "nom", description: "Nom de la team", type: "text", required: true, minLength: 1, maxLength: 64 }, displayOption],
         execute(_args, context) { return manageMembership(context, "create"); }
     });
 
     host.commands.register({
         name: "midnightcord-team-rejoindre",
         description: "Rejoindre une team GIF avec son invitation",
-        options: [{ name: "invitation", description: "Code d’invitation à la team", type: "string", required: true, minLength: 71, maxLength: 71 }, displayOption],
+        options: [{ name: "invitation", description: "Code d’invitation à la team", type: "text", required: true, minLength: 71, maxLength: 71 }, displayOption],
         execute(_args, context) { return manageMembership(context, "join"); }
     });
 
@@ -642,11 +646,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 if (!active) return;
                 const credential = getCredential();
                 if (sunbirdGifTeamsAccess(credential) < 4) return reply(context, "Associez un code autorisant le partage de GIF.");
-                if (!session?.accountId || currentAccount(context) !== session.accountId) return reply(context, "Compte Discord actif indisponible.");
+                const accountId = currentAccount(context);
+                if (!accountId || session?.accountId !== accountId) return reply(context, "Compte Discord actif indisponible.");
                 if (teamAction) return reply(context, "Une action Teams GIF est déjà en cours.");
                 const ticket = {};
                 teamAction = ticket;
-                const valid = () => active && getCredential() === credential && teamAction === ticket;
+                const valid = () => active && getCredential() === credential && teamAction === ticket && currentAccount(context) === accountId;
                 const report = (message: string) => reply(context, message);
                 try {
                     const file = context.options?.fichier;

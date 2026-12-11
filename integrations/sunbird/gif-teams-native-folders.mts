@@ -6,6 +6,7 @@
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
     maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
     readSunbirdGifFolderExport, SunbirdGifFolderImportError
@@ -16,8 +17,8 @@ type IsCurrent = () => boolean;
 interface Folder { id: string; name: string; selected: string[]; }
 interface FolderRegistry { version: 1; nextId: number; folders: Folder[]; }
 interface Storage { get(key: string): unknown; set(key: string, value: unknown): void; }
-interface CommandContext { currentUserId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
-interface NameOption { name: string; description: string; type: "string"; required: boolean; minLength: number; maxLength: number; }
+interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
+interface NameOption { name: string; description: string; type: "text"; required: boolean; minLength: number; maxLength: number; }
 interface FileOption { name: string; description: string; type: "attachment"; required: true; }
 interface PickedGif { url: string; src?: string; width: number; height: number; }
 export interface SunbirdGifMenu {
@@ -32,6 +33,7 @@ interface Host {
         execute(args: string, context: CommandContext): Promise<void>;
     }): void; };
     ui: SunbirdGifMenu & {
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(text: string): void;
@@ -310,7 +312,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         }
     }
 
-    const nameOption: NameOption = { name: "nom", description: "Nom du dossier GIF", type: "string", required: true, minLength: 1, maxLength: maxName };
+    const nameOption: NameOption = { name: "nom", description: "Nom du dossier GIF", type: "text", required: true, minLength: 1, maxLength: maxName };
     async function runForAccount(accountId: string, current: IsCurrent,
         run: (valid: IsCurrent) => string | undefined | Promise<string | undefined>, report: (text: string) => void) {
         if (!active || !accountIsCurrent(accountId) || !current()) return;
@@ -392,9 +394,10 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         host.commands.register({
             name, description, options,
             async execute(_args, context) {
-                const { currentUserId: accountId } = context;
+                const accountId = resolveSunbirdCommandAccount(host.ui, context);
                 if (!isCloudAccountId(accountId)) return;
-                await runForAccount(accountId, () => true, valid => run(accountId, valid, context.options ?? {}),
+                await runForAccount(accountId, () => resolveSunbirdCommandAccount(host.ui, context) === accountId,
+                    valid => run(accountId, valid, context.options ?? {}),
                     message => { try { context.reply(message); } catch { } });
             }
         });
