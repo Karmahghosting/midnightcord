@@ -28,9 +28,11 @@ interface Host {
         register(command: {
             name: string;
             description: string;
-            subcommands: { name: string; description: string; options?: CommandOption[]; }[];
-            execute(args: string, context: CommandContext): void | Promise<void>;
-        }): void;
+            options?: CommandOption[];
+            subcommands?: { name: string; description: string; options?: CommandOption[]; }[];
+            execute(args: string, context: CommandContext): string | void | Promise<void>;
+        }): void | (() => void);
+        list?(): ReadonlyArray<{ name: string; }>;
     };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui?: {
@@ -54,6 +56,7 @@ const maxValues = 1_600;
 const maxPlaceholderOccurrences = 24;
 const maxDistinctPlaceholders = 12;
 const maxPreview = 2_000;
+const aliasPrefix = "mc-tag-";
 const tagNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const parameterPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 
@@ -135,10 +138,9 @@ function parseValues(raw: unknown) {
     return values;
 }
 
-function previewTag(tag: Tag, rawValues: unknown): { preview: string; } | { error: string; } {
-    const placeholders = parseTemplate(tag.body);
-    const values = parseValues(rawValues);
-    if (!placeholders || !values) return { error: "Indique les valeurs au format nom=valeur, séparées par un point-virgule." };
+function renderTag(
+    tag: Tag, placeholders: readonly Placeholder[], values: ReadonlyMap<string, string>
+): { preview: string; } | { error: string; } {
     const names = new Set(placeholders.map(placeholder => placeholder.name));
     for (const name of values.keys()) {
         if (!names.has(name)) return { error: `Paramètre inconnu \`${name}\`.` };
@@ -159,32 +161,122 @@ function previewTag(tag: Tag, rawValues: unknown): { preview: string; } | { erro
     return preview.trim() ? { preview } : { error: "L’aperçu du modèle est vide." };
 }
 
+function previewTag(tag: Tag, rawValues: unknown) {
+    const placeholders = parseTemplate(tag.body);
+    const values = parseValues(rawValues);
+    if (!placeholders || !values) return { error: "Indique les valeurs au format nom=valeur, séparées par un point-virgule." };
+    return renderTag(tag, placeholders, values);
+}
+
+const localOption: CommandOption = {
+    name: "ephemeral", description: "Afficher le résultat seulement pour toi", type: "boolean"
+};
+
 export function registerCustomCommands(host: Host, preferences: { enabled?: boolean; } = {}) {
     const { storage, commands } = host;
     if (typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof commands?.register !== "function") return;
     const tagStore = storage;
+    const commandHost = commands;
+    const ui = host.ui ?? {};
+    const scoped = typeof ui.currentPlace === "function" && typeof host.onAccountSwitch === "function"
+        && typeof host.onUnload === "function";
+    const listCommands = scoped ? commands.list?.bind(commands) : undefined;
+    const showSheet = scoped ? ui.showSheet?.bind(ui) : undefined;
+    const aliases = new Map<string, { account: string; body: string; remove(): void; }>();
     let pendingImport: object | undefined;
+    let active = true;
+    let currentAccount: string | null | undefined;
     const settings = host.settings.define({
         customCommandsEnabled: {
             type: "switch", title: "Activer les modèles locaux de CustomCommands", default: preferences.enabled === true,
-            onChange() { pendingImport = undefined; }
+            onChange() { pendingImport = undefined; refresh(); }
         }
     });
 
-    const ui = host.ui ?? {};
-    const showSheet = typeof ui.currentPlace === "function" && typeof host.onAccountSwitch === "function"
-        && typeof host.onUnload === "function" ? ui.showSheet?.bind(ui) : undefined;
-    let active = true;
-    let currentAccount: string | null | undefined;
     host.onAccountSwitch?.(id => {
         currentAccount = isSnowflake(id) ? id : null;
         pendingImport = undefined;
+        refresh();
     });
-    host.onUnload?.(() => { active = false; pendingImport = undefined; });
+    host.onUnload?.(() => {
+        active = false;
+        pendingImport = undefined;
+        refresh();
+    });
 
-    function accountFor(context: CommandContext) {
+    function accountFor(context: Pick<CommandContext, "currentUserId" | "channelId">) {
         const id = resolveSunbirdCommandAccount(ui, context);
         if (id && (currentAccount === undefined || id === currentAccount)) return id;
+    }
+
+    function refresh() {
+        if (!listCommands) return;
+        const account = active && settings.customCommandsEnabled ? accountFor({ currentUserId: null }) : undefined;
+        let tags: Tag[] = [];
+        if (account) {
+            try { tags = readTags(tagStore.get(storagePrefix + account)); } catch {}
+        }
+        const desired = new Map(tags.filter(tag => aliasPrefix.length + tag.name.length <= maxName)
+            .map(tag => [aliasPrefix + tag.name, tag]));
+        for (const [name, alias] of aliases) {
+            if (alias.account === account && alias.body === desired.get(name)?.body) continue;
+            aliases.delete(name);
+            try { alias.remove(); } catch {}
+        }
+        if (!account || !desired.size) return;
+        let reserved: Set<string>;
+        try { reserved = new Set(listCommands().map(command => command.name)); } catch { return; }
+        for (const [name, tag] of desired) {
+            if (reserved.has(name) || aliases.has(name)) continue;
+            const placeholders = parseTemplate(tag.body);
+            if (!placeholders) continue;
+            const parameters = new Map<string, boolean>();
+            for (const placeholder of placeholders) {
+                parameters.set(placeholder.name, !!parameters.get(placeholder.name) || placeholder.defaultValue === undefined);
+            }
+            if (parameters.has(localOption.name)) continue;
+            const options: CommandOption[] = Array.from(parameters, ([name, required]) => ({
+                name, description: name, type: "text", maxLength: maxParameter, required
+            }));
+            options.sort((left, right) => Number(right.required === true) - Number(left.required === true));
+            try {
+                const remove = commandHost.register({
+                    name, description: `Utiliser le modèle ${tag.name}`, options: [...options, localOption],
+                    execute(_args, context) {
+                        if (!active || !settings.customCommandsEnabled || typeof remove !== "function" || aliases.get(name)?.remove !== remove
+                            || !isSnowflake(context.channelId) || accountFor(context) !== account) return;
+                        const options = context.options ?? {};
+                        if (options.ephemeral !== undefined && typeof options.ephemeral !== "boolean") return;
+                        const values = new Map<string, string>();
+                        for (const parameter of parameters.keys()) {
+                            if (!Object.hasOwn(options, parameter)) continue;
+                            const value = options[parameter];
+                            if (typeof value !== "string" || value.length > maxParameter || value.includes("\0")) return;
+                            values.set(parameter, value);
+                        }
+                        return answer(renderTag(tag, placeholders, values), context, options.ephemeral === true);
+                    }
+                });
+                if (typeof remove === "function") aliases.set(name, { account, body: tag.body, remove });
+            } catch {}
+        }
+    }
+
+    function answer(result: ReturnType<typeof renderTag>, context: CommandContext, local: boolean) {
+        if ("error" in result) {
+            context.reply(result.error);
+            return;
+        }
+        if (local) {
+            context.reply(result.preview);
+            return;
+        }
+        return result.preview;
+    }
+
+    function saveTags(key: string, tags: Tag[]) {
+        tagStore.set(key, tags);
+        refresh();
     }
 
     async function importClassicTags(context: CommandContext, accountId: string) {
@@ -217,7 +309,7 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             const result = new Map(existing.map(tag => [tag.name, tag]));
             for (const tag of newTags) result.set(tag.name, tag);
             if (selected.replace) for (const tag of changed) result.set(tag.name, tag);
-            tagStore.set(key, [...result.values()]);
+            saveTags(key, [...result.values()]);
             context.reply((newTags.length + (selected.replace ? changed.length : 0)) + " modèle(s) importé(s).");
         } catch {
             if (current()) context.reply("Impossible d’importer cet export JSON Classic.");
@@ -232,6 +324,10 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         name: "body", description: "Texte avec {{nom}} ou {{nom=valeur par défaut}}", type: "text", maxLength: maxBody
     };
     const copyOption: CommandOption = { name: "copy", description: "Copier le résultat dans le presse-papiers", type: "boolean" };
+
+    const valuesOption: CommandOption = {
+        name: "values", description: "Valeurs séparées par un point-virgule", type: "text", maxLength: maxValues
+    };
 
     commands.register({
         name: "midnightcord-tags",
@@ -253,11 +349,12 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             }] }] : []),
             {
                 name: "preview", description: "Prévisualiser un modèle",
-                options: [nameOption, ...(supportsCopy ? [copyOption] : []), {
-                    name: "values", description: "Valeurs séparées par un point-virgule",
-                    type: "text", maxLength: maxValues
-                }]
-            }
+                options: [nameOption, ...(supportsCopy ? [copyOption] : []), valuesOption]
+            },
+            ...(scoped ? [{
+                name: "send", description: "Utiliser un modèle dans la conversation",
+                options: [nameOption, valuesOption, localOption]
+            }] : [])
         ],
         execute(_args, context) {
             if (!active) return;
@@ -267,7 +364,10 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             }
             const { subcommand, options } = context;
             const action = subcommand?.length === 1 ? subcommand[0] : undefined;
-            if (action !== "create" && action !== "edit" && action !== "list" && action !== "delete" && action !== "preview" && action !== "importer") return;
+            if (action !== "create" && action !== "edit" && action !== "list" && action !== "delete"
+                && action !== "preview" && action !== "importer" && action !== "send") return;
+            if (action === "send" && (!scoped || !isSnowflake(context.channelId)
+                || (options?.ephemeral !== undefined && typeof options.ephemeral !== "boolean"))) return;
             const currentUserId = accountFor(context);
             if (!currentUserId) {
                 context.reply("Le compte Discord actif n’a pas pu être identifié.");
@@ -278,6 +378,12 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             let reply: string;
             try {
                 const tags = readTags(tagStore.get(key));
+                if (action === "send") {
+                    const name = cleanName(options?.name);
+                    const tag = tags.find(tag => tag.name === name);
+                    if (tag) return answer(previewTag(tag, options?.values), context, options?.ephemeral === true);
+                    return answer({ error: "Ce modèle est introuvable." }, context, true);
+                }
                 reply = run(action, key, tags, options ?? {});
             } catch {
                 reply = "Impossible d’accéder aux modèles locaux de ce compte.";
@@ -299,7 +405,7 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             if (tags.length >= maxTags) return "Ce compte a atteint la limite de 32 modèles.";
             const { body } = options;
             if (typeof body !== "string" || !parseTemplate(body)) return "Entre un texte valide avec des variables comme {{nom}} ou {{nom=valeur}}.";
-            tagStore.set(key, [...tags, { name, body }]);
+            saveTags(key, [...tags, { name, body }]);
             return `Modèle \`${name}\` créé.`;
         }
 
@@ -310,11 +416,11 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             if (!renamed || typeof body !== "string" || !parseTemplate(body)) return "Entre un nom ou un texte de modèle valide.";
             if (renamed !== name && tags.some(tag => tag.name === renamed)) return `Le modèle \`${renamed}\` existe déjà.`;
             if (renamed === name && body === existing.body) return "Aucune modification de ce modèle.";
-            tagStore.set(key, tags.map(tag => tag === existing ? { name: renamed, body } : tag));
+            saveTags(key, tags.map(tag => tag === existing ? { name: renamed, body } : tag));
             return `Modèle \`${renamed}\` modifié.`;
         }
         if (action === "delete") {
-            tagStore.set(key, tags.filter(tag => tag !== existing));
+            saveTags(key, tags.filter(tag => tag !== existing));
             return `Modèle \`${name}\` supprimé.`;
         }
 
@@ -330,5 +436,9 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         }
     }
 
-    return { title: "CustomCommands", description: "Crée et prévisualise des modèles propres à ton compte avec /midnightcord-tags." };
+    return {
+        title: "CustomCommands",
+        description: "Gère tes modèles de texte avec /midnightcord-tags.",
+        refresh
+    };
 }

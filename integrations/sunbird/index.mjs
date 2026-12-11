@@ -331,6 +331,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     stealthMode?.refresh();
     outgoingText?.refresh();
     signature?.refresh();
+    customCommands?.refresh();
     ingtoninator?.refresh();
     pinIcon?.refresh();
     realtimeTimestamps?.refresh();

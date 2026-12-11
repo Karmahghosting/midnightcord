@@ -11,8 +11,9 @@ import { registerCustomCommands } from "../custom-commands.mts";
 const firstAccount = "123456789012345678";
 const secondAccount = "234567890123456789";
 
-function fixture({ enabled = true, canCopy = true, stored = new Map(), migration = false } = {}) {
-    let command, switchAccount, unload;
+function fixture({ enabled = true, canCopy = true, stored = new Map(), migration = false, composer = false, reserved = [] } = {}) {
+    let command, switchAccount, unload, changeSetting;
+    const commands = new Map(reserved.map(name => [name, { name, external: true }]));
     const settings = { customCommandsEnabled: false };
     const state = { reads: 0, writes: 0 };
     const copied = [];
@@ -23,18 +24,28 @@ function fixture({ enabled = true, canCopy = true, stored = new Map(), migration
             define(schema) {
                 assert.equal(schema.customCommandsEnabled.type, "switch");
                 settings.customCommandsEnabled = schema.customCommandsEnabled.default;
+                changeSetting = schema.customCommandsEnabled.onChange;
                 return settings;
             }
         },
-        commands: { register(registered) { command = registered; } },
+        commands: {
+            register(registered) {
+                if (registered.name === "midnightcord-tags") command = registered;
+                commands.set(registered.name, registered);
+                return () => {
+                    if (commands.get(registered.name) === registered) commands.delete(registered.name);
+                };
+            },
+            ...(composer && { list: () => [...commands.values()] })
+        },
         storage: {
             get(key) { state.reads++; return stored.get(key); },
             set(key, data) { state.writes++; stored.set(key, data); }
         },
         ui: {
             ...(canCopy && { copy(value) { copied.push(value); } }),
+            ...((composer || migration) && { currentPlace: () => ({ ...place }) }),
             ...(migration && {
-                currentPlace: () => ({ ...place }),
                 showSheet(sheet) {
                     const pending = Promise.withResolvers();
                     opened.push({ sheet, approve: pending.resolve });
@@ -46,7 +57,20 @@ function fixture({ enabled = true, canCopy = true, stored = new Map(), migration
         onUnload(listener) { unload = listener; }
     }, { enabled });
     return {
-        command, module, settings, state, stored, copied, switchAccount, unload, place, opened,
+        command, commands, module, settings, state, stored, copied, switchAccount, unload, place, opened,
+        setEnabled(value) {
+            settings.customCommandsEnabled = value;
+            changeSetting();
+        },
+        execute(registered, options, context = {}) {
+            const replies = [];
+            const output = registered.execute("ignored raw options", {
+                currentUserId: null, channelId: place.channelId, options,
+                reply(value) { replies.push(value); return "local-id"; },
+                ...context
+            });
+            return { output, replies };
+        },
         async importFile(plugins) {
             const replies = [];
             const data = Buffer.from(JSON.stringify({ settings: { plugins } }));
@@ -157,6 +181,85 @@ test("imports a Classic tagsList into the verified foreground account and can ke
     f.opened[1].approve(0);
     assert.match(await pending, /1 modèle/);
     assert.equal(f.run("preview", { name: "greeting" }), "Classic");
+});
+
+test("renders a registered tag from typed composer options and shows an ephemeral result locally", () => {
+    const f = fixture({ composer: true });
+    assert.match(f.run("create", { name: "salut", body: "{{ ville=Lyon }} / {{nom=é}} / {{nom}}" }), /créé/);
+    const alias = f.commands.get("mc-tag-salut");
+    assert.deepEqual(alias.options.map(option => [option.name, option.type, option.required === true]), [
+        ["nom", "text", true], ["ville", "text", false], ["ephemeral", "boolean", false]
+    ]);
+    const name = "Léo;nom=toto\n$&{{ville}}";
+    assert.deepEqual(f.execute(alias, { nom: name }), { output: "Lyon / " + name + " / " + name, replies: [] });
+    assert.deepEqual(f.execute(alias, { nom: "Léo", ville: "Lille", ephemeral: true }), { output: undefined, replies: ["Lille / Léo / Léo"] });
+    assert.deepEqual(f.execute(alias, { nom: "Léo", ephemeral: "false" }), { output: undefined, replies: [] });
+    assert.deepEqual(f.execute(alias, { nom: "Léo" }, { channelId: null }), { output: undefined, replies: [] });
+    assert.deepEqual(f.execute(alias, { nom: "Léo" }, { channelId: "423456789012345678" }), { output: undefined, replies: [] });
+    assert.deepEqual(f.execute(alias, { nom: "Léo" }, { currentUserId: secondAccount }), { output: undefined, replies: [] });
+    const missing = f.execute(alias, {});
+    assert.equal(missing.output, undefined);
+    assert.match(missing.replies[0], /Renseigne/);
+});
+
+test("rebuilds aliases after Classic import, rename, logout, settings changes and unload", async () => {
+    const f = fixture({ composer: true, migration: true });
+    const tagsList = { hi: { name: "hi", message: "Classic" } };
+    const pending = f.importFile({ CustomCommands: { tagsList } });
+    assert.equal(f.commands.has("mc-tag-hi"), false);
+    f.opened[0].approve(0);
+    assert.match(await pending, /1 modèle/);
+    const first = f.commands.get("mc-tag-hi");
+    assert.equal(f.execute(first).output, "Classic");
+    f.run("edit", { name: "hi", body: "Edited" });
+    assert.equal(f.execute(first).output, undefined);
+    assert.equal(f.execute(f.commands.get("mc-tag-hi")).output, "Edited");
+
+    f.run("edit", { name: "hi", rename: "salut" });
+    assert.equal(f.commands.has("mc-tag-hi"), false);
+    const renamed = f.commands.get("mc-tag-salut");
+    assert.equal(f.execute(renamed).output, "Edited");
+    f.place.currentUserId = secondAccount;
+    assert.equal(f.execute(renamed).output, undefined, "a foreground change revokes old commands before the callback");
+    f.switchAccount(secondAccount);
+    assert.equal(f.commands.has("mc-tag-salut"), false);
+    f.run("create", { name: "salut", body: "Other" }, secondAccount);
+    assert.equal(f.execute(f.commands.get("mc-tag-salut")).output, "Other");
+    f.place.currentUserId = firstAccount;
+    f.switchAccount(firstAccount);
+    assert.equal(f.execute(renamed).output, undefined, "a stale command stays revoked after switching back");
+    assert.equal(f.execute(f.commands.get("mc-tag-salut")).output, "Edited");
+
+    f.setEnabled(false);
+    assert.equal(f.commands.has("mc-tag-salut"), false);
+    f.setEnabled(true);
+    assert.equal(f.execute(f.commands.get("mc-tag-salut")).output, "Edited");
+    f.run("delete", { name: "salut" });
+    assert.equal(f.commands.has("mc-tag-salut"), false);
+    f.run("create", { name: "autre", body: "Local" });
+    const reopened = fixture({ composer: true, stored: f.stored });
+    reopened.module.refresh();
+    assert.equal(reopened.execute(reopened.commands.get("mc-tag-autre")).output, "Local");
+    const finalAlias = f.commands.get("mc-tag-autre");
+    f.unload();
+    assert.equal(f.commands.has("mc-tag-autre"), false);
+    assert.equal(f.execute(finalAlias).output, undefined);
+});
+
+test("keeps conflicting and long aliases available from the scoped send subcommand", () => {
+    const f = fixture({ composer: true, reserved: ["mc-tag-collision"] });
+    const long = "x".repeat(32);
+    f.run("create", { name: "collision", body: "Protected" });
+    f.run("create", { name: long, body: "{{ephemeral}}" });
+    f.run("create", { name: "local", body: "{{ephemeral}}" });
+    assert.equal(f.commands.get("mc-tag-collision").external, true);
+    assert.equal(f.commands.has("mc-tag-" + long), false);
+    assert.equal(f.commands.has("mc-tag-local"), false);
+    const context = { subcommand: ["send"] };
+    assert.deepEqual(f.execute(f.command, { name: "collision" }, context), { output: "Protected", replies: [] });
+    assert.deepEqual(f.execute(f.command, { name: long, values: "ephemeral=text", ephemeral: true }, context), {
+        output: undefined, replies: ["text"]
+    });
 });
 
 test("Classic tag imports reject foreign accounts, concurrent edits and malformed files without overwriting storage", async () => {
