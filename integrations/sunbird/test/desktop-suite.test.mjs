@@ -120,6 +120,7 @@ test("the desktop bundle restores and exports the optional modules through one C
             PermissionsViewer: { enabled: true },
             SaveProfile: { enabled: true },
             FindReply: { enabled: true, includePings: true },
+            JumpTo: { enabled: true },
             ChannelBadges: { enabled: true, showTextBadge: false },
             ExportDM: { enabled: true },
             MemberCount: { enabled: true, toolTip: true },
@@ -144,6 +145,8 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(raw[0].visible({ currentUserId: account, channelId: channel, messageId: message,
         message: { id: message, channel_id: channel } }), true);
     assert.equal(f.values.findReplyIncludePings, true);
+    assert.equal(f.values.jumpToEnabled, true);
+    assert.ok(f.messageActions.some(action => action.label === "Liens des messages de cet auteur"));
     assert.equal(f.values.channelBadgesShowText, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
     assert.equal(f.values.exportDmEnabled, true);
@@ -165,6 +168,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.SaveFavoriteGIFs, { enabled: true, showToolboxButton: false });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
     assert.equal(exported.FindReply.includePings, true);
+    assert.deepEqual(exported.JumpTo, { enabled: true });
     assert.equal(exported.ChannelBadges.showTextBadge, false);
     assert.deepEqual(f.queryCalls, []);
 });
@@ -183,7 +187,8 @@ test("the desktop ViewIcons menus follow the shared setting without reading the 
 test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
     const f = await startFixture("entry.mjs");
     for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled",
-        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled", "exportDmEnabled", "saveProfileEnabled", "saveVideosEnabled"]) {
+        "messageNotifierEnabled", "findReplyEnabled", "jumpToEnabled", "keywordNotifyEnabled", "anonymiseFileNamesEnabled",
+        "saveFavoriteGifsEnabled", "exportDmEnabled", "saveProfileEnabled", "saveVideosEnabled"]) {
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
