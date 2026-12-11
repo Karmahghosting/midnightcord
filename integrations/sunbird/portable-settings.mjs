@@ -20,6 +20,7 @@ export function isWithinPortableSettingsLimit(text) {
 const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     NormalizeMessageLinks: "normalizeMessageLinksEnabled",
     MessageReminders: "messageRemindersEnabled",
+    MessageNotifier: "messageNotifierEnabled",
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     CopyFileContents: "copyFileContentsEnabled",
@@ -118,6 +119,20 @@ export function isPortableUpperCaseBlockedWords(value) {
         && /^[A-Za-z0-9._-]{1,24}(?:, [A-Za-z0-9._-]{1,24})*(?![\s\S])/.test(value);
 }
 
+/** @param {unknown} value @returns {value is string} */
+export function isSnowflake(value) {
+    return typeof value === "string" && /^[1-9]\d{16,19}(?![\s\S])/.test(value)
+        && (value.length < 20 || value <= "18446744073709551615");
+}
+
+/** @param {unknown} value @returns {value is string} */
+export function isPortableMessageNotifierUsers(value) {
+    if (typeof value !== "string" || value.length > 704 || /[^\d, ]/.test(value)) return false;
+    if (value === "") return true;
+    const ids = value.split(",");
+    return ids.length <= 32 && ids.every(id => isSnowflake(id.trim()));
+}
+
 /** @type {PortableSettingField[]} */
 export const portableSettingFields = [
     { plugin: "UnitConverter", option: "enabled", key: "unitConverterEnabled" },
@@ -151,6 +166,7 @@ export const portableSettingFields = [
     { plugin: "PolishWording", option: "fixPunctuation", key: "polishWordingFixPunctuation" },
     { plugin: "ToneIndicators", option: "prefix", key: "toneIndicatorsPrefix", validateText: isPortableToneIndicatorPrefix },
     { plugin: "WriteUpperCase", option: "blockedWords", key: "writeUpperCaseBlockedWords", validateText: isPortableUpperCaseBlockedWords },
+    { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
     { plugin: "HideChatButtons", option: "open", key: "hideChatButtonsOpen", legacyOption: "Open" },
     { plugin: "HideChatButtons", option: "color", key: "hideChatButtonsColor", legacyOption: "Color" },
     { plugin: "MidnightcordHelper", option: "noBulletPoints", key: "midnightcordHelperNoBulletPoints" },

@@ -258,8 +258,9 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
+    const { MessageNotifier, ...basePreferences } = preferences;
     const defaults = {
-        MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
+        MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
         MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false"
     };
@@ -281,6 +282,11 @@ if (restoreJson) {
         {
             entry: "channel-badges-entry.mjs", name: "Midnightcord-ChannelBadges.js", permissions: "gateway",
             description: "Midnightcord · Badges des salons visibles"
+        },
+        {
+            entry: "message-notifier-entry.mjs", name: "Midnightcord-MessageNotifier.js", permissions: "gateway",
+            description: "Midnightcord · Alertes pour les contacts choisis",
+            define: { MIDNIGHTCORD_SUNBIRD_MESSAGE_NOTIFIER: JSON.stringify(MessageNotifier ?? {}) }
         }
     ];
     if (nativeCloudLibraryUrl) {
@@ -319,9 +325,10 @@ if (restoreJson) {
             "// @enabled false"
         ].join("\n") }
     })));
-    console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(preferences).length + " plugin(s) avec des réglages importés).");
+    console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(basePreferences).length + " plugin(s) avec des réglages importés).");
     console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ServerListIndicators.js (compteurs optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-MessageNotifier.js (alertes optionnelles, avec l’API du salon actif).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
 }

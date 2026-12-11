@@ -205,7 +205,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const longestText = {
         ToneIndicators: "時".repeat(16),
         WriteUpperCase: Array(5).fill("a".repeat(24)).join(", "),
-        CustomTimestamps: "時".repeat(80)
+        CustomTimestamps: "時".repeat(80),
+        MessageNotifier: Array(32).fill("18446744073709551615").join(", ")
     };
     for (const field of portableSettingFields) {
         const value = field.validateText ? longestText[field.plugin] : field.choices

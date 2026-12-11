@@ -172,7 +172,10 @@ test("nested timestamp options restore and export using writable text accessors"
 
 test("the restore command accepts a formatted multibyte export up to the shared byte limit", async () => {
     const plugins = {};
-    const textSettings = { ToneIndicators: "!", WriteUpperCase: "http, https, ok", CustomTimestamps: "[日] YYYY-MM-DD " + "時".repeat(60) };
+    const textSettings = {
+        ToneIndicators: "!", WriteUpperCase: "http, https, ok", CustomTimestamps: "[日] YYYY-MM-DD " + "時".repeat(60),
+        MessageNotifier: "222222222222222221"
+    };
     for (const field of portableSettingFields) {
         const value = field.validateText ? textSettings[field.plugin] : field.choices ? field.choices[0] : false;
         writePortableSetting(plugins[field.plugin] ??= {}, field, value);

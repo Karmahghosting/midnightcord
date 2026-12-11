@@ -85,6 +85,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute 
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. L’autorisation `gateway` donne accès à la lecture du cache local. Le module lit uniquement les propriétés de badge des salons visibles.
 
+Le fichier optionnel *dist/sunbird/Midnightcord-MessageNotifier.js* affiche une notification native quand un contact choisi écrit dans un autre salon et que le cache du compte actif contient le message. Renseigne ses identifiants Discord dans les paramètres du plugin. Les identifiants d’une sauvegarde Classic peuvent servir de valeurs initiales à la compilation. Cette variante utilise l’autorisation Sunbird `gateway` et nécessite `ui.currentPlace().currentUserId` dans le SDK local.
+
 Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
