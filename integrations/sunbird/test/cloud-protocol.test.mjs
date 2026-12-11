@@ -879,7 +879,7 @@ test("manual direct mode transfers only from Backpack and keeps Classic settings
     assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
-test("send-only Cloud preserves local settings, sends later edits, and preserves remote conflicts", { timeout: 5000 }, async t => {
+test("send-only Cloud publishes later getter-only changes and preserves local and remote settings", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const account = "123456789012345678";
     const key = createCloudKey();
@@ -888,7 +888,8 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
         settings: {
             enabledThemes: ["fixture.theme.css"],
             plugins: { UnitConverter: { myUnits: "metric" }, GoogleThat: { defaultEngine: "DuckDuckGo" },
-                ViewIcons: { format: "webp" }, ClassicOnly: { enabled: true } }
+                ViewIcons: { format: "webp" }, Unindent: { enabled: true, classicOption: "keep me" },
+                ClassicOnly: { enabled: true } }
         }
     };
     const put = async (path, text, match = "*") => {
@@ -911,6 +912,9 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
     let units = "imperial";
     let engine = "Google";
     let iconFormat = "png";
+    let unindentEnabled = true;
+    let lateEnabled;
+    let unregistered = false;
     let firstManifest = true;
     let css = ".local {}";
     let cycle = Promise.withResolvers();
@@ -950,14 +954,19 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
     }, {
         unitConverterUnits: { title: "Unités", default: "imperial" },
         googleThatEngine: { title: "Moteur de recherche", default: "Google" },
-        viewIconsFormat: { title: "Format d’image", default: "png" }
+        viewIconsFormat: { title: "Format d’image", default: "png" },
+        unindentEnabled: { title: "Désindenter", default: false },
+        secretGuardEnabled: { title: "Détecter les secrets", default: false }
     }, {
         get unitConverterUnits() { return units; },
         set unitConverterUnits(value) { units = value; setters.push("units"); },
         get googleThatEngine() { return engine; },
         set googleThatEngine(value) { engine = value; setters.push("engine"); },
         get viewIconsFormat() { return iconFormat; },
-        set viewIconsFormat(value) { iconFormat = value; setters.push("icons"); }
+        set viewIconsFormat(value) { iconFormat = value; setters.push("icons"); },
+        get unindentEnabled() { return unindentEnabled; },
+        get secretGuardEnabled() { return lateEnabled; },
+        get pinIconEnabled() { return unregistered; }
     }, { prepareNonceSource: async () => () => randomBytes(12) });
     t.after(() => cleanups.forEach(cleanup => cleanup()));
 
@@ -982,14 +991,29 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
     assert.ok(module.buttons.some(button => button.label === "Envoyer vers le Cloud"));
     assert.ok(!module.buttons.some(button => button.label === "Télécharger du Cloud"));
 
+    lateEnabled = true;
+    unregistered = true;
+    await advance();
+    assert.deepEqual(writes, [], "a newly readable or unregistered field is not an edit");
+
     engine = "Ecosia";
+    unindentEnabled = false;
+    lateEnabled = false;
     css = ".local two {}";
     await advance();
     assert.deepEqual(writes, [{ path: settingsPath, status: 200 }, { path: quickCssPath, status: 200 }]);
     const settings = await read(settingsPath);
     const quickCss = await read(quickCssPath);
     assert.deepEqual(JSON.parse(settings.text), {
-        settings: { ...original.settings, plugins: { ...original.settings.plugins, GoogleThat: { defaultEngine: "Ecosia" } } }
+        settings: {
+            ...original.settings,
+            plugins: {
+                ...original.settings.plugins,
+                GoogleThat: { defaultEngine: "Ecosia" },
+                Unindent: { enabled: false, classicOption: "keep me" },
+                SecretGuard: { enabled: false }
+            }
+        }
     });
     assert.equal(quickCss.text, ".local two {}");
     assert.deepEqual(setters, []);
@@ -1015,6 +1039,22 @@ test("send-only Cloud preserves local settings, sends later edits, and preserves
     css = ".next local {}";
     await advance();
     assert.equal(writes.length, 2);
+    assert.equal((await request(settingsPath, { headers })).status, 404);
+    assert.equal((await request(quickCssPath, { headers })).status, 404);
+
+    await put(settingsPath, JSON.stringify(original));
+    await advance();
+    assert.equal(writes.length, 2, "an independently recreated backup establishes a new baseline");
+    unindentEnabled = true;
+    await advance();
+    assert.equal(writes.length, 2, "equal values converge without uploading");
+    unindentEnabled = false;
+    await advance();
+    assert.deepEqual(writes.at(-1), { path: settingsPath, status: 200 });
+    assert.equal(writes.length, 3);
+    assert.deepEqual(JSON.parse((await read(settingsPath)).text), {
+        settings: { ...original.settings, plugins: { ...original.settings.plugins, Unindent: { enabled: false, classicOption: "keep me" } } }
+    });
     assert.deepEqual(setters, []);
 });
 

@@ -79,11 +79,15 @@ function isUnauthorized(error: unknown) {
     return error instanceof SunbirdCloudJsonError && error.code === "unauthorized";
 }
 
+function isUploadOnly(mode: DirectMode) {
+    return mode === "push" || mode === "pushCss";
+}
+
 export function registerSunbirdCloudDirect<Baseline>(
     host: Host,
     canPair: (userId: string | null) => boolean,
     canBegin: () => boolean,
-    capture: () => Baseline,
+    capture: (uploadOnly?: boolean) => Baseline,
     reconcileSettings: (preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean) => PendingWrite | undefined
 ) {
     interface Session {
@@ -176,7 +180,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function prepareMode(mode: DirectMode, css: ReturnType<typeof prepareSunbirdQuickCss>) {
         if (mode === "manual") return { manual: true, uploadOnly: false };
-        const uploadOnly = mode === "push" || mode === "pushCss";
+        const uploadOnly = isUploadOnly(mode);
         const includeCss = mode === "css" || mode === "writeCss" || mode === "pushCss";
         if (includeCss && !css) {
             throw new Error("Ce mode Cloud nécessite l’API QuickCSS de Sunbird.");
@@ -228,7 +232,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const profile = remembered.read(accountId);
             if (!profile) return;
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
-            const settings = capture();
+            const settings = capture(isUploadOnly(profile.mode));
             const options = await prepareMode(profile.mode, css);
             if (!canContinue(current)) return;
             if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
@@ -316,7 +320,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         } else {
             current.settingsSnapshot = undefined;
             if (current.uploadOnly) {
-                current.settings = capture();
+                current.settings = capture(current.uploadOnly);
                 current.unacknowledged = undefined;
             }
         }
@@ -420,7 +424,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             options: ["Créer la sauvegarde", "Annuler"]
         });
         if (confirmation !== 0 || !active()) return;
-        const local = capture();
+        const local = capture(current.uploadOnly);
         if (!selected.isUnchanged()) return status("Les réglages ont changé pendant l’aperçu. Rouvre l’historique pour actualiser la liste.");
         reconcileSettings(selected.preferences, local, false, !current.uploadOnly);
         const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active);
@@ -492,7 +496,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             });
             if (confirm !== 0 || !active()) return;
 
-            const localSettings = capture();
+            const localSettings = capture(current.uploadOnly);
             const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status) : undefined;
             if (selected.key === "quickCss" && !localCss) return status("Le QuickCSS local est indisponible.");
             const result = await restoreSunbirdCloudJsonRevision(current.cloud, current.crypto, latest, selected, active);
@@ -596,7 +600,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (!active()) return;
                 removed++;
                 if (entry.key === "settings") {
-                    current.settings = capture();
+                    current.settings = capture(current.uploadOnly);
                     current.settingsSnapshot = undefined;
                     current.unacknowledged = undefined;
                 } else if (current.css) {
@@ -661,7 +665,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 });
                 const mode = modes[choice]?.kind;
                 if (!mode || !canContinue(current)) return;
-                const settings = capture();
+                const settings = capture(isUploadOnly(mode));
                 let persistent = false;
                 if (remembered) {
                     const lifetime = await host.ui.showSheet({

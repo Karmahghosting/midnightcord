@@ -150,14 +150,20 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function capture() {
+    function readSyncSetting(field: SettingField, uploadOnly: boolean) {
+        const { key } = field;
+        const property = Object.getOwnPropertyDescriptor(settings, key);
+        if (uploadOnly ? !property || !Object.hasOwn(definitions, key) || !definitions[key] : !property?.set) return;
+        const local = settings[key];
+        const stored = backupValue(field, local);
+        if (local !== undefined && stored !== undefined) return { local, stored };
+    }
+
+    function capture(uploadOnly = false) {
         const baseline = new Map<string, Value>();
         for (const field of portableSettingFields) {
-            const { key } = field;
-            const value = settings[key];
-            if (value !== undefined && backupValue(field, value) !== undefined && Object.getOwnPropertyDescriptor(settings, key)?.set) {
-                baseline.set(key, value);
-            }
+            const value = readSyncSetting(field, uploadOnly);
+            if (value) baseline.set(field.key, value.local);
         }
         return { baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>() };
     }
@@ -202,11 +208,16 @@ export function registerCloudSettingsImport(
             const { plugin, key } = field;
             const remote = preferenceValue(preferences, field);
             if (remote !== undefined) incoming.set(key, remote);
-            if (!baseline.has(key)) continue;
-            const local = settings[key];
-            const stored = backupValue(field, local);
-            if (local === undefined || stored === undefined || !Object.getOwnPropertyDescriptor(settings, key)?.set) {
+            if (applyIncoming && !baseline.has(key)) continue;
+            const value = readSyncSetting(field, !applyIncoming);
+            if (!value) {
                 baseline.delete(key);
+                continue;
+            }
+            const { local, stored } = value;
+            if (!baseline.has(key)) {
+                // A newly available native setting is a baseline, not a local edit.
+                baseline.set(key, local);
                 continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
