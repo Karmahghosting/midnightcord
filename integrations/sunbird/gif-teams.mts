@@ -15,6 +15,7 @@ import {
 } from "./gif-teams-cloud.mjs";
 import { createSunbirdNativeGifSharing, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
 import { registerSunbirdGifFolders, type SunbirdGifMenu } from "./gif-teams-native-folders.mjs";
+import { createSunbirdNativeGifImport, createSunbirdNativeGifImportLedger, type SunbirdGifFavoritesHost } from "./gif-teams-native-import.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 
 const title = "Teams GIF";
@@ -39,6 +40,7 @@ interface Host {
     }>;
     sleep?(milliseconds: number): Promise<void>;
     discord?: Partial<SunbirdNativeGifReader>;
+    gifFavorites?: SunbirdGifFavoritesHost;
     storage?: Partial<SunbirdGifTeamsConsentStorage>;
     commands: {
         register(command: {
@@ -175,6 +177,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     function expireSession(keepPublication = false) {
         session = null;
+        nativeImport?.stop();
         if (!keepPublication) {
             renewing = undefined;
             autoShare?.clear();
@@ -212,6 +215,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const reader = typeof discord?.favoriteGifs === "function" && typeof discord.me === "function"
         ? { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) }
         : undefined;
+    const importLedger = enableNativeGifSharing ? createSunbirdNativeGifImportLedger(host.storage) : undefined;
+    const nativeImport = typeof host.ui.currentPlace === "function" && typeof host.ui.showSheet === "function"
+        ? createSunbirdNativeGifImport({
+            writer: host.gifFavorites, ledger: importLedger,
+            currentAccount, sleep: host.sleep?.bind(host), report: toast,
+            onAdded: count => toast(count === 1 ? "1 GIF ajouté à vos favoris Discord." : `${count} GIF ajoutés à vos favoris Discord.`)
+        })
+        : undefined;
     const folderTools = reader && registerSunbirdGifFolders(host, reader,
         accountId => active && (activeAccount === undefined || activeAccount === accountId));
     const autoShare = reader && typeof host.sleep === "function"
@@ -224,7 +235,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 getCredential();
                 return Boolean(teamAction || renewing);
             },
-            toast
+            toast,
+            importLedger?.filterAutomatic
         )
         : undefined;
 
@@ -243,7 +255,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try { context.reply(message); } catch { }
     }
 
-    function currentAccount(context: CommandContext) {
+    function currentAccount(context: Pick<CommandContext, "currentUserId" | "channelId"> = {}) {
         const id = resolveSunbirdCommandAccount(host.ui, context);
         if (isCloudAccountId(id) && (activeAccount === undefined || activeAccount === id)) return id;
     }
@@ -252,6 +264,13 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         return active && (activeAccount === undefined || activeAccount === accountId)
             && (!link.cloud || Boolean(link.cloud.authorization()))
             && (renewing?.link === link || (session?.link === link && session.expiresAt > Date.now()));
+    }
+
+    function nativeImportAccount(linked: BoundSession | null) {
+        const accountId = linked?.accountId;
+        if (!nativeImport || !linked || !accountId || linked !== session || linked.expiresAt <= Date.now()
+            || currentAccount() !== accountId || linked.link.cloud?.accountId !== accountId) return;
+        try { if (activeLink(linked.link, accountId)) return accountId; } catch { }
     }
 
     function publicationAuthority(link: SessionLink, accountId: string): PublicationAuthority | undefined {
@@ -812,6 +831,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (confirmed !== 0 || !valid()) return;
             if (action !== "remove") {
                 autoShare?.stop(team.id);
+                nativeImport?.stop(team.id);
                 forgetPublication(session?.accountId, team.id);
             }
             if (action === "delete") await client.deleteTeam(team.id);
@@ -933,13 +953,58 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const team = await client.getTeam(teamId);
             const members = getReceivedGifMembers(team, viewerId);
             const showAgain = () => showReceived(teamId, viewerId);
+            const buttons: Button[] = [{ label: "Revenir à la team", onPress: () => showTeam(teamId, viewerId) }];
+            if (nativeImport && nativeImportAccount(session) && team.members.some(member => member.id === viewerId)
+                && (!nativeImport.isEnabled() || nativeImport.isEnabled(teamId))) {
+                buttons.push({
+                    label: nativeImport.isEnabled(teamId) ? "Arrêter l’ajout automatique aux favoris Discord" : "Ajouter automatiquement aux favoris Discord",
+                    onPress() { void toggleNativeImport(team, viewerId); }
+                });
+            }
             return { title: "GIF reçus", sections: [
-                { type: "buttons", buttons: [{ label: "Revenir à la team", onPress: () => showTeam(teamId, viewerId) }] },
+                { type: "buttons", buttons },
                 ...(members.length ? buttonList("Derniers partages mis à jour", members.map(member => ({
                     label: `${member.displayName} · ${member.gifCount}`, onPress: () => showGifs(teamId, member.displayName, 0, showAgain, member.id)
                 }))) : [{ type: "text" as const, text: "Aucun autre membre ne partage de GIF." }])
             ] };
         });
+    }
+
+    async function toggleNativeImport(team: TeamDetail, viewerId: string) {
+        const linked = session;
+        const accountId = nativeImportAccount(linked);
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!nativeImport || !accountId || !showSheet || !selectedView || selectedView !== view
+            || !team.members.some(member => member.id === viewerId) || teamAction) return;
+        if (nativeImport.isEnabled(team.id)) {
+            nativeImport.stop(team.id);
+            showReceived(team.id, viewerId);
+            return;
+        }
+        if (nativeImport.isEnabled()) return;
+
+        const ticket = {};
+        teamAction = ticket;
+        const linkedAccount = () => nativeImportAccount(linked) === accountId;
+        const confirmIsCurrent = () => linkedAccount() && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        try {
+            const choice = await showSheet({
+                title: team.name,
+                text: "Les GIF partagés par les autres membres seront ajoutés aux favoris Discord de ce compte pendant cette session. Vous pouvez arrêter l’ajout depuis cette page.",
+                options: ["Activer l’ajout automatique", "Annuler"]
+            });
+            if (choice !== 0 || !confirmIsCurrent()) return;
+            if (nativeImport.start({
+                accountId, teamId: team.id, viewerId, valid: linkedAccount,
+                getTeam: () => client.getTeam(team.id),
+                getPage: (offset, limit) => client.getSharedGifs(team.id, { offset, limit })
+            })) showReceived(team.id, viewerId);
+        } catch {
+            if (confirmIsCurrent()) toast("Impossible d’activer l’ajout automatique aux favoris Discord.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
     }
 
     function showTeam(teamId: string, viewerId: string) {

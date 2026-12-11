@@ -44,7 +44,7 @@ function response(data, status = 200) {
     return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
 }
 
-function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, enableNativeGifSharing, nativeCommands = false } = {}) {
+function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, gifFavorites, enableNativeGifSharing, nativeCommands = false } = {}) {
     const calls = [];
     const pages = [];
     const replies = [];
@@ -58,6 +58,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
     const module = registerGifTeams({
         sleep,
         discord,
+        gifFavorites,
         storage,
         onAccountSwitch(listener) { accountListeners.push(listener); },
         onUnload(listener) { cleanup.push(listener); },
@@ -144,6 +145,103 @@ test("native Cloud pairing with a null command account asks for scope and uses o
     assert.match(f.replies.at(-1), /Teams GIF associé/);
     assert.ok(f.pages.at(-1).open);
     assert.ok(f.replies.every(value => !value.includes(derived) && !value.includes(sharingCode) && !value.includes(sharingToken)));
+});
+
+test("native Favorites import is a separate consent only on a same-account Cloud association and supported bundle", async () => {
+    const addLabel = "Ajouter automatiquement aux favoris Discord";
+    const stopLabel = "Arrêter l’ajout automatique aux favoris Discord";
+    const peerId = "T".repeat(24);
+    const peer = { ...member, id: peerId, role: "member", displayName: "Autre membre" };
+    const remoteGif = { ...gif, memberId: peerId, displayName: peer.displayName };
+    const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+
+    function setup({ writer = true, enableNativeGifSharing = true, cloudAccount = account } = {}) {
+        const reads = [];
+        const writes = [];
+        const values = new Map();
+        const timers = [];
+        const prompts = [];
+        let approval = Promise.resolve(0);
+        const cloudAccess = {
+            get: () => ({ accountId: cloudAccount, persistent: false, authorization: () => "mc1." + "Q".repeat(43) }),
+            onSession: () => () => {}
+        };
+        const f = fixture((url, init) => {
+            if (url === `${base}/native-session`) return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (url === base) return response({ ...list, teams: [team] });
+            if (url === `${base}/${teamId}`) return response(team);
+            if (url.startsWith(`${base}/${teamId}/gifs?`)) {
+                assert.equal(init.method, "GET");
+                reads.push(url);
+                return response({ items: [remoteGif], total: 1, offset: 0, nextOffset: null });
+            }
+        }, sheet => {
+            if (sheet.title === "Associer Teams GIF avec le Cloud") return Promise.resolve(0);
+            prompts.push(sheet);
+            return approval;
+        }, delay => new Promise(resolve => timers.push({ delay, resolve })), undefined, cloudAccess, {
+            get: key => values.get(key), set(key, value) { values.set(key, value); }
+        }, {
+            gifFavorites: writer ? { async add(item) { writes.push(item); return "added"; } } : undefined,
+            enableNativeGifSharing, nativeCommands: true
+        });
+        return {
+            ...f, reads, writes, timers, prompts,
+            setApproval(next) { approval = next; },
+            hasLabel(label) { return f.pages.at(-1)?.spec.sections.some(section => section.buttons?.some(item => item.label === label)); },
+            async received(paired = true) {
+                if (paired) await f.run("midnightcord-teams-cloud", {});
+                else await f.execute();
+                await f.open();
+                await f.press(name);
+                await f.press("GIF reçus");
+            }
+        };
+    }
+
+    for (const [options, paired] of [[{ writer: false }, true], [{ enableNativeGifSharing: false }, true],
+        [{ cloudAccount: "223456789012345678" }, true], [{}, false]]) {
+        const stock = setup(options);
+        await stock.received(paired);
+        assert.equal(stock.hasLabel(addLabel), false);
+        assert.deepEqual(stock.reads, []);
+        assert.deepEqual(stock.writes, []);
+        stock.unload();
+    }
+
+    const f = setup();
+    await f.received();
+    assert.equal(f.hasLabel(addLabel), true);
+    assert.deepEqual(f.reads, []);
+    const consent = Promise.withResolvers();
+    f.setApproval(consent.promise);
+    await f.press(addLabel);
+    assert.deepEqual(f.prompts[0].options, ["Activer l’ajout automatique", "Annuler"]);
+    assert.deepEqual(f.writes, []);
+    consent.resolve(0);
+    await f.flush();
+    assert.equal(f.hasLabel(stopLabel), true);
+    assert.deepEqual(f.writes, [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: gif.format }]);
+    assert.ok(f.toasts.includes("1 GIF ajouté à vos favoris Discord."));
+    await f.press(stopLabel);
+    assert.equal(f.hasLabel(addLabel), true);
+    f.timers.forEach(({ resolve }) => resolve());
+    await f.flush();
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.writes.length, 1);
+    f.unload();
+
+    const moved = setup();
+    await moved.received();
+    const stale = Promise.withResolvers();
+    moved.setApproval(stale.promise);
+    await moved.press(addLabel);
+    moved.place.currentUserId = "223456789012345678";
+    stale.resolve(0);
+    await moved.flush();
+    assert.deepEqual(moved.reads, []);
+    assert.deepEqual(moved.writes, []);
+    moved.unload();
 });
 
 test("cancellation, a changed foreground, revoked Cloud access, and mismatched scopes never redeem the returned code", async () => {

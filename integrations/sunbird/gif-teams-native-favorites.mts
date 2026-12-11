@@ -29,6 +29,8 @@ interface Favorites {
     digest: string;
 }
 
+type AutomaticFilter = (accountId: string, gifs: readonly GifInput[]) => GifInput[];
+
 interface Job extends Share {
     digest: string;
     capacityWarned?: boolean;
@@ -55,9 +57,10 @@ export async function readSunbirdNativeGifRows(reader: SunbirdNativeGifReader, a
 
 type NativeRows = NonNullable<Awaited<ReturnType<typeof readSunbirdNativeGifRows>>>;
 
-function prepareSelection(rows: NativeRows, share: Share): Favorites {
-    const gifs = share.select ? share.select(rows.gifs) : rows.gifs;
-    if ((share.select ? gifs.length : rows.rowCount) > maxSunbirdGifShareItems) {
+function prepareSelection(rows: NativeRows, share: Share, filterAutomatic?: AutomaticFilter): Favorites {
+    const gifs = share.select ? share.select(rows.gifs) : filterAutomatic?.(share.accountId, rows.gifs) ?? rows.gifs;
+    const count = share.select ? gifs.length : rows.rowCount - (rows.gifs.length - gifs.length);
+    if (count > maxSunbirdGifShareItems) {
         throw new SunbirdNativeGifCapacityError("La sélection dépasse la limite de 1 000 GIF par team.");
     }
     const serialized = JSON.stringify(gifs);
@@ -71,7 +74,8 @@ export function createSunbirdNativeGifSharing(
     sleep: (delay: number) => Promise<void>,
     replace: (teamId: string, gifs: GifInput[], revision: number, displayName: string, mode: "manual" | "auto") => Promise<{ count: number; revision: number; }>,
     isBusy: () => boolean,
-    report: (message: string) => void
+    report: (message: string) => void,
+    filterAutomatic?: AutomaticFilter
 ) {
     const jobs = new Map<string, Job>();
     let running = false;
@@ -108,7 +112,7 @@ export function createSunbirdNativeGifSharing(
         const { accountId } = snapshot[0];
         const selected = snapshot.filter(job => job.accountId === accountId);
         const valid = () => !isBusy() && selected.some(current);
-        const rowLimit = selected.some(job => job.select) ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems;
+        const rowLimit = filterAutomatic || selected.some(job => job.select) ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems;
         let rows: NativeRows | undefined;
         try {
             rows = await readSunbirdNativeGifRows(reader, accountId, valid, rowLimit);
@@ -125,7 +129,7 @@ export function createSunbirdNativeGifSharing(
             if (isBusy() || !current(job)) continue;
             let favorites: Favorites;
             try {
-                favorites = prepareSelection(rows, job);
+                favorites = prepareSelection(rows, job, filterAutomatic);
                 job.capacityWarned = false;
             } catch (error) {
                 if (error instanceof SunbirdNativeGifCapacityError) {
@@ -180,9 +184,9 @@ export function createSunbirdNativeGifSharing(
         async start(share: Share, valid: () => boolean) {
             const check = () => valid() && share.valid();
             const rows = await readSunbirdNativeGifRows(reader, share.accountId, check,
-                share.select ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems);
+                share.select || filterAutomatic ? maxSunbirdNativeFavoriteRows : maxSunbirdGifShareItems);
             if (!rows || !check()) return;
-            const favorites = prepareSelection(rows, share);
+            const favorites = prepareSelection(rows, share, filterAutomatic);
             if (share.select && !favorites.gifs.length) {
                 throw new SunbirdNativeGifError("Ce dossier ne contient aucun favori Discord partageable.");
             }

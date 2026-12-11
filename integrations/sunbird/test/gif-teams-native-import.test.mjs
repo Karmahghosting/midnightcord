@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createSunbirdNativeGifImport, createSunbirdNativeGifImportLedger } from "../gif-teams-native-import.mts";
+
+const account = "123456789012345678";
+const otherAccount = "223456789012345678";
+const viewerId = "A".repeat(24);
+const peerId = "B".repeat(24);
+const outsiderId = "C".repeat(24);
+const teamId = "D".repeat(22);
+
+function gif(name, memberId = peerId) {
+    return {
+        id: "A".repeat(43), memberId, displayName: "Prénom", title: "Titre", url: `https://tenor.com/view/${name}`,
+        src: `https://media.tenor.com/${name}.gif`, width: 100, height: 100, format: 1
+    };
+}
+
+function page(items, offset = 0, total = offset + items.length) {
+    return { items, offset, total, nextOffset: offset + items.length < total ? offset + items.length : null };
+}
+
+async function drain() {
+    for (let index = 0; index < 36; index++) await Promise.resolve();
+}
+
+function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage } = {}) {
+    const calls = [];
+    const counts = [];
+    const messages = [];
+    const sleeps = [];
+    let activeAccount = account;
+    let permitted = true;
+    const storage = {
+        get: key => data.get(key),
+        set(key, value) { data.set(key, structuredClone(value)); }
+    };
+    const ledger = createSunbirdNativeGifImportLedger(storage);
+    const hostWriter = {
+        async add(next) {
+            assert.equal(this, hostWriter);
+            calls.push(["add", activeAccount, next]);
+            return writer ? writer(next, activeAccount) : "added";
+        }
+    };
+    const controller = createSunbirdNativeGifImport({
+        writer: hostWriter, ledger, currentAccount: () => activeAccount,
+        sleep: milliseconds => new Promise(resolve => sleeps.push({ milliseconds, resolve })),
+        report: message => messages.push(message), onAdded: count => counts.push(count)
+    });
+    const session = {
+        accountId: account, teamId, viewerId, valid: () => permitted,
+        async getTeam() {
+            calls.push(["team", activeAccount]);
+            const member = id => ({ id, mode: "manual", gifCount: 1, updatedAt: "2026-12-11T12:00:00.000Z" });
+            return { id: teamId, members: (missingViewer ? [peerId] : [viewerId, peerId]).map(member) };
+        },
+        async getPage(offset, limit) { calls.push(["page", offset, limit]); return getPage ? getPage(offset) : page(items, offset); }
+    };
+    return {
+        data, ledger, controller, session, calls, counts, messages, sleeps,
+        writes: () => calls.filter(([kind]) => kind === "add"),
+        switchTo: next => { activeAccount = next; }, revoke() { permitted = false; },
+        stop() { controller.stop(); },
+        start(accountId = account) { return controller.start({ ...session, accountId }); }
+    };
+}
+
+test("lacks any import automation with the read-only capability or incomplete dependencies", () => {
+    const unavailable = () => assert.fail("stock SDK must stay read-only");
+    const ledger = createSunbirdNativeGifImportLedger({ get: unavailable, set: unavailable });
+    assert.equal(createSunbirdNativeGifImport({ writer: {}, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
+    assert.equal(createSunbirdNativeGifImport({ writer: { add: unavailable }, currentAccount: unavailable, sleep: unavailable }), undefined);
+});
+
+test("only imports normalized GIFs from other verified members and confirms actual additions", async () => {
+    const first = gif("ok");
+    const signed = { ...gif("signed"), url: "https://cdn.discordapp.com/attachments/1/2/no.gif?hm=fixture" };
+    const withoutPreview = { ...gif("page-only"), src: "" };
+    const f = fixture({ items: [first, first, gif("self", viewerId), gif("other", outsiderId), signed, withoutPreview] });
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.start(otherAccount), false);
+    assert.equal(f.start(), true);
+    await drain();
+    assert.deepEqual(f.writes(), [["add", account, { url: first.url, src: first.src, width: 100, height: 100, format: 1 }]]);
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first, gif("own")]), [gif("own")]);
+    assert.deepEqual(f.ledger.filterAutomatic(otherAccount, [first]), [first]);
+    assert.doesNotMatch(JSON.stringify([...f.data.values()]), /tenor|Titre|Prénom|http/u);
+    assert.equal(f.sleeps[0].milliseconds, 60_000);
+    f.stop();
+
+    const wrongTeam = fixture({ items: [first], missingViewer: true });
+    assert.equal(wrongTeam.start(), true);
+    await drain();
+    assert.deepEqual(wrongTeam.calls, [["team", account]]);
+    assert.equal(wrongTeam.controller.isEnabled(teamId), false);
+});
+
+test("confirmed additions and already-present favorites stay removed when the user deletes them", async () => {
+    const incoming = [gif("added"), gif("existing")];
+    const f = fixture({ items: incoming, writer: next => next.url.endsWith("existing") ? "already-present" : "added" });
+    f.start();
+    await drain();
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, incoming), [incoming[1]]);
+    f.stop();
+    // Both GIFs have been removed from the client. A fresh worker still remembers their outcomes.
+    const reopened = fixture({ data: f.data, items: incoming });
+    reopened.start();
+    await drain();
+    assert.deepEqual(reopened.writes(), []);
+    assert.deepEqual(reopened.counts, []);
+    reopened.stop();
+});
+
+test("an unsupported writer stops once, leaves no reservation and never counts a write", async () => {
+    const first = gif("available-later");
+    const f = fixture({ items: [first, gif("other")], writer: () => "unsupported" });
+    f.start();
+    await drain();
+    assert.equal(f.writes().length, 1);
+    assert.deepEqual(f.counts, []);
+    assert.deepEqual(f.messages, ["Cette version de Sunbird ne peut pas ajouter les GIF aux favoris Discord."]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first]), [first]);
+    assert.equal(f.controller.isEnabled(teamId), false);
+    assert.deepEqual(f.sleeps, []);
+});
+
+test("an ambiguous failure reserves the GIF against both retry and outbound forwarding", async () => {
+    const first = gif("maybe-written");
+    const f = fixture({ items: [first], writer() { throw new Error("fixture-sensitive-error"); } });
+    f.start();
+    await drain();
+    assert.equal(f.writes().length, 1);
+    assert.deepEqual(f.counts, []);
+    assert.deepEqual(f.messages, ["Impossible de confirmer l’ajout des GIF aux favoris Discord."]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first]), []);
+    const retry = fixture({ data: f.data, items: [first] });
+    retry.start();
+    await drain();
+    assert.deepEqual(retry.writes(), []);
+    retry.stop();
+});
+
+test("expiry or foreground loss while loading a page prevents reservations and writes", async () => {
+    for (const reason of ["expire", "switch"]) {
+        const deferred = Promise.withResolvers();
+        const f = fixture({ getPage: () => deferred.promise });
+        f.start();
+        await drain();
+        if (reason === "expire") f.revoke();
+        else f.switchTo(otherAccount);
+        deferred.resolve(page([gif("stale")]));
+        await drain();
+        assert.deepEqual(f.writes(), []);
+        assert.equal(f.data.size, 0);
+        assert.deepEqual(f.messages, []);
+    }
+});
+
+test("a late write result from the prior account cannot confirm or queue more writes", async () => {
+    const deferred = Promise.withResolvers();
+    const first = gif("pending");
+    const f = fixture({ items: [first, gif("second")], writer: () => deferred.promise });
+    f.start();
+    await drain();
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first]), []);
+    f.switchTo(otherAccount);
+    f.stop();
+    deferred.resolve("added");
+    await drain();
+    assert.equal(f.writes().length, 1);
+    assert.deepEqual(f.counts, []);
+    assert.deepEqual(f.messages, []);
+    assert.deepEqual(f.ledger.filterAutomatic(otherAccount, [first]), [first]);
+});
+
+test("bounded paging advances and a corrupt receipt store never reaches the native writer", async () => {
+    const f = fixture({ getPage: offset => page([gif(`page-${offset}`)], offset, 2) });
+    f.start();
+    await drain();
+    assert.equal(f.sleeps[0].milliseconds, 5_000);
+    f.sleeps[0].resolve();
+    await drain();
+    assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url, gif("page-1").url]);
+    f.stop();
+    const bad = fixture({ data: new Map([[`midnightcord.gifTeams.nativeImports.v1.${account}`, { version: 2 }]]) });
+    bad.start();
+    await drain();
+    assert.deepEqual(bad.writes(), []);
+    assert.match(bad.messages[0], /historique local des GIF reçus est invalide/u);
+});

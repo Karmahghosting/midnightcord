@@ -1,0 +1,239 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
+import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
+import { isCloudAccountId } from "./cloud-remembered.mjs";
+import { normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
+import { getReceivedGifMembers } from "./gif-teams-received.mjs";
+
+export interface SunbirdGifFavoritesHost {
+    add(gif: GifInput): Promise<"added" | "already-present" | "unsupported">;
+}
+
+interface Storage {
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+}
+
+type Receipt = "reserved" | "added" | "seen";
+const maxReceipts = 5_000;
+const maxTeamSize = 25_000;
+const pageSize = 12;
+const nextPageDelay = 5_000;
+const pollDelay = 60_000;
+const unavailable = "Cette version de Sunbird ne peut pas ajouter les GIF aux favoris Discord.";
+
+function identity(value: unknown, length: number): value is string {
+    return typeof value === "string" && value.length === length && !/[^A-Za-z0-9_-]/u.test(value);
+}
+
+function digest(url: string) {
+    // The URL normalizer accepts only ASCII. Persist just the digest and its receipt state.
+    return checksumSunbirdBytes(Uint8Array.from(url, character => character.charCodeAt(0)));
+}
+
+class ImportLedgerError extends Error { }
+
+export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | undefined) {
+    if (typeof storage?.get !== "function" || typeof storage.set !== "function") return;
+    const get = storage.get.bind(storage);
+    const set = storage.set.bind(storage);
+
+    function key(accountId: string) {
+        if (!isCloudAccountId(accountId)) throw new ImportLedgerError("Compte Discord indisponible.");
+        return "midnightcord.gifTeams.nativeImports.v1." + accountId;
+    }
+
+    function read(accountId: string) {
+        const raw = get(key(accountId));
+        const entries = new Map<string, Receipt>();
+        if (raw === undefined || raw === null) return entries;
+        if (typeof raw !== "object" || !("version" in raw) || raw.version !== 1 || !("entries" in raw)
+            || !Array.isArray(raw.entries) || raw.entries.length > maxReceipts) {
+            throw new ImportLedgerError("L’historique local des GIF reçus est invalide.");
+        }
+        for (const pair of raw.entries) {
+            if (!Array.isArray(pair) || pair.length !== 2 || !identity(pair[0], 43) || entries.has(pair[0])
+                || (pair[1] !== "reserved" && pair[1] !== "added" && pair[1] !== "seen")) {
+                throw new ImportLedgerError("L’historique local des GIF reçus est invalide.");
+            }
+            entries.set(pair[0], pair[1]);
+        }
+        return entries;
+    }
+
+    function write(accountId: string, entries: Map<string, Receipt>, id: string, expected: Receipt | undefined) {
+        set(key(accountId), { version: 1, entries: [...entries] });
+        if (read(accountId).get(id) !== expected) throw new ImportLedgerError("Impossible de protéger l’historique local des GIF reçus.");
+    }
+
+    return {
+        filterAutomatic(accountId: string, gifs: readonly GifInput[]) {
+            const entries = read(accountId);
+            if (!entries.size) return gifs.slice();
+            return gifs.filter(gif => {
+                const status = entries.get(digest(gif.url));
+                return status !== "reserved" && status !== "added";
+            });
+        },
+        reserve(accountId: string, url: string) {
+            const id = digest(url);
+            const entries = read(accountId);
+            if (entries.has(id)) return;
+            if (entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
+            entries.set(id, "reserved");
+            write(accountId, entries, id, "reserved");
+            return id;
+        },
+        confirm(accountId: string, id: string, result: Awaited<ReturnType<SunbirdGifFavoritesHost["add"]>>) {
+            const entries = read(accountId);
+            if (entries.get(id) !== "reserved") return;
+            const status = result === "added" ? "added" : result === "already-present" ? "seen" : undefined;
+            if (status) entries.set(id, status);
+            else entries.delete(id);
+            write(accountId, entries, id, status);
+        }
+    };
+}
+
+export interface SunbirdNativeGifImportSession {
+    accountId: string;
+    teamId: string;
+    viewerId: string;
+    valid(): boolean;
+    getTeam(): Promise<TeamDetail>;
+    getPage(offset: number, limit: number): Promise<GifPage>;
+}
+
+interface ImportOptions {
+    writer?: Partial<SunbirdGifFavoritesHost>;
+    ledger?: ReturnType<typeof createSunbirdNativeGifImportLedger>;
+    currentAccount(): string | null | undefined;
+    sleep?(delay: number): Promise<void>;
+    report?(message: string): void;
+    onAdded?(count: number): void;
+}
+
+interface Job extends SunbirdNativeGifImportSession {
+    offset: number;
+    total?: number;
+}
+
+export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, report, onAdded }: ImportOptions) {
+    if (typeof writer?.add !== "function" || !ledger || typeof sleep !== "function") return;
+    const add = writer.add.bind(writer);
+    const delay = sleep;
+    const receipts = ledger;
+    let job: Job | undefined;
+    let running = false;
+    let wake: (() => void) | undefined;
+
+    function valid(selected: SunbirdNativeGifImportSession) {
+        try { return currentAccount() === selected.accountId && selected.valid() === true; }
+        catch { return false; }
+    }
+
+    function current(selected: Job) { return job === selected && valid(selected); }
+
+    function finish(selected: Job, message?: string) {
+        if (job !== selected) return;
+        job = undefined;
+        if (message && valid(selected)) {
+            try { report?.(message); } catch { }
+        }
+    }
+
+    async function wait(milliseconds: number) {
+        let resume: () => void = () => {};
+        const interruption = new Promise<void>(resolve => { resume = resolve; });
+        wake = resume;
+        try { await Promise.race([delay(milliseconds), interruption]); }
+        finally { if (wake === resume) wake = undefined; }
+    }
+
+    async function receivePage(selected: Job) {
+        const team = await selected.getTeam();
+        if (!current(selected)) return pollDelay;
+        if (team.id !== selected.teamId || !team.members.some(member => member.id === selected.viewerId)) {
+            finish(selected);
+            return pollDelay;
+        }
+        const senders = new Set(getReceivedGifMembers(team, selected.viewerId).map(member => member.id));
+        if (!senders.size) { selected.offset = 0; selected.total = undefined; return pollDelay; }
+
+        const page = await selected.getPage(selected.offset, pageSize);
+        if (!current(selected)) return pollDelay;
+        const { offset, total, nextOffset, items } = page;
+        if (offset !== selected.offset || !Number.isSafeInteger(total) || total < 0 || total > maxTeamSize
+            || !Array.isArray(items) || items.length > pageSize || offset + items.length > total
+            || nextOffset !== (offset + items.length < total ? offset + items.length : null)
+            || (nextOffset !== null && nextOffset <= offset) || (selected.total !== undefined && selected.total !== total)) {
+            selected.offset = 0;
+            selected.total = undefined;
+            return pollDelay;
+        }
+        const { gifs } = normalizeSunbirdGifRows(items.filter(item => senders.has(item?.memberId)));
+        let added = 0;
+        let unsupported = false;
+        try {
+            for (const gif of gifs) {
+                if (!current(selected)) break;
+                if (!gif.src) continue;
+                const receipt = receipts.reserve(selected.accountId, gif.url);
+                if (!receipt || !current(selected)) continue;
+                const result = await add(gif);
+                if (!current(selected)) break;
+                // A malformed or ambiguous result cannot prove it is safe to retry the write.
+                if (result !== "added" && result !== "already-present" && result !== "unsupported") throw new Error();
+                receipts.confirm(selected.accountId, receipt, result);
+                if (result === "unsupported") { unsupported = true; break; }
+                if (result === "added") added++;
+            }
+        } finally {
+            if (added && current(selected)) {
+                try { onAdded?.(added); } catch { }
+            }
+        }
+        if (unsupported) finish(selected, unavailable);
+        selected.offset = nextOffset ?? 0;
+        selected.total = nextOffset === null ? undefined : total;
+        return nextOffset === null ? pollDelay : nextPageDelay;
+    }
+
+    async function poll() {
+        if (running) return;
+        running = true;
+        try {
+            while (job) {
+                const selected = job;
+                if (!current(selected)) { finish(selected); continue; }
+                try {
+                    const milliseconds = await receivePage(selected);
+                    if (current(selected)) await wait(milliseconds);
+                } catch (error) {
+                    finish(selected, error instanceof ImportLedgerError ? error.message : "Impossible de confirmer l’ajout des GIF aux favoris Discord.");
+                }
+            }
+        } finally { running = false; }
+    }
+
+    return {
+        start(session: SunbirdNativeGifImportSession) {
+            if (!isCloudAccountId(session.accountId) || !identity(session.teamId, 22) || !identity(session.viewerId, 24)
+                || !valid(session) || (job && current(job))) return false;
+            job = { ...session, offset: 0 };
+            wake?.();
+            void poll();
+            return true;
+        },
+        stop(teamId?: string) {
+            if (job && (teamId === undefined || job.teamId === teamId)) {
+                job = undefined;
+                wake?.();
+            }
+        },
+        isEnabled(teamId?: string) {
+            return Boolean(job && (teamId === undefined || job.teamId === teamId) && current(job));
+        }
+    };
+}

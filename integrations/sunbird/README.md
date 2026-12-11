@@ -325,6 +325,8 @@ Cette option exige l’API **favorite-gifs** de Sunbird et son équivalent JavaS
 
 Avec `--teams-management`, la page d’une team permet aussi à un membre de la quitter. Le propriétaire peut retirer un membre ou supprimer la team après confirmation.
 
+Quand le SDK fournit une écriture native des favoris, **GIF reçus** propose **Ajouter automatiquement aux favoris Discord** après association Cloud au compte actif. L’ajout demande une confirmation pour la team. Le plugin conserve les favoris existants et exclut les GIF ainsi importés du repartage automatique. La commande d’association par code reste disponible pour consulter et copier les GIF.
+
 ## Portage intégral
 
 Les tests simulent l’hôte Sunbird et vérifient les échanges avec un serveur Cloud isolé. Le lancement sur le client Windows cible reste à valider. L’ajout des GIF reçus aux favoris Discord attend une API native d’écriture. Les modules audio, vidéo et ceux qui modifient les vues ou les flux d’Electron ont besoin des capacités équivalentes côté Sunbird. [API des plugins Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/crates/runtime/phoenix.d.ts)
