@@ -123,6 +123,8 @@ Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, com
 
 **ExportDM** enregistre jusqu’à 100 messages texte récents du cache du DM ouvert. Après avoir activé le module, utilise `/midnightcord-exporter-dm` et choisis le format texte ou JSON. Les messages contenant des spoilers ou des secrets détectés sont masqués.
 
+**SaveProfile** exporte les champs disponibles dans le cache du profil actif avec `/midnightcord-sauvegarder-profil`. Le JSON local contient le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. La réapplication d’un profil dépend des capacités natives de Sunbird.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.

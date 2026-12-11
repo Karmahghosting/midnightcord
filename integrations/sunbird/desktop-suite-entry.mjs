@@ -12,6 +12,7 @@ import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
+import { registerSaveProfile } from "./save-profile.mts";
 
 function registerDesktopTools(pluginHost) {
     const host = {
@@ -30,7 +31,8 @@ function registerDesktopTools(pluginHost) {
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
-        [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"]
+        [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
+        [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"]
     ];
 }
 

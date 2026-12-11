@@ -106,6 +106,7 @@ test("the desktop bundle restores and exports the optional modules through one C
         plugins: {
             PreviewMessage: { enabled: true },
             PermissionsViewer: { enabled: true },
+            SaveProfile: { enabled: true },
             FindReply: { enabled: true, includePings: true },
             ChannelBadges: { enabled: true, showTextBadge: false },
             ExportDM: { enabled: true },
@@ -125,6 +126,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(f.values.channelBadgesShowText, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
     assert.equal(f.values.exportDmEnabled, true);
+    assert.equal(f.values.saveProfileEnabled, true);
     assert.equal(f.values.saveFavoriteGifsEnabled, true);
     assert.equal(f.values.saveFavoriteGifsShowToolboxButton, false);
     assert.deepEqual(f.registered, { channelBadges: 1, serverTooltip: 1 });
@@ -137,6 +139,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(exported.PreviewMessage, { enabled: true });
     assert.deepEqual(exported.PermissionsViewer, { enabled: true });
     assert.deepEqual(exported.ExportDM, { enabled: true });
+    assert.deepEqual(exported.SaveProfile, { enabled: true });
     assert.deepEqual(exported.MemberCount, { enabled: true, toolTip: true });
     assert.deepEqual(exported.SaveFavoriteGIFs, { enabled: true, showToolboxButton: false });
     assert.deepEqual(exported.MessageNotifier, { enabled: false, users: "423456789012345678" });
@@ -148,7 +151,7 @@ test("the desktop bundle restores and exports the optional modules through one C
 test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
     const f = await startFixture("entry.mjs");
     for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled",
-        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled", "exportDmEnabled"]) {
+        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled", "exportDmEnabled", "saveProfileEnabled"]) {
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
