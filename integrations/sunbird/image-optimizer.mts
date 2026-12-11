@@ -8,6 +8,7 @@ import { base64urlnopad } from "@scure/base";
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 
 interface Job { id?: string; code: string; cancelled: boolean; }
+type DownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 interface Receipt {
     id: string;
     width: number;
@@ -49,6 +50,7 @@ interface Host {
     };
     ui?: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(options: { filename: string; data: Uint8Array; }): Promise<DownloadResult>;
     };
     sleep?(milliseconds: number): Promise<void>;
     fetch?(url: string, init: {
@@ -68,6 +70,7 @@ const jobId = /^[a-f0-9]{32}$/;
 const pairingCode = /^mci1\.[A-Za-z0-9_-]{43}$/;
 const accountId = /^\d{17,20}$/;
 const imageFormats = ["image/webp", "image/jpeg", "image/png"] as const;
+const maxNativeSaveBytes = 8 * 1024 * 1024;
 const pollDelay = 250;
 const maxPolls = 120;
 const waitExpired = "La préparation locale a dépassé le délai imparti.";
@@ -81,12 +84,12 @@ const responseErrors: Record<number, string> = {
     507: "Le compagnon n’a pas pu enregistrer la copie."
 };
 
-function responseObject(response: Response, expected: number): Record<string, unknown> {
+function responseObject(response: Response, expected: number, maxLength = 1024): Record<string, unknown> {
     if (!response.ok || response.status !== expected) {
         throw new Error(responseErrors[response.status] ?? "Le compagnon ImageOptimizer a rencontré une erreur.");
     }
     const body = response.text();
-    if (typeof body !== "string" || body.length > 1024) throw new Error("Réponse locale invalide.");
+    if (typeof body !== "string" || body.length > maxLength) throw new Error("Réponse locale invalide.");
     const value: unknown = JSON.parse(body);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Réponse locale invalide.");
     return value as Record<string, unknown>;
@@ -216,14 +219,39 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
                 const change = receipt.bytes < image.data.length
                     ? "Réduction de " + ((1 - receipt.bytes / image.data.length) * 100).toFixed(1) + " %."
                     : "La copie est aussi lourde ou plus lourde que l’original.";
+                const download = receipt.bytes <= maxNativeSaveBytes && typeof ui.offerFileDownload === "function"
+                    ? ui.offerFileDownload.bind(ui) : undefined;
                 const choice = await ui.showSheet({
                     title: "ImageOptimizer",
                     text: name + "\n"
                         + receipt.originalWidth + " × " + receipt.originalHeight + " → " + receipt.width + " × " + receipt.height + " px\n"
                         + filesize(image.data.length) + " → " + filesize(receipt.bytes) + "\n" + change,
-                    options: ["Enregistrer une copie", "Annuler"]
+                    options: download ? ["Choisir un fichier de destination", "Enregistrer dans le dossier du compagnon", "Annuler"]
+                        : ["Enregistrer une copie", "Annuler"]
                 });
-                if (choice !== 0 || !canShow()) return;
+                if (!canShow()) return;
+                if (download && choice === 0) {
+                    const { data } = responseObject(await request("GET", code, receipt.id + "/data"), 200, Math.ceil(4 * receipt.bytes / 3) + 32);
+                    if (!canShow()) return;
+                    if (typeof data !== "string" || data.length !== Math.ceil(4 * receipt.bytes / 3)) throw new Error("Réponse locale invalide.");
+                    let copy;
+                    try {
+                        copy = base64urlnopad.decode(data);
+                        const checked = inspectBytes(copy);
+                        if (copy.length !== receipt.bytes || checked.width !== receipt.width || checked.height !== receipt.height
+                            || checked.mime !== receipt.mime) throw new Error();
+                    } catch { throw new Error("Réponse locale invalide."); }
+                    let result: DownloadResult;
+                    try { result = await download({ filename: name, data: copy }); }
+                    catch { result = "failed"; }
+                    if (!canShow() || result === "cancelled") return;
+                    if (result === "saved") context.reply("Copie optimisée enregistrée.");
+                    else if (result === "exists") context.reply("Ce fichier de destination existe déjà. Choisis un nouveau nom.");
+                    else if (result === "invalid-location") context.reply("Choisis un dossier local pour enregistrer la copie.");
+                    else context.reply("Impossible d’enregistrer avec le sélecteur Sunbird. Relance la commande et choisis le dossier du compagnon.");
+                    return;
+                }
+                if (choice !== (download ? 1 : 0)) return;
                 const saved = responseObject(await request("PUT", code, receipt.id), 200);
                 if (!canShow()) return;
                 if (typeof saved.filename !== "string" || saved.filename.length > 120 || /[\\/:*?"<>|\u0000-\u001f]/.test(saved.filename)

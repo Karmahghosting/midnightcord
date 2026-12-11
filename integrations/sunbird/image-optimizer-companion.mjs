@@ -18,9 +18,10 @@ import imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts
 const { inspectBytes, MAX_INPUT_BYTES, MAX_OUTPUT_EDGE, outputName } = imagePolicy;
 const loopback = "127.0.0.1";
 const route = "/v1/image";
-const jobRoute = /^\/v1\/image\/([a-f0-9]{32})$/;
+const jobRoute = /^\/v1\/image\/([a-f0-9]{32})(\/data)?$/;
 const maxBody = Math.ceil(4 * MAX_INPUT_BYTES / 3) + 2_048;
 const jobLifetime = 90_000;
+const maxNativeSaveBytes = 8 * 1024 * 1024;
 const formats = new Set(["image/webp", "image/jpeg", "image/png"]);
 const defaultExecutables = [
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -208,10 +209,18 @@ export async function startImageOptimizerCompanion(runtime, folder, { port = 439
         const supplied = typeof value === "string" && value.length === authorization.length ? Buffer.from(value) : undefined;
         if (!supplied || supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) return send(response, 401);
         if (request.method === "POST" && request.url === route) return prepare(request, response);
-        const id = jobRoute.exec(request.url)?.[1];
-        if (!id) return send(response, 404);
+        const match = jobRoute.exec(request.url);
+        if (!match) return send(response, 404);
+        const [, id, data] = match;
         const job = active;
         if (id !== job?.id) return send(response, 410);
+        if (data) {
+            if (request.method !== "GET") return send(response, 405);
+            if (job.error) return send(response, job.error);
+            if (!job.copy) return send(response, 425);
+            if (job.copy.image.length > maxNativeSaveBytes) return send(response, 413);
+            return send(response, 200, { data: job.copy.image.toString("base64url") });
+        }
         if (request.method === "DELETE") {
             expire(job);
             return send(response, 204);

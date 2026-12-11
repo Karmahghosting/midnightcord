@@ -82,7 +82,7 @@ Active **ImageOptimizer** dans les réglages Midnightcord et démarre le compagn
 
     node --import tsx integrations/sunbird/image-optimizer-companion.mjs "<dossier-de-sortie>"
 
-Choisis un fichier local avec **/midnightcord-optimiser-image** et saisis le code temporaire. Tu peux régler la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
+Choisis un fichier local avec **/midnightcord-optimiser-image** et saisis le code temporaire. Tu peux régler la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Sous Windows, le SDK Sunbird candidat permet de choisir la destination dans un dialogue natif pour les copies allant jusqu’à 8 Mio. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
 
 Le fichier doit être statique et respecter les limites de 20 Mio et 16 mégapixels. La taille de sortie est limitée à 4 096 px sur le côté le plus long.
 
@@ -98,7 +98,11 @@ Pour compiler en plus tous les composants Rust dans *dist/sunbird*, rends Cargo 
     rustup target add wasm32-unknown-unknown
     corepack pnpm buildSunbird --wasm
 
-La commande valide les composants WASM avant de les copier dans *dist/sunbird*. **VoiceChatDoubleClick** utilise une version de Sunbird qui expose le contrôle des demandes de connexion vocale. [Compatibilité du composant](./voice-chat-double-click/README.md)
+La commande valide les composants WASM avant de les copier dans *dist/sunbird*. Pour exécuter les tests de logique Rust sur ta machine, utilise la commande suivante.
+
+    cargo test --manifest-path integrations/sunbird/Cargo.toml --locked --workspace
+
+**VoiceChatDoubleClick** utilise une version de Sunbird qui expose le contrôle des demandes de connexion vocale. [Compatibilité du composant](./voice-chat-double-click/README.md)
 
 Le fichier produit est *dist/sunbird/Midnightcord.js*. Il s’importe comme fichier de plugin dans une installation Sunbird compatible et s’active dans ses réglages. La compilation et les tests automatisés fonctionnent sans ouvrir Discord. Les manifestes Sunbird stable et préversion listent Phoenix Windows 2.0.100825. Un essai sur Stable 2.0.101321 sous Windows signale des pannes du composeur, des réglages et des menus GIF. La validation des correctifs sur ce build reste nécessaire. [Manifeste stable](https://assets.sunbird.tools/discord.json) · [Manifeste préversion](https://assets.sunbird.tools/prerelease/discord.json) · [Rapport Windows](https://github.com/sunbird-tools/sunbird/issues/606)
 

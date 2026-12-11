@@ -16,7 +16,7 @@ import { registerImageOptimizer } from "../image-optimizer.mts";
 const source = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=", "base64");
 const user = "123456789012345678";
 
-async function setup(t, choose, waitForResize) {
+async function setup(t, choose, waitForResize, offerFileDownload) {
     const directory = await mkdtemp(join(tmpdir(), "midnightcord-image-test-"));
     t.after(async () => {
         for (const filename of await readdir(directory)) await unlink(join(directory, filename));
@@ -68,6 +68,7 @@ async function setup(t, choose, waitForResize) {
         onAccountSwitch(handler) { accountSwitch = handler; },
         onUnload(handler) { unload = handler; },
         ui: {
+            offerFileDownload,
             async showSheet(sheet) {
                 dialog.push(sheet);
                 return choose?.({ accountSwitch, unload, toggle, state }) ?? 0;
@@ -157,4 +158,29 @@ test("the companion acknowledges a slow job promptly and only exports a finished
         assert.equal((await view.call("PUT", job)).status, 200);
         assert.deepEqual(await readFile(join(view.directory, "image-optimisee.png")), source);
     } finally { release(); }
+});
+
+test("uses a candidate host's native save dialog for the validated local bytes", async t => {
+    const native = [];
+    const view = await setup(t, undefined, undefined, async options => {
+        native.push(options);
+        return "saved";
+    });
+    const output = await view.run();
+    assert.match(output.at(-1), /Copie optimisée enregistrée/);
+    assert.deepEqual(view.methods, ["POST", "GET", "GET", "DELETE"]);
+    assert.equal(view.dialog[0].options[0], "Choisir un fichier de destination");
+    assert.deepEqual(native, [{ filename: "image-optimisee.png", data: new Uint8Array(source) }]);
+    assert.deepEqual(await readdir(view.directory), []);
+});
+
+test("cancelled native saves never fall through to the companion directory", async t => {
+    const view = await setup(t, undefined, undefined, async () => "cancelled");
+    assert.deepEqual(await view.run(), ["Préparation locale de l’image…"]);
+    assert.deepEqual(view.methods, ["POST", "GET", "GET", "DELETE"]);
+    assert.deepEqual(await readdir(view.directory), []);
+    const alternate = await setup(t, () => 1, undefined, async () => assert.fail("This choice belongs to the companion"));
+    await alternate.run();
+    assert.deepEqual(alternate.methods, ["POST", "GET", "PUT", "DELETE"]);
+    assert.deepEqual(await readdir(alternate.directory), ["image-optimisee.png"]);
 });
