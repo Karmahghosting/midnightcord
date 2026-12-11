@@ -11,11 +11,11 @@ const account = "123456789012345678";
 const otherAccount = "223456789012345678";
 const privateFixture = "fixture-sensitive-content";
 
-function fixture({ writableSwitches = [], writableTimestamp = false, failingKey, quickCss, installedThemes, activeTheme } = {}) {
+function fixture({ writableSwitches = [], writableTimestamp = false, writableThreshold = false, failingKey, quickCss, installedThemes, activeTheme } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
         messageRemindersEnabled: false, viewIconsFormat: "webp", googleThatEngine: "Google", ingtoninatorMode: "active",
-        customTimestampsCozyFormat: "[calendar]"
+        customTimestampsCozyFormat: "[calendar]", messageLatencyThreshold: 2
     };
     const titles = {
         unitConverterEnabled: "Activer la conversion",
@@ -25,7 +25,8 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey,
         viewIconsFormat: "Format d’image",
         googleThatEngine: "Moteur de recherche",
         ingtoninatorMode: "Mode Ingtoninator",
-        customTimestampsCozyFormat: "Format d’horodatage"
+        customTimestampsCozyFormat: "Format d’horodatage",
+        messageLatencyThreshold: "Seuil du délai des messages"
     };
     const settings = {};
     const callbacks = [];
@@ -38,7 +39,8 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey,
     const definitions = {};
     for (const [key, title] of Object.entries(titles)) {
         definitions[key] = { title, onChange: value => callbacks.push({ key, value, values: { ...values } }) };
-        const writable = key === "customTimestampsCozyFormat" ? writableTimestamp
+        const writable = key === "messageLatencyThreshold" ? writableThreshold
+            : key === "customTimestampsCozyFormat" ? writableTimestamp
             : typeof values[key] === "string" || writableSwitches.includes(key);
         Object.defineProperty(settings, key, {
             enumerable: true,
@@ -104,6 +106,26 @@ test("the local attachment command requires an account and restores only present
     assert.equal(f.values.unitConverterEnabled, true);
     assert.equal(f.values.secretGuardEnabled, false);
     assert.deepEqual(f.callbacks.map(({ key, value }) => ({ key, value })), [{ key: "unitConverterUnits", value: "metric" }]);
+});
+
+test("restores a numeric latency threshold only when the host exposes its setter", async () => {
+    const data = '{"plugins":{"MessageLatency":{"latency":0.75}}}';
+    const stock = fixture();
+    await stock.run(data);
+    assert.equal(stock.values.messageLatencyThreshold, 2);
+    assert.equal(stock.sheets.length, 0);
+    assert.match(stock.replies.at(-1), /Seuil du délai des messages/);
+
+    const compatible = fixture({ writableThreshold: true });
+    const importSettings = compatible.run(data);
+    assert.equal(compatible.values.messageLatencyThreshold, 2);
+    assert.match(compatible.sheets[0].text, /2 → 0\.75/);
+    compatible.sheets[0].resolve(0);
+    await importSettings;
+    assert.equal(compatible.values.messageLatencyThreshold, 0.75);
+    assert.deepEqual(compatible.callbacks.map(({ key, value }) => ({ key, value })), [
+        { key: "messageLatencyThreshold", value: 0.75 }
+    ]);
 });
 
 test("cancelled, previous-account and concurrently changed previews commit nothing", async () => {
