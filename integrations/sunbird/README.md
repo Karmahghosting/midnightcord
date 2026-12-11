@@ -127,6 +127,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-CustomFolderIcons.wasm* person
 
 Le composant optionnel *dist/sunbird/Midnightcord-CallTimer.wasm* affiche la durée de ton appel dans le panneau Sunbird. Il propose les formats chronomètre et texte, avec les secondes en option. Le suivi commence quand le module reçoit la connexion de ton compte Discord.
 
+Le composant optionnel *dist/sunbird/Midnightcord-VoiceChannelSearch.wasm* ouvre le sélecteur natif des salons vocaux et des conférences du serveur actif avec **/midnightcord-vocaux**. La validation affiche l’identifiant sélectionné dans une réponse locale. [Compilation et utilisation](./voice-channel-search/README.md)
+
 Le composant optionnel *dist/sunbird/Midnightcord-UserVoiceShow.wasm* affiche le micro coupé, le son coupé ou la présence en vocal pour les participants de l’appel du compte actif. Comme dans Classic, tu peux choisir séparément la liste des membres et les en-têtes de messages. [Compilation et comportement](./user-voice-show/README.md)
 
 Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. Il affiche les informations disponibles dans le cache du compte actif, dont la date de création, l’identifiant du propriétaire et le niveau de vérification. Il utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
