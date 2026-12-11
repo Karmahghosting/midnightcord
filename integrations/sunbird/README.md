@@ -107,6 +107,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-MemberCount.js* affiche les nomb
 
 Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.
 
+Le composant optionnel *dist/sunbird/Midnightcord-QuietHoursSounds.wasm* coupe les sons et les sonneries de Discord sur la plage horaire choisie. Le volume habituel revient à la fin de la plage. [Compilation et réglages](./quiet-hours/README.md)
+
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
 
 Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
