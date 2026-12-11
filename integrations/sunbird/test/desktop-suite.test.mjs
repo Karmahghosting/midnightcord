@@ -214,6 +214,20 @@ test("the built desktop bundle passes the optional bounded attachment reader to 
     assert.deepEqual(f.clipboard, [file]);
 });
 
+test("the desktop bundle imports the ZIP action setting without fetching any attachments", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        async fetchBytes() { assert.fail("Importing the setting must not fetch attachments"); }
+    });
+    assert.equal(f.values.downloadAllAttachmentsEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: { DownloadAllAttachments: { enabled: true } } })) } },
+        reply() {}
+    });
+    assert.equal(f.values.downloadAllAttachmentsEnabled, true);
+    assert.ok(f.messageActions.some(action => action.label === "Enregistrer les pièces jointes en ZIP"));
+});
+
 test("the built desktop bundle registers and releases the optional Spotify voice setting", async () => {
     let acquired = 0, released = 0;
     const spotify = { keepPlayingInVoice() {

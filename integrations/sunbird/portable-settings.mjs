@@ -32,6 +32,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     CopyFileContents: "copyFileContentsEnabled",
+    DownloadAllAttachments: "downloadAllAttachmentsEnabled",
     CopyUserMention: "copyUserMentionEnabled",
     CopyUserURLs: "copyUserUrlsEnabled",
     ShowID: "showIdEnabled",

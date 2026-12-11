@@ -4,6 +4,7 @@
  */
 
 import { registerChannelBadges } from "./channel-badges.mts";
+import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { startMidnightcord } from "./index.mjs";
@@ -27,6 +28,7 @@ function registerDesktopTools(pluginHost) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     return [
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],

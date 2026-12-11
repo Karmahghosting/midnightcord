@@ -130,6 +130,8 @@ Avec **--wasm** et le SDK candidat, Backpack peut inclure le volume des notifica
 
 **SaveVideos** enregistre une vidéo MP4 ou WebM jointe au message sélectionné, jusqu’à 8 Mio. Le menu du message ouvre le choix de la pièce jointe, puis le sélecteur d’enregistrement de Sunbird.
 
+**DownloadAllAttachments** enregistre les pièces jointes visibles d’un message en une archive ZIP via le sélecteur Sunbird. L’archive peut contenir jusqu’à 25 pièces jointes et occuper 8 Mio au total. Le module attend d’avoir reçu tous les fichiers avant de proposer l’enregistrement.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.
