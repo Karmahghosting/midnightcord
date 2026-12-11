@@ -186,6 +186,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-VoiceChannelSearch.wasm* ouvre
 
 Le composant optionnel *dist/sunbird/Midnightcord-VoiceChannelLog.wasm* ouvre un journal local des changements observés pendant ton appel. Il conserve jusqu’à 48 événements en mémoire et utilise le panneau natif au-dessus de la zone du compte. [Compilation et comportement](./voice-channel-log/README.md)
 
+Le composant optionnel *dist/sunbird/Midnightcord-VoiceStats.wasm* affiche le temps passé en vocal avec chaque personne dans l’onglet natif **Temps vocal**. Les durées observées sont enregistrées localement par compte. [Compilation et comportement](./voice-stats/README.md)
+
 Le composant optionnel *dist/sunbird/Midnightcord-UserVoiceShow.wasm* affiche le micro coupé, le son coupé ou la présence en vocal pour les participants de l’appel du compte actif. Comme dans Classic, tu peux choisir séparément la liste des membres et les en-têtes de messages. [Compilation et comportement](./user-voice-show/README.md)
 
 Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. Il affiche les informations disponibles dans le cache du compte actif, dont la date de création, l’identifiant du propriétaire et le niveau de vérification. Il utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.

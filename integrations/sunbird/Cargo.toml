@@ -18,6 +18,7 @@ members = [
     "voice-channel-log",
     "voice-channel-search",
     "voice-chat-double-click",
+    "voice-stats",
 ]
 
 [profile.release]
