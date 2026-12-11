@@ -1,0 +1,72 @@
+/*
+ * Midnightcord port of the MessageLatency plugin.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { registerMessageLatency } from "../message-latency.mts";
+
+const sent = 375_000_000_000;
+const legacyAndroidOffset = 1_471_228_928;
+const snowflake = time => (BigInt(time) << 22n).toString();
+
+function fixture() {
+    let accessory;
+    const settings = {};
+    registerMessageLatency({
+        settings: {
+            define(schema) {
+                for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
+                return settings;
+            }
+        },
+        ui: {
+            addMessageAccessory(options) {
+                accessory = options;
+                return { update() { } };
+            }
+        }
+    }, { enabled: true });
+
+    return {
+        settings,
+        label(delta) {
+            const message = {
+                id: snowflake(sent + delta), nonce: snowflake(sent),
+                author: { id: "123456789012345678" }
+            };
+            return accessory.render({ message });
+        }
+    };
+}
+
+test("rounds the signed delay before checking the Classic threshold", () => {
+    const { settings, label } = fixture();
+    assert.match(label(1_500), /2 s$/);
+    assert.equal(label(-1_500), undefined);
+    assert.match(label(-2_500), /^Horloge.*2 s$/);
+
+    settings.messageLatencyShowMillis = true;
+    assert.equal(label(1_500), undefined);
+    assert.match(label(-2_500), /^Horloge.*2\.5 s$/);
+
+    settings.messageLatencyThreshold = 0;
+    assert.match(label(0), /0 s$/);
+});
+
+test("corrects the historical Android offset independently of the indicator switch", () => {
+    const { settings, label } = fixture();
+    assert.equal(label(-legacyAndroidOffset), "Ancien client Android probable");
+    assert.match(label(-legacyAndroidOffset + 2_800), /2 s · ancien client Android probable$/);
+
+    settings.messageLatencyShowMillis = true;
+    assert.match(label(-legacyAndroidOffset + 2_800), /2\.8 s · ancien client Android probable$/);
+    assert.match(label(-legacyAndroidOffset + 86_400_000), /· ancien client Android probable$/);
+    assert.doesNotMatch(label(-legacyAndroidOffset + 86_400_001), /ancien client Android/);
+
+    settings.messageLatencyDetectLegacy = false;
+    assert.equal(label(-legacyAndroidOffset), undefined);
+    assert.match(label(-legacyAndroidOffset + 2_800), /2\.8 s$/);
+});

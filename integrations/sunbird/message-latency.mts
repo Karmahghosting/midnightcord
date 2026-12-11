@@ -35,7 +35,7 @@ function timeFromSnowflake(value: unknown) {
 }
 
 function formatDelay(milliseconds: number, precision: boolean) {
-    const seconds = precision ? milliseconds / 1000 : Math.round(milliseconds / 1000);
+    const seconds = precision ? milliseconds / 1000 : Math.floor(milliseconds / 1000);
     if (seconds < 60) return seconds + " s";
     const minutes = Math.floor(seconds / 60);
     const rest = Math.round((seconds % 60) * 1000) / 1000;
@@ -68,15 +68,18 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
             const sent = timeFromSnowflake(message.nonce);
             const received = timeFromSnowflake(message.id);
             if (sent === undefined || received === undefined) return;
+            const showMillis = settings.messageLatencyShowMillis === true;
             const delay = received - sent;
-            const legacy = settings.messageLatencyDetectLegacy && Math.abs(delay + legacyAndroidOffset) < oneDay;
-            const corrected = legacy ? delay + legacyAndroidOffset : delay;
-            const displayDelay = settings.messageLatencyShowMillis ? Math.abs(corrected) : Math.round(Math.abs(corrected) / 1000) * 1000;
+            const rounded = showMillis ? delay : Math.round(delay / 1000) * 1000;
+            const applyLegacyOffset = -rounded >= legacyAndroidOffset - oneDay;
+            const legacy = applyLegacyOffset && settings.messageLatencyDetectLegacy === true;
+            const corrected = applyLegacyOffset ? rounded + legacyAndroidOffset : rounded;
+            const displayDelay = Math.abs(corrected);
             const inputThreshold = settings.messageLatencyThreshold;
             const threshold = typeof inputThreshold === "number" && Number.isFinite(inputThreshold) && inputThreshold >= 0 ? inputThreshold : 2;
-            if (displayDelay < threshold * 1000 || !displayDelay) return legacy ? "Ancien client Android probable" : undefined;
+            if (displayDelay < threshold * 1000) return legacy ? "Ancien client Android probable" : undefined;
 
-            const formatted = formatDelay(displayDelay, settings.messageLatencyShowMillis === true);
+            const formatted = formatDelay(displayDelay, showMillis);
             return (corrected < 0 ? "Horloge en avance de " : "Délai d’envoi estimé de ")
                 + formatted + (legacy ? " · ancien client Android probable" : "");
         }
