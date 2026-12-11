@@ -56,7 +56,7 @@ const knownFeatures = [
     "DeArrow", "Téléchargement des vocaux", "Afficher les spoilers", "Libellé Webhook", "Bibliothèque de thèmes",
     "Activité Spotify en cas d’inactivité", "Images originales", "Favoris chiffrés",
     "ChannelBadges", "FindReply", "MemberCount", "MessageNotifier", "Aperçu des conversations", "Permissions",
-    "EncryptedMessage", "Exporter les GIF favoris", "Exporter le DM en cache", "Sauvegarder mon profil"
+    "EncryptedMessage", "Exporter les GIF favoris", "Exporter le DM en cache", "Sauvegarder mon profil", "Enregistrer une vidéo jointe"
 ];
 
 function nativeSupport(probe: SupportProbe | undefined) {

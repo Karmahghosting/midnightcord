@@ -125,6 +125,8 @@ Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, com
 
 **SaveProfile** exporte les champs disponibles dans le cache du profil actif avec `/midnightcord-sauvegarder-profil`. Le JSON local contient le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. La réapplication d’un profil dépend des capacités natives de Sunbird.
 
+**SaveVideos** enregistre une vidéo MP4 ou WebM jointe au message sélectionné, jusqu’à 8 Mio. Le menu du message ouvre le choix de la pièce jointe, puis le sélecteur d’enregistrement de Sunbird.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.

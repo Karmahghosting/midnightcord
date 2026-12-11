@@ -88,6 +88,7 @@ async function startFixture(entry, { native = false, fetchBytes } = {}) {
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
             toast() {},
+            choose() { assert.fail("This fixture must not open a file choice"); },
             copy(value) { clipboard.push(value); if (value.startsWith("{")) copies.push(JSON.parse(value)); },
             async showSheet(options) { sheets.push(options); return 0; }
         }
@@ -151,7 +152,7 @@ test("the desktop bundle restores and exports the optional modules through one C
 test("the original bundle keeps the cache-dependent settings outside its registry", async () => {
     const f = await startFixture("entry.mjs");
     for (const key of ["permissionsViewerEnabled", "previewMessageEnabled", "channelBadgesEnabled", "memberCountEnabled",
-        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled", "exportDmEnabled", "saveProfileEnabled"]) {
+        "messageNotifierEnabled", "findReplyEnabled", "saveFavoriteGifsEnabled", "exportDmEnabled", "saveProfileEnabled", "saveVideosEnabled"]) {
         assert.equal(Object.hasOwn(f.descriptor, key), false);
     }
     assert.deepEqual(f.queryCalls, []);
@@ -189,6 +190,7 @@ test("the built desktop bundle passes the optional bounded attachment reader to 
         requests.push({ address, maxBytes });
         return { status: 200, body };
     } });
+    assert.equal(f.values.saveVideosEnabled, false);
     const menu = f.messageActions.find(action => action.label === "Copier le texte d’une pièce jointe");
     const context = { currentUserId: account, channelId, messageId, message: {
         id: messageId, channel_id: channelId,
