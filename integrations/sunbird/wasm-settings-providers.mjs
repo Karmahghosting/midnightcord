@@ -3,7 +3,7 @@
 export const wasmSettingsSuite = "org.midnightcord.display";
 
 /** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number }} SettingKind */
-/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind }} Setting */
+/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; writable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
@@ -11,19 +11,22 @@ function switchSetting(option, key, title) {
     return { option, key, title, default: true, kind: { type: "switch" } };
 }
 
+/** @type {Provider} */
+export const notificationVolumeProvider = {
+    id: "Midnightcord-NotificationVolume",
+    package: "midnightcord-notification-volume",
+    plugin: "NotificationVolume",
+    title: "Volume des notifications",
+    consentLabel: "le volume",
+    fields: [{
+        option: "notificationVolume", key: "sunbirdNotificationVolume", title: "Volume des notifications",
+        default: 100, kind: { type: "number", min: 0, max: 100 }, writable: true
+    }]
+};
+
 /** @type {Provider[]} */
 export const wasmSettingsProviders = [
-    {
-        id: "Midnightcord-NotificationVolume",
-        package: "midnightcord-notification-volume",
-        plugin: "NotificationVolume",
-        title: "Volume des notifications",
-        consentLabel: "le volume",
-        fields: [{
-            option: "notificationVolume", key: "sunbirdNotificationVolume", title: "Volume des notifications",
-            default: 100, kind: { type: "number", min: 0, max: 100 }
-        }]
-    },
+    notificationVolumeProvider,
     {
         id: "Midnightcord-VoiceChannelLog",
         package: "midnightcord-voice-channel-log",

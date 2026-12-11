@@ -102,3 +102,56 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(read("sunbirdVoiceShowMembers"), undefined);
     assert.equal(voice.closed, 1);
 });
+
+
+test("a volume import compares the own approved snapshot and revokes an outstanding write on account switch", async () => {
+    const id = "Midnightcord-NotificationVolume";
+    let foreground = "123456789012345678";
+    let value = 42;
+    let onSwitch;
+    const writes = [];
+    const module = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(peer) {
+                assert.equal(peer, id);
+                return { approved: Promise.resolve(true), read: () => ({ notificationVolume: value }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                const operation = { args, closes: 0, pending: Promise.withResolvers() };
+                writes.push(operation);
+                return {
+                    result: operation.pending.promise,
+                    close() { operation.closes++; operation.pending.resolve("denied"); }
+                };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: foreground }) },
+        onAccountSwitch(handler) { onSwitch = handler; },
+        onUnload() {}
+    });
+    assert.equal(module.prepareVolumeRestore(0), undefined, "host capability alone cannot access the volume");
+    module.buttons.find(button => button.label === "Inclure le volume dans mes sauvegardes").onPress();
+    await setImmediate();
+    assert.equal(module.prepareVolumeRestore(42), undefined);
+    assert.equal(module.prepareVolumeRestore("20"), undefined);
+    assert.equal(module.prepareVolumeRestore(101), undefined);
+    assert.equal(module.prepareVolumeRestore(Number.NaN), undefined);
+
+    const stale = module.prepareVolumeRestore(0);
+    value = 55;
+    assert.equal(stale.isUnchanged(), false);
+    assert.equal(stale.begin(), null);
+    assert.deepEqual(writes, []);
+
+    const plan = module.prepareVolumeRestore(0);
+    const operation = plan.begin();
+    assert.deepEqual(writes[0].args, [id, "notificationVolume", 55, 0]);
+    assert.equal(plan.begin(), null);
+    foreground = "223456789012345678";
+    onSwitch();
+    assert.equal(await operation.result, "denied");
+    operation.close();
+    assert.equal(writes[0].closes, 1);
+    assert.equal(plan.isUnchanged(), false);
+    assert.equal(module.prepareVolumeRestore(0), undefined);
+});

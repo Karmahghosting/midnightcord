@@ -184,3 +184,78 @@ test("returns only the unauthorised Cloud error to the session owner", async () 
     await f.run();
     assert.deepEqual(f.toasts, ["Impossible de recevoir cette sauvegarde Cloud."]);
 });
+
+
+test("restores only the reviewed WASM volume and waits for the separate native decision", async () => {
+    const f = fixture({ answers: [1, 0] });
+    const data = JSON.stringify({ settings: { plugins: {
+        NotificationVolume: { notificationVolume: 0 }, UnitConverter: { myUnits: "metric" }
+    } } });
+    f.options.cloud.getSettings = async expected => {
+        f.calls.push(["settings", expected]);
+        return { entry: expected, data: "", ciphertext: Buffer.from(data) };
+    };
+    f.options.prepareVolumeRestore = value => {
+        assert.equal(value, 0);
+        return {
+            preview: "Volume des notifications · 42 % → 0 %",
+            isUnchanged: () => true,
+            begin() {
+                f.calls.push("open native consent");
+                return {
+                    result: Promise.resolve("applied"),
+                    close() { f.calls.push("close native consent"); }
+                };
+            }
+        };
+    };
+    f.options.setVolumeCleanup = close => f.calls.push(close ? "bind native consent" : "unbind native consent");
+    await f.run();
+    assert.deepEqual(f.sheets[0].options, ["Réglages", "Volume des notifications", "Annuler"]);
+    assert.equal(f.sheets[1].title, "Volume des notifications Cloud · v4");
+    assert.match(f.sheets[1].text, /42 % → 0 %/u);
+    assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt", "manifest",
+        "open native consent", "bind native consent", "close native consent", "unbind native consent"]);
+    assert.deepEqual(f.toasts, ["Le réglage du volume des notifications a été enregistré."]);
+});
+
+test("a stale Cloud review cannot open write consent, and stopping dismisses a pending volume operation", async () => {
+    const stale = fixture({ revisions: [[settings], [entry("settings", 5)]], answers: [1, 0] });
+    stale.options.prepareVolumeRestore = () => ({
+        preview: "Volume",
+        isUnchanged: () => true,
+        begin() { assert.fail("stale revision must not open the native dialog"); }
+    });
+    await stale.run();
+    assert.match(stale.toasts[0], /sauvegarde Cloud a changé/u);
+
+    const switched = fixture({ answers: [1] });
+    switched.options.prepareVolumeRestore = () => { assert.fail("another account must not read the backup"); };
+    switched.options.isVolumeActive = () => false;
+    await switched.run();
+    assert.deepEqual(switched.calls, ["manifest"]);
+    assert.deepEqual(switched.toasts, []);
+
+    const waiting = fixture({ answers: [1, 0] });
+    const opened = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    let closed = false;
+    waiting.options.prepareVolumeRestore = () => ({
+        preview: "Volume",
+        isUnchanged: () => true,
+        begin() {
+            return {
+                result: result.promise,
+                close() { closed = true; result.resolve("denied"); }
+            };
+        }
+    });
+    waiting.options.setVolumeCleanup = close => { if (close) opened.resolve(close); };
+    const download = waiting.run();
+    const close = await opened.promise;
+    waiting.disable();
+    close();
+    await download;
+    assert.equal(closed, true);
+    assert.deepEqual(waiting.toasts, []);
+});

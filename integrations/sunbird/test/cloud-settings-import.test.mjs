@@ -11,7 +11,10 @@ const account = "123456789012345678";
 const otherAccount = "223456789012345678";
 const privateFixture = "fixture-sensitive-content";
 
-function fixture({ writableSwitches = [], writableTimestamp = false, writableThreshold = false, failingKey, quickCss, installedThemes, activeTheme } = {}) {
+function fixture({
+    writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
+    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareVolumeRestore
+} = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
         messageRemindersEnabled: false, viewIconsFormat: "webp", googleThatEngine: "Google", ingtoninatorMode: "active",
@@ -36,11 +39,18 @@ function fixture({ writableSwitches = [], writableTimestamp = false, writableThr
     const theme = { css: quickCss, writes: [], localThemes: installedThemes, activeTheme, activations: [] };
     let activeCommand;
     let switchAccount;
+    let unload;
+    let foreground = foregroundAccount;
     const definitions = {};
+    if (writableWasmVolume) {
+        values.sunbirdNotificationVolume = 45;
+        titles.sunbirdNotificationVolume = "Volume des notifications";
+    }
     for (const [key, title] of Object.entries(titles)) {
         definitions[key] = { title, onChange: value => callbacks.push({ key, value, values: { ...values } }) };
         const writable = key === "messageLatencyThreshold" ? writableThreshold
             : key === "customTimestampsCozyFormat" ? writableTimestamp
+            : key === "sunbirdNotificationVolume" ? writableWasmVolume
             : typeof values[key] === "string" || writableSwitches.includes(key);
         Object.defineProperty(settings, key, {
             enumerable: true,
@@ -56,7 +66,7 @@ function fixture({ writableSwitches = [], writableTimestamp = false, writableThr
     const module = registerCloudSettingsImport({
         commands: { register(command) { activeCommand = command; } },
         onAccountSwitch(handler) { switchAccount = handler; },
-        onUnload() {},
+        onUnload(handler) { unload = handler; },
         themes: quickCss === undefined && !installedThemes ? undefined : {
             supported: () => true,
             ...(quickCss !== undefined && {
@@ -73,14 +83,22 @@ function fixture({ writableSwitches = [], writableTimestamp = false, writableThr
                 apply(id) { theme.activations.push(id); theme.activeTheme = id; }
             })
         },
-        ui: { copy(text) { copied.push(JSON.parse(text)); }, showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve })) }
-    }, definitions, settings);
+        ui: {
+            ...(foregroundAccount !== undefined && { currentPlace: () => ({ currentUserId: foreground }) }),
+            copy(text) { copied.push(JSON.parse(text)); },
+            showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve }))
+        }
+    }, definitions, settings, undefined, undefined, undefined, prepareVolumeRestore);
     const run = (text, userId = account) => activeCommand.execute("", {
         currentUserId: userId,
         options: { fichier: { filename: "midnightcord-sunbird.json", contentType: "application/json", data: Buffer.from(text) } },
         reply(message) { replies.push(message); return "fixture-reply"; }
     });
-    return { command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, copied, theme, exportSettings: module.buttons[0].onPress };
+    return {
+        command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, unload, copied, theme,
+        setForeground(userId) { foreground = userId; },
+        exportSettings: module.buttons[0].onPress
+    };
 }
 
 test("the local attachment command requires an account and restores only present writable settings after confirmation", async () => {
@@ -126,6 +144,105 @@ test("restores a numeric latency threshold only when the host exposes its setter
     assert.deepEqual(compatible.callbacks.map(({ key, value }) => ({ key, value })), [
         { key: "messageLatencyThreshold", value: 0.75 }
     ]);
+});
+
+const volumeBackup = '{"plugins":{"NotificationVolume":{"notificationVolume":0}}}';
+
+function volumeRestoreFixture() {
+    const calls = [];
+    let finish;
+    let unchanged = true;
+    return {
+        calls,
+        finish(status) { finish(status); },
+        changeLocal() { unchanged = false; },
+        prepare(value) {
+            calls.push(["preview", value]);
+            return {
+                preview: `Volume des notifications · 45 % → ${value} %`,
+                isUnchanged: () => unchanged,
+                begin() {
+                    calls.push("request native approval");
+                    return {
+                        result: new Promise(resolve => { finish = resolve; }),
+                        close() { calls.push("close"); }
+                    };
+                }
+            };
+        }
+    };
+}
+
+test("volume zero uses its own consent only and leaves other local restore actions untouched", async () => {
+    const volume = volumeRestoreFixture();
+    const f = fixture({ foregroundAccount: account, writableWasmVolume: true, quickCss: ".old {}", prepareVolumeRestore: volume.prepare });
+    const data = JSON.stringify({
+        settings: { plugins: { NotificationVolume: { notificationVolume: 0 }, UnitConverter: { myUnits: "metric" } } },
+        quickCss: ".new {}"
+    });
+    const running = f.run(data);
+    assert.deepEqual(volume.calls, [["preview", 0]]);
+    assert.match(f.sheets[0].text, /Volume des notifications · 45 % → 0 %/u);
+    assert.deepEqual(f.sheets[0].options, [
+        "Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Restaurer le volume des notifications", "Annuler"
+    ]);
+    f.sheets[0].resolve(3);
+    await Promise.resolve();
+    assert.deepEqual(volume.calls, [["preview", 0], "request native approval"]);
+    assert.deepEqual(f.replies, []);
+    volume.finish("applied");
+    await running;
+    assert.deepEqual(f.replies, ["Le réglage du volume des notifications a été enregistré."]);
+    assert.deepEqual(volume.calls, [["preview", 0], "request native approval", "close"]);
+    assert.equal(f.values.sunbirdNotificationVolume, 45);
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.deepEqual(f.theme.writes, []);
+    assert.deepEqual(f.callbacks, []);
+});
+
+test("volume remains outside the JS setter plan and requires a foreground account and a valid explicit value", async () => {
+    const volume = volumeRestoreFixture();
+    const noForeground = fixture({ writableWasmVolume: true, prepareVolumeRestore: volume.prepare });
+    await noForeground.run(volumeBackup);
+    assert.equal(noForeground.values.sunbirdNotificationVolume, 45);
+    assert.deepEqual(noForeground.sheets, []);
+    const foreground = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+    await foreground.run('{"plugins":{"NotificationVolume":{"notificationVolume":101}}}');
+    await foreground.run('{"plugins":{"NotificationVolume":{"unrelated":5}}}');
+    assert.deepEqual(foreground.sheets, []);
+    assert.deepEqual(volume.calls, []);
+});
+
+test("cancel, local changes or a lost foreground block the native volume request", async () => {
+    for (const scenario of ["cancel", "local change", "foreground change"]) {
+        const volume = volumeRestoreFixture();
+        const f = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+        const running = f.run(volumeBackup);
+        if (scenario === "local change") volume.changeLocal();
+        if (scenario === "foreground change") f.setForeground(otherAccount);
+        f.sheets[0].resolve(scenario === "cancel" ? 1 : 0);
+        await running;
+        assert.deepEqual(volume.calls, [["preview", 0]]);
+        if (scenario === "local change") assert.match(f.replies.at(-1), /volume a changé pendant l’aperçu/u);
+        else assert.deepEqual(f.replies, []);
+    }
+});
+
+test("denial and late results after an account switch or unload only close their own request", async () => {
+    for (const scenario of ["denied", "switched account", "unloaded"]) {
+        const volume = volumeRestoreFixture();
+        const f = fixture({ foregroundAccount: account, prepareVolumeRestore: volume.prepare });
+        const running = f.run(volumeBackup);
+        f.sheets[0].resolve(0);
+        await Promise.resolve();
+        assert.deepEqual(volume.calls, [["preview", 0], "request native approval"]);
+        if (scenario === "switched account") f.switchAccount(otherAccount);
+        if (scenario === "unloaded") f.unload();
+        volume.finish(scenario === "denied" ? "denied" : "applied");
+        await running;
+        assert.deepEqual(volume.calls, [["preview", 0], "request native approval", "close"]);
+        assert.deepEqual(f.replies, []);
+    }
 });
 
 test("cancelled, previous-account and concurrently changed previews commit nothing", async () => {

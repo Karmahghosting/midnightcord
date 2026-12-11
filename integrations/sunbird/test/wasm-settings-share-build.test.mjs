@@ -50,7 +50,7 @@ test("enriches only the compiler manifest and preserves original metadata and ev
     assert.deepEqual(rewritten, enriched.manifest);
     const { "settings-share": sharing, ...preserved } = JSON.parse(rewritten);
     assert.deepEqual(preserved, JSON.parse(original));
-    assert.deepEqual(sharing, { suite: "org.midnightcord.display", coordinator: stem, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 } }] });
+    assert.deepEqual(sharing, { suite: "org.midnightcord.display", coordinator: stem, keys: [{ key: "notificationVolume", kind: { type: "number", min: 0, max: 100 }, write: true }] });
     assert.ok(rewritten.toString().startsWith(original.slice(0, original.lastIndexOf("}"))));
 });
 

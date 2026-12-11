@@ -364,8 +364,10 @@ if (restoreJson) {
         const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
         const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3));
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
-        for (const { id, sha256 } of settingsSidecars) {
-            desktopSuite.sidecarDeclarations.push("// @sidecar-read " + wasmSettingsSuite + " " + id + " " + sha256);
+        for (const { id, sha256, writable } of settingsSidecars) {
+            const peer = wasmSettingsSuite + " " + id + " " + sha256;
+            desktopSuite.sidecarDeclarations.push("// @sidecar-read " + peer);
+            if (writable) desktopSuite.sidecarDeclarations.push("// @sidecar-write " + peer);
         }
         console.log("Sunbird : " + names.length + " composants Rust validés dans dist/sunbird.");
     }

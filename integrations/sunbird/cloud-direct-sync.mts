@@ -66,6 +66,7 @@ interface Host {
     onConfigured?(): void;
     prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
     prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
+    prepareVolumeRestore?: Parameters<typeof runManualCloudDownload>[0]["prepareVolumeRestore"];
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
@@ -109,6 +110,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         deadline: number;
         settings: Baseline;
         actionOpen?: boolean;
+        cancelVolumeRestore?(): void;
         receiving?: Promise<boolean>;
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
         nonceSource?: SunbirdCloudNonceSource;
@@ -141,8 +143,10 @@ export function registerSunbirdCloudDirect<Baseline>(
         setup = undefined;
         pairing?.crypto?.close();
         pairing = undefined;
-        session?.crypto.close();
+        const current = session;
         session = undefined;
+        current?.cancelVolumeRestore?.();
+        current?.crypto.close();
     }
 
     function isCurrent(current: Session) {
@@ -452,7 +456,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             await current.receiving;
             if (!active()) return;
             const { cloud, crypto } = current;
-            const { themes, prepareInitialSettings, prepareSettingsDownload, ui } = host;
+            const { themes, prepareInitialSettings, prepareSettingsDownload, prepareVolumeRestore, ui } = host;
             if (direction === "upload") {
                 const nonceSource = current.nonceSource ?? await host.prepareNonceSource?.();
                 if (!active()) return;
@@ -470,7 +474,12 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await checkpoint.save(result.revision);
             } else {
                 await runManualCloudDownload({
-                    cloud, crypto, themes, prepareSettingsDownload: prepareSettingsDownload ?? (() => undefined), ui, active
+                    cloud, crypto, themes, prepareSettingsDownload: prepareSettingsDownload ?? (() => undefined),
+                    prepareVolumeRestore,
+                    isVolumeActive: () => typeof ui.currentPlace === "function"
+                        && resolveSunbirdCommandAccount(ui, { currentUserId: current.accountId }) === current.accountId,
+                    setVolumeCleanup(close) { current.cancelVolumeRestore = close; },
+                    ui, active
                 });
             }
         } catch (error) {

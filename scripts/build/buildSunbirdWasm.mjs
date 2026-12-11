@@ -91,7 +91,10 @@ export function addSettingsShare(core, coordinator, id) {
         throw manifestError();
     }
 
-    const share = { suite: wasmSettingsSuite, coordinator, keys: provider.fields.map(({ option, kind }) => ({ key: option, kind })) };
+    const share = {
+        suite: wasmSettingsSuite, coordinator,
+        keys: provider.fields.map(({ option, kind, writable }) => ({ key: option, kind, ...(writable && { write: true }) }))
+    };
     const closing = text.lastIndexOf("}");
     const updatedManifest = Buffer.from(text.slice(0, closing) + ',"settings-share":' + JSON.stringify(share) + text.slice(closing));
     if (updatedManifest.length > maxManifestBytes) throw manifestError();
@@ -177,7 +180,10 @@ export async function buildSunbirdWasm(root, coordinator) {
             if (expected) {
                 const validated = await readFile(component);
                 if (!oneManifest(validated, true).data.equals(expected)) throw manifestError();
-                settingsSidecars.push({ id: provider.id, sha256: createHash("sha256").update(validated).digest("hex") });
+                settingsSidecars.push({
+                    id: provider.id, sha256: createHash("sha256").update(validated).digest("hex"),
+                    writable: provider.fields.some(field => field.writable)
+                });
             }
         }
         for (const name of names) await rename(join(staging, name), join(output, name));

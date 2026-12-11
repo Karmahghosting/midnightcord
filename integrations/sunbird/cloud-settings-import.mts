@@ -16,9 +16,11 @@ import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
+import { describeSunbirdVolumeRestore, type PrepareSunbirdVolumeRestore } from "./wasm-settings-backup.mts";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
+const wasmVolumeKey = "sunbirdNotificationVolume";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 type SettingField = typeof portableSettingFields[number];
 type SettingDefinition = {
@@ -99,7 +101,8 @@ export function registerCloudSettingsImport(
     settings: Record<string, Value | undefined>,
     nativeCloud?: ReturnType<typeof createSunbirdNativeCloud>,
     canPresentOnboarding?: () => boolean,
-    readOnlySettings: ReadOnlySettings = {}
+    readOnlySettings: ReadOnlySettings = {},
+    prepareVolumeRestore?: PrepareSunbirdVolumeRestore
 ) {
     let unloaded = false;
     let activeAccount: string | undefined;
@@ -113,15 +116,20 @@ export function registerCloudSettingsImport(
         return settings[key] ?? readOnlySettings[key]?.read();
     }
 
-    function plan(preferences: Preferences) {
+    function plan(preferences: Preferences, hasSeparateVolumeRestore = false) {
         const changes = [];
         const unavailable = [];
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
             const value = preferenceValue(preferences, field);
+            if (value === undefined) continue;
+            if (key === wasmVolumeKey) {
+                if (!hasSeparateVolumeRestore) unavailable.push("Volume des notifications");
+                continue;
+            }
             const definition = definitions[key];
             const previous = settings[key];
-            if (value === undefined || value === previous) continue;
+            if (value === previous) continue;
             if (!definition || previous === undefined || !Object.getOwnPropertyDescriptor(settings, key)?.set) {
                 unavailable.push(definition?.title ?? plugin);
                 continue;
@@ -173,6 +181,7 @@ export function registerCloudSettingsImport(
 
     function readSyncSetting(field: SettingField, uploadOnly: boolean) {
         const { key } = field;
+        if (key === wasmVolumeKey && !uploadOnly) return;
         const property = Object.getOwnPropertyDescriptor(settings, key);
         if (uploadOnly) {
             if ((!property || !Object.hasOwn(definitions, key) || !definitions[key]) && !readOnlySettings[key]) return;
@@ -375,7 +384,7 @@ export function registerCloudSettingsImport(
         direct = registerSunbirdCloudDirect(
             {
                 ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
-                remembered, prepareInitialSettings, prepareSettingsDownload, onConfigured: () => firstRun?.markHandled()
+                remembered, prepareInitialSettings, prepareSettingsDownload, prepareVolumeRestore, onConfigured: () => firstRun?.markHandled()
             },
             isActiveAccount, () => !sync?.isActive() && !pending, capture, reconcile, recordSettingsUpload
         );
@@ -443,7 +452,10 @@ export function registerCloudSettingsImport(
                     return reply("Le fichier de réglages est illisible.");
                 }
 
-                const proposed = plan(preferences);
+                const volumeIsActive = () => typeof host.ui.currentPlace === "function" && active();
+                const volumeValue = preferences.NotificationVolume?.notificationVolume;
+                const volume = volumeValue !== undefined && volumeIsActive() ? prepareVolumeRestore?.(volumeValue) : undefined;
+                const proposed = plan(preferences, Boolean(volume));
                 const { changes, unavailable } = proposed;
                 let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
                 let cssNotice = "";
@@ -458,20 +470,43 @@ export function registerCloudSettingsImport(
                 const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
                 const theme = themePlan?.kind === "ready" ? themePlan : undefined;
                 const settingsPreview = previewPlan(proposed).trim();
-                const notes = [settingsPreview, cssNotice, themePlan?.preview].filter(Boolean).join("\n\n");
-                if (!changes.length && !css && !theme) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
+                const notes = [settingsPreview, cssNotice, themePlan?.preview, volume?.preview].filter(Boolean).join("\n\n");
+                if (!changes.length && !css && !theme && !volume) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
 
-                const actions: { label: string; settings?: true; css?: true; theme?: true; }[] = [];
-                if (changes.length) actions.push({ label: css || theme ? "Appliquer les réglages" : "Appliquer", settings: true });
+                const actions: { label: string; settings?: true; css?: true; theme?: true; volume?: true; }[] = [];
+                if (changes.length) actions.push({ label: css || theme || volume ? "Appliquer les réglages" : "Appliquer", settings: true });
                 if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
                 if (css) actions.push({ label: "Importer le QuickCSS", css: true });
                 if (theme) actions.push({ label: "Choisir un thème installé", theme: true });
+                if (volume) actions.push({ label: "Restaurer le volume des notifications", volume: true });
                 const selected = actions[await host.ui.showSheet({
                     title,
                     text: [notes, css?.preview].filter(Boolean).join("\n\n"),
                     options: [...actions.map(({ label }) => label), "Annuler"]
                 })];
                 if (!active() || !selected) return;
+                if (selected.volume && volume) {
+                    if (!volumeIsActive()) return;
+                    let operation: ReturnType<typeof volume.begin> = null;
+                    try {
+                        if (!volume.isUnchanged()) {
+                            if (volumeIsActive()) reply("Le volume a changé pendant l’aperçu. Relance la restauration.");
+                            return;
+                        }
+                        if (!volumeIsActive()) return;
+                        operation = volume.begin();
+                        if (!volumeIsActive()) return;
+                        if (!operation) return reply("Le volume des notifications est indisponible sur cet appareil.");
+                        const result = await operation.result;
+                        const message = describeSunbirdVolumeRestore(result);
+                        if (message && volumeIsActive()) reply(message);
+                    } catch {
+                        if (volumeIsActive()) reply("Impossible de restaurer le volume des notifications.");
+                    } finally {
+                        try { operation?.close(); } catch { }
+                    }
+                    return;
+                }
                 if (selected.theme && theme) {
                     const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
                     if (!active() || outcome === "cancelled") return;
