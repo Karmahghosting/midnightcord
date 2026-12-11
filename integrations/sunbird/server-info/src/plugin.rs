@@ -4,18 +4,19 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-use super::profile;
+use super::profile::{self, Asset, PANEL_TAGS, Panel, select_panel};
+use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell as StateCell, RefCell};
 use sunbird::plugin::{
     host::current_user,
     stores::{Cell, sql},
     types::Place,
     ui::{
-        Action, Align, Choice, Component, Dialog, DialogSize, MenuAction, MenuTarget, Mounted,
-        Node, Space, Stack, Text, TextStyle, UiError, add_menu_action, open_dialog, toast,
+        Action, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, Image, MenuAction,
+        MenuTarget, Mounted, Node, Space, Stack, Text, TextStyle, UiError, add_menu_action,
+        open_dialog, toast,
     },
 };
-use exports::sunbird::plugin::ui_handler::Event;
 
 const MENU_TAG: u32 = 1;
 const TEXT_TAG: u32 = 2;
@@ -25,18 +26,40 @@ struct ServerProfile {
     name: String,
     description: Option<String>,
     details: Vec<String>,
+    icon: Option<String>,
+    banner: Option<String>,
+}
+
+impl ServerProfile {
+    fn asset(&self, asset: Asset) -> Option<&str> {
+        match asset {
+            Asset::Icon => self.icon.as_deref(),
+            Asset::Banner => self.banner.as_deref(),
+        }
+    }
+}
+
+struct ActiveDialog {
+    tag: u32,
+    account: u64,
+    panel: Panel,
+    profile: ServerProfile,
+    mounted: Mounted,
 }
 
 thread_local! {
     static MENU: RefCell<Option<Action>> = const { RefCell::new(None) };
-    static DIALOG: RefCell<Option<(u32, Mounted)>> = const { RefCell::new(None) };
+    static DIALOG: RefCell<Option<ActiveDialog>> = const { RefCell::new(None) };
     static DIALOG_TAG: StateCell<u32> = const { StateCell::new(FIRST_DIALOG_TAG) };
 }
 
-fn next_dialog_tag() -> u32 {
-    let tag = DIALOG_TAG.get().wrapping_add(1).max(FIRST_DIALOG_TAG);
+fn next_dialog_tag() -> Option<u32> {
+    let tag = DIALOG_TAG.get().checked_add(PANEL_TAGS)?;
+    if tag > u32::MAX - PANEL_TAGS {
+        return None;
+    }
     DIALOG_TAG.set(tag);
-    tag
+    Some(tag)
 }
 
 fn text(cell: &Cell, max_chars: usize) -> Option<String> {
@@ -53,14 +76,25 @@ fn display_number(cell: &Cell, max: i64) -> Option<String> {
     }
 }
 
+fn asset_url(cell: &Cell, guild: u64, asset: Asset) -> Option<String> {
+    match cell {
+        Cell::Text(hash) => asset.cdn_url(guild, hash),
+        _ => None,
+    }
+}
+
 async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
     let result = sql(
         include_str!("profile.sql").to_owned(),
-        vec![guild.to_string(), account.to_string()],
+        vec![
+            format!("{guild:020}"),
+            account.to_string(),
+            guild.to_string(),
+        ],
     )
     .await
     .ok()?;
-    let [name, description, owner, locale, verification, tier, boosts, created] =
+    let [name, description, owner, locale, verification, tier, boosts, created, icon, banner] =
         result.rows.first()?.as_slice()
     else {
         return None;
@@ -89,6 +123,8 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
         name: text(name, 100)?,
         description: text(description, 512),
         details,
+        icon: asset_url(icon, guild, Asset::Icon),
+        banner: asset_url(banner, guild, Asset::Banner),
     })
 }
 
@@ -98,7 +134,22 @@ fn insert_text(root: &Node, value: String, style: TextStyle) -> Result<(), UiErr
     Ok(())
 }
 
-fn show_profile(tag: u32, profile: ServerProfile) -> Result<Mounted, UiError> {
+fn insert_button(root: &Node, tag: u32, label: &str) -> Result<(), UiError> {
+    let node = Node::create(
+        tag,
+        &Component::Button(Button {
+            label: label.to_owned(),
+            icon: None,
+            style: ButtonStyle::Secondary,
+            active: false,
+            disabled: false,
+        }),
+    )?;
+    root.insert(&node, None);
+    Ok(())
+}
+
+fn show_panel(tag: u32, profile: &ServerProfile, panel: Panel) -> Result<Mounted, UiError> {
     let root = Node::create(
         tag,
         &Component::Column(Stack {
@@ -107,17 +158,74 @@ fn show_profile(tag: u32, profile: ServerProfile) -> Result<Mounted, UiError> {
             wrap: false,
         }),
     )?;
-    if let Some(description) = profile.description {
-        insert_text(&root, description, TextStyle::Muted)?;
+    let (subtitle, size) = match panel {
+        Panel::Details => {
+            if let Some(description) = &profile.description {
+                insert_text(&root, description.to_owned(), TextStyle::Muted)?;
+            }
+            for detail in &profile.details {
+                insert_text(&root, detail.to_owned(), TextStyle::Body)?;
+            }
+            if profile.icon.is_some() {
+                insert_button(&root, tag + 1, "Voir l’icône")?;
+            }
+            if profile.banner.is_some() {
+                insert_button(&root, tag + 2, "Voir la bannière")?;
+            }
+            ("Infos du serveur", DialogSize::Medium)
+        }
+        Panel::Preview(asset) => {
+            let url = profile.asset(asset).ok_or(UiError::Invalid)?;
+            let (width, height) = asset.dimensions();
+            let image = Node::create(
+                TEXT_TAG,
+                &Component::Image(Image {
+                    url: url.to_owned(),
+                    width,
+                    height,
+                }),
+            )?;
+            root.insert(&image, None);
+            insert_button(&root, tag + 3, "Retour aux infos")?;
+            (asset.title(), DialogSize::Large)
+        }
+    };
+    open_dialog(
+        &Dialog {
+            title: profile.name.clone(),
+            subtitle: Some(subtitle.to_owned()),
+            size,
+        },
+        &root,
+        None,
+    )
+}
+
+fn open_panel(tag: u32, account: u64, panel: Panel, profile: ServerProfile) {
+    if current_user() != Some(account) {
+        return;
     }
-    for detail in profile.details {
-        insert_text(&root, detail, TextStyle::Body)?;
-    }
-    open_dialog(&Dialog {
-        title: profile.name,
-        subtitle: Some("Infos du serveur".to_owned()),
-        size: DialogSize::Medium,
-    }, &root, None)
+    let (panel, mounted) = match show_panel(tag, &profile, panel) {
+        Ok(mounted) => (panel, mounted),
+        Err(_) if matches!(panel, Panel::Preview(_)) => {
+            toast("L’aperçu n’est pas disponible sur ce client.");
+            let Ok(mounted) = show_panel(tag, &profile, Panel::Details) else {
+                return;
+            };
+            (Panel::Details, mounted)
+        }
+        Err(_) => {
+            toast("Impossible d’afficher les informations de ce serveur.");
+            return;
+        }
+    };
+    DIALOG.replace(Some(ActiveDialog {
+        tag,
+        account,
+        panel,
+        profile,
+        mounted,
+    }));
 }
 
 struct MidnightcordServerInfo;
@@ -150,7 +258,9 @@ impl Plugin for MidnightcordServerInfo {
         let Some(account) = current_user().filter(|&id| id != 0) else {
             return;
         };
-        let dialog_tag = next_dialog_tag();
+        let Some(dialog_tag) = next_dialog_tag() else {
+            return;
+        };
         let profile = read_profile(guild, account).await;
         if DIALOG_TAG.get() != dialog_tag || current_user() != Some(account) {
             return;
@@ -160,22 +270,52 @@ impl Plugin for MidnightcordServerInfo {
             toast("Les informations de ce serveur ne sont pas disponibles sur cet appareil.");
             return;
         };
-        match show_profile(dialog_tag, profile) {
-            Ok(dialog) => { DIALOG.replace(Some((dialog_tag, dialog))); }
-            Err(_) => toast("Impossible d’afficher les informations de ce serveur."),
-        }
+        open_panel(dialog_tag, account, Panel::Details, profile);
     }
 
     async fn account_switched(_user: u64) {
-        next_dialog_tag();
+        let _ = next_dialog_tag();
         DIALOG.replace(None);
     }
 
     async fn ui_event(tag: u32, event: Event, _place: Place) {
-        if matches!(event, Event::Dismissed)
-            && DIALOG.with_borrow(|dialog| dialog.as_ref().is_some_and(|(active_tag, _)| tag == *active_tag))
-        {
-            DIALOG.replace(None);
+        match event {
+            Event::Dismissed => {
+                if DIALOG.with_borrow(|dialog| dialog.as_ref().is_some_and(|dialog| tag == dialog.tag))
+                {
+                    DIALOG.replace(None);
+                }
+            }
+            Event::Press => {
+                let panel = DIALOG.with_borrow(|dialog| {
+                    let dialog = dialog
+                        .as_ref()
+                        .filter(|dialog| dialog.tag == DIALOG_TAG.get())?;
+                    let panel = select_panel(
+                        tag,
+                        dialog.tag,
+                        dialog.account,
+                        current_user(),
+                        dialog.panel,
+                    )?;
+                    match panel {
+                        Panel::Preview(asset) => dialog.profile.asset(asset).map(|_| panel),
+                        Panel::Details => Some(panel),
+                    }
+                });
+                let Some(panel) = panel else {
+                    return;
+                };
+                let Some(next_tag) = next_dialog_tag() else {
+                    return;
+                };
+                let Some(dialog) = DIALOG.take() else {
+                    return;
+                };
+                drop(dialog.mounted);
+                open_panel(next_tag, dialog.account, panel, dialog.profile);
+            }
+            _ => {}
         }
     }
 }

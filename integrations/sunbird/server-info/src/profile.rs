@@ -31,6 +31,76 @@ pub(crate) fn verification(level: i64) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Asset {
+    Icon,
+    Banner,
+}
+
+impl Asset {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Icon => "Icône du serveur",
+            Self::Banner => "Bannière du serveur",
+        }
+    }
+
+    pub(crate) fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Icon => (320, 320),
+            Self::Banner => (512, 288),
+        }
+    }
+
+    pub(crate) fn cdn_url(self, guild: u64, hash: &str) -> Option<String> {
+        let (hash_bytes, format) = match hash.strip_prefix("a_") {
+            Some(animated) => (animated.as_bytes(), "gif"),
+            None => (hash.as_bytes(), "png"),
+        };
+        if guild == 0
+            || hash_bytes.len() != 32
+            || !hash_bytes
+                .iter()
+                .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let (path, size) = match self {
+            Self::Icon => ("icons", 512),
+            Self::Banner => ("banners", 1024),
+        };
+        Some(format!(
+            "https://cdn.discordapp.com/{path}/{guild}/{hash}.{format}?size={size}"
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Panel {
+    Details,
+    Preview(Asset),
+}
+
+pub(crate) const PANEL_TAGS: u32 = 4;
+
+pub(crate) fn select_panel(
+    tag: u32,
+    base_tag: u32,
+    account: u64,
+    foreground: Option<u64>,
+    current: Panel,
+) -> Option<Panel> {
+    if Some(account) != foreground || account == 0 {
+        return None;
+    }
+    match (current, tag.checked_sub(base_tag)) {
+        (Panel::Details, Some(1)) => Some(Panel::Preview(Asset::Icon)),
+        (Panel::Details, Some(2)) => Some(Panel::Preview(Asset::Banner)),
+        (Panel::Preview(_), Some(3)) => Some(Panel::Details),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,5 +120,61 @@ mod tests {
         }
         assert_eq!(verification(3), Some("Élevée"));
         assert_eq!(verification(5), None);
+    }
+
+    #[test]
+    fn preview_accepts_only_discord_hashes_and_exact_official_paths() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let animated = format!("a_{hash}");
+        let guild = 123456789012345679;
+        assert_eq!(Asset::Icon.title(), "Icône du serveur");
+        assert_eq!(Asset::Icon.dimensions(), (320, 320));
+        assert_eq!(Asset::Banner.title(), "Bannière du serveur");
+        assert_eq!(Asset::Banner.dimensions(), (512, 288));
+        assert_eq!(
+            Asset::Icon.cdn_url(guild, hash),
+            Some(format!("https://cdn.discordapp.com/icons/{guild}/{hash}.png?size=512"))
+        );
+        assert_eq!(
+            Asset::Banner.cdn_url(guild, &animated),
+            Some(format!(
+                "https://cdn.discordapp.com/banners/{guild}/{animated}.gif?size=1024"
+            ))
+        );
+        for invalid in [
+            "https://example.com/image.png",
+            "a_",
+            "../../",
+            "0123456789abcdef0123456789abcdef\0",
+            "0123456789abcdef0123456789abcdeF",
+        ] {
+            assert_eq!(Asset::Icon.cdn_url(guild, invalid), None);
+        }
+        assert_eq!(Asset::Banner.cdn_url(0, hash), None);
+    }
+
+    #[test]
+    fn routes_only_buttons_from_the_active_panel_and_same_account() {
+        let active = 100;
+        let panel = Panel::Details;
+        assert_eq!(
+            select_panel(active + 1, active, 4, Some(4), panel),
+            Some(Panel::Preview(Asset::Icon))
+        );
+        assert_eq!(
+            select_panel(active + 2, active, 4, Some(4), panel),
+            Some(Panel::Preview(Asset::Banner))
+        );
+        assert_eq!(
+            select_panel(active + 3, active, 4, Some(4), Panel::Preview(Asset::Icon)),
+            Some(panel)
+        );
+        assert_eq!(
+            select_panel(active + PANEL_TAGS + 1, active, 4, Some(4), panel),
+            None
+        );
+        assert_eq!(select_panel(active + 1, active, 4, Some(5), panel), None);
+        assert_eq!(select_panel(active + 2, active, 4, None, panel), None);
+        assert_eq!(select_panel(active + 3, active, 4, Some(4), panel), None);
     }
 }
