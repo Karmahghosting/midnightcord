@@ -36,8 +36,12 @@ interface CommandContext extends AccountContext {
 }
 type Button = { label: string; onPress(): void; danger?: boolean; };
 type Section = { type: "text"; text: string; title?: string; } | { type: "buttons"; buttons: Button[]; };
+type PageOptions = { title: string; sections: Section[]; };
+type Page = { close(): void; };
+type RevocablePage = Page & { revoke(): void; };
 interface Host {
     currentAccount(): string | null | undefined | Promise<string | null | undefined>;
+    sleep?(milliseconds: number): Promise<void>;
     settings: {
         define(schema: { secureBookmarksEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
         { readonly secureBookmarksEnabled: boolean; };
@@ -56,7 +60,8 @@ interface Host {
         }): (() => void) | undefined;
         choose(options: { title: string; options: string[]; }): Promise<number>;
         showSheet(options: { title: string; text: string; options: string[]; }): Promise<number>;
-        openPage(options: { title: string; sections: Section[]; }): { close(): void; };
+        openPage(options: PageOptions): Page;
+        openRevocablePage?(options: PageOptions): RevocablePage;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(message: string): void;
@@ -140,11 +145,14 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
         || typeof ui.openPage !== "function" || typeof ui.showSheet !== "function") return;
+    const openRevocablePage = typeof ui.openRevocablePage === "function" ? ui.openRevocablePage.bind(ui) : undefined;
+    const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
     let active = true;
     let account: string | undefined;
     let lease: Lease | undefined;
     let dialog: object | undefined;
-    let page: ReturnType<Host["ui"]["openPage"]> | undefined;
+    let page: Page | undefined;
+    let privatePage: RevocablePage | undefined;
     let view = 0;
     const rowIds = new Map<number, string>();
     const settings = host.settings.define({
@@ -169,16 +177,19 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
     function closePage() {
         view++;
         rowIds.clear();
+        const preview = privatePage;
         const previous = page;
+        privatePage = undefined;
         page = undefined;
+        try { preview?.revoke(); } catch { }
         try { previous?.close(); } catch { }
     }
     function lock() {
         const previous = lease;
         lease = undefined;
         dialog = undefined;
-        previous?.session?.close();
         closePage();
+        previous?.session?.close();
     }
     async function ask(valid: () => boolean, open: () => Promise<number>) {
         if (!valid() || dialog) return -1;
@@ -215,16 +226,54 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         if (expected?.session && view === expectedView && current(expected) && !dialog) return expected;
     }
 
-    function withRow(expectedView: number, position: number, index: number, run: (item: Bookmark) => void) {
+    function withRow(expectedView: number, position: number, index: number, run: (item: Bookmark, expected: Lease) => void) {
         const expected = pageLease(expectedView);
         if (!expected) return;
         void guarded(expected, () => {
             if (pageLease(expectedView) !== expected) return;
             const id = rowIds.get(position);
             const item = expected.session?.list().find(bookmark => bookmark.id === id);
-            if (item) run(item);
+            if (item) run(item, expected);
             else manager(expected, index);
         });
+    }
+
+    async function revokeExpired(preview: RevocablePage, deadline: number) {
+        if (!sleep) return;
+        try {
+            while (privatePage === preview) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) break;
+                await sleep(Math.min(remaining, 3_600_000));
+            }
+        } finally {
+            if (privatePage === preview) closePage();
+        }
+    }
+
+    function showPreview(item: Bookmark, expected: Lease, index: number) {
+        if (!openRevocablePage || (item.expiresAt !== null && !sleep)) return;
+        closePage();
+        const opened = view;
+        if (pageLease(opened) !== expected) return;
+        const sections: Section[] = [{ type: "text", title: item.authorName, text: bookmarkText(item) }];
+        if (item.content && item.attachmentNames.length) {
+            sections.push({ type: "text", title: "Pièces jointes", text: item.attachmentNames.join("\n") });
+        }
+        sections.push({ type: "buttons", buttons: [
+            { label: "Retour aux favoris", onPress() {
+                if (!privatePage || pageLease(opened) !== expected) return;
+                void guarded(expected, () => { if (pageLease(opened) === expected) manager(expected, index); });
+            } },
+            { label: "Verrouiller", onPress() { if (privatePage && pageLease(opened) === expected) lock(); } }
+        ] });
+        const preview = openRevocablePage({ title: "Favori chiffré", sections });
+        if (pageLease(opened) !== expected) {
+            preview.revoke();
+            return;
+        }
+        privatePage = preview;
+        if (item.expiresAt !== null) void revokeExpired(preview, item.expiresAt).catch(() => undefined);
     }
 
     function removeFromPage(expectedView: number, index: number, position?: number) {
@@ -258,8 +307,11 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         });
     }
 
-    function rowButtons(opened: number, position: number, index: number, hasLink: boolean): Button[] {
+    function rowButtons(opened: number, position: number, index: number, hasLink: boolean, canPreview: boolean): Button[] {
         const buttons: Button[] = [];
+        if (canPreview) buttons.push({ label: "Voir le favori", onPress() {
+            withRow(opened, position, index, (item, expected) => showPreview(item, expected, index));
+        } });
         if (typeof ui.copy === "function") {
             buttons.push({ label: "Copier le texte", onPress() { withRow(opened, position, index, item => ui.copy?.(bookmarkText(item))); } });
             if (hasLink) buttons.push({ label: "Copier le lien", onPress() {
@@ -305,9 +357,10 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         records.slice(offset, offset + pageSize).forEach((item, row) => {
             const position = offset + row + 1;
             const expiry = item.expiresAt === null ? "Sans expiration" : "Expire le " + new Date(item.expiresAt).toLocaleString("fr-FR");
+            const canPreview = openRevocablePage !== undefined && (item.expiresAt === null || sleep !== undefined);
             rowIds.set(position, item.id);
             sections.push({ type: "text", title: `Favori ${position}`, text: expiry });
-            sections.push({ type: "buttons", buttons: rowButtons(opened, position, index, messageLink(item) !== undefined) });
+            sections.push({ type: "buttons", buttons: rowButtons(opened, position, index, messageLink(item) !== undefined, canPreview) });
         });
         if (!records.length) sections.push({ type: "text", text: "Aucun favori enregistré." });
         sections.push({ type: "buttons", buttons: pageButtons(opened, index, records.length) });

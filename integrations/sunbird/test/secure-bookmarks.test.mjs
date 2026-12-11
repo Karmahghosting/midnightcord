@@ -29,7 +29,7 @@ const context = {
     }
 };
 
-function fixture(enabled = true) {
+function fixture(enabled = true, { revocable = false, sleep } = {}) {
     let activeAccount = account;
     let now = timestamp;
     let unload;
@@ -37,9 +37,11 @@ function fixture(enabled = true) {
     let action;
     let command;
     let removed = 0;
+    let suspended = false;
     const stored = new Map();
     const writes = [];
     const pages = [];
+    const privatePages = [];
     const sheets = [];
     const chooses = [];
     const replies = [];
@@ -63,6 +65,7 @@ function fixture(enabled = true) {
     };
     const host = {
         currentAccount: async () => activeAccount,
+        sleep,
         settings: {
             define({ secureBookmarksEnabled }) { return { secureBookmarksEnabled: secureBookmarksEnabled.default }; }
         },
@@ -76,6 +79,19 @@ function fixture(enabled = true) {
                 pages.push(page);
                 return { close() { page.closed = true; } };
             },
+            ...(revocable && { openRevocablePage(options) {
+                const page = { ...options, revoked: false, closed: false };
+                privatePages.push(page);
+                return {
+                    close() { if (!suspended) page.closed = true; },
+                    revoke() {
+                        page.revoked = true;
+                        page.closed = true;
+                        page.title = "";
+                        page.sections = [];
+                    }
+                };
+            } }),
             copy(text) { copied.push(text); },
             openUrl(url) { opened.push(url); },
             toast(value) { toasts.push(value); }
@@ -112,10 +128,11 @@ function fixture(enabled = true) {
         await setImmediate();
     }
     return {
-        module, action, command, host, store, writes, pages, sheets, chooses, replies, toasts, opened, copied,
+        module, action, command, host, store, writes, pages, privatePages, sheets, chooses, replies, toasts, opened, copied,
         unload, removed: () => removed, run, save, showManager, press,
         switchTo(id) { activeAccount = id; accountSwitch(id); },
         setForeground(id) { activeAccount = id; },
+        suspendPage() { suspended = true; },
         advance(ms) { now += ms; }
     };
 }
@@ -144,6 +161,7 @@ test("the local picker is an attachment-only command, and the message action enc
     assert.equal(page.sections[0].title, "Favori 1");
     const suspended = JSON.stringify(page.sections);
     assert.doesNotMatch(suspended, /private-message-selected|private-name|test author|signed-fixture|hidden-fixture|123456789012345678|423456789012345678|523456789012345678/);
+    assert.doesNotMatch(suspended, /Voir le favori/);
     assert.deepEqual(f.sheets, []);
     assert.deepEqual(f.opened, []);
     await f.press(page, "Copier le texte");
@@ -277,4 +295,91 @@ test("keeps local text when cache does not confirm the link and rejects requests
     assert.match(f.pages.at(-1).sections[0].text, /Aucun favori/);
     assert.deepEqual(f.opened, []);
     assert.deepEqual(f.sheets, []);
+});
+
+test("a private preview uses only the revocable capability and is immediately revoked on account switch", async () => {
+    const f = fixture(true, { revocable: true });
+    await f.run("creer");
+    await f.save();
+    assert.doesNotMatch(JSON.stringify((await f.showManager()).sections), /Voir le favori/, "a timed record needs a native deadline scheduler");
+    await f.save(context, 0);
+    const manager = await f.showManager();
+    assert.doesNotMatch(JSON.stringify(manager.sections), /private-message-selected|private-name|test author/);
+
+    f.setForeground(secondAccount);
+    await f.press(manager, "Voir le favori");
+    assert.deepEqual(f.privatePages, []);
+    f.setForeground(account);
+    await f.press(manager, "Voir le favori");
+    const [preview] = f.privatePages;
+    assert.equal(manager.closed, true);
+    assert.deepEqual(f.sheets, []);
+    assert.match(JSON.stringify(preview.sections), /private-message-selected/);
+    assert.match(JSON.stringify(preview.sections), /private-name\.png/);
+    assert.match(JSON.stringify(preview.sections), /test author/);
+    assert.doesNotMatch(JSON.stringify(preview.sections), /signed-fixture|hidden-fixture/);
+    const back = preview.sections.at(-1).buttons[0].onPress;
+
+    f.suspendPage();
+    f.switchTo(secondAccount);
+    assert.equal(preview.revoked, true);
+    assert.deepEqual(preview.sections, []);
+    const previousPages = [...f.pages];
+    back();
+    await setImmediate();
+    assert.deepEqual(f.pages, previousPages);
+});
+
+test("private preview rechecks expiration at click and revokes an open view at its deadline", async t => {
+    let now = timestamp;
+    t.mock.method(Date, "now", () => now);
+    const waits = [];
+    const f = fixture(true, { revocable: true, sleep(duration) {
+        const { promise, resolve } = Promise.withResolvers();
+        waits.push({ duration, resolve });
+        return promise;
+    } });
+    const advance = ms => { now += ms; f.advance(ms); };
+    await f.run("creer");
+    await f.save();
+    const expired = await f.showManager();
+    advance(30 * 60_000);
+    await f.press(expired, "Voir le favori");
+    assert.deepEqual(f.privatePages, []);
+
+    await f.save(context, 3);
+    await f.press(await f.showManager(), "Voir le favori");
+    const [preview] = f.privatePages;
+    assert.equal(waits[0].duration, 60 * 60_000, "limit a single native sleep to one hour");
+    advance(waits[0].duration);
+    waits[0].resolve();
+    await setImmediate();
+    assert.equal(preview.revoked, false);
+    assert.equal(waits[1].duration, 60 * 60_000);
+    advance(waits[1].duration);
+    waits[1].resolve();
+    await setImmediate();
+    assert.equal(preview.revoked, true);
+});
+
+test("returning to the manager, locking and unloading all revoke the private preview", async () => {
+    const f = fixture(true, { revocable: true });
+    await f.run("creer");
+    await f.save(context, 0);
+    await f.press(await f.showManager(), "Voir le favori");
+    const [returned] = f.privatePages;
+    await f.press(returned, "Retour aux favoris");
+    assert.equal(returned.revoked, true);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /private-message-selected/);
+
+    await f.press(f.pages.at(-1), "Voir le favori");
+    const locked = f.privatePages.at(-1);
+    await f.press(locked, "Verrouiller");
+    assert.equal(locked.revoked, true);
+
+    await f.run("ouvrir");
+    await f.press(await f.showManager(), "Voir le favori");
+    const unloaded = f.privatePages.at(-1);
+    f.unload();
+    assert.equal(unloaded.revoked, true);
 });
