@@ -1,0 +1,261 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { registerFavoriteGifSearch } from "../favorite-gif-search.mts";
+
+const userId = "123456789012345678";
+const otherUser = "223456789012345678";
+const channelId = "323456789012345678";
+const publicUrl = "https://tenor.com/view/Sunset_Cat-7.gif?campaign=summer";
+const cdnPreview = "https://media.tenor.com/abc/sunset-cat.gif";
+const signedUrl = "https://cdn.discordapp.com/attachments/123/456/private.gif?ex=deadbeef&is=abc&hm=secret";
+
+const row = (url, src = url) => ({ url, src, width: 120, height: 68, session_id: "unrelated" });
+const rows = [
+    row(publicUrl, cdnPreview),
+    row("https://giphy.com/media/sunshine_cat.gif"),
+    row("https://media.discordapp.net/external/kh/folder/Kitten%20At%20Dusk.webp?format=webp"),
+    row("https://static.media-demo.com/cat-run.gif", "https://unapproved-domain.com/cat.gif"),
+    row(publicUrl, cdnPreview),
+    row(signedUrl),
+    row("https://127.0.0.1/private.gif"),
+    row("https://name:pass@media.tenor.com/private.gif")
+];
+
+function fixture(defaults, options = {}) {
+    let activeAccount = userId;
+    let cachedAccount = userId;
+    let activeChannel = channelId;
+    let command, schema, switchAccount, unload;
+    let read = async () => rows;
+    const calls = { favorites: 0, me: 0, replies: [], toast: [], pages: [], copies: [], opened: [] };
+    const settings = {};
+    const host = {
+        settings: { define(spec) {
+            schema = spec;
+            for (const [key, option] of Object.entries(spec)) settings[key] = option.default;
+            return settings;
+        } },
+        commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
+        discord: {
+            async me() {
+                calls.me++;
+                return cachedAccount ? { id: cachedAccount } : null;
+            },
+            async favoriteGifs() {
+                calls.favorites++;
+                return read();
+            }
+        },
+        ui: {
+            currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
+            openRevocablePage(data) {
+                const page = { ...data, revoked: false, revoke() { this.revoked = true; } };
+                calls.pages.push(page);
+                return page;
+            },
+            openUrl(url) { calls.opened.push(url); },
+            copy(url) { calls.copies.push(url); },
+            toast(text) { calls.toast.push(text); }
+        },
+        onAccountSwitch(handler) { switchAccount = handler; },
+        onUnload(handler) { unload = handler; }
+    };
+    if (options.omit === "favoriteGifs") delete host.discord.favoriteGifs;
+    if (options.omit === "revoke") delete host.ui.openRevocablePage;
+    const module = registerFavoriteGifSearch(host, defaults);
+    return {
+        calls, settings, module,
+        get schema() { return schema; },
+        get command() { return command; },
+        search(term, context = {}) {
+            command.execute("", {
+                currentUserId: null, channelId, options: { recherche: term },
+                reply(text) { calls.replies.push(text); },
+                ...context
+            });
+        },
+        set(key, value) { settings[key] = value; schema[key].onChange(); },
+        read(fn) { read = fn; },
+        account(id) { activeAccount = id; },
+        cache(id) { cachedAccount = id; },
+        channel(id) { activeChannel = id; },
+        switch(id) { activeAccount = id; switchAccount(id); },
+        unload() { unload(); }
+    };
+}
+
+function buttons(page) {
+    return page.sections.flatMap(section => section.buttons ?? []);
+}
+
+function action(page, label) {
+    const target = buttons(page).find(button => button.label === label);
+    assert.ok(target, `Missing ${label}`);
+    return target;
+}
+
+test("native search is opt-in and uses the original URL, path, and host/path filters", async () => {
+    const f = fixture();
+    assert.equal(f.module.title, "FavoriteGifSearch");
+    assert.equal(f.command.name, "midnightcord-chercher-gif");
+    assert.equal(f.settings.favoriteGifSearchEnabled, false);
+    assert.equal(f.settings.favoriteGifSearchOption, "hostandpath");
+    assert.deepEqual(f.schema.favoriteGifSearchOption.options.map(option => option.value), ["url", "path", "hostandpath"]);
+    assert.deepEqual(f.module.buttons, []);
+    f.search("sunset cat");
+    assert.equal(f.calls.favorites, 0);
+
+    f.set("favoriteGifSearchEnabled", true);
+    f.search("TENOR sunset cat");
+    await setImmediate();
+    assert.equal(f.calls.me, 2);
+    assert.match(buttons(f.calls.pages.at(-1))[0].label, /Sunset Cat 7\.gif · tenor\.com/);
+    assert.equal(buttons(f.calls.pages.at(-1)).length, 1);
+    f.set("favoriteGifSearchOption", "path");
+    f.search("view sunset");
+    await setImmediate();
+    assert.deepEqual(buttons(f.calls.pages.at(-1)), []);
+    f.search("suncat");
+    await setImmediate();
+    assert.ok(buttons(f.calls.pages.at(-1)).length >= 1);
+    assert.match(buttons(f.calls.pages.at(-1))[0].label, /Sunset Cat 7\.gif/);
+    f.search("campaign=summer");
+    await setImmediate();
+    assert.deepEqual(buttons(f.calls.pages.at(-1)), []);
+    f.set("favoriteGifSearchOption", "url");
+    f.search("campaign=summer");
+    await setImmediate();
+    assert.equal(buttons(f.calls.pages.at(-1)).length, 1);
+    assert.match(buttons(f.calls.pages.at(-1))[0].label, /Sunset Cat 7\.gif/);
+    assert.deepEqual(f.calls.copies, []);
+    assert.deepEqual(f.calls.opened, []);
+});
+
+test("results stage the cleared favorite link and only offer a validated preview on a separate click", async () => {
+    const f = fixture({ enabled: true });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const page = f.calls.pages[0];
+    assert.match(page.sections[0].text, /^4 GIF /);
+    assert.doesNotMatch(JSON.stringify(page), /hm=|secret|unrelated|name:pass|127\.0\.0\.1/);
+    buttons(page)[0].onPress();
+    const detail = f.calls.pages.at(-1);
+    assert.equal(page.revoked, true);
+    assert.equal(detail.sections[0].text, publicUrl + "\n120 × 68");
+    assert.deepEqual(f.calls.opened, []);
+    assert.deepEqual(f.calls.copies, []);
+    action(detail, "Copier le lien").onPress();
+    action(detail, "Ouvrir l’aperçu public").onPress();
+    assert.deepEqual(f.calls.copies, [publicUrl]);
+    assert.deepEqual(f.calls.opened, [cdnPreview]);
+    action(detail, "Retour aux résultats").onPress();
+    const back = f.calls.pages.at(-1);
+    assert.equal(detail.revoked, true);
+    buttons(back)[3].onPress();
+    assert.deepEqual(buttons(f.calls.pages.at(-1)).map(button => button.label), ["Copier le lien", "Retour aux résultats"]);
+    assert.equal(f.calls.favorites, 1);
+});
+
+test("pagination preserves provider order and revokes older page actions", async () => {
+    const f = fixture({ enabled: true });
+    const values = Array.from({ length: 14 }, (_, index) => row(`https://media.tenor.com/xyz/gif-${index}.gif`));
+    f.read(async () => values);
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const first = f.calls.pages.at(-1);
+    assert.match(first.sections[0].text, /page 1\/3/);
+    const stale = buttons(first)[0];
+    action(first, "Suivante").onPress();
+    const second = f.calls.pages.at(-1);
+    assert.equal(first.revoked, true);
+    const count = f.calls.pages.length;
+    stale.onPress();
+    assert.equal(f.calls.pages.length, count);
+    assert.match(second.sections[0].text, /page 2\/3/);
+    assert.match(buttons(second)[0].label, /gif 6\.gif/);
+    action(second, "Suivante").onPress();
+    const last = f.calls.pages.at(-1);
+    assert.match(last.sections[0].text, /page 3\/3/);
+    assert.match(buttons(last)[0].label, /gif 12\.gif/);
+    assert.equal(buttons(last).length, 3);
+    action(last, "Précédente").onPress();
+    assert.match(f.calls.pages.at(-1).sections[0].text, /page 2\/3/);
+    assert.equal(f.calls.favorites, 1);
+});
+
+test("invalid inputs or missing positive account attribution never read native favorites", async () => {
+    const f = fixture({ enabled: true });
+    for (const value of ["a".repeat(121), "a\nb", "\u202Ecat", 123]) f.search(value);
+    f.search("cat", { currentUserId: otherUser });
+    f.search("cat", { channelId: otherUser });
+    f.account(null);
+    f.search("cat");
+    await setImmediate();
+    assert.equal(f.calls.favorites, 0);
+    assert.equal(f.calls.me, 0);
+    f.account(userId);
+    f.cache(otherUser);
+    f.search("cat");
+    await setImmediate();
+    assert.equal(f.calls.favorites, 0);
+    assert.equal(f.calls.me, 1);
+    assert.deepEqual(f.calls.pages, []);
+});
+
+test("reading is bound to the account, and a switch, changed filter, disable or unload revokes pending results", async () => {
+    for (const revoke of [
+        f => f.switch(otherUser),
+        f => f.account(otherUser),
+        f => f.cache(otherUser),
+        f => f.set("favoriteGifSearchOption", "path"),
+        f => f.set("favoriteGifSearchEnabled", false),
+        f => f.unload()
+    ]) {
+        const f = fixture({ enabled: true });
+        let complete;
+        f.read(() => new Promise(resolve => { complete = resolve; }));
+        f.search("cat");
+        await setImmediate();
+        assert.equal(f.calls.favorites, 1);
+        revoke(f);
+        complete(rows);
+        await setImmediate();
+        assert.deepEqual(f.calls.pages, []);
+        assert.deepEqual(f.calls.copies, []);
+        assert.deepEqual(f.calls.opened, []);
+    }
+
+    const f = fixture({ enabled: true });
+    f.search("sunset cat");
+    await setImmediate();
+    buttons(f.calls.pages.at(-1))[0].onPress();
+    const detail = f.calls.pages.at(-1);
+    const copying = action(detail, "Copier le lien");
+    const opening = action(detail, "Ouvrir l’aperçu public");
+    f.switch(otherUser);
+    assert.equal(detail.revoked, true);
+    copying.onPress();
+    opening.onPress();
+    assert.deepEqual(f.calls.copies, []);
+    assert.deepEqual(f.calls.opened, []);
+    f.unload();
+    assert.equal(f.command, undefined);
+});
+
+test("no fallback reads or writes are provided without the native favorite reader and page capability", async () => {
+    for (const omit of ["favoriteGifs", "revoke"]) {
+        const f = fixture({ enabled: true }, { omit });
+        assert.equal(f.module, undefined);
+        assert.equal(f.command, undefined);
+    }
+    const f = fixture({ enabled: true });
+    f.read(async () => Array(5_001).fill(rows[0]));
+    f.search("");
+    await setImmediate();
+    assert.deepEqual(f.calls.pages, []);
+    assert.deepEqual(f.calls.replies, ["Impossible de lire les GIF favoris Discord."]);
+});

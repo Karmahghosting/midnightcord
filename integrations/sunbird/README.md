@@ -56,6 +56,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **MarkdownTables** ouvre un tableau aligné depuis le menu du message, avec une option pour consulter le Markdown brut.
 - **ShikiCodeblocks** ouvre les blocs de code complets depuis le menu du message dans le lecteur coloré de Sunbird et copie leur source sur demande.
 - **MessageLinkTooltip** ouvre un aperçu local d’un message cité ou transféré déjà présent dans le cache. Les spoilers restent masqués.
+- **FavoriteGifSearch** recherche dans les favoris du compte actif avec `/midnightcord-chercher-gif`, lorsque le SDK fournit leur lecture native. Les résultats s’affichent dans une page Midnightcord et proposent de copier le lien ou d’ouvrir l’aperçu public disponible. Le mode URL, chemin ou hôte et chemin est inclus dans les réglages portables.
 - **JumpTo** utilise la recherche Discord à la demande dans le salon actif d’un serveur. Le menu d’un message permet de retrouver le lien du premier ou dernier message indexé de son auteur. Le menu du salon actif propose aussi le lien du dernier message, y compris dans les messages privés. Le résultat s’affiche avant la copie.
 - **CompactMode** regroupe les boutons de Midnightcord derrière **Ouvrir les actions regroupées** dans Backpack, avec un réglage pour réafficher les boutons séparément.
 - **StealthMode** masque les boutons Midnightcord, Backpack compris. Le raccourci Ctrl+Maj+H ou le réglage **Mode discret Midnightcord** réaffiche les boutons. Les commandes et les modules restent actifs.

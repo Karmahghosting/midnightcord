@@ -1,0 +1,261 @@
+/*
+ * Midnightcord port of FavoriteGifSearch by Aria.
+ * Copyright (c) 2023 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import {
+    maxSunbirdNativeFavoriteRows,
+    readSunbirdNativeGifRows,
+    type SunbirdNativeGifReader
+} from "./gif-teams-native-favorites.mjs";
+import { isSnowflake } from "./portable-settings.mjs";
+
+type SearchOption = "url" | "path" | "hostandpath";
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type Select = { type: "select"; title: string; default: SearchOption; options: { value: SearchOption; label: string; }[]; onChange(): void; };
+type Context = {
+    currentUserId: string | null;
+    channelId?: string | null;
+    options?: Record<string, unknown>;
+    reply(text: string): void;
+};
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Page = { revoke(): void; };
+
+interface Host {
+    settings: { define(schema: {
+        favoriteGifSearchEnabled: Switch;
+        favoriteGifSearchOption: Select;
+    }): {
+        readonly favoriteGifSearchEnabled: boolean;
+        readonly favoriteGifSearchOption: unknown;
+    }; };
+    commands?: { register(command: {
+        name: string;
+        description: string;
+        options: { name: string; description: string; type: "text"; required: boolean; maxLength: number; }[];
+        execute(text: string, context: Context): void;
+    }): (() => void) | void; };
+    discord?: Partial<SunbirdNativeGifReader>;
+    ui: {
+        currentPlace?(): { currentUserId: string | null; channelId?: string | null; };
+        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        copy?(text: string): void;
+        openUrl?(url: string): void;
+        toast?(text: string): void;
+    };
+    onAccountSwitch?(handler: (accountId: string) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const pageSize = 6;
+const maxQuery = 120;
+const title = "Rechercher dans les GIF favoris";
+const modeLabels: Record<SearchOption, string> = {
+    url: "URL entière",
+    path: "Chemin",
+    hostandpath: "Hôte et chemin"
+};
+const specialHosts = new Set(["media.discordapp.net", "tenor.com"]);
+
+function mode(value: unknown): SearchOption {
+    return value === "url" || value === "path" ? value : "hostandpath";
+}
+
+function searchQuery(value: unknown) {
+    if (value === undefined) return "";
+    if (typeof value !== "string" || value.length > maxQuery || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value)) return;
+    return value.trim().toLowerCase();
+}
+
+function parts(url: string) {
+    // Shared favorites validation guarantees a normalized HTTPS URL with a path.
+    const tail = url.slice(8);
+    const slash = tail.indexOf("/");
+    const host = tail.slice(0, slash);
+    const path = tail.slice(slash).split("?", 1)[0];
+    return { host, path, leaf: path.split("/").at(-1) ?? path };
+}
+
+function score(term: string, candidate: string) {
+    let cursor = -1;
+    for (let index = 0; index < term.length; index++) {
+        cursor = candidate.indexOf(term[index], cursor + 1);
+        if (cursor === -1) return;
+    }
+    // Classic scores each hit +1 and each miss before the last hit -1.
+    return 2 * term.length - cursor - 1;
+}
+
+function find(gifs: readonly GifInput[], term: string, option: SearchOption) {
+    if (!term) return gifs;
+    const matches: { gif: GifInput; rank: number; index: number; }[] = [];
+    for (const [index, gif] of gifs.entries()) {
+        const { host, path, leaf } = parts(gif.url);
+        const fragment = specialHosts.has(host) ? leaf : path;
+        const value = option === "url" ? gif.url : option === "path" ? fragment : host + " " + fragment;
+        const rank = score(term, value.replace(/(%20|[_-])/g, " ").toLowerCase());
+        if (rank !== undefined) matches.push({ gif, rank, index });
+    }
+    return matches.sort((left, right) => right.rank - left.rank || left.index - right.index).map(({ gif }) => gif);
+}
+
+function rowLabel(gif: GifInput) {
+    const { host, leaf } = parts(gif.url);
+    let name = leaf;
+    try { name = decodeURIComponent(name); } catch { }
+    const plain = [...name.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "").replace(/[_-]/g, " ").trim()];
+    const caption = plain.slice(0, 68).join("") + (plain.length > 68 ? "…" : "");
+    return caption && caption !== host ? caption + " · " + host : host;
+}
+
+export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; } = {}) {
+    const { commands, discord, ui } = host;
+    if (typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function" || typeof ui.currentPlace !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || typeof commands?.register !== "function"
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
+    const open = ui.openRevocablePage.bind(ui);
+    const copy = ui.copy.bind(ui);
+    let active = true;
+    let page: Page | undefined;
+    let reading: object | undefined;
+    let generation = 0;
+    const settings = host.settings.define({
+        favoriteGifSearchEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: invalidate },
+        favoriteGifSearchOption: {
+            type: "select", title: "Rechercher dans", default: mode(defaults.searchOption), onChange: invalidate,
+            options: [
+                { value: "url", label: modeLabels.url },
+                { value: "path", label: modeLabels.path },
+                { value: "hostandpath", label: modeLabels.hostandpath }
+            ]
+        }
+    });
+
+    function closePage() {
+        const previous = page;
+        page = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    function invalidate() {
+        generation++;
+        reading = undefined;
+        closePage();
+    }
+
+    function foreground() {
+        if (!active || settings.favoriteGifSearchEnabled !== true) return;
+        try {
+            const id = ui.currentPlace?.().currentUserId;
+            if (isSnowflake(id)) return id;
+        } catch { }
+    }
+
+    function notice(text: string) { try { ui.toast?.(text); } catch { } }
+
+    function resultPages(gifs: readonly GifInput[], filter: SearchOption, valid: () => boolean) {
+        // Every callback also checks that its page still owns the active view.
+        function show(heading: string, build: (button: (label: string, run: () => void) => Button) => Section[]) {
+            if (!valid()) return;
+            closePage();
+            let panel: Page | undefined;
+            const button = (label: string, run: () => void) => ({ label, onPress() {
+                if (!panel || page !== panel) return;
+                if (!valid()) return closePage();
+                try { run(); } catch { notice("Impossible de réaliser cette action."); }
+            } });
+            try { panel = page = open({ title: heading, sections: build(button) }); }
+            catch { if (valid()) notice("Impossible d’afficher les résultats GIF."); }
+        }
+
+        function results(offset: number) {
+            show("GIF favoris Discord", button => {
+                const totalPages = Math.ceil(gifs.length / pageSize);
+                const sections: Section[] = [
+                    { type: "text", text: gifs.length
+                        ? `${gifs.length} GIF · page ${offset / pageSize + 1}/${totalPages} · ${modeLabels[filter]}`
+                        : "Aucun GIF ne correspond à cette recherche." }
+                ];
+                for (const gif of gifs.slice(offset, offset + pageSize)) {
+                    sections.push({ type: "buttons", buttons: [button(rowLabel(gif), () => preview(gif, offset))] });
+                }
+                const navigation: Button[] = [];
+                if (offset > 0) navigation.push(button("Précédente", () => results(offset - pageSize)));
+                if (offset + pageSize < gifs.length) navigation.push(button("Suivante", () => results(offset + pageSize)));
+                if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
+                return sections;
+            });
+        }
+
+        function preview(gif: GifInput, offset: number) {
+            show(rowLabel(gif), button => {
+                const dimensions = gif.width && gif.height ? `\n${gif.width} × ${gif.height}` : "";
+                const buttons = [button("Copier le lien", () => { copy(gif.url); notice("Lien du GIF copié."); })];
+                if (gif.src && typeof ui.openUrl === "function") {
+                    buttons.push(button("Ouvrir l’aperçu public", () => ui.openUrl?.(gif.src)));
+                }
+                buttons.push(button("Retour aux résultats", () => results(offset)));
+                return [
+                    { type: "text", text: gif.url + dimensions },
+                    { type: "buttons", buttons }
+                ];
+            });
+        }
+
+        results(0);
+    }
+
+    async function search(id: string, query: string, report: (text: string) => void) {
+        if (foreground() !== id || reading) return;
+        invalidate();
+        const ticket = reading = {};
+        const revision = generation;
+        const filter = mode(settings.favoriteGifSearchOption);
+        const valid = () => revision === generation && foreground() === id && mode(settings.favoriteGifSearchOption) === filter;
+        try {
+            const rows = await readSunbirdNativeGifRows(reader, id, valid, maxSunbirdNativeFavoriteRows);
+            if (!valid()) return;
+            if (rows) resultPages(find(rows.gifs, query, filter), filter, valid);
+            else report("Impossible de vérifier les GIF favoris de ce compte.");
+        } catch {
+            if (valid()) report("Impossible de lire les GIF favoris Discord.");
+        } finally {
+            if (reading === ticket) reading = undefined;
+        }
+    }
+
+    const removeCommand = commands.register({
+        name: "midnightcord-chercher-gif",
+        description: "Recherche dans tes GIF favoris Discord sans modifier ta liste.",
+        options: [{ name: "recherche", description: "Texte à retrouver dans le lien du GIF", type: "text", required: false, maxLength: maxQuery }],
+        execute(_text, context) {
+            if (!active) return;
+            if (settings.favoriteGifSearchEnabled !== true) return context.reply("Active la recherche de GIF favoris dans les réglages Midnightcord.");
+            const id = resolveSunbirdCommandAccount(ui, context);
+            if (!id || id !== foreground()) return;
+            const query = searchQuery(context.options?.recherche);
+            if (query === undefined) return context.reply("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+            void search(id, query, text => context.reply(text));
+        }
+    });
+    host.onAccountSwitch(invalidate);
+    host.onUnload(() => { active = false; invalidate(); removeCommand?.(); });
+
+    return {
+        title: "FavoriteGifSearch",
+        description: "Cherche par URL, chemin ou hôte parmi les favoris Discord disponibles.",
+        get buttons(): Button[] {
+            if (!active || settings.favoriteGifSearchEnabled !== true) return [];
+            return [{ label: "Parcourir mes GIF favoris", onPress() {
+                const id = foreground();
+                if (id) void search(id, "", notice);
+            } }];
+        }
+    };
+}

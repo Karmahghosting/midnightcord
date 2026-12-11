@@ -31,6 +31,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     JumpTo: "jumpToEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
+    FavoriteGifSearch: "favoriteGifSearchEnabled",
     PreviewMessage: "previewMessageEnabled",
     PermissionsViewer: "permissionsViewerEnabled",
     SecretGuard: "secretGuardEnabled",
@@ -107,6 +108,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
 export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
     ViewIcons: { format: ["webp", "png", "jpg"], imgSize: ["128", "256", "512", "1024", "2048", "4096"] },
+    FavoriteGifSearch: { searchOption: ["url", "path", "hostandpath"] },
     RealtimeTimestamps: { format: ["HH:mm:ss", "HH:mm:ss.SSS", "h:mm:ss A", "h:mm:ss.SSS A"] },
     ShowTimeoutDuration: { displayStyle: ["ssalggnikool", "tooltip"] },
     Abbreviation: { matchMode: ["word", "exact"] },
@@ -242,6 +244,7 @@ export const portableSettingFields = [
     { plugin: "AnonymiseFileNames", option: "consistent", key: "anonymiseFileNamesConsistent", validateText: isSafeFilenameStem },
     { plugin: "AnonymiseFileNames", option: "dateFormat", key: "anonymiseFileNamesDateFormat", validateText: isFilenameDateFormat },
     { plugin: "AnonymiseFileNames", option: "spoilerMessages", key: "anonymiseFileNamesSpoilerMessages" },
+    { plugin: "FavoriteGifSearch", option: "searchOption", key: "favoriteGifSearchOption", choices: portableChoices.FavoriteGifSearch.searchOption },
     { plugin: "SaveFavoriteGIFs", option: "showToolboxButton", key: "saveFavoriteGifsShowToolboxButton" },
     { plugin: "EncryptedMessage", option: "pbkdf2Iterations", key: "encryptedMessageIterations",
         validateNumber: isEncryptedMessageIterations, nativeNumericSelect: true },
