@@ -169,7 +169,8 @@ test("the bundled cipher and UTF-8 fallback run without browser or Node runtime 
         globalName: "portable",
         write: false
     });
-    const isolated = { key, discordId, bytes: Array.from(ciphertext) };
+    const boundaryText = "x".repeat(8_191) + "🩵" + "é".repeat(8_192) + "fin";
+    const isolated = { key, discordId, bytes: Array.from(ciphertext), boundaryBytes: Array.from(Buffer.from(boundaryText)) };
     const source = [
         outputFiles[0].text,
         "const session = portable.createSunbirdCloudCrypto(key);",
@@ -179,11 +180,13 @@ test("the bundled cipher and UTF-8 fallback run without browser or Node runtime 
         '    if (!invalidUtf8) throw new Error("Malformed UTF-8 was accepted");',
         "    const decoded = portable.decodeSunbirdCloudText(session.decrypt(new Uint8Array(bytes)));",
         "    const ciphertext = Array.from(session.encrypt(decoded, () => new Uint8Array(12).fill(2)));",
-        "    ({ ciphertext, teams: session.getGifTeamsAuthorization(discordId), consent: session.signGifTeamsConsent(discordId, 'sharing') });",
+        "    const boundary = portable.decodeSunbirdCloudText(new Uint8Array(boundaryBytes));",
+        "    ({ ciphertext, boundary, teams: session.getGifTeamsAuthorization(discordId), consent: session.signGifTeamsConsent(discordId, 'sharing') });",
         "} finally { session.close(); }"
     ].join("\n");
     const result = runInNewContext(source, isolated);
     assert.equal(await cloudCrypto.decryptCloudPayload(key, new Uint8Array(result.ciphertext)), settings);
+    assert.equal(result.boundary, boundaryText);
     assert.equal(result.teams, await cloudCrypto.deriveGifTeamsAuthorization(key, discordId));
     assert.equal(result.consent, await signConsentWithWebCrypto(key, discordId, "sharing"));
 });

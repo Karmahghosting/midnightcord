@@ -66,17 +66,21 @@ export function decodeSunbirdCloudText(bytes: Uint8Array) {
     const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
     const hex = "0123456789ABCDEF";
     const chunks: string[] = [];
-    let chunk = "";
-    for (let index = start; index < bytes.length; index++) {
-        const byte = bytes[index];
-        chunk += "%" + hex[byte >>> 4] + hex[byte & 15];
-        if (chunk.length >= 24_576) {
-            chunks.push(chunk);
-            chunk = "";
+    for (let offset = start; offset < bytes.length;) {
+        const cutoff = Math.min(offset + 8_192, bytes.length);
+        let end = cutoff;
+        // Keep any UTF-8 scalar that straddles the boundary in the next chunk.
+        while (end < bytes.length && (bytes[end] & 0xc0) === 0x80 && end > cutoff - 3) end--;
+        if (end < bytes.length && (bytes[end] & 0xc0) === 0x80) throw new URIError("UTF-8 invalide.");
+        let encoded = "";
+        for (let index = offset; index < end; index++) {
+            const byte = bytes[index];
+            encoded += "%" + hex[byte >>> 4] + hex[byte & 15];
         }
+        chunks.push(decodeURIComponent(encoded));
+        offset = end;
     }
-    chunks.push(chunk);
-    return decodeURIComponent(chunks.join(""));
+    return chunks.join("");
 }
 
 function encodePlaintext(text: string) {

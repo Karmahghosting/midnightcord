@@ -158,6 +158,8 @@ Pour lire une sauvegarde Cloud, fournis la clé sur l’entrée standard de `cor
 
 Dans le composeur Discord, sélectionne la commande locale `/midnightcord-restaurer` dans la section Sunbird. Choisis le fichier dans le sélecteur et vérifie l’aperçu avant de confirmer l’application à cette installation. Sunbird v0.8.1 permet de restaurer les listes de choix prises en charge. L’application des interrupteurs par import dépend du support des interrupteurs modifiables dans Sunbird. [PR Sunbird pour les interrupteurs](https://github.com/sunbird-tools/sunbird/pull/626)
 
+La même commande accepte un export Vencord de 8 Mio maximum. Si Sunbird permet de modifier le QuickCSS, tu peux choisir dans l’aperçu d’importer les réglages, la feuille QuickCSS ou les deux. L’aperçu indique quand la feuille sélectionnée remplacera celle qui est enregistrée.
+
 Les formats de date de **CustomTimestamps** sont repris depuis `formats` dans la sauvegarde. Le build peut les utiliser comme valeurs initiales. L’import en direct et la synchronisation nécessitent un hôte Sunbird qui expose un setter pour les champs texte. Les autres champs de date restent conservés dans la sauvegarde Cloud.
 
 Le bouton **Copier mes réglages** dans Backpack produit un JSON compatible avec `--cloud-json-update-settings`. Enregistre-le dans un fichier pour envoyer ces valeurs dans une sauvegarde Cloud existante via la commande de mise à jour.

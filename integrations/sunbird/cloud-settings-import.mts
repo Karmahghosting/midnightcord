@@ -5,12 +5,13 @@
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
+import { maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss } from "./cloud-file-quickcss.mjs";
 import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
-import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
+import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 
@@ -386,8 +387,8 @@ export function registerCloudSettingsImport(
 
     host.commands.register({
         name: "midnightcord-restaurer",
-        description: "Restaurer les réglages Midnightcord depuis un fichier exporté",
-        options: [{ name: "fichier", type: "attachment", description: "Fichier JSON de réglages Sunbird", required: true }],
+        description: "Restaurer les réglages et le QuickCSS depuis un export Midnightcord ou Vencord",
+        options: [{ name: "fichier", type: "attachment", description: "Export JSON Midnightcord ou Vencord", required: true }],
         async execute(_args, context) {
             if (unloaded) return;
             const reply = (message: string) => {
@@ -401,45 +402,76 @@ export function registerCloudSettingsImport(
 
             const file = context.options?.fichier;
             const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
-            if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > maxPortableSettingsBytes) {
-                return reply("Sélectionne le fichier JSON de réglages exporté pour Sunbird.");
+            if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > maxVencordExportBytes) {
+                return reply("Sélectionne un export JSON Midnightcord ou Vencord de 8 Mio maximum.");
             }
 
             const ticket = {};
             pending = ticket;
             try {
+                const active = () => pending === ticket && isActiveAccount(context.currentUserId);
+                let exportData: unknown;
                 let preferences;
                 try {
                     const text = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "");
-                    preferences = readSunbirdPreferencesFromObject(JSON.parse(text), { preserveMissing: true });
+                    exportData = JSON.parse(text);
+                    preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true });
                 } catch {
-                    return reply("Le fichier de réglages Sunbird est illisible.");
+                    return reply("Le fichier de réglages est illisible.");
                 }
 
                 const proposed = plan(preferences);
                 const { changes, unavailable } = proposed;
+                let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
+                let cssNotice = "";
+                try {
+                    const css = readVencordExportQuickCss(exportData);
+                    if (css !== undefined) cssPlan = prepareVencordQuickCssImport(host.themes, css, active);
+                } catch { cssNotice = "Le QuickCSS de l’export est invalide ou trop volumineux pour Sunbird."; }
+                if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
+                if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
+                const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
+                const settingsPreview = previewPlan(proposed).trim();
+                const notes = [settingsPreview, cssNotice].filter(Boolean).join("\n\n");
+                if (!changes.length && !css) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
 
-                const unavailableText = unavailable.length ? "\n\nRéglages indisponibles pour cet import\n" + unavailable.join("\n") : "";
-                if (!changes.length) {
-                    return reply(unavailable.length ? "Aucun réglage modifiable sur cette version." + unavailableText : "Aucun réglage à modifier.");
-                }
-                const selected = await host.ui.showSheet({
+                const actions = [];
+                if (changes.length) actions.push({ label: css ? "Appliquer les réglages" : "Appliquer", settings: true, css: false });
+                if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
+                if (css) actions.push({ label: "Importer le QuickCSS", settings: false, css: true });
+                const selected = actions[await host.ui.showSheet({
                     title,
-                    text: "Ces réglages seront appliqués à cette installation Sunbird.\n\n" + previewPlan(proposed),
-                    options: ["Appliquer", "Annuler"]
-                });
-                if (pending !== ticket || selected !== 0) return;
-                if (changes.some(({ key, previous }) => settings[key] !== previous)) {
+                    text: [notes, css?.preview].filter(Boolean).join("\n\n"),
+                    options: [...actions.map(({ label }) => label), "Annuler"]
+                })];
+                if (!active() || !selected) return;
+                const settingsUnchanged = () => changes.every(({ key, previous }) => settings[key] === previous);
+                if (selected.settings && !settingsUnchanged()) {
                     return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
                 }
 
-                const { applied, needsRestart } = apply(changes);
-                if (!applied) {
-                    return reply("La restauration a échoué. Vérifie les réglages Sunbird avant de réessayer.");
+                if (selected.css && css) {
+                    const outcome = css.apply();
+                    if (!active()) return;
+                    if (outcome === "stale") return reply("Le QuickCSS a changé pendant l’aperçu. Relance la restauration.");
+                    if (outcome === "failed") return reply("Impossible d’appliquer le QuickCSS.");
                 }
-                reply(changes.length + (needsRestart
-                    ? " réglage(s) enregistré(s). Redémarre le plugin pour terminer l’application."
-                    : " réglage(s) appliqué(s)."));
+                if (!selected.settings) return reply("Le QuickCSS a été appliqué.");
+
+                const unchanged = settingsUnchanged();
+                const { applied, needsRestart } = unchanged ? apply(changes) : { applied: false, needsRestart: false };
+                if (!active()) return;
+                if (!applied) {
+                    const reverted = selected.css ? css?.rollback() : undefined;
+                    if (!active()) return;
+                    const detail = reverted === "restored" ? " Le QuickCSS précédent a été rétabli."
+                        : reverted ? " Le QuickCSS doit être vérifié." : "";
+                    return reply((unchanged ? "La restauration a échoué. Vérifie les réglages Sunbird avant de réessayer."
+                        : "Les réglages ont changé pendant l’application. Relance la restauration.") + detail);
+                }
+                reply(changes.length + " réglage(s) appliqué(s)."
+                    + (selected.css ? " Le QuickCSS a été appliqué." : "")
+                    + (needsRestart ? " Redémarre le plugin pour terminer l’application." : ""));
             } catch {
                 if (pending === ticket) reply("Impossible de terminer la restauration Cloud.");
             } finally {

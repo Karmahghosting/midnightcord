@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { maxVencordExportBytes } from "../cloud-file-quickcss.mts";
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
 
@@ -10,7 +11,7 @@ const account = "123456789012345678";
 const otherAccount = "223456789012345678";
 const privateFixture = "fixture-sensitive-content";
 
-function fixture({ writableSwitches = [], writableTimestamp = false, failingKey } = {}) {
+function fixture({ writableSwitches = [], writableTimestamp = false, failingKey, quickCss } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
         messageRemindersEnabled: false, viewIconsFormat: "webp", googleThatEngine: "Google", ingtoninatorMode: "active",
@@ -31,6 +32,7 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey 
     const sheets = [];
     const replies = [];
     const copied = [];
+    const theme = { css: quickCss, writes: [] };
     let activeCommand;
     let switchAccount;
     const definitions = {};
@@ -53,6 +55,16 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey 
         commands: { register(command) { activeCommand = command; } },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload() {},
+        themes: quickCss === undefined ? undefined : {
+            supported: () => true,
+            quickCss: () => theme.css,
+            setQuickCss(next, expected) {
+                if (theme.css !== expected) return false;
+                theme.writes.push({ next, expected });
+                theme.css = next;
+                return true;
+            }
+        },
         ui: { copy(text) { copied.push(JSON.parse(text)); }, showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve })) }
     }, definitions, settings);
     const run = (text, userId = account) => activeCommand.execute("", {
@@ -60,7 +72,7 @@ function fixture({ writableSwitches = [], writableTimestamp = false, failingKey 
         options: { fichier: { filename: "midnightcord-sunbird.json", contentType: "application/json", data: Buffer.from(text) } },
         reply(message) { replies.push(message); return "fixture-reply"; }
     });
-    return { command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, copied, exportSettings: module.buttons[0].onPress };
+    return { command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, copied, theme, exportSettings: module.buttons[0].onPress };
 }
 
 test("the local attachment command requires an account and restores only present writable settings after confirmation", async () => {
@@ -170,27 +182,94 @@ test("nested timestamp options restore and export using writable text accessors"
     assert.deepEqual(nextHost.copied[0].plugins.CustomTimestamps, { formats: { cozyFormat: formats.cozyFormat } });
 });
 
-test("the restore command accepts a formatted multibyte export up to the shared byte limit", async () => {
+test("the restore command accepts formatted exports above the portable settings bound", async () => {
     const plugins = {};
     const textSettings = {
         ToneIndicators: "!", WriteUpperCase: "http, https, ok", CustomTimestamps: "[日] YYYY-MM-DD " + "時".repeat(60),
         MessageNotifier: "222222222222222221", PolishWording: "ok,brb"
     };
     for (const field of portableSettingFields) {
-        const value = field.validateText ? textSettings[field.plugin] : field.choices ? field.choices[0] : false;
+        const value = field.validateText ? textSettings[field.plugin] : field.choices ? field.choices[0] : field.validateNumber ? 2 : false;
         writePortableSetting(plugins[field.plugin] ??= {}, field, value);
     }
     const data = JSON.stringify({ plugins }, null, 2);
     const size = Buffer.byteLength(data);
     assert.ok(size > 4_096 && size <= maxPortableSettingsBytes);
-    const padded = data + " ".repeat(maxPortableSettingsBytes - size);
+    const padded = data + " ".repeat(maxPortableSettingsBytes - size + 8_192);
     const local = fixture({ writableTimestamp: true });
-    await local.run(padded + " ");
+    await local.run(" ".repeat(maxVencordExportBytes + 1));
     assert.equal(local.sheets.length, 0);
-    assert.match(local.replies.at(-1), /Sélectionne le fichier JSON/);
+    assert.match(local.replies.at(-1), /8 Mio maximum/);
     const pending = local.run(padded);
     assert.match(local.sheets[0].text, /Format d’horodatage/);
     local.sheets[0].resolve(0);
     await pending;
     assert.equal(local.values.customTimestampsCozyFormat, plugins.CustomTimestamps.formats.cozyFormat);
+});
+
+const existingCss = ".existing {color: red}";
+const importedCss = ".new {color: blue}";
+const combinedExport = quickCss => JSON.stringify({
+    settings: { plugins: { UnitConverter: { myUnits: "metric" }, MessageReminders: { enabled: true } } }, quickCss
+});
+
+test("a Vencord export can apply settings and QuickCSS together without applying either during preview", async () => {
+    const f = fixture({ quickCss: existingCss, writableSwitches: ["messageRemindersEnabled"] });
+    const pending = f.run(combinedExport(importedCss));
+    assert.deepEqual(f.sheets[0].options, ["Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Annuler"]);
+    assert.match(f.sheets[0].text, /impérial → métrique/);
+    assert.ok(f.sheets[0].text.includes(importedCss));
+    assert.equal(f.theme.css, existingCss);
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    f.sheets[0].resolve(1);
+    await pending;
+    assert.deepEqual(f.theme.writes, [{ next: importedCss, expected: existingCss }]);
+    assert.equal(f.values.unitConverterUnits, "metric");
+    assert.match(f.replies.at(-1), /QuickCSS a été appliqué/);
+});
+
+test("CSS-only imports and explicit empty sheets are separate from settings", async () => {
+    const f = fixture({ quickCss: existingCss });
+    const onlyCss = f.run(combinedExport(importedCss));
+    f.sheets[0].resolve(2);
+    await onlyCss;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, importedCss);
+    const clearCss = f.run(JSON.stringify({ settings: { plugins: {} }, quickCss: "" }));
+    assert.match(f.sheets[1].text, /effacera le QuickCSS/);
+    assert.deepEqual(f.sheets[1].options, ["Importer le QuickCSS", "Annuler"]);
+    f.sheets[1].resolve(0);
+    await clearCss;
+    assert.equal(f.theme.css, "");
+});
+
+test("unsupported or concurrently changed QuickCSS never causes a partial migration", async () => {
+    const stock = fixture();
+    const settingsOnly = stock.run(combinedExport(importedCss));
+    assert.deepEqual(stock.sheets[0].options, ["Appliquer", "Annuler"]);
+    assert.match(stock.sheets[0].text, /permet de le modifier/);
+    stock.sheets[0].resolve(0);
+    await settingsOnly;
+    assert.equal(stock.values.unitConverterUnits, "metric");
+    assert.deepEqual(stock.theme.writes, []);
+
+    const f = fixture({ quickCss: existingCss });
+    const stale = f.run(combinedExport(importedCss));
+    f.theme.css = ".concurrent {}";
+    f.sheets[0].resolve(1);
+    await stale;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, ".concurrent {}");
+    assert.deepEqual(f.theme.writes, []);
+});
+
+test("a failed settings write rolls back the QuickCSS part of the same import", async () => {
+    const f = fixture({ quickCss: existingCss, writableSwitches: ["messageRemindersEnabled"], failingKey: "messageRemindersEnabled" });
+    const pending = f.run(combinedExport(importedCss));
+    f.sheets[0].resolve(1);
+    await pending;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, existingCss);
+    assert.deepEqual(f.theme.writes.map(({ next }) => next), [importedCss, existingCss]);
+    assert.match(f.replies.at(-1), /QuickCSS précédent a été rétabli/);
 });
