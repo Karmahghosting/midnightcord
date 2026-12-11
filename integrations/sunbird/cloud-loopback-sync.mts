@@ -18,6 +18,7 @@ const revisionPattern = /^"[1-9]\d{0,15}-[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]"$/;
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 interface PendingWrite {
     plugins: Preferences;
+    canSend?(): boolean;
     acknowledge(): void;
 }
 interface LoopbackResponse {
@@ -122,7 +123,7 @@ export function registerSunbirdCloudLoopback<Baseline>(
                     current.unacknowledged = undefined;
                 }
                 const pending = reconcile(preferences, current.baseline, current.canWrite);
-                if (current.canWrite && pending && currentSession(current)) {
+                if (current.canWrite && pending && currentSession(current) && pending.canSend?.() !== false) {
                     const body = JSON.stringify({ schema: 1, plugins: pending.plugins });
                     if (!isWithinPortableSettingsLimit(body)) throw new Error();
                     current.unacknowledged = { revision, pending };

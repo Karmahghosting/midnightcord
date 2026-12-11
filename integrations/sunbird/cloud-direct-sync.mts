@@ -34,6 +34,7 @@ type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
 type DirectMode = SunbirdCloudMode | "manual";
 interface PendingWrite {
     plugins: SunbirdPreferences;
+    canSend?(): boolean;
     acknowledge(): void;
 }
 
@@ -115,6 +116,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
+        sendingSettings?: PendingWrite;
         css?: ReturnType<typeof prepareSunbirdQuickCss>;
         settingsCheckpoint?: SunbirdUploadItem;
         cssCheckpoint?: SunbirdUploadItem;
@@ -253,6 +255,9 @@ export function registerSunbirdCloudDirect<Baseline>(
                 // precede the request. Recheck the account and association at dispatch.
                 if (!await checkRememberedOwner(started) || !ownsRememberedProfile(started)) throw new SunbirdCloudJsonError("credential_changed");
             }
+            if (init.method === "PUT" && started.sendingSettings?.canSend?.() === false) {
+                throw new SunbirdCloudJsonError("credential_changed");
+            }
             return host.fetch(url, init);
         }, crypto.getAuthorization);
         const started: Session = {
@@ -362,17 +367,23 @@ export function registerSunbirdCloudDirect<Baseline>(
         const pending = reconcileSettings(snapshot.preferences, current.settings, Boolean(nonceSource), !current.uploadOnly, checkpoint);
         current.settingsSnapshot = snapshot;
         if (checkpoint && !await checkpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
-        if (!nonceSource || !pending || !isCurrent(current)) return;
+        if (!nonceSource || !pending) return;
+        const canSend = () => isCurrent(current) && pending.canSend?.() !== false;
+        if (!canSend()) return;
 
         current.unacknowledged = { revision: entry.etag, pending };
+        current.sendingSettings = pending;
         try {
-            const saved = await writeSunbirdCloudJsonSettings(current.cloud, current.crypto, entry, pending.plugins, nonceSource, () => isCurrent(current));
+            const saved = await writeSunbirdCloudJsonSettings(current.cloud, current.crypto, entry, pending.plugins, nonceSource, canSend);
             if (isCurrent(current)) {
                 pending.acknowledge();
                 if (checkpoint && !await checkpoint.save(saved)) throw new SunbirdCloudJsonError("credential_changed");
             }
         } catch (error) {
-            if (!(error instanceof SunbirdCloudJsonError) || error.code !== "version_conflict") throw error;
+            if (!(error instanceof SunbirdCloudJsonError)
+                || (error.code !== "version_conflict" && (error.code !== "credential_changed" || canSend()))) throw error;
+        } finally {
+            current.sendingSettings = undefined;
         }
         current.unacknowledged = undefined;
     }

@@ -182,12 +182,12 @@ export function registerCloudSettingsImport(
 
     function readSyncSetting(field: SettingField, uploadOnly: boolean) {
         const { key } = field;
-        if (sharedSettingTitles.has(key) && !uploadOnly) return;
+        const outgoingOnly = uploadOnly || sharedSettingTitles.has(key);
         const property = Object.getOwnPropertyDescriptor(settings, key);
-        if (uploadOnly) {
+        if (outgoingOnly) {
             if ((!property || !Object.hasOwn(definitions, key) || !definitions[key]) && !readOnlySettings[key]) return;
         } else if (!property?.set) return;
-        const local = uploadOnly ? readLocalSetting(key) : settings[key];
+        const local = outgoingOnly ? readLocalSetting(key) : settings[key];
         const stored = backupValue(field, local);
         if (local !== undefined && stored !== undefined) return { local, stored };
     }
@@ -230,6 +230,15 @@ export function registerCloudSettingsImport(
         };
     }
 
+    function maySendWasmSettings(sent: ReadonlyMap<string, Value>) {
+        return () => {
+            for (const [key, value] of sent) {
+                if (sharedSettingTitles.has(key) && readOnlySettings[key]?.read() !== value) return false;
+            }
+            return true;
+        };
+    }
+
     function reconcileRemembered(preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem, applyIncoming: boolean) {
         const plugins: Preferences = {};
         const sent = new Map<string, Value>();
@@ -246,8 +255,9 @@ export function registerCloudSettingsImport(
             }
             const { local, stored } = value;
             const remote = preferenceValue(preferences, field) ?? null;
-            const initial = fresh || !applyIncoming ? state.baseline.get(key) : undefined;
-            const action = progress.observe(key, local, remote, initial, applyIncoming);
+            const canReceive = applyIncoming && !sharedSettingTitles.has(key);
+            const initial = fresh || !canReceive ? state.baseline.get(key) : undefined;
+            const action = progress.observe(key, local, remote, initial, canReceive);
             state.baseline.set(key, local);
             if (action === "unverified") changedBeforeVerification = true;
             if (action === "conflict") newConflict = true;
@@ -271,6 +281,7 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
+            canSend: maySendWasmSettings(sent),
             acknowledge() {
                 for (const [key, value] of sent) progress.record(key, value);
             }
@@ -302,7 +313,8 @@ export function registerCloudSettingsImport(
             const { plugin, key } = field;
             const remote = preferenceValue(preferences, field);
             if (remote !== undefined) incoming.set(key, remote);
-            if (applyIncoming && !baseline.has(key)) continue;
+            const canReceive = applyIncoming && !sharedSettingTitles.has(key);
+            if ((canReceive && !baseline.has(key)) || (applyIncoming && !canReceive && !canWrite)) continue;
             const value = readSyncSetting(field, !applyIncoming);
             if (!value) {
                 baseline.delete(key);
@@ -315,7 +327,7 @@ export function registerCloudSettingsImport(
                 continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
-                if (applyIncoming) {
+                if (canReceive) {
                     baseline.delete(key);
                 } else if (local === remote) {
                     baseline.set(key, local);
@@ -356,6 +368,7 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
+            canSend: maySendWasmSettings(sent),
             acknowledge() {
                 for (const [key, value] of sent) {
                     baseline.set(key, value);

@@ -2484,3 +2484,107 @@ test("the two-way companion uses binary CAS against a real Cloud server and pres
     stop();
     wake();
 });
+
+
+test("continuous Cloud sends authorized Rust edits and rechecks the grant before issuing a PUT", { timeout: 8000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const account = "123456789012345678";
+    const auth = { Authorization: "Bearer " + await deriveCloudAuthorization(key) };
+    const savedPreferences = (volume, logVideo) => ({ settings: { plugins: {
+        NotificationVolume: { notificationVolume: volume },
+        VoiceChannelLog: { logVideo, classicOnly: "keep me" }
+    } } });
+    async function putRemote(preferences, etag) {
+        const payload = await encryptCloudPayload(key, JSON.stringify(preferences));
+        const response = await request(settingsPath, {
+            method: "PUT",
+            headers: { ...auth, "If-Match": etag, "Content-Type": "application/octet-stream", "X-Midnightcord-Checksum": await checksumBytes(payload) },
+            body: payload
+        });
+        assert.equal(response.status, etag === "*" ? 201 : 200);
+        return (await response.json()).etag;
+    }
+    async function readRemote() {
+        const response = await request(settingsPath, { headers: auth });
+        const plain = await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer()));
+        return { backup: JSON.parse(plain), etag: response.headers.get("etag") };
+    }
+
+    let volume = 20;
+    let logVideo = true;
+    let revokeOnNonce = false;
+    let nextPoll = Promise.withResolvers();
+    const commands = new Map();
+    const writes = [];
+    const status = [];
+    const cleanup = [];
+    t.after(() => cleanup.forEach(close => close()));
+    await putRemote(savedPreferences(70, true), "*");
+    const noSetter = {};
+    Object.defineProperty(noSetter, "sunbirdVoiceLogVideo", {
+        get: () => true,
+        set() { assert.fail("ordinary JavaScript setters cannot apply WASM settings"); }
+    });
+    registerCloudSettingsImport({
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload(fn) { cleanup.push(fn); },
+        sleep() {
+            const pause = Promise.withResolvers();
+            const previous = nextPoll;
+            nextPoll = Promise.withResolvers();
+            previous.resolve(pause.resolve);
+            return pause.promise;
+        },
+        async fetch(url, init) {
+            if (init.method === "PUT") writes.push(init.headers["If-Match"]);
+            const response = await transport(url, init);
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        ui: {
+            copy() {},
+            currentPlace: () => ({ currentUserId: account }),
+            toast(message) { status.push(message); },
+            async showSheet(sheet) { return sheet.options.indexOf("Envoyer et recevoir les réglages"); }
+        }
+    }, {}, noSetter, { prepareNonceSource: async () => () => {
+        if (revokeOnNonce) logVideo = undefined;
+        return randomBytes(12);
+    } }, undefined, {
+        sunbirdNotificationVolume: { title: "Volume", read: () => volume },
+        sunbirdVoiceLogVideo: { title: "Caméras", read: () => logVideo }
+    });
+
+    const started = nextPoll.promise;
+    await commands.get("midnightcord-cloud-direct").execute("", { currentUserId: account, options: { fichier: { data: Buffer.from(key) } } });
+    let wake = await started;
+    async function poll() {
+        const finished = nextPoll.promise;
+        wake();
+        wake = await finished;
+    }
+    assert.equal(volume, 20);
+    assert.deepEqual(writes, [], "the first remote snapshot cannot override a module that is only authorized for read");
+
+    logVideo = false;
+    await poll();
+    const first = await readRemote();
+    assert.deepEqual(first.backup, savedPreferences(70, false));
+    assert.equal(writes.length, 1);
+
+    volume = 56;
+    await putRemote(savedPreferences(22, false), first.etag);
+    await poll();
+    assert.deepEqual((await readRemote()).backup, savedPreferences(22, false));
+    assert.equal(writes.length, 1);
+    assert.ok(status.some(message => /des deux côtés/u.test(message)));
+
+    logVideo = true;
+    revokeOnNonce = true;
+    await poll();
+    assert.equal(logVideo, undefined);
+    assert.deepEqual((await readRemote()).backup, savedPreferences(22, false));
+    assert.equal(writes.length, 1);
+});

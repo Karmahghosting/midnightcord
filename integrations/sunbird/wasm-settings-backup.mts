@@ -213,7 +213,7 @@ export function registerWasmSettingsBackup(host: Host) {
     host.onUnload(() => { active = false; revokeAll(); });
     return {
         title: "Réglages des modules Rust",
-        description: "Autorise les modules à inclure leurs réglages dans les exports locaux et les sauvegardes Cloud en envoi uniquement.",
+        description: "Autorise les modules à inclure leurs réglages dans les exports locaux et les modes Cloud qui envoient les modifications.",
         prepareWasmRestore: requestWrite && prepareWasmRestore,
         readOnlySettings: Object.fromEntries(wasmSettingsProviders.flatMap(provider =>
             provider.fields.map(field => [field.key, {

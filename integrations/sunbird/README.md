@@ -136,7 +136,7 @@ Pour réunir ChannelBadges, FindReply, MemberCount, MessageNotifier, Permissions
 
 Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, compile avec **--desktop-suite** en plus de **--native-cloud-library-url**. Le nouveau fichier garde le nom **Midnightcord-CloudBidirectional.js** pour réutiliser l’identité et les réglages de cette installation. Donne l’accès **gateway** dans les réglages Sunbird pour activer les outils qui lisent le cache.
 
-Avec **--wasm** et le SDK candidat, Backpack peut inclure le volume des notifications, les filtres du journal vocal et les deux placements de l’état vocal dans les exports locaux et les sauvegardes Cloud en mode envoi uniquement. Sunbird demande un accord par module pour la session en cours. Le journal et l’état vocal restent limités à l’appel actif sur Sunbird.
+Avec **--wasm** et le SDK candidat, Backpack peut inclure le volume des notifications, les filtres du journal vocal et les deux placements de l’état vocal dans les exports locaux et les modes Cloud qui envoient les modifications. Sunbird demande un accord par module pour la session en cours. Le journal et l’état vocal restent limités à l’appel actif sur Sunbird.
 
 Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’état vocal, autorise la lecture du module dans Backpack. Choisis ensuite **Réglages Rust** lors d’une réception Cloud manuelle, ou sélectionne le réglage dans l’import JSON. Sunbird affiche l’ancienne et la nouvelle valeur avant de confirmer leur application sur l’appareil, réglage par réglage.
 
