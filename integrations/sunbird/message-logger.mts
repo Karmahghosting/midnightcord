@@ -9,6 +9,7 @@ import {
     createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
 } from "./message-logger-archive.mts";
 import { createMessageLoggerCache, verifyMessageLoggerCapture, type ConfirmedMention } from "./message-logger-cache.mts";
+import { messageLogImportMaxBytes, parseMessageLoggerImport, type ImportedLogEntry } from "./message-logger-import.mts";
 import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
@@ -17,7 +18,7 @@ import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
 } from "./message-logger-options.mjs";
 import {
-    filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerMaxQueryLength,
+    filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery,
     type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
@@ -70,6 +71,7 @@ type AuthorHistorySelection = { author: string; scope: MessageLogScope; } & (
     { live: Journal; saved?: never; } | { live?: never; saved: MessageLogSnapshot; }
 );
 type HistorySource = { live: Journal; stored?: never; } | { live?: never; stored: MessageLogSnapshot; };
+type ImportedHistory = { live: Journal; entries: ImportedLogEntry[]; expiresAt: number; };
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
@@ -81,7 +83,9 @@ type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageL
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Select = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
-type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
+type LocalSetting =
+    | "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions"
+    | "messageLoggerImportHistory";
 type ArchiveAction = "save" | "open" | "erase";
 type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
@@ -120,6 +124,7 @@ interface Host {
         }): void | (() => void);
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileDownloadResult>;
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (accountId: string) => void): void;
@@ -133,6 +138,9 @@ const maxPending = 64;
 const maxBatch = 100;
 const exclusionsTitle = "Exclusions du journal";
 const archiveExportTitle = "Exporter la copie en JSON";
+const importAction = "Ouvrir un fichier d’historique";
+const importedTitle = "Copie issue d’un fichier local";
+const importedLifetime = 2 * 60_000;
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
 const defaultView: HistoryView = { filter: { kind: "all" } };
 const discordWebhookEndpoint = /\bdiscord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\//iu;
@@ -163,6 +171,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
+    const choose = typeof ui.chooseLocalFile === "function" && ui.supportsRevocablePageOnClose === true ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const read = createMessageLoggerCache(cache);
     const storage = host.storage;
@@ -174,6 +183,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let journal: Journal | undefined;
     let consent: object | undefined;
     let archiveOperation: object | undefined;
+    let importOperation: object | undefined;
+    let importedView: ImportedHistory | undefined;
     let archiveRetentionRevision = {};
     let savedView: MessageLogSnapshot | undefined;
     let liveEraseOperation: object | undefined;
@@ -232,6 +243,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 ui.toast?.("Journal des messages effacé.");
             }
         },
+        ...(choose && {
+            messageLoggerImportHistory: {
+                type: "button" as const, title: importAction, onPress() { void importHistory(); }
+            }
+        }),
         ...(archive && {
             messageLoggerArchiveRetention: {
                 type: "select" as const, title: "Durée de conservation des nouvelles copies du journal",
@@ -328,6 +344,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function forgetHistoryPage() {
         view++;
+        if (importedView) importedView.entries.length = 0;
+        importedView = undefined;
         authorMenuSelection = undefined;
         authorMenuRequest = undefined;
         liveEraseOperation = undefined;
@@ -617,6 +635,96 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             bytes?.fill(0);
             if (archiveOperation === ticket) archiveOperation = undefined;
         }
+    }
+
+    async function importHistory() {
+        if (!choose || importOperation || archiveOperation) return;
+        const live = journal;
+        if (!live || !current(live)) return ui.toast?.("Démarre le journal du salon avant d’ouvrir un fichier.");
+        const generation = view;
+        const ticket = importOperation = {};
+        const permitted = () => importOperation === ticket && view === generation && current(live);
+        const verified = async () => permitted()
+            && await verifyMessageLoggerCapture(cache, live.scope, live.excludedChannels) === "verified" && permitted();
+        const notify = (text: string) => { if (permitted()) ui.toast?.(text); };
+        let bytes: Uint8Array | null = null;
+        let entries: ImportedLogEntry[] | undefined;
+        try {
+            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
+            bytes = await choose({ maxBytes: messageLogImportMaxBytes });
+            if (!bytes || !await verified()) return;
+            entries = parseMessageLoggerImport(bytes, live.scope, Date.now(), safeText);
+            bytes.fill(0);
+            bytes = null;
+            if (!entries) return notify("Ce fichier d’historique ne correspond pas au salon ou son format est invalide.");
+            const choice = await confirm({
+                title: importAction,
+                text: `Afficher ${entries.length === 1 ? "un événement" : `${entries.length} événements`} déclarés dans ce fichier ? `
+                    + "La copie s’affiche en mémoire pendant deux minutes au maximum.",
+                options: ["Ouvrir la copie locale", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            beginImportedHistory(live, entries);
+            entries = undefined;
+        } catch { notify("Impossible d’ouvrir ce fichier d’historique."); }
+        finally {
+            bytes?.fill(0);
+            if (entries) entries.length = 0;
+            if (importOperation === ticket) importOperation = undefined;
+        }
+    }
+
+    function currentImport(copy: ImportedHistory) {
+        return importedView === copy && Date.now() < copy.expiresAt && current(copy.live);
+    }
+
+    async function verifyImportedHistory(copy: ImportedHistory) {
+        return currentImport(copy)
+            && await verifyMessageLoggerCapture(cache, copy.live.scope, copy.live.excludedChannels) === "verified"
+            && currentImport(copy);
+    }
+
+    function beginImportedHistory(live: Journal, entries: ImportedLogEntry[]) {
+        close();
+        const copy: ImportedHistory = importedView = { live, entries, expiresAt: Date.now() + importedLifetime };
+        showImportedHistory(copy, 0);
+        const watch = async () => {
+            try {
+                while (currentImport(copy)) {
+                    await sleep(Math.min(1_000, Math.max(1, copy.expiresAt - Date.now())));
+                    if (!await verifyImportedHistory(copy)) return;
+                }
+            } finally { if (importedView === copy) close(); }
+        };
+        void watch().catch(() => {});
+    }
+
+    function showImportedHistory(copy: ImportedHistory, position: number) {
+        if (!currentImport(copy)) return;
+        const generation = ++view;
+        const previous = page;
+        page = undefined;
+        try { previous?.revoke(); } catch { }
+        const shown = () => view === generation && currentImport(copy);
+        const navigate = async (next: number) => {
+            if (!shown()) return;
+            if (await verifyImportedHistory(copy) && shown()) showImportedHistory(copy, next);
+            else if (importedView === copy && view === generation) close();
+        };
+        const content = messageLoggerHistoryPage(copy.entries, position, next => { void navigate(next); });
+        try {
+            const nextPage = open({
+                title: importedTitle,
+                sections: [
+                    { type: "text", text: "Événements déclarés dans le fichier sélectionné." },
+                    ...content.sections,
+                    { type: "buttons", buttons: [{ label: "Fermer la copie", onPress() { if (shown()) close(); } }] }
+                ],
+                onClose() { if (importedView === copy && view === generation) forgetHistoryPage(); }
+            });
+            if (shown()) page = nextPage;
+            else nextPage.revoke();
+        } catch { if (importedView === copy) close(); }
     }
 
     async function manageArchive(action: ArchiveAction) {
@@ -1119,6 +1227,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     return {
         title, description: "Suit les modifications et suppressions observées dans le salon actif, après confirmation.",
-        buttons: [{ label: "Ouvrir le journal", onPress: openJournal }]
+        buttons: [
+            { label: "Ouvrir le journal", onPress: openJournal },
+            ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : [])
+        ]
     };
 }

@@ -14,7 +14,7 @@ const privateFixture = "fixture-sensitive-content";
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
     failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile,
-    chooseLocalFiles, offerFileDownload
+    chooseLocalFiles, offerFileDownload, installLocalCssForForeground
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -69,8 +69,9 @@ function fixture({
         commands: { register(command) { activeCommand = command; } },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; },
-        themes: quickCss === undefined && !installedThemes ? undefined : {
+        themes: quickCss === undefined && !installedThemes && !installLocalCssForForeground ? undefined : {
             supported: () => true,
+            installLocalCssForForeground,
             ...(quickCss !== undefined && {
                 quickCss: () => theme.css,
                 setQuickCss(next, expected) {
@@ -277,6 +278,62 @@ test("requires both native pickers and rejects extra or duplicate source files b
         assert.equal(f.sheets.length, 1);
         assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
         assert.match(f.toasts.at(-1), /fichiers settings\.json et quickCss\.css valides/);
+    }
+});
+
+test("installs selected Vencord themes independently, without activating or overwriting them", async () => {
+    const calls = [], chosen = [];
+    const files = ["orange.css", "olive.theme.css", "Ancien.css"].map(filename => ({ filename, data: Buffer.from("body {}") }));
+    const f = fixture({ foregroundAccount: account,
+        async chooseLocalFiles(options) { chosen.push(options); return files; },
+        async offerFileDownload() { assert.fail("Adding a theme never replaces a local setting"); },
+        async installLocalCssForForeground(owner, filename, data) {
+            calls.push([owner, filename, Buffer.from(data).toString()]);
+            if (filename === "olive.theme.css") return "exists";
+            return filename === "Ancien.css" ? "invalid" : "installed";
+        }
+    });
+    const running = f.migrateVencord();
+    assert.deepEqual(f.sheets[0].options, ["Choisir les fichiers", "Installer des thèmes CSS", "Annuler"]);
+    f.sheets[0].resolve(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(chosen, [{ maxFiles: 16, maxBytes: maxVencordExportBytes }]);
+    assert.deepEqual(calls, []);
+    assert.match(f.sheets[1].text, /orange.css.*olive.theme.css/s);
+    f.sheets[1].resolve(0);
+    await running;
+    assert.deepEqual(calls, files.map(({ filename }) => [account, filename, "body {}"]));
+    assert.deepEqual(f.theme.activations, []);
+    assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
+    assert.match(f.toasts.at(-1), /1 thème\(s\) installé.*1 fichier.*conservé.*1 thème\(s\) incompatible/);
+});
+
+test("stops a theme import on account change and rejects QuickCSS in the theme picker", async () => {
+    for (const badFile of [false, true]) {
+        const files = [
+            { filename: badFile ? "quickCss.css" : "original.css", data: Buffer.from("body {}") },
+            { filename: "next.css", data: Buffer.from("body {}") }
+        ];
+        let writes = 0;
+        const inFlight = Promise.withResolvers();
+        const f = fixture({ foregroundAccount: account,
+            async chooseLocalFiles() { return files; },
+            async offerFileDownload() { assert.fail("No migration backup expected"); },
+            async installLocalCssForForeground() { writes++; return inFlight.promise; }
+        });
+        const work = f.migrateVencord();
+        f.sheets[0].resolve(1);
+        if (!badFile) {
+            await new Promise(resolve => setImmediate(resolve));
+            f.sheets[1].resolve(0);
+            await Promise.resolve();
+            f.setForeground(otherAccount);
+            f.switchAccount(otherAccount);
+            inFlight.resolve("installed");
+        }
+        await work;
+        assert.equal(writes, badFile ? 0 : 1);
+        assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
     }
 });
 

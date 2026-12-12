@@ -4,6 +4,7 @@
  */
 
 import * as migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+import type { VencordSettingsFile } from "./cloud-file-quickcss.mts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
 
 const { MAX_THEMES, parseBackupObject, safeThemeName } =
@@ -16,8 +17,62 @@ export interface VencordInstalledThemeHost {
     list(): InstalledTheme[];
     apply(id: string): void;
 }
+type InstallResult = "installed" | "exists" | "cancelled" | "invalid" | "failed";
+export type InstallLocalCss = (accountId: string, filename: string, css: Uint8Array) => Promise<InstallResult>;
 type Sheet = { title: string; text: string; options: string[]; };
 type Outcome = "applied" | "cancelled" | "stale" | "failed";
+
+export async function installVencordLocalThemes(
+    files: readonly VencordSettingsFile[],
+    accountId: string,
+    install: InstallLocalCss,
+    showSheet: (sheet: Sheet) => Promise<number>,
+    active: () => boolean,
+    reply: (message: string) => void
+) {
+    try {
+        if (!active()) return;
+        if (!Array.isArray(files) || files.length < 1 || files.length > 16) {
+            return reply("Sélectionne jusqu’à 16 fichiers de thèmes CSS.");
+        }
+        const names = new Set<string>();
+        let total = 0;
+        for (const { filename, data } of files) {
+            if (!safeThemeName(filename) || filename.length > 128 || /[\p{Cc}\p{Bidi_Control}\u2028\u2029\uD800-\uDFFF]/u.test(filename)
+                || filename.trim() !== filename || filename.toLowerCase() === "quickcss.css"
+                || !(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > 1_048_576) {
+                return reply("Vérifie les fichiers de thèmes CSS sélectionnés. Chaque thème peut peser jusqu’à 1 Mio.");
+            }
+            const name = filename.toLowerCase();
+            total += data.byteLength;
+            if (names.has(name) || total > 8_388_608) return reply("Choisis des thèmes distincts de 8 Mio au total maximum.");
+            names.add(name);
+        }
+        const picked = await showSheet({
+            title: "Installer les thèmes Vencord",
+            text: ["Les thèmes compatibles seront ajoutés à la bibliothèque sans activation.", ...files.map(({ filename }) => filename)].join("\n"),
+            options: ["Installer les thèmes sélectionnés", "Annuler"]
+        });
+        if (picked !== 0 || !active()) return;
+        const counts = { installed: 0, exists: 0, invalid: 0, failed: 0 };
+        for (const { filename, data } of files) {
+            if (!active()) return;
+            let result: InstallResult;
+            try { result = await install(accountId, filename, data); }
+            catch { result = "failed"; }
+            if (!active() || result === "cancelled") return;
+            counts[result]++;
+        }
+        reply([
+            `${counts.installed} thème(s) installé(s).`,
+            counts.exists && `${counts.exists} fichier(s) de même nom conservé(s).`,
+            counts.invalid && `${counts.invalid} thème(s) incompatible(s).`,
+            counts.failed && `${counts.failed} fichier(s) impossible(s) à enregistrer.`
+        ].filter(Boolean).join(" "));
+    } finally {
+        if (Array.isArray(files)) for (const file of files) if (file?.data instanceof Uint8Array) file.data.fill(0);
+    }
+}
 
 export function readVencordExportThemeSelection(data: unknown) {
     const { settings } = parseBackupObject(data);

@@ -9,7 +9,10 @@ import {
     maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss, readVencordInstallationFiles,
     type VencordSettingsFile
 } from "./cloud-file-quickcss.mjs";
-import { prepareVencordThemeImport, readVencordExportThemeSelection, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
+import {
+    installVencordLocalThemes, prepareVencordThemeImport, readVencordExportThemeSelection,
+    type InstallLocalCss, type VencordInstalledThemeHost
+} from "./cloud-file-themes.mjs";
 import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
@@ -70,7 +73,9 @@ interface Host {
         status: number; ok: boolean; text(): string;
     }>;
     sleep?(ms: number): Promise<void>;
-    themes?: Parameters<typeof registerSunbirdCloudDirect>[0]["themes"] & Partial<VencordInstalledThemeHost>;
+    themes?: Parameters<typeof registerSunbirdCloudDirect>[0]["themes"] & Partial<VencordInstalledThemeHost> & {
+        installLocalCssForForeground?: InstallLocalCss;
+    };
     storage?: Parameters<typeof createSunbirdRememberedCloud>[0];
     discord?: { me?: Parameters<typeof createSunbirdRememberedCloud>[2]; };
     ui: {
@@ -765,18 +770,26 @@ export function registerCloudSettingsImport(
 
     const selectVencordFiles = typeof host.ui.currentPlace === "function" && host.ui.chooseLocalFiles?.bind(host.ui);
     const saveRecovery = host.ui.offerFileDownload?.bind(host.ui);
+    const installTheme = typeof host.themes?.installLocalCssForForeground === "function"
+        ? host.themes.installLocalCssForForeground.bind(host.themes) : undefined;
     const migrateVencord = selectVencordFiles && saveRecovery ? async function () {
         const reply = (message: string) => {
             try { host.ui.toast?.(message); } catch { }
         };
         const accountId = resolveSunbirdCommandAccount(host.ui, {});
         const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Réessaie depuis le compte actif.");
-        if (!restore) return;
+        if (!restore || accountId === null) return;
         try {
             const picked = await host.ui.showSheet({ title: "Migration Vencord",
                 text: "Sélectionne settings.json et, si tu veux importer ton QuickCSS, quickCss.css dans le dossier settings de Vencord.",
-                options: ["Choisir les fichiers", "Annuler"] });
-            if (!restore.active() || picked !== 0) return;
+                options: ["Choisir les fichiers", ...(installTheme ? ["Installer des thèmes CSS"] : []), "Annuler"] });
+            if (!restore.active()) return;
+            if (picked === 1 && installTheme) {
+                const files = await selectVencordFiles({ maxFiles: 16, maxBytes: maxVencordExportBytes });
+                if (files) await installVencordLocalThemes(files, accountId, installTheme, host.ui.showSheet.bind(host.ui), restore.active, reply);
+                return;
+            }
+            if (picked !== 0) return;
             const files = await selectVencordFiles({ maxFiles: 2, maxBytes: maxVencordExportBytes });
             if (!files) return;
             let source: unknown;

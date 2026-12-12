@@ -33,6 +33,7 @@ export type MessageLoggerHistoryFilter = { kind: MessageLoggerHistoryKind; query
 export function isMessageLoggerHistoryKind(value: unknown): value is MessageLoggerHistoryKind {
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
+type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; };
 type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
 type SearchScope = Pick<MessageLogScope, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
@@ -65,7 +66,7 @@ function dateLabel(timestamp: number) {
         + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
 }
 
-function diffSections(entry: MessageLogEntry, options: MessageLoggerDiffOptions): MessageLogSection[] | undefined {
+function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogSection[] | undefined {
     if (options.showEditDiffs !== true || entry.kind !== "edit" || entry.after === undefined || entry.before === entry.after
         || entry.before === messageLoggerRedactedText || entry.after === messageLoggerRedactedText
         || existingMarkers.test(entry.before) || existingMarkers.test(entry.after)) return;
@@ -90,7 +91,7 @@ function diffSections(entry: MessageLogEntry, options: MessageLoggerDiffOptions)
 }
 
 export function messageLoggerHistoryPage(
-    entries: readonly MessageLogEntry[],
+    entries: readonly DisplayEntry[],
     page: number,
     navigate: (nextPage: number) => void,
     options: MessageLoggerPageOptions = {},
@@ -120,11 +121,12 @@ export function messageLoggerHistoryPage(
             if (edit) sections.push({ type: "text", title: "Après",
                 text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
         }
-        if (eraseMessage && isSnowflake(entry.messageId) && !displayedMessages.has(entry.messageId)) {
-            displayedMessages.add(entry.messageId);
+        const { messageId } = entry;
+        if (eraseMessage && isSnowflake(messageId) && !displayedMessages.has(messageId)) {
+            displayedMessages.add(messageId);
             sections.push({ type: "buttons", buttons: [{
                 label: options.eraseFrom === "live" ? "Effacer cet historique du journal actif" : "Effacer ce message de la copie",
-                danger: true, onPress() { eraseMessage(entry.messageId); }
+                danger: true, onPress() { eraseMessage(messageId); }
             }] });
         }
     }

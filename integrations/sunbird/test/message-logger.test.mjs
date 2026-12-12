@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import { registerMessageLogger } from "../message-logger.mts";
 import { messageLogCacheRetryMs } from "../message-log-cache-scope.mts";
+import { messageLogImportMaxBytes } from "../message-logger-import.mts";
 import preferencesModule from "../preferences.ts";
 
 const account = "123456789012345678";
@@ -25,7 +26,7 @@ const liveEraseButtons = page => page.sections.flatMap(section => section.button
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile) {
     const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [], webhookPolicies = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
@@ -71,6 +72,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             ...(supportsInput && { supportsRevocablePageInput: true }),
             ...(supportsClose && { supportsRevocablePageOnClose: true }),
             offerFileDownload,
+            chooseLocalFile,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             addMenuAction(action) { assert.equal(action.target, "user"); userActions.set(action.label, action); return () => userActions.delete(action.label); },
@@ -110,6 +112,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setCacheLimit(value) { settings.messageLoggerCacheLimit = value; schema.messageLoggerCacheLimit.onChange(); },
         setArchiveRetention(value) { settings.messageLoggerArchiveRetention = value; schema.messageLoggerArchiveRetention.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
+        importInSettings() { schema.messageLoggerImportHistory?.onPress(); return !!schema.messageLoggerImportHistory; },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
         archiveInSettings(action) {
@@ -121,7 +124,8 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setCategoryExcluded(value) { categoryExcluded = value; },
         onRetry(handler) { retry = handler; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
-        navigate(next) { place.channelId = next; wake?.(); },
+        navigate(next, nextGuild = place.guildId) { place.channelId = next; place.guildId = nextGuild; wake?.(); },
+        pulse() { wake?.(); },
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
@@ -2105,4 +2109,155 @@ test("keeps owned scope and verified absence through negative filtering of live 
     assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Contenu non indexé|Média inclus/);
     f.pages.at(-1).sections.find(row => row.type === "input").onSubmit(`!server:${guild}`);
     assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
+});
+
+function historyFile(overrides = {}, entries = []) {
+    const savedAt = Date.now() - 3_600_000;
+    return new TextEncoder().encode(JSON.stringify({
+        format: "midnightcord.sunbird.message-journal",
+        version: 1,
+        scope: { accountId: account, channelId: channel, guildId: guild },
+        savedAt,
+        expiresAt: savedAt + 3_600_000,
+        entries: entries.map((entry, index) => ({
+            kind: "edit", messageId: String(923456789012345678n + BigInt(index)), timestamp: savedAt,
+            before: "Historique lu dans le fichier", after: "Modifié dans le fichier", ...entry
+        })),
+        ...overrides
+    }));
+}
+
+test("opens a confirmed local file as a temporary view without adding it to the live journal or verified archives", async t => {
+    const disk = new Map(), file = historyFile(undefined, [
+        { authorId: author, ghostPing: "direct", media: 3 },
+        { before: "Jeton ghp_" + "Ab3C4d5E".repeat(5), after: "https://example.invalid/fixture-secret" },
+        { before: "Archive locale 3" },
+        { before: "Archive locale 4" }
+    ]);
+    const picks = [];
+    const f = fixture(undefined, disk, true, undefined, true, options => { picks.push(options); return Promise.resolve(file); });
+    t.after(f.unload);
+    assert.equal(f.importInSettings(), true);
+    await f.tick();
+    assert.equal(picks.length, 0);
+    await f.start();
+    f.makeRecord("Témoin actif");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [saved] = disk.values();
+    const journalPage = f.pages.at(-1);
+    const reads = f.reads.length;
+    f.importInSettings();
+    await f.tick();
+    assert.deepEqual(picks, [{ maxBytes: messageLogImportMaxBytes }]);
+    assert.match(f.prompt.sheet.text, /4 événements déclarés/);
+    assert.ok(file.every(byte => byte === 0));
+    assert.equal(f.pages.at(-1), journalPage);
+    f.prompt.decide(0);
+    await f.tick();
+    const first = f.pages.at(-1);
+    assert.equal(first.title, "Copie issue d’un fichier local");
+    assert.match(JSON.stringify(first.sections), /Historique lu dans le fichier|texte sensible masqué/);
+    assert.doesNotMatch(JSON.stringify(first.sections), /fixture-secret|ghp_|Mention directe|Effacer|Exporter/);
+    assert.equal(f.reads.length, reads);
+    assert.equal([...disk.values()][0], saved);
+
+    const next = first.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Page suivante");
+    next.onPress();
+    await f.tick();
+    const second = f.pages.at(-1);
+    assert.equal(first.revoked, true);
+    assert.match(JSON.stringify(second.sections), /Archive locale 4/);
+    second.onClose();
+    const count = f.pages.length;
+    next.onPress();
+    await f.tick();
+    assert.equal(f.pages.length, count);
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Témoin actif/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /lu dans le fichier|Archive locale/);
+    assert.equal([...disk.values()][0], saved);
+});
+
+test("refuses foreign or unverified scope and revokes authorization while a picker or confirmation is outstanding", async t => {
+    for (const mode of ["foreign", "guild", "cache-picker", "account-picker", "room-approval", "cancel"]) {
+        const foreignScope = mode === "foreign" ? { accountId: author, channelId: channel, guildId: guild }
+            : mode === "guild" ? { accountId: account, channelId: channel, guildId: author } : { accountId: account, channelId: channel, guildId: guild };
+        const file = historyFile({ scope: foreignScope }, [{}]);
+        const gate = Promise.withResolvers();
+        let picks = 0;
+        const f = fixture(undefined, new Map(), true, undefined, true, () => { picks++; return gate.promise; });
+        t.after(f.unload);
+        await f.start();
+        const previous = f.prompt, pages = f.pages.length;
+        f.importInSettings();
+        await f.tick();
+        assert.equal(picks, 1);
+        if (mode === "cache-picker") f.setCacheAvailable(false);
+        if (mode === "account-picker") f.switchTo(author);
+        gate.resolve(file);
+        await f.tick();
+        assert.ok(file.every(byte => byte === 0));
+        if (mode === "room-approval" || mode === "cancel") {
+            assert.notEqual(f.prompt, previous);
+            if (mode === "room-approval") f.navigate(author);
+            f.prompt.decide(mode === "cancel" ? 1 : 0);
+            await f.tick();
+        } else assert.equal(f.prompt, previous);
+        assert.equal(f.pages.length, pages);
+        assert.ok(!f.pages.some(page => page.title === "Copie issue d’un fichier local"));
+    }
+});
+
+test("requires native close support and dismisses a local copy immediately on lost scope or at its deadline", async t => {
+    const notSupported = fixture(undefined, undefined, true, undefined, false, assert.fail);
+    t.after(notSupported.unload);
+    assert.equal(notSupported.importInSettings(), false);
+    let clock = Date.parse("2026-12-12T10:00:00Z");
+    t.mock.method(Date, "now", () => clock);
+    for (const mode of ["cache", "account", "expiry"]) {
+        const file = historyFile(undefined, [{}]);
+        const f = fixture(undefined, undefined, true, undefined, true, () => Promise.resolve(file));
+        t.after(f.unload);
+        await f.start();
+        f.importInSettings();
+        await f.tick();
+        f.prompt.decide(0);
+        await f.tick();
+        const page = f.pages.at(-1);
+        assert.equal(page.title, "Copie issue d’un fichier local");
+        if (mode === "cache") f.setCacheAvailable(false);
+        if (mode === "account") f.switchTo(author);
+        if (mode === "expiry") clock += 2 * 60_000;
+        f.pulse();
+        await f.tick();
+        assert.equal(page.revoked, true);
+    }
+});
+
+test("refuses local import before invoking the chooser in a DM, excluded category or unverified room", async t => {
+    for (const mode of ["dm", "category", "cache"]) {
+        let picks = 0;
+        const f = fixture({ ignoreChannels: "823456789012345678" }, undefined, true, undefined, true,
+            () => { picks++; return Promise.resolve(null); });
+        t.after(f.unload);
+        await f.start();
+        const oldPrompt = f.prompt, pages = f.pages.length;
+        if (mode === "dm") f.navigate(author, null);
+        if (mode === "category") f.setCategoryExcluded(true);
+        if (mode === "cache") f.setCacheAvailable(false);
+        f.importInSettings();
+        await f.tick();
+        assert.equal(picks, 0);
+        assert.equal(f.prompt, oldPrompt);
+        assert.equal(f.pages.length, pages);
+        assert.ok(f.notices.length > 0);
+    }
 });
