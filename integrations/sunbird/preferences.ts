@@ -5,12 +5,13 @@
 
 import { isObject, parseBackup, parseBackupObject, type JsonObject } from "../../src/midnightcordplugins/vencordMigration/engine";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField } from "./custom-command-tags.mts";
+import { messageLoggerExclusionFields, parseMessageLoggerExclusions } from "./message-logger-exclusions.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 
 export type SunbirdPreferenceValue = boolean | number | string;
 export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
-export interface SunbirdPreferenceOptions { preserveMissing?: boolean; }
+export interface SunbirdPreferenceOptions { preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; }
 
 export function includesSunbirdPreferences(preferences: SunbirdPreferences, patch: SunbirdPreferences) {
     return Object.entries(patch).every(([plugin, fields]) => {
@@ -34,7 +35,9 @@ export function readSunbirdPreferencesFromObject(data: unknown, options?: Sunbir
     return selectSunbirdPreferences(parseBackupObject(data).settings, options);
 }
 
-function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["settings"], { preserveMissing = false }: SunbirdPreferenceOptions = {}) {
+function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["settings"], {
+    preserveMissing = false, includeLocalLoggerExclusions = false
+}: SunbirdPreferenceOptions = {}) {
     const preferences: SunbirdPreferences = {};
 
     for (const field of portableSettingFields) {
@@ -42,6 +45,16 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
         if (!Object.hasOwn(settings.plugins, plugin)) continue;
         const value = readPortableSetting(settings.plugins[plugin], field);
         if (isPortableSettingValue(field, value)) writePortableSetting(preferences[plugin] ??= {}, field, value);
+    }
+
+    const logSettings = settings.plugins.MessageLogger;
+    if (includeLocalLoggerExclusions && isObject(logSettings)) {
+        for (const { key } of messageLoggerExclusionFields) {
+            if (!Object.hasOwn(logSettings, key)) continue;
+            const list = parseMessageLoggerExclusions(logSettings[key]);
+            if (!list) throw new Error("Liste d’exclusions MessageLogger invalide dans l’export local.");
+            (preferences.MessageLogger ??= {})[key] = list.value;
+        }
     }
 
     if (!preserveMissing && preferences.UnitConverter) {

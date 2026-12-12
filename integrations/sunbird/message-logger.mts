@@ -8,6 +8,10 @@ import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type Messa
 import { createMessageLogArchive, type MessageLogArchiveStorage, type MessageLogSnapshot } from "./message-logger-archive.mts";
 import { createMessageLoggerCache } from "./message-logger-cache.mts";
 import {
+    messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
+    parseMessageLoggerExclusions, type MessageLoggerExclusionKey
+} from "./message-logger-exclusions.mts";
+import {
     filteredMessageLoggerHistoryPage, messageLoggerMaxQueryLength, messageLoggerRedactedText, normalizeMessageLoggerQuery,
     type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
@@ -31,6 +35,7 @@ type JournalEvent = { kind: "create" | "edit"; id: string; author: string; edite
 type Tracked = { author: string; text: string; edited: string | null; };
 type Journal = {
     scope: MessageLogScope;
+    excludedAuthors: ReadonlySet<string>;
     until: number;
     tracked: Map<string, Tracked>;
     events: MessageLogEntry[];
@@ -44,20 +49,20 @@ type CommandOption = { name: string; description: string; type: "text"; maxLengt
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; };
 type LoggerPreferences = Partial<Record<
     "enabled" | "logDeletes" | "logEdits" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs", boolean
->>;
+>> & Partial<Record<MessageLoggerExclusionKey, string>>;
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits" | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
-type ArchiveSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot";
+type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
 type ArchiveAction = "save" | "open" | "erase";
 type HistoryPage = {
     title: string;
-    sections: (MessageLogSection | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; })[];
+    sections: (MessageLogSection | { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; })[];
 };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
-        & Partial<Record<ArchiveSetting, SettingButton>>):
+        & Partial<Record<LocalSetting, SettingButton>>):
         Readonly<Record<SettingKey, boolean>>; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
@@ -70,6 +75,7 @@ interface Host {
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
+        supportsRevocablePageInput?: true;
         openRevocablePage?(options: HistoryPage): { revoke(): void; };
         addMessageAction?(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
@@ -87,6 +93,8 @@ const maxTracked = 128;
 const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
+const exclusionsTitle = "Exclusions du journal";
+const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
 const eventFilters = [
     { name: "Tout", value: "all" },
     { name: "Modifications", value: "edit" },
@@ -114,8 +122,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const sleep = host.sleep.bind(host);
     const read = createMessageLoggerCache(cache);
     const storage = host.storage;
-    const archive = typeof storage?.get === "function" && typeof storage.set === "function" && typeof storage.delete === "function"
-        && typeof storage.keys === "function" ? createMessageLogArchive(storage, safeText) : undefined;
+    const canStoreExclusions = typeof storage?.get === "function" && typeof storage.set === "function";
+    const archive = canStoreExclusions && typeof storage.delete === "function" && typeof storage.keys === "function"
+        ? createMessageLogArchive(storage, safeText) : undefined;
     let account: string | null | undefined;
     let active = true;
     let journal: Journal | undefined;
@@ -123,6 +132,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let archiveOperation: object | undefined;
     let savedView: MessageLogSnapshot | undefined;
     let page: { revoke(): void; } | undefined;
+    let exclusionPage: { revoke(): void; } | undefined;
+    let exclusionView = 0;
     let view = 0;
     const settings = host.settings.define({
         messageLoggerEnabled: {
@@ -138,6 +149,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         messageLoggerSeparatedDiffs: {
             type: "switch", title: "Séparer les ajouts et les retraits", default: preferences.separatedDiffs === true, onChange: close
         },
+        ...(canStoreExclusions && ui.supportsRevocablePageInput === true && {
+            messageLoggerEditExclusions: { type: "button" as const, title: exclusionsTitle, onPress: openExclusions }
+        }),
         messageLoggerOpen: { type: "button", title: "Ouvrir le journal des messages", onPress: openJournal },
         messageLoggerClear: {
             type: "button", title: "Arrêter et effacer le journal des messages", onPress() {
@@ -165,6 +179,71 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const { currentUserId, channelId, guildId } = place;
             if (isSnowflake(currentUserId) && isSnowflake(channelId) && isSnowflake(guildId)
                 && (account === undefined || account === currentUserId)) return { accountId: currentUserId, channelId, guildId };
+        } catch { }
+    }
+
+    function exclusionsAccount() {
+        if (!active) return;
+        try {
+            const id = getPlace().currentUserId;
+            if (isSnowflake(id) && (account === undefined || account === id)) return id;
+        } catch { }
+    }
+
+    function exclusionStorageKey(accountId: string, key: MessageLoggerExclusionKey) {
+        return exclusionsPrefix + accountId + ":" + key;
+    }
+
+    function readExclusions(accountId: string, key: MessageLoggerExclusionKey) {
+        try {
+            const stored = canStoreExclusions ? storage.get(exclusionStorageKey(accountId, key)) : undefined;
+            const configured = stored === undefined ? preferences[key] : stored;
+            return parseMessageLoggerExclusions(configured === undefined ? "" : configured);
+        } catch { }
+    }
+
+    function closeExclusions() {
+        exclusionView++;
+        const previous = exclusionPage;
+        exclusionPage = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    function openExclusions() {
+        if (!canStoreExclusions) return;
+        const id = exclusionsAccount();
+        if (!id) return ui.toast?.("Connecte un compte Discord pour régler les exclusions.");
+        closeExclusions();
+        const generation = exclusionView;
+        const currentEditor = () => generation === exclusionView && id === exclusionsAccount();
+        const fields = messageLoggerExclusionFields.map(field => ({ ...field, list: readExclusions(id, field.key) }));
+        const sections: HistoryPage["sections"] = [{
+            type: "text",
+            text: `Sépare jusqu’à ${messageLoggerMaxExcludedIds} identifiants Discord par des virgules. Une liste vide retire ses exclusions.`
+        }];
+        if (fields.some(field => !field.list)) {
+            sections.push({ type: "text", text: "Corrige les listes marquées comme invalides pour démarrer le journal." });
+        }
+        for (const { key, label, list } of fields) {
+            sections.push({
+                type: "input", label: list ? label : label + " (liste invalide)", initial: list?.value ?? "",
+                maxLength: messageLoggerMaxExclusionLength,
+                onSubmit(input) {
+                    if (!currentEditor()) return;
+                    const next = parseMessageLoggerExclusions(input);
+                    if (!next) return ui.toast?.("Saisis une liste d’identifiants Discord valides, séparés par des virgules.");
+                    if (next.value === readExclusions(id, key)?.value) return;
+                    try { storage.set(exclusionStorageKey(id, key), next.value); }
+                    catch { return ui.toast?.("Impossible d’enregistrer la liste d’exclusions."); }
+                    stop();
+                    if (currentEditor()) openExclusions();
+                }
+            });
+        }
+        try {
+            const shown = open({ title: exclusionsTitle, sections });
+            if (currentEditor()) exclusionPage = shown;
+            else shown.revoke();
         } catch { }
     }
 
@@ -229,7 +308,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 separatedDiffs: settings.messageLoggerSeparatedDiffs
             }, stored && (messageId => { void eraseSavedMessage(stored, messageId, position, selection, isCurrent); }));
             const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
-            spec.sections.push({
+            if (ui.supportsRevocablePageInput === true) spec.sections.push({
                 type: "text", text: "Filtre par auteur (from:ID), message (message:ID) ou date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ)."
             }, {
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
@@ -385,6 +464,13 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     async function start(scope: MessageLogScope) {
         if (journal && current(journal)) return display(journal);
         if (consent) return;
+        const users = readExclusions(scope.accountId, "ignoreUsers");
+        const channels = readExclusions(scope.accountId, "ignoreChannels");
+        const guilds = readExclusions(scope.accountId, "ignoreGuilds");
+        if (!users || !channels || !guilds) return ui.toast?.("Corrige les exclusions dans les paramètres du journal.");
+        if (channels.ids.has(scope.channelId) || guilds.ids.has(scope.guildId)) {
+            return ui.toast?.("Ce salon ou ce serveur est exclu du journal.");
+        }
         const ticket = consent = {};
         const stillSelected = () => consent === ticket && sameLogScope(scope, selected());
         try {
@@ -400,7 +486,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             });
             if (choice !== 0 || !stillSelected()) return;
             const next: Journal = {
-                scope, until: Date.now() + lifetime, tracked: new Map(), events: [], pending: [], processing: false, revision: 0
+                scope, excludedAuthors: users.ids, until: Date.now() + lifetime,
+                tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
             journal = next;
             const monitor = async () => {
@@ -416,7 +503,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function ignoresAuthor(expected: Journal, author: string) {
-        return settings.messageLoggerIgnoreSelf && author === expected.scope.accountId;
+        return expected.excludedAuthors.has(author) || (settings.messageLoggerIgnoreSelf && author === expected.scope.accountId);
     }
 
     async function consume(expected: Journal, event: JournalEvent) {
@@ -504,7 +591,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const id = message.id;
             const author = message.author?.id;
             const edited = message.edited_timestamp ?? null;
-            if (!isSnowflake(id) || !isSnowflake(author) || expected.pending.length >= maxPending
+            if (!isSnowflake(id) || !isSnowflake(author) || expected.excludedAuthors.has(author) || expected.pending.length >= maxPending
                 || (kind === "edit" && (typeof edited !== "string" || edited.length > 40 || !Number.isFinite(Date.parse(edited))))
                 || (kind === "create" && edited !== null)) return;
             expected.pending.push({ kind, id, author, edited: kind === "edit" ? edited as string : null });
@@ -621,10 +708,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     });
     host.onAccountSwitch(id => {
         account = isSnowflake(id) ? id : null;
+        closeExclusions();
         stop();
     });
     host.onUnload(() => {
         active = false;
+        closeExclusions();
         stop();
         for (const remove of messageActions) remove?.();
         removeCommand?.();

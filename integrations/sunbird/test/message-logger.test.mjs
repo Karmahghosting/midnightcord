@@ -17,7 +17,7 @@ const later = "2026-12-12T11:00:00.000Z";
 const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer ce message de la copie");
 
-function fixture(preferences, archiveRecords) {
+function fixture(preferences, archiveRecords, supportsInput = true) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: channel, guildId: guild };
@@ -47,6 +47,7 @@ function fixture(preferences, archiveRecords) {
             return [snapshot];
         } },
         ui: {
+            ...(supportsInput && { supportsRevocablePageInput: true }),
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
@@ -79,6 +80,7 @@ function fixture(preferences, archiveRecords) {
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
+        editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
         archiveInSettings(action) {
             const setting = schema[`messageLogger${action}Snapshot`];
             setting?.onPress();
@@ -104,6 +106,16 @@ function fixture(preferences, archiveRecords) {
     };
     return f;
 }
+
+test("hosts without native input can open the journal and use command filters", async t => {
+    const f = fixture({}, new Map(), false);
+    t.after(f.unload);
+    await f.start();
+    assert.equal(f.pages.at(-1).title, "Historique des messages");
+    assert.equal(f.pages.at(-1).sections.some(section => section.type === "input"), false);
+    f.run("afficher", { options: { recherche: `from:${author}` } });
+    assert.equal(f.pages.at(-1).sections[0].text, "Aucun message ne correspond au filtre.");
+});
 
 test("starts only after permission and local confirmation in the selected guild channel", async t => {
     const f = fixture();
@@ -493,6 +505,126 @@ test("filters verified edits and deletes by their original author in the native 
     assert.doesNotMatch(JSON.stringify(exact.sections), new RegExp(author));
     exact.sections.find(section => section.type === "input").onSubmit(`from:${account}`);
     assert.equal(f.pages.at(-1).sections[0].text, "Aucun message ne correspond au filtre.");
+});
+
+test("edits canonical per-account capture exclusions in the native Settings page", async t => {
+    const records = new Map();
+    const f = fixture({}, records);
+    const other = "923456789012345678";
+    const field = (page, label) => page.sections.find(section => section.type === "input" && section.label.startsWith(label));
+    t.after(f.unload);
+    f.editExclusionsInSettings();
+    const first = f.pages.at(-1);
+    assert.equal(first.title, "Exclusions du journal");
+    field(first, "Auteurs").onSubmit(` ${other},  ${author}, ${other} `);
+    assert.ok(first.revoked);
+    assert.deepEqual([...records.values()], [author + ", " + other]);
+    const second = f.pages.at(-1);
+    assert.equal(field(second, "Auteurs").initial, author + ", " + other);
+    for (const invalid of [author + ",broken", author + ",", "18446744073709551616", "9".repeat(881), Array(41).fill(author).join(",")]) {
+        field(second, "Auteurs").onSubmit(invalid);
+        assert.equal(f.pages.at(-1), second);
+        assert.deepEqual([...records.values()], [author + ", " + other]);
+        assert.match(f.notices.at(-1), /identifiants Discord valides/);
+    }
+
+    f.switchTo(other);
+    assert.ok(second.revoked);
+    field(second, "Auteurs").onSubmit("");
+    assert.deepEqual([...records.values()], [author + ", " + other]);
+    f.editExclusionsInSettings();
+    const third = f.pages.at(-1);
+    assert.equal(field(third, "Auteurs").initial, "");
+    field(third, "Auteurs").onSubmit(account);
+    assert.deepEqual([...records.values()], [author + ", " + other, account]);
+    f.switchTo(account);
+    f.editExclusionsInSettings();
+    const reopened = f.pages.at(-1);
+    assert.equal(field(reopened, "Auteurs").initial, author + ", " + other);
+    field(reopened, "Auteurs").onSubmit("");
+    assert.deepEqual([...records.values()], ["", account]);
+});
+
+test("rejects excluded or malformed channel and guild lists before journal consent without removing previous choices", async t => {
+    for (const preferences of [{ ignoreChannels: channel }, { ignoreGuilds: guild }, { ignoreUsers: "invalide" }]) {
+        const f = fixture({ enabled: true, ...preferences });
+        t.after(f.unload);
+        f.openInSettings();
+        await f.tick();
+        assert.equal(f.prompt, undefined);
+        assert.equal(f.pages.length, 0);
+        assert.match(f.notices.at(-1), /exclu|Corrige les exclusions/);
+    }
+
+    const records = new Map();
+    const f = fixture({ enabled: true }, records);
+    t.after(f.unload);
+    f.editExclusionsInSettings();
+    f.pages.at(-1).sections.find(section => section.type === "input" && section.label.startsWith("Salons")).onSubmit(channel);
+    const key = records.keys().next().value;
+    records.set(key, ["unexpected"]);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    assert.match(f.notices.at(-1), /Corrige les exclusions/);
+    f.editExclusionsInSettings();
+    const invalid = f.pages.at(-1).sections.find(section => section.type === "input" && section.label.includes("liste invalide"));
+    assert.equal(invalid.initial, "");
+    invalid.onSubmit("");
+    assert.equal(records.get(key), "");
+    f.openInSettings();
+    await f.tick();
+    assert.ok(f.prompt);
+});
+
+test("omits excluded authors before cache reads and revokes an in-flight read when exclusions change", async t => {
+    const f = fixture({ ignoreUsers: author }, new Map());
+    const other = "923456789012345678";
+    const otherId = "623456789012345678";
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Texte à exclure");
+    f.emit("create");
+    await f.tick();
+    assert.equal(f.reads.length, 0);
+    assert.equal(f.actions.get("Suivre ce message dans le journal").visible(f.messageContext()), false);
+
+    const barrier = Promise.withResolvers();
+    f.barrier(barrier.promise);
+    f.makeRecord("Texte en cours de vérification", null, otherId, other);
+    f.emit("create", { id: otherId, author: { id: other } });
+    await f.tick();
+    assert.equal(f.reads.at(-1).messageId, otherId);
+    const journal = f.pages.at(-1);
+    f.editExclusionsInSettings();
+    f.pages.at(-1).sections.find(section => section.type === "input" && section.label.startsWith("Auteurs"))
+        .onSubmit(author + ", " + other);
+    assert.ok(journal.revoked);
+    barrier.resolve();
+    await f.tick();
+
+    await f.start();
+    const previousReads = f.reads.length;
+    f.emit("create", { id: otherId, author: { id: other } });
+    f.emit("delete", { id: otherId });
+    await f.tick();
+    assert.equal(f.reads.length, previousReads);
+    f.openInSettings();
+    assert.match(JSON.stringify(f.pages.at(-1)), /Aucune modification ni suppression/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1)), /Texte en cours de vérification/);
+});
+
+test("only reads explicitly imported Classic author, channel and guild exclusions", () => {
+    const { readSunbirdPreferencesFromObject } = preferencesModule;
+    const source = { plugins: { MessageLogger: {
+        enabled: true, ignoreUsers: " " + author + ",\n " + author, ignoreChannels: channel, ignoreGuilds: guild
+    } } };
+    assert.deepEqual(readSunbirdPreferencesFromObject(source), { MessageLogger: { enabled: true } });
+    assert.deepEqual(readSunbirdPreferencesFromObject(source, { includeLocalLoggerExclusions: true }), { MessageLogger: {
+        enabled: true, ignoreUsers: author, ignoreChannels: channel, ignoreGuilds: guild
+    } });
+    assert.throws(() => readSunbirdPreferencesFromObject({ plugins: { MessageLogger: { ignoreUsers: "invalide" } } },
+        { includeLocalLoggerExclusions: true }), /Liste d’exclusions MessageLogger invalide/);
 });
 
 test("restores Classic capture filters while retaining a valid deletion baseline for ignored edits", async t => {
