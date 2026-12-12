@@ -5,7 +5,7 @@
 
 import { base64urlnopad } from "@scure/base";
 
-type Language = "eng" | "fra" | "fra+eng";
+import { createSunbirdNativeOcr, maxOcrImageBytes, ocrCodePattern, type OcrLanguage, type OcrResult, type SunbirdNativeOcrUI } from "./local-ocr-native.mts";
 type Method = "POST" | "GET" | "DELETE";
 interface Response { status: number; ok: boolean; text(): string; }
 interface CommandContext {
@@ -20,13 +20,14 @@ interface CommandOption {
     required?: boolean;
     minLength?: number;
     maxLength?: number;
-    choices?: { name: string; value: Language; }[];
+    choices?: { name: string; value: OcrLanguage; }[];
 }
 interface Host {
     settings: {
-        define(schema: { localOcrEnabled: {
-            type: "switch"; title: string; default: boolean; onChange(value: boolean): void;
-        }; }): { readonly localOcrEnabled: boolean; };
+        define(schema: {
+            localOcrEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; };
+            localOcrOpen?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly localOcrEnabled: boolean; };
     };
     commands?: {
         register(command: {
@@ -38,21 +39,19 @@ interface Host {
     };
     fetch?(url: string, init: { method: Method; headers: Record<string, string>; body?: string; }): Promise<Response>;
     sleep?(milliseconds: number): Promise<void>;
-    ui?: {
-        showSheet(sheet: { title: string; text: string; monospace: boolean; options: string[]; }): Promise<number>;
-        copy(text: string): void;
+    fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
+    ui?: SunbirdNativeOcrUI & {
+        showSheet?(sheet: { title: string; text: string; monospace: boolean; options: string[]; }): Promise<number>;
     };
     onAccountSwitch?(handler: (userId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
 
-interface Job { id?: string; code: string; generation: number; deadline: number; }
+interface Job { id?: string; code: string; generation: number; deadline: number; foreground(): boolean; }
 
 const endpoint = "http://127.0.0.1:43920/v1/ocr";
-const codePattern = /^mco1\.[A-Za-z0-9_-]{43}$/;
 const jobIdPattern = /^[a-f0-9]{32}$/;
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
-const maxBytes = 4 * 1024 * 1024;
 const maxPixels = 12_000_000;
 const maxText = 32_000;
 const maxJson = maxText * 6 + 128;
@@ -72,14 +71,14 @@ const responseErrors: Record<number, string> = {
 
 class OcrError extends Error { }
 
-function isLanguage(value: unknown): value is Language {
+function isLanguage(value: unknown): value is OcrLanguage {
     return value === "eng" || value === "fra" || value === "fra+eng";
 }
 
 function pngBytes(value: unknown) {
     if (!value || typeof value !== "object" || !("data" in value) || !(value.data instanceof Uint8Array)) return;
     const bytes = value.data;
-    if (bytes.length < 33 || bytes.length > maxBytes || !pngSignature.every((byte, index) => bytes[index] === byte)) return;
+    if (bytes.length < 33 || bytes.length > maxOcrImageBytes || !pngSignature.every((byte, index) => bytes[index] === byte)) return;
     const header = new DataView(bytes.buffer, bytes.byteOffset, 24);
     if (header.getUint32(8) !== 13 || header.getUint32(12) !== 0x49484452) return;
     const width = header.getUint32(16);
@@ -108,8 +107,9 @@ function jobId(response: Response) {
 
 export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; } = {}, now = Date.now) {
     const { commands, ui } = host;
-    if (typeof commands?.register !== "function" || typeof ui?.showSheet !== "function" || typeof ui.copy !== "function"
-        || typeof host.fetch !== "function" || typeof host.sleep !== "function") return;
+    if (typeof ui?.copy !== "function" || typeof host.fetch !== "function" || typeof host.sleep !== "function") return;
+    const showSheet = ui.showSheet?.bind(ui);
+    const register = showSheet && typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const fetch = host.fetch.bind(host);
     const sleep = host.sleep.bind(host);
 
@@ -117,12 +117,19 @@ export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; }
     let generation = 0;
     let currentUserId: string | undefined;
     let pending: Job | undefined;
+    const native = typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function"
+        ? createSunbirdNativeOcr(host, () => active && settings.localOcrEnabled === true,
+            accountId => currentUserId === undefined || currentUserId === accountId, readNativeImage)
+        : undefined;
+    if (!register && !native) return;
     const settings = host.settings.define({
         localOcrEnabled: {
             type: "switch", title: "Activer la reconnaissance de texte avec le compagnon OCR", default: preferences.enabled === true,
             onChange(enabled) { if (!enabled) invalidate(); }
-        }
+        },
+        ...(native?.openFile && { localOcrOpen: { type: "button", title: native.label, onPress: native.openFile } })
     });
+    const removeAction = native?.registerMessageAction();
 
     function request(method: Method, code: string, id?: string, body?: string) {
         return fetch(id ? `${endpoint}/${id}` : endpoint, {
@@ -145,14 +152,15 @@ export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; }
 
     function invalidate() {
         generation++;
+        native?.invalidate();
         if (pending) forgetJob(pending);
     }
 
     host.onAccountSwitch?.(id => { currentUserId = id; invalidate(); });
-    host.onUnload?.(() => { active = false; invalidate(); });
+    host.onUnload?.(() => { active = false; invalidate(); removeAction?.(); });
 
     function canShow(job: Job) {
-        return active && job.generation === generation && settings.localOcrEnabled;
+        return active && job.generation === generation && settings.localOcrEnabled && job.foreground();
     }
 
     function requireStatus(response: Response, expected: number) {
@@ -184,7 +192,53 @@ export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; }
         if (canShow(job)) throw new OcrError("La reconnaissance OCR a dépassé le délai imparti.");
     }
 
-    commands.register({
+    async function recognize(code: string, language: OcrLanguage, image: Uint8Array, report: (text: string) => void,
+        foreground: () => boolean, owned = false): Promise<OcrResult | undefined> {
+        if (pending || !foreground()) {
+            if (owned) image.fill(0);
+            if (pending && foreground()) report("Une reconnaissance OCR est déjà en cours.");
+            return;
+        }
+        const job: Job = { code, generation, deadline: now() + maxWait, foreground };
+        pending = job;
+        let result: Awaited<ReturnType<typeof waitForResult>>;
+        try {
+            let body: string;
+            try { body = JSON.stringify({ data: base64urlnopad.encode(image), language }); }
+            finally { if (owned) image.fill(0); }
+            const response = await request("POST", job.code, undefined, body);
+            requireStatus(response, 202);
+            job.id = jobId(response);
+            if (!canShow(job)) return;
+            report("Reconnaissance OCR en cours…");
+            result = await waitForResult(job, job.id);
+        } catch (error) {
+            if (canShow(job)) report(error instanceof OcrError ? error.message : "Impossible de joindre le compagnon OCR local.");
+            return;
+        } finally {
+            forgetJob(job);
+            job.code = "";
+            pending = undefined;
+        }
+        if (!result || !canShow(job)) return;
+        if (!result.text.trim()) {
+            report("Aucun texte détecté.");
+            return;
+        }
+        return result;
+    }
+
+    function readNativeImage(code: string, language: OcrLanguage, bytes: Uint8Array, current: () => boolean, report: (text: string) => void) {
+        const image = pngBytes({ data: bytes });
+        if (!image) {
+            bytes.fill(0);
+            if (current()) report("Sélectionne un PNG valide de 4 Mio et 12 mégapixels maximum.");
+            return Promise.resolve(undefined);
+        }
+        return recognize(code, language, image, report, current, true);
+    }
+
+    if (register && showSheet) register({
         name: "midnightcord-ocr",
         description: "Reconnaître le texte d’un PNG avec le compagnon OCR local",
         options: [
@@ -210,7 +264,7 @@ export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; }
                 return;
             }
             const code = context.options?.code;
-            if (typeof code !== "string" || !codePattern.test(code)) {
+            if (typeof code !== "string" || !ocrCodePattern.test(code)) {
                 context.reply("Entre le code temporaire affiché par le compagnon OCR.");
                 return;
             }
@@ -224,44 +278,27 @@ export function registerLocalOcr(host: Host, preferences: { enabled?: boolean; }
                 context.reply("Sélectionne un PNG valide de 4 Mio et 12 mégapixels maximum.");
                 return;
             }
-            const job: Job = { code, generation, deadline: now() + maxWait };
-            pending = job;
-
-            let result: Awaited<ReturnType<typeof waitForResult>>;
+            const started = generation;
+            const stillCurrent = () => active && settings.localOcrEnabled && generation === started;
+            const result = await recognize(code, language, image, message => { context.reply(message); }, stillCurrent);
+            if (!result || !stillCurrent()) return;
             try {
-                const response = await request("POST", job.code, undefined, JSON.stringify({ data: base64urlnopad.encode(image), language }));
-                requireStatus(response, 202);
-                job.id = jobId(response);
-                if (!canShow(job)) return;
-                context.reply("Reconnaissance OCR en cours…");
-                result = await waitForResult(job, job.id);
-            } catch (error) {
-                if (canShow(job)) context.reply(error instanceof OcrError ? error.message : "Impossible de joindre le compagnon OCR local.");
-                return;
-            } finally {
-                forgetJob(job);
-                job.code = "";
-                pending = undefined;
-            }
-
-            if (!result || !canShow(job)) return;
-            if (!result.text.trim()) {
-                context.reply("Aucun texte détecté.");
-                return;
-            }
-            try {
-                const choice = await ui.showSheet({
+                const choice = await showSheet({
                     title: result.truncated ? "Texte détecté (tronqué)" : "Texte détecté",
                     text: result.text, monospace: true, options: ["Copier le texte"]
                 });
-                if (choice !== 0 || !canShow(job)) return;
+                if (choice !== 0 || !stillCurrent()) return;
                 ui.copy(result.text);
                 context.reply("Texte copié.");
             } catch {
-                if (canShow(job)) context.reply("Impossible d’afficher le résultat de la reconnaissance.");
+                if (stillCurrent()) context.reply("Impossible d’afficher le résultat de la reconnaissance.");
             }
         }
     });
 
-    return { title: "LocalOCR", description: "Reconnais le texte d’un fichier PNG avec /midnightcord-ocr et le compagnon local." };
+    return {
+        title: "LocalOCR",
+        description: "Reconnais le texte d’un fichier PNG avec le compagnon OCR local.",
+        ...(native?.openFile && { buttons: [{ label: native.label, onPress: native.openFile }] })
+    };
 }

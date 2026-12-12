@@ -32,8 +32,8 @@ function response(status, body) {
     return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(body) };
 }
 
-function fixture({ enabled = true, handle, choose = () => -1 } = {}) {
-    let command, switchAccount, unload, toggle, elapsed = 0;
+function fixture({ enabled = true, handle, choose = () => -1, native, commands = true } = {}) {
+    let command, switchAccount, unload, toggle, open, elapsed = 0;
     const settings = { localOcrEnabled: false };
     const calls = [];
     const sheets = [];
@@ -45,10 +45,12 @@ function fixture({ enabled = true, handle, choose = () => -1 } = {}) {
                 assert.equal(schema.localOcrEnabled.type, "switch");
                 settings.localOcrEnabled = schema.localOcrEnabled.default;
                 toggle = schema.localOcrEnabled.onChange;
+                open = schema.localOcrOpen;
                 return settings;
             }
         },
-        commands: { register(registered) { command = registered; } },
+        commands: commands ? { register(registered) { command = registered; } } : undefined,
+        fetchBytes: native?.fetchBytes,
         async fetch(url, request) {
             assert.ok(request.headers.Authorization === "Bearer " + code);
             assert.equal(request.headers.Accept, "application/json");
@@ -67,13 +69,14 @@ function fixture({ enabled = true, handle, choose = () => -1 } = {}) {
         async sleep(ms) { waits.push(ms); elapsed += ms; },
         ui: {
             async showSheet(sheet) { sheets.push(sheet); return choose(); },
-            copy(text) { copied.push(text); }
+            copy(text) { copied.push(text); },
+            ...native?.ui
         },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; }
     }, { enabled }, () => elapsed);
     return {
-        command, module, settings, calls, sheets, copied, waits, switchAccount, unload,
+        command, module, settings, calls, sheets, copied, waits, switchAccount, unload, open,
         toggle(value) { settings.localOcrEnabled = value; toggle(value); },
         async run(overrides = {}, currentUserId = firstAccount) {
             const replies = [];
@@ -198,4 +201,163 @@ test("cancels a known job on unload and prevents clipboard effects after opting 
     finishSheet(0);
     assert.deepEqual(await display, ["Reconnaissance OCR en cours…"]);
     assert.deepEqual(preview.copied, []);
+});
+
+const channelId = "323456789012345678";
+const messageId = "423456789012345678";
+const attachmentId = "523456789012345678";
+const pngUrl = "https://cdn.discordapp.com/attachments/" + channelId + "/" + attachmentId + "/test.png";
+
+function nativeSet({ pick, fetchBytes, choose = () => 0 } = {}) {
+    const pages = [];
+    const toasts = [];
+    const place = { currentUserId: firstAccount, channelId };
+    let action;
+    return {
+        pages, toasts, place, fetchBytes,
+        get action() { return action; },
+        ui: {
+            currentPlace: () => ({ ...place }),
+            supportsRevocablePageInput: true,
+            openRevocablePage(spec) {
+                const state = { spec, revoked: false };
+                pages.push(state);
+                return { revoke() { state.revoked = true; } };
+            },
+            async choose(sheet) { return choose(sheet); },
+            chooseLocalFile: pick,
+            addMessageAction(descriptor) { action = descriptor; return () => { action = undefined; }; },
+            toast(text) { toasts.push(text); }
+        }
+    };
+}
+
+function photo(overrides = {}) {
+    const attachment = { id: attachmentId, filename: "test.png", url: pngUrl, size: 33, ...overrides };
+    return {
+        currentUserId: firstAccount, channelId, messageId,
+        message: { id: messageId, channel_id: channelId, attachments: [attachment] }
+    };
+}
+
+const ready = method => method === "POST" ? response(202, { id })
+    : method === "GET" ? response(200, { text: "Bonjour", truncated: false }) : response(204);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test("native settings and Backpack read a PNG on request with no slash command", async () => {
+    const image = png().data;
+    const expected = base64urlnopad.encode(image);
+    let pickerCalls = 0;
+    const native = nativeSet({ async pick(options) {
+        assert.deepEqual(options, { maxBytes: 4 * 1024 * 1024 });
+        pickerCalls++;
+        return image;
+    }, choose: () => 1 });
+    const view = fixture({ native, commands: false, handle(method, body) {
+        if (method === "POST") {
+            assert.deepEqual(body, { data: expected, language: "fra" });
+            assert.ok(image.every(byte => byte === 0));
+        }
+        return ready(method);
+    } });
+    assert.equal(view.command, undefined);
+    assert.equal(view.open.title, "Lire le texte d’un PNG");
+    view.open.onPress();
+    const settingsPage = native.pages.at(-1);
+    view.module.buttons[0].onPress();
+    assert.equal(settingsPage.revoked, true);
+    settingsPage.spec.sections[0].onSubmit(code);
+    const input = native.pages.at(-1).spec.sections[0];
+    assert.equal(input.initial, undefined);
+    input.onSubmit("mauvais code");
+    assert.equal(pickerCalls, 0);
+    input.onSubmit(code);
+    await flush();
+    assert.equal(pickerCalls, 1);
+    assert.deepEqual(view.calls.map(([method]) => method), ["POST", "GET", "DELETE"]);
+    const result = native.pages.at(-1);
+    assert.equal(result.spec.title, "Texte détecté");
+    assert.equal(result.spec.sections[0].text, "Bonjour");
+    assert.deepEqual(view.copied, []);
+    const copy = result.spec.sections[1].buttons[0];
+    input.onSubmit(code);
+    await flush();
+    assert.equal(pickerCalls, 1);
+    copy.onPress();
+    assert.deepEqual(view.copied, ["Bonjour"]);
+    view.switchAccount(secondAccount);
+    assert.equal(result.revoked, true);
+    copy.onPress();
+    assert.deepEqual(view.copied, ["Bonjour"]);
+    assert.ok(!JSON.stringify({ pages: native.pages, toasts: native.toasts }).includes(code));
+});
+
+test("declared CDN fetching reads only the visible attachment the user selected", async () => {
+    const bytes = png().data;
+    const first = photo();
+    const second = { id: "623456789012345678", url: "https://cdn.discordapp.com/attachments/" + channelId + "/623456789012345678/other.png", filename: "other.png", size: 33 };
+    first.message.attachments.push(second);
+    const reads = [];
+    const native = nativeSet({ async fetchBytes(url, options) {
+        reads.push([url, options]);
+        return { status: 200, body: bytes };
+    }, choose(sheet) { return sheet.title === "Image PNG à lire" ? 1 : 0; } });
+    const view = fixture({ native, handle: ready });
+    const action = native.action;
+    assert.equal(action.visible(first), true);
+    for (const hidden of [photo({ is_spoiler: true }), photo({ url: "https://example.com/image.png" }),
+        photo({ id: "723456789012345678" }), { ...photo(), channelId: "823456789012345678" }, photo({ size: 4_194_305 })]) {
+        assert.equal(action.visible(hidden), false);
+        action.onPress(hidden);
+    }
+    assert.deepEqual(native.pages, []);
+    action.onPress(first);
+    assert.equal(reads.length, 0);
+    native.pages.at(-1).spec.sections[0].onSubmit(code);
+    await flush();
+    assert.deepEqual(reads, [[second.url, { maxBytes: 33 }]]);
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.deepEqual(view.calls.map(([method]) => method), ["POST", "GET", "DELETE"]);
+    view.unload();
+    assert.equal(native.action, undefined);
+    assert.equal(native.pages.at(-1).revoked, true);
+});
+
+test("PNG data arriving after the account or visible attachment changes is discarded", async () => {
+    for (const change of ["account", "attachment"]) {
+        const image = png().data;
+        const download = Promise.withResolvers();
+        const native = nativeSet({ fetchBytes: () => download.promise });
+        const view = fixture({ native });
+        const target = photo();
+        native.action.onPress(target);
+        native.pages.at(-1).spec.sections[0].onSubmit(code);
+        await flush();
+        if (change === "account") view.switchAccount(secondAccount);
+        else target.message.attachments[0].is_spoiler = true;
+        download.resolve({ status: 200, body: image });
+        await flush();
+        assert.ok(image.every(byte => byte === 0));
+        assert.deepEqual(view.calls, []);
+        assert.ok(native.pages.every(page => page.revoked));
+        view.unload();
+    }
+});
+
+test("cancelling native OCR discards a late result and closes the companion job", async () => {
+    const poll = Promise.withResolvers();
+    const native = nativeSet({ pick: async () => png().data });
+    const view = fixture({ native, handle: method => method === "GET" ? poll.promise : ready(method) });
+    view.open.onPress();
+    native.pages.at(-1).spec.sections[0].onSubmit(code);
+    await flush();
+    const progress = native.pages.at(-1);
+    assert.equal(progress.spec.sections[1].buttons[0].label, "Annuler la lecture");
+    progress.spec.sections[1].buttons[0].onPress();
+    assert.equal(progress.revoked, true);
+    poll.resolve(ready("GET"));
+    await flush();
+    assert.deepEqual(view.calls.map(([method]) => method), ["POST", "GET", "DELETE"]);
+    assert.ok(native.pages.every(page => page.revoked));
+    assert.deepEqual(view.copied, []);
 });

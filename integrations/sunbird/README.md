@@ -71,7 +71,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **GuildPickerDumper** exporte les émojis non restreints ou les stickers disponibles du serveur actif. Choisis l’export dans le menu du serveur et confirme la lecture des médias sur Discord avant de choisir où enregistrer le ZIP. L’export accepte jusqu’à 120 expressions et 8 Mio par archive. [Émojis Discord](https://docs.discord.com/developers/resources/emoji#list-guild-emojis) · [Stickers Discord](https://docs.discord.com/developers/resources/sticker#list-guild-stickers)
 - **AutoZipper** crée une archive locale avec `/midnightcord-zipper`. Choisis jusqu’à trois fichiers pour un total de 8 Mio maximum, puis enregistre le ZIP dans le sélecteur Windows. L’option **filtrer** applique ta liste d’extensions Classic. Tu peux ensuite joindre l’archive depuis le composeur.
 - **CopyFileContents** prévisualise un fichier texte local complet sur `/midnightcord-copier-fichier`. Avec l’API `fetchBytes` du SDK candidat et les pages révocables, le menu d’un message permet aussi de prévisualiser et copier le texte d’une pièce jointe visible de 24 Kio au maximum.
-- **VoiceDownload** ouvre le fichier d’un vocal dans le navigateur depuis le menu du message.
+- **VoiceDownload** propose **Enregistrer le message vocal** dans le menu d’un vocal Ogg ou Opus de 8 Mio maximum si le SDK fournit le téléchargement borné et le sélecteur d’enregistrement. L’ouverture dans le navigateur reste accessible depuis le menu.
 - **RichMagnetLinks** affiche le nom des liens magnet visibles et permet leur copie depuis le menu du message.
 - **ReverseImageSearch** propose une recherche inversée depuis le menu d’une image externe visible. Choisis le moteur avant de lui transmettre l’adresse.
 - **RevealAllSpoilers** affiche les spoilers texte du message sélectionné dans une vue locale accessible depuis son menu.
@@ -79,7 +79,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **ShowTimeoutDuration** affiche la fin du timeout fournie avec le message, dans son en-tête ou dans son menu.
 - **DeArrow** compare le titre YouTube original au titre communautaire depuis le menu d’un message. DeArrow reçoit uniquement l’identifiant sélectionné.
 - **SpotifyCrack** propose deux réglages indépendants selon les capacités Sunbird. Tu peux conserver l’activité Spotify pendant l’inactivité si elle est visible dans Discord, ou poursuivre la lecture quand tu parles pendant un appel vocal.
-- **Abbreviation** développe les abréviations par mot ou pour le message entier. Utilise `/midnightcord-abreviations` pour ouvrir, ajouter ou supprimer des raccourcis depuis la conversation. Backpack permet aussi de consulter la liste.
+- **Abbreviation** développe les abréviations par mot ou pour le message entier. **Gérer les abréviations** dans les réglages Midnightcord ou Backpack permet d’ajouter et de retirer des raccourcis quand le SDK fournit des champs de saisie natifs et des réglages texte modifiables. La commande locale `/midnightcord-abreviations` reste disponible.
 - **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
 
 ### Contrôles de lecture sous Windows
@@ -129,7 +129,7 @@ Active **LocalOCR** dans les réglages Midnightcord. Lance le compagnon depuis l
 
     node --import tsx integrations/sunbird/ocr-companion.mjs
 
-Ouvre la commande locale `/midnightcord-ocr`. Choisis un fichier PNG de 4 Mio et 12 mégapixels maximum, puis saisis le code temporaire du compagnon. Le moteur tourne sur cet appareil et le texte reste dans l’aperçu jusqu’à ce que tu choisisses de le copier. Le compagnon écoute sur `127.0.0.1:43920` et expire au bout de 30 minutes.
+Choisis **Lire le texte d’un PNG** dans les réglages Midnightcord ou Backpack si le SDK fournit un sélecteur de fichiers natif. Avec le téléchargement CDN borné, **Extraire le texte de l’image PNG** est aussi disponible dans le menu d’un message qui contient une image PNG visible. Saisis le code du compagnon, sélectionne la langue, puis lance la lecture du PNG de 4 Mio et 12 mégapixels maximum. Le texte reste dans la fenêtre jusqu’à ce que tu le copies. La commande locale `/midnightcord-ocr` reste disponible. Le compagnon écoute sur `127.0.0.1:43920` et expire au bout de 30 minutes.
 
 ### Optimisation d’images
 
@@ -319,7 +319,9 @@ Après la lecture d’une sauvegarde par la synchro Cloud directe, **Voir mes th
 
 ### Synchroniser automatiquement les réglages Cloud
 
-À la première ouverture, Midnightcord propose de configurer le Cloud. Dans **Paramètres → Sunbird → Midnightcord → Cloud Midnightcord**, tu peux reprendre la configuration ou accéder à l’historique, aux transferts et à la gestion des sauvegardes du compte actif. **Configurer le Cloud** reste également accessible depuis Backpack. Si la clé enregistrée sur ce PC n’a pas pu être ouverte au démarrage, **Reprendre la synchronisation** relance son ouverture depuis les réglages et conserve l’association Teams GIF et les points de synchronisation.
+À la première ouverture, Midnightcord propose de configurer le Cloud. Dans **Paramètres → Sunbird → Midnightcord → Cloud Midnightcord**, tu peux reprendre la configuration ou accéder à l’historique, aux transferts et à la gestion des sauvegardes du compte actif. **Configurer le Cloud** reste également accessible depuis Backpack. Si la clé enregistrée sur ce PC n’a pas pu être ouverte au démarrage, **Reprendre la synchronisation** relance son ouverture depuis les réglages.
+
+**Mettre la synchronisation en pause** arrête les transferts et l’ajout automatique de GIF sur cet appareil en gardant la clé enregistrée, les points de synchronisation et les choix Teams GIF. La pause persiste au redémarrage. **Reprendre la synchronisation** réactive ce compte, et **Dissocier cet appareil** retire sa clé de ce PC.
 
 Avec un SDK qui fournit un sélecteur d’ouverture local, choisis **Associer une clé existante** pour sélectionner le fichier directement depuis les réglages. Sur les autres versions, la commande locale `/midnightcord-cloud-direct` ouvre le sélecteur depuis le composeur. Le fichier doit contenir uniquement la clé de récupération Cloud. Tu peux inclure le QuickCSS si Sunbird fournit `themes.setQuickCss`. Le fichier de récupération est lu sur cet appareil.
 
