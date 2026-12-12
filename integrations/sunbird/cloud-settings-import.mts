@@ -19,7 +19,7 @@ import * as preferencesModule from "./preferences.ts";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
-import { sharedSettingTitles } from "./wasm-settings-providers.mjs";
+import { clockMinutes, clockText, sharedSettingTitles } from "./wasm-settings-providers.mjs";
 import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
@@ -89,6 +89,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
     if ("tagList" in field) return readNativeTagSettings(stored)?.serialized;
     if (!isPortableSettingValue(field, stored)) return;
     if (field.nativeBoolean && typeof stored === "boolean") return stored ? field.nativeBoolean.on : field.nativeBoolean.off;
+    if (field.nativeClockMinutes) return clockMinutes(stored);
     if (field.nativeNumericSelect && typeof stored === "number") return String(stored);
     return stored;
 }
@@ -101,6 +102,7 @@ function backupValue(field: SettingField, native: unknown): Value | undefined {
         if (native === field.nativeBoolean.off) return false;
         return;
     }
+    if (field.nativeClockMinutes) return clockText(native);
     if (field.nativeNumericSelect) {
         if (typeof native !== "string") return;
         const number = Number(native);
@@ -295,7 +297,8 @@ export function registerCloudSettingsImport(
                 preferences,
                 preview: selected.map(({ field, definition, local }) => {
                     const value = "textRules" in field ? (readNativeTextReplaceRules(local, field.textRules)?.rows.length ?? 0) + " règle(s)"
-                        : field === tagField ? (readNativeTagSettings(local)?.tags.length ?? 0) + " modèle(s)" : choice(local, definition);
+                        : field === tagField ? (readNativeTagSettings(local)?.tags.length ?? 0) + " modèle(s)"
+                        : "nativeClockMinutes" in field && field.nativeClockMinutes ? clockText(local) : choice(local, definition);
                     return field.plugin + " · " + definition.title + " · " + value;
                 }).join("\n"),
                 isUnchanged: () => selected.every(({ field, local }) => readLocalSetting(field.key, accountId) === local)

@@ -35,6 +35,7 @@ async function fixture(t, { capable = true, foreground = true, deferFirst = fals
         plugins: {
             NotificationVolume: { notificationVolume: 0 },
             VoiceChannelLog: { logVideo: false },
+            QuietHours: { quietHoursEnabled: true, quietStart: "23:55", quietEnd: "07:05", quietVipUsers: "fixture-private" },
             UnitConverter: { myUnits: "metric" },
             Unrelated: { secret: "excluded-fixture" }
         }
@@ -174,7 +175,11 @@ test("continuous receive waits for in-flight sync and pauses new polls through s
     const resumePoll = await f.waitForSleep(0);
     await f.nativeStarted;
     assert.deepEqual(f.calls, [manifest, settings, manifest, settings, manifest]);
-    assert.deepEqual(f.projected, [{ NotificationVolume: { notificationVolume: 0 }, VoiceChannelLog: { logVideo: false } }]);
+    assert.deepEqual(f.projected, [{
+        NotificationVolume: { notificationVolume: 0 },
+        VoiceChannelLog: { logVideo: false },
+        QuietHours: { quietHoursEnabled: true, quietStart: "23:55", quietEnd: "07:05" }
+    }]);
     assert.equal(f.localWasm, 55);
     assert.equal(f.syncReconciliations, 1);
     assert.equal(f.receivedWrites, 0);

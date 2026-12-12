@@ -50,6 +50,28 @@ test("automatic settings require a current Cloud scope and distinct native appro
     assert.equal(calls.at(-1), "close");
 });
 
+test("a quiet-hours consent accepts only whole minutes inside the local day", async () => {
+    const writes = [];
+    const module = createWasmSettingsSync(id => {
+        assert.equal(id, "Midnightcord-QuietHoursSounds");
+        return {
+            approved: Promise.resolve(true),
+            read: () => ({ quietHoursEnabled: true, quietStart: 0, quietEnd: 480 }),
+            async compareAndSet(key, previous, next) { writes.push([key, previous, next]); return "applied"; },
+            close() {}
+        };
+    }, () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons.find(item => item.label === "Synchroniser automatiquement · Heures calmes").onPress();
+    await Promise.resolve();
+    assert.equal(module.read("sunbirdQuietStart"), 0);
+    for (const invalid of [-1, 0.1, 1440, "22:00"]) {
+        assert.equal(await module.compareAndSet("sunbirdQuietStart", 0, invalid), "unavailable");
+    }
+    assert.equal(await module.compareAndSet("sunbirdQuietStart", 0, 1439), "applied");
+    assert.deepEqual(writes, [["quietStart", 0, 1439]]);
+});
+
 test("a temporary native read gap during a write preserves consent", async () => {
     const native = Promise.withResolvers();
     let writing = false;

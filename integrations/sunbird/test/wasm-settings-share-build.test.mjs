@@ -67,6 +67,15 @@ test("shares only the named module's approved setting declarations", () => {
             keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true, sync: true }))
         });
     }
+    const { manifest: quietHours } = addSettingsShare(core, stem, "Midnightcord-QuietHoursSounds");
+    assert.deepEqual(JSON.parse(quietHours)["settings-share"], {
+        suite: "org.midnightcord.display", coordinator: stem,
+        keys: [
+            { key: "quietHoursEnabled", kind: { type: "switch" }, write: true, sync: true },
+            { key: "quietStart", kind: { type: "local-time" }, write: true, sync: true },
+            { key: "quietEnd", kind: { type: "local-time" }, write: true, sync: true }
+        ]
+    });
     assert.throws(() => addSettingsShare(core, stem, "Midnightcord-CallTimer"), /inconnu/);
 });
 

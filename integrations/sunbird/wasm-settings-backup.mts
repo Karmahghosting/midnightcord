@@ -2,7 +2,7 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
-import { isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import { clockMinutes, clockText, isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
 import { createWasmSettingsSync, type SunbirdWasmWriteStatus, type SyncConsent } from "./wasm-settings-sync.mts";
 
 type Provider = typeof wasmSettingsProviders[number];
@@ -169,7 +169,8 @@ export function registerWasmSettingsBackup(host: Host) {
     function planRestore(provider: Provider, field: Field, access: Access, previous: Value, value: Value): SunbirdWasmRestore | undefined {
         if (!requestWrite || previous === value) return;
         const label = provider.fields.length === 1 ? field.title : provider.title + " · " + field.title;
-        const showValue = (setting: Value) => typeof setting === "number" ? setting + " %" : setting ? "activé" : "désactivé";
+        const showValue = (setting: Value) => field.kind.type === "local-time" ? clockText(setting)
+            : typeof setting === "number" ? setting + " %" : setting ? "activé" : "désactivé";
         const isUnchanged = () => grants.get(provider.id) === access && read(provider)?.[field.option] === previous;
         return {
             key: field.key,
@@ -202,7 +203,8 @@ export function registerWasmSettingsBackup(host: Host) {
             if (!access || !current) continue;
             for (const field of provider.fields) {
                 if (!field.writable || !Object.hasOwn(requested, field.option)) continue;
-                const next = requested[field.option];
+                const stored = requested[field.option];
+                const next = field.kind.type === "local-time" ? clockMinutes(stored) : stored;
                 if (!isSharedSettingValue(field.kind, next)) continue;
                 const plan = planRestore(provider, field, access, current[field.option], next);
                 if (plan) plans.push(plan);

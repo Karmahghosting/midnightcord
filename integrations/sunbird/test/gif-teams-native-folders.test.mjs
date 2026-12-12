@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
-import { maxSunbirdGifFolderExportBytes } from "../gif-folder-import.mts";
+import { maxSunbirdGifFolderExportBytes, readSunbirdGifFolderExport } from "../gif-folder-import.mts";
 import { registerSunbirdGifFolders, SunbirdGifFolderRemovedError } from "../gif-teams-native-folders.mts";
 
 const firstAccount = "1290070000000000001";
@@ -33,7 +33,7 @@ function exportFile(...folders) {
     };
 }
 
-function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile, nativeManager } = {}) {
+function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile, offerFileDownload, nativeManager, nativeClose = false } = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
     const dialogs = [];
@@ -68,11 +68,13 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
         ui: {
             ...((nativeCommands || nativeManager) && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
             chooseLocalFile,
+            offerFileDownload,
             choose: sheet => enqueue("choice", sheet),
             showSheet: sheet => enqueue("confirmation", sheet),
             toast: message => toasts.push(message),
             ...(nativeManager && {
                 ...(nativeManager === "input" && { supportsRevocablePageInput: true }),
+                ...(nativeClose && { supportsRevocablePageOnClose: true }),
                 openRevocablePage(spec) {
                     const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
                     pages.push(page);
@@ -210,6 +212,142 @@ test("native settings create, select, rename, move and delete folders without di
     assert.equal(tool.pages.at(-1).title, "Mes dossiers GIF");
     assert.deepEqual(tool.replies, []);
     assert.equal(tool.pages.slice(0, -1).every(page => page.revoked), true);
+});
+
+test("exports one named folder in the Classic GifCollections format and round-trips its shareable favorites", async () => {
+    const first = gif(1);
+    const second = { ...gif(2), src: "https://gif.fxtwitter.com/tweet_video/example.webp", format: 1 };
+    const missing = gif(3);
+    const restricted = { ...gif(4), url: "https://cdn.discordapp.com/attachments/123/456/private.gif?ex=ab&is=cd&hm=secret" };
+    const outside = gif(5);
+    const offers = [];
+    const folders = [
+        { name: "À partager 🌙", selected: [fingerprint(first), fingerprint(second), fingerprint(missing), fingerprint(restricted)] },
+        { name: "Autre dossier", selected: [fingerprint(outside)] }
+    ];
+    const tool = fixture({ [firstAccount]: folders }, { nativeManager: "input", nativeClose: true, offerFileDownload(file) {
+        offers.push({ ...file, bytes: Uint8Array.from(file.data) });
+        return Promise.resolve("saved");
+    } });
+    tool.setFavorites(firstAccount, [first, second, restricted, outside]);
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "À partager 🌙 · 4 GIF").onPress();
+    const page = tool.pages.at(-1);
+    managerButton(page, "Exporter ce dossier GIF").onPress();
+    const confirm = await tool.takeDialog("confirmation", /^Exporter ce dossier GIF$/);
+    assert.match(confirm.sheet.text, /2 GIF du dossier/);
+    assert.match(confirm.sheet.text, /2 GIF sont absents des favoris partageables/);
+    assert.deepEqual(offers, []);
+    tool.select(confirm, "Choisir où enregistrer");
+    await setImmediate();
+    assert.equal(offers.length, 1);
+    const file = offers[0];
+    assert.equal(file.filename, "gif-collections.json");
+    const raw = Buffer.from(file.bytes).toString("utf8");
+    const payload = JSON.parse(raw);
+    assert.deepEqual(payload, { collections: [{
+        type: "Category", name: "À partager 🌙", src: second.src, format: 1,
+        gifs: [first, second].map(gif => ({ id: fingerprint(gif), ...gif }))
+    }] });
+    const reopened = readSunbirdGifFolderExport(file.bytes).selectFolder(0);
+    assert.deepEqual(reopened, { name: "À partager 🌙", gifs: [first, second], skipped: 0, duplicates: 0 });
+    assert.doesNotMatch(raw, /private\.gif|hm=secret|Autre dossier/u);
+    assert.ok(file.data.every(byte => byte === 0));
+    assert.deepEqual(tool.writes, []);
+    assert.equal(tool.pages.at(-1), page);
+    assert.equal(tool.toasts.at(-1), "Dossier GIF exporté.");
+});
+
+test("the export uses a confirmed snapshot and never saves after dismissal, account ABA, or a favorite or folder change", async () => {
+    const favorite = gif(1);
+    const folders = [{ name: "Dossier", selected: [fingerprint(favorite)] }];
+    for (const reason of ["cancel", "dismiss", "account", "favorite", "folder"]) {
+        const tool = fixture({ [firstAccount]: folders }, { nativeManager: "input", nativeClose: true,
+            offerFileDownload() { assert.fail("stale export opened a file picker: " + reason); } });
+        tool.setFavorites(firstAccount, [favorite]);
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Dossier · 1 GIF").onPress();
+        const page = tool.pages.at(-1);
+        managerButton(page, "Exporter ce dossier GIF").onPress();
+        const confirm = await tool.takeDialog("confirmation", /^Exporter ce dossier GIF$/);
+        if (reason === "dismiss") page.onClose();
+        if (reason === "account") { tool.switchTo(secondAccount); tool.switchTo(firstAccount); }
+        if (reason === "favorite") tool.setFavorites(firstAccount, [{ ...favorite, width: 121 }]);
+        if (reason === "folder") tool.replaceFolders(firstAccount, [{ ...folders[0], name: "Nom modifié" }]);
+        tool.select(confirm, reason === "cancel" ? "Annuler" : "Choisir où enregistrer");
+        await setImmediate();
+        assert.deepEqual(tool.writes, [], reason);
+        if (reason === "favorite" || reason === "folder") assert.match(tool.toasts.at(-1), /ont changé/, reason);
+        else assert.deepEqual(tool.toasts, [], reason);
+        if (reason === "dismiss" || reason === "account") assert.equal(page.revoked, true, reason);
+    }
+});
+
+test("keeps a single native save dialog and discards a stale completion across account changes", async () => {
+    const favorite = gif(1);
+    const folders = [{ name: "Dossier", selected: [fingerprint(favorite)] }];
+    const offers = [];
+    const tool = fixture({ [firstAccount]: folders }, { nativeManager: "input", nativeClose: true, offerFileDownload(file) {
+        const { promise, resolve } = Promise.withResolvers();
+        offers.push({ file, resolve });
+        return promise;
+    } });
+    tool.setFavorites(firstAccount, [favorite]);
+    const open = async () => {
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Dossier · 1 GIF").onPress();
+    };
+    const exportSelected = () => managerButton(tool.pages.at(-1), "Exporter ce dossier GIF").onPress();
+    async function approve() {
+        const choice = await tool.takeDialog("confirmation", /^Exporter ce dossier GIF$/);
+        tool.select(choice, "Choisir où enregistrer");
+        await setImmediate();
+    }
+    await open();
+    exportSelected();
+    await approve();
+    assert.equal(offers.length, 1);
+    tool.switchTo(secondAccount);
+    tool.switchTo(firstAccount);
+    await open();
+    exportSelected();
+    await setImmediate();
+    assert.equal(offers.length, 1);
+    assert.deepEqual(tool.dialogs, []);
+    assert.match(tool.toasts.at(-1), /déjà en cours/);
+    offers[0].resolve("saved");
+    await setImmediate();
+    assert.ok(offers[0].file.data.every(byte => byte === 0));
+    assert.equal(tool.toasts.includes("Dossier GIF exporté."), false);
+    exportSelected();
+    await approve();
+    offers[1].resolve("exists");
+    await setImmediate();
+    assert.match(tool.toasts.at(-1), /existe déjà/);
+    assert.ok(offers[1].file.data.every(byte => byte === 0));
+});
+
+test("keeps the normal folder manager on hosts without a save picker and blocks exports over the import limit", async () => {
+    const favorite = gif(1);
+    const initial = { [firstAccount]: [{ name: "Dossier", selected: [fingerprint(favorite)] }] };
+    const legacy = fixture(initial, { nativeManager: "input" });
+    await legacy.controller.manageFolders(firstAccount, () => true, message => legacy.toasts.push(message));
+    managerButton(legacy.pages.at(-1), "Dossier · 1 GIF").onPress();
+    const buttons = legacy.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    assert.equal(buttons.some(button => button.label === "Exporter ce dossier GIF"), false);
+    assert.ok(buttons.some(button => button.label === "Modifier la sélection"));
+
+    const favorites = Array.from({ length: 600 }, (_, index) => gif(index, "?media=" + "a".repeat(1950)));
+    const large = fixture({ [firstAccount]: [{ name: "Grand dossier", selected: favorites.map(fingerprint) }] }, {
+        nativeManager: "input", offerFileDownload() { assert.fail("file picker opened for an oversized export"); }
+    });
+    large.setFavorites(firstAccount, favorites);
+    await large.controller.manageFolders(firstAccount, () => true, message => large.toasts.push(message));
+    managerButton(large.pages.at(-1), "Grand dossier · 600 GIF").onPress();
+    managerButton(large.pages.at(-1), "Exporter ce dossier GIF").onPress();
+    await setImmediate();
+    assert.deepEqual(large.dialogs, []);
+    assert.match(large.toasts.at(-1), /1 Mio/);
 });
 
 test("folder manager loses its callbacks on parent revocation and account switch", async () => {

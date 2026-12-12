@@ -94,6 +94,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
             ...(cacheUi && {
                 supportsRevocablePageOnClose: true,
                 supportsPageImages: true,
+                supportsMessageAccessoryHeader: true,
                 addMessageAccessory(options) {
                     messageAccessories.push(options);
                     return Object.assign(() => { messageAccessories.splice(messageAccessories.indexOf(options), 1); }, { update() {} });
@@ -150,6 +151,10 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.betterInvitesEnabled.type, "switch");
     assert.equal(f.descriptor.whoReactedEnabled.type, "switch");
     assert.equal(f.descriptor.songLinkEnabled.type, "switch");
+    assert.equal(f.descriptor.streaksEnabled.type, "switch");
+    assert.equal(f.descriptor.streaksEnabled.default, false);
+    assert.equal(f.descriptor.ghostedEnabled.type, "switch");
+    assert.equal(f.descriptor.ghostedOpen.type, "button");
     assert.equal(f.descriptor.iRememberYouEnabled.type, "switch");
     assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message en cache"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
@@ -403,6 +408,28 @@ test("Classic encryption preferences round-trip with numeric presets and no pass
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.EncryptedMessage, plugin);
     assert.doesNotMatch(JSON.stringify(f.copies.at(-1)), /fixture local secret/);
+});
+
+test("the desktop bundle restores the Classic DM plugin preferences without exporting exclusions", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { cacheUi: true, initialSettings: { ghostedShowIndicator: false } });
+    const ghosted = { enabled: true, showIndicator: false, ignoreGroupDms: true, ignoreBots: false, maxInactiveTimeMs: 86_400_000 };
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { Ghosted: { ...ghosted, exemptedChannels: "723456789012345678", showDmIcons: true }, Streaks: { enabled: true } }
+    }));
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() {}
+    });
+    assert.equal(f.values.ghostedMaxInactiveTimeMs, "86400000");
+    assert.equal(f.values.ghostedExemptedChannels, "");
+    assert.equal(f.values.streaksEnabled, true);
+    assert.deepEqual(f.queryCalls, []);
+
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.Ghosted, ghosted);
+    assert.deepEqual(f.copies.at(-1).plugins.Streaks, { enabled: true });
 });
 
 test("the desktop bundle restores KeywordNotify preferences and keeps rules and history local", async () => {
@@ -693,6 +720,42 @@ test("the desktop bundle restores only the approved and selected voice switch", 
     await restore();
     assert.deepEqual(writes, [[id, "logSoundboard", true, false]]);
     assert.equal(closed, 1);
+});
+
+test("the native quiet-hours sidecar round-trips Classic clock strings after user approval", async () => {
+    const id = "Midnightcord-QuietHoursSounds";
+    const snapshot = { quietHoursEnabled: true, quietStart: 22 * 60, quietEnd: 8 * 60 };
+    const writes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        requestSidecarRead(peer) {
+            assert.equal(peer, id);
+            return { approved: Promise.resolve(true), read: () => snapshot, close() {} };
+        },
+        requestSidecarWrite(...args) {
+            writes.push(args);
+            return { result: Promise.resolve("applied"), close() {} };
+        }
+    });
+    function buttons() {
+        f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+        return f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    }
+    const click = (list, label) => list.find(button => button.label === label).onPress();
+    const before = buttons();
+    click(before, "Copier mes réglages");
+    assert.equal(f.copies.at(-1).plugins.QuietHours, undefined);
+    click(before, "Inclure les horaires du mode calme dans mes sauvegardes");
+    await new Promise(resolve => setImmediate(resolve));
+    click(buttons(), "Copier mes réglages");
+    assert.deepEqual(f.copies.at(-1).plugins.QuietHours, { quietHoursEnabled: true, quietStart: "22:00", quietEnd: "08:00" });
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
+            plugins: { QuietHours: { quietStart: "21:35", quietEnd: "24:00" } }
+        })) } },
+        reply() {}
+    });
+    assert.deepEqual(writes, [[id, "quietStart", 1320, 1295]]);
 });
 
 test("the built desktop bundle exports only the authorized WASM notification volume", async () => {

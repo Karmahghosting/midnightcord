@@ -19,6 +19,7 @@ import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
 import { registerForceOwnerCrown } from "./force-owner-crown.mts";
 import { registerFriendTags } from "./friend-tags.mts";
+import { registerGhosted } from "./ghosted.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerIRememberYou } from "./i-remember-you.mts";
@@ -43,6 +44,7 @@ import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
 import { registerServerSearch } from "./server-search.mts";
 import { registerSongLink } from "./song-link.mts";
+import { registerStreaks } from "./streaks.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
@@ -81,6 +83,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
+        [registerGhosted(host, preferences.Ghosted), "ghostedEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
@@ -104,6 +107,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
+        [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
         [registerTimezones(host, moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],

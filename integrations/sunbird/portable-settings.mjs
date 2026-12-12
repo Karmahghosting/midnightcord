@@ -3,6 +3,7 @@
 import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeFilenameStem } from "./anonymise-file-names-options.mjs";
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
+import { isGhostedAge } from "./ghosted-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
@@ -34,6 +35,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     PingNotifications: "pingNotificationsEnabled",
     MutualGroupDMs: "mutualGroupDmsEnabled",
     FriendTags: "friendTagsEnabled",
+    Ghosted: "ghostedEnabled",
     MidnightcordAI: "midnightcordAIEnabled",
     Translate: "translateMessageEnabled",
     Timezones: "timezonesEnabled",
@@ -85,6 +87,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ThemeLibrary: "themeLibraryEnabled",
     Signature: "signatureEnabled",
     SongLink: "songLinkEnabled",
+    Streaks: "streaksEnabled",
     PinIcon: "pinIconEnabled",
     CustomCommands: "customCommandsEnabled",
     ClientDiagnostics: "clientDiagnosticsEnabled",
@@ -155,6 +158,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
  *     validateText?: (value: unknown) => boolean,
  *     validateNumber?: (value: number) => boolean,
  *     nativeNumericSelect?: boolean,
+ *     nativeClockMinutes?: true,
  *     nativeBoolean?: { on: string, off: string }
  * }} PortableSettingField
  */
@@ -271,6 +275,11 @@ export const portableSettingFields = [
     { plugin: "FindReply", option: "includePings", key: "findReplyIncludePings" },
     { plugin: "FindReply", option: "includeAuthor", key: "findReplyIncludeAuthor" },
     { plugin: "FindReply", option: "hideButtonIfNoReply", key: "findReplyHideButtonIfNoReply" },
+    { plugin: "Ghosted", option: "showIndicator", key: "ghostedShowIndicator" },
+    { plugin: "Ghosted", option: "ignoreGroupDms", key: "ghostedIgnoreGroupDms" },
+    { plugin: "Ghosted", option: "ignoreBots", key: "ghostedIgnoreBots" },
+    { plugin: "Ghosted", option: "maxInactiveTimeMs", key: "ghostedMaxInactiveTimeMs",
+        validateNumber: isGhostedAge, nativeNumericSelect: true },
     { plugin: "KeywordNotify", option: "ignoreBots", key: "keywordNotifyIgnoreBots" },
     { plugin: "KeywordNotify", option: "amountToKeep", key: "keywordNotifyAmount",
         validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 200 },

@@ -2,7 +2,7 @@
 
 export const wasmSettingsSuite = "org.midnightcord.display";
 
-/** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number }} SettingKind */
+/** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number } | { type: "local-time" }} SettingKind */
 /** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; writable?: true; syncable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
@@ -27,6 +27,27 @@ const notificationVolumeProvider = {
 /** @type {Provider[]} */
 export const wasmSettingsProviders = [
     notificationVolumeProvider,
+    {
+        id: "Midnightcord-QuietHoursSounds",
+        package: "midnightcord-quiet-hours-sounds",
+        plugin: "QuietHours",
+        title: "Heures calmes",
+        consentLabel: "les horaires du mode calme",
+        fields: [
+            {
+                option: "quietHoursEnabled", key: "sunbirdQuietHoursEnabled", title: "Couper les sons",
+                default: false, kind: { type: "switch" }, writable: true, syncable: true
+            },
+            {
+                option: "quietStart", key: "sunbirdQuietStart", title: "Début",
+                default: 1320, kind: { type: "local-time" }, writable: true, syncable: true
+            },
+            {
+                option: "quietEnd", key: "sunbirdQuietEnd", title: "Fin",
+                default: 480, kind: { type: "local-time" }, writable: true, syncable: true
+            }
+        ]
+    },
     {
         id: "Midnightcord-VoiceChannelLog",
         package: "midnightcord-voice-channel-log",
@@ -62,16 +83,39 @@ export const wasmSettingsProviders = [
     }
 ];
 
+/** @param {unknown} value */
+export function clockMinutes(value) {
+    if (typeof value !== "string" || value.length !== 5 || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) return;
+    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
+}
+
+/** @param {unknown} value @returns {value is number} */
+function isMinuteOfDay(value) {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 1439;
+}
+
+/** @param {unknown} value */
+export function clockText(value) {
+    if (!isMinuteOfDay(value)) return;
+    return String(Math.floor(value / 60)).padStart(2, "0") + ":" + String(value % 60).padStart(2, "0");
+}
+
 /** @param {SettingKind} kind @param {unknown} value @returns {value is boolean | number} */
 export function isSharedSettingValue(kind, value) {
     if (kind.type === "switch") return typeof value === "boolean";
+    if (kind.type === "local-time") return isMinuteOfDay(value);
     return typeof value === "number" && Number.isFinite(value) && value >= kind.min && value <= kind.max;
 }
 
 export const sharedSettingTitles = new Map(wasmSettingsProviders.flatMap(({ fields }) => fields.map(({ key, title }) => [key, title])));
 
 export const sharedPortableSettingFields = wasmSettingsProviders.flatMap(({ plugin, fields }) =>
-    fields.map(({ option, key, kind }) => kind.type === "switch" ? { plugin, option, key } : {
-        plugin, option, key, validateNumber: (/** @type {number} */ value) => isSharedSettingValue(kind, value)
+    fields.map(({ option, key, kind }) => {
+        if (kind.type === "switch") return { plugin, option, key };
+        if (kind.type === "local-time") return {
+            plugin, option, key, nativeClockMinutes: /** @type {const} */ (true),
+            validateText: (/** @type {unknown} */ value) => clockMinutes(value) !== undefined
+        };
+        return { plugin, option, key, validateNumber: (/** @type {number} */ value) => isSharedSettingValue(kind, value) };
     })
 );

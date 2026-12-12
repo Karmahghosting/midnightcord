@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { encryptedMessageIterations } from "../encrypted-message-options.mjs";
+import { ghostedAgeChoices } from "../ghosted-options.mjs";
 import { registerMessageLatency } from "../message-latency.mts";
 import { registerPolishWording } from "../polish-wording.mts";
 import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
@@ -274,7 +275,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         Quoter: "時".repeat(32),
         AnonymiseFileNames: "時".repeat(64),
         AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),
-        MessageFetchTimer: "#ffffff"
+        MessageFetchTimer: "#ffffff",
+        QuietHours: "23:59"
     };
     for (const field of portableSettingFields) {
         let value = false;
@@ -286,6 +288,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "anonymiseFileNamesMethod") value = 3;
         else if (field.key === "anonymiseFileNamesRandomisedLength") value = 32;
         else if (field.key === "midnightcordAITemperature") value = 0.7;
+        else if (field.key === "ghostedMaxInactiveTimeMs") value = Math.max(...ghostedAgeChoices.map(({ value }) => value));
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;
