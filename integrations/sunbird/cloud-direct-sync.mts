@@ -7,11 +7,12 @@ import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import { createSunbirdCloudCrypto, decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
+import type { VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload, type SunbirdDownloadedSetting } from "./cloud-manual-download.mjs";
 import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
-import { cloudThemeUploadTitle, runManualCloudThemeUpload, type SunbirdCloudThemeHost } from "./cloud-manual-theme.mjs";
+import { cloudThemeUploadTitle, runManualCloudThemeUpload } from "./cloud-manual-theme.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudCheckpointItem, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
 import { createUploadCheckpoint } from "./cloud-upload-checkpoint.mjs";
 import { createSunbirdUploadProgress, type SunbirdUploadItem, type SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
@@ -68,7 +69,7 @@ interface Host {
             execute(args: string, context: CommandContext): Promise<void>;
         }): void;
     };
-    themes?: Partial<SunbirdQuickCssHost> & SunbirdCloudThemeHost;
+    themes?: Partial<SunbirdQuickCssHost & VencordInstalledThemeHost>;
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
     createKey?(isCurrent: () => boolean): Promise<string>;
     onConfigured?(): void;
@@ -654,6 +655,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             } else {
                 const result = await runManualCloudDownload({
                     cloud, crypto, themes: current.manual || current.css ? themes : undefined, prepareWasmRestore, onlyWasm,
+                    installedThemes: isSessionForeground(current) ? themes : undefined,
                     prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, current.accountId),
                     isWasmActive: () => isSessionForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },

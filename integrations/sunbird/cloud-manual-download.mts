@@ -6,6 +6,7 @@
 import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
+import { prepareVencordThemeImport, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { type createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { readSunbirdCloudJsonQuickCss, readSunbirdCloudSettingsSnapshot } from "./cloud-json-restore.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
@@ -30,6 +31,7 @@ interface DownloadOptions {
     cloud: Cloud;
     crypto: Crypto;
     themes?: Partial<SunbirdQuickCssHost>;
+    installedThemes?: Partial<VencordInstalledThemeHost>;
     onlyWasm?: boolean;
     prepareSettingsDownload?(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
     prepareWasmRestore?: PrepareSunbirdWasmRestore;
@@ -92,7 +94,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
 }
 
 export async function runManualCloudDownload({
-    cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, isWasmActive, setWasmCleanup, ui, active
+    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, isWasmActive, setWasmCleanup, ui, active
 }: DownloadOptions): Promise<DownloadReceipt | void> {
     let restoringWasm = onlyWasm;
     const activeForSelection = () => active() && (!restoringWasm || isWasmActive?.() !== false);
@@ -103,12 +105,15 @@ export async function runManualCloudDownload({
         const { entries } = await cloud.getManifest();
         if (!activeForSelection()) return;
         const settingsEntry = entries.find(entry => entry.key === "settings");
-        const wasmChoice = { label: "Réglages Rust", entry: prepareWasmRestore && settingsEntry, wasm: true };
+        const themeEntry = typeof installedThemes?.list === "function" && typeof installedThemes.apply === "function"
+            && typeof installedThemes.supported === "function" ? settingsEntry : undefined;
+        const wasmChoice = { label: "Réglages Rust", entry: prepareWasmRestore && settingsEntry, kind: "wasm" as const };
         const choices = (onlyWasm ? [wasmChoice] : [
-            { label: "Réglages", entry: settingsEntry, wasm: false },
-            { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss"), wasm: false },
-            wasmChoice
-        ]).flatMap(({ label, entry, wasm }) => entry ? [{ label, entry, wasm }] : []);
+            { label: "Réglages", entry: settingsEntry, kind: "settings" as const },
+            { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss"), kind: "css" as const },
+            wasmChoice,
+            { label: "Thèmes installés", entry: themeEntry, kind: "themes" as const }
+        ]).flatMap(({ label, entry, kind }) => entry ? [{ label, entry, kind }] : []);
         if (!choices.length) {
             if (onlyWasm) return ui.toast("Aucune sauvegarde de réglages Cloud disponible pour les modules Rust.");
             return ui.toast(entries.some(entry => entry.key === "quickCss")
@@ -121,7 +126,7 @@ export async function runManualCloudDownload({
         });
         const selected = choices[choice];
         if (!active() || !selected) return;
-        restoringWasm = selected.wasm === true;
+        restoringWasm = selected.kind === "wasm";
         if (!activeForSelection()) return;
 
         const session: Crypto = {
@@ -130,13 +135,38 @@ export async function runManualCloudDownload({
                 return crypto.decrypt(ciphertext);
             }
         };
-        const { entry, label, wasm } = selected;
+        const { entry, label, kind } = selected;
+        const wasm = kind === "wasm";
+        const version = "v" + entry.version;
+        const date = entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
+        const verifyLatest = async () => {
+            const latest = (await cloud.getManifest()).entries.find(item => item.key === entry.key);
+            if (!activeForSelection()) return false;
+            if (sameRevision(entry, latest)) return true;
+            ui.toast(changedRemote);
+            return false;
+        };
         let plan: SunbirdManualSettingsDownload | undefined;
         let wasmPlans: SunbirdWasmRestore[] = [];
         let css: string | undefined;
         if (entry.key === "settings") {
-            const { preferences } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
+            const { preferences, enabledThemes } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
             if (!activeForSelection()) return;
+            if (kind === "themes") {
+                const theme = prepareVencordThemeImport(installedThemes, {
+                    ids: enabledThemes ?? [], malformed: false, online: false
+                }, activeForSelection);
+                if (!activeForSelection()) return;
+                if (theme.kind === "unavailable") return ui.toast(theme.preview);
+                const outcome = await theme.choose(sheet => ui.showSheet({
+                    ...sheet, title: label + " Cloud · " + version, text: "Sauvegarde du " + date + "\n\n" + theme.preview + "\n\n" + sheet.text
+                }), activeForSelection, verifyLatest);
+                if (!activeForSelection()) return;
+                if (outcome === "applied") ui.toast("Thème activé sur cet appareil · " + version + ".");
+                else if (outcome === "stale") ui.toast("Les thèmes locaux ont changé pendant l’aperçu. Relance la réception.");
+                else if (outcome === "failed") ui.toast("Impossible de confirmer l’activation du thème.");
+                return;
+            }
             if (wasm) wasmPlans = prepareWasmRestore?.(writableWasmPreferences(preferences)) ?? [];
             else plan = prepareSettingsDownload?.(preferences);
         } else if (quickCss) {
@@ -150,8 +180,6 @@ export async function runManualCloudDownload({
                 ? "Aucun réglage compatible à modifier sur cet appareil."
                 : "Le QuickCSS Cloud correspond déjà à la feuille locale.");
         }
-        const version = "v" + entry.version;
-        const date = entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
         const confirmed = await ui.showSheet({
             title: label + " Cloud · " + version,
             text: "Sauvegarde du " + date + "\n\n" + (wasm ? wasmPlans.map(candidate => candidate.preview).join("\n") : plan?.preview),
@@ -159,9 +187,7 @@ export async function runManualCloudDownload({
         });
         const wasmPlan = wasmPlans[confirmed];
         if ((wasm ? !wasmPlan : confirmed !== 0) || !activeForSelection()) return;
-        const latest = (await cloud.getManifest()).entries.find(item => item.key === entry.key);
-        if (!activeForSelection()) return;
-        if (!sameRevision(entry, latest)) return ui.toast(changedRemote);
+        if (!await verifyLatest() || !activeForSelection()) return;
         if (wasmPlan) return await runWasmRestore(wasmPlan, activeForSelection, ui.toast.bind(ui), setWasmCleanup);
         if (!plan) return;
         const unchanged = plan.isUnchanged();

@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import classicCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
+import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
 import { SunbirdCloudJsonError } from "../cloud-json-client.mts";
 import { runManualCloudDownload } from "../cloud-manual-download.mts";
 
@@ -68,7 +70,7 @@ function fixture({ revisions = [[settings]], answers = [0], quickCss = ".before 
         ui: {
             async showSheet(sheet) {
                 sheets.push(sheet);
-                if (sheet.options[0] === "Appliquer sur cet appareil") await afterReview?.();
+                if (sheet.options[0] === "Appliquer sur cet appareil" || sheet.options[0].startsWith("Activer ")) await afterReview?.();
                 return answers.shift();
             },
             toast(message) { toasts.push(message); }
@@ -116,6 +118,153 @@ test("cancel, changed revision and changed local settings prevent the apply", as
     await localEdit.run();
     assert.ok(!localEdit.calls.includes("apply settings"));
     assert.match(localEdit.toasts[0], /valeurs locales ont changé/u);
+});
+
+function themeFixture(options = {}) {
+    const f = fixture({ answers: [1, 0], ...options });
+    const selected = "Forest.theme.css";
+    let activeTheme = "Ocean.theme.css";
+    const installed = ["Ocean.theme.css", selected, "Unrelated.theme.css"];
+    f.options.installedThemes = {
+        supported: () => true,
+        list() { return installed.map(id => ({ id, name: id, active: id === activeTheme })); },
+        apply(id) { f.calls.push(["activate theme", id]); activeTheme = id; }
+    };
+    const data = JSON.stringify({ settings: {
+        plugins: { UnitConverter: { myUnits: "metric" } },
+        enabledThemes: [selected, "Not installed.theme.css", "../escape.theme.css", "https://example.test/Unsafe.theme.css"],
+        themeLinks: ["https://example.test/link.theme.css"]
+    } });
+    f.options.cloud.getSettings = async expected => {
+        f.calls.push(["settings", expected]);
+        return { entry: expected, data: "", ciphertext: Buffer.from(data) };
+    };
+    return {
+        ...f, selected,
+        switchTheme() { activeTheme = "Unrelated.theme.css"; },
+        removeTheme() { installed.splice(1, 1); }
+    };
+}
+
+test("downloads an encrypted theme selection and only activates a verified matching local file", async () => {
+    const f = themeFixture();
+    assert.equal(await f.run(), undefined, "theme activation must not acknowledge a settings download");
+    assert.deepEqual(f.sheets[0].options, ["Réglages", "Thèmes installés", "Annuler"]);
+    assert.equal(f.sheets[1].title, "Thèmes installés Cloud · v4");
+    assert.deepEqual(f.sheets[1].options, ["Activer " + f.selected, "Annuler"]);
+    assert.match(f.sheets[1].text, /2026-12-11 13:14 UTC.*fichier absent.*Ocean.theme.css/su);
+    assert.doesNotMatch(JSON.stringify(f.sheets), /example.test|escape.theme|Unrelated.theme/);
+    assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt", "manifest", ["activate theme", f.selected]]);
+    assert.deepEqual(f.toasts, ["Thème activé sur cet appareil · v4."]);
+});
+
+test("theme activation rechecks the same account, remote revision and local theme at the final choice", async t => {
+    for (const variant of ["stale remote", "removed remote", "account switch", "switch during revision", "different local theme", "removed local theme", "cancel"]) {
+        await t.test(variant, async () => {
+            const f = themeFixture({
+                revisions: variant === "stale remote" ? [[settings], [entry("settings", 5)]]
+                    : variant === "removed remote" ? [[settings], []] : [[settings]],
+                answers: variant === "cancel" ? [1, 1] : [1, 0]
+            });
+            if (variant === "account switch") f.afterReview(f.disable);
+            if (variant === "different local theme") f.afterReview(f.switchTheme);
+            if (variant === "removed local theme") f.afterReview(f.removeTheme);
+            if (variant === "switch during revision") {
+                const readManifest = f.options.cloud.getManifest;
+                f.options.cloud.getManifest = async () => {
+                    if (f.calls.includes("decrypt")) f.disable();
+                    return readManifest();
+                };
+            }
+            await f.run();
+            assert.ok(!f.calls.some(call => call[0] === "activate theme"));
+            if (variant.endsWith("remote")) assert.match(f.toasts[0], /sauvegarde Cloud a changé/u);
+            else if (variant.endsWith("local theme")) assert.match(f.toasts[0], /thèmes locaux ont changé/u);
+            else assert.deepEqual(f.toasts, []);
+            if (variant === "cancel" || variant === "account switch") {
+                assert.equal(f.calls.filter(call => call === "manifest").length, 1);
+            }
+        });
+    }
+});
+
+test("a denied final theme revision check reaches the Cloud session owner", async () => {
+    const f = themeFixture();
+    const denied = new SunbirdCloudJsonError("unauthorized");
+    const readManifest = f.options.cloud.getManifest;
+    f.options.cloud.getManifest = async () => {
+        if (f.calls.includes("decrypt")) throw denied;
+        return readManifest();
+    };
+    await assert.rejects(f.run(), error => error === denied);
+    assert.ok(!f.calls.some(call => call[0] === "activate theme"));
+    assert.deepEqual(f.toasts, []);
+});
+
+test("the native Cloud download action activates a theme without QuickCSS or a settings checkpoint", async t => {
+    const { checksumBytes, createCloudKey, deriveCloudAuthorization, encryptCloudPayload } = classicCrypto;
+    const account = "123456789012345678";
+    const key = createCloudKey();
+    const authorization = "Bearer " + await deriveCloudAuthorization(key);
+    const candidate = "Forest.theme.css";
+    const ciphertext = await encryptCloudPayload(key, JSON.stringify({
+        settings: { enabledThemes: [candidate], plugins: { UnitConverter: { myUnits: "metric" } } }
+    }));
+    const checksum = await checksumBytes(ciphertext);
+    const reviewed = { ...settings, checksum, size: ciphertext.byteLength, etag: `"${settings.version}-${checksum}"` };
+    const paths = [];
+    const toasts = [];
+    const applied = [];
+    let activeAccount = account;
+    let activeTheme = "Ocean.theme.css";
+    let keyCommand;
+    const direct = registerSunbirdCloudDirect({
+        commands: { register(command) { keyCommand = command; } },
+        sleep: () => new Promise(() => {}),
+        async fetch(url, init) {
+            const target = new URL(url);
+            assert.equal(target.origin, "https://api.midnightcord.fr");
+            assert.equal(init.method, "GET");
+            assert.equal(init.headers.Authorization, authorization);
+            assert.equal(init.body, undefined);
+            paths.push(target.pathname);
+            const manifest = "/v1/cloud/manifest";
+            if (target.pathname !== manifest) assert.equal(target.pathname, "/v1/cloud/data/settings");
+            return { status: 200, ok: true, text: () => JSON.stringify(target.pathname === manifest
+                ? { schema: 1, entries: [reviewed] }
+                : { entry: reviewed, data: Buffer.from(ciphertext).toString("base64url") }) };
+        },
+        themes: {
+            supported: () => true,
+            list: () => ["Ocean.theme.css", candidate].map(id => ({ id, name: id, active: id === activeTheme })),
+            apply(id) { activeTheme = id; applied.push(id); }
+        },
+        prepareSettingsDownload() { assert.fail("Only a local theme was chosen."); },
+        ui: {
+            currentPlace: () => ({ currentUserId: activeAccount }),
+            toast: message => toasts.push(message),
+            async showSheet({ options }) {
+                for (const label of ["Transferts manuels", "Thèmes installés", "Activer " + candidate]) {
+                    if (options.includes(label)) return options.indexOf(label);
+                }
+                assert.fail("Unexpected Cloud dialog");
+            }
+        }
+    }, id => id === account, () => true, () => ({}), () => assert.fail("Manual theme receipt must not reconcile settings."),
+    undefined, () => assert.fail("Theme activation must not acknowledge settings."));
+    t.after(() => direct.stop());
+    await keyCommand.execute("", { currentUserId: account, options: { fichier: { data: Buffer.from(key) } } });
+    const receive = direct.manualButtons.find(button => button.label === "Télécharger du Cloud");
+    assert.ok(receive);
+    assert.deepEqual(paths, []);
+    await receive.onPress();
+    assert.deepEqual(paths, ["/v1/cloud/manifest", "/v1/cloud/data/settings", "/v1/cloud/manifest"]);
+    assert.deepEqual(applied, [candidate]);
+    assert.match(toasts.at(-1), /Thème activé.*v4/u);
+    activeAccount = "223456789012345678";
+    await receive.onPress();
+    assert.equal(paths.length, 3);
+    assert.deepEqual(applied, [candidate]);
 });
 
 test("receiving QuickCSS previews the remote sheet and writes it against the original local bytes only", async () => {

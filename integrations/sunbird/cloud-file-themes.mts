@@ -149,7 +149,8 @@ export function prepareVencordThemeImport(
     return {
         kind: "ready" as const,
         preview: notes.join("\n"),
-        async choose(showSheet: (sheet: Sheet) => Promise<number>, verifyAccount: () => boolean): Promise<Outcome> {
+        async choose(showSheet: (sheet: Sheet) => Promise<number>, verifyAccount: () => boolean, verifyRevision?: () => Promise<boolean>): Promise<Outcome> {
+            let chosen: typeof choices[number] | undefined;
             try {
                 let offset = 0;
                 while (verifyAccount() && active()) {
@@ -165,19 +166,25 @@ export function prepareVencordThemeImport(
                     if (!active()) return "cancelled";
                     if (previous !== -1 && picked === previous) { offset -= pageSize; continue; }
                     if (next !== -1 && picked === next) { offset += pageSize; continue; }
-                    const chosen = Number.isSafeInteger(picked) ? visible[picked] : undefined;
-                    if (!chosen || !verifyAccount() || !active()) return "cancelled";
-
-                    // The native API exposes no conditional theme setter. Revalidate immediately
-                    // before this independent action and never force a rollback over another edit.
-                    const current = snapshot();
-                    if (!current || current.activeId !== activeId || current.activeName !== activeName
-                        || !current.candidates.some(theme => theme.id === chosen.id && theme.name === chosen.name)) return "stale";
-                    apply(chosen.id);
-                    if (!active()) return "cancelled";
-                    return snapshot()?.activeId === chosen.id ? "applied" : "failed";
+                    chosen = Number.isSafeInteger(picked) ? visible[picked] : undefined;
+                    break;
                 }
-                return "cancelled";
+                if (!chosen || !verifyAccount() || !active()) return "cancelled";
+            } catch {
+                return active() ? "failed" : "cancelled";
+            }
+            if (verifyRevision && !await verifyRevision()) return "cancelled";
+            try {
+                if (!verifyAccount() || !active()) return "cancelled";
+                // The native API exposes no conditional theme setter. Revalidate immediately
+                // before this independent action and never force a rollback over another edit.
+                const current = snapshot();
+                const { id, name } = chosen;
+                if (!current || current.activeId !== activeId || current.activeName !== activeName
+                    || !current.candidates.some(theme => theme.id === id && theme.name === name)) return "stale";
+                apply(id);
+                if (!active()) return "cancelled";
+                return snapshot()?.activeId === id ? "applied" : "failed";
             } catch {
                 return active() ? "failed" : "cancelled";
             }
