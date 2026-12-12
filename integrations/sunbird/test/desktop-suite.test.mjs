@@ -196,6 +196,15 @@ async function startFixture(entry, {
         menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications };
 }
 
+function openCompactBackpackTools(fixture) {
+    fixture.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    const home = fixture.privatePages.at(-1);
+    const tools = home.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Tous les outils");
+    assert.ok(tools, "Expected the native compact Backpack to link to its tools");
+    tools.onPress();
+    return fixture.privatePages.at(-1);
+}
+
 test("the desktop bundle reads the native interface language when Backpack opens", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         redefineSettings: true, cacheUi: true, nativePageInput: true, initialSettings: { copyUserMentionEnabled: true }
@@ -595,9 +604,8 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     f.values.serverSearchEnabled = true;
     f.descriptor.serverSearchEnabled.onChange(true);
     assert.equal(f.serverListButtons[0].label, "Rechercher un serveur");
-    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    const backpack = f.privatePages.at(-1);
-    backpack.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Rechercher un serveur").onPress();
+    const tools = openCompactBackpackTools(f);
+    tools.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Rechercher un serveur").onPress();
     await new Promise(resolve => setImmediate(resolve));
     const search = f.privatePages.at(-1);
     assert.equal(search.title, "Rechercher un serveur");
@@ -889,8 +897,7 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     assert.equal(f.values.replyPingControlWhitelist, account);
     assert.deepEqual(f.queryCalls, []);
 
-    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    openCompactBackpackTools(f).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.Ghosted, ghosted);
     assert.deepEqual(f.copies.at(-1).plugins.Streaks, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.PinDMs, pins);
@@ -928,8 +935,7 @@ test("the native settings open the owned BetterSessions view after restoring its
     assert.match(JSON.stringify(f.privatePages.at(-1)), /Linux · Discord/);
     assert.doesNotMatch(JSON.stringify([...storage.entries()]), /offline-integration-session/);
 
-    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    openCompactBackpackTools(f).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.BetterSessions, options);
     assert.deepEqual(f.copies.at(-1).plugins.FriendsSince, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
@@ -1150,8 +1156,7 @@ test("the native role and stream actions use the account-bound reader after acti
     assert.equal(f.privatePages.at(-1).sections[0].url, stream);
     assert.equal(f.privatePages.at(-1).sections[0].width, 512);
 
-    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    openCompactBackpackTools(f).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.BetterRoleContext, plugins.BetterRoleContext);
     assert.deepEqual(f.copies.at(-1).plugins.BiggerStreamPreview, plugins.BiggerStreamPreview);
 });
