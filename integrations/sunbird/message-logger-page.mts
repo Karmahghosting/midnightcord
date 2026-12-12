@@ -16,7 +16,19 @@ export type MessageLogEntry = {
 
 type Button = { label: string; danger?: boolean; onPress(): void; };
 export type MessageLogSection = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
-export type MessageLoggerHistoryFilter = { kind: "all" | MessageLogEntry["kind"]; query?: string; };
+export const messageLoggerHistoryOptions = [
+    { name: "Tout", value: "all" },
+    { name: "Modifications", value: "edit" },
+    { name: "Suppressions", value: "delete" },
+    { name: "Mentions supprimées", value: "ghost" }
+] as const;
+
+type MessageLoggerHistoryKind = (typeof messageLoggerHistoryOptions)[number]["value"];
+export type MessageLoggerHistoryFilter = { kind: MessageLoggerHistoryKind; query?: string; };
+
+export function isMessageLoggerHistoryKind(value: unknown): value is MessageLoggerHistoryKind {
+    return messageLoggerHistoryOptions.some(option => option.value === value);
+}
 export type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
@@ -171,12 +183,13 @@ export function filteredMessageLoggerHistoryPage(
 ): HistoryPage {
     const { kind } = filter;
     const search = parseSearch(filter.query === undefined ? "" : filter.query);
-    if (!search || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
+    if (!search || !isMessageLoggerHistoryKind(kind)) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
     if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage, eraseDisplayed);
     const { filters, text } = search;
-    const matches = entries.filter(entry => (kind === "all" || entry.kind === kind)
+    const matches = entries.filter(entry => (kind === "all" || entry.kind === kind
+        || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
         && filters.every(matchesFilter => matchesFilter(entry))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };

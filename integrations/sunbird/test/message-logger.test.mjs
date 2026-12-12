@@ -1279,3 +1279,51 @@ test("prunes revision tokens when old messages leave the bounded live journal", 
     f.run("afficher");
     assert.ok(f.pages.at(-1).sections.some(row => row.title === "Mention générale supprimée"));
 });
+
+test("offers the Classic ghost-ping filter in the live journal and its approved saved copy", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    f.setDetectGhostPings(true);
+    await f.start();
+    const direct = "623456789012345678", general = "723456789012345678";
+    for (const [messageId, content, mentionKind] of [
+        [id, "suppression courante", undefined],
+        [direct, "discussion directe", "direct"],
+        [general, "annonce de groupe", "general"]
+    ]) {
+        f.makeRecord(content, null, messageId, author, 0, mentionKind);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    const chooseGhosts = () => f.pages.at(-1).sections.flatMap(row => row.buttons ?? [])
+        .find(action => action.label === "Mentions supprimées").onPress();
+    f.run("afficher", { options: { recherche: "discussion" } });
+    chooseGhosts();
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Mention directe supprimée/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Mention générale|suppression courante/);
+
+    f.run("afficher", { options: { type: "ghost" } });
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Mention générale supprimée/);
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Mention directe supprimée/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /suppression courante/);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.archiveInSettings("Open");
+    await f.tick();
+    chooseGhosts();
+    const archived = f.pages.at(-1);
+    assert.match(JSON.stringify(archived.sections), /Mention générale supprimée/);
+    assert.match(JSON.stringify(archived.sections), /Mention directe supprimée/);
+    assert.doesNotMatch(JSON.stringify(archived.sections), /suppression courante/);
+    archiveEraseDisplayedButton(archived).onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual([...disk.values()][0].entries.map(row => row.messageId), [id]);
+});

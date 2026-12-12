@@ -13,7 +13,7 @@ const account = "123456789012345678";
 
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
-    requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput,
+    requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, nativeShortcuts = false, guildUpdates = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
@@ -55,6 +55,7 @@ async function startFixture(entry, {
         ...(fetchBytes && { fetchBytes }),
         ...(fetchLoopback && { fetchLoopback }),
         ...(supportsFetchBytesUserAgent && { supportsFetchBytesUserAgent }),
+        ...(supportsDiscordBannerBytes && { supportsDiscordBannerBytes: true }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
         ...(onSend && { messages: { onSend } }),
@@ -525,6 +526,21 @@ test("CommandPalette opens real native actions from the shortcut and Backpack af
     assert.equal(shortcut(), undefined);
     f.descriptor.commandPaletteOpen.onPress();
     assert.equal(launch().title, "Palette de commandes");
+});
+
+test("the native SaveProfile manager exposes banner export only when the byte reader advertises support", async () => {
+    for (const supportsDiscordBannerBytes of [false, true]) {
+        const f = await startFixture("desktop-suite-entry.mjs", {
+            cacheUi: true, nativePageInput: true, storage: new Map(), supportsDiscordBannerBytes,
+            initialSettings: { saveProfileEnabled: true },
+            fetchBytes() { assert.fail("Opening the profile manager must not download any images"); }
+        });
+        f.descriptor.saveProfileManage.onPress();
+        await new Promise(resolve => setImmediate(resolve));
+        const actions = f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []);
+        const mediaExport = actions.find(action => action.label.startsWith("Exporter mon profil"));
+        assert.equal(mediaExport?.label, supportsDiscordBannerBytes ? "Exporter mon profil avec ses images" : "Exporter mon profil et mon avatar");
+    }
 });
 
 test("the desktop bundle restores the Unicode emoji setting independently of custom emoji copy", async () => {

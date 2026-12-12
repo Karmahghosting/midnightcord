@@ -338,6 +338,11 @@ if (restoreJson) {
             define: { MIDNIGHTCORD_SUNBIRD_FIND_REPLY: JSON.stringify(FindReply ?? {}) }
         },
         {
+            entry: "pause-invites-forever-entry.mjs", name: "Midnightcord-PauseInvitesForever.js",
+            permissions: "discord-read discord-write", platform: "windows-x86_64",
+            description: "Midnightcord · Suspension sans limite des invitations du serveur actif"
+        },
+        {
             entry: "permissions-viewer-entry.mjs", name: "Midnightcord-PermissionsViewer.js", permissions: "discord-read", platform: "desktop",
             description: "Midnightcord · Permissions des rôles et des salons",
             define: { MIDNIGHTCORD_SUNBIRD_PERMISSIONS_VIEWER: JSON.stringify(PermissionsViewer ?? {}) }

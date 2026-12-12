@@ -12,7 +12,8 @@ import {
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
 import {
-    filteredMessageLoggerHistoryPage, messageLoggerMaxQueryLength, messageLoggerRedactedText, normalizeMessageLoggerQuery,
+    filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerMaxQueryLength,
+    messageLoggerRedactedText, normalizeMessageLoggerQuery,
     type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -106,11 +107,6 @@ const maxBatch = 100;
 const exclusionsTitle = "Exclusions du journal";
 const archiveExportTitle = "Exporter la copie en JSON";
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
-const eventFilters = [
-    { name: "Tout", value: "all" },
-    { name: "Modifications", value: "edit" },
-    { name: "Suppressions", value: "delete" }
-] as const;
 const defaultView: HistoryView = { filter: { kind: "all" } };
 
 function safeText(value: string) {
@@ -345,7 +341,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 }
             });
             if (!selection.messageId) {
-                spec.sections.push({ type: "buttons", buttons: eventFilters.map(({ name, value }) => ({
+                spec.sections.push({ type: "buttons", buttons: messageLoggerHistoryOptions.map(({ name, value }) => ({
                     label: name, onPress() {
                         refresh(0, { filter: { ...selection.filter, kind: value } });
                     }
@@ -827,7 +823,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         subcommands: [
             { name: "demarrer", description: "Démarrer le journal du salon actif" },
             { name: "afficher", description: "Afficher le journal de ce salon", options: [
-                { name: "type", description: "Afficher un type d’événement", type: "text", maxLength: 6, choices: [...eventFilters] },
+                { name: "type", description: "Afficher un type d’événement", type: "text", maxLength: 6, choices: [...messageLoggerHistoryOptions] },
                 { name: "recherche", description: "Chercher dans le texte du journal", type: "text", maxLength: messageLoggerMaxQueryLength }
             ] },
             { name: "effacer", description: "Arrêter et effacer le journal" }
@@ -842,7 +838,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     if (!journal || !current(journal)) { context.reply("Démarre le journal pour ce salon."); break; }
                     const kind = context.options?.type ?? "all";
                     const query = normalizeMessageLoggerQuery(context.options?.recherche ?? "");
-                    if ((kind !== "all" && kind !== "edit" && kind !== "delete") || query === undefined) {
+                    if (!isMessageLoggerHistoryKind(kind) || query === undefined) {
                         context.reply("Ce filtre est indisponible.");
                         break;
                     }

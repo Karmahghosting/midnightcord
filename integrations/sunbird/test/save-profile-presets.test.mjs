@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
+import { unzipSync } from "fflate";
 
 import { registerSaveProfile } from "../save-profile.mts";
 
@@ -15,6 +16,10 @@ const profile = { id: account, global_name: "Élodie 🌙", avatar, banner, acce
 const timestamp = new Date(started).toISOString();
 const storeKey = "midnightcord.profile-presets.v1:" + account;
 const importLabel = "Enregistrer l’importation sous ce nom";
+const avatarLabel = "Exporter mon profil et mon avatar";
+const imagesLabel = "Exporter mon profil avec ses images";
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9W8Fo1sAAAAASUVORK5CYII=", "base64");
+const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 const exportedProfile = {
     version: 1, source: "sunbird-profile-preset", accountId: account, name: "Profil original",
     savedAt: timestamp, exportedAt: timestamp, profile: { globalName: "Profil restauré", avatarHash: avatar, accentColor: 0xea8b52 }
@@ -24,13 +29,28 @@ function backup(data = exportedProfile) {
     return new TextEncoder().encode(JSON.stringify(data));
 }
 
-function fixture({ enabled = true, nativeInputs = true, localFilePicker = true, nativeClose = true, commands = true } = {}) {
-    let now = started, selected = account, cached = profile, schema, switchAccount, unload, readGate, saveGate, pickGate;
-    const pages = [], confirmations = [], offers = [], notices = [], sleeps = [], writes = [], reads = [], picks = [];
+function fixture({
+    enabled = true, nativeInputs = true, localFilePicker = true, nativeClose = true, commands = true,
+    imageReads = false, bannerBytes = false, imageReply
+} = {}) {
+    let now = started, selected = account, cached = profile, schema, switchAccount, unload, readGate, saveGate, pickGate, imageGate;
+    const pages = [], confirmations = [], offers = [], notices = [], sleeps = [], writes = [], reads = [], picks = [], fetches = [], bodies = [];
     const storage = new Map();
     const settings = { saveProfileEnabled: enabled };
     const host = {
         platform: "windows",
+        ...(bannerBytes && { supportsDiscordBannerBytes: true }),
+        ...(imageReads && { async fetchBytes(url, options) {
+            fetches.push({ url, options });
+            const gate = imageGate;
+            imageGate = undefined;
+            if (gate) await gate;
+            const response = imageReply ? imageReply(url, options) : {
+                status: 200, body: new Uint8Array(url.includes(".gif?") ? gif : png)
+            };
+            bodies.push(response.body);
+            return response;
+        } }),
         storage: {
             get(key) { reads.push(key); return storage.get(key); },
             set(key, wire) { writes.push({ key, wire }); storage.set(key, wire); }
@@ -84,7 +104,7 @@ function fixture({ enabled = true, nativeInputs = true, localFilePicker = true, 
     const descriptor = registerSaveProfile(host, { enabled }, () => now);
     const last = () => pages.at(-1);
     return {
-        schema, descriptor, pages, storage, confirmations, offers, notices, sleeps, writes, reads, picks, last,
+        schema, descriptor, pages, storage, confirmations, offers, notices, sleeps, writes, reads, picks, fetches, bodies, last,
         manage() { schema.saveProfileManage?.onPress(); },
         click(label, page = last()) {
             const action = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
@@ -106,6 +126,11 @@ function fixture({ enabled = true, nativeInputs = true, localFilePicker = true, 
         setEnabled(value) { settings.saveProfileEnabled = value; schema.saveProfileEnabled.onChange(); },
         switchTo(id) { selected = id; switchAccount(id); },
         setCache(value) { cached = value; },
+        pauseImage() {
+            const { promise, resolve } = Promise.withResolvers();
+            imageGate = promise;
+            return resolve;
+        },
         pauseRead() {
             const { promise, resolve } = Promise.withResolvers();
             readGate = promise;
@@ -449,4 +474,133 @@ test("an import overwrite requires approval and preserves changes made during co
     abandoned.resolve(0);
     await setImmediate();
     assert.equal(f.writes.length, 2);
+});
+
+test("exports verified avatar and banner bytes only after native confirmation on a capable host", async () => {
+    const f = fixture({ imageReads: true, bannerBytes: true });
+    f.manage();
+    await setImmediate();
+    f.click(imagesLabel);
+    await setImmediate();
+    assert.match(f.confirmations[0].text, /avatar et bannière/u);
+    assert.deepEqual(f.fetches, []);
+    assert.deepEqual(f.offers, []);
+    f.confirmations[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.fetches, [
+        { url: "https://cdn.discordapp.com/avatars/" + account + "/" + avatar + ".png?size=1024", options: { maxBytes: 7 * 1024 * 1024 } },
+        { url: "https://cdn.discordapp.com/banners/" + account + "/" + banner + ".gif?size=1024", options: { maxBytes: 7 * 1024 * 1024 - png.length } }
+    ]);
+    const result = f.offers[0];
+    assert.equal(result.filename, "midnightcord-profil-2026-12-11.zip");
+    const archive = unzipSync(result.bytes);
+    assert.deepEqual(Object.keys(archive).sort(), ["avatar.png", "banniere.gif", "profil.json"]);
+    assert.deepEqual(Buffer.from(archive["avatar.png"]), png);
+    assert.deepEqual(Buffer.from(archive["banniere.gif"]), gif);
+    assert.deepEqual(JSON.parse(Buffer.from(archive["profil.json"]).toString("utf8")), {
+        source: "sunbird-current-user-cache", version: 1, accountId: account, exportedAt: timestamp,
+        profile: { globalName: profile.global_name, avatarHash: avatar, bannerHash: banner, accentColor: profile.accent_color }
+    });
+    assert.ok(f.bodies.every(body => body.every(byte => byte === 0)));
+    assert.ok(result.data.every(byte => byte === 0));
+    assert.deepEqual(f.writes, []);
+});
+
+test("older byte hosts export only avatar data, and hosts without revocable close hide media export", async () => {
+    const f = fixture({ imageReads: true });
+    f.manage();
+    await setImmediate();
+    f.click(avatarLabel);
+    await setImmediate();
+    assert.doesNotMatch(f.confirmations[0].text, /bannière/u);
+    f.confirmations[0].resolve(0);
+    await setImmediate();
+    assert.equal(f.fetches.length, 1);
+    assert.deepEqual(Object.keys(unzipSync(f.offers[0].bytes)).sort(), ["avatar.png", "profil.json"]);
+    for (const options of [{ imageReads: true, nativeClose: false }, { imageReads: false, bannerBytes: true }]) {
+        const unsupported = fixture(options);
+        unsupported.manage();
+        await setImmediate();
+        const actions = unsupported.last().sections.flatMap(section => section.buttons ?? []);
+        assert.ok(actions.every(action => ![avatarLabel, imagesLabel].includes(action.label)));
+    }
+});
+
+test("banner-only export and malicious or missing media metadata never turn into arbitrary URLs", async () => {
+    const f = fixture({ imageReads: true, bannerBytes: true });
+    f.setCache({ ...profile, avatar: "https://evil.invalid/path" });
+    f.manage();
+    await setImmediate();
+    f.click(imagesLabel);
+    await setImmediate();
+    assert.doesNotMatch(f.confirmations[0].text, /avatar/u);
+    f.confirmations[0].resolve(0);
+    await setImmediate();
+    assert.equal(f.fetches.length, 1);
+    assert.match(f.fetches[0].url, /^https:\/\/cdn\.discordapp\.com\/banners\//u);
+    assert.deepEqual(Object.keys(unzipSync(f.offers[0].bytes)).sort(), ["banniere.gif", "profil.json"]);
+
+    const missing = fixture({ imageReads: true });
+    missing.setCache({ ...profile, avatar: null });
+    missing.manage();
+    await setImmediate();
+    missing.click(avatarLabel);
+    await setImmediate();
+    assert.deepEqual(missing.confirmations, []);
+    assert.deepEqual(missing.fetches, []);
+    assert.deepEqual(missing.offers, []);
+});
+
+test("the avatar consent does not survive account changes, settings changes or dismissal", async () => {
+    for (const invalidate of [f => f.switchTo(alternate), f => f.setEnabled(false), f => f.last().onClose()]) {
+        const f = fixture({ imageReads: true });
+        f.manage();
+        await setImmediate();
+        f.click(avatarLabel);
+        await setImmediate();
+        invalidate(f);
+        f.confirmations[0].resolve(0);
+        await setImmediate();
+        assert.deepEqual(f.fetches, []);
+        assert.deepEqual(f.offers, []);
+    }
+});
+
+test("late images are erased on account switch and a changed snapshot never reaches the file picker", async () => {
+    for (const invalidate of [f => f.switchTo(alternate), f => f.setCache({ ...profile, global_name: "Mis à jour" })]) {
+        const f = fixture({ imageReads: true });
+        f.manage();
+        await setImmediate();
+        f.click(avatarLabel);
+        await setImmediate();
+        const finish = f.pauseImage();
+        f.confirmations[0].resolve(0);
+        await setImmediate();
+        assert.equal(f.fetches.length, 1);
+        invalidate(f);
+        finish();
+        await setImmediate();
+        assert.deepEqual(f.offers, []);
+        assert.equal(f.bodies.length, 1);
+        assert.ok(f.bodies[0].every(byte => byte === 0));
+    }
+});
+
+test("fails the whole archive when a required asset is refused, malformed, or exceeds the shared budget", async () => {
+    for (const imageReply of [
+        url => url.includes("/avatars/") ? { status: 200, body: new Uint8Array(png) } : { status: 404, body: Uint8Array.of(7) },
+        url => url.includes("/avatars/") ? { status: 200, body: new Uint8Array(gif) } : { status: 200, body: new Uint8Array(gif) },
+        (_url, { maxBytes }) => ({ status: 200, body: new Uint8Array(maxBytes + 1).fill(1) })
+    ]) {
+        const f = fixture({ imageReads: true, bannerBytes: true, imageReply });
+        f.manage();
+        await setImmediate();
+        f.click(imagesLabel);
+        await setImmediate();
+        f.confirmations[0].resolve(0);
+        await setImmediate();
+        assert.deepEqual(f.offers, []);
+        assert.ok(f.bodies.length > 0);
+        assert.ok(f.bodies.every(body => body.every(byte => byte === 0)));
+    }
 });

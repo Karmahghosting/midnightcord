@@ -255,3 +255,27 @@ test("the fallback without Intl keeps common grapheme sequences together", async
         if (intl) Object.defineProperty(globalThis, "Intl", intl);
     }
 });
+
+test("filters to verified ghost mentions without widening searches or archived row deletion", () => {
+    const direct = "223456789012345678", general = "323456789012345678";
+    const otherAuthor = "423456789012345678", authorId = "523456789012345678";
+    const rows = [
+        { ...edit, kind: "delete", before: "texte commun", authorId },
+        { ...edit, kind: "delete", messageId: direct, before: "mention commune", authorId, ghostPing: "direct" },
+        { ...edit, kind: "delete", messageId: general, before: "mention autre", authorId: otherAuthor, ghostPing: "general" },
+        { ...edit, before: "modification commune", authorId, ghostPing: "direct" },
+        { ...edit, kind: "delete", before: "indicateur invalide", authorId, ghostPing: "true" }
+    ];
+    const allGhosts = filteredMessageLoggerHistoryPage(rows, { kind: "ghost" }, 0, assert.fail);
+    assert.deepEqual(allGhosts.sections.filter(row => row.title?.startsWith("Mention")).map(row => row.title), [
+        "Mention directe supprimée", "Mention générale supprimée"
+    ]);
+    const removed = [];
+    const selected = filteredMessageLoggerHistoryPage(rows,
+        { kind: "ghost", query: "from:" + authorId + " commune" }, 0, assert.fail, undefined,
+        id => removed.push(id), assert.fail);
+    selected.sections.flatMap(row => row.buttons ?? []).find(row => row.label === "Effacer ce message de la copie").onPress();
+    assert.deepEqual(removed, [direct]);
+    assert.match(JSON.stringify(selected.sections), /Mention directe supprimée/);
+    assert.doesNotMatch(JSON.stringify(selected.sections), /Mention générale|texte commun|modification commune|indicateur invalide/);
+});
