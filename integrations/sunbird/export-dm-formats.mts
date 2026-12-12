@@ -3,8 +3,10 @@
 export type SunbirdExportDmExtraFormat = "csv" | "md" | "html";
 
 export type SunbirdExportDmAttachment = { filename: string; size: number; };
+export type SunbirdExportDmReaction = { emoji: string; count: number; };
 export type SunbirdExportDmRow = {
     id: string; timestamp: string; author: string; content: string; attachments?: readonly SunbirdExportDmAttachment[];
+    reactions?: readonly SunbirdExportDmReaction[]; editedAt?: string; pinned?: boolean;
 };
 
 export const sunbirdExportDmExtraChoices = [
@@ -35,12 +37,35 @@ export function formatSunbirdExportDmAttachments(attachments: readonly SunbirdEx
     return attachments?.map(({ filename, size }) => `Pièce jointe · ${filename} (${size} octets)`).join("\n") ?? "";
 }
 
+function reactionCounts(reactions: readonly SunbirdExportDmReaction[] | undefined) {
+    return reactions?.map(({ emoji, count }) => `${emoji} × ${count}`).join(" · ") ?? "";
+}
+
+export function formatSunbirdExportDmMetadata({ reactions, editedAt, pinned }: SunbirdExportDmRow) {
+    return [
+        editedAt ? `Modifié le ${editedAt}` : "",
+        pinned === undefined ? "" : `Épinglé · ${pinned ? "oui" : "non"}`,
+        reactions?.length ? "Réactions · " + reactionCounts(reactions) : ""
+    ].filter(Boolean).join("\n");
+}
+
 function formatCsv(messages: readonly SunbirdExportDmRow[]) {
     const includeAttachments = messages.some(row => row.attachments?.length);
-    const rows = [includeAttachments ? "ID,Timestamp,AuthorName,Content,Attachments" : "ID,Timestamp,AuthorName,Content"];
-    for (const { id, timestamp, author, content, attachments } of messages) {
+    const includeReactions = messages.some(row => row.reactions?.length);
+    const includeEdited = messages.some(row => row.editedAt);
+    const includePinned = messages.some(row => row.pinned !== undefined);
+    const headings = ["ID", "Timestamp", "AuthorName", "Content"];
+    if (includeAttachments) headings.push("Attachments");
+    if (includeEdited) headings.push("EditedAt");
+    if (includePinned) headings.push("Pinned");
+    if (includeReactions) headings.push("Reactions");
+    const rows = [headings.join(",")];
+    for (const { id, timestamp, author, content, attachments, editedAt, pinned, reactions } of messages) {
         const cells = [id, timestamp, author, content];
         if (includeAttachments) cells.push(formatSunbirdExportDmAttachments(attachments));
+        if (includeEdited) cells.push(editedAt ?? "");
+        if (includePinned) cells.push(pinned === undefined ? "" : pinned ? "yes" : "no");
+        if (includeReactions) cells.push(reactionCounts(reactions));
         rows.push(cells.map(csvCell).join(","));
     }
     return rows.join("\r\n") + "\r\n";
@@ -64,8 +89,10 @@ function countText(count: number) {
 
 function formatMarkdown(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
     const lines = [`# ${title}`, "", `Exporté le ${inlineCode(exportedAt)} · ${countText(messages.length)}`, ""];
-    for (const { author, timestamp, content, attachments } of messages) {
-        const body = [content.replace(/\r\n?/gu, "\n"), formatSunbirdExportDmAttachments(attachments)].filter(Boolean).join("\n\n");
+    for (const row of messages) {
+        const { author, timestamp, content, attachments } = row;
+        const body = [content.replace(/\r\n?/gu, "\n"), formatSunbirdExportDmAttachments(attachments), formatSunbirdExportDmMetadata(row)]
+            .filter(Boolean).join("\n\n");
         const fence = backticks(body, 3);
         lines.push(`## ${inlineCode(author)} · ${inlineCode(timestamp)}`, "", fence, body, fence, "");
     }
@@ -78,11 +105,14 @@ function time(value: string) {
 }
 
 function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
-    const entries = messages.map(({ author, timestamp, content, attachments }) => {
+    const entries = messages.map(row => {
+        const { author, timestamp, content, attachments } = row;
         const media = formatSunbirdExportDmAttachments(attachments);
+        const metadata = formatSunbirdExportDmMetadata(row);
         return `<li><article><h2>${htmlText(author)}</h2><p class="date">${time(timestamp)}</p>`
             + (content ? `<p class="message">${htmlText(content)}</p>` : "")
             + (media ? `<p class="message">${htmlText(media)}</p>` : "")
+            + (metadata ? `<p class="message">${htmlText(metadata)}</p>` : "")
             + "</article></li>";
     });
 

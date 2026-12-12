@@ -130,6 +130,91 @@ test("exports only the selected account's exact DM row and safe current text in 
     assert.ok(f.saved[0].handed.every(byte => byte === 0));
 });
 
+test("reaction counts and edit/pin metadata are independently opt-in and appear in all confirmed export formats", async t => {
+    const f = fixture(t);
+    const metadata = {
+        edited_timestamp: "2026-12-10T12:41:08.321000+02:00", pinned: true,
+        reactions: [
+            { emoji: { id: null, name: "👩🏽‍💻" }, count: 2, count_details: { normal: 1, burst: 1 }, me: true, reactors: ["never-export-reactor"] },
+            { emoji: { id: otherChannel, name: "party_time" }, count: 3, user_ids: [otherAccount] },
+            { emoji: { id: guild, name: null }, count: 1 },
+            { emoji: { id: otherChannel, name: "duplicate_reaction" }, count: 200 },
+            { emoji: { id: null, name: "something-else" }, count: 4 },
+            { emoji: { id: null, name: "🇫🇷" }, count: 5 },
+            { emoji: { id: null, name: "1️⃣" }, count: 6 },
+            { emoji: { id: null, name: "❤️" }, count: "15" },
+            { emoji: { name: "😀" }, count: 2_147_483_648 },
+            "malformed"
+        ]
+    };
+    f.controls.insertMessage(1, "Message visible", metadata);
+    f.controls.insertMessage(2, "Sans épingle", { pinned: false, edited_timestamp: "2026-02-31T12:00:00Z" });
+    f.controls.insertMessage(3, "||spoiler||", metadata);
+    f.controls.insertMessage(4, "Secret ghp_abcdefghijklmnopqrstuvwxyz0123456789", metadata);
+    f.controls.insertMessage(5, "Deleted row", { ...metadata, deleted: true });
+    f.controls.insertMessage(6, "Other private conversation", metadata, otherChannel);
+    f.controls.insertMessage(7, "Unsupported metadata", { pinned: 1, edited_timestamp: "2015-01-02T10:00:00Z", reactions: Array(33).fill(metadata.reactions[0]) });
+    f.controls.insertMessage(8, "", metadata);
+
+    assert.equal(f.schema.exportDmReactions.default, false);
+    assert.equal(f.schema.exportDmMessageDetails.default, false);
+    await f.run({ options: { format: "json" } });
+    const baseline = JSON.parse(f.saved.at(-1).copied.toString()).messages;
+    assert.ok(baseline.every(row => !("editedAt" in row || "pinned" in row || "reactions" in row)));
+
+    f.toggle("exportDmReactions", true);
+    await f.run({ options: { format: "json" } });
+    const reactionOnly = JSON.parse(f.saved.at(-1).copied.toString()).messages[0];
+    assert.deepEqual(reactionOnly.reactions, [
+        { emoji: "👩🏽‍💻", count: 2 }, { emoji: "party_time", count: 3 }, { emoji: guild, count: 1 },
+        { emoji: "🇫🇷", count: 5 }, { emoji: "1️⃣", count: 6 }
+    ]);
+    assert.equal(reactionOnly.editedAt, undefined);
+
+    f.toggle("exportDmReactions", false);
+    f.toggle("exportDmMessageDetails", true);
+    await f.run({ options: { format: "json" } });
+    const detailsOnly = JSON.parse(f.saved.at(-1).copied.toString()).messages;
+    assert.equal(detailsOnly[0].editedAt, "2026-12-10T10:41:08.321Z");
+    assert.equal(detailsOnly[0].pinned, true);
+    assert.equal(detailsOnly[0].reactions, undefined);
+    assert.equal(detailsOnly[1].pinned, false);
+    assert.equal(detailsOnly[1].editedAt, undefined);
+
+    f.toggle("exportDmReactions", true);
+    for (const format of ["json", "txt", "md", "html", "csv"]) {
+        await f.run({ options: { format } });
+        const content = f.saved.at(-1).copied.toString();
+        assert.match(content, /2026-12-10T10:41:08.321Z/);
+        assert.match(content, /party_time/);
+        assert.doesNotMatch(content, /never-export-reactor|user_ids|duplicate_reaction|something-else|Deleted row|Other private conversation|ghp_/u);
+        assert.match(f.opened.at(-1).text, /totaux de réactions[\s\S]*épinglage/u);
+        assert.doesNotMatch(f.opened.at(-1).text, /party_time|2026-12-10T10:41:08.321Z|Message visible/u);
+        if (format === "json") {
+            const rows = JSON.parse(content).messages;
+            assert.equal(rows.length, 5);
+            assert.ok(rows.slice(2).every(row => !("editedAt" in row || "pinned" in row || "reactions" in row)));
+        } else if (format === "csv") assert.match(content, /^ID,Timestamp,AuthorName,Content,EditedAt,Pinned,Reactions\r\n/);
+        else assert.match(content, /Épinglé · oui[\s\S]*Réactions · 👩🏽‍💻 × 2/u);
+    }
+});
+
+test("a change to opted-in reaction or edit/pin metadata revokes confirmation before saving", async t => {
+    for (const [setting, original, changed] of [
+        ["exportDmReactions", { reactions: [{ count: 1, emoji: { name: "👋" } }] }, { reactions: [{ count: 2, emoji: { name: "👋" } }] }],
+        ["exportDmMessageDetails", { pinned: false }, { pinned: true }],
+        ["exportDmMessageDetails", { edited_timestamp: "2026-12-10T12:00:00Z" }, { edited_timestamp: "2026-12-11T12:00:00Z" }]
+    ]) await t.test(setting, async subtest => {
+        const f = fixture(subtest, { choose(controls) { controls.insertMessage(1, "Même texte", changed); return 0; } });
+        f.controls.insertMessage(1, "Même texte", original);
+        f.toggle(setting, true);
+        await f.run({ options: { format: "json" } });
+        assert.equal(f.queries.length, 2);
+        assert.deepEqual(f.saved, []);
+        assert.match(f.replies.at(-1), /contenu en cache a changé/u);
+    });
+});
+
 test("attachment information is optional and available in all formats for visible messages in the active DM", async t => {
     const f = fixture(t);
     const visible = { id: account, filename: "notes<2026>.pdf", size: 42, flags: 0,

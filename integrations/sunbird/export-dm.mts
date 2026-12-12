@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
-    type SunbirdExportDmAttachment, type SunbirdExportDmExtraFormat, type SunbirdExportDmRow } from "./export-dm-formats.mts";
+import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, formatSunbirdExportDmMetadata, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
+    type SunbirdExportDmAttachment, type SunbirdExportDmExtraFormat, type SunbirdExportDmReaction, type SunbirdExportDmRow } from "./export-dm-formats.mts";
 import { logCacheDocument, logScopeArgs, nonVisibleLogMessageFlags, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
@@ -9,7 +9,11 @@ import { isVisibleAttachment } from "./uncompressed-images.mjs";
 
 type Place = { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
 type Selection = { channel: string; account: string; };
-type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; attachments?: unknown; };
+type CacheRow = {
+    id?: unknown; channel?: unknown; author?: unknown; content?: unknown; attachments?: unknown;
+    reactions?: unknown; editedAt?: unknown; pinned?: unknown;
+};
+type ExtraFields = { attachments: boolean; reactions: boolean; messageDetails: boolean; };
 type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
@@ -20,9 +24,14 @@ interface Host {
     settings: { define(schema: {
         exportDmEnabled: Switch;
         exportDmAttachmentInfo: Switch;
+        exportDmReactions: Switch;
+        exportDmMessageDetails: Switch;
         exportDmOpen?: { type: "button"; title: string; onPress(): void; };
         exportDmHeaderButton?: Switch;
-    }): { readonly exportDmEnabled: boolean; readonly exportDmAttachmentInfo: boolean; readonly exportDmHeaderButton?: boolean; }; };
+    }): {
+        readonly exportDmEnabled: boolean; readonly exportDmAttachmentInfo: boolean; readonly exportDmHeaderButton?: boolean;
+        readonly exportDmReactions: boolean; readonly exportDmMessageDetails: boolean;
+    }; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -49,9 +58,15 @@ const rowLimit = 100;
 const contentLimit = 4000;
 const attachmentLimit = 10;
 const filenameLimit = 120;
+const reactionLimit = 32;
+const reactionNameLimit = 64;
+const detailsFlags = { attachments: 1, reactions: 2, messageDetails: 4 };
 const byteLimit = 2 * 1024 * 1024;
 const discordEpochMs = 1_420_070_400_000;
 const attachmentLink = /https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i;
+const namedEmoji = /^[A-Za-z0-9_]{2,32}(?![\s\S])/u;
+const unicodeEmoji = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Emoji_Modifier}|\p{Extended_Pictographic}[\uFE0E\uFE0F\p{Emoji_Modifier}]*(?:\u200D\p{Extended_Pictographic}[\uFE0E\uFE0F\p{Emoji_Modifier}]*)*[\u{E0020}-\u{E007F}]*)(?![\s\S])/u;
+const isoTimestamp = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})(?![\s\S])/u;
 
 // Match the exact foreground account and zero-guild channel row first. The indexed key
 // range contains only the currently open DM, and the candidate rows are bounded before projection.
@@ -67,7 +82,7 @@ SELECT LTRIM(SUBSTR(k, 22), '0') AS id,
     CAST(json_extract(doc, '$.channel_id') AS TEXT) AS channel,
     SUBSTR(COALESCE(json_extract(doc, '$.author.global_name'), json_extract(doc, '$.author.username')), 1, 80) AS author,
     json_extract(doc, '$.content') AS content,
-    CASE WHEN ?6 = '1' AND json_type(doc, '$.attachments') = 'array'
+    CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.attachments}) <> 0 AND json_type(doc, '$.attachments') = 'array'
         AND json_array_length(doc, '$.attachments') BETWEEN 1 AND ${attachmentLimit}
         THEN (SELECT json_group_array(json_object(
             'id', CASE WHEN json_type(file.value, '$.id') = 'text' AND LENGTH(json_extract(file.value, '$.id')) BETWEEN 17 AND 20
@@ -83,7 +98,24 @@ SELECT LTRIM(SUBSTR(k, 22), '0') AS id,
                 OR COALESCE(json_type(file.value, '$.spoiler'), 'false') NOT IN ('null', 'false')
                 OR COALESCE(json_type(file.value, '$.is_thumbnail'), 'false') NOT IN ('null', 'false') THEN 1 ELSE 0 END
         )) FROM json_each(json_extract(doc, '$.attachments')) AS file WHERE file.type = 'object')
-    END AS attachments
+    END AS attachments,
+    CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.reactions}) <> 0 AND json_type(doc, '$.reactions') = 'array'
+        AND json_array_length(doc, '$.reactions') BETWEEN 1 AND ${reactionLimit}
+        THEN (SELECT json_group_array(json_object(
+            'custom', CASE WHEN COALESCE(json_type(reaction.value, '$.emoji.id'), 'null') = 'null' THEN 0 ELSE 1 END,
+            'id', CASE WHEN json_type(reaction.value, '$.emoji.id') = 'text'
+                AND LENGTH(json_extract(reaction.value, '$.emoji.id')) BETWEEN 17 AND 20 THEN json_extract(reaction.value, '$.emoji.id') END,
+            'name', CASE WHEN json_type(reaction.value, '$.emoji.name') = 'text'
+                AND LENGTH(CAST(json_extract(reaction.value, '$.emoji.name') AS BLOB)) <= ${reactionNameLimit * 4}
+                THEN json_extract(reaction.value, '$.emoji.name') END,
+            'count', CASE WHEN json_type(reaction.value, '$.count') = 'integer' THEN json_extract(reaction.value, '$.count') END
+        )) FROM json_each(json_extract(doc, '$.reactions')) AS reaction
+            WHERE reaction.type = 'object' AND json_type(reaction.value, '$.emoji') = 'object')
+    END AS reactions,
+    CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.messageDetails}) <> 0 AND json_type(doc, '$.edited_timestamp') = 'text'
+        AND LENGTH(CAST(json_extract(doc, '$.edited_timestamp') AS BLOB)) BETWEEN 20 AND 32 THEN json_extract(doc, '$.edited_timestamp') END AS editedAt,
+    CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.messageDetails}) <> 0 AND json_type(doc, '$.pinned') IN ('true', 'false')
+        THEN json_extract(doc, '$.pinned') END AS pinned
 FROM recent
 WHERE CAST(json_extract(doc, '$.id') AS TEXT) = LTRIM(SUBSTR(k, 22), '0')
     AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?3
@@ -133,20 +165,58 @@ function readAttachments(value: unknown): SunbirdExportDmAttachment[] {
     } catch { return []; }
 }
 
-function exportRows(rows: CacheRow[], channel: string, includeAttachments: boolean): SunbirdExportDmRow[] {
+function readReactions(value: unknown): SunbirdExportDmReaction[] {
+    if (typeof value !== "string" || value.length > reactionLimit * (reactionNameLimit * 6 + 128)) return [];
+    try {
+        const rows: unknown = JSON.parse(value);
+        if (!Array.isArray(rows) || rows.length > reactionLimit) return [];
+        const reactions = new Map<string, SunbirdExportDmReaction>();
+        for (const value of rows as unknown[]) {
+            if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+            const { name, id, count, custom } = value as Record<string, unknown>;
+            if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 || count > 0x7fffffff) continue;
+            if (custom === 1 && isSnowflake(id) && !reactions.has(id)) {
+                const emoji = typeof name === "string" && namedEmoji.test(name) && safeText(name) === name ? name : id;
+                reactions.set(id, { emoji, count });
+            } else if (custom === 0 && typeof name === "string" && name.length <= reactionNameLimit && unicodeEmoji.test(name) && !reactions.has(name)) {
+                reactions.set(name, { emoji: name, count });
+            }
+        }
+        return [...reactions.values()];
+    } catch { return []; }
+}
+
+function editedTimestamp(value: unknown, created: Date) {
+    if (typeof value !== "string" || value.length > 32) return;
+    const iso = isoTimestamp.exec(value);
+    if (!iso) return;
+    const [year, month, day, hours, minutes, seconds] = iso.slice(1, 7).map(Number);
+    if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()
+        || hours > 23 || minutes > 59 || seconds > 59) return;
+    const millis = (iso[7] ?? "").padEnd(3, "0").slice(0, 3);
+    const edited = new Date(`${value.slice(0, 19)}.${millis}${iso[8]}`);
+    return Number.isFinite(edited.getTime()) && edited >= created ? edited.toISOString() : undefined;
+}
+
+function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): SunbirdExportDmRow[] {
     const messages = new Map<string, SunbirdExportDmRow>();
     for (const row of rows.slice(0, rowLimit)) {
         if (!isSnowflake(row?.id) || row.channel !== channel || typeof row.content !== "string" || row.content.length > contentLimit * 2
             || messages.has(row.id)) continue;
         const content = safeText(row.content);
-        const attachments = includeAttachments && content === cleanText(row.content) ? readAttachments(row.attachments) : [];
+        const visible = content === cleanText(row.content);
+        const attachments = fields.attachments && visible ? readAttachments(row.attachments) : [];
         if (!content && !attachments.length) continue;
         const date = new Date(Number(BigInt(row.id) >> 22n) + discordEpochMs);
+        const reactions = fields.reactions && visible ? readReactions(row.reactions) : [];
+        const editedAt = fields.messageDetails && visible ? editedTimestamp(row.editedAt, date) : undefined;
+        const pinned = fields.messageDetails && visible && (row.pinned === 0 || row.pinned === 1) ? row.pinned === 1 : undefined;
         const author = typeof row.author === "string" && row.author.length <= 160
             ? safeText(row.author).replace(/\s+/gu, " ") : "";
         messages.set(row.id, {
             id: row.id, timestamp: date.toISOString(), author: author || "Auteur Discord", content,
-            ...(attachments.length && { attachments })
+            ...(attachments.length && { attachments }), ...(reactions.length && { reactions }),
+            ...(editedAt !== undefined && { editedAt }), ...(pinned !== undefined && { pinned })
         });
     }
     return [...messages.values()].sort((left, right) => left.id.length - right.id.length || (left.id < right.id ? -1 : 1));
@@ -169,13 +239,14 @@ function encodeUtf8(text: string) {
 function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId: string, timestamp: string) {
     if (format === "json") return JSON.stringify({ version: 1, channelId, source: "local-cache", exportedAt: timestamp, messages }, null, 2) + "\n";
     if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp);
-    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(({ timestamp, author, content, attachments }) => {
-        const body = [content, formatSunbirdExportDmAttachments(attachments)].filter(Boolean).join("\n");
+    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(row => {
+        const { timestamp, author, content, attachments } = row;
+        const body = [content, formatSunbirdExportDmAttachments(attachments), formatSunbirdExportDmMetadata(row)].filter(Boolean).join("\n");
         return `[${timestamp}] ${author}\n  ${body.replaceAll("\n", "\n  ")}`;
     })].join("\n\n") + "\n";
 }
 
-export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+export function registerExportDm(host: Host, defaults: { enabled?: boolean; includeReactions?: boolean; includeMessageDetails?: boolean; } = {}, now = Date.now) {
     const { ui, stores, commands } = host;
     if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.offerFileDownload !== "function" || typeof stores?.sql !== "function"
@@ -200,6 +271,14 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
         },
         exportDmAttachmentInfo: {
             type: "switch", title: "Inclure les noms et tailles des pièces jointes dans les exports DM", default: false,
+            onChange() { revision++; }
+        },
+        exportDmReactions: {
+            type: "switch", title: "Inclure les totaux de réactions dans les exports DM", default: defaults.includeReactions === true,
+            onChange() { revision++; }
+        },
+        exportDmMessageDetails: {
+            type: "switch", title: "Inclure les dates de modification et l’état d’épinglage dans les exports DM", default: defaults.includeMessageDetails === true,
             onChange() { revision++; }
         },
         ...(nativeChoose && { exportDmOpen: { type: "button", title: "Choisir un format d’export DM", onPress: openNative } }),
@@ -249,7 +328,13 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
         if (pending) return report("Un export est déjà en cours.");
         pending = true;
         const expected = revision;
-        const includeAttachments = settings.exportDmAttachmentInfo === true;
+        const fields = {
+            attachments: settings.exportDmAttachmentInfo === true,
+            reactions: settings.exportDmReactions === true,
+            messageDetails: settings.exportDmMessageDetails === true
+        };
+        const flag = String((fields.attachments ? detailsFlags.attachments : 0) | (fields.reactions ? detailsFlags.reactions : 0)
+            | (fields.messageDetails ? detailsFlags.messageDetails : 0));
         const current = () => {
             const next = foreground();
             return expected === revision && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
@@ -258,9 +343,9 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
             if (!current()) return;
             const args = logScopeArgs({ accountId: selected.account, channelId: selected.channel, guildId: null }, true);
             if (!args) return;
-            const raw = await read<CacheRow>(cachedDmSql, ...args, selected.channel.padStart(20, "0"), includeAttachments ? "1" : "0");
+            const raw = await read<CacheRow>(cachedDmSql, ...args, selected.channel.padStart(20, "0"), flag);
             if (!current()) return;
-            return exportRows(raw, selected.channel, includeAttachments);
+            return exportRows(raw, selected.channel, fields);
         };
         let bytes: Uint8Array | undefined;
         try {
@@ -276,13 +361,17 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
             if (!messages.length) return report("Aucun message récent exportable en cache dans ce DM.");
             const mediaSummary = messages.some(row => row.attachments?.length)
                 ? "\nLes noms et tailles des pièces jointes visibles sont inclus." : "";
+            const reactionSummary = messages.some(row => row.reactions?.length)
+                ? "\nLes totaux de réactions en cache sont inclus." : "";
+            const detailsSummary = messages.some(row => row.editedAt !== undefined || row.pinned !== undefined)
+                ? "\nLes dates de modification et l’épinglage connus sont inclus." : "";
             const type = mediaSummary ? "" : " texte";
             const summary = messages.length === 1 ? `1 message${type} du DM ouvert sera exporté` : `${messages.length} messages${type} du DM ouvert seront exportés`;
             const pick = await confirm({
                 title,
                 text: `${summary} en ${format.toUpperCase()}.\n`
                     + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées."
-                    + mediaSummary,
+                    + mediaSummary + reactionSummary + detailsSummary,
                 options: ["Continuer vers l’enregistrement", "Annuler"]
             });
             if (pick !== 0 || !current()) return;
