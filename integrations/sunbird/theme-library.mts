@@ -5,6 +5,7 @@
 
 import { createSunbirdThemeCatalogue, type ThemeCatalogueHost } from "./theme-library-catalogue.mts";
 import type { InstallLocalCss } from "./cloud-file-themes.mts";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 
 interface InstalledTheme {
     id: string;
@@ -29,6 +30,7 @@ interface Host extends ThemeCatalogueHost {
         supported(): boolean;
         list(): InstalledTheme[];
         apply(id: string): void;
+        clear?(): void;
         installLocalCssForForeground?: InstallLocalCss;
         openThemesDir?(): void;
     };
@@ -81,7 +83,13 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
 
     const installCss = typeof themeApi.installLocalCssForForeground === "function"
         ? themeApi.installLocalCssForForeground.bind(themeApi) : undefined;
-    const catalogue = createSunbirdThemeCatalogue(host, () => active && settings.themeLibraryEnabled, installCss);
+    const clearTheme = typeof themeApi.clear === "function" && typeof ui.showSheet === "function"
+        && typeof ui.currentPlace === "function" ? { clear: themeApi.clear.bind(themeApi), confirm: ui.showSheet.bind(ui) } : undefined;
+    const catalogue = createSunbirdThemeCatalogue(host, () => active && settings.themeLibraryEnabled, installCss, () => {
+        try {
+            if (themeApi.supported()) return new Set(listThemes(themeApi).filter(theme => theme.active).map(theme => theme.id));
+        } catch { }
+    });
     function dismiss() {
         catalogue?.close();
         closeInstalled();
@@ -133,6 +141,7 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
             const nameCounts = new Map<string, number>();
             for (const { name } of installed) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
             const ticket = {};
+            let clearing = false;
             function button(label: string, press: () => void): Button {
                 return {
                     label,
@@ -142,10 +151,40 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
                     }
                 };
             }
-            const sections: Section[] = visible.map(theme => {
+            async function deactivate(theme: InstalledTheme, label: string) {
+                if (!clearTheme || clearing) return;
+                const account = resolveSunbirdCommandAccount(ui, {});
+                if (!account) return ui.toast?.("Compte Discord actif indisponible.");
+                clearing = true;
+                const stillSelected = () => opened?.ticket === ticket
+                    && resolveSunbirdCommandAccount(ui, { currentUserId: account }) === account && available()
+                    && (!fromCloud || readCloudSelection?.()?.includes(theme.id) === true)
+                    && listThemes(themeApi).some(item => item.id === theme.id && item.name === theme.name && item.active);
+                try {
+                    if (!stillSelected()) return;
+                    const choice = await clearTheme.confirm({
+                        title: "Désactiver le thème", text: "Désactiver « " + label + " » sur cet appareil ?",
+                        options: ["Désactiver", "Annuler"]
+                    });
+                    if (choice !== 0 || !stillSelected()) return;
+                    clearTheme.clear();
+                    if (listThemes(themeApi).some(item => item.id === theme.id && item.active)) {
+                        ui.toast?.("Impossible de désactiver ce thème.");
+                    }
+                    browse(offset, fromCloud);
+                } catch { if (opened?.ticket === ticket) ui.toast?.("Impossible de désactiver ce thème."); }
+                finally { clearing = false; }
+            }
+
+            const sections = visible.flatMap<Section>(theme => {
                 const label = nameCounts.get(theme.name) === 1 ? theme.name : `${theme.name} (${theme.id})`;
-                if (theme.active) return { type: "text", text: `${label} · Thème actif` };
-                return {
+                if (theme.active) return [
+                    { type: "text", text: `${label} · Thème actif` },
+                    ...(clearTheme ? [{
+                        type: "buttons" as const, buttons: [button("Désactiver " + label, () => { void deactivate(theme, label); })]
+                    }] : [])
+                ];
+                return [{
                     type: "buttons",
                     buttons: [button(`Activer ${label}`, () => {
                         const selected = listThemes(themeApi).find(({ id, name }) => id === theme.id && name === theme.name);
@@ -156,7 +195,7 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
                         }
                         browse(offset, fromCloud);
                     })]
-                };
+                }];
             });
             if (!installed.length) {
                 sections.push({ type: "text", text: fromCloud ? "Aucun thème de cette sauvegarde n’est installé dans Sunbird." : "Aucun thème installé dans Sunbird." });

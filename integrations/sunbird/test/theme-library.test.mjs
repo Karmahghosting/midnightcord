@@ -9,13 +9,15 @@ import { setImmediate } from "node:timers/promises";
 
 import { registerThemeLibrary } from "../theme-library.mts";
 
-function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchBytes, save, install, confirm, supportsClose = true } = {}) {
+function fixture(initialThemes, {
+    enabled, available = true, cloudThemes, fetchBytes, save, install, confirm, canClear = false, supportsImages = false, supportsClose = true
+} = {}) {
     let themes = initialThemes.slice();
     let option, online;
     let switchAccount;
     let unload;
     const state = { themeLibraryEnabled: false };
-    const applied = [];
+    const applied = [], removed = [];
     const pages = [];
     const toasts = [], urls = [];
     const place = { currentUserId: "123456789012345678" };
@@ -37,6 +39,10 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
                 applied.push(id);
                 themes = themes.map(theme => ({ ...theme, active: theme.id === id }));
             },
+            ...(canClear && { clear() {
+                removed.push(themes.find(theme => theme.active)?.id);
+                themes = themes.map(theme => ({ ...theme, active: false }));
+            } }),
             ...(install && { installLocalCssForForeground: install }),
             openThemesDir() { folderOpens++; }
         },
@@ -59,7 +65,8 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
                     return page;
                 }
             }),
-            ...(install && { currentPlace: () => ({ ...place }) }),
+            ...((install || canClear) && { currentPlace: () => ({ ...place }) }),
+            ...(supportsImages && { supportsPageImages: true }),
             ...(confirm && { showSheet: confirm }),
             ...(save && { offerFileDownload: save }),
             openUrl(url) { urls.push(url); },
@@ -69,7 +76,7 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
         onUnload(callback) { unload = callback; }
     }, { enabled }, () => cloudThemes);
     return {
-        module, state, applied, pages, toasts, urls, place, switchAccount, unload,
+        module, state, applied, removed, pages, toasts, urls, place, switchAccount, unload,
         online,
         get folderOpens() { return folderOpens; },
         launch() { module.buttons[0].onPress(); },
@@ -181,6 +188,7 @@ test("pages the catalogue, distinguishes equal names, and invalidates account-sp
 const api = "https://themes.equicord.org/api/";
 const encode = value => new TextEncoder().encode(value);
 const css = "/* fixture */\n:root { --accent-color: #9af; }";
+const catalogueControls = ["Tout", "Thèmes", "Extraits CSS", "Les plus aimés", "Sombres", "Clairs", "Actifs", "Inactifs"];
 
 test("the public theme catalogue loads only on request, supports filters, and saves the selected CSS", async () => {
     const requests = [], downloads = [];
@@ -205,13 +213,13 @@ test("the public theme catalogue loads only on request, supports filters, and sa
     await setImmediate();
     assert.deepEqual(requests, [{ url: api + "themes", maxBytes: 8 * 1024 * 1024 }]);
     const initial = library.pages.at(-1);
-    assert.deepEqual(actions(initial).map(({ label }) => label), ["Tout", "Thèmes", "Extraits CSS", "Lueur", "Ancien"]);
+    assert.deepEqual(actions(initial).map(({ label }) => label), [...catalogueControls, "Lueur", "Ancien"]);
     actions(initial).find(({ label }) => label === "Extraits CSS").onPress();
     const filtered = library.pages.at(-1);
     assert.ok(initial.closed);
     filtered.options.sections.find(section => section.type === "input").onSubmit("TEST-AUTHOR");
     const result = library.pages.at(-1);
-    assert.deepEqual(actions(result).map(({ label }) => label), ["Tout", "Thèmes", "Extraits CSS", "Lueur"]);
+    assert.deepEqual(actions(result).map(({ label }) => label), [...catalogueControls, "Lueur"]);
     actions(result).at(-1).onPress();
     const detail = library.pages.at(-1);
     assert.equal(detail.options.title, "Lueur");
@@ -224,8 +232,90 @@ test("the public theme catalogue loads only on request, supports filters, and sa
     assert.deepEqual(requests.at(-1), { url: api + "download/2", maxBytes: 1024 * 1024 });
     assert.deepEqual(downloads, [{ filename: "equicord-2.theme.css", data: encode(css) }]);
     actions(detail).find(({ label }) => label === "Retour au catalogue").onPress();
-    assert.deepEqual(actions(library.pages.at(-1)).map(({ label }) => label), ["Tout", "Thèmes", "Extraits CSS", "Lueur"]);
+    assert.deepEqual(actions(library.pages.at(-1)).map(({ label }) => label), [...catalogueControls, "Lueur"]);
     assert.deepEqual(library.applied, []);
+});
+
+test("native theme filters recalculate current activation and sort public likes without extra requests", async () => {
+    const fixtures = [
+        { id: 8, name: "Chardon", type: "theme", tags: ["Dark"], release_date: "2026-03-10", likes: 1 },
+        { id: 9, name: "Verre", type: "snippet", tags: ["Light"], release_date: "2026-03-09", likes: 10 },
+        { id: 10, name: "Velours", type: "theme", tags: ["dark"], release_date: "2026-03-08", likes: 50 }
+    ];
+    const requests = [];
+    const f = fixture([{ id: "equicord-9.theme.css", name: "Verre", active: true }], {
+        enabled: true,
+        async fetchBytes(url) { requests.push(url); return { status: 200, body: encode(JSON.stringify(fixtures)) }; }
+    });
+    const press = label => actions(f.pages.at(-1)).find(action => action.label === label).onPress();
+    const results = () => actions(f.pages.at(-1)).map(action => action.label).slice(catalogueControls.length);
+    f.online.onPress();
+    await setImmediate();
+    assert.deepEqual(results(), ["Chardon", "Verre", "Velours"]);
+    press("Les plus aimés");
+    assert.deepEqual(results(), ["Velours", "Verre", "Chardon"]);
+    press("Sombres");
+    assert.deepEqual(results(), ["Chardon", "Velours"]);
+    press("Clairs");
+    assert.deepEqual(results(), ["Verre"]);
+    press("Actifs");
+    assert.deepEqual(results(), ["Verre"]);
+    f.replace([{ id: "equicord-8.theme.css", name: "Chardon", active: true }, { id: "arbitrary.theme.css", name: "Verre", active: true }]);
+    press("Inactifs");
+    assert.deepEqual(results(), ["Verre", "Velours"]);
+    assert.deepEqual(requests, [api + "themes"]);
+});
+
+test("native detail previews use Equicord thumbnails for the exact catalogue ID", async () => {
+    const safeImage = "https://themes.equicord.org/thumbnails/Blue_1.png";
+    const themes = [
+        { id: 1, name: "Bleu", type: "theme", thumbnail_url: safeImage, likes: 1, version: "2.3", last_updated: "2026-03-02" },
+        { id: 2, name: "Piège", type: "theme", thumbnail_url: "https://images.example/thumbnail.png" },
+        { id: 3, name: "Autre ID", type: "theme", thumbnail_url: safeImage }
+    ];
+    const f = fixture([], { enabled: true, supportsImages: true, async fetchBytes() { return { status: 200, body: encode(JSON.stringify(themes)) }; } });
+    const press = label => actions(f.pages.at(-1)).find(action => action.label === label).onPress();
+    f.online.onPress();
+    await setImmediate();
+    press("Bleu");
+    assert.deepEqual(f.pages.at(-1).options.sections.find(section => section.type === "image"),
+        { type: "image", title: "Aperçu du thème", url: safeImage, width: 512, height: 288 });
+    assert.match(JSON.stringify(f.pages.at(-1).options.sections), /Version 2\.3 · 1 mention J’aime · Mis à jour le 2026-03-02/u);
+    for (const label of ["Piège", "Autre ID"]) {
+        press("Retour au catalogue");
+        press(label);
+        assert.ok(!f.pages.at(-1).options.sections.some(section => section.type === "image"));
+    }
+});
+
+test("deactivates an installed theme only after consent for the exact account and active theme", async () => {
+    const choices = [];
+    const f = fixture([baseTheme, otherTheme], {
+        enabled: true, canClear: true,
+        confirm(spec) { const choice = Promise.withResolvers(); choices.push({ spec, ...choice }); return choice.promise; }
+    });
+    const deactivate = () => actions(f.pages.at(-1)).find(action => action.label === "Désactiver Nuit");
+    f.launch();
+    deactivate().onPress();
+    assert.match(choices[0].spec.text, /Nuit/u);
+    f.replace([{ ...baseTheme, active: false }, { ...otherTheme, active: true }]);
+    choices[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.removed, []);
+    f.replace([baseTheme, otherTheme]);
+    f.launch();
+    deactivate().onPress();
+    f.place.currentUserId = "223456789012345678";
+    f.switchAccount(f.place.currentUserId);
+    choices[1].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.removed, []);
+    f.launch();
+    deactivate().onPress();
+    choices[2].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.removed, [baseTheme.id]);
+    assert.equal(deactivate(), undefined);
 });
 
 test("disabling the catalogue or switching accounts revokes pending network actions and old pages", async () => {

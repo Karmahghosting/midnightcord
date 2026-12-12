@@ -15,7 +15,7 @@ const unrelated = "523456789012345681";
 const guild = "623456789012345682";
 const prefix = "midnightcord.recent-dms.v1:";
 
-function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: first }, hold, initial = new Map() } = {}) {
+function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: first }, hold, initial = new Map(), shortcuts = false, rejectShortcut } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);");
@@ -36,8 +36,10 @@ function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: firs
     const opened = [];
     const notices = [];
     const timers = [];
+    const keys = [];
     const settings = {};
     let schema, switchAccount, unload;
+    let time = 10_000;
     let place = { currentUserId: account, ...observe };
     const module = registerRecentDmSwitcher({
         settings: { define(spec) {
@@ -60,6 +62,14 @@ function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: firs
         ui: {
             currentPlace: () => ({ ...place }),
             supportsRevocablePageOnClose: true,
+            ...(shortcuts && {
+                addShortcut(spec) {
+                    if (rejectShortcut?.(spec)) throw new Error("Shortcut unavailable");
+                    const key = { ...spec, released: false };
+                    keys.push(key);
+                    return () => { key.released = true; };
+                }
+            }),
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false, revoke() { page.revoked = true; spec.onClose(); } };
                 pages.push(page);
@@ -71,7 +81,7 @@ function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: firs
         sleep(delay) { return new Promise(resolve => timers.push({ delay, resolve })); },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; }
-    }, { enabled, amountOfUsers });
+    }, { enabled, amountOfUsers }, () => time);
     async function wake() {
         assert.equal(timers.length, 1);
         const timer = timers.shift();
@@ -86,10 +96,21 @@ function fixture(t, { enabled = true, amountOfUsers, observe = { channelId: firs
     }
 
     return {
-        module, schema, switchAccount, unload, reads, writes, opened, pages, timers, notices, initial,
+        module, schema, switchAccount, unload, reads, writes, opened, pages, timers, notices, initial, keys,
         storeOwner, direct, group, wake, button,
         remove(id) { db.prepare("DELETE FROM channels WHERE k=?").run(cacheKey(id)); },
         setPlace(next) { place = next; },
+        advance(ms) { time += ms; },
+        setShortcuts(value) {
+            settings.recentDmSwitcherShortcuts = value;
+            schema.recentDmSwitcherShortcuts.onChange();
+        },
+        async key(shift = false) {
+            const key = keys.find(input => !input.released && input.shift === shift);
+            assert.ok(key);
+            key.run();
+            await setImmediate();
+        },
         setEnabled(value) {
             settings.recentDmSwitcherEnabled = value;
             schema.recentDmSwitcherEnabled.onChange();
@@ -217,6 +238,90 @@ test("retries a newly opened conversation once when its cache row arrives late",
     assert.deepEqual(f.initial.get(prefix + account), [first]);
     await f.wake();
     assert.deepEqual(f.candidates(), [[first], [first]]);
+});
+
+test("the native shortcuts are opt-in and cycle only verified saved DMs in both directions", async t => {
+    const f = fixture(t, {
+        shortcuts: true, observe: { channelId: guild, guildId: guild },
+        initial: new Map([[prefix + account, [first, second, unrelated]]])
+    });
+    f.module.refresh();
+    assert.equal(f.schema.recentDmSwitcherShortcuts.default, false);
+    assert.deepEqual(f.keys, []);
+    f.setShortcuts(true);
+    assert.deepEqual(f.keys.map(({ key, ctrl, shift }) => ({ key, ctrl, shift })), [
+        { key: "tab", ctrl: true, shift: false }, { key: "tab", ctrl: true, shift: true }
+    ]);
+    await f.key();
+    f.setPlace({ currentUserId: account, channelId: first, guildId: null });
+    await f.key();
+    f.setPlace({ currentUserId: account, channelId: second, guildId: null });
+    await f.key(true);
+    assert.deepEqual(f.opened, [first, second, first].map(id => "discord://-/channels/@me/" + id));
+    f.remove(first);
+    await f.key(true);
+    assert.equal(f.opened.at(-1), "discord://-/channels/@me/" + unrelated);
+    assert.deepEqual(f.pages, []);
+});
+
+test("a fresh shortcut cycle uses the active DM and the latest MRU order after its window", async t => {
+    const initial = new Map([[prefix + account, [first, second, unrelated]]]);
+    const f = fixture(t, { shortcuts: true, initial, observe: { channelId: first } });
+    f.setShortcuts(true);
+    await f.key();
+    assert.deepEqual(f.opened, ["discord://-/channels/@me/" + second]);
+    f.advance(1_500);
+    f.setPlace({ currentUserId: account, channelId: second, guildId: null });
+    initial.set(prefix + account, [unrelated, first, second]);
+    await f.key();
+    assert.deepEqual(f.opened, [second, unrelated].map(id => "discord://-/channels/@me/" + id));
+});
+
+test("releasing an opt-in shortcut or switching accounts invalidates an in-flight lookup and stale callbacks", async t => {
+    const gate = Promise.withResolvers();
+    let holdLookup = true;
+    const f = fixture(t, {
+        shortcuts: true, observe: {},
+        initial: new Map([[prefix + account, [first]], [prefix + foreign, [second]]]),
+        hold: () => holdLookup ? gate.promise : undefined
+    });
+    f.setShortcuts(true);
+    const old = f.keys[0];
+    old.run();
+    assert.equal(f.reads.length, 1);
+    f.setShortcuts(false);
+    assert.ok(f.keys.every(key => key.released));
+    gate.resolve();
+    holdLookup = false;
+    await setImmediate();
+    old.run();
+    assert.deepEqual(f.opened, []);
+    assert.equal(f.reads.length, 1);
+    f.setPlace({ currentUserId: foreign });
+    f.storeOwner(foreign);
+    f.switchAccount(foreign);
+    f.setShortcuts(true);
+    await f.key();
+    assert.deepEqual(f.opened, ["discord://-/channels/@me/" + second]);
+    f.unload();
+    assert.ok(f.keys.every(key => key.released));
+});
+
+test("a host without GPUI Tab support keeps its normal shortcuts and the native DM browser", async t => {
+    const f = fixture(t, {
+        shortcuts: true, observe: {}, rejectShortcut: spec => spec.shift,
+        initial: new Map([[prefix + account, [first, second]]])
+    });
+    f.setShortcuts(true);
+    assert.ok(f.keys[0].released);
+    assert.match(f.notices.at(-1), /indisponible/);
+    f.module.refresh();
+    assert.equal(f.keys.length, 1);
+    await f.browse();
+    await f.press("Les ami·es");
+    assert.deepEqual(f.opened, ["discord://-/channels/@me/" + second]);
+    const absent = fixture(t);
+    assert.equal(absent.schema.recentDmSwitcherShortcuts, undefined);
 });
 
 test("clears local IDs even when the last saved DM is no longer available", async t => {
