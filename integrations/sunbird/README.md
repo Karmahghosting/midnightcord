@@ -241,6 +241,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-MemberCount.js* affiche les nomb
 
 Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajoute le réglage de volume des sons de notification, de 0 à 100 %, depuis les paramètres Sunbird.
 
+Le composant optionnel *dist/sunbird/Midnightcord-BlurNsfw.wasm* masque les aperçus des images et vidéos reçues dans les salons signalés NSFW. Active **Masquer les aperçus des salons NSFW** dans les paramètres du composant. Clique sur l’aperçu pour afficher le média. L’option **Masquer les aperçus dans tous les salons** étend le masquage. Ces deux réglages peuvent être inclus dans une sauvegarde chiffrée avec ton accord. [Réglages et compatibilité](./blur-nsfw/README.md)
+
 Le composant optionnel *dist/sunbird/Midnightcord-QuietHoursSounds.wasm* coupe les sons et les sonneries de Discord sur la plage horaire choisie. Le volume habituel revient à la fin de la plage. [Compilation et réglages](./quiet-hours/README.md)
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.

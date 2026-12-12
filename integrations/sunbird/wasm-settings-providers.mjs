@@ -7,8 +7,8 @@ export const wasmSettingsSuite = "org.midnightcord.display";
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
-function switchSetting(option, key, title) {
-    return { option, key, title, default: true, kind: { type: "switch" }, writable: true, syncable: true };
+function switchSetting(option, key, title, defaultValue = true) {
+    return { option, key, title, default: defaultValue, kind: { type: "switch" }, writable: true, syncable: true };
 }
 
 /** @type {Provider} */
@@ -27,6 +27,17 @@ const notificationVolumeProvider = {
 /** @type {Provider[]} */
 export const wasmSettingsProviders = [
     notificationVolumeProvider,
+    {
+        id: "Midnightcord-BlurNsfw",
+        package: "midnightcord-blur-nsfw",
+        plugin: "BlurNSFW",
+        title: "Médias masqués",
+        consentLabel: "les réglages de masquage des médias",
+        fields: [
+            switchSetting("enabled", "sunbirdBlurNsfwEnabled", "Masquer les médias des salons NSFW", false),
+            switchSetting("blurAllChannels", "sunbirdBlurAllChannels", "Masquer dans tous les salons", false)
+        ]
+    },
     {
         id: "Midnightcord-QuietHoursSounds",
         package: "midnightcord-quiet-hours-sounds",

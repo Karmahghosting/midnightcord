@@ -110,6 +110,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "midnightcord-blur-nsfw"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639)",
+]
+
+[[package]]
 name = "midnightcord-call-timer"
 version = "0.1.0"
 dependencies = [

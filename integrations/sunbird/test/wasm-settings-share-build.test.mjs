@@ -57,6 +57,7 @@ test("enriches only the compiler manifest and preserves original metadata and ev
 test("shares only the named module's approved setting declarations", () => {
     const core = Buffer.concat([header, manifest]);
     for (const [component, keys] of [
+        ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
         ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
         ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream"]]

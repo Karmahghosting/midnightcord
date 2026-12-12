@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "blur-nsfw",
     "call-timer",
     "custom-folder-icons",
     "emoji-aliases",

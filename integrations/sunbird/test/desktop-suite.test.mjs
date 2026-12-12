@@ -758,6 +758,54 @@ test("the native quiet-hours sidecar round-trips Classic clock strings after use
     assert.deepEqual(writes, [[id, "quietStart", 1320, 1295]]);
 });
 
+test("BlurNSFW shares only its Classic opt-in switches after native consent", async () => {
+    const id = "Midnightcord-BlurNsfw";
+    const choices = { enabled: false, blurAllChannels: false };
+    const writes = [];
+    let requests = 0;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        requestSidecarRead(peer) {
+            assert.equal(peer, id);
+            requests++;
+            return { approved: Promise.resolve(true), read: () => ({ ...choices, blurAmount: 30 }), close() {} };
+        },
+        requestSidecarWrite(...args) {
+            const [, key, , next] = args;
+            choices[key] = next;
+            writes.push(args);
+            return { result: Promise.resolve("applied"), close() {} };
+        }
+    });
+    function buttons() {
+        f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+        return f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    }
+    const click = (list, label) => list.find(button => button.label === label).onPress();
+    const before = buttons();
+    click(before, "Copier mes réglages");
+    assert.equal(requests, 0);
+    assert.equal(f.copies.at(-1).plugins.BlurNSFW, undefined);
+
+    click(before, "Inclure les réglages de masquage des médias dans mes sauvegardes");
+    await new Promise(resolve => setImmediate(resolve));
+    click(buttons(), "Copier mes réglages");
+    assert.equal(requests, 1);
+    assert.deepEqual(f.copies.at(-1).plugins.BlurNSFW, { enabled: false, blurAllChannels: false });
+    const restore = () => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
+            plugins: { BlurNSFW: { enabled: true, blurAllChannels: true, blurAmount: 12 } }
+        })) } },
+        reply() {}
+    });
+    await restore();
+    assert.deepEqual(writes, [[id, "enabled", false, true]]);
+    await restore();
+    assert.deepEqual(writes, [[id, "enabled", false, true], [id, "blurAllChannels", false, true]]);
+    click(buttons(), "Copier mes réglages");
+    assert.deepEqual(f.copies.at(-1).plugins.BlurNSFW, { enabled: true, blurAllChannels: true });
+});
+
 test("the built desktop bundle exports only the authorized WASM notification volume", async () => {
     let reads = 0, requests = 0, closes = 0;
     const approval = Promise.withResolvers();
