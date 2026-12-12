@@ -182,6 +182,7 @@ fn write_entry(text: &mut String, entry: &Entry) {
     let action = match entry.action {
         Action::Joined => "Arrivée",
         Action::Left => "Départ",
+        Action::MovedOut => "Changement de salon",
         Action::Muted(true) => "Micro coupé",
         Action::Muted(false) => "Micro rétabli",
         Action::Deafened(true) => "Son coupé",

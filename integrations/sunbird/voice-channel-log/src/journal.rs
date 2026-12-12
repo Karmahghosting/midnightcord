@@ -29,6 +29,7 @@ pub(crate) struct Flags {
 pub(crate) enum Action {
     Joined,
     Left,
+    MovedOut,
     Muted(bool),
     Deafened(bool),
     Video(bool),
@@ -48,7 +49,7 @@ pub(crate) struct Filters {
 impl Filters {
     fn logs(self, action: Action) -> bool {
         match action {
-            Action::Joined | Action::Left => self.join_leave,
+            Action::Joined | Action::Left | Action::MovedOut => self.join_leave,
             Action::Muted(_) | Action::Deafened(_) => self.mute_deafen,
             Action::Video(_) => self.video,
             Action::Stream(_) => self.stream,
@@ -141,11 +142,14 @@ impl Journal {
         if self.account == Some(user) {
             return;
         }
-        let present = match voice {
-            Location::Joined(next) if next.guild == room.guild => next == room,
-            Location::Left(guild) if guild == room.guild => false,
+        let transition = match voice {
+            Location::Joined(next) if next == room => Action::Joined,
+            Location::Joined(next) if room.guild.is_some() && next.guild == room.guild => Action::MovedOut,
+            Location::Joined(next) if next.guild == room.guild => Action::Left,
+            Location::Left(guild) if guild == room.guild => Action::Left,
             _ => return,
         };
+        let present = transition == Action::Joined;
         let at_capacity = self.members.len() >= MAX_PARTICIPANTS;
         let Some(member) = self.members.get_mut(&user) else {
             // An untracked event could be an update for a person already here.
@@ -158,7 +162,7 @@ impl Journal {
         if present && name.is_some() { member.name = name; }
         let mut actions = [None; 4];
         if present != member.present {
-            actions[0] = Some(if present { Action::Joined } else { Action::Left });
+            actions[0] = Some(transition);
             member.present = present;
             member.flags = flags;
         } else if present {
@@ -320,6 +324,53 @@ mod tests {
         }
         assert_eq!(journal.members.len(), 1);
         assert_eq!(actions(&journal), [Action::Muted(true)]);
+    }
+
+    #[test]
+    fn distinguishes_a_confirmed_move_out_from_a_disconnect_without_retaining_its_destination() {
+        let mut journal = joined();
+        let flags = Flags::default();
+        let move_out = Location::Joined(SECOND);
+        let disconnect = Location::Left(ROOM.guild);
+        let foreign_guild = Location::Joined(Room { channel: 900, guild: Some(12) });
+
+        assert!(!journal.observes(2, move_out));
+        journal.observe(2, move_out, flags, None, 1_100, FILTERS);
+        journal.observe(2, Location::Joined(ROOM), flags, Some("Camille".into()), 1_200, FILTERS);
+        assert!(journal.observes(2, move_out));
+        assert!(!journal.observes(2, foreign_guild));
+        journal.observe(2, foreign_guild, flags, None, 1_300, FILTERS);
+        assert!(actions(&journal).is_empty());
+
+        journal.observe(2, move_out, flags, Some("Hors appel".into()), 1_400, FILTERS);
+        assert!(!journal.observes(2, move_out));
+        journal.observe(2, move_out, flags, None, 1_500, FILTERS);
+        journal.observe(2, disconnect, flags, None, 1_600, FILTERS);
+        journal.observe(2, Location::Joined(ROOM), flags, None, 1_700, FILTERS);
+        journal.observe(2, disconnect, flags, None, 1_800, FILTERS);
+
+        assert_eq!(actions(&journal), [Action::MovedOut, Action::Joined, Action::Left]);
+        let Entry { elapsed_ms, user, name, action: _ } = journal.entries().next().unwrap();
+        assert_eq!((*elapsed_ms, *user, name.as_deref()), (400, 2, Some("Camille")));
+        assert_eq!(journal.room(Some(1)), Some(ROOM));
+    }
+
+    #[test]
+    fn respects_the_join_leave_filter_and_does_not_infer_dm_moves() {
+        let mut journal = joined();
+        let flags = Flags::default();
+        let disabled = Filters { join_leave: false, ..FILTERS };
+        journal.observe(2, Location::Joined(ROOM), flags, None, 1_100, disabled);
+        journal.observe(2, Location::Joined(SECOND), flags, None, 1_200, disabled);
+        journal.observe(2, Location::Joined(SECOND), flags, None, 1_300, FILTERS);
+        assert!(actions(&journal).is_empty());
+
+        let dm = Room { channel: 10, guild: None };
+        let other_dm = Room { channel: 20, guild: None };
+        journal.own_state(1, 123, Location::Joined(dm), 2_000);
+        journal.observe(2, Location::Joined(dm), flags, None, 2_100, FILTERS);
+        journal.observe(2, Location::Joined(other_dm), flags, None, 2_200, FILTERS);
+        assert_eq!(actions(&journal), [Action::Left]);
     }
 
     #[test]
