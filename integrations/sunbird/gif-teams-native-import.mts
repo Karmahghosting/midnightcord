@@ -4,6 +4,7 @@ import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugin
 import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
+import { SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 
 export interface SunbirdGifFavoritesHost {
@@ -23,6 +24,7 @@ const maxTeamSize = 25_000;
 const pageSize = 12;
 const nextPageDelay = 5_000;
 const pollDelay = 60_000;
+const maxReadBackoff = 5 * pollDelay;
 const unavailable = "Cette version de Sunbird ne peut pas ajouter les GIF aux favoris Discord.";
 
 function identity(value: unknown, length: number): value is string {
@@ -121,6 +123,7 @@ interface Job extends SunbirdNativeGifImportSession {
     dueAt: number;
     offset: number;
     total?: number;
+    readFailures: number;
 }
 
 export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
@@ -167,19 +170,39 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
         finally { if (wake === resume) wake = undefined; }
     }
 
-    async function receivePage(selected: Job) {
+    async function readPage(selected: Job) {
         const team = await selected.getTeam();
-        if (!current(selected)) return pollDelay;
+        if (!current(selected)) return;
         if (team.id !== selected.teamId || !team.members.some(member => member.id === selected.viewerId)) {
             finish(selected);
-            return pollDelay;
+            return;
         }
         const senders = new Set(getReceivedGifMembers(team, selected.viewerId).map(member => member.id));
-        if (!senders.size) { selected.offset = 0; selected.total = undefined; return pollDelay; }
+        if (!senders.size) {
+            selected.offset = 0;
+            selected.total = undefined;
+            selected.readFailures = 0;
+            return;
+        }
 
         const page = await selected.getPage(selected.offset, pageSize);
-        if (!current(selected)) return pollDelay;
-        const { offset, total, nextOffset, items } = page;
+        if (current(selected)) return { page, senders };
+    }
+
+    async function receivePage(selected: Job) {
+        let received;
+        try {
+            received = await readPage(selected);
+        } catch (error) {
+            if (!current(selected)) return pollDelay;
+            if (!(error instanceof SunbirdGifTeamsError) || (error.code !== "unavailable" && error.code !== "rate_limited")) throw error;
+            if (error.code === "rate_limited") nextWorkerTurn = Math.max(nextWorkerTurn, now() + pollDelay);
+            selected.readFailures = Math.min(selected.readFailures + 1, 4);
+            if (selected.readFailures === 1) notify("La lecture des GIF reçus reprendra automatiquement.");
+            return Math.min(pollDelay * 2 ** (selected.readFailures - 1), maxReadBackoff);
+        }
+        if (!received || !current(selected)) return pollDelay;
+        const { offset, total, nextOffset, items } = received.page;
         if (offset !== selected.offset || !Number.isSafeInteger(total) || total < 0 || total > maxTeamSize
             || !Array.isArray(items) || items.length > pageSize || offset + items.length > total
             || nextOffset !== (offset + items.length < total ? offset + items.length : null)
@@ -188,7 +211,8 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
             selected.total = undefined;
             return pollDelay;
         }
-        const { gifs } = normalizeSunbirdGifRows(items.filter(item => senders.has(item?.memberId)));
+        selected.readFailures = 0;
+        const { gifs } = normalizeSunbirdGifRows(items.filter(item => received.senders.has(item?.memberId)));
         let added = 0;
         let unsupported = false;
         try {
@@ -243,7 +267,7 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
                     finish(selected, error instanceof ImportLedgerError ? error.message : "Impossible de confirmer l’ajout des GIF aux favoris Discord.");
                 } finally {
                     // Across all teams, reuse the existing delay between bounded pages.
-                    nextWorkerTurn = now() + nextPageDelay;
+                    nextWorkerTurn = Math.max(nextWorkerTurn, now() + nextPageDelay);
                 }
             }
         } catch {
@@ -259,7 +283,7 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
                 || !valid(session)) return false;
             liveJobs();
             if (jobs.has(session.teamId) || jobs.size >= maxTeams) return false;
-            jobs.set(session.teamId, { ...session, offset: 0, dueAt: now() });
+            jobs.set(session.teamId, { ...session, offset: 0, dueAt: now(), readFailures: 0 });
             wake?.();
             void poll();
             return true;

@@ -6,6 +6,11 @@
 import { maxVencordExportBytes } from "./cloud-file-quickcss.mts";
 import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import {
+    cleanName, maxBody, maxDistinctPlaceholders, maxName, maxParameter, maxTags, parameterPattern, parseTemplate,
+    readClassicTagSettings, readNativeTagSettings, readTags, serializeTagSettings,
+    type Placeholder, type SunbirdTagSettingsStore, type Tag
+} from "./custom-command-tags.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Options = Record<string, unknown>;
@@ -44,62 +49,10 @@ interface Host {
     onUnload?(cleanup: () => void): void;
 }
 
-interface Tag { name: string; body: string; }
-interface Placeholder { name: string; start: number; end: number; defaultValue?: string; }
-
 const storagePrefix = "midnightcord.tags.v1:";
-const maxTags = 32;
-const maxName = 32;
-const maxBody = 1_600;
-const maxParameter = 256;
-const maxValues = 1_600;
-const maxPlaceholderOccurrences = 24;
-const maxDistinctPlaceholders = 12;
-const maxPreview = 2_000;
 const aliasPrefix = "mc-tag-";
-const tagNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const parameterPattern = /^[a-z][a-z0-9_-]{0,31}$/;
-
-function cleanName(value: unknown) {
-    if (typeof value !== "string" || value.length > maxName) return;
-    const name = value.trim().toLowerCase();
-    return tagNamePattern.test(name) ? name : undefined;
-}
-
-function parseTemplate(body: unknown) {
-    if (typeof body !== "string" || body.length > maxBody || !body.trim() || body.includes("\0")) return;
-    const placeholders: Placeholder[] = [];
-    const names = new Set<string>();
-    let end = 0;
-    for (const match of body.matchAll(/{{([^{}\r\n]*)}}/g)) {
-        if (placeholders.length >= maxPlaceholderOccurrences || body.slice(end, match.index).includes("{{")) return;
-        const [expression, raw] = match;
-        const name = raw.split("=", 1)[0].trim().toLowerCase();
-        if (!parameterPattern.test(name)) return;
-        const equals = raw.indexOf("=");
-        const defaultValue = equals === -1 ? undefined : raw.slice(equals + 1).trim();
-        if (defaultValue !== undefined && defaultValue.length > maxParameter) return;
-        end = match.index + expression.length;
-        placeholders.push({ name, start: match.index, end, defaultValue });
-        names.add(name);
-    }
-
-    return names.size <= maxDistinctPlaceholders && !body.slice(end).includes("{{") ? placeholders : undefined;
-}
-
-function readTags(value: unknown): Tag[] {
-    if (value === undefined) return [];
-    if (!Array.isArray(value) || value.length > maxTags) throw new Error();
-    const tags: Tag[] = [];
-    for (const row of value) {
-        if (row === null || typeof row !== "object") throw new Error();
-        const { name, body } = row as Partial<Tag>;
-        if (typeof name !== "string" || cleanName(name) !== name || typeof body !== "string"
-            || !parseTemplate(body) || tags.some(tag => tag.name === name)) throw new Error();
-        tags.push({ name, body });
-    }
-    return tags;
-}
+const maxValues = 1_600;
+const maxPreview = 2_000;
 
 function record(value: unknown): Record<string, unknown> | undefined {
     if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -108,19 +61,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 function readClassicTags(file: unknown) {
     const data = record(file)?.data;
     if (!(data instanceof Uint8Array) || !data.byteLength || data.byteLength > maxVencordExportBytes) throw new Error();
-    const value = record(JSON.parse(decodeSunbirdCloudText(data)));
-    const settings = value && Object.hasOwn(value, "settings") ? record(value.settings) : value;
-    const plugins = record(settings?.plugins);
-    const list = record(record(plugins?.CustomCommands)?.tagsList ?? record(plugins?.MessageTags)?.tagsList);
-    if (!list) throw new Error();
-    const entries = Object.entries(list);
-    if (entries.length > maxTags) throw new Error();
-    const tags = entries.map(([key, item]) => {
-        const tag = record(item);
-        if (!tag || key !== tag.name) throw new Error();
-        return { name: cleanName(tag.name), body: tag.message };
-    });
-    return readTags(tags);
+    const result = readClassicTagSettings(JSON.parse(decodeSunbirdCloudText(data)), true);
+    if (!result?.tags) throw new Error();
+    return result.tags;
 }
 
 function parseValues(raw: unknown) {
@@ -436,9 +379,23 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
         }
     }
 
+    const cloudTags: SunbirdTagSettingsStore | undefined = scoped ? {
+        read(accountId) {
+            if (!active || accountFor({ currentUserId: accountId }) !== accountId) return;
+            try { return serializeTagSettings(tagStore.get(storagePrefix + accountId)); } catch {}
+        },
+        compareAndSet(accountId, previous, next) {
+            if (cloudTags?.read(accountId) !== previous) return false;
+            const decoded = readNativeTagSettings(next);
+            if (!decoded || next !== decoded.serialized) return false;
+            saveTags(storagePrefix + accountId, decoded.tags);
+            return cloudTags?.read(accountId) === next;
+        }
+    } : undefined;
     return {
         title: "CustomCommands",
         description: "Gère tes modèles de texte avec /midnightcord-tags.",
-        refresh
+        refresh,
+        cloudTags
     };
 }

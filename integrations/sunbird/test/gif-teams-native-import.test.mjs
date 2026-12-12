@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { SunbirdGifTeamsError } from "../gif-teams-client.mts";
 import { createSunbirdNativeGifImport, createSunbirdNativeGifImportLedger } from "../gif-teams-native-import.mts";
 
 const account = "123456789012345678";
@@ -149,6 +150,110 @@ test("an ambiguous failure reserves the GIF against both retry and outbound forw
     await drain();
     assert.deepEqual(retry.writes(), []);
     retry.stop();
+});
+
+test("transient page reads preserve the authorized cursor with a bounded delay and no duplicate native add", async () => {
+    let remainingFailures = 4;
+    const f = fixture({ getPage(offset) {
+        if (offset === 1 && remainingFailures-- > 0) throw new SunbirdGifTeamsError("unavailable");
+        return page([gif(`page-${offset}`)], offset, 2);
+    } });
+    assert.equal(f.start(), true);
+    await drain();
+    assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url]);
+    for (const delay of [5_000, 60_000, 120_000, 240_000, 300_000]) {
+        assert.equal(f.controller.isEnabled(teamId), true);
+        assert.equal(f.sleeps.at(-1).milliseconds, delay);
+        f.sleeps.at(-1).resolve();
+        await drain();
+    }
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "page").map(([, offset]) => offset), [0, 1, 1, 1, 1, 1]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url, gif("page-1").url]);
+    assert.deepEqual(f.counts, [1, 1]);
+    assert.deepEqual(f.messages, ["La lecture des GIF reçus reprendra automatiquement."]);
+    assert.equal(f.sleeps.at(-1).milliseconds, 60_000);
+    f.stop();
+});
+
+test("ordinary read failures leave the other authorized teams available and 429 cools down the whole worker", async () => {
+    const secondTeamId = "E".repeat(22);
+    for (const code of ["unavailable", "rate_limited"]) {
+        const f = fixture();
+        const first = {
+            ...f.session,
+            async getTeam() { throw new SunbirdGifTeamsError(code); }
+        };
+        const second = {
+            ...f.session,
+            teamId: secondTeamId,
+            async getTeam() { return { ...await f.session.getTeam(), id: secondTeamId }; },
+            async getPage() { return page([gif("other-team")]); }
+        };
+        f.controller.start(first);
+        await drain();
+        f.controller.start(second);
+        await drain();
+        assert.deepEqual(f.writes(), []);
+        assert.equal(f.sleeps.at(-1).milliseconds, code === "rate_limited" ? 60_000 : 5_000);
+        f.sleeps.at(-1).resolve();
+        await drain();
+        if (code === "rate_limited" && !f.writes().length) {
+            // A new 429 blocks all reads for another minute. Once the first team is
+            // stopped, the existing consent of the other team still suffices.
+            f.controller.stop(teamId);
+            await drain();
+            assert.equal(f.sleeps.at(-1).milliseconds, 60_000);
+            f.sleeps.at(-1).resolve();
+            await drain();
+        }
+        assert.deepEqual(f.writes().map(call => call[2].url), [gif("other-team").url]);
+        assert.equal(f.controller.isEnabled(secondTeamId), true);
+        f.stop();
+    }
+});
+
+test("revocation during a retried GET prevents writes, while an ambiguous writer failure keeps its receipt", async () => {
+    const deferred = Promise.withResolvers();
+    let read = 0;
+    const retried = fixture({ getPage() {
+        if (++read === 1) throw new SunbirdGifTeamsError("rate_limited");
+        return deferred.promise;
+    } });
+    retried.start();
+    await drain();
+    retried.sleeps.at(-1).resolve();
+    await drain();
+    retried.revoke();
+    deferred.resolve(page([gif("stale")]));
+    await drain();
+    assert.equal(read, 2);
+    assert.deepEqual(retried.writes(), []);
+    assert.equal(retried.data.size, 0);
+    assert.equal(retried.controller.isEnabled(teamId), false);
+
+    const maybeWritten = gif("maybe-added");
+    const f = fixture({ items: [maybeWritten], writer() { throw new SunbirdGifTeamsError("unavailable"); } });
+    f.start();
+    await drain();
+    assert.equal(f.writes().length, 1);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [maybeWritten]), []);
+    assert.equal(f.controller.isEnabled(teamId), false);
+    assert.deepEqual(f.sleeps, []);
+    assert.ok(f.start());
+    await drain();
+    assert.equal(f.writes().length, 1, "an ambiguous native write is never replayed");
+    f.stop();
+});
+
+test("a definitive or malformed Teams read remains stopped rather than retrying", async () => {
+    for (const code of ["unauthorized", "not_found", "invalid_response"]) {
+        const f = fixture({ getPage() { throw new SunbirdGifTeamsError(code); } });
+        f.start();
+        await drain();
+        assert.equal(f.controller.isEnabled(teamId), false);
+        assert.deepEqual(f.sleeps, []);
+        assert.deepEqual(f.writes(), []);
+    }
 });
 
 test("expiry or foreground loss while loading a page prevents reservations and writes", async () => {

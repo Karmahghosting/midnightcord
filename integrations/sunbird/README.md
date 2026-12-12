@@ -74,7 +74,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **ShowTimeoutDuration** affiche la fin du timeout fournie avec le message, dans son en-tête ou dans son menu.
 - **DeArrow** compare le titre YouTube original au titre communautaire depuis le menu d’un message. DeArrow reçoit uniquement l’identifiant sélectionné.
 - **SpotifyCrack** propose deux réglages indépendants selon les capacités Sunbird. Tu peux conserver l’activité Spotify pendant l’inactivité si elle est visible dans Discord, ou poursuivre la lecture quand tu parles pendant un appel vocal.
-- **Abbreviation** développe les abréviations à l’envoi, par mot ou pour le message entier. Saisis la liste dans les réglages natifs avec les champs JSON « abbrev » et « phrase ».
+- **Abbreviation** développe les abréviations par mot ou pour le message entier. Utilise `/midnightcord-abreviations` pour ouvrir, ajouter ou supprimer des raccourcis depuis la conversation. Backpack permet aussi de consulter la liste.
 - **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
 
 ### Contrôles de lecture sous Windows
@@ -252,7 +252,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-VoiceStats.wasm* affiche le te
 
 Le composant optionnel *dist/sunbird/Midnightcord-UserVoiceShow.wasm* affiche le micro coupé, le son coupé ou la présence en vocal pour les participants de l’appel du compte actif. Comme dans Classic, tu peux choisir séparément la liste des membres et les en-têtes de messages. [Compilation et comportement](./user-voice-show/README.md)
 
-Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. La fiche affiche les données disponibles dans le cache du compte actif, dont la date de création, l’identifiant du propriétaire et le niveau de vérification. Elle ouvre aussi un aperçu de l’icône ou de la bannière sur demande. Le composant utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
+Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. La fiche affiche les données disponibles dans le cache du compte actif, dont la date de création, la date d’arrivée en UTC, le code d’invitation personnalisé, les rôles en cache sans `@everyone`, l’identifiant du propriétaire et le niveau de vérification. Elle ouvre aussi un aperçu de l’icône ou de la bannière sur demande. Le composant utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
 
 Le composant optionnel *dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm* laisse Discord rejoindre un salon vocal après deux sélections du même salon en 500 ms. L’interface native traite les demandes de la même façon quelle que soit leur méthode de saisie. Ce composant exige la nouvelle interface **hook-voice-join-requests**, absente de v0.8.1. [Révision Sunbird utilisée](https://github.com/sunbird-tools/sunbird/commit/e97acae83b985a7ac5d8018110741623c130ecea)
 
@@ -310,7 +310,7 @@ Après la lecture d’une sauvegarde par la synchro Cloud directe, **Voir mes th
 
 Dans le composeur, `/midnightcord-cloud-direct` ouvre une session de réception sans compagnon. Sélectionne localement un petit fichier contenant uniquement la clé Cloud de ton gestionnaire de secrets, puis confirme. Tu peux inclure le QuickCSS si Sunbird fournit `themes.setQuickCss`. La clé sert uniquement à ouvrir une session en mémoire. Le fichier reste sur cet appareil.
 
-La réception directe vérifie les nouvelles révisions environ chaque minute. Elle préserve les réglages modifiés sur cet appareil pendant la session. Si tu modifies le QuickCSS, sa réception s’arrête pour cette session. Une révision QuickCSS vide efface uniquement la feuille enregistrée. La session se termine après 30 minutes, après un changement de compte, ou via **Arrêter la synchro Cloud directe** dans Backpack.
+La réception directe vérifie les nouvelles révisions environ chaque minute. Elle préserve les réglages modifiés sur cet appareil pendant la session. Les modèles **CustomCommands** du compte actif sont inclus dans la sauvegarde chiffrée, au format Classic. Si une liste locale existe déjà et diffère de la première sauvegarde lue, les deux listes sont conservées. Les transferts manuels permettent de confirmer celle que tu veux appliquer. Si tu modifies le QuickCSS, sa réception s’arrête pour cette session. Une révision QuickCSS vide efface uniquement la feuille enregistrée. La session se termine après 30 minutes, après un changement de compte, ou via **Arrêter la synchro Cloud directe** dans Backpack.
 
 Choisis **Transferts manuels** dans `/midnightcord-cloud-direct` pour ouvrir une session de 30 minutes et lancer les échanges depuis Backpack. **Télécharger du Cloud** présente les changements locaux avant application. Le bouton **Envoyer vers le Cloud**, disponible avec la variante bidirectionnelle, présente la sélection locale et la version distante avant l’envoi. Tu peux choisir les réglages ou le QuickCSS selon les interfaces du client. Une nouvelle révision sur un autre appareil annule la confirmation en cours.
 
@@ -377,7 +377,7 @@ Cette option exige l’API **favorite-gifs** de Sunbird et son équivalent JavaS
 
 Avec `--teams-management`, la page d’une team permet aussi à un membre de la quitter. Le propriétaire peut retirer un membre ou supprimer la team après confirmation.
 
-Quand le SDK fournit une écriture native des favoris, **GIF reçus** propose **Ajouter automatiquement aux favoris Discord** après association Cloud au compte actif. L’ajout demande une confirmation pour la team. Le plugin conserve les favoris existants et exclut les GIF ainsi importés du repartage automatique. La commande d’association par code reste disponible pour consulter et copier les GIF.
+Quand le SDK fournit une écriture native des favoris, **GIF reçus** propose **Ajouter automatiquement aux favoris Discord** après association Cloud au compte actif. L’ajout demande une confirmation pour la team. Une lecture temporairement indisponible reprend au même endroit après une pause. Le plugin conserve les favoris existants et exclut les GIF ainsi importés du repartage automatique. La commande d’association par code reste disponible pour consulter et copier les GIF.
 
 ## Portage intégral
 

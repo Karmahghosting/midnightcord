@@ -94,8 +94,10 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
     )
     .await
     .ok()?;
-    let [name, description, owner, locale, verification, tier, boosts, created, icon, banner] =
-        result.rows.first()?.as_slice()
+    let [
+        name, description, owner, locale, verification, tier, boosts, created, icon, banner, joined,
+        vanity, role_count,
+    ] = result.rows.first()?.as_slice()
     else {
         return None;
     };
@@ -107,14 +109,21 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
         Cell::Text(value) => profile::snowflake(value).map(|id| id.to_string()),
         _ => None,
     };
+    let invite = match vanity {
+        Cell::Text(code) => profile::vanity_invite(code),
+        _ => None,
+    };
     let details = [
         ("Identifiant du serveur", Some(guild.to_string())),
         ("Date de création (UTC)", text(created, 10)),
         ("Identifiant du propriétaire", owner),
+        ("Date d’arrivée (UTC)", text(joined, 10)),
+        ("Invitation personnalisée", invite),
         ("Langue préférée", text(locale, 16)),
         ("Niveau de vérification", verification),
         ("Niveau de boost", display_number(tier, 3)),
         ("Nombre de boosts", display_number(boosts, i64::MAX)),
+        ("Rôles en cache", display_number(role_count, 511)),
     ]
     .into_iter()
     .filter_map(|(label, value)| value.map(|value| format!("{label} : {value}")))

@@ -67,6 +67,7 @@ export function createSunbirdUploadProgress(codec: Codec, saved: string | undefi
             }
             return "send";
         },
+        has(field: string) { return Object.hasOwn(fields, field); },
         record(field: string, local: Value, remote: Value = local, conflict = false) {
             const fingerprint = codec.fingerprint(field, local);
             fields[field] = {

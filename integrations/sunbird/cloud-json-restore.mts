@@ -11,6 +11,7 @@ import { createSunbirdCloudJsonClient, maxSunbirdCloudQuickCssBytes, SunbirdClou
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
+import { readClassicTagSettings, tagField } from "./custom-command-tags.mts";
 import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
 
 // The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
@@ -78,7 +79,9 @@ function settingsSnapshot(backup: unknown) {
     // The preference parser validates the Classic export envelope and its settings object.
     const envelope = backup as Record<string, unknown>;
     const settings = (Object.hasOwn(envelope, "settings") ? envelope.settings : envelope) as Record<string, unknown>;
-    const unsupportedSettings = readTextReplaceFileSettings(backup).filter(rule => !rule.incoming).map(rule => rule.setting);
+    const unsupportedSettings: string[] = readTextReplaceFileSettings(backup).filter(rule => !rule.incoming).map(rule => rule.setting);
+    const tags = readClassicTagSettings(backup);
+    if (tags && !tags.incoming) unsupportedSettings.push(tagField.key);
     return {
         preferences,
         enabledThemes: readSunbirdThemeSelection(settings.enabledThemes),
@@ -181,7 +184,7 @@ export async function createSunbirdCloudJsonSettings(
         throw new SunbirdCloudJsonError("invalid_request");
     }
 
-    // Keep compound rules as Classic arrays in the encrypted backup.
+    // Keep Classic's structured settings in the encrypted backup.
     const plugins = {};
     mergeSunbirdDirectPreferences(plugins, selected);
     const ciphertext = session.encrypt(JSON.stringify({ settings: { plugins } }), nonceSource);

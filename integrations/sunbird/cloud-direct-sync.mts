@@ -67,8 +67,10 @@ interface Host {
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
     createKey?(isCurrent: () => boolean): Promise<string>;
     onConfigured?(): void;
-    prepareInitialSettings?(): { modified?: InitialSelection; all?: InitialSelection; };
-    prepareSettingsDownload?: Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"];
+    prepareInitialSettings?(accountId: string): { modified?: InitialSelection; all?: InitialSelection; };
+    prepareSettingsDownload?(preferences: SunbirdPreferences, accountId: string): ReturnType<NonNullable<
+        Parameters<typeof runManualCloudDownload>[0]["prepareSettingsDownload"]
+    >>;
     prepareWasmRestore?: Parameters<typeof runManualCloudDownload>[0]["prepareWasmRestore"];
     automaticWasmSettings?: SunbirdWasmAutomaticSettings;
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
@@ -99,10 +101,11 @@ export function registerSunbirdCloudDirect<Baseline>(
     host: Host,
     canPair: (userId: string | null) => boolean,
     canBegin: () => boolean,
-    capture: (uploadOnly?: boolean) => Baseline,
+    capture: (uploadOnly: boolean, accountId: string) => Baseline,
     reconcileSettings: (
         preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean,
-        checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void, unsupportedSettings?: readonly string[]
+        checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void, unsupportedSettings?: readonly string[],
+        restoreHistory?: boolean
     ) => PendingWrite | undefined,
     recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void
 ) {
@@ -311,7 +314,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const profile = remembered.read(accountId);
             if (!profile) return;
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
-            const settings = capture(isUploadOnly(profile.mode));
+            const settings = capture(isUploadOnly(profile.mode), accountId);
             const options = await prepareMode(profile.mode, css);
             if (!canContinue(current)) return;
             if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
@@ -452,7 +455,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         } else {
             current.settingsSnapshot = undefined;
             if (current.uploadOnly || current.settingsCheckpoint) {
-                current.settings = capture(current.uploadOnly);
+                current.settings = capture(current.uploadOnly, current.accountId);
                 current.unacknowledged = undefined;
                 current.settingsCheckpoint?.progress.clear();
                 if (current.settingsCheckpoint && !await current.settingsCheckpoint.save()) success = false;
@@ -550,9 +553,12 @@ export function registerSunbirdCloudDirect<Baseline>(
                     });
                     return;
                 }
-                const initial = capture(current.uploadOnly);
+                const initial = capture(current.uploadOnly, current.accountId);
                 const uploadThemes = current.manual || current.uploadOnly || current.cssCheckpoint ? themes : undefined;
-                const result = await prepareManualCloudUpload({ cloud, crypto, nonceSource, themes: uploadThemes, prepareInitialSettings, ui, active });
+                const result = await prepareManualCloudUpload({
+                    cloud, crypto, nonceSource, themes: uploadThemes, ui, active,
+                    prepareInitialSettings: () => prepareInitialSettings?.(current.accountId) ?? {}
+                });
                 if (!result || !active()) return;
                 const checkpoint = result.item === "settings" ? current.settingsCheckpoint : current.cssCheckpoint;
                 if (!checkpoint) return;
@@ -563,7 +569,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await checkpoint.save(result.revision);
             } else {
                 await runManualCloudDownload({
-                    cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm,
+                    cloud, crypto, themes, prepareWasmRestore, onlyWasm,
+                    prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, current.accountId),
                     isWasmActive: () => isSessionForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },
                     ui, active
@@ -582,7 +589,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function createInitialSettings(current: Session, active: () => boolean) {
         const nonceSource = current.nonceSource;
-        const available = nonceSource && host.prepareInitialSettings?.();
+        const available = nonceSource && host.prepareInitialSettings?.(current.accountId);
         if (!nonceSource || !available?.all) {
             return status("Aucune sauvegarde de réglages disponible. La création nécessite le mode bidirectionnel et des réglages compatibles.");
         }
@@ -605,7 +612,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             options: ["Créer la sauvegarde", "Annuler"]
         });
         if (confirmation !== 0 || !active()) return;
-        const local = capture(current.uploadOnly);
+        const local = capture(current.uploadOnly, current.accountId);
         if (!selected.isUnchanged()) return status("Les réglages ont changé pendant l’aperçu. Rouvre l’historique pour actualiser la liste.");
         reconcileSettings(selected.preferences, local, false, !current.uploadOnly);
         const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active);
@@ -683,7 +690,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             });
             if (confirm !== 0 || !active()) return;
 
-            const localSettings = capture(current.uploadOnly);
+            const localSettings = capture(current.uploadOnly, current.accountId);
             const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status) : undefined;
             if (selected.key === "quickCss" && !localCss) return status("Le QuickCSS local est indisponible.");
             const cssBeforeRestore = localCss && host.themes?.quickCss?.();
@@ -696,7 +703,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                     current.unacknowledged = undefined;
                     current.settingsSnapshot = undefined;
                     current.settings = localSettings;
-                    reconcileSettings(result.snapshot.preferences, current.settings, false);
+                    reconcileSettings(result.snapshot.preferences, current.settings, false, true, undefined, undefined,
+                        result.snapshot.unsupportedSettings, true);
                     current.settingsSnapshot = { revision: result.restored.etag, ...result.snapshot };
                     if (checkpoint) {
                         checkpoint.progress.clear();
@@ -808,7 +816,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (!active()) return;
                 removed++;
                 if (entry.key === "settings") {
-                    current.settings = capture(current.uploadOnly);
+                    current.settings = capture(current.uploadOnly, current.accountId);
                     current.settingsSnapshot = undefined;
                     current.unacknowledged = undefined;
                     current.settingsCheckpoint?.progress.clear();
@@ -875,7 +883,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         });
         const mode = modes[choice]?.kind;
         if (!mode || !canContinue(current)) return;
-        const settings = capture(isUploadOnly(mode));
+        const settings = capture(isUploadOnly(mode), accountId);
         let persistent = false;
         if (remembered) {
             const lifetime = await host.ui.showSheet({

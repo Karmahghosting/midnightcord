@@ -60,11 +60,13 @@ test("native settings writer creates only the confirmed Classic fields in a vali
     const session = createSunbirdCloudCrypto(key);
     t.after(session.close);
     const regexRules = [{ find: "/^mot$/i", replace: "texte", onlyIfIncludes: "", scope: "myMessages" }];
+    const tag = { name: "salut", message: "Bonjour {{nom}} !" };
     const chosen = {
         UnitConverter: { myUnits: "metric" },
         CustomTimestamps: { formats: { sameDayFormat: "dddd HH:mm" } },
         Unindent: { enabled: false },
-        TextReplace: { regexRules: JSON.stringify(regexRules) }
+        TextReplace: { regexRules: JSON.stringify(regexRules) },
+        CustomCommands: { tagsList: JSON.stringify([{ name: tag.name, body: tag.message }]) }
     };
     const nonce = randomBytes(12);
     let creation, ciphertext;
@@ -84,7 +86,7 @@ test("native settings writer creates only the confirmed Classic fields in a vali
         const checksum = checksumSunbirdBytes(bytes);
         assert.equal(init.headers["X-Midnightcord-Checksum"], checksum);
         assert.deepEqual(JSON.parse(await decryptCloudPayload(key, bytes)), {
-            settings: { plugins: { ...chosen, TextReplace: { regexRules } } }
+            settings: { plugins: { ...chosen, TextReplace: { regexRules }, CustomCommands: { tagsList: { salut: tag } } } }
         });
         creation = { key: "settings", version: 1, checksum, size: bytes.length,
             etag: `"1-${checksum}"`, updatedAt: "2026-12-11T12:00:00.000Z" };
@@ -111,6 +113,7 @@ test("native first backup refuses empty, malformed or partially unsupported choi
         { UnitConverter: { myUnits: "metric" }, UnsupportedPlugin: { enabled: true } },
         { Unindent: { enabled: true }, CustomTimestamps: { formats: {} } },
         { CustomTimestamps: { formats: { sameDayFormat: "valid", unknownFormat: "invalid" } } },
+        { Unindent: { enabled: true }, CustomCommands: { tagsList: "[{\"name\":\"invalid\",\"body\":\"{{invalide param}}\"}]" } },
         JSON.parse('{"UnitConverter":{"myUnits":"metric","__proto__":{}}}'),
         null
     ]) {

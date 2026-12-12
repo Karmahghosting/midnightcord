@@ -31,6 +31,18 @@ pub(crate) fn verification(level: i64) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn vanity_invite(code: &str) -> Option<String> {
+    if code.is_empty()
+        || code.len() > 32
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(format!("discord.gg/{code}"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Asset {
     Icon,
@@ -120,6 +132,25 @@ mod tests {
         }
         assert_eq!(verification(3), Some("Élevée"));
         assert_eq!(verification(5), None);
+    }
+
+    #[test]
+    fn displays_only_a_vanity_code_as_plain_text() {
+        assert_eq!(
+            vanity_invite("Aperture-France"),
+            Some("discord.gg/Aperture-France".into())
+        );
+        for invalid in [
+            "",
+            "../foo",
+            "foo?secret=1",
+            "site.fr",
+            "code\r\n",
+            "é",
+            "234567890123456789012345678901234",
+        ] {
+            assert_eq!(vanity_invite(invalid), None);
+        }
     }
 
     #[test]

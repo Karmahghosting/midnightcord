@@ -77,6 +77,17 @@ test("direct TextReplace checkpoints retain fingerprints instead of local or rem
     assert.deepEqual(codec.decode(encoded), { etag, fields });
 });
 
+test("CustomCommands checkpoints keep proofs for account-scoped lists without persisting template content", t => {
+    const { codec } = fixture(t);
+    const key = "customCommandsTagsList";
+    const local = JSON.stringify([{ name: "brouillon", body: "Contenu local" }]);
+    const remote = JSON.stringify([{ name: "cloud", body: "Contenu Cloud" }]);
+    const fields = { [key]: { local: codec.fingerprint(key, local), remote: codec.fingerprint(key, remote) } };
+    const encoded = codec.encode({ etag, fields });
+    assert.doesNotMatch(encoded, /brouillon|Contenu|tagsList/);
+    assert.deepEqual(codec.decode(encoded), { etag, fields });
+});
+
 test("separates value types, field names, modes, accounts, profile replacements and Cloud items", t => {
     const { codec, crypto } = fixture(t);
     const original = snapshot(codec);

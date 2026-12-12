@@ -4,6 +4,7 @@
  */
 
 import { isObject, parseBackup, parseBackupObject, type JsonObject } from "../../src/midnightcordplugins/vencordMigration/engine";
+import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField } from "./custom-command-tags.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 
@@ -51,12 +52,12 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
     return preferences;
 }
 
-// Sync compares canonical native text settings. The encrypted Classic backup stores the arrays themselves.
-export function readSunbirdDirectPreferences(data: unknown, serializedRules = false): SunbirdPreferences {
+// Sync compares canonical text while the encrypted backup keeps Classic's structured values.
+export function readSunbirdDirectPreferences(data: unknown, serialized = false): SunbirdPreferences {
     const { settings } = parseBackupObject(data);
     const preferences = selectSunbirdPreferences(settings, { preserveMissing: true });
     const textReplace = settings.plugins.TextReplace;
-    if (serializedRules) {
+    if (serialized) {
         if (isObject(textReplace)) for (const { option } of textRuleFields) {
             const rules = readNativeTextReplaceRules(textReplace[option], option);
             if (rules) (preferences.TextReplace ??= {})[option] = rules.serialized;
@@ -64,6 +65,10 @@ export function readSunbirdDirectPreferences(data: unknown, serializedRules = fa
     } else for (const { kind, incoming } of readTextReplaceFileSettings({ plugins: settings.plugins })) {
         if (incoming) (preferences.TextReplace ??= {})[kind] = incoming.serialized;
     }
+    const customCommands = settings.plugins[tagField.plugin];
+    const tags = serialized ? readNativeTagSettings(isObject(customCommands) ? customCommands[tagField.option] : undefined)
+        : readClassicTagSettings({ settings })?.incoming;
+    if (tags) (preferences[tagField.plugin] ??= {})[tagField.option] = tags.serialized;
     return preferences;
 }
 
@@ -79,6 +84,17 @@ export function mergeSunbirdDirectPreferences(plugins: JsonObject, preferences: 
         const plugin = isObject(plugins.TextReplace) ? plugins.TextReplace : (plugins.TextReplace = {});
         plugin[option] = rules.rows;
         changes++;
+    }
+    const tags = readNativeTagSettings(preferences[tagField.plugin]?.[tagField.option]);
+    if (tags) {
+        const existing = readClassicTagSettings({ plugins });
+        if (existing && !existing.incoming) throw new Error("Liste CustomCommands Cloud incompatible.");
+        if (existing?.incoming?.serialized !== tags.serialized) {
+            const value = plugins[tagField.plugin];
+            const current = isObject(value) ? value : (plugins[tagField.plugin] = {});
+            current[tagField.option] = classicTagList(tags.tags);
+            changes++;
+        }
     }
     return changes;
 }

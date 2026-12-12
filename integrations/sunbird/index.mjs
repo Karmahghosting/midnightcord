@@ -95,6 +95,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     // that page and keep live access to their own settings after registration.
     const definitions = {};
     let storedSettings;
+    let abbreviationAccessor;
     const pluginHost = {
         ui: host.ui,
         messages: host.messages,
@@ -121,8 +122,11 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 for (const [key, spec] of Object.entries(schema)) {
                     if (Object.hasOwn(definitions, key)) throw new Error("Réglage Sunbird défini plusieurs fois : " + key);
                     definitions[key] = spec;
+                    const writableText = key === "abbreviationEntries" && spec.type === "text";
+                    if (writableText) abbreviationAccessor = accessors;
                     Object.defineProperty(accessors, key, {
                         enumerable: true,
+                        configurable: writableText,
                         get: () => storedSettings ? storedSettings[key] : spec.default,
                         ...(spec.type === "select" && {
                             set: value => { storedSettings[key] = value; }
@@ -325,6 +329,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
+    if (abbreviationAccessor && Object.getOwnPropertyDescriptor(storedSettings, "abbreviationEntries")?.set) {
+        Object.defineProperty(abbreviationAccessor, "abbreviationEntries", {
+            configurable: false,
+            set(value) { storedSettings.abbreviationEntries = value; }
+        });
+    }
     for (const [module] of desktopTools) module?.refresh?.();
     compactMode?.refresh();
     hideChatButtons?.refresh();
@@ -362,7 +372,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const wasmModule = desktopTools.find(([module]) => module?.automaticWasmSettings || module?.prepareWasmRestore)?.[0];
         const cloud = registerCloudSettingsImport(
             host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings,
-            wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings
+            wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings, customCommands?.cloudTags
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         readCloudThemeSelection = cloud.readThemeSelection;

@@ -385,10 +385,15 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const literalRules = [{ find: "draft", replace: "native-marker", onlyIfIncludes: "", scope: "myMessages" }];
     const regexRules = [{ find: "/^native-marker$/i", replace: "Edition de Classic", onlyIfIncludes: "", scope: "allMessages", id: "fixture-1" }];
     const editedRules = [{ ...regexRules[0], replace: "Édition de Phoenix" }];
+    const tag = { name: "hello", message: "Salut {{nom}}, café ?" };
+    const editedTag = { ...tag, message: "Version Phoenix {{nom}}" };
+    const account = "123456789012345678";
+    const channel = "323456789012345678";
     const backup = {
         settings: { plugins: {
             UnitConverter: { myUnits: "metric", enabled: true },
             TextReplace: { stringRules: literalRules, regexRules, classicOption: "keep me" },
+            CustomCommands: { enabled: true, tagsList: { hello: tag }, classicOption: "keep me" },
             CustomTimestamps: { enabled: true, formats: {
                 cozyFormat: "[Départ] YYYY", sameDayFormat: "[Aujourd’hui à] HH:mm", compactFormat: "HH:mm:ss"
             } },
@@ -418,6 +423,9 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const toasts = [];
     const nonces = [];
     const sheets = [];
+    const storage = new Map();
+    const accountListeners = [];
+    let activeAccount = account;
     let loaded = 0;
     let replaceBeforeNextWrite;
     let preSend;
@@ -437,7 +445,14 @@ test("the native bidirectional session recovers a lost write, preserves other fi
                 return nonce;
             }
         },
-        commands: { register(command) { commands.set(command.name, command); } },
+        commands: {
+            register(command) {
+                commands.set(command.name, command);
+                return () => { if (commands.get(command.name) === command) commands.delete(command.name); };
+            },
+            list: () => [...commands.values()]
+        },
+        storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
         settings: { define(schema) {
             for (const [name, spec] of Object.entries(schema)) {
                 let value = spec.default;
@@ -451,9 +466,10 @@ test("the native bidirectional session recovers a lost write, preserves other fi
         messages: { onSend(handler) { preSend = handler; return () => {}; } },
         ui: {
             addComposerButton() {}, addMessageAction() {}, addMessageAccessory() { return () => {}; }, openPage() {}, copy() {},
+            currentPlace: () => ({ currentUserId: activeAccount, channelId: channel }),
             toast(value) { toasts.push(value); },
             async showSheet(sheet) {
-                assert.equal(loaded, 0);
+                if (!sheets.length) assert.equal(loaded, 0);
                 sheets.push(sheet);
                 return sheet.options.indexOf("Envoyer et recevoir les réglages");
             }
@@ -479,9 +495,9 @@ test("the native bidirectional session recovers a lost write, preserves other fi
             finished.resolve(pause.resolve);
             return pause.promise;
         },
-        onAccountSwitch() {},
+        onAccountSwitch(handler) { accountListeners.push(handler); },
         onUnload(handler) { cleanup.push(handler); }
-    }, { TextReplace: { enabled: true } }, { url, sha256 });
+    }, { TextReplace: { enabled: true }, CustomCommands: { enabled: true } }, { url, sha256 });
     t.after(() => cleanup.forEach(handler => handler()));
     assert.equal(loaded, 0);
     const started = cycle.promise;
@@ -495,6 +511,19 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     assert.equal(settings.customTimestampsCozyFormat, "[Départ] YYYY");
     assert.equal(settings.customTimestampsSameDayFormat, "[Aujourd’hui à] HH:mm");
     assert.equal(preSend("draft"), "Edition de Classic");
+    const executeTag = () => commands.get("mc-tag-hello").execute("", {
+        currentUserId: null, channelId: channel, options: { nom: "Alex" }, reply: assert.fail
+    });
+    const editTag = body => {
+        let reply;
+        const output = commands.get("midnightcord-tags").execute("", {
+            currentUserId: null, channelId: channel, subcommand: ["edit"], options: { name: "hello", body },
+            reply(value) { reply = value; }
+        });
+        assert.equal(output, undefined);
+        assert.match(reply, /modifié/);
+    };
+    assert.equal(executeTag(), "Salut Alex, café ?");
     assert.equal(writes.length, 0);
 
     async function nextPoll() {
@@ -506,12 +535,15 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     settings.unitConverterUnits = "imperial";
     settings.customTimestampsCozyFormat = "DD/MM/YYYY HH:mm";
     settings.textReplaceRegexRules = JSON.stringify(editedRules, null, 2);
+    editTag(editedTag.message);
     assert.equal(preSend("draft"), "Édition de Phoenix");
+    assert.equal(executeTag(), "Version Phoenix Alex");
     await nextPoll();
     assert.deepEqual(writes, [200]);
     const savedPlugins = (await readRemote()).backup.settings.plugins;
     assert.equal(savedPlugins.UnitConverter.myUnits, "imperial");
     assert.deepEqual(savedPlugins.TextReplace, { stringRules: literalRules, regexRules: editedRules, classicOption: "keep me" });
+    assert.deepEqual(savedPlugins.CustomCommands, { ...backup.settings.plugins.CustomCommands, tagsList: { hello: editedTag } });
     assert.deepEqual(savedPlugins.CustomTimestamps, {
         enabled: true, formats: { ...backup.settings.plugins.CustomTimestamps.formats, cozyFormat: "DD/MM/YYYY HH:mm" }
     });
@@ -519,17 +551,21 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     settings.unitConverterUnits = "metric";
     settings.customTimestampsCozyFormat = "[Départ] YYYY";
     settings.textReplaceRegexRules = JSON.stringify(regexRules);
+    editTag(tag.message);
     await nextPoll();
     assert.deepEqual(writes, [200, 200]);
     assert.deepEqual((await readRemote()).backup, backup);
 
     settings.googleThatEngine = "Ecosia";
     settings.textReplaceRegexRules = JSON.stringify(editedRules);
+    editTag(editedTag.message);
+    const racingTag = { ...tag, message: "Modèle concurrent {{nom}}" };
     const racingRules = [{ ...regexRules[0], replace: "Conflit de Classic" }];
     replaceBeforeNextWrite = async () => {
         const { backup, revision } = await readRemote();
         backup.settings.plugins.GoogleThat.defaultEngine = "DuckDuckGo";
         backup.settings.plugins.TextReplace.regexRules = racingRules;
+        backup.settings.plugins.CustomCommands.tagsList.hello = racingTag;
         assert.equal((await putRemote(backup, revision)).status, 200);
     };
     await nextPoll();
@@ -541,12 +577,16 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const concurrent = (await readRemote()).backup.settings.plugins;
     assert.equal(concurrent.GoogleThat.defaultEngine, "DuckDuckGo");
     assert.deepEqual(concurrent.TextReplace.regexRules, racingRules);
+    assert.deepEqual(concurrent.CustomCommands.tagsList.hello, racingTag);
+    assert.equal(executeTag(), "Version Phoenix Alex");
     assert.equal(new Set(nonces).size, 3);
     assert.match(toasts.at(-1), /modifiés des deux côtés/);
 
     const incompatible = Array.from({ length: 33 }, (_, index) => ({ find: "draft", replace: String(index) }));
     const current = await readRemote();
     current.backup.settings.plugins.TextReplace.stringRules = incompatible;
+    const opaqueTags = { hello: { ...racingTag, unsupportedOption: true } };
+    current.backup.settings.plugins.CustomCommands.tagsList = opaqueTags;
     assert.equal((await putRemote(current.backup, current.revision)).status, 200);
     await nextPoll();
     settings.textReplaceStringRules = JSON.stringify([{ ...literalRules[0], replace: "modification locale" }]);
@@ -556,6 +596,28 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     const next = (await readRemote()).backup.settings.plugins;
     assert.equal(next.UnitConverter.myUnits, "imperial");
     assert.deepEqual(next.TextReplace.stringRules, incompatible);
+    assert.deepEqual(next.CustomCommands.tagsList, opaqueTags);
+    assert.equal(executeTag(), "Version Phoenix Alex");
+    const previousAlias = commands.get("mc-tag-hello");
+    activeAccount = "923456789012345678";
+    for (const listener of accountListeners) listener(activeAccount);
+    assert.equal(commands.has("mc-tag-hello"), false);
+    assert.equal(previousAlias.execute("", { currentUserId: null, channelId: channel, options: { nom: "Alex" }, reply: assert.fail }), undefined);
+
+    const latest = await readRemote();
+    latest.backup.settings.plugins.CustomCommands.tagsList = { hello: racingTag };
+    assert.equal((await putRemote(latest.backup, latest.revision)).status, 200);
+    activeAccount = account;
+    for (const listener of accountListeners) listener(activeAccount);
+    assert.equal(executeTag(), "Version Phoenix Alex");
+    const restarted = cycle.promise;
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: account, channelId: channel, options: { fichier: { data: Buffer.from(key) } }
+    });
+    wake = await restarted;
+    assert.equal(executeTag(), "Version Phoenix Alex", "the first read preserves a nonempty local list that differs");
+    assert.deepEqual((await readRemote()).backup.settings.plugins.CustomCommands.tagsList, { hello: racingTag });
+    assert.match(toasts.at(-1), /modifiés des deux côtés/);
     assert.equal(settings.textReplaceStringRules.includes("modification locale"), true);
     assert.ok(toasts.every(value => !value.includes(key) && !value.includes(authorization)));
 });
