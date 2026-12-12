@@ -100,11 +100,22 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
     };
 }
 
-export interface SunbirdNativeGifImportSession {
+export interface SunbirdNativeGifImportSelection {
     accountId: string;
     teamId: string;
     viewerId: string;
+}
+
+interface GifImportCursor {
+    offset: number;
+    total?: number;
+}
+
+export type PausedSunbirdGifImport = SunbirdNativeGifImportSelection & GifImportCursor;
+
+export interface SunbirdNativeGifImportSession extends SunbirdNativeGifImportSelection {
     valid(): boolean;
+    maySettleReceipt?(): boolean;
     getTeam(): Promise<TeamDetail>;
     getPage(offset: number, limit: number): Promise<GifPage>;
 }
@@ -119,10 +130,8 @@ interface ImportOptions {
     onAdded?(count: number): void;
 }
 
-interface Job extends SunbirdNativeGifImportSession {
+interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
     dueAt: number;
-    offset: number;
-    total?: number;
     readFailures: number;
 }
 
@@ -142,6 +151,11 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
     }
 
     function current(selected: Job) { return jobs.get(selected.teamId) === selected && valid(selected); }
+
+    function maySettleReceipt(selected: Job) {
+        try { return currentAccount() === selected.accountId && selected.maySettleReceipt?.() === true; }
+        catch { return false; }
+    }
 
     function notify(message: string) {
         try { report?.(message); } catch { }
@@ -220,12 +234,19 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
                 if (!current(selected)) break;
                 if (!gif.src) continue;
                 const receipt = receipts.reserve(selected.accountId, gif.url);
-                if (!receipt || !current(selected)) continue;
+                if (!receipt) continue;
+                if (!current(selected)) {
+                    // Nothing reached the native writer, so this receipt may be retried.
+                    receipts.confirm(selected.accountId, receipt, "unsupported");
+                    break;
+                }
                 const result = await add(gif);
-                if (!current(selected)) break;
+                const stillCurrent = current(selected);
+                if (!stillCurrent && !maySettleReceipt(selected)) break;
                 // A malformed or ambiguous result cannot prove it is safe to retry the write.
                 if (result !== "added" && result !== "already-present" && result !== "unsupported") throw new Error();
                 receipts.confirm(selected.accountId, receipt, result);
+                if (!stillCurrent) break;
                 if (result === "unsupported") { unsupported = true; break; }
                 if (result === "added") added++;
             }
@@ -277,22 +298,31 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
         } finally { running = false; }
     }
 
+    function stop(teamId?: string) {
+        if (teamId !== undefined && !jobs.delete(teamId)) return;
+        if (teamId === undefined) jobs.clear();
+        wake?.();
+    }
+
     return {
-        start(session: SunbirdNativeGifImportSession) {
+        pause(): PausedSunbirdGifImport[] {
+            const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total }) => ({ accountId, teamId, viewerId, offset, total }));
+            stop();
+            return selections;
+        },
+        start(session: SunbirdNativeGifImportSession, paused?: PausedSunbirdGifImport) {
             if (!isCloudAccountId(session.accountId) || !identity(session.teamId, 22) || !identity(session.viewerId, 24)
                 || !valid(session)) return false;
             liveJobs();
             if (jobs.has(session.teamId) || jobs.size >= maxTeams) return false;
-            jobs.set(session.teamId, { ...session, offset: 0, dueAt: now(), readFailures: 0 });
+            const cursor = paused && paused.accountId === session.accountId && paused.teamId === session.teamId && paused.viewerId === session.viewerId
+                ? { offset: paused.offset, total: paused.total } : { offset: 0 };
+            jobs.set(session.teamId, { ...session, ...cursor, dueAt: now(), readFailures: 0 });
             wake?.();
             void poll();
             return true;
         },
-        stop(teamId?: string) {
-            if (teamId !== undefined && !jobs.delete(teamId)) return;
-            if (teamId === undefined) jobs.clear();
-            wake?.();
-        },
+        stop,
         isEnabled(teamId?: string) {
             if (teamId === undefined) return [...jobs.values()].some(current);
             const selected = jobs.get(teamId);

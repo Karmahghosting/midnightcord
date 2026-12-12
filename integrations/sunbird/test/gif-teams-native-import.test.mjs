@@ -28,7 +28,7 @@ async function drain() {
     for (let index = 0; index < 36; index++) await Promise.resolve();
 }
 
-function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage } = {}) {
+function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage, afterStore } = {}) {
     const calls = [];
     const counts = [];
     const messages = [];
@@ -38,7 +38,10 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     let time = 0;
     const storage = {
         get: key => data.get(key),
-        set(key, value) { data.set(key, structuredClone(value)); }
+        set(key, value) {
+            data.set(key, structuredClone(value));
+            afterStore?.(value);
+        }
     };
     const ledger = createSunbirdNativeGifImportLedger(storage);
     const hostWriter = {
@@ -136,6 +139,22 @@ test("an unsupported writer stops once, leaves no reservation and never counts a
     assert.deepEqual(f.sleeps, []);
 });
 
+test("expiry during reservation leaves an unattempted GIF eligible for the next authorized worker", async () => {
+    const first = gif("unattempted");
+    const f = fixture({ items: [first], afterStore(value) {
+        if (value.entries.some(([, status]) => status === "reserved")) f.revoke();
+    } });
+    f.start();
+    await drain();
+    assert.deepEqual(f.writes(), []);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first]), [first]);
+    const reopened = fixture({ data: f.data, items: [first] });
+    reopened.start();
+    await drain();
+    assert.deepEqual(reopened.writes().map(call => call[2].url), [first.url]);
+    reopened.stop();
+});
+
 test("an ambiguous failure reserves the GIF against both retry and outbound forwarding", async () => {
     const first = gif("maybe-written");
     const f = fixture({ items: [first], writer() { throw new Error("fixture-sensitive-error"); } });
@@ -173,6 +192,43 @@ test("transient page reads preserve the authorized cursor with a bounded delay a
     assert.deepEqual(f.messages, ["La lecture des GIF reçus reprendra automatiquement."]);
     assert.equal(f.sleeps.at(-1).milliseconds, 60_000);
     f.stop();
+});
+
+test("the same account, team and viewer resume the next page without restarting the collection", async () => {
+    const f = fixture({ getPage: offset => page([gif(`page-${offset}`)], offset, 2) });
+    assert.equal(f.start(), true);
+    await drain();
+    assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url]);
+
+    const [paused] = f.controller.pause();
+    assert.equal(paused.offset, 1);
+    assert.equal(paused.total, 2);
+    assert.equal(f.controller.start(f.session, paused), true);
+    await drain();
+    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "page").map(([, offset]) => offset), [0, 1]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url, gif("page-1").url]);
+    f.stop();
+});
+
+test("definitive late outcomes settle only while the same parent association remains active", async () => {
+    const first = gif("late-ack");
+    for (const [result, preserved] of [["already-present", true], ["unsupported", true], ["added", false], ["already-present", false]]) {
+        const acknowledgement = Promise.withResolvers();
+        const f = fixture({ items: [first], writer: () => acknowledgement.promise });
+        const sameAssociation = result !== "already-present" || preserved;
+        f.controller.start({ ...f.session, maySettleReceipt: () => sameAssociation });
+        await drain();
+        assert.equal(f.writes().length, 1);
+        assert.equal(f.controller.pause().length, 1);
+        acknowledgement.resolve(result);
+        await drain();
+        assert.deepEqual(f.ledger.filterAutomatic(account, [first]), preserved ? [first] : []);
+        assert.deepEqual(f.counts, []);
+        assert.deepEqual(f.messages, []);
+    }
 });
 
 test("ordinary read failures leave the other authorized teams available and 429 cools down the whole worker", async () => {

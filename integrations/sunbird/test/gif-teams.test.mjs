@@ -743,6 +743,92 @@ test("native favorites pause during grant renewal and resume under the same sign
     f.unload();
 });
 
+test("incoming favorites resume only under the renewed grant of the same active Cloud account", async t => {
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    const lifetime = 120_000;
+    const renewedToken = "mct1." + "K".repeat(43);
+    const peer = { ...member, id: "Z".repeat(24), role: "member", displayName: "Une amie" };
+    const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+    const first = { ...gif, memberId: peer.id, displayName: peer.displayName };
+    const second = { ...first, id: "L".repeat(43), url: "https://tenor.com/view/exemple-456", src: "https://media.tenor.com/autre.gif" };
+
+    for (const change of ["none", "account", "authorization", "stop"]) {
+        const renewal = Promise.withResolvers();
+        const wakes = [];
+        const values = new Map();
+        const favoriteWrites = [];
+        const pageReads = [];
+        let issues = 0;
+        let redeems = 0;
+        let unauthorized = false;
+        let rows = [first];
+        const cloud = {
+            get(id) {
+                if (id !== account) return;
+                return { accountId: account, persistent: true,
+                    authorization: () => unauthorized ? null : "mc1." + "J".repeat(42) + "A",
+                    signConsent: scope => scope === "read" ? "A".repeat(43) : null };
+            },
+            onSession() { return () => {}; }
+        };
+        const issue = () => response({ code, expiresAt: new Date(clock + lifetime).toISOString() });
+        const f = fixture((url, init) => {
+            if (url === base + "/native-session") return ++issues === 1 ? issue() : renewal.promise;
+            if (url === base + "/native-session/redeem") {
+                return response({ token: ++redeems === 1 ? token : renewedToken, expiresAt: new Date(clock + lifetime).toISOString() });
+            }
+            if (url === base + "/" + teamId) return response(team);
+            if (url.startsWith(base + "/" + teamId + "/gifs?")) {
+                pageReads.push(init.headers.Authorization);
+                return response({ items: rows, total: rows.length, offset: 0, nextOffset: null });
+            }
+        }, async sheet => sheet.options.includes("Reprendre automatiquement") ? 1 : 0,
+        delay => new Promise(resolve => wakes.push({ delay, resolve })), undefined, cloud, {
+            get: key => values.get(key),
+            set(key, value) { values.set(key, value); },
+            delete(key) { values.delete(key); }
+        }, {
+            enableNativeGifSharing: true, nativeCommands: true,
+            gifFavorites: { async add(item) { favoriteWrites.push(item.url); return "added"; } }
+        });
+
+        await f.run("midnightcord-teams-cloud", {});
+        await f.flush();
+        await f.press(name);
+        await f.press("GIF reçus");
+        await f.press("Ajouter automatiquement aux favoris Discord");
+        assert.deepEqual(favoriteWrites, [first.url]);
+        if (change === "stop") await f.press("Arrêter l’ajout automatique aux favoris Discord");
+        clock += lifetime + 1;
+        rows = [first, second];
+        // Exercise the receiving worker's timer before the binding's expiry timer when it is still active.
+        const firstWake = wakes.find(item => item.delay === (change === "stop" ? lifetime : 60_000));
+        assert.ok(firstWake);
+        firstWake.resolve();
+        await f.flush();
+        assert.equal(issues, 2);
+        assert.deepEqual(favoriteWrites, [first.url]);
+        assert.deepEqual(pageReads, ["Bearer " + token]);
+
+        if (change === "account") {
+            f.place.currentUserId = "223456789012345678";
+            f.switchAccount(f.place.currentUserId);
+        } else if (change === "authorization") unauthorized = true;
+        renewal.resolve(issue());
+        await f.flush();
+        assert.deepEqual(favoriteWrites, change === "none" ? [first.url, second.url] : [first.url]);
+        assert.deepEqual(pageReads, change === "none" ? ["Bearer " + token, "Bearer " + renewedToken] : ["Bearer " + token]);
+        if (change === "none") {
+            await f.open();
+            await f.press(name);
+            await f.press("GIF reçus");
+            f.button("Arrêter l’ajout automatique aux favoris Discord");
+        }
+        f.unload();
+    }
+});
+
 test("a folder made from the native favorites only shares the confirmed subset", async () => {
     const folderName = "GIF préférés";
     const storage = new Map();
