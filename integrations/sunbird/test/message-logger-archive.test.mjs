@@ -215,3 +215,15 @@ test("persists and exports the optional ghost ping marker on deletion records", 
     const exportBytes = archive.exportSnapshot(snapshot, now);
     assert.deepEqual(JSON.parse(new TextDecoder().decode(exportBytes)).entries, [marked, general, legacy, event]);
 });
+
+test("retains and exports only valid optional media flags while opening legacy archive rows", () => {
+    const { archive, openArchive } = fixture();
+    const plain = { ...event, messageId: "623456789012345678" };
+    const annotated = { ...event, media: 13 };
+    const expected = [annotated, plain, plain, plain];
+    const snapshot = archive.prepare(scope, [annotated, plain, { ...plain, media: "3" }, { ...plain, media: 2 }], now);
+    assert.deepEqual(snapshot.entries, expected);
+    assert.equal(archive.save(snapshot, now), "saved");
+    assert.deepEqual(openArchive().open(scope, now), snapshot);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(archive.exportSnapshot(snapshot, now))).entries, expected);
+});

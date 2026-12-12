@@ -285,7 +285,8 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
-    const { ChannelBadges, FindReply, MemberCount, MessageFetchTimer, MessageNotifier, PermissionsViewer, PreviewMessage, UnsuppressEmbeds, ...basePreferences } = preferences;
+    const { ChannelBadges, FindReply, GameActivityToggle, MemberCount, MessageFetchTimer, MessageNotifier, PermissionsViewer, PreviewMessage,
+        UnsuppressEmbeds, ...basePreferences } = preferences;
     const installedVersion = JSON.stringify(version);
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
@@ -336,6 +337,17 @@ if (restoreJson) {
             entry: "find-reply-entry.mjs", name: "Midnightcord-FindReply.js", permissions: "gateway",
             description: "Midnightcord · Navigation dans les réponses en cache",
             define: { MIDNIGHTCORD_SUNBIRD_FIND_REPLY: JSON.stringify(FindReply ?? {}) }
+        },
+        {
+            entry: "game-activity-toggle-entry.mjs", name: "Midnightcord-GameActivityToggle.js",
+            permissions: "discord-read discord-write", platform: "windows-x86_64",
+            description: "Midnightcord · Visibilité de l’activité de jeu près du micro",
+            define: { MIDNIGHTCORD_SUNBIRD_GAME_ACTIVITY_TOGGLE: JSON.stringify(GameActivityToggle ?? {}) }
+        },
+        {
+            entry: "fast-pfp-entry.mjs", name: "Midnightcord-FastPFP.js",
+            permissions: "discord-read discord-write http", platform: "windows-x86_64",
+            description: "Midnightcord · Photo de profil ou bannière depuis une image jointe"
         },
         {
             entry: "pause-invites-forever-entry.mjs", name: "Midnightcord-PauseInvitesForever.js",

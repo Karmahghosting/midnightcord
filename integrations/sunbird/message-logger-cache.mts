@@ -4,12 +4,13 @@ import {
     logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel, verifyMessageLogScope,
     type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
+import { messageLogMediaMask, messageLogMediaProjection } from "./message-logger-media.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export type ConfirmedMention = "direct" | "general";
-type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; mention?: ConfirmedMention; };
+type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; mention?: ConfirmedMention; media?: number; };
 type Snapshot = { state: "absent" | "excluded"; } | Present;
-type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; };
+type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; mediaMask?: unknown; };
 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
@@ -29,8 +30,10 @@ function permittedLogChannel(exclusionsParam: "?5" | "?7") {
 }
 
 // A missing message is a deletion witness only while the current channel remains permitted.
-function snapshotQuery(checkMentions: boolean) {
+function snapshotQuery(checkMentions: boolean, checkMedia: boolean) {
     const mentionColumn = checkMentions ? ", e.mentionKind" : "";
+    const mediaColumn = checkMedia ? ", e.mediaMask" : "";
+    const mediaProjection = checkMedia ? messageLogMediaProjection : "";
     const mentionKind = checkMentions ?
         ", CASE WHEN EXISTS ("
         + " SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'"
@@ -45,7 +48,7 @@ function snapshotQuery(checkMentions: boolean) {
 ), eligible AS (
   SELECT k, CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) AS authorId,
     CASE JSON_TYPE(doc, '$.author.bot') WHEN 'true' THEN 1 ELSE 0 END AS bot,
-    JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp${mentionKind}
+    JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp${mentionKind}${mediaProjection}
   FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
@@ -74,13 +77,15 @@ function snapshotQuery(checkMentions: boolean) {
 )
 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM capture_scope) THEN 'excluded'
   WHEN m.k IS NULL THEN 'absent' WHEN e.k IS NOT NULL THEN 'present' ELSE 'unproven' END AS state,
-  e.authorId, e.bot, e.content, e.editedTimestamp${mentionColumn}
+  e.authorId, e.bot, e.content, e.editedTimestamp${mentionColumn}${mediaColumn}
 FROM scope LEFT JOIN message m ON 1 = 1 LEFT JOIN eligible e ON e.k = m.k LIMIT 1
 `;
 }
 
-const snapshotSql = snapshotQuery(false);
-const snapshotMentionSql = snapshotQuery(true);
+const snapshotSql = snapshotQuery(false, false);
+const snapshotMentionSql = snapshotQuery(true, false);
+const snapshotMediaSql = snapshotQuery(false, true);
+const snapshotFullSql = snapshotQuery(true, true);
 
 function knownTimestamp(value: unknown): value is string {
     if (typeof value !== "string" || value.length > 35) return false;
@@ -107,12 +112,14 @@ export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope
 
 export function createMessageLoggerCache(stores: MessageLogStores) {
     return async function readMessage(
-        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false
+        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false, checkMedia = false
     ): Promise<Snapshot | undefined> {
         const args = logScopeArgs(scope);
         if (!args || !isSnowflake(id)) return;
         try {
-            const query = checkMentions ? snapshotMentionSql : snapshotSql;
+            const query = checkMentions
+                ? (checkMedia ? snapshotFullSql : snapshotMentionSql)
+                : (checkMedia ? snapshotMediaSql : snapshotSql);
             const rows = await stores.sql<Row>(query, ...args, logCacheKey(scope.channelId, id), id,
                 JSON.stringify(excludedChannels), allowBots === true ? "1" : "0");
             if (rows.length !== 1) return;
@@ -125,9 +132,10 @@ export function createMessageLoggerCache(stores: MessageLogStores) {
                 || (row.editedTimestamp !== null && !knownTimestamp(row.editedTimestamp))) return;
             const mention = checkMentions && row.authorId !== scope.accountId
                 && (row.mentionKind === "direct" || row.mentionKind === "general") ? row.mentionKind : undefined;
+            const media = checkMedia ? messageLogMediaMask(row.mediaMask) : undefined;
             return {
                 state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp,
-                ...(mention && { mention })
+                ...(mention && { mention }), ...(media && { media })
             };
         } catch { }
     };

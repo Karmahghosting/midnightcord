@@ -279,3 +279,27 @@ test("filters to verified ghost mentions without widening searches or archived r
     assert.match(JSON.stringify(selected.sections), /Mention directe supprimée/);
     assert.doesNotMatch(JSON.stringify(selected.sections), /Mention générale|texte commun|modification commune|indicateur invalide/);
 });
+
+test("media searches compose with status and retained text and never guess from legacy entries", () => {
+    const source = [
+        { ...edit, before: "Carte image", media: 3 },
+        { ...edit, before: "Carte vidéo", media: 5 },
+        { ...edit, before: "Aperçu image", media: 10 },
+        { ...edit, before: "Le texte parle de media.jpg" },
+        { ...edit, before: "Masque impossible", media: 2 },
+        { ...edit, before: "Masque non numérique", media: "3" }
+    ];
+    const search = (query, kind = "edit") => filteredMessageLoggerHistoryPage(source, { kind, query }, 0, assert.fail).sections;
+    const versions = query => search(query).filter(section => section.title === "Avant").map(section => section.text);
+    assert.deepEqual(versions("has:ATTACHMENT carte"), ["Carte image", "Carte vidéo"]);
+    assert.deepEqual(versions("has:image"), ["Carte image", "Aperçu image"]);
+    assert.deepEqual(versions("has:video"), ["Carte vidéo"]);
+    assert.deepEqual(versions("has:embed has:image après"), ["Aperçu image"]);
+    assert.deepEqual(versions("has:embed has:attachment"), []);
+    assert.deepEqual(versions("has:image media.jpg"), []);
+    assert.equal(search("has:image", "delete")[0].text, "Aucun message ne correspond au filtre.");
+    for (const invalid of ["has:", "has:spoiler", "has:__proto__"]) {
+        assert.equal(normalizeMessageLoggerQuery(invalid), undefined);
+        assert.equal(search(invalid)[0].text, "Le filtre du journal est invalide.");
+    }
+});

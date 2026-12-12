@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { logScopeArgs, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { messageLogMediaMask } from "./message-logger-media.mts";
 import type { MessageLogEntry } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -73,6 +74,8 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
         || !time(value.timestamp) || value.timestamp > savedAt || typeof value.before !== "string" || value.before.length > maxText) return;
     const entry: MessageLogEntry = { kind: value.kind, messageId: value.messageId, timestamp: value.timestamp, before: sanitize(value.before) };
     if (isSnowflake(value.authorId)) entry.authorId = value.authorId;
+    const media = messageLogMediaMask(value.media);
+    if (media) entry.media = media;
     if (value.kind === "delete") {
         if (value.ghostPing === "direct" || value.ghostPing === "general") entry.ghostPing = value.ghostPing;
         return entry;

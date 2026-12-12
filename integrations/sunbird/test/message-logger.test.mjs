@@ -90,6 +90,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
         setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
+        setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
@@ -106,9 +107,9 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind, mediaMask) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind });
+            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind, mediaMask });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -1409,4 +1410,55 @@ test("supports a view-local sort on hosts with a read-only settings object", asy
     assert.deepEqual(notes(), ["première version", "seconde version"]);
     f.run("afficher");
     assert.deepEqual(notes(), ["seconde version", "première version"]);
+});
+
+test("media indexing requires local consent and uses the last witnessed version", async t => {
+    for (const enabled of [false, true]) {
+        const f = fixture();
+        t.after(f.unload);
+        assert.equal(f.settings.messageLoggerIndexMedia, false);
+        f.setIndexMedia(enabled);
+        await f.start();
+        assert.equal(f.prompt.sheet.text.includes("type des pièces jointes"), enabled);
+        f.makeRecord("Première version", null, id, author, 0, undefined, 3);
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("Version modifiée", edited, id, author, 0, undefined, 12);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.makeRecord(undefined);
+        f.emit("delete");
+        await f.tick();
+
+        f.run("afficher", { options: { recherche: "has:image" } });
+        assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
+        f.run("afficher", { options: { recherche: "has:embed has:video" } });
+        assert.equal(f.pages.at(-1).sections.some(section => section.title === "Message modifié"), enabled);
+        assert.equal(f.pages.at(-1).sections.some(section => section.title === "Message supprimé"), enabled);
+        f.run("afficher");
+        assert.ok(f.pages.at(-1).sections.some(section => section.title === "Message supprimé"));
+    }
+});
+
+test("a partial accepted edit revokes a pending media witness before a tracked deletion", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setIndexMedia(true);
+    await f.start();
+    const gate = Promise.withResolvers();
+    f.makeRecord("Première version", null, id, author, 0, undefined, 3);
+    f.barrier(gate.promise);
+    f.emit("create");
+    f.emit("edit", { author: undefined, guild_id: undefined, edited_timestamp: undefined });
+    f.barrier(undefined);
+    gate.resolve();
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.run("afficher", { options: { recherche: "has:attachment" } });
+    assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
+    f.run("afficher");
+    assert.ok(f.pages.at(-1).sections.some(section => section.title === "Message supprimé"));
 });

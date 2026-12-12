@@ -2,6 +2,7 @@
 
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
+import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export type MessageLogEntry = {
@@ -10,6 +11,7 @@ export type MessageLogEntry = {
     authorId?: string;
     timestamp: number;
     ghostPing?: ConfirmedMention;
+    media?: number;
     before: string;
     after?: string;
 };
@@ -149,9 +151,15 @@ function parseSearch(input: unknown) {
     const filters: ((entry: MessageLogEntry) => boolean)[] = [];
     const words: string[] = [];
     for (const word of query.split(/\s+/u)) {
-        const operator = /^(from|user|message|before|after|around|near|during):(.*)$/u.exec(word);
+        const operator = /^(from|user|message|before|after|around|near|during|has):(.*)$/u.exec(word);
         if (!operator) { words.push(word); continue; }
         const [, field, value] = operator;
+        if (field === "has") {
+            if (!Object.hasOwn(messageLogMediaKinds, value)) return;
+            const bit = messageLogMediaKinds[value as keyof typeof messageLogMediaKinds];
+            filters.push(entry => ((messageLogMediaMask(entry.media) ?? 0) & bit) !== 0);
+            continue;
+        }
         if (field === "from" || field === "user" || field === "message") {
             if (!isSnowflake(value)) return;
             filters.push(field === "message" ? entry => entry.messageId === value : entry => entry.authorId === value);

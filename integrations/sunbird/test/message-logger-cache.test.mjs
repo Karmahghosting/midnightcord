@@ -238,3 +238,57 @@ test("projects verified direct mentions and only strict Boolean general mentions
     f.owner({ id: differentId });
     assert.equal(await readWithMentions(), undefined);
 });
+
+test("projects only opt-in attachment and preview type bits from the exact visible message", async t => {
+    const f = fixture(t);
+    const withMedia = () => f.read(scope, messageId, [], false, false, true);
+    const attachment = { id: differentId, filename: "fixture-private-name.png", content_type: "image/png", url: "https://example.invalid/fixture" };
+    const embed = { type: "article", title: "fixture-preview", video: { url: "https://example.invalid/fixture-preview" } };
+    f.message({ attachments: [attachment, "invalid-item"], embeds: [42, embed] });
+    assert.equal((await f.read(scope, messageId)).media, undefined);
+    assert.equal(Object.hasOwn(f.rows()[0], "mediaMask"), false);
+    assert.equal((await withMedia()).media, 15);
+    assert.equal(f.rows()[0].mediaMask, 15);
+    assert.doesNotMatch(JSON.stringify(f.rows()), /fixture-private-name|fixture-preview|example\.invalid/);
+
+    f.message({ attachments: [{ ...attachment, content_type: "video/webm" }], flags: 1 << 2, embeds: [embed] });
+    assert.equal((await withMedia()).media, 5);
+    f.message({ embeds: [{ type: "link", thumbnail: { url: "https://example.invalid/fixture" } }] });
+    assert.equal((await withMedia()).media, 10);
+    f.message({ attachments: [{ ...attachment, content_type: null }] });
+    assert.equal((await withMedia()).media, 1);
+    f.message({ embeds: [embed], mention_everyone: true });
+    const combined = await f.read(scope, messageId, [], false, true, true);
+    assert.equal(combined.media, 12);
+    assert.equal(combined.mention, "general");
+    f.owner({ id: differentId });
+    assert.equal(await withMedia(), undefined);
+});
+
+test("hidden media, suppressed previews and malformed lists do not add type bits", async t => {
+    const f = fixture(t);
+    const read = () => f.read(scope, messageId, [], false, false, true);
+    const attachment = { id: differentId, filename: "fixture.png", content_type: "image/png" };
+    const embed = { type: "image", image: { url: "https://example.invalid/fixture" } };
+    for (const fields of [
+        { attachments: [{ ...attachment, filename: "SPOILER_fixture.png" }] },
+        { attachments: [{ ...attachment, ephemeral: true }] },
+        { attachments: [{ ...attachment, spoiler: true }] },
+        { attachments: [{ ...attachment, is_spoiler: true }] },
+        { attachments: [{ ...attachment, is_thumbnail: true }] },
+        { attachments: [{ ...attachment, flags: 1 << 3 }] },
+        { attachments: [{ ...attachment, flags: "0" }] },
+        { attachments: [{ ...attachment, id: "junk" }] },
+        { attachments: { attachment } },
+        { attachments: Array(11).fill(attachment) },
+        { embeds: [embed], flags: 1 << 2 },
+        { embeds: [{ ...embed, is_spoiler: true }] },
+        { embeds: [{ ...embed, type: "unknown" }] },
+        { embeds: Array(11).fill(embed) }
+    ]) {
+        f.message(fields);
+        const snapshot = await read();
+        assert.equal(snapshot.state, "present");
+        assert.equal(snapshot.media, undefined, JSON.stringify(fields));
+    }
+});
