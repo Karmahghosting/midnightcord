@@ -15,6 +15,7 @@ import { registerShowMeYourName } from "../show-me-your-name.mts";
 import { registerTextReplace } from "../text-replace.mts";
 import { registerTextReplaceRegex } from "../text-replace-regex.mts";
 import { registerToneIndicators } from "../tone-indicators.mts";
+import { readClassicUrlPatterns, urlHighlighterLimits } from "../url-highlighter-settings.mjs";
 import { registerWriteUpperCase } from "../write-upper-case.mts";
 
 const { mergeSunbirdPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
@@ -266,6 +267,15 @@ test("restores and exports Classic TextReplace lists through the confirmed local
 
 test("the full current portable schema fits the bounded companion envelope", () => {
     const plugins = {};
+    const mixedPrefix = '\\"'.repeat(19) + '"🌙';
+    const urlPatterns = Array.from({ length: urlHighlighterLimits.rules }, (_, index) => {
+        const prefix = index === 0 ? mixedPrefix : "";
+        return { pattern: prefix + "時".repeat(urlHighlighterLimits.patternLength - prefix.length), color: "#aabbcc" };
+    });
+    const urlPatternText = readClassicUrlPatterns(urlPatterns).serialized;
+    assert.equal(Buffer.byteLength(JSON.stringify(urlPatternText)), urlHighlighterLimits.companionBytes);
+    urlPatterns[0].pattern = urlPatterns[0].pattern.replace("時", '"');
+    assert.equal(readClassicUrlPatterns(urlPatterns), undefined);
     const longestText = {
         ToneIndicators: "時".repeat(16),
         WriteUpperCase: Array(5).fill("a".repeat(24)).join(", "),
@@ -279,6 +289,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         AnonymiseFileNames: "時".repeat(64),
         AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),
         MessageFetchTimer: "#ffffff",
+        UrlHighlighter: urlPatternText,
         QuietHours: "23:59"
     };
     for (const field of portableSettingFields) {

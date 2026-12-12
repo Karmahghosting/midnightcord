@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import { startSunbirdCloudLoopback } from "../cloud-loopback.mjs";
 import { maxPortableSettingsBytes } from "../portable-settings.mjs";
+import preferencesModule from "../preferences.ts";
 
 function request(port, { method = "GET", path = "/v1/settings", headers, body, chunks } = {}) {
     return new Promise((resolve, reject) => {
@@ -199,6 +200,32 @@ test("write mode advertises its revision and rejects unsafe local patches before
     assert.equal(conflict.status, 412);
     assert.deepEqual(conflict.body, { error: "version_conflict" });
     assert.deepEqual(writes, Array(2).fill({ preferences: patch, expected: revision(5), aborted: false }));
+});
+
+test("the companion validates URL patterns as canonical text on the wire and writes a Classic array", async t => {
+    const { mergeSunbirdPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
+    const first = [{ pattern: " First.Example.invalid ", color: "#EB7396" }];
+    const second = [{ pattern: "second.example.invalid", color: "#2266ab" }];
+    const backup = { plugins: { UrlHighlighter: { enabled: true, patterns: first } } };
+    let version = 5;
+    const session = await startSunbirdCloudLoopback(() => ({
+        revision: revision(version), plugins: readSunbirdPreferencesFromObject(backup)
+    }), { port: 0, async savePreferences(patch) {
+        const checked = readSunbirdPreferencesFromObject({ plugins: patch });
+        if (mergeSunbirdPreferences(backup.plugins, checked)) version++;
+        return { revision: revision(version) };
+    } });
+    t.after(session.close);
+    const headers = writeHeaders(session.code);
+    const initial = await request(session.port, { headers });
+    assert.deepEqual(initial.body.plugins.UrlHighlighter, { enabled: true, patterns: '[{"pattern":"first.example.invalid","color":"#eb7396"}]' });
+    const put = patterns => request(session.port, { method: "PUT", headers,
+        body: JSON.stringify({ schema: 1, plugins: { UrlHighlighter: { patterns } } }) });
+    assert.equal((await put(second)).status, 400);
+    assert.equal((await put("[]\u0000")).status, 400);
+    assert.equal((await put(JSON.stringify(second))).status, 200);
+    assert.deepEqual(backup.plugins.UrlHighlighter.patterns, second);
+    assert.equal(version, 6);
 });
 
 test("a serialized write discards the prior GET flight without overwriting the fresh cache", async t => {

@@ -9,6 +9,7 @@ import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField
 import { messageLoggerExclusionFields, parseMessageLoggerExclusions } from "./message-logger-exclusions.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
+import { readClassicUrlPatternSetting, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 
 export type SunbirdPreferenceValue = boolean | number | string;
 export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
@@ -23,6 +24,10 @@ export function includesSunbirdPreferences(preferences: SunbirdPreferences, patc
         return Object.entries(fields).every(([key, value]) => {
             if (!Object.hasOwn(remote, key)) return false;
             const current = remote[key];
+            if (plugin === urlPatternField.plugin && key === urlPatternField.option) {
+                const patterns = readNativeUrlPatterns(value);
+                return patterns !== undefined && readNativeUrlPatterns(current)?.serialized === patterns.serialized;
+            }
             if (!isObject(value)) return current === value;
             return isObject(current) && Object.entries(value).every(([option, setting]) =>
                 Object.hasOwn(current, option) && current[option] === setting);
@@ -132,16 +137,25 @@ export function mergeSunbirdDirectPreferences(plugins: JsonObject, preferences: 
 }
 
 export function mergeSunbirdPreferences(plugins: JsonObject, preferences: SunbirdPreferences) {
+    const patterns = readNativeUrlPatterns(readPortableSetting(preferences[urlPatternField.plugin], urlPatternField));
+    const previousPatterns = patterns && readClassicUrlPatternSetting({ plugins });
+    if (previousPatterns && !previousPatterns.incoming) throw new Error("Liste UrlHighlighter Cloud incompatible.");
     let changed = 0;
     for (const field of portableSettingFields) {
         const { plugin } = field;
-        if (!Object.hasOwn(preferences, plugin)) continue;
+        if (field.key === urlPatternField.key || !Object.hasOwn(preferences, plugin)) continue;
         const value = readPortableSetting(preferences[plugin], field);
         if (!isPortableSettingValue(field, value)) continue;
         const current = Object.hasOwn(plugins, plugin) ? plugins[plugin] : undefined;
         if (readPortableSetting(current, field) === value) continue;
         const settings = isObject(current) ? current : (plugins[plugin] = {});
         writePortableSetting(settings, field, value);
+        changed++;
+    }
+    if (patterns && previousPatterns?.incoming?.serialized !== patterns.serialized) {
+        const plugin = plugins[urlPatternField.plugin];
+        const settings = isObject(plugin) ? plugin : (plugins[urlPatternField.plugin] = {});
+        settings[urlPatternField.option] = patterns.rows;
         changed++;
     }
     return changed;

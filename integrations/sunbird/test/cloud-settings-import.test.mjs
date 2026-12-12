@@ -14,7 +14,7 @@ const privateFixture = "fixture-sensitive-content";
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
     failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile,
-    chooseLocalFiles, offerFileDownload, installLocalCssForForeground
+    chooseLocalFiles, offerFileDownload, installLocalCssForForeground, urlPatterns
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -47,6 +47,10 @@ function fixture({
     if (writableWasmVolume) {
         values.sunbirdNotificationVolume = 45;
         titles.sunbirdNotificationVolume = "Volume des notifications";
+    }
+    if (urlPatterns !== undefined) {
+        values.urlHighlighterPatterns = urlPatterns;
+        titles.urlHighlighterPatterns = "Motifs de liens";
     }
     for (const [key, title] of Object.entries(titles)) {
         definitions[key] = { title, onChange: value => callbacks.push({ key, value, values: { ...values } }) };
@@ -111,6 +115,29 @@ function fixture({
         saveButton: module.buttons.find(button => button.label === "Enregistrer une sauvegarde JSON")
     };
 }
+
+test("local URL pattern restore previews only counts and exports a Classic array", async () => {
+    const f = fixture({ foregroundAccount: account, urlPatterns: '[{"pattern":"ancien.invalid","color":"#332211"}]' });
+    const patterns = [{ pattern: "Nouvelle-Adresse.invalid/private-sample", color: "#EB7396" }, { pattern: "", color: "#663399" }];
+    const run = value => f.run(JSON.stringify({ settings: { plugins: { UrlHighlighter: { patterns: value } } } }));
+    const pending = run(patterns);
+    assert.match(f.sheets[0].text, /UrlHighlighter · 1 → 2 motif\(s\)/u);
+    assert.doesNotMatch(f.sheets[0].text, /ancien\.invalid|nouvelle-adresse|private-sample|EB7396/i);
+    f.sheets[0].resolve(0);
+    await pending;
+    const expected = [{ pattern: "nouvelle-adresse.invalid/private-sample", color: "#eb7396" }, patterns[1]];
+    assert.deepEqual(JSON.parse(f.values.urlHighlighterPatterns), expected);
+    assert.equal(f.callbacks.at(-1).key, "urlHighlighterPatterns");
+    f.exportSettings();
+    assert.deepEqual(f.copied.at(-1).plugins.UrlHighlighter, { patterns: expected });
+
+    await run(patterns);
+    assert.equal(f.sheets.length, 1, "canonically equivalent settings require no confirmation");
+    await run(JSON.stringify(patterns));
+    assert.equal(f.sheets.length, 1, "Classic files must use a pattern array rather than the companion's wire string");
+    assert.match(f.replies.at(-1), /Motifs de liens UrlHighlighter · liste invalide/u);
+    assert.doesNotMatch(f.replies.at(-1), /nouvelle-adresse|private-sample/i);
+});
 
 test("the local attachment command requires an account and restores only present writable settings after confirmation", async () => {
     const f = fixture({ writableSwitches: ["unitConverterEnabled"] });

@@ -7,7 +7,7 @@ import test from "node:test";
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { checksumSunbirdBytes, createSunbirdCloudCrypto, decodeSunbirdBase64Url, encodeSunbirdBase64Url } from "../cloud-crypto.mts";
 import { createSunbirdCloudJsonClient } from "../cloud-json-client.mts";
-import { createSunbirdCloudJsonSettings, readSunbirdCloudJsonQuickCss, readSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, writeSunbirdCloudJsonQuickCss } from "../cloud-json-restore.mts";
+import { createSunbirdCloudJsonSettings, readSunbirdCloudJsonQuickCss, readSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, writeSunbirdCloudJsonQuickCss, writeSunbirdCloudJsonSettings } from "../cloud-json-restore.mts";
 
 const { createCloudKey, decryptCloudPayload, encryptCloudPayload } = cloudCrypto;
 
@@ -55,18 +55,56 @@ test("the Cloud snapshot carries unique installed-theme IDs without links or fil
     });
 });
 
+test("direct Cloud URL pattern reads and writes compare canonically and preserve Classic arrays and unrelated options", async t => {
+    const key = createCloudKey();
+    const initial = [{ pattern: " First.Example.invalid/* ", color: "#EB7396" }];
+    const final = [{ pattern: "second.example.invalid", color: "#0055cc" }];
+    const original = { settings: { plugins: { UrlHighlighter: { enabled: true, highlightEmbeds: true, patterns: initial } } } };
+    const { client, entry, session } = await fixture("settings", JSON.stringify(original), key);
+    t.after(session.close);
+    assert.deepEqual((await readSunbirdCloudSettingsSnapshot(client, session, entry)).preferences, {
+        UrlHighlighter: { enabled: true, patterns: JSON.stringify([{ pattern: "first.example.invalid/*", color: "#eb7396" }]) }
+    });
+
+    let updated;
+    const cloud = { ...client, async putSettings(body) {
+        assert.equal(body.ifMatch, entry.etag);
+        assert.equal(updated, undefined);
+        updated = JSON.parse(await decryptCloudPayload(key, decodeSunbirdBase64Url(body.data)));
+        return { etag: "new" };
+    } };
+    assert.equal(await writeSunbirdCloudJsonSettings(cloud, session, entry, { UrlHighlighter: { patterns: JSON.stringify(initial, null, 2) } },
+        () => randomBytes(12), () => true), entry.etag);
+    assert.equal(updated, undefined);
+    assert.equal(await writeSunbirdCloudJsonSettings(cloud, session, entry, { UrlHighlighter: { boldUrls: true, patterns: JSON.stringify(final) } },
+        () => randomBytes(12), () => true), "new");
+    assert.deepEqual(updated, { settings: { plugins: { UrlHighlighter: { enabled: true, highlightEmbeds: true, boldUrls: true, patterns: final } } } });
+});
+
+test("direct Cloud marks a URL list that is not a Classic array as unsupported", async t => {
+    const { client, entry, session } = await fixture("settings", JSON.stringify({
+        settings: { plugins: { UrlHighlighter: { enabled: true, patterns: '[{"pattern":"example.invalid","color":"#332211"}]' } } }
+    }));
+    t.after(session.close);
+    assert.deepEqual(await readSunbirdCloudSettingsSnapshot(client, session, entry), {
+        preferences: { UrlHighlighter: { enabled: true } }, enabledThemes: undefined, unsupportedSettings: ["urlHighlighterPatterns"]
+    });
+});
+
 test("native settings writer creates only the confirmed Classic fields in a validated first revision", async t => {
     const key = createCloudKey();
     const session = createSunbirdCloudCrypto(key);
     t.after(session.close);
     const regexRules = [{ find: "/^mot$/i", replace: "texte", onlyIfIncludes: "", scope: "myMessages" }];
     const tag = { name: "salut", message: "Bonjour {{nom}} !" };
+    const patterns = [{ pattern: "example.invalid", color: "#eb7396" }];
     const chosen = {
         UnitConverter: { myUnits: "metric" },
         CustomTimestamps: { formats: { sameDayFormat: "dddd HH:mm" } },
         Unindent: { enabled: false },
         TextReplace: { regexRules: JSON.stringify(regexRules) },
-        CustomCommands: { tagsList: JSON.stringify([{ name: tag.name, body: tag.message }]) }
+        CustomCommands: { tagsList: JSON.stringify([{ name: tag.name, body: tag.message }]) },
+        UrlHighlighter: { patterns: JSON.stringify(patterns) }
     };
     const nonce = randomBytes(12);
     let creation, ciphertext;
@@ -86,7 +124,7 @@ test("native settings writer creates only the confirmed Classic fields in a vali
         const checksum = checksumSunbirdBytes(bytes);
         assert.equal(init.headers["X-Midnightcord-Checksum"], checksum);
         assert.deepEqual(JSON.parse(await decryptCloudPayload(key, bytes)), {
-            settings: { plugins: { ...chosen, TextReplace: { regexRules }, CustomCommands: { tagsList: { salut: tag } } } }
+            settings: { plugins: { ...chosen, TextReplace: { regexRules }, CustomCommands: { tagsList: { salut: tag } }, UrlHighlighter: { patterns } } }
         });
         creation = { key: "settings", version: 1, checksum, size: bytes.length,
             etag: `"1-${checksum}"`, updatedAt: "2026-12-11T12:00:00.000Z" };

@@ -86,7 +86,7 @@ import { registerZipPreview } from "./zip-preview.mts";
 
 // Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
 const programmaticallyWritableText = new Set([
-    "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules"
+    "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules", "urlHighlighterPatterns"
 ]);
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 

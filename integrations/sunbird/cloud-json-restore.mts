@@ -13,6 +13,7 @@ import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
 import { readClassicTagSettings, tagField } from "./custom-command-tags.mts";
 import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
+import { readClassicUrlPatternSetting, urlPatternField } from "./url-highlighter-settings.mjs";
 
 // The sources are bundled as ESM for Sunbird and loaded as CommonJS by the Node CLI.
 const migrationCommonJs: Pick<typeof migrationEngine, "MAX_THEMES" | "parseBackupObject" | "safeThemeName"> | undefined =
@@ -82,6 +83,11 @@ function settingsSnapshot(backup: unknown) {
     const unsupportedSettings: string[] = readTextReplaceFileSettings(backup).filter(rule => !rule.incoming).map(rule => rule.setting);
     const tags = readClassicTagSettings(backup);
     if (tags && !tags.incoming) unsupportedSettings.push(tagField.key);
+    const patterns = readClassicUrlPatternSetting(backup);
+    if (patterns && !patterns.incoming) {
+        delete preferences.UrlHighlighter?.patterns;
+        unsupportedSettings.push(urlPatternField.key);
+    }
     const baseThemeDisabled = Object.hasOwn(settings, "enabledThemes") && Array.isArray(settings.enabledThemes)
         && settings.enabledThemes.length === 0 && ["themeLinks", "enabledThemeLinks"].every(key => {
             const links = settings[key];

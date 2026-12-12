@@ -109,7 +109,7 @@ test("scopes the accessory to the current account and active message and ignores
     assert.deepEqual(f.render(value, {}, { channel_id: otherChannel }), []);
     assert.deepEqual(f.render(value, {}, { guild_id: otherGuild }), []);
     assert.deepEqual(f.render(value, {}, { flags: 1 << 6 }), []);
-    assert.deepEqual(f.render(value, {}, { flags: 1 << 2 }), []);
+    assert.equal(f.render(value, {}, { flags: 1 << 2 }).length, 1, "suppressing an embed leaves the body link visible");
     assert.deepEqual(f.render(value, {}, { type: 1 }), []);
     f.switchTo(otherAccount);
     assert.deepEqual(f.render(value, { currentUserId: account }), []);

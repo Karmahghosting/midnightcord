@@ -7,6 +7,7 @@ import { isGhostedAge } from "./ghosted-options.mjs";
 import { isMessageLoggerCacheLimit, isMessageLoggerPageSize } from "./message-logger-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
+import { readClassicUrlPatterns, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 export const maxPortableSettingsBytes = 32 * 1024;
@@ -100,6 +101,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MoreUserTags: "moreUserTagsEnabled",
     FontLoader: "fontLoaderEnabled",
     TextReplace: "textReplaceEnabled",
+    UrlHighlighter: "urlHighlighterEnabled",
     ThemeLibrary: "themeLibraryEnabled",
     Signature: "signatureEnabled",
     SongLink: "songLinkEnabled",
@@ -247,6 +249,8 @@ export const portableSettingFields = [
     { plugin: "UnitConverter", option: "enabled", key: "unitConverterEnabled" },
     { plugin: "UnitConverter", option: "myUnits", key: "unitConverterUnits", choices: portableChoices.UnitConverter.myUnits },
     ...Object.entries(booleanSettingKeys).map(([plugin, key]) => ({ plugin, option: "enabled", key })),
+    { plugin: "UrlHighlighter", option: "boldUrls", key: "urlHighlighterBold" },
+    urlPatternField,
     { plugin: "OpenInApp", option: "spotify", key: "openInAppSpotify" },
     { plugin: "OpenInApp", option: "steam", key: "openInAppSteam" },
     { plugin: "OpenInApp", option: "telegram", key: "openInAppTelegram" },
@@ -473,8 +477,9 @@ export function readPortableSetting(settings, field) {
     if (field.group && !Object.hasOwn(settings, field.group)) return;
     const source = field.group ? settings[field.group] : settings;
     if (!isRecord(source)) return;
-    if (Object.hasOwn(source, field.option)) return source[field.option];
-    if (field.legacyOption && Object.hasOwn(source, field.legacyOption)) return source[field.legacyOption];
+    const raw = Object.hasOwn(source, field.option) ? source[field.option]
+        : field.legacyOption && Object.hasOwn(source, field.legacyOption) ? source[field.legacyOption] : undefined;
+    return field.key === urlPatternField.key ? (readNativeUrlPatterns(raw) ?? readClassicUrlPatterns(raw))?.serialized : raw;
 }
 
 /** @param {Record<string, unknown>} settings @param {PortableSettingField} field @param {boolean | number | string} value */

@@ -24,6 +24,7 @@ import { isPortableSettingValue, portableSettingFields, readPortableSetting, wri
 import * as preferencesModule from "./preferences.ts";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
+import { readClassicUrlPatternSetting, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
 import { clockMinutes, clockText, sharedSettingTitles } from "./wasm-settings-providers.mjs";
 import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
@@ -110,6 +111,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
 function backupValue(field: SettingField, native: unknown): Value | undefined {
     if ("textRules" in field) return readNativeTextReplaceRules(native, field.textRules)?.serialized;
     if ("tagList" in field) return readNativeTagSettings(native)?.serialized;
+    if (field.key === urlPatternField.key) return readNativeUrlPatterns(native)?.serialized;
     if (field.nativeBoolean) {
         if (native === field.nativeBoolean.on) return true;
         if (native === field.nativeBoolean.off) return false;
@@ -154,6 +156,7 @@ export function registerCloudSettingsImport(
         const plugins: Preferences = {};
         for (const field of portableSettingFields) {
             const { plugin, key } = field;
+            if (key === urlPatternField.key) continue;
             const value = backupValue(field, readLocalSetting(key));
             if (value !== undefined) writePortableSetting(plugins[plugin] ??= {}, field, value);
         }
@@ -163,11 +166,13 @@ export function registerCloudSettingsImport(
             if (rules) textReplace[option] = rules.rows;
         }
         const models = readNativeTagSettings(readLocalSetting(tagField.key, accountId ?? undefined));
+        const patterns = readNativeUrlPatterns(readLocalSetting(urlPatternField.key));
         return {
             plugins: {
                 ...plugins,
                 ...(Object.keys(textReplace).length && { TextReplace: textReplace }),
-                ...(models && { CustomCommands: { ...plugins.CustomCommands, tagsList: classicTagList(models.tags) } })
+                ...(models && { CustomCommands: { ...plugins.CustomCommands, tagsList: classicTagList(models.tags) } }),
+                ...(patterns && { UrlHighlighter: { ...plugins.UrlHighlighter, patterns: patterns.rows } })
             }
         };
     }
@@ -190,6 +195,21 @@ export function registerCloudSettingsImport(
             }
             const definition = definitions[key];
             const previous = settings[key];
+            if (key === urlPatternField.key) {
+                const incoming = readNativeUrlPatterns(value);
+                if (!incoming) continue;
+                const existing = readNativeUrlPatterns(previous);
+                if (existing?.serialized === incoming.serialized) continue;
+                if (!definition || typeof previous !== "string" || !Object.getOwnPropertyDescriptor(settings, key)?.set) {
+                    unavailable.push(urlPatternField.label);
+                    continue;
+                }
+                changes.push({
+                    key, value: incoming.serialized, previous, comparable: existing?.serialized, definition,
+                    preview: `${urlPatternField.label} · ${existing ? existing.rows.length : "Liste locale invalide"} → ${incoming.rows.length} motif(s)`
+                });
+                continue;
+            }
             if (value === previous) continue;
             if (!definition || previous === undefined || !Object.getOwnPropertyDescriptor(settings, key)?.set) {
                 unavailable.push(definition?.title ?? plugin);
@@ -306,7 +326,7 @@ export function registerCloudSettingsImport(
         } else if (!property?.set) return;
         const local = outgoingOnly ? readLocalSetting(key) : settings[key];
         const stored = backupValue(field, local);
-        if (local !== undefined && stored !== undefined) return { local: "textRules" in field ? stored : local, stored };
+        if (local !== undefined && stored !== undefined) return { local: "textRules" in field || key === urlPatternField.key ? stored : local, stored };
     }
 
     function capture(uploadOnly: boolean, fields: readonly SettingField[], accountId?: string) {
@@ -338,6 +358,7 @@ export function registerCloudSettingsImport(
                 preview: selected.map(({ field, definition, local }) => {
                     const value = "textRules" in field ? (readNativeTextReplaceRules(local, field.textRules)?.rows.length ?? 0) + " règle(s)"
                         : field === tagField ? (readNativeTagSettings(local)?.tags.length ?? 0) + " modèle(s)"
+                        : field.key === urlPatternField.key ? (readNativeUrlPatterns(local)?.rows.length ?? 0) + " motif(s)"
                         : "nativeClockMinutes" in field && field.nativeClockMinutes ? clockText(local) : choice(local, definition);
                     return field.plugin + " · " + definition.title + " · " + value;
                 }).join("\n"),
@@ -347,7 +368,7 @@ export function registerCloudSettingsImport(
 
         return {
             modified: prepare(available.filter(({ field, definition, local, value }) => definition.default !== undefined
-                && ("textRules" in field ? value !== backupValue(field, definition.default) : local !== definition.default))),
+                && ("textRules" in field || field.key === urlPatternField.key ? value !== backupValue(field, definition.default) : local !== definition.default))),
             all: prepare(available)
         };
     }
@@ -667,8 +688,11 @@ export function registerCloudSettingsImport(
         const wasmPlans = !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
+        const suppliedPatterns = readClassicUrlPatternSetting(exportData);
+        if (suppliedPatterns && !suppliedPatterns.incoming) delete preferences.UrlHighlighter?.patterns;
         const proposed = plan(preferences, wasmPlans, readTextReplaceFileSettings(exportData), accountId ?? undefined);
         if (suppliedTags && !suppliedTags.incoming) proposed.unavailable.push(tagField.label + " · liste invalide ou trop volumineuse");
+        if (suppliedPatterns && !suppliedPatterns.incoming) proposed.unavailable.push(urlPatternField.label + " · liste invalide ou trop volumineuse");
         const { changes, unavailable } = proposed;
         let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
         let cssNotice = "";

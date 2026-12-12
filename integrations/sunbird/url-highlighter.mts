@@ -7,6 +7,7 @@
 import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { transformOutsideCode } from "./outgoing-text.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
+import { readClassicUrlPatterns, readNativeUrlPatterns } from "./url-highlighter-settings.mjs";
 
 type Setting = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Preview = { text: string; color: number; markup?: true; };
@@ -36,36 +37,24 @@ interface Host {
 }
 
 const title = "Mettre en évidence les liens correspondants";
-const maxRules = 24;
-const maxPatternLength = 128;
-const maxSettingsLength = 6_144;
 const maxMessageLength = 4_000;
 const maxCandidates = 12;
 const maxLinkLength = 1_024;
 const maxPreviews = 3;
-const rgbHex = /^#[\da-f]{6}(?![\s\S])/i;
 const forbiddenCharacters = /[\p{Cc}\p{Cf}\p{Surrogate}]/u;
 const linkTokens = /\\[^\r\n]|\|\||https?:\/\/[^\s<>`"'|\\]+/gi;
 const authority = /^https?:\/\/([a-z\d-]+(?:\.[a-z\d-]+)+)(?::(\d{1,5}))?(?=[/?#]|$)/i;
 const hiddenDestination = /\]\(\s*$/u;
 
 function parsePatterns(raw: unknown) {
-    if (typeof raw !== "string" || raw.length > maxSettingsLength) return [];
-    try {
-        const values: unknown = JSON.parse(raw);
-        if (!Array.isArray(values) || values.length > maxRules) return [];
-        return (values as unknown[]).flatMap(value => {
-            if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-            const { pattern, color } = value as { pattern?: unknown; color?: unknown; };
-            if (typeof pattern !== "string" || pattern.length > maxPatternLength || forbiddenCharacters.test(pattern)
-                || !pattern.trim() || typeof color !== "string" || !rgbHex.test(color)) return [];
-            // Stars are gaps between fixed-width segments. Never run a user-controlled regex.
-            const segments = pattern.trim().toLowerCase().split("*").filter(Boolean).map(segment => segment.includes("?")
-                ? new RegExp(segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\?/g, "."), "u")
-                : segment);
-            return [{ segments, color: 0xff000000 + Number.parseInt(color.slice(1), 16) }];
-        });
-    } catch { return []; }
+    return (readNativeUrlPatterns(raw)?.rows ?? []).flatMap(({ pattern, color }) => {
+        if (!pattern) return [];
+        // Stars are gaps between fixed-width segments. Never run a user-controlled regex.
+        const segments = pattern.split("*").filter(Boolean).map(segment => segment.includes("?")
+            ? new RegExp(segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\?/g, "."), "u")
+            : segment);
+        return [{ segments, color: 0xff000000 + Number.parseInt(color.slice(1), 16) }];
+    });
 }
 
 function matches(url: string, { segments }: Rule) {
@@ -147,15 +136,6 @@ function visibleMatches(source: string, rules: readonly Rule[], bold: boolean) {
     return previews;
 }
 
-function initialPatterns(value: unknown) {
-    if (typeof value === "string") return value.length <= maxSettingsLength ? value : "[]";
-    if (!Array.isArray(value) || value.length > maxRules) return "[]";
-    try {
-        const raw = JSON.stringify(value);
-        return raw.length <= maxSettingsLength ? raw : "[]";
-    } catch { return "[]"; }
-}
-
 export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean; boldUrls?: boolean; patterns?: unknown; } = {}) {
     const { ui } = host;
     if (typeof ui.addMessageAccessory !== "function" || typeof ui.currentPlace !== "function"
@@ -175,7 +155,7 @@ export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean
         urlHighlighterPatterns: {
             type: "text", title: "Motifs de liens et couleurs", multiline: true,
             description: 'Jusqu’à 24 motifs, avec * ou ?. Exemple [{"pattern":"*.example.com","color":"#eb7396"}].',
-            default: initialPatterns(defaults.patterns), onChange: refresh
+            default: (readNativeUrlPatterns(defaults.patterns) ?? readClassicUrlPatterns(defaults.patterns))?.serialized ?? "[]", onChange: refresh
         }
     });
 
@@ -194,7 +174,7 @@ export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean
             || !message.content || message.content.length > maxMessageLength || !/https?:\/\//i.test(message.content)) return;
         const { flags } = message;
         if (flags != null && (typeof flags !== "number" || !Number.isInteger(flags) || flags < 0 || flags > 0xffffffff
-            || (flags & (nonVisibleLogMessageFlags | (1 << 2))))) return;
+            || (flags & nonVisibleLogMessageFlags))) return;
         if (content !== message.content) {
             content = message.content;
             previews = visibleMatches(content, rules, settings.urlHighlighterBold === true);
