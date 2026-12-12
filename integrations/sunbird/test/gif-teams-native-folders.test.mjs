@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
-import { maxSunbirdGifFolderExportBytes, readSunbirdGifFolderExport } from "../gif-folder-import.mts";
+import { maxSunbirdGifFolderExportBytes, maxSunbirdGifFolderRestoreBytes, readSunbirdGifFolderExport } from "../gif-folder-import.mts";
 import { registerSunbirdGifFolders, SunbirdGifFolderRemovedError } from "../gif-teams-native-folders.mts";
 
 const firstAccount = "1290070000000000001";
@@ -495,7 +495,7 @@ test("backs up all folders and restores the Classic archive atomically with fres
         [firstAccount]: { version: 1, nextId: 7, folders: [{ id: "f4", name: "Favoris", selected: [fingerprint(first)] }] },
         [secondAccount]: foreignFolders
     }, { nativeManager: "input", nativeClose: true, async chooseLocalFile(options) {
-        assert.deepEqual(options, { maxBytes: maxSunbirdGifFolderExportBytes });
+        assert.deepEqual(options, { maxBytes: maxSunbirdGifFolderRestoreBytes });
         return bytes;
     } });
     destination.setFavorites(firstAccount, [first]);
@@ -519,6 +519,83 @@ test("backs up all folders and restores the Classic archive atomically with fres
     assert.deepEqual(destination.registry(secondAccount), foreignFolders);
     assert.equal(destination.writes.length, 1);
     assert.throws(() => oldShare.select([first]), SunbirdGifFolderRemovedError);
+});
+
+function classicBackup(folders, accountId = firstAccount) {
+    return Buffer.from(JSON.stringify({ dataStore: [
+        ["midnightcord-gif-folders-v1:" + accountId, { version: 1, folders, bindings: [{ teamName: "Ancienne team", folderId: "classic-id", scope: "fixture" }] }],
+        ["midnightcord_cloud_key", "not part of folder migration"]
+    ] }));
+}
+
+test("adds native folders from a Classic DataStore export while preserving existing folders and absent favorite membership", async () => {
+    const visible = gif(1), missing = gif(2);
+    const old = { id: "f1", name: "Dossier", selected: [fingerprint(visible)] };
+    const archive = classicBackup([
+        { id: "classic-id", name: "Dossier", urls: [missing.url, visible.url, "https://cdn.discordapp.com/attachments/42/43/demo.gif?hm=fixture"] },
+        { id: "classic-empty", name: "gc:Vide", urls: [] }
+    ]);
+    const otherAccount = [{ name: "Compte étranger", selected: [fingerprint(visible)] }];
+    const tool = fixture({ [firstAccount]: { version: 1, nextId: 2, folders: [old] }, [secondAccount]: otherAccount }, {
+        nativeManager: "input", nativeClose: true,
+        async chooseLocalFile(options) {
+            assert.deepEqual(options, { maxBytes: maxSunbirdGifFolderRestoreBytes });
+            return archive;
+        }
+    });
+    tool.setFavorites(firstAccount, [visible]);
+    const existing = tool.controller.resumeAutomaticSharing(firstAccount, "f1");
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+    const review = await tool.takeDialog("confirmation", /^Importer mes dossiers GIF Classic$/u);
+    assert.match(review.sheet.text, /Dossier \(2\) · 2 GIF\ngc:Vide · 0 GIF/u);
+    assert.match(review.sheet.text, /1 GIF absent/u);
+    assert.match(review.sheet.text, /1 lien en double ou non partageable/u);
+    assert.doesNotMatch(review.sheet.text, /Ancienne team|fixture|not part of/u);
+    assert.ok(archive.every(byte => byte === 0));
+    assert.deepEqual(tool.writes, []);
+    tool.select(review, "Importer mes dossiers");
+    await setImmediate();
+    assert.deepEqual(tool.registry(firstAccount), { version: 1, nextId: 4, folders: [old,
+        { id: "f2", name: "Dossier (2)", selected: [fingerprint(missing), fingerprint(visible)] },
+        { id: "f3", name: "gc:Vide", selected: [] }
+    ] });
+    assert.deepEqual(tool.registry(secondAccount), otherAccount);
+    assert.equal(tool.writes.length, 1);
+    assert.deepEqual(existing.select([visible, missing]), [visible]);
+    const migrated = tool.controller.resumeAutomaticSharing(firstAccount, "f2");
+    assert.deepEqual(migrated.select([visible]), [visible]);
+    assert.deepEqual(migrated.select([visible, missing]), [visible, missing]);
+});
+
+test("Classic folder migration requires the same account and registry through confirmation", async t => {
+    for (const situation of ["foreign archive", "cancel", "local edit", "dismiss", "switch account", "favorites temporarily unavailable"]) await t.test(situation, async () => {
+        const member = gif(1);
+        const bytes = classicBackup([{ id: "classic-id", name: "Import", urls: [member.url] }], situation === "foreign archive" ? secondAccount : firstAccount);
+        const old = [{ name: "Ancien", selected: [] }];
+        const tool = fixture({ [firstAccount]: old }, { nativeManager: "input", nativeClose: true, async chooseLocalFile() { return bytes; } });
+        if (situation === "favorites temporarily unavailable") tool.setFavorites(firstAccount, { unavailable: true });
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+        if (situation === "foreign archive") {
+            await setImmediate();
+            assert.match(tool.toasts.at(-1), /du compte Discord actif/u);
+            assert.deepEqual(tool.dialogs, []);
+        } else {
+            const review = await tool.takeDialog("confirmation", /Importer mes dossiers GIF Classic/u);
+            if (situation === "local edit") tool.replaceFolders(firstAccount, [{ name: "Modification", selected: [] }]);
+            if (situation === "dismiss") tool.pages.at(-1).onClose();
+            if (situation === "switch account") tool.switchTo(secondAccount);
+            if (situation === "favorites temporarily unavailable") assert.match(review.sheet.text, /quand ils figureront dans vos favoris Discord/u);
+            tool.select(review, situation === "cancel" ? "Annuler" : "Importer mes dossiers");
+            await setImmediate();
+        }
+        assert.ok(bytes.every(byte => byte === 0));
+        assert.equal(tool.writes.length, situation === "favorites temporarily unavailable" ? 1 : 0);
+        if (situation === "favorites temporarily unavailable") assert.deepEqual(tool.folders(firstAccount)[1].selected, [fingerprint(member)]);
+        else assert.deepEqual(tool.folders(firstAccount), situation === "local edit" ? [{ name: "Modification", selected: [] }] : old);
+        assert.equal(tool.folders(secondAccount), undefined);
+    });
 });
 
 test("never restores the backup after cancellation, account ABA, dismissal or intervening edits", async t => {

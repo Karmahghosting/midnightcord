@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "../gif-folder-import.mts";
+import { maxSunbirdGifFolderRestoreBytes, readSunbirdGifFolderExport, readSunbirdGifFolderRestore, SunbirdGifFolderImportError } from "../gif-folder-import.mts";
 
 const encoder = new TextEncoder();
 const collection = (name, gifs) => ({
@@ -128,4 +128,45 @@ test("reads every collection for a backup, including empty folders and skipped l
     assert.deepEqual(empty, { name: "gc:Vide", gifs: [], skipped: 0, duplicates: 0 });
     assert.deepEqual(omitted, { name: "gc:Non partageable", gifs: [], skipped: 1, duplicates: 0 });
     assert.equal(valid.gifs[0].url, "https://c.tenor.com/known.gif");
+});
+
+const discordAccount = "1290070000000000001";
+const classicFolderKey = "midnightcord-gif-folders-v1:" + discordAccount;
+const encode = value => encoder.encode(JSON.stringify(value));
+
+test("reads only the active account's folder membership from an actual Classic export envelope", () => {
+    const stored = { version: 1, folders: [
+        { id: "f1", name: "GIF du soir", urls: ["https://TENOR.COM/view/exact#old", "https://tenor.com/view/exact", "https://cdn.discordapp.com/attachments/42/43/demo.gif?hm=fixture"] },
+        { id: "f2", name: "Vide", urls: [] }
+    ], bindings: [{ folderId: "f1", teamName: "Ancienne team", scope: "fixture" }] };
+    const dataStore = [
+        ["midnightcord_cloud_key", "unrelated fixture"],
+        ["midnightcord-gif-folders-v1:1290070000000000002", { version: 1, folders: [{ id: "wrong", name: "Compte étranger", urls: [] }], bindings: [] }],
+        [classicFolderKey, stored]
+    ];
+    const allowed = { dataStore, settings: { arbitrary: "s".repeat(1_100_000) }, quickCss: ".ignored {}" };
+    for (const archive of [allowed, { dataStore }]) {
+        assert.deepEqual(readSunbirdGifFolderRestore(encode(archive), discordAccount), { classic: true, folders: [
+            { name: "GIF du soir", gifs: [{ url: "https://tenor.com/view/exact", src: "", width: 0, height: 0, format: 1 }], skipped: 1, duplicates: 1 },
+            { name: "Vide", gifs: [], skipped: 0, duplicates: 0 }
+        ] });
+    }
+});
+
+test("rejects absent account data, ambiguous exports and invalid Classic folder membership", () => {
+    const valid = { version: 1, folders: [{ id: "folder-a", name: "GIF", urls: ["https://tenor.com/view/visible"] }], bindings: [] };
+    const pair = [classicFolderKey, valid];
+    assert.throws(() => readSunbirdGifFolderRestore(encode({ dataStore: [pair] }), "1290070000000000002"), failure("missing_account_folders"));
+    assert.throws(() => readSunbirdGifFolderRestore(new Uint8Array(maxSunbirdGifFolderRestoreBytes + 1), discordAccount), failure("invalid_restore"));
+    for (const bad of [
+        { collections: [], dataStore: [pair] },
+        { dataStore: [pair, pair] },
+        { dataStore: [[classicFolderKey, { ...valid, version: 2 }]] },
+        { dataStore: [[classicFolderKey, { ...valid, folders: [valid.folders[0], valid.folders[0]] }]] },
+        { dataStore: [[classicFolderKey, { ...valid, folders: [{ ...valid.folders[0], urls: [5] }] }]] },
+        { dataStore: [[classicFolderKey, { ...valid, folders: [{ ...valid.folders[0], urls: Array(1_001).fill("https://tenor.com/view/visible") }] }]] }
+    ]) assert.throws(() => readSunbirdGifFolderRestore(encode(bad), discordAccount), failure("invalid_restore"));
+    assert.deepEqual(readSunbirdGifFolderRestore(exportBytes(collection("Ordinaire", [])), discordAccount), {
+        classic: false, folders: [{ name: "Ordinaire", gifs: [], skipped: 0, duplicates: 0 }]
+    });
 });

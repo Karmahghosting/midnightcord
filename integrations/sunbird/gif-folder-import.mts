@@ -5,8 +5,10 @@
 
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { isCloudAccountId } from "./cloud-remembered.mjs";
 
 export const maxSunbirdGifFolderExportBytes = 1_048_576;
+export const maxSunbirdGifFolderRestoreBytes = 8 * maxSunbirdGifFolderExportBytes;
 export const maxSunbirdGifSelectionLength = 1_500_000;
 const maxFolders = 100;
 export const maxSunbirdGifShareItems = 1_000;
@@ -35,6 +37,8 @@ export interface SunbirdGifFolderSelection {
 
 const errors = {
     invalid_export: "Choisis un export JSON valide de GifCollections, de 1 Mio au maximum.",
+    invalid_restore: "Choisis un export JSON valide de GifCollections ou de Midnightcord Classic.",
+    missing_account_folders: "Cette sauvegarde Classic ne contient pas les dossiers GIF du compte Discord actif.",
     unknown_folder: "Ce dossier n’existe pas dans l’export.",
     folder_too_large: "Ce dossier dépasse la taille maximale d’un partage Teams GIF.",
     no_shareable_gifs: "Ce dossier ne contient aucun GIF partageable."
@@ -166,15 +170,16 @@ export function normalizeSunbirdGifRows(rows: readonly unknown[]) {
     return { gifs, skipped, duplicates };
 }
 
-export function readSunbirdGifFolderExport(file: unknown) {
+function readFolderExport(file: unknown, maxBytes: number, error: "invalid_export" | "invalid_restore") {
     const bytes = file instanceof Uint8Array ? file : record(file)?.data;
-    if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > maxSunbirdGifFolderExportBytes) {
-        throw new SunbirdGifFolderImportError("invalid_export");
+    if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > maxBytes) {
+        throw new SunbirdGifFolderImportError(error);
     }
+    try { return { data: JSON.parse(decodeSunbirdCloudText(bytes).replace(/^\uFEFF/, "")) as unknown, size: bytes.byteLength }; }
+    catch { throw new SunbirdGifFolderImportError(error); }
+}
 
-    let data: unknown;
-    try { data = JSON.parse(decodeSunbirdCloudText(bytes).replace(/^\uFEFF/, "")); }
-    catch { throw new SunbirdGifFolderImportError("invalid_export"); }
+function readGifCollections(data: unknown) {
     const collections = record(data)?.collections;
     if (!Array.isArray(collections) || collections.length > maxFolders) throw new SunbirdGifFolderImportError("invalid_export");
     const folderRecords = collections.map((item, index) => {
@@ -208,4 +213,41 @@ export function readSunbirdGifFolderExport(file: unknown) {
             return folders.map(({ index }) => readFolder(index));
         }
     };
+}
+
+export function readSunbirdGifFolderExport(file: unknown) {
+    return readGifCollections(readFolderExport(file, maxSunbirdGifFolderExportBytes, "invalid_export").data);
+}
+
+export function readSunbirdGifFolderRestore(file: unknown, accountId: string) {
+    if (!isCloudAccountId(accountId)) throw new SunbirdGifFolderImportError("missing_account_folders");
+    const { data, size } = readFolderExport(file, maxSunbirdGifFolderRestoreBytes, "invalid_restore");
+    const envelope = record(data);
+    if (!envelope || !Object.hasOwn(envelope, "dataStore")) {
+        if (size > maxSunbirdGifFolderExportBytes) throw new SunbirdGifFolderImportError("invalid_export");
+        return { classic: false, folders: readGifCollections(data).readFolders() };
+    }
+
+    const invalid = () => new SunbirdGifFolderImportError("invalid_restore");
+    if (Object.hasOwn(envelope, "collections") || !Array.isArray(envelope.dataStore)) throw invalid();
+    const key = "midnightcord-gif-folders-v1:" + accountId;
+    const matches = envelope.dataStore.filter(entry => Array.isArray(entry) && entry[0] === key);
+    if (!matches.length) throw new SunbirdGifFolderImportError("missing_account_folders");
+    if (matches.length !== 1 || matches[0].length !== 2) throw invalid();
+    const store = record(matches[0][1]);
+    if (!store || !Object.hasOwn(store, "version") || store.version !== 1 || !Object.hasOwn(store, "folders")
+        || !Array.isArray(store.folders) || store.folders.length > maxFolders) throw invalid();
+
+    const ids = new Set<string>();
+    const folders = store.folders.map((value): SunbirdGifFolderSelection => {
+        const row = record(value);
+        if (!row || !Object.hasOwn(row, "id") || !Object.hasOwn(row, "name") || !Object.hasOwn(row, "urls")) throw invalid();
+        const { id, urls } = row;
+        const name = readFolderName(row.name);
+        if (typeof id !== "string" || !/^[\w-]{1,128}(?![\s\S])/.test(id) || ids.has(id) || !name
+            || !Array.isArray(urls) || urls.length > maxSunbirdGifShareItems || !urls.every(url => typeof url === "string")) throw invalid();
+        ids.add(id);
+        return { name, ...normalizeSunbirdGifRows(urls.map(url => ({ url }))) };
+    });
+    return { classic: true, folders };
 }

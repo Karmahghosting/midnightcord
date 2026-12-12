@@ -9,8 +9,8 @@ import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
     classicGifCollectionPrefix, classicGifItemPrefix,
-    maxSunbirdGifFolderExportBytes, maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
-    readSunbirdGifFolderExport, sunbirdGifPreview, SunbirdGifFolderImportError, type SunbirdGifFolderSelection,
+    maxSunbirdGifFolderExportBytes, maxSunbirdGifFolderRestoreBytes, maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
+    readSunbirdGifFolderExport, readSunbirdGifFolderRestore, sunbirdGifPreview, SunbirdGifFolderImportError, type SunbirdGifFolderSelection,
     type SunbirdGifPreview
 } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-client.mjs";
@@ -431,30 +431,80 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         }
     }
 
+    async function restoreClassicFolders(accountId: string, valid: IsCurrent, baseline: FolderRegistry, incoming: SunbirdGifFolderSelection[]) {
+        if (!incoming.length) return "Cette sauvegarde Classic ne contient aucun dossier GIF à importer.";
+        if (baseline.folders.length + incoming.length > maxFolders) return "Vous pouvez conserver jusqu’à 32 dossiers GIF sur ce compte.";
+        if (!Number.isSafeInteger(baseline.nextId + incoming.length)) return "Impossible de recréer les identifiants des dossiers GIF.";
+
+        const selectedCount = incoming.reduce((total, item) => total + item.gifs.length, 0);
+        if (baseline.folders.reduce((total, item) => total + item.selected.length, selectedCount) > maxStoredSelections) {
+            return "Ce fichier dépasse la limite de sélections enregistrées.";
+        }
+        const skipped = incoming.reduce((total, item) => total + item.skipped + item.duplicates, 0);
+        const oldRegistry = JSON.stringify(baseline);
+        const folders = [...baseline.folders];
+        let nextId = baseline.nextId;
+        for (const folder of incoming) {
+            const name = folderName(folder.name);
+            if (!name) return invalidFolderName;
+            folders.push({ id: "f" + nextId++, name: newPublishedFolderName(folders, name), selected: folder.gifs.map(favoriteFingerprint) });
+        }
+
+        let absent: number | undefined = 0;
+        if (selectedCount) {
+            try {
+                const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                if (!snapshot || !valid()) return;
+                const visible = new Set(snapshot.gifs.map(favoriteFingerprint));
+                absent = folders.slice(baseline.folders.length).reduce((total, folder) => total + folder.selected.filter(id => !visible.has(id)).length, 0);
+            } catch (error) {
+                if (!(error instanceof SunbirdNativeGifError)) throw error;
+                absent = undefined;
+            }
+        }
+        const changed = "Vos dossiers ont changé. Relancez l’import pour vérifier la sauvegarde.";
+        if (!valid()) return;
+        if (JSON.stringify(load(accountId)) !== oldRegistry) return changed;
+        const choice = await showSheet({
+            title: "Importer mes dossiers GIF Classic",
+            text: [
+                "Ajouter les dossiers suivants depuis la sauvegarde de ce compte Discord ?",
+                ...folders.slice(baseline.folders.length).map(folder => `${folder.name} · ${folder.selected.length} GIF`),
+                ...(absent === 1 ? ["1 GIF absent reste dans son dossier. Il sera visible quand il figurera dans vos favoris Discord."] : []),
+                ...(absent && absent > 1 ? [`${absent} GIF absents restent dans les dossiers. Ils seront visibles quand ils figureront dans vos favoris Discord.`] : []),
+                ...(absent === undefined ? ["Les GIF seront visibles dans les dossiers quand ils figureront dans vos favoris Discord."] : []),
+                ...(skipped === 1 ? ["1 lien en double ou non partageable sera ignoré."] : []),
+                ...(skipped > 1 ? [`${skipped} liens en double ou non partageables seront ignorés.`] : []),
+                "Les autorisations de partage sont propres à chaque appareil."
+            ].join("\n"),
+            options: ["Importer mes dossiers", "Annuler"]
+        });
+        if (choice !== 0 || !valid() || (await reader.me())?.id !== accountId || !valid()) return;
+        if (JSON.stringify(load(accountId)) !== oldRegistry) return changed;
+        save(accountId, { version: 1, nextId, folders });
+        return `Dossiers GIF Classic importés · ${incoming.length} dossier${incoming.length === 1 ? "" : "s"}, ${selectedCount} GIF.`;
+    }
+
     async function restoreFolders(accountId: string, valid: IsCurrent) {
         if (!chooseLocalFile || !valid()) return;
         const baseline = load(accountId);
         const original = JSON.stringify(baseline);
         let bytes: Uint8Array | null;
-        try { bytes = await chooseLocalFile({ maxBytes: maxSunbirdGifFolderExportBytes }); }
-        catch { return "Impossible d’ouvrir l’export GifCollections."; }
+        try { bytes = await chooseLocalFile({ maxBytes: maxSunbirdGifFolderRestoreBytes }); }
+        catch { return "Impossible d’ouvrir la sauvegarde de dossiers GIF."; }
         if (!bytes) return;
         let exported;
         try {
             if (!valid()) return;
-            exported = readSunbirdGifFolderExport(bytes);
+            exported = readSunbirdGifFolderRestore(bytes, accountId);
         } catch (error) {
             if (error instanceof SunbirdGifFolderImportError) return error.message;
             throw error;
         } finally { bytes.fill(0); }
-        if (exported.folders.length > maxFolders) return "Ce fichier dépasse la limite de 32 dossiers GIF.";
-        if (!Number.isSafeInteger(baseline.nextId + exported.folders.length)) return "Impossible de recréer les identifiants des dossiers GIF.";
-        let incoming: SunbirdGifFolderSelection[];
-        try { incoming = exported.readFolders(); }
-        catch (error) {
-            if (error instanceof SunbirdGifFolderImportError) return error.message;
-            throw error;
-        }
+        const incoming = exported.folders;
+        if (exported.classic) return restoreClassicFolders(accountId, valid, baseline, incoming);
+        if (incoming.length > maxFolders) return "Ce fichier dépasse la limite de 32 dossiers GIF.";
+        if (!Number.isSafeInteger(baseline.nextId + incoming.length)) return "Impossible de recréer les identifiants des dossiers GIF.";
         const names: string[] = [];
         const used = new Set<string>();
         for (const folder of incoming) {
