@@ -391,7 +391,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (nativeCloud && typeof host.discord?.me === "function"
         && typeof host.storage?.get === "function" && typeof host.storage.set === "function") {
         const getUser = host.discord.me.bind(host.discord);
-        addModule(registerSecureBookmarks({ ...pluginHost, currentAccount: async () => (await getUser())?.id }, async () => {
+        addModule(registerSecureBookmarks({ ...pluginHost, stores: host.stores, currentAccount: async () => (await getUser())?.id }, async () => {
             const crypto = await nativeCloud.prepareBookmarksCrypto();
             return createSecureBookmarksStore({ storage: host.storage, ...crypto });
         }, preferences.SecureBookmarks), "secureBookmarksEnabled");

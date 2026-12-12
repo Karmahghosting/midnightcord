@@ -5,7 +5,9 @@
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { maxLocalPassphraseFileBytes, takeLocalPassphrase, takeLocalPassphraseBytes } from "./local-passphrase.mts";
+import { logScopeArgs, sameLogScope, type MessageLogPlace, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { verifiedReplyChannel } from "./quick-reply-cache.mts";
 import type { createSecureBookmarksStore } from "./secure-bookmarks-store.mjs";
 
 type Store = ReturnType<typeof createSecureBookmarksStore>;
@@ -37,13 +39,16 @@ interface CommandContext extends AccountContext {
     reply(text: string): string;
 }
 type Button = { label: string; onPress(): void; danger?: boolean; };
-type Section = { type: "text"; text: string; title?: string; } | { type: "buttons"; buttons: Button[]; };
-type PageOptions = { title: string; sections: Section[]; };
+type Section = { type: "text"; text: string; title?: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; };
+type PageOptions = { title: string; sections: Section[]; onClose?(): void; };
 type Page = { close(): void; };
 type RevocablePage = Page & { revoke(): void; };
+type Destination = { index: number; query: string; };
 interface Host {
     currentAccount(): string | null | undefined | Promise<string | null | undefined>;
     sleep?(milliseconds: number): Promise<void>;
+    stores?: MessageLogStores;
     settings: {
         define(schema: {
             secureBookmarksEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
@@ -59,7 +64,7 @@ interface Host {
         }): void;
     };
     ui: {
-        currentPlace?(): { channelId: string | null; currentUserId: string | null; };
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; guildId?: string | null; };
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         addMessageAction(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
@@ -68,6 +73,8 @@ interface Host {
         showSheet(options: { title: string; text: string; options: string[]; }): Promise<number>;
         openPage(options: PageOptions): Page;
         openRevocablePage?(options: PageOptions): RevocablePage;
+        supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(message: string): void;
@@ -79,6 +86,20 @@ interface Host {
 const title = "Favoris chiffrés";
 const commandName = "midnightcord-favoris";
 const pageSize = 6;
+const maxSearchLength = 128;
+const unsafeSearch = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
+const firstPage: Destination = { index: 0, query: "" };
+const channelNameSql = verifiedReplyChannel + `, labels AS (
+    SELECT CASE WHEN JSON_EXTRACT(doc, '$.type') = 1 THEN COALESCE(
+        JSON_EXTRACT(doc, '$.recipients[0].global_name'), JSON_EXTRACT(doc, '$.recipients[0].username'))
+        ELSE JSON_EXTRACT(doc, '$.name') END AS name
+    FROM channel
+    WHERE EXISTS (SELECT 1 FROM scope)
+        AND COALESCE(JSON_TYPE(doc, '$.hidden'), 'false') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
+)
+SELECT name FROM labels
+WHERE typeof(name) = 'text' AND LENGTH(CAST(name AS BLOB)) <= 512 LIMIT 1`;
 const ephemeral = 1 << 6;
 const locked = "Ouvre ton coffre avec /midnightcord-favoris ouvrir, ou crée-le avec /midnightcord-favoris creer. Sélectionne un fichier texte local contenant uniquement le mot de passe.";
 const invalidPassphrase = "Choisis un fichier texte contenant le mot de passe sur une seule ligne.";
@@ -90,6 +111,14 @@ const durations = [
 
 function boundedText(value: unknown, limit: number) {
     return typeof value === "string" ? value.slice(0, limit).replace(/[\uD800-\uDFFF\p{Bidi_Control}]/gu, "").replaceAll("\0", "") : "";
+}
+
+function searchKey(value: string) { return value.normalize("NFKC").trim().toLowerCase(); }
+
+function matchesSearch(item: Bookmark, query: string) {
+    if ([item.content, item.authorName, item.channelName].some(value => searchKey(value).includes(query))) return true;
+    const date = new Date(item.messageTimestamp);
+    return searchKey(date.toISOString()).includes(query) || searchKey(date.toLocaleString("fr-FR")).includes(query);
 }
 
 function selectedMessage({ message, messageId, channelId }: MessageContext): Payload | undefined {
@@ -132,6 +161,8 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
         || typeof ui.openPage !== "function" || typeof ui.showSheet !== "function") return;
     const openRevocablePage = typeof ui.openRevocablePage === "function" ? ui.openRevocablePage.bind(ui) : undefined;
+    const openSearchPage = ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
+        && typeof ui.currentPlace === "function" ? openRevocablePage : undefined;
     const chooseFile = typeof ui.chooseLocalFile === "function" && typeof ui.currentPlace === "function"
         ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
@@ -139,7 +170,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
     let account: string | undefined;
     let lease: Lease | undefined;
     let dialog: object | undefined;
-    let page: Page | undefined;
+    let page: Page | RevocablePage | undefined;
     let privatePage: RevocablePage | undefined;
     let view = 0;
     const rowIds = new Map<number, string>();
@@ -174,7 +205,10 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         privatePage = undefined;
         page = undefined;
         try { preview?.revoke(); } catch { }
-        try { previous?.close(); } catch { }
+        try {
+            if (previous && "revoke" in previous) previous.revoke();
+            else previous?.close();
+        } catch { }
     }
     function lock() {
         const previous = lease;
@@ -216,10 +250,13 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
 
     function pageLease(expectedView: number) {
         const expected = lease;
-        if (expected?.session && view === expectedView && current(expected) && !dialog) return expected;
+        if (expected?.session && view === expectedView && current(expected) && !dialog
+            && (!(page && "revoke" in page) || resolveSunbirdCommandAccount(ui, { currentUserId: expected.account }) === expected.account)) {
+            return expected;
+        }
     }
 
-    function withRow(expectedView: number, position: number, index: number, run: (item: Bookmark, expected: Lease) => void) {
+    function withRow(expectedView: number, position: number, destination: Destination, run: (item: Bookmark, expected: Lease) => void) {
         const expected = pageLease(expectedView);
         if (!expected) return;
         void guarded(expected, () => {
@@ -227,7 +264,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
             const id = rowIds.get(position);
             const item = expected.session?.list().find(bookmark => bookmark.id === id);
             if (item) run(item, expected);
-            else manager(expected, index);
+            else manager(expected, destination);
         });
     }
 
@@ -244,7 +281,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         }
     }
 
-    function showPreview(item: Bookmark, expected: Lease, index: number) {
+    function showPreview(item: Bookmark, expected: Lease, destination: Destination) {
         if (!openRevocablePage || (item.expiresAt !== null && !sleep)) return;
         closePage();
         const opened = view;
@@ -256,7 +293,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         sections.push({ type: "buttons", buttons: [
             { label: "Retour aux favoris", onPress() {
                 if (!privatePage || pageLease(opened) !== expected) return;
-                void guarded(expected, () => { if (pageLease(opened) === expected) manager(expected, index); });
+                void guarded(expected, () => { if (pageLease(opened) === expected) manager(expected, destination); });
             } },
             { label: "Verrouiller", onPress() { if (privatePage && pageLease(opened) === expected) lock(); } }
         ] });
@@ -269,7 +306,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         if (item.expiresAt !== null) void revokeExpired(preview, item.expiresAt).catch(() => undefined);
     }
 
-    function removeFromPage(expectedView: number, index: number, position?: number) {
+    function removeFromPage(expectedView: number, destination: Destination, position?: number) {
         const expected = pageLease(expectedView);
         if (!expected?.session) return;
         const { session } = expected;
@@ -277,7 +314,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
             if (pageLease(expectedView) !== expected) return;
             const id = position === undefined ? undefined : rowIds.get(position);
             if (position !== undefined && (!id || !session.list().some(item => item.id === id))) {
-                manager(expected, index);
+                manager(expected, destination);
                 return;
             }
             closePage();
@@ -295,69 +332,118 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
                     if (id) session.remove(id);
                     else session.clear();
                 }
-                manager(expected, index);
+                manager(expected, choice === 0 && !id ? firstPage : destination);
             });
         });
     }
 
-    function rowButtons(opened: number, position: number, index: number, hasLink: boolean, canPreview: boolean): Button[] {
+    function rowButtons(opened: number, position: number, destination: Destination, hasLink: boolean, canPreview: boolean): Button[] {
         const buttons: Button[] = [];
         if (canPreview) buttons.push({ label: "Voir le favori", onPress() {
-            withRow(opened, position, index, (item, expected) => showPreview(item, expected, index));
+            withRow(opened, position, destination, (item, expected) => showPreview(item, expected, destination));
         } });
         if (typeof ui.copy === "function") {
-            buttons.push({ label: "Copier le texte", onPress() { withRow(opened, position, index, item => ui.copy?.(bookmarkText(item))); } });
+            buttons.push({ label: "Copier le texte", onPress() { withRow(opened, position, destination, item => ui.copy?.(bookmarkText(item))); } });
             if (hasLink) buttons.push({ label: "Copier le lien", onPress() {
-                withRow(opened, position, index, item => {
+                withRow(opened, position, destination, item => {
                     const link = messageLink(item);
                     if (link) ui.copy?.(link);
                 });
             } });
         }
         if (hasLink && typeof ui.openUrl === "function") buttons.push({ label: "Ouvrir le message", onPress() {
-            withRow(opened, position, index, item => {
+            withRow(opened, position, destination, item => {
                 const link = messageLink(item);
                 if (link) ui.openUrl?.(link);
             });
         } });
-        buttons.push({ label: "Supprimer", danger: true, onPress() { removeFromPage(opened, index, position); } });
+        buttons.push({ label: "Supprimer", danger: true, onPress() { removeFromPage(opened, destination, position); } });
         return buttons;
     }
 
-    function pageButtons(opened: number, index: number, count: number): Button[] {
-        function navigate(next: number) {
+    function pageButtons(opened: number, destination: Destination, matches: number, total: number): Button[] {
+        function navigate(next: Destination) {
             const expected = pageLease(opened);
             if (expected) void guarded(expected, () => { if (pageLease(opened) === expected) manager(expected, next); });
         }
+        const { index, query } = destination;
         const buttons: Button[] = [{ label: "Verrouiller", onPress() { if (pageLease(opened)) lock(); } }];
-        if (index > 0) buttons.push({ label: "Page précédente", onPress() { navigate(index - 1); } });
-        if ((index + 1) * pageSize < count) buttons.push({ label: "Page suivante", onPress() { navigate(index + 1); } });
-        if (count) buttons.push({ label: "Tout effacer", danger: true, onPress() { removeFromPage(opened, index); } });
+        if (index > 0) buttons.push({ label: "Page précédente", onPress() { navigate({ index: index - 1, query }); } });
+        if ((index + 1) * pageSize < matches) buttons.push({ label: "Page suivante", onPress() { navigate({ index: index + 1, query }); } });
+        if (query) buttons.push({ label: "Effacer la recherche", onPress() { navigate(firstPage); } });
+        if (total) buttons.push({ label: "Tout effacer", danger: true, onPress() { removeFromPage(opened, destination); } });
         return buttons;
     }
 
-    function manager(expected: Lease, requestedPage: number) {
+    function manager(expected: Lease, requested: Destination) {
         const { session } = expected;
         if (!session || !current(expected) || dialog) return;
         const records = session.list();
-        const index = Math.min(requestedPage, Math.max(0, Math.ceil(records.length / pageSize) - 1));
+        const searchable = openSearchPage && resolveSunbirdCommandAccount(ui, { currentUserId: expected.account }) === expected.account;
+        const query = searchable ? requested.query : "";
+        const matches = query ? records.filter(item => matchesSearch(item, query)) : records;
+        const index = Math.min(requested.index, Math.max(0, Math.ceil(matches.length / pageSize) - 1));
+        const destination = { index, query };
         const sections: Section[] = [];
         closePage();
         const opened = view;
         const offset = index * pageSize;
-        // A stock native modal can restore a suspended page. Keep the whole
-        // page free of message text, names and identifiers.
-        records.slice(offset, offset + pageSize).forEach((item, row) => {
+        if (searchable && records.length) sections.push({
+            type: "input", label: "Rechercher par message, auteur, salon ou date", maxLength: maxSearchLength,
+            onSubmit(text) {
+                if (pageLease(opened) !== expected) return;
+                if (typeof text !== "string" || text.length > maxSearchLength || unsafeSearch.test(text)) {
+                    return notify("Saisis une recherche sur une seule ligne.");
+                }
+                void guarded(expected, () => {
+                    if (pageLease(opened) === expected) manager(expected, { index: 0, query: searchKey(text) });
+                });
+            }
+        });
+        if (query && matches.length) sections.push({ type: "text", text: matches.length === 1 ? "1 favori trouvé." : `${matches.length} favoris trouvés.` });
+        // Keep list rows neutral. The individual revocable preview shows the selected content.
+        matches.slice(offset, offset + pageSize).forEach((item, row) => {
             const position = offset + row + 1;
             const expiry = item.expiresAt === null ? "Sans expiration" : "Expire le " + new Date(item.expiresAt).toLocaleString("fr-FR");
             const canPreview = openRevocablePage !== undefined && (item.expiresAt === null || sleep !== undefined);
             rowIds.set(position, item.id);
             sections.push({ type: "text", title: `Favori ${position}`, text: expiry });
-            sections.push({ type: "buttons", buttons: rowButtons(opened, position, index, messageLink(item) !== undefined, canPreview) });
+            sections.push({ type: "buttons", buttons: rowButtons(opened, position, destination, messageLink(item) !== undefined, canPreview) });
         });
-        if (!records.length) sections.push({ type: "text", text: "Aucun favori enregistré." });
-        sections.push({ type: "buttons", buttons: pageButtons(opened, index, records.length) });
-        page = ui.openPage({ title, sections });
+        if (!matches.length) sections.push({ type: "text", text: query ? "Aucun favori ne correspond à la recherche." : "Aucun favori enregistré." });
+        sections.push({ type: "buttons", buttons: pageButtons(opened, destination, matches.length, records.length) });
+        if (searchable) {
+            const shown = openSearchPage({ title, sections, onClose() {
+                if (view === opened) {
+                    page = undefined;
+                    rowIds.clear();
+                    view++;
+                }
+            } });
+            if (pageLease(opened) === expected && resolveSunbirdCommandAccount(ui, { currentUserId: expected.account }) === expected.account) page = shown;
+            else shown.revoke();
+        } else page = ui.openPage({ title, sections });
+    }
+
+    function sourcePlace(expected: Lease, source: Payload): MessageLogPlace | undefined {
+        const place = ui.currentPlace?.();
+        if (!place || place.currentUserId !== expected.account || place.channelId !== source.channelId) return;
+        const guildId = place.guildId ?? null;
+        if (source.guildId !== undefined && source.guildId !== guildId) return;
+        return { accountId: expected.account, channelId: source.channelId, guildId };
+    }
+
+    async function readChannelName(expected: Lease, source: Payload, valid: () => boolean) {
+        if (!host.stores || !valid()) return;
+        try {
+            const place = sourcePlace(expected, source);
+            const args = place && logScopeArgs(place, true);
+            if (!place || !args) return;
+            const rows = await host.stores.sql<{ name: unknown; }>(channelNameSql, ...args);
+            if (rows.length === 1 && valid() && sameLogScope(place, sourcePlace(expected, source))) {
+                return boundedText(rows[0].name, 128).replace(/[\r\n]/g, " ").trim();
+            }
+        } catch { }
     }
 
     function eligible(context: MessageContext) {
@@ -382,7 +468,9 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
                 const index = await ask(sameView, () => ui.choose({ title: "Durée du favori", options: durations.map(({ label }) => label) }));
                 const duration = durations[index];
                 if (!duration || !await checkAccount(expected) || !sameView()) return;
-                expected.session?.add(source, duration.value);
+                const channelName = await readChannelName(expected, source, sameView);
+                if (!sameView() || !await checkAccount(expected) || !sameView()) return;
+                expected.session?.add(channelName ? { ...source, channelName } : source, duration.value);
                 notify("Favori enregistré.");
             });
         }
@@ -426,7 +514,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
             if (data === null) return;
             const password = takeLocalPassphraseBytes(data);
             if (!password) return notify(invalidPassphrase);
-            if (await unlock(expected, password, choice === 1 ? "create" : "open") && current(expected)) manager(expected, 0);
+            if (await unlock(expected, password, choice === 1 ? "create" : "open") && current(expected)) manager(expected, firstPage);
         } catch (error) {
             if (current(expected)) notify(vaultError(error));
         } finally {
@@ -437,7 +525,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
     function openBookmarks() {
         if (!enabled()) return notify("Active les favoris chiffrés dans les réglages Midnightcord.");
         const expected = lease;
-        if (expected?.session) { void guarded(expected, () => manager(expected, 0)); return; }
+        if (expected?.session) { void guarded(expected, () => manager(expected, firstPage)); return; }
         if (expected || dialog) return;
         if (chooseFile) void chooseVaultFile(chooseFile);
         else void ask(enabled, () => ui.showSheet({ title, text: locked, options: ["Fermer"] }));
@@ -457,7 +545,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
                 let owner = context.currentUserId;
                 if (owner == null && isSnowflake(context.channelId)) {
                     const place = ui.currentPlace?.();
-                    if (place?.channelId === context.channelId) owner = place.currentUserId;
+                    if (place?.channelId === context.channelId) owner = place.currentUserId ?? null;
                 }
                 if (!enabled() || !isSnowflake(owner) || (account !== undefined && account !== owner)) return;
                 const [operation] = context.subcommand ?? [];

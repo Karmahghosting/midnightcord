@@ -5,9 +5,11 @@
 
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 
+import { logCacheKey } from "../message-log-cache-scope.mts";
 import { registerSecureBookmarks } from "../secure-bookmarks.mts";
 import { createSecureBookmarksStore } from "../secure-bookmarks-store.mts";
 
@@ -29,8 +31,9 @@ const context = {
     }
 };
 
-function fixture(enabled = true, { revocable = false, nativePicker = false, sleep } = {}) {
+function fixture(enabled = true, { revocable = false, nativePicker = false, nativeSearch = false, nativeClose = nativeSearch, sleep, stores } = {}) {
     let activeAccount = account;
+    let activeChannel = channelId;
     let now = timestamp;
     let unload;
     let accountSwitch;
@@ -69,6 +72,7 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, slee
     const host = {
         currentAccount: async () => activeAccount,
         sleep,
+        stores,
         settings: {
             define(spec) {
                 settingsSpec = spec;
@@ -80,10 +84,12 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, slee
         ui: {
             choose: input(chooses),
             showSheet: input(sheets),
-            ...(nativePicker && {
-                chooseLocalFile: input(picks),
-                currentPlace: () => ({ channelId, currentUserId: activeAccount })
+            ...(nativePicker && { chooseLocalFile: input(picks) }),
+            ...((nativePicker || nativeSearch || stores) && {
+                currentPlace: () => ({ channelId: activeChannel, guildId, currentUserId: activeAccount })
             }),
+            ...(nativeSearch && { supportsRevocablePageInput: true }),
+            ...(nativeClose && { supportsRevocablePageOnClose: true }),
             addMessageAction(value) { action = value; return () => { removed++; }; },
             openPage(options) {
                 const page = { ...options, closed: false };
@@ -91,7 +97,11 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, slee
                 return { close() { page.closed = true; } };
             },
             ...(revocable && { openRevocablePage(options) {
-                const page = { ...options, revoked: false, closed: false };
+                const page = { ...options, revoked: false, closed: false, dismiss() {
+                    if (page.closed) return;
+                    page.closed = true;
+                    options.onClose?.();
+                } };
                 privatePages.push(page);
                 return {
                     close() { if (!suspended) page.closed = true; },
@@ -130,7 +140,7 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, slee
     async function showManager() {
         module.buttons[0].onPress();
         await setImmediate();
-        return pages.at(-1);
+        return (revocable && nativeSearch && nativeClose ? privatePages : pages).at(-1);
     }
     async function press(page, label) {
         const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
@@ -145,6 +155,7 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, slee
         toggle(next) { values.secureBookmarksEnabled = next; settingsSpec.secureBookmarksEnabled.onChange(); },
         switchTo(id) { activeAccount = id; accountSwitch(id); },
         setForeground(id) { activeAccount = id; },
+        setChannel(id) { activeChannel = id; },
         suspendPage() { suspended = true; },
         advance(ms) { now += ms; }
     };
@@ -191,6 +202,147 @@ test("the fallback picker is an attachment-only command, and the message action 
     const auditSession = await f.store.unlock(account, new Uint8Array(Buffer.from(password)), () => true, "open");
     assert.equal(auditSession.list()[0].expiresAt, timestamp + 30 * 60_000);
     auditSession.close();
+});
+
+function channelCache(t) {
+    const database = new DatabaseSync(":memory:");
+    t.after(() => database.close());
+    database.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels (k TEXT PRIMARY KEY, v TEXT);");
+    const calls = [];
+    const cache = {
+        owner(id) { database.prepare("INSERT OR REPLACE INTO meta VALUES ('me', ?)").run(JSON.stringify({ id })); },
+        channel(overrides = {}) {
+            database.prepare("INSERT OR REPLACE INTO channels VALUES (?, ?)").run(logCacheKey(guildId, channelId), JSON.stringify({
+                id: channelId, guild_id: guildId, type: 0, name: "Coin des grenouilles", ...overrides
+            }));
+        },
+        calls,
+        stores: { async sql(query, ...args) { calls.push(args); return database.prepare(query).all(...args); } }
+    };
+    cache.owner(account);
+    cache.channel();
+    return cache;
+}
+
+function otherMessage(index, { content = "message secondaire", author = "Second auteur", date = "2026-10-10T12:00:00Z" } = {}) {
+    const id = String(BigInt(messageId) + BigInt(index));
+    return {
+        ...context, messageId: id,
+        message: { ...context.message, id, timestamp: date, content, author: { id: authorId, username: author } }
+    };
+}
+
+async function submitSearch(f, page, query) {
+    const input = page.sections.find(section => section.type === "input");
+    assert.ok(input);
+    assert.equal(input.initial, undefined, "a prior search is not rendered into the next page descriptor");
+    input.onSubmit(query);
+    await setImmediate();
+    return f.privatePages.at(-1);
+}
+
+test("revocable vault search finds the correct encrypted record by message, author, captured channel or original date", async t => {
+    const cache = channelCache(t);
+    const f = fixture(true, { revocable: true, nativeSearch: true, stores: cache.stores });
+    await f.run("creer");
+    await f.save(otherMessage(1, { content: "jointure confidentielle", author: "Élodie", date: "2026-10-22T09:30:00Z" }), 0);
+    f.advance(1);
+    cache.channel({ name: "Canal de test", flags: 1 << 17 });
+    await f.save(otherMessage(2), 0);
+    assert.deepEqual(cache.calls, Array.from({ length: 2 }, () => [account, logCacheKey(guildId, channelId), channelId, guildId]));
+    const writes = f.writes.length;
+    const page = await f.showManager();
+    assert.equal(page.sections.filter(section => section.type === "text").length, 2);
+
+    for (const query of [" JOINTURE ", "ÉLODIE", "grenouilles", "2026-10-22", "22/10/2026"]) {
+        const search = await submitSearch(f, f.privatePages.at(-1), query);
+        assert.ok(search.sections.some(section => section.text === "1 favori trouvé."), query);
+        assert.doesNotMatch(JSON.stringify(search.sections), /confidentielle|Élodie|grenouilles|2026-10-22|Coin des/u);
+        await f.press(search, "Copier le texte");
+        assert.equal(f.copied.at(-1), "jointure confidentielle");
+        await f.press(search, "Voir le favori");
+        const preview = f.privatePages.at(-1);
+        assert.equal(preview.sections[0].title, "Élodie");
+        await f.press(preview, "Retour aux favoris");
+        assert.ok(f.privatePages.at(-1).sections.some(section => section.text === "1 favori trouvé."));
+    }
+
+    await submitSearch(f, f.privatePages.at(-1), "canal de test");
+    const missing = f.privatePages.at(-1);
+    assert.ok(missing.sections.some(section => section.text === "Aucun favori ne correspond à la recherche."));
+    await f.press(missing, "Effacer la recherche");
+    assert.equal(f.privatePages.at(-1).sections.filter(section => section.title?.startsWith("Favori ")).length, 2);
+    assert.equal(f.writes.length, writes, "queries and filters never change the encrypted vault");
+    assert.doesNotMatch(JSON.stringify(f.writes), /confidentielle|grenouilles|Canal de test/u);
+});
+
+test("search pagination preserves the query, checks the selected record and rejects stale or invalid input", async () => {
+    const f = fixture(true, { revocable: true, nativeSearch: true });
+    await f.run("creer");
+    for (let index = 1; index <= 8; index++) {
+        f.advance(1);
+        await f.save(otherMessage(index, { content: index === 8 ? "hors filtre" : `série privée ${index}` }), 0);
+    }
+    let page = await f.showManager();
+    await submitSearch(f, page, "x".repeat(129));
+    assert.equal(f.privatePages.at(-1), page);
+    await submitSearch(f, page, "série\nprivée");
+    assert.match(f.toasts.at(-1), /sur une seule ligne/);
+    page = await submitSearch(f, page, "série privée");
+    assert.ok(page.sections.some(section => section.text === "7 favoris trouvés."));
+    assert.equal(page.sections.filter(section => section.title?.startsWith("Favori ")).length, 6);
+    await f.press(page, "Page suivante");
+    page = f.privatePages.at(-1);
+    await f.press(page, "Copier le texte");
+    assert.deepEqual(f.copied, ["série privée 1"]);
+    assert.equal(page.sections.filter(section => section.title?.startsWith("Favori ")).length, 1);
+
+    const lateCopy = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier le texte").onPress;
+    const lateQuery = page.sections.find(section => section.type === "input").onSubmit;
+    page.dismiss();
+    lateCopy();
+    lateQuery("hors filtre");
+    await setImmediate();
+    assert.deepEqual(f.copied, ["série privée 1"]);
+    assert.equal(f.privatePages.at(-1), page);
+
+    page = await f.showManager();
+    const before = f.privatePages.length;
+    const submit = submitSearch(f, page, "série");
+    f.setForeground(secondAccount);
+    await submit;
+    assert.equal(f.privatePages.length, before, "the native account check must survive a pending callback");
+    f.switchTo(secondAccount);
+    assert.equal(page.revoked, true);
+});
+
+test("without native prompt dismissal support the legacy manager offers no search input", async () => {
+    const f = fixture(true, { revocable: true, nativeSearch: true, nativeClose: false });
+    await f.run("creer");
+    await f.save();
+    const page = await f.showManager();
+    assert.ok(!page.sections.some(section => section.type === "input"));
+    assert.deepEqual(f.privatePages, []);
+});
+
+test("a channel label arriving after navigation is discarded while the selected bookmark still saves", async () => {
+    const pending = Promise.withResolvers();
+    const calls = [];
+    const stores = { async sql(_query, ...args) { calls.push(args); return pending.promise; } };
+    const f = fixture(true, { revocable: true, nativeSearch: true, stores });
+    await f.run("creer");
+    const saving = f.save(context, 0);
+    await setImmediate();
+    await setImmediate();
+    assert.deepEqual(calls, [[account, logCacheKey(guildId, channelId), channelId, guildId]]);
+    f.setChannel("723456789012345678");
+    pending.resolve([{ name: "un ancien nom confidentiel" }]);
+    await saving;
+    await setImmediate();
+    const vault = await f.store.unlock(account, new Uint8Array(Buffer.from(password)), () => true, "open");
+    assert.equal(vault.list()[0].content, context.message.content);
+    assert.equal(vault.list()[0].channelName, "");
+    vault.close();
 });
 
 test("settings create, open and lock the vault with a bounded local picker and no command", async () => {
