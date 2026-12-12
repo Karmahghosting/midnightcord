@@ -616,9 +616,13 @@ export function registerCloudSettingsImport(
                 }
             }
         );
-        if (canPresentOnboarding) {
+        if (canPresentOnboarding && cloudHost.ui.currentPlace) {
             firstRun = registerSunbirdCloudFirstRun({ storage: host.storage, sleep: cloudHost.sleep, showSheet: cloudHost.ui.showSheet }, {
                 canPresent: () => !unloaded && !pending && canPresentOnboarding(),
+                foregroundAccount() {
+                    const id = cloudHost.ui.currentPlace?.()?.currentUserId;
+                    return id && isActiveAccount(id) ? id : undefined;
+                },
                 isCloudActive: () => Boolean(direct?.isSetupOpen() || direct?.isActive() || sync?.isActive()),
                 hasIdentity: () => remembered?.anyConfigured() === true,
                 openSettings: direct.openSetup
@@ -633,6 +637,7 @@ export function registerCloudSettingsImport(
         pending = undefined;
         if (pendingExport) pendingExport.revoked = true;
         void direct?.resumeOnStartup(userId);
+        firstRun?.accountChanged();
     });
     host.onUnload(() => {
         sync?.stop();

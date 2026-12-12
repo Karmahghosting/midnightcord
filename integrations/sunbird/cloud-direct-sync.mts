@@ -1203,7 +1203,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         stop,
         resume,
         resumeOnStartup,
-        openSetup: () => openSetup(),
+        openSetup: (accountId?: string) => openSetup(accountId),
         openNativeSettings,
         gifTeamsCloudAccess,
         historyButton: { label: historyTitle, onPress: () => openHistory() },

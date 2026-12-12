@@ -17,7 +17,7 @@ async function startFixture(entry, {
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -54,6 +54,7 @@ async function startFixture(entry, {
     const copies = [];
     const queryCalls = [];
     const sheets = [];
+    const accountListeners = [];
     const registered = { channelBadges: 0, serverTooltip: 0 };
     function registerEvent(signal, listener) {
         const previous = managedMessageAlerts ? events.get(signal) : undefined;
@@ -97,7 +98,7 @@ async function startFixture(entry, {
             }
         },
         commands: { register(command) { commands.set(command.name, command); } },
-        onAccountSwitch() {},
+        onAccountSwitch(handler) { accountListeners.push(handler); },
         onUnload() {},
         gateway: {
             messageCreate: managedMessageAlerts ? "messageCreate" : {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
@@ -116,7 +117,7 @@ async function startFixture(entry, {
         ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts) && {
             hook(signal, handlers) { registerEvent(signal, handlers.after); }
         }),
-        sleep() { return new Promise(() => {}); },
+        sleep(ms) { return waitFor ? waitFor(ms) : new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
             async me() { return { id: account }; },
@@ -168,7 +169,9 @@ async function startFixture(entry, {
                 registered.serverTooltip++;
                 return Object.assign(() => { registered.serverTooltip--; }, { isLatest: () => false, update() {} });
             },
-            currentPlace() { return { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" }; },
+            currentPlace() {
+                return readPlace ? readPlace() : { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" };
+            },
             openPage(options) { pages.push(options); return { close() {} }; },
             openRevocablePage(options) {
                 privatePages.push(options);
@@ -193,7 +196,8 @@ async function startFixture(entry, {
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { get descriptor() { return descriptor; }, definitions, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
-        menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications };
+        menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications,
+        switchAccount(id) { for (const listener of accountListeners) listener(id); } };
 }
 
 function openCompactBackpackTools(fixture) {
@@ -204,6 +208,34 @@ function openCompactBackpackTools(fixture) {
     tools.onPress();
     return fixture.privatePages.at(-1);
 }
+
+test("first-install Cloud waits for a verified native foreground account before showing setup", async () => {
+    const data = new Map();
+    const startup = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    let foreground = null;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        storage: data,
+        fetch() { assert.fail("The first-install sheet must not make a network request"); },
+        waitFor(ms) {
+            if (ms === 4000) return startup.promise;
+            if (ms === 2000) return retry.promise;
+            return new Promise(() => {});
+        },
+        readPlace: () => ({ currentUserId: foreground })
+    });
+    startup.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sheets, []);
+    assert.equal(data.has("cloudOnboarding.v1"), false);
+
+    foreground = account;
+    f.switchAccount(account);
+    retry.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(data.get("cloudOnboarding.v1"), "handled");
+    assert.deepEqual(f.sheets.slice(0, 2).map(sheet => sheet.title), ["Activer Midnightcord Cloud ?", "Configurer le Cloud"]);
+});
 
 test("the desktop bundle reads the native interface language when Backpack opens", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {

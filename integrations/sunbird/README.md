@@ -436,7 +436,7 @@ Après la lecture d’une sauvegarde par la synchro Cloud directe, **Voir mes th
 
 ### Synchroniser automatiquement les réglages Cloud
 
-À la première ouverture, Midnightcord propose de configurer le Cloud. Dans **Paramètres → Sunbird → Midnightcord → Cloud Midnightcord**, tu peux reprendre la configuration ou accéder à l’historique, aux transferts et à la gestion des sauvegardes du compte actif. **Configurer le Cloud** reste également accessible depuis Backpack. Si la clé enregistrée sur ce PC n’a pas pu être ouverte au démarrage, **Reprendre la synchronisation** relance son ouverture depuis les réglages.
+Au premier démarrage sur cet appareil, Midnightcord propose de configurer le Cloud dès que Sunbird confirme le compte Discord actif. Dans **Paramètres → Sunbird → Midnightcord → Cloud Midnightcord**, tu peux reprendre la configuration ou accéder à l’historique, aux transferts et à la gestion des sauvegardes du compte actif. **Configurer le Cloud** reste également accessible depuis Backpack. Si la clé enregistrée sur ce PC n’a pas pu être ouverte au démarrage, **Reprendre la synchronisation** relance son ouverture depuis les réglages.
 
 **Mettre la synchronisation en pause** arrête les transferts et l’ajout automatique de GIF sur cet appareil en gardant la clé enregistrée, les points de synchronisation et les choix Teams GIF. La pause persiste au redémarrage. **Reprendre la synchronisation** réactive ce compte, et **Dissocier cet appareil** retire sa clé de ce PC.
 
