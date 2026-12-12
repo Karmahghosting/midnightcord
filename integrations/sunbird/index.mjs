@@ -354,7 +354,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(disableCallIdle, "disableCallIdleEnabled");
     const declutter = registerDeclutter(pluginHost, preferences.Declutter);
     addModule(declutter, "declutterEnabled");
-    const saveThem = registerSaveThem(pluginHost, preferences.SaveThem);
+    const saveThem = registerSaveThem({ ...pluginHost, stores: host.stores }, preferences.SaveThem);
     addModule(saveThem?.module, "saveThemEnabled");
     const nativeCloud = host.platform === "windows" ? createSunbirdNativeCloud(host.native, nativeEntropy) : undefined;
     const encryptedMessage = nativeCloud && registerEncryptedMessage(pluginHost,
