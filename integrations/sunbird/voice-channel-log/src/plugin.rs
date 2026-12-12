@@ -407,7 +407,8 @@ impl Plugin for MidnightcordVoiceChannelLog {
                 let now = host::now();
                 if user == account {
                     if let Some(device) = device_tag(&voice) {
-                        state.journal.own_state(account, device, location, now);
+                        let record_arrival = state.filters.is_some_and(|filters| filters.join_leave);
+                        state.journal.own_state(account, device, location, now, record_arrival);
                     }
                 } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
                     observe_peer(&mut state.journal, room, user, location, &voice, now, filters);

@@ -77,6 +77,7 @@ pub(crate) struct Journal {
     account: Option<u64>,
     device: Option<u64>,
     room: Option<Room>,
+    pending_move: bool,
     started: u64,
     members: BTreeMap<u64, Member>,
     entries: VecDeque<Entry>,
@@ -85,6 +86,7 @@ pub(crate) struct Journal {
 
 impl Journal {
     fn clear(&mut self) {
+        self.pending_move = false;
         self.members.clear();
         self.entries.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -107,19 +109,34 @@ impl Journal {
         }
     }
 
-    pub(crate) fn own_state(&mut self, account: u64, device: u64, location: Location, now: u64) {
+    pub(crate) fn own_state(
+        &mut self,
+        account: u64,
+        device: u64,
+        location: Location,
+        now: u64,
+        record_arrival: bool,
+    ) {
         if self.account != Some(account) || self.device != Some(device) {
             return;
         }
         let next = match location {
             Location::Joined(room) => Some(room),
             Location::Left(guild) if self.room.is_some_and(|room| room.guild == guild) => None,
+            Location::Left(_) if self.room.is_none() => {
+                self.pending_move = false;
+                return;
+            }
             Location::Left(_) => return,
         };
         if self.room != next {
+            let arrived = self.room.is_none() && next.is_some() && !self.pending_move;
             self.room = next;
             self.started = now;
             self.clear();
+            if arrived && record_arrival {
+                self.append(account, Some("Toi".to_owned()), Action::Joined, now);
+            }
         }
     }
 
@@ -136,7 +153,9 @@ impl Journal {
         if !changed || self.device != Some(device) {
             return false;
         }
-        self.own_state(account, device, Location::Left(room.guild), now);
+        self.own_state(account, device, Location::Left(room.guild), now, false);
+        // The individual update may arrive after the batch. Remember the transition type, not its target.
+        self.pending_move = matches!(location, Location::Joined(_));
         true
     }
 
@@ -238,7 +257,7 @@ mod tests {
         let mut journal = Journal::default();
         journal.set_account(Some(1));
         journal.ready(1, 123);
-        journal.own_state(1, 123, Location::Joined(ROOM), 1_000);
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
     }
 
@@ -290,16 +309,55 @@ mod tests {
         let mut journal = Journal::default();
         journal.set_account(Some(1));
         journal.ready(2, 123);
-        journal.own_state(1, 123, Location::Joined(ROOM), 0);
+        journal.own_state(1, 123, Location::Joined(ROOM), 0, true);
         assert_eq!(journal.room(Some(1)), None);
         journal.ready(1, 20);
-        journal.own_state(1, 123, Location::Joined(ROOM), 0);
+        journal.own_state(1, 123, Location::Joined(ROOM), 0, true);
         assert_eq!(journal.room(Some(1)), None);
-        journal.own_state(1, 20, Location::Joined(ROOM), 0);
+        journal.own_state(1, 20, Location::Joined(ROOM), 0, true);
         assert_eq!(journal.room(Some(1)), Some(ROOM));
         assert_eq!(journal.room(Some(2)), None);
-        journal.own_state(1, 20, Location::Left(None), 0);
+        journal.own_state(1, 20, Location::Left(None), 0, true);
         assert_eq!(journal.room(Some(1)), Some(ROOM));
+    }
+
+    #[test]
+    fn own_arrival_records_only_the_first_verified_observation_in_a_call() {
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(2, 123, Location::Joined(ROOM), 1_000, true);
+        journal.own_state(1, 999, Location::Joined(ROOM), 1_050, true);
+        assert!(actions(&journal).is_empty());
+
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_100, true);
+        let entry = journal.entries().next().unwrap();
+        assert_eq!((entry.elapsed_ms, entry.user, entry.name.as_deref()), (0, 1, Some("Toi")));
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_200, true);
+        assert_eq!(actions(&journal), [Action::Joined]);
+
+        journal.own_state(1, 123, Location::Joined(SECOND), 2_000, true);
+        assert!(actions(&journal).is_empty());
+        journal.own_state(1, 123, Location::Left(SECOND.guild), 3_000, true);
+        journal.own_state(1, 123, Location::Joined(SECOND), 4_000, true);
+        assert_eq!(actions(&journal), [Action::Joined]);
+    }
+
+    #[test]
+    fn changing_the_switch_never_backfills_an_arrival_and_reconnect_requires_a_new_match() {
+        let mut journal = joined();
+        journal.own_state(1, 123, Location::Joined(ROOM), 2_000, true);
+        assert!(actions(&journal).is_empty());
+
+        journal.ready(1, 456);
+        journal.own_state(1, 123, Location::Joined(ROOM), 3_000, true);
+        assert!(actions(&journal).is_empty());
+        assert_eq!(journal.room(Some(1)), None);
+
+        journal.own_state(1, 456, Location::Joined(ROOM), 4_000, true);
+        assert_eq!(actions(&journal), [Action::Joined]);
+        journal.set_account(Some(2));
+        assert!(actions(&journal).is_empty());
     }
 
     #[test]
@@ -380,7 +438,7 @@ mod tests {
 
         let dm = Room { channel: 10, guild: None };
         let other_dm = Room { channel: 20, guild: None };
-        journal.own_state(1, 123, Location::Joined(dm), 2_000);
+        journal.own_state(1, 123, Location::Joined(dm), 2_000, false);
         journal.observe(2, Location::Joined(dm), flags, None, 2_100, FILTERS);
         journal.observe(2, Location::Joined(other_dm), flags, None, 2_200, FILTERS);
         assert_eq!(actions(&journal), [Action::Left]);
@@ -392,11 +450,11 @@ mod tests {
         journal.observe(2, Location::Joined(ROOM), Flags::default(), None, 1_100, FILTERS);
         journal.observe(2, Location::Left(ROOM.guild), Flags::default(), None, 1_200, FILTERS);
         assert_eq!(actions(&journal), [Action::Left]);
-        journal.own_state(1, 123, Location::Joined(SECOND), 2_000);
+        journal.own_state(1, 123, Location::Joined(SECOND), 2_000, true);
         assert!(actions(&journal).is_empty());
         journal.ready(1, 456);
         assert_eq!(journal.room(Some(1)), None);
-        journal.own_state(1, 456, Location::Joined(SECOND), 3_000);
+        journal.own_state(1, 456, Location::Joined(SECOND), 3_000, true);
         journal.set_account(Some(2));
         assert_eq!(journal.room(Some(2)), None);
         assert!(actions(&journal).is_empty());
@@ -415,6 +473,21 @@ mod tests {
         assert_eq!(journal.room(Some(1)), None);
         assert!(!journal.end_on_batch_transition(1, 123, Location::Joined(SECOND), 2_001));
         assert!(actions(&journal).is_empty());
+    }
+
+    #[test]
+    fn a_move_confirmed_by_a_batch_does_not_turn_into_an_arrival_on_the_single_update() {
+        let mut journal = joined();
+        assert!(journal.end_on_batch_transition(1, 123, Location::Joined(SECOND), 2_000));
+        journal.own_state(1, 999, Location::Left(ROOM.guild), 2_100, true);
+        journal.own_state(1, 123, Location::Joined(SECOND), 2_200, true);
+        assert_eq!(journal.room(Some(1)), Some(SECOND));
+        assert!(actions(&journal).is_empty());
+
+        assert!(journal.end_on_batch_transition(1, 123, Location::Joined(ROOM), 3_000));
+        journal.own_state(1, 123, Location::Left(ROOM.guild), 3_100, true);
+        journal.own_state(1, 123, Location::Joined(ROOM), 3_200, true);
+        assert_eq!(actions(&journal), [Action::Joined]);
     }
 
     #[test]
