@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { prepareFileExtensionCorrection, registerFixFileExtensions } from "../fix-file-extensions.mts";
 
@@ -61,11 +62,12 @@ const account = "123456789012345678";
 const otherAccount = "223456789012345678";
 const channelId = "323456789012345678";
 
-function fixture(save = async () => "saved", enabled = true) {
+function fixture(save = async () => "saved", enabled = true, { pick, commands = true } = {}) {
     const place = { currentUserId: account, channelId };
     const replies = [];
     const dialogs = [];
-    let command, schema, switchAccount, unload;
+    const picker = [], toasts = [];
+    let command, settingsSchema, switchAccount, unload;
     const settings = { fixFileExtensionsEnabled: false };
     const module = registerFixFileExtensions({
         platform: "windows",
@@ -73,20 +75,22 @@ function fixture(save = async () => "saved", enabled = true) {
         onUnload(listener) { unload = listener; },
         settings: {
             define(next) {
-                schema = next.fixFileExtensionsEnabled;
-                settings.fixFileExtensionsEnabled = schema.default;
+                settingsSchema = next;
+                settings.fixFileExtensionsEnabled = next.fixFileExtensionsEnabled.default;
                 return settings;
             }
         },
-        commands: { register(next) { command = next; } },
+        ...(commands && { commands: { register(next) { command = next; } } }),
         ui: {
             currentPlace: () => ({ ...place }),
+            toast(text) { toasts.push(text); },
+            ...(pick && { chooseLocalFiles(options) { picker.push(options); return pick(options); } }),
             offerFileDownload(file) { dialogs.push(file); return save(file); }
         }
     }, { enabled });
     return {
-        module, command, place, replies, dialogs, switchAccount, unload,
-        enable(value) { settings.fixFileExtensionsEnabled = value; schema.onChange(value); },
+        module, command, place, replies, dialogs, switchAccount, unload, settingsSchema, picker, toasts,
+        enable(value) { settings.fixFileExtensionsEnabled = value; settingsSchema.fixFileExtensionsEnabled.onChange(value); },
         execute(fichier, currentUserId = null, originChannelId = channelId) {
             return command.execute("", { currentUserId, channelId: originChannelId, options: { fichier }, reply: text => replies.push(text) });
         }
@@ -146,4 +150,104 @@ test("avoids a second native dialog, ignores stale replies and leaves an existin
     await exists.execute(file);
     assert.equal(exists.dialogs.length, 1);
     assert.match(exists.replies[0], /porte déjà ce nom/u);
+});
+
+test("native settings and Backpack select one local file and offer an explicit save without a command", async () => {
+    const picked = [Uint8Array.from(jpeg), Uint8Array.from(jpeg)];
+    let next = 0;
+    const copies = [];
+    const f = fixture(async file => {
+        copies.push(Uint8Array.from(file.data));
+        return "saved";
+    }, false, { pick: async () => [{ filename: "Vacances.JPE", data: picked[next++] }], commands: false });
+    const action = f.module.buttons[0];
+    assert.equal(f.command, undefined);
+    assert.equal(action.label, "Corriger un fichier local");
+    assert.equal(f.settingsSchema.fixFileExtensionsOpen.title, action.label);
+    f.settingsSchema.fixFileExtensionsOpen.onPress();
+    assert.match(f.toasts.at(-1), /Active la correction/u);
+    assert.deepEqual(f.picker, []);
+    f.enable(true);
+
+    f.settingsSchema.fixFileExtensionsOpen.onPress();
+    await setImmediate();
+    action.onPress();
+    await setImmediate();
+    assert.deepEqual(f.picker, Array.from({ length: 2 }, () => ({ maxBytes: 8 * 1024 * 1024, maxFiles: 1 })));
+    assert.deepEqual(f.dialogs.map(file => file.filename), ["Vacances.jpg", "Vacances.jpg"]);
+    assert.deepEqual(copies, [Uint8Array.from(jpeg), Uint8Array.from(jpeg)]);
+    assert.ok(picked.every(data => data.every(byte => byte === 0)));
+    assert.equal(f.toasts.filter(message => /copie a été enregistrée/u.test(message)).length, 2);
+});
+
+test("native selection rejects unverified and multiple files, and wipes even rejected selections", async () => {
+    const invalid = Uint8Array.from(png);
+    const multi = [Uint8Array.from(jpeg), Uint8Array.from(jpeg)];
+    const selections = [
+        null,
+        [{ filename: "photo.jpe", data: invalid }],
+        multi.map(data => ({ filename: "photo.jpe", data }))
+    ];
+    const f = fixture(undefined, true, { pick: async () => selections.shift() });
+    const open = f.module.buttons[0].onPress;
+    open();
+    await setImmediate();
+    assert.deepEqual(f.toasts, []);
+    open();
+    await setImmediate();
+    assert.match(f.toasts.at(-1), /ne correspond pas/u);
+    open();
+    await setImmediate();
+    assert.match(f.toasts.at(-1), /Sélectionne un seul fichier/u);
+    assert.deepEqual(f.dialogs, []);
+    assert.ok([invalid, ...multi].every(data => data.every(byte => byte === 0)));
+});
+
+test("switches, disable and unload during a native picker prevent opening the save dialog", async () => {
+    for (const change of ["switch", "disable", "unload"]) {
+        const deferred = Promise.withResolvers();
+        const picked = Uint8Array.from(jpeg);
+        const f = fixture(undefined, true, { pick: () => deferred.promise });
+        f.module.buttons[0].onPress();
+        await f.execute({ filename: "borrowed.jpe", data: jpeg });
+        assert.deepEqual(f.replies, ["Une copie est déjà en cours."]);
+        if (change === "switch") {
+            f.place.currentUserId = otherAccount;
+            f.switchAccount(otherAccount);
+            f.place.currentUserId = account;
+            f.switchAccount(account);
+        } else if (change === "disable") {
+            f.enable(false);
+            f.enable(true);
+        } else f.unload();
+        deferred.resolve([{ filename: "picked.jpe", data: picked }]);
+        await setImmediate();
+        assert.deepEqual(f.dialogs, []);
+        assert.deepEqual(f.toasts, []);
+        assert.ok(picked.every(byte => byte === 0));
+    }
+});
+
+test("the native save reports actual outcomes, suppresses stale completions and wipes its bytes", async () => {
+    for (const status of ["cancelled", "exists", "failed", "error", "stale"]) {
+        const deferred = Promise.withResolvers();
+        const bytes = Uint8Array.from(jpeg);
+        const f = fixture(() => deferred.promise, true, { pick: async () => [{ filename: "photo.jpe", data: bytes }] });
+        f.module.buttons[0].onPress();
+        await setImmediate();
+        assert.equal(f.dialogs.length, 1);
+        assert.ok(bytes.some(byte => byte !== 0));
+        if (status === "stale") {
+            f.place.currentUserId = otherAccount;
+            f.switchAccount(otherAccount);
+            assert.ok(bytes.every(byte => byte === 0));
+        }
+        if (status === "error") deferred.reject(new Error("internal picker error"));
+        else deferred.resolve(status === "stale" ? "saved" : status);
+        await setImmediate();
+        if (status === "exists") assert.match(f.toasts[0], /porte déjà ce nom/u);
+        else if (status === "failed" || status === "error") assert.match(f.toasts[0], /Impossible d’enregistrer/u);
+        else assert.deepEqual(f.toasts, []);
+        assert.ok(bytes.every(byte => byte === 0));
+    }
 });

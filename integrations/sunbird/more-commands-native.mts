@@ -13,7 +13,8 @@ type Guard = <Args extends unknown[]>(run: (...args: Args) => void) => (...args:
 
 export interface MoreCommandsNativeUi {
     supportsRevocablePageInput?: true;
-    openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+    supportsRevocablePageOnClose?: true;
+    openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
     copy?(text: string): void;
     toast?(message: string): void;
 }
@@ -71,8 +72,16 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
                     catch { if (current()) report("Impossible d’utiliser cet outil local."); }
                 };
             }
+            function userDismissed() {
+                if (view !== ticket) return;
+                view = undefined;
+                timer = undefined;
+            }
             try {
-                const page = open({ title, sections: build(guard) });
+                const page = open({
+                    title, sections: build(guard),
+                    ...(ui.supportsRevocablePageOnClose === true && { onClose: userDismissed })
+                });
                 if (current()) ticket.page = page;
                 else page.revoke();
             } catch {

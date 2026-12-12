@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -102,6 +102,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
                 return { revoke() {} };
             },
             ...(chooseLocalFile && { chooseLocalFile }),
+            ...(chooseLocalFiles && { chooseLocalFiles }),
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
             openUrl() { assert.fail("The fixture must not open a URL"); },
@@ -408,6 +409,25 @@ test("the bundled replacement editor writes the declared setting and changes the
     onPage("Enregistrer la règle");
     assert.equal(JSON.parse(f.values.textReplaceStringRules)[0].replace, "rendez-vous");
     assert.equal(intercept("rdv.", { channelId: "223456789012345678", currentUserId: account }), "rendez-vous");
+});
+
+test("the bundled file tools use the named native picker from settings", async () => {
+    const picked = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        chooseLocalFiles: async options => { picked.push({ ...options }); return null; },
+        initialSettings: { autoZipperEnabled: true, fixFileExtensionsEnabled: true }
+    });
+    f.descriptor.autoZipperOpen.onPress();
+    const chooseArchive = f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .find(action => action.label === "Choisir les fichiers…");
+    chooseArchive.onPress();
+    await Promise.resolve();
+    f.descriptor.fixFileExtensionsOpen.onPress();
+    await Promise.resolve();
+    assert.deepEqual(picked, [
+        { maxBytes: 8 * 1024 * 1024, maxFiles: 3 },
+        { maxBytes: 8 * 1024 * 1024, maxFiles: 1 }
+    ]);
 });
 
 test("the desktop bundle preserves the original AnonymiseFileNames modes in Classic backups", async () => {

@@ -8,6 +8,7 @@ import { resolveSunbirdCommandAccount } from "./command-account.mts";
 
 const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const title = "Corriger l’extension d’un fichier";
+const localLabel = "Corriger un fichier local";
 const maxBytes = 8 * 1024 * 1024;
 const aliases = {
     ogg: ["ogv", "oga", "ogx", "ogm", "spx", "aac", "wma"],
@@ -24,12 +25,17 @@ const mp4Brands = new Set(["isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7
 
 type Correction = { kind: "corrected"; filename: string; } | { kind: "unsafe-name" | "unchanged" | "unverified"; };
 type DownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
+type LocalFile = { filename: string; data: Uint8Array; };
+type Current = () => boolean;
+type Report = (message: string) => void;
 interface Context { currentUserId?: string | null; channelId?: string | null; options?: { fichier?: unknown; }; reply(text: string): void; }
 interface Host {
     platform?: string;
-    settings: { define(schema: { fixFileExtensionsEnabled: { type: "switch"; title: string; default: boolean; onChange(enabled: boolean): void; }; }):
-        { readonly fixFileExtensionsEnabled: boolean; }; };
-    commands: { register(command: {
+    settings: { define(schema: {
+        fixFileExtensionsEnabled: { type: "switch"; title: string; default: boolean; onChange(enabled: boolean): void; };
+        fixFileExtensionsOpen?: { type: "button"; title: string; onPress(): void; };
+    }): { readonly fixFileExtensionsEnabled: boolean; }; };
+    commands?: { register(command: {
         name: string; description: string;
         options: [{ name: "fichier"; type: "attachment"; description: string; required: true; }];
         execute(args: string, context: Context): Promise<void>;
@@ -38,7 +44,9 @@ interface Host {
     onUnload?(cleanup: () => void): void;
     ui: {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
-        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<DownloadResult>;
+        chooseLocalFiles?(options: { maxBytes: number; maxFiles: 1; }): Promise<LocalFile[] | null>;
+        offerFileDownload?(file: LocalFile): Promise<DownloadResult>;
+        toast?(message: string): void;
     };
 }
 
@@ -113,21 +121,115 @@ export function prepareFileExtensionCorrection(filename: unknown, data: Uint8Arr
     return { kind: "corrected", filename: output };
 }
 
+function fileBytes(value: unknown) {
+    if (!value || typeof value !== "object" || !("data" in value)) return;
+    const { data } = value;
+    if (data instanceof Uint8Array) return data;
+}
+
 export function registerFixFileExtensions(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { ui } = host;
     if (host.platform !== "windows" || typeof ui.currentPlace !== "function" || typeof ui.offerFileDownload !== "function"
-        || typeof host.commands?.register !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const download = ui.offerFileDownload.bind(ui);
+    const pick = typeof ui.toast === "function" && typeof ui.chooseLocalFiles === "function" ? ui.chooseLocalFiles.bind(ui) : undefined;
+    const register = typeof host.commands?.register === "function" ? host.commands.register.bind(host.commands) : undefined;
+    if (!pick && !register) return;
     let active = true;
     let busy = false;
     let generation = 0;
+    let cleanupPick: (() => void) | undefined;
+    const action = { label: localLabel, onPress() { void choose(); } };
     const settings = host.settings.define({
-        fixFileExtensionsEnabled: { type: "switch", title, default: defaults.enabled === true, onChange(enabled) { if (!enabled) generation++; } }
+        fixFileExtensionsEnabled: { type: "switch", title, default: defaults.enabled === true, onChange(enabled) { if (!enabled) invalidate(); } },
+        ...(pick && { fixFileExtensionsOpen: { type: "button", title: localLabel, onPress: action.onPress } })
     });
-    host.onAccountSwitch(() => { generation++; });
-    host.onUnload(() => { active = false; generation++; });
+    host.onAccountSwitch(invalidate);
+    host.onUnload(() => { active = false; invalidate(); });
 
-    host.commands.register({
+    function invalidate() {
+        generation++;
+        // The native save dialog already owns its own copy when a save is pending.
+        cleanupPick?.();
+    }
+
+    function currentScope(account: string, channelId?: string | null) {
+        const started = generation;
+        return () => active && started === generation && settings.fixFileExtensionsEnabled
+            && resolveSunbirdCommandAccount(ui, { currentUserId: account, channelId }) === account;
+    }
+
+    function ready(report: Report) {
+        if (!settings.fixFileExtensionsEnabled) {
+            report("Active la correction des extensions dans les réglages Midnightcord.");
+            return false;
+        }
+        if (busy) {
+            report("Une copie est déjà en cours.");
+            return false;
+        }
+        return true;
+    }
+
+    async function correct(file: unknown, current: Current, report: Report) {
+        if (!current()) return;
+        const data = fileBytes(file);
+        if (!file || typeof file !== "object" || !("filename" in file) || !data?.byteLength || data.byteLength > maxBytes) {
+            return report("Sélectionne un fichier local de 8 Mio maximum.");
+        }
+        const result = prepareFileExtensionCorrection(file.filename, data);
+        if (result.kind !== "corrected") return report({
+            "unsafe-name": "Le nom du fichier est invalide pour l’enregistrement.",
+            unchanged: "Aucune correction n’est prévue pour cette extension.",
+            unverified: "Le contenu du fichier ne correspond pas au format de l’extension proposée."
+        }[result.kind]);
+        if (!current()) return;
+        try {
+            const saved = await download({ filename: result.filename, data });
+            if (!current() || saved === "cancelled") return;
+            if (saved === "saved") report("La copie a été enregistrée avec l’extension corrigée.");
+            else if (saved === "exists") report("Un fichier porte déjà ce nom. Choisis une autre destination.");
+            else report("Impossible d’enregistrer la copie.");
+        } catch {
+            if (current()) report("Impossible d’enregistrer la copie.");
+        }
+    }
+
+    async function choose() {
+        if (!active || !pick) return;
+        const report = (message: string) => { try { ui.toast?.(message); } catch { } };
+        const account = resolveSunbirdCommandAccount(ui, {});
+        if (!account) return report("Compte Discord actif indisponible.");
+        if (!ready(report)) return;
+        const current = currentScope(account);
+        if (!current()) return;
+        busy = true;
+        let files: LocalFile[] | null | undefined;
+        try {
+            files = await pick({ maxBytes, maxFiles: 1 });
+            cleanupPick = erase;
+            if (!current() || files === null) return;
+            if (!Array.isArray(files) || files.length !== 1) return report("Sélectionne un seul fichier local.");
+            await correct(files[0], current, report);
+        } catch {
+            if (current()) report("Impossible de lire le fichier sélectionné.");
+        } finally {
+            erase();
+            busy = false;
+        }
+
+        function erase() {
+            const selected = files;
+            files = undefined;
+            if (cleanupPick === erase) cleanupPick = undefined;
+            if (!Array.isArray(selected)) return;
+            for (const file of selected) {
+                try { fileBytes(file)?.fill(0); } catch { }
+            }
+        }
+    }
+
+    register?.({
         name: "midnightcord-corriger-extension",
         description: "Enregistrer une copie locale avec une extension correspondant au format détecté",
         options: [{ name: "fichier", type: "attachment", description: "Fichier local de 8 Mio maximum", required: true }],
@@ -135,34 +237,19 @@ export function registerFixFileExtensions(host: Host, defaults: { enabled?: bool
             const account = resolveSunbirdCommandAccount(ui, context);
             if (!active || !account) return;
             const reply = (message: string) => { try { context.reply(message); } catch { } };
-            if (!settings.fixFileExtensionsEnabled) return reply("Active la correction des extensions dans les réglages Midnightcord.");
-            if (busy) return reply("Une copie est déjà en cours.");
-            const file = context.options?.fichier;
-            if (!file || typeof file !== "object" || !("filename" in file) || !("data" in file) || !(file.data instanceof Uint8Array)
-                || !file.data.byteLength || file.data.byteLength > maxBytes) return reply("Sélectionne un fichier local de 8 Mio maximum.");
-            const result = prepareFileExtensionCorrection(file.filename, file.data);
-            if (result.kind !== "corrected") return reply({
-                "unsafe-name": "Le nom du fichier est invalide pour l’enregistrement.",
-                unchanged: "Aucune correction n’est prévue pour cette extension.",
-                unverified: "Le contenu du fichier ne correspond pas au format de l’extension proposée."
-            }[result.kind]);
-
-            const started = generation;
-            const current = () => active && started === generation && settings.fixFileExtensionsEnabled
-                && resolveSunbirdCommandAccount(ui, { currentUserId: account, channelId: context.channelId }) === account;
+            if (!ready(reply)) return;
+            const current = currentScope(account, context.channelId);
             if (!current()) return;
             busy = true;
-            try {
-                const saved = await download({ filename: result.filename, data: file.data });
-                if (!current() || saved === "cancelled") return;
-                if (saved === "saved") reply("La copie a été enregistrée avec l’extension corrigée.");
-                else if (saved === "exists") reply("Un fichier porte déjà ce nom. Choisis une autre destination.");
-                else reply("Impossible d’enregistrer la copie.");
-            } catch {
-                if (current()) reply("Impossible d’enregistrer la copie.");
-            } finally { busy = false; }
+            try { await correct(context.options?.fichier, current, reply); }
+            finally { busy = false; }
         }
     });
 
-    return { title, description: "Vérifie le format et enregistre une copie avec /midnightcord-corriger-extension." };
+    return {
+        title,
+        description: pick ? "Vérifie le format du fichier choisi avant d’enregistrer une copie avec la bonne extension."
+            : "Vérifie le format et enregistre une copie avec /midnightcord-corriger-extension.",
+        ...(pick && { buttons: [action] })
+    };
 }

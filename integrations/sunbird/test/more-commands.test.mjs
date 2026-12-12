@@ -14,7 +14,7 @@ const otherAccount = "223456789012345678";
 
 function fixture({
     enabled = true, random = 0, date = new Date(2026, 11, 11, 14, 15, 16), native = false,
-    withCommands = true, canCopy = true, controlledTime = false
+    withCommands = true, canCopy = true, controlledTime = false, userDismissal = false
 } = {}) {
     let command, countdown, launcher, changeSetting;
     const settings = { moreCommandsEnabled: false };
@@ -42,6 +42,7 @@ function fixture({
         ...(native && {
             ui: {
                 supportsRevocablePageInput: true,
+                ...(userDismissal && { supportsRevocablePageOnClose: true }),
                 currentPlace: () => ({ ...place }),
                 openRevocablePage(options) {
                     const page = { ...options, revoked: false, revoke() { this.revoked = true; } };
@@ -281,6 +282,23 @@ test("the native countdown keeps one-second local cadence without reopening a di
     await f.tick();
     assert.equal(f.pages.length, pageCount);
     assert.deepEqual(f.notices.slice(-3), ["2…", "1…", "🎉 Go !"]);
+    assert.equal(f.ticks.length, 0);
+});
+
+test("dismissing the native progress page cancels subsequent ticks on the current SDK", async () => {
+    const f = fixture({ native: true, withCommands: false, controlledTime: true, userDismissal: true });
+    f.launcher.onPress();
+    f.press("Compte à rebours");
+    const previous = f.pages.at(-1);
+    f.press("Lancer le compte à rebours");
+    const page = f.pages.at(-1);
+    previous.onClose();
+    await f.tick();
+    assert.deepEqual(f.notices, ["2…"]);
+    page.onClose();
+    await f.tick();
+    assert.deepEqual(f.notices, ["2…"]);
+    assert.equal(f.pages.at(-1), page);
     assert.equal(f.ticks.length, 0);
 });
 

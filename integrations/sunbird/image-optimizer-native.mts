@@ -26,6 +26,7 @@ export interface ImageOptimizerNativeUi {
     openRevocablePage?(page: { title: string; sections: Section[]; }): Page;
     choose?(sheet: { title: string; options: string[]; }): Promise<number>;
     chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+    chooseLocalFiles?(options: { maxBytes: number; maxFiles: 1; }): Promise<ImageOptimizerInput[] | null>;
     addMessageAction?(options: {
         label: string;
         visible(context: MessageContext): boolean;
@@ -55,7 +56,20 @@ export const maxNativeImageOptimizerBytes = 8 * 1024 * 1024;
 const panelTitle = "ImageOptimizer";
 const localLabel = "Optimiser une image locale";
 const formats = [{ label: "WebP", value: "image/webp" }, { label: "JPEG", value: "image/jpeg" }, { label: "PNG", value: "image/png" }] as const;
-const extensions = /\.(?:png|jpe?g|webp)(?![\s\S])/i;
+const extensions = /\.(png|jpe?g|webp)(?![\s\S])/i;
+const unsafeFilename = /[\\/:*?"<>|\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
+const deviceName = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?![\s\S])/iu;
+
+function localImageName(value: unknown) {
+    if (typeof value !== "string" || value.length > 255 || unsafeFilename.test(value)) return "image";
+    const name = value.normalize("NFC");
+    const extension = extensions.exec(name);
+    if (!extension) return "image";
+    // Keep the entire last character within the companion's 100-unit stem limit.
+    const stem = name.slice(0, extension.index).trim().slice(0, 100).replace(/[\uD800-\uDBFF]$/, "").trim();
+    if (!stem || deviceName.test(stem.split(".")[0].trimEnd())) return "image";
+    return stem + "." + extension[1].toLowerCase();
+}
 
 function attachments({ channelId, messageId, message }: MessageContext) {
     if (!isSnowflake(channelId) || !isSnowflake(messageId) || message?.id !== messageId || message.channel_id !== channelId
@@ -78,10 +92,11 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
     if (ui?.supportsRevocablePageInput !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
-    const chooseFile = ui.chooseLocalFile?.bind(ui);
+    const chooseFile = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    const chooseFiles = typeof ui.chooseLocalFiles === "function" ? ui.chooseLocalFiles.bind(ui) : undefined;
     const choose = ui.choose?.bind(ui);
     const fetch = ui.addMessageAction && host.fetchBytes?.bind(host);
-    if (!chooseFile && !fetch) return;
+    if (!chooseFiles && !chooseFile && !fetch) return;
 
     interface View { page?: Page; frame?: object; forgetCode(): void; }
     let view: View | undefined;
@@ -105,6 +120,36 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
         view = undefined;
         previous?.forgetCode();
         close(previous);
+    }
+
+    async function localFile(current: Current): Promise<ImageOptimizerInput | undefined> {
+        if (!chooseFiles) {
+            const data = await chooseFile?.({ maxBytes: maxNativeImageOptimizerBytes });
+            if (data instanceof Uint8Array) return { filename: "image", data };
+            return;
+        }
+        const files = await chooseFiles({ maxBytes: maxNativeImageOptimizerBytes, maxFiles: 1 });
+        if (files === null) return;
+        let accepted: Uint8Array | undefined;
+        try {
+            if (!current()) return;
+            if (!Array.isArray(files) || files.length !== 1) throw new Error();
+            const [file] = files;
+            const data = file?.data;
+            if (!(data instanceof Uint8Array) || !data.byteLength || data.byteLength > maxNativeImageOptimizerBytes) throw new Error();
+            const filename = localImageName(file.filename);
+            accepted = data;
+            return { filename, data };
+        } finally {
+            if (Array.isArray(files)) {
+                for (const file of files) {
+                    try {
+                        const data = file?.data;
+                        if (data instanceof Uint8Array && data !== accepted) data.fill(0);
+                    } catch { }
+                }
+            }
+        }
     }
 
     function prompt(stillHere: Current, load: Load, submitLabel: string) {
@@ -209,13 +254,10 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
 
     return {
         label: localLabel,
-        openFile: chooseFile && (() => {
+        openFile: (chooseFiles || chooseFile) && (() => {
             const account = foreground();
             if (!account) return report("Compte Discord actif indisponible.");
-            prompt(() => foreground() === account, async () => {
-                const data = await chooseFile({ maxBytes: maxNativeImageOptimizerBytes });
-                if (data instanceof Uint8Array) return { filename: "image", data };
-            }, "Choisir l’image…");
+            prompt(() => foreground() === account, localFile, "Choisir l’image…");
         }),
         registerMessageAction() {
             if (!fetch) return;

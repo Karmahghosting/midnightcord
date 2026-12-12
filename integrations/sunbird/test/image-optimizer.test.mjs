@@ -57,6 +57,7 @@ async function setup(t, choose, waitForResize, offerFileDownload, native, comman
     let command, toggle, accountSwitch, unload, open;
     const state = {};
     const methods = [];
+    const names = [];
     const dialog = [];
     const module = registerImageOptimizer({
         settings: { define(schema) {
@@ -81,6 +82,7 @@ async function setup(t, choose, waitForResize, offerFileDownload, native, comman
         fetch(url, { method, body, headers }) {
             assert.match(url, /^http:\/\/127\.0\.0\.1:43921\/v1\/image/);
             methods.push(method);
+            if (method === "POST") names.push(JSON.parse(body).filename);
             return call(method, new URL(url).pathname, { body, headers });
         }
     }, { enabled: true });
@@ -98,7 +100,7 @@ async function setup(t, choose, waitForResize, offerFileDownload, native, comman
         assert.equal(returned, undefined, "a returned message would be sent to the channel");
         return replies;
     }
-    return { directory, module, run, methods, dialog, call, code: companion.code, count: () => count,
+    return { directory, module, run, methods, names, dialog, call, code: companion.code, count: () => count,
         command, open, accountSwitch, unload,
         toggle(enabled) { state.imageOptimizerEnabled = enabled; toggle(enabled); } };
 }
@@ -197,7 +199,7 @@ const attachmentId = "523456789012345678";
 const originalUrl = "https://cdn.discordapp.com/attachments/" + channelId + "/" + attachmentId + "/photo.png";
 const pngOptions = { maximum: 1920, format: "image/png", quality: 0.85, background: "#ffffff" };
 
-function nativeFixture({ pick, fetchBytes, choose, options = pngOptions } = {}) {
+function nativeFixture({ pick, pickNamed, fetchBytes, choose, options = pngOptions } = {}) {
     const pages = [];
     const toasts = [];
     const place = { currentUserId: user, channelId };
@@ -209,6 +211,7 @@ function nativeFixture({ pick, fetchBytes, choose, options = pngOptions } = {}) 
             currentPlace: () => ({ ...place }),
             supportsRevocablePageInput: true,
             chooseLocalFile: pick,
+            chooseLocalFiles: pickNamed,
             ...(choose && { choose }),
             openRevocablePage(spec) {
                 const state = { spec, revoked: false };
@@ -298,6 +301,65 @@ test("native settings and Backpack configure an image before choosing a file, wi
     assert.ok(!JSON.stringify({ pages: native.pages, toasts: native.toasts, dialog: view.dialog }).includes(view.code));
 });
 
+test("the named picker sends only safe normalized local basenames to the companion", async t => {
+    const longStem = "x".repeat(99);
+    const cases = [
+        ["E\u0301te\u0301 2026.PNG", "Été 2026.png", "Été 2026-optimisee.png"],
+        ["C:\\private-folder\\holiday.png", "image", "image-optimisee.png"],
+        ["private-folder/holiday.webp", "image", "image-optimisee.png"],
+        ["secret\u202egpj.png", "image", "image-optimisee.png"],
+        ["holiday:stream.jpeg", "image", "image-optimisee.png"],
+        ["NUL.backup.jpg", "image", "image-optimisee.png"],
+        ["unknown.gif", "image", "image-optimisee.png"],
+        [longStem + "🧪.png", longStem + ".png", longStem + "-optimisee.png"]
+    ];
+    const selected = cases.map(([filename]) => [{ filename, data: Uint8Array.from(source) }]);
+    const saves = [];
+    let turns = 0;
+    const native = nativeFixture({
+        async pickNamed(options) {
+            assert.deepEqual(options, { maxBytes: 8 * 1024 * 1024, maxFiles: 1 });
+            return selected[turns++];
+        },
+        pick() { assert.fail("the legacy picker must stay closed when named selection is available"); }
+    });
+    const view = await setup(t, undefined, undefined, async file => {
+        assert.deepEqual(file.data, Uint8Array.from(source));
+        saves.push(file.filename);
+        return "saved";
+    }, native, false);
+    for (let index = 0; index < cases.length; index++) {
+        view.open.onPress();
+        native.field("Code temporaire du compagnon").onSubmit(view.code);
+        native.press("PNG");
+        native.press("Choisir l’image…");
+        await until(() => saves.length === index + 1 && native.pages.at(-1).revoked);
+        assert.ok(selected[index][0].data.every(byte => byte === 0));
+    }
+    assert.deepEqual(view.names, cases.map(([, sent]) => sent));
+    assert.deepEqual(saves, cases.map(([, , saved]) => saved));
+    assert.doesNotMatch(JSON.stringify(view.dialog), /private-folder|holiday:stream/u);
+});
+
+test("named picker cancellation and invalid batches never reopen the legacy picker", async t => {
+    const bytes = [Uint8Array.from(source), Uint8Array.from(source)];
+    const responses = [null, bytes.map(data => ({ filename: "image.png", data }))];
+    let picks = 0;
+    const native = nativeFixture({
+        async pickNamed() { picks++; return responses.shift(); },
+        pick() { assert.fail("the legacy picker must not reopen"); }
+    });
+    const view = await setup(t, undefined, undefined, undefined, native, false);
+    for (let attempt = 0; attempt < 2; attempt++) {
+        view.open.onPress();
+        native.field("Code temporaire du compagnon").onSubmit(view.code);
+        native.press("Choisir l’image…");
+        await until(() => picks === attempt + 1 && native.pages.at(-1).revoked);
+    }
+    assert.deepEqual(view.methods, []);
+    assert.ok(bytes.every(data => data.every(byte => byte === 0)));
+});
+
 test("message menu processes only the visible original CDN attachment explicitly selected", async t => {
     const chosen = photo();
     const secondId = "623456789012345678";
@@ -338,12 +400,14 @@ test("message menu processes only the visible original CDN attachment explicitly
 });
 
 test("discards a late file or CDN response after a switch, attachment change or disable", async t => {
-    for (const reason of ["account", "attachment", "disable"]) {
+    for (const reason of ["account", "named account", "attachment", "disable"]) {
         const response = Promise.withResolvers();
         const started = Promise.withResolvers();
         const bytes = Uint8Array.from(source);
         const native = nativeFixture(reason === "attachment" ? {
             fetchBytes() { started.resolve(); return response.promise; }
+        } : reason === "named account" ? {
+            pickNamed() { started.resolve(); return response.promise; }
         } : {
             pick() { started.resolve(); return response.promise; }
         });
@@ -354,10 +418,11 @@ test("discards a late file or CDN response after a switch, attachment change or 
         native.field("Code temporaire du compagnon").onSubmit(view.code);
         native.press(reason === "attachment" ? "Préparer une copie" : "Choisir l’image…");
         await started.promise;
-        if (reason === "account") view.accountSwitch("234567890123456789");
+        if (reason === "account" || reason === "named account") view.accountSwitch("234567890123456789");
         else if (reason === "attachment") message.message.attachments[0].is_spoiler = true;
         else view.toggle(false);
-        response.resolve(reason === "attachment" ? { status: 200, body: bytes } : bytes);
+        response.resolve(reason === "attachment" ? { status: 200, body: bytes }
+            : reason === "named account" ? [{ filename: "image.PNG", data: bytes }] : bytes);
         await until(() => bytes.every(byte => byte === 0));
         assert.deepEqual(view.methods, []);
         assert.ok(native.pages.every(page => page.revoked));

@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { createAnonymisedFilename, registerAnonymiseFileNames } from "../anonymise-file-names.mts";
 
@@ -13,7 +14,7 @@ const options = {
     method: "random", randomisedLength: 7, consistent: "copie", dateFormat: "YYYY-MM-DD_HH-mm-ss-SSS", spoilerMessages: false
 };
 
-function fixture(save = async () => "saved", defaults = {}) {
+function fixture(save = async () => "saved", defaults = {}, { pick, withCommands = true } = {}) {
     let schema;
     let command;
     let switchAccount;
@@ -22,6 +23,7 @@ function fixture(save = async () => "saved", defaults = {}) {
     const place = { currentUserId: account, channelId };
     const replies = [];
     const dialogs = [];
+    const notices = [];
     const host = {
         platform: "windows",
         settings: {
@@ -31,17 +33,18 @@ function fixture(save = async () => "saved", defaults = {}) {
                 return settings;
             }
         },
-        commands: { register(next) { command = next; } },
+        commands: withCommands ? { register(next) { command = next; } } : undefined,
         ui: {
             currentPlace: () => ({ ...place }),
-            offerFileDownload(file) { dialogs.push(file); return save(file); }
+            offerFileDownload(file) { dialogs.push({ filename: file.filename, data: new Uint8Array(file.data) }); return save(file); },
+            ...(pick && { chooseLocalFiles: pick, toast(message) { notices.push(message); } })
         },
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; }
     };
     const module = registerAnonymiseFileNames(host, defaults);
     return {
-        module, schema, command, settings, place, replies, dialogs, switchAccount, unload,
+        module, schema, command, settings, place, replies, dialogs, notices, switchAccount, unload,
         set(key, value) { settings[key] = value; schema[key].onChange?.(value); },
         run(file, currentUserId = null) {
             return command.execute("", { currentUserId, channelId, options: { fichier: file }, reply: value => replies.push(value) });
@@ -147,4 +150,102 @@ test("keeps one native dialog in flight and ignores a stale or cancelled complet
         assert.equal(f.dialogs.length, 1);
         assert.deepEqual(f.replies, ["Une copie est déjà en cours."]);
     }
+});
+
+test("native settings and Backpack select one file and save the exact bytes without a channel or command", async () => {
+    const data = Uint8Array.of(7, 9, 0, 120);
+    const originalBytes = data.slice();
+    const selection = [];
+    let offeredBytes;
+    const f = fixture(async file => {
+        offeredBytes = file.data;
+        return "saved";
+    }, { enabled: true, method: 1, consistent: "copie" }, {
+        withCommands: false,
+        async pick(options) {
+            selection.push(options);
+            return [{ filename: "SPOILER_mat-dossier.TAR.GZ", data }];
+        }
+    });
+    f.place.channelId = null;
+    assert.equal(f.command, undefined);
+    assert.equal(f.schema.anonymiseFileNamesOpen.onPress, f.module.buttons[0].onPress);
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    assert.deepEqual(selection, [{ maxBytes: 8 * 1024 * 1024, maxFiles: 1 }]);
+    assert.deepEqual(f.dialogs, [{ filename: "SPOILER_copie.TAR.GZ", data: originalBytes }]);
+    assert.deepEqual(f.notices, ["Copie enregistrée sous « SPOILER_copie.TAR.GZ »."]);
+    assert.doesNotMatch(JSON.stringify(f.notices), /mat-dossier/u);
+    assert.ok(data.every(value => !value));
+    assert.ok(offeredBytes.every(value => !value));
+    assert.deepEqual(f.replies, []);
+});
+
+test("native input and inherited naming options stay bounded for all four ordinals", async () => {
+    const names = [/^[0123456789bdfhjkmnpqrstvwxz]{7}\.tar\.gz$/, /^copie\.tar\.gz$/, /^\d{13}\.tar\.gz$/, /^capture-\d{4}\.tar\.gz$/];
+    for (const [method, name] of names.entries()) {
+        const f = fixture(undefined, { enabled: true, method, consistent: "copie", dateFormat: "capture-YYYY" }, {
+            pick: () => [{ filename: original, data: Uint8Array.of(9) }]
+        });
+        f.schema.anonymiseFileNamesOpen.onPress();
+        await setImmediate();
+        assert.match(f.dialogs[0].filename, name);
+    }
+
+    for (const choice of ["cancel", "binary", "path", "overflow", "extra"]) {
+        const data = choice === "overflow" ? new Uint8Array(8 * 1024 * 1024 + 1).fill(1) : Uint8Array.of(9);
+        const file = { filename: choice === "path" ? "../path.txt" : original, data };
+        const selected = choice === "cancel" ? null : choice === "extra" ? [file, { filename: "extra.txt", data }] : [file];
+        if (choice === "binary") file.data = null;
+        const f = fixture(undefined, { enabled: true }, { pick: () => selected });
+        f.schema.anonymiseFileNamesOpen.onPress();
+        await setImmediate();
+        assert.deepEqual(f.dialogs, []);
+        if (choice === "cancel") assert.deepEqual(f.notices, []);
+        else assert.equal(f.notices.length, 1);
+        if (choice !== "cancel" && choice !== "binary") assert.ok(data.every(value => !value));
+    }
+});
+
+test("a stale picker or save keeps the operation exclusive and never acknowledges another account", async () => {
+    const picker = Promise.withResolvers();
+    const saver = Promise.withResolvers();
+    const late = Uint8Array.of(7);
+    const nativeData = Uint8Array.of(9);
+    let opened = 0;
+    let saves = 0;
+    const f = fixture(() => ++saves === 1 ? saver.promise : "saved", { enabled: true, method: 1, consistent: "first" }, {
+        pick() {
+            if (++opened === 1) return picker.promise;
+            return [{ filename: original, data: nativeData }];
+        }
+    });
+    f.schema.anonymiseFileNamesOpen.onPress();
+    f.place.currentUserId = otherAccount;
+    f.switchAccount(otherAccount);
+    f.schema.anonymiseFileNamesOpen.onPress();
+    assert.match(f.notices.at(-1), /copie est déjà en cours/);
+    const borrowed = Uint8Array.of(10);
+    await f.run({ filename: original, data: borrowed });
+    assert.match(f.replies.at(-1), /copie est déjà en cours/);
+    picker.resolve([{ filename: original, data: late }]);
+    await setImmediate();
+    assert.ok(late.every(value => !value));
+    assert.deepEqual(f.dialogs, []);
+
+    f.schema.anonymiseFileNamesOpen.onPress();
+    f.set("anonymiseFileNamesConsistent", "second");
+    await setImmediate();
+    assert.equal(f.dialogs[0].filename, "first.tar.gz");
+    f.place.currentUserId = account;
+    f.switchAccount(account);
+    f.schema.anonymiseFileNamesOpen.onPress();
+    assert.match(f.notices.at(-1), /copie est déjà en cours/);
+    saver.resolve("saved");
+    await setImmediate();
+    assert.ok(nativeData.every(value => !value));
+    assert.ok(f.notices.every(message => !message.startsWith("Copie enregistrée")));
+    await f.run({ filename: original, data: borrowed });
+    assert.equal(f.dialogs[1].filename, "second.tar.gz");
+    assert.deepEqual(borrowed, Uint8Array.of(10));
 });
