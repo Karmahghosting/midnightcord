@@ -16,14 +16,15 @@ async function startFixture(entry, {
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
-    supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false, initialSettings = {}
+    supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
         ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"] }),
         define: {
-            MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
+            MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(initialPreferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
@@ -34,6 +35,7 @@ async function startFixture(entry, {
         }
     });
     let descriptor;
+    const definitions = [];
     const values = {};
     const commands = new Map();
     const composer = [];
@@ -76,11 +78,15 @@ async function startFixture(entry, {
             ...(requestSidecarRead && { requestSidecarRead }),
             ...(requestSidecarWrite && { requestSidecarWrite }),
             define(schema) {
-                assert.equal(descriptor, undefined, "one native settings page per bundle");
+                if (descriptor) {
+                    assert.equal(redefineSettings, true, "one native settings page per bundle");
+                    assert.deepEqual(Object.keys(descriptor), Object.keys(schema));
+                }
                 descriptor = schema;
+                definitions.push(schema);
                 const storage = {};
                 for (const [key, spec] of Object.entries(schema)) {
-                    values[key] = initialSettings[key] ?? spec.default;
+                    if (!Object.hasOwn(values, key)) values[key] = initialSettings[key] ?? spec.default;
                     Object.defineProperty(storage, key, {
                         enumerable: true,
                         get: () => values[key],
@@ -186,22 +192,44 @@ async function startFixture(entry, {
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
+    return { get descriptor() { return descriptor; }, definitions, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
         menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications };
 }
 
 test("the desktop bundle reads the native interface language when Backpack opens", async () => {
-    const f = await startFixture("desktop-suite-entry.mjs");
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        redefineSettings: true, initialSettings: { copyUserMentionEnabled: true }
+    });
     const catalogue = f.descriptor.midnightcordPlugins;
     assert.equal(f.descriptor.midnightcordLanguage.type, "select");
     catalogue.onPress();
     assert.equal(f.privatePages.at(-1).title, "Modules de Midnightcord");
 
     f.values.midnightcordLanguage = "es";
-    catalogue.onPress();
+    f.descriptor.midnightcordLanguage.onChange("es");
+    assert.equal(f.definitions.length, 2);
+    assert.equal(f.descriptor.midnightcordPlugins.title, "Complementos de Midnightcord");
+    assert.equal(f.descriptor.midnightcordPlugins.onPress, catalogue.onPress);
+    assert.equal(f.values.copyUserMentionEnabled, true);
+    assert.equal(f.descriptor.copyUserMentionEnabled.type, "switch");
+    f.descriptor.midnightcordPlugins.onPress();
     const translated = f.privatePages.at(-1);
     assert.equal(translated.title, "Complementos de Midnightcord");
     assert.equal(translated.sections[0].buttons[0].label, "Ordenar");
+});
+
+test("the saved language takes precedence over a local Classic build default", async () => {
+    const initialPreferences = { AutoTranslateMidnightcord: { language: "zh" } };
+    const imported = await startFixture("desktop-suite-entry.mjs", { initialPreferences });
+    assert.equal(imported.definitions.length, 1);
+    assert.equal(imported.descriptor.midnightcordPlugins.title, "Midnightcord 插件");
+    const saved = await startFixture("desktop-suite-entry.mjs", {
+        initialPreferences, redefineSettings: true, initialSettings: { midnightcordLanguage: "en", copyUserUrlsEnabled: true }
+    });
+    assert.equal(saved.definitions.length, 2);
+    assert.equal(saved.descriptor.midnightcordPlugins.title, "Midnightcord plugins");
+    assert.equal(saved.values.copyUserUrlsEnabled, true);
+    assert.equal(saved.values.midnightcordLanguage, "en");
 });
 
 test("the built desktop bundle suppresses only managed message banners when the foreground account is sharing", async () => {

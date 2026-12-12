@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import type { MidnightcordLanguage } from "./auto-translate-midnightcord.mts";
 import type { MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
+import { messageLoggerLabel } from "./message-logger-locale.mts";
 import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
 import { isMessageLoggerPageSize, messageLoggerPageSizes } from "./message-logger-options.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -36,7 +38,7 @@ export function isMessageLoggerHistoryKind(value: unknown): value is MessageLogg
 }
 type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; };
 type MessageLoggerDiffOptions = {
-    showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>;
+    showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>; language?: MidnightcordLanguage;
 };
 type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
@@ -50,7 +52,6 @@ export const messageLoggerMaxQueryLength = 120;
 export const messageLoggerRedactedText = "[texte sensible masqué]";
 export const messageLoggerLiveExportTitle = "Exporter le filtre en texte";
 
-const title = "Historique des messages";
 const maximumPreview = maximumMessageLoggerDiffText;
 const maximumInlineVersions = 4;
 const maximumInlineLength = 1_800;
@@ -58,8 +59,8 @@ const maximumMarkers = 64;
 const existingMarkers = /\[[+-]|[+-]\]/u;
 const webLink = /(?:^|[\s([<])(?:https?:\/\/|www\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?(?=$|[/?#\s)>\]]|[.,!;:](?:$|\s))/i;
 
-function preview(text: string, limit = maximumPreview) {
-    if (!text.length) return "Aucun texte.";
+function preview(text: string, limit = maximumPreview, language: MidnightcordLanguage = "fr") {
+    if (!text.length) return messageLoggerLabel(language, "noText");
     if (text.length <= limit) return text;
     let end = limit - 1;
     const last = text.charCodeAt(end - 1);
@@ -67,9 +68,10 @@ function preview(text: string, limit = maximumPreview) {
     return text.slice(0, end) + "…";
 }
 
-function dateLabel(timestamp: number) {
+function dateLabel(timestamp: number, language: MidnightcordLanguage = "fr") {
     const date = new Date(timestamp);
-    if (!Number.isFinite(date.getTime())) return "Date indisponible.";
+    if (!Number.isFinite(date.getTime())) return messageLoggerLabel(language, "unavailableDate");
+    if (language !== "fr") return date.toISOString().replace("T", " ").slice(0, -5) + " UTC";
     const two = (value: number) => String(value).padStart(2, "0");
     return `${two(date.getUTCDate())}/${two(date.getUTCMonth() + 1)}/${date.getUTCFullYear()} à `
         + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
@@ -82,6 +84,7 @@ function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): M
         || existingMarkers.test(entry.before) || existingMarkers.test(entry.after)) return;
     const parts = messageLoggerTextDiff(entry.before, entry.after);
     if (!parts || parts.length > maximumMarkers) return;
+    const language = options.language ?? "fr";
     const marked = (part: typeof parts[number]) => {
         if (part.kind === "removed") return `[-${part.text}-]`;
         if (part.kind === "added") return `[+${part.text}+]`;
@@ -92,26 +95,29 @@ function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): M
         const updated = parts.filter(part => part.kind !== "removed").map(marked).join("");
         if (original.length > maximumPreview || updated.length > maximumPreview) return;
         return [
-            { type: "text", title: "Avant (− retiré)", text: preview(original) },
-            { type: "text", title: "Après (+ ajouté)", text: preview(updated) }
+            { type: "text", title: messageLoggerLabel(language, "removedDiff"), text: preview(original, maximumPreview, language) },
+            { type: "text", title: messageLoggerLabel(language, "addedDiff"), text: preview(updated, maximumPreview, language) }
         ];
     }
     const text = parts.map(marked).join("");
-    if (text.length <= maximumPreview) return [{ type: "text", title: "Différence (− retiré, + ajouté)", text }];
+    if (text.length <= maximumPreview) return [{ type: "text", title: messageLoggerLabel(language, "inlineDiff"), text }];
 }
 
 function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogTextSection[] {
+    const language = options.language ?? "fr";
     const edit = entry.kind === "edit";
-    let label = edit ? "Message modifié" : "Message supprimé";
-    if (!edit && entry.ghostPing === "direct") label = "Mention directe supprimée";
-    if (!edit && entry.ghostPing === "general") label = "Mention générale supprimée";
-    const sections: MessageLogTextSection[] = [{ type: "text", title: label, text: dateLabel(entry.timestamp) }];
+    const label = edit ? "edited" : entry.ghostPing === "direct" ? "directMentionDeleted"
+        : entry.ghostPing === "general" ? "generalMentionDeleted" : "deleted";
+    const sections: MessageLogTextSection[] = [{
+        type: "text", title: messageLoggerLabel(language, label), text: dateLabel(entry.timestamp, language)
+    }];
     const differences = diffSections(entry, options);
     if (differences) sections.push(...differences);
     else {
-        sections.push({ type: "text", title: edit ? "Avant" : "Dernier texte enregistré", text: preview(entry.before) });
-        if (edit) sections.push({ type: "text", title: "Après",
-            text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
+        sections.push({ type: "text", title: messageLoggerLabel(language, edit ? "before" : "lastText"),
+            text: preview(entry.before, maximumPreview, language) });
+        if (edit) sections.push({ type: "text", title: messageLoggerLabel(language, "after"),
+            text: entry.after === undefined ? messageLoggerLabel(language, "unavailableEdit") : preview(entry.after, maximumPreview, language) });
     }
     return sections;
 }
@@ -142,7 +148,9 @@ export function messageLoggerHistoryPage(
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
-    if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
+    const language = options.language ?? "fr";
+    const title = messageLoggerLabel(language, "history");
+    if (!entries.length) return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "empty") }] };
     const pageSize = isMessageLoggerPageSize(options.pageSize) ? options.pageSize : messageLoggerPageSizes[0];
     const lastPage = Math.ceil(entries.length / pageSize) - 1;
     const current = Math.min(lastPage, Math.max(0, Number.isFinite(page) ? Math.trunc(page) : 0));
@@ -150,7 +158,8 @@ export function messageLoggerHistoryPage(
     const sections: MessageLogSection[] = [];
     const displayedMessages = new Set<string>();
 
-    if (lastPage > 0) sections.push({ type: "text", text: `Page ${current + 1} sur ${lastPage + 1}` });
+    if (lastPage > 0) sections.push({ type: "text", text: messageLoggerLabel(language, "page")
+        .replace("{page}", String(current + 1)).replace("{total}", String(lastPage + 1)) });
     for (const entry of entries.slice(start, start + pageSize)) {
         sections.push(...messageSections(entry, options));
         const { messageId } = entry;
@@ -171,8 +180,8 @@ export function messageLoggerHistoryPage(
         }] });
     }
     const buttons: Button[] = [];
-    if (current > 0) buttons.push({ label: "Page précédente", onPress() { navigate(current - 1); } });
-    if (current < lastPage) buttons.push({ label: "Page suivante", onPress() { navigate(current + 1); } });
+    if (current > 0) buttons.push({ label: messageLoggerLabel(language, "previousPage"), onPress() { navigate(current - 1); } });
+    if (current < lastPage) buttons.push({ label: messageLoggerLabel(language, "nextPage"), onPress() { navigate(current + 1); } });
     if (buttons.length) sections.push({ type: "buttons", buttons });
     return { title, sections };
 }
@@ -268,10 +277,12 @@ export function filteredMessageLoggerHistoryPage(
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
+    const language = options.language ?? "fr";
+    const title = messageLoggerLabel(language, "history");
     const { kind } = filter;
     const search = parseSearch(filter.query === undefined ? "" : filter.query);
     if (!search || !isMessageLoggerHistoryKind(kind)) {
-        return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
+        return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "invalidFilter") }] };
     }
     const { filters, text } = search;
     const matches = kind === "all" && !search.query ? entries : entries.filter(entry => (kind === "all" || entry.kind === kind
@@ -279,7 +290,7 @@ export function filteredMessageLoggerHistoryPage(
         && filters.every(matchesFilter => matchesFilter(entry, options.scope))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length && (kind !== "all" || search.query)) {
-        return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
+        return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "noMatches") }] };
     }
     const result = messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);
     const exportSelection = options.exportSelection;

@@ -4,6 +4,7 @@
  */
 
 import { isObject, parseBackup, parseBackupObject, type JsonObject } from "../../src/midnightcordplugins/vencordMigration/engine";
+import { readMidnightcordLanguage } from "./auto-translate-midnightcord.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField } from "./custom-command-tags.mts";
 import { messageLoggerExclusionFields, parseMessageLoggerExclusions } from "./message-logger-exclusions.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
@@ -11,7 +12,9 @@ import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields
 
 export type SunbirdPreferenceValue = boolean | number | string;
 export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
-export interface SunbirdPreferenceOptions { preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; }
+export interface SunbirdPreferenceOptions {
+    preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; includeLocalLanguage?: boolean;
+}
 
 export function includesSunbirdPreferences(preferences: SunbirdPreferences, patch: SunbirdPreferences) {
     return Object.entries(patch).every(([plugin, fields]) => {
@@ -36,7 +39,7 @@ export function readSunbirdPreferencesFromObject(data: unknown, options?: Sunbir
 }
 
 function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["settings"], {
-    preserveMissing = false, includeLocalLoggerExclusions = false
+    preserveMissing = false, includeLocalLoggerExclusions = false, includeLocalLanguage = false
 }: SunbirdPreferenceOptions = {}) {
     const preferences: SunbirdPreferences = {};
 
@@ -55,6 +58,11 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
             if (!list) throw new Error("Liste d’exclusions MessageLogger invalide dans l’export local.");
             (preferences.MessageLogger ??= {})[key] = list.value;
         }
+    }
+
+    if (includeLocalLanguage) {
+        const language = readMidnightcordLanguage(settings.language);
+        if (language) preferences.AutoTranslateMidnightcord = { language };
     }
 
     if (!preserveMissing && preferences.UnitConverter) {

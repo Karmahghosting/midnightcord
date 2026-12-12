@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import type { MidnightcordLocale } from "./auto-translate-midnightcord.mts";
 import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { logCacheDocument, messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogPlace } from "./message-log-cache-scope.mts";
@@ -15,6 +16,7 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
+import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
 } from "./message-logger-options.mjs";
@@ -106,6 +108,7 @@ type HistoryPage = {
     onClose?(): void;
 };
 interface Host {
+    readLocale?(): MidnightcordLocale;
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
         & Partial<Record<LocalSetting, SettingButton>> & {
             messageLoggerPageSize: Select; messageLoggerCacheLimit: Select; messageLoggerArchiveRetention?: Select; messageLoggerInlineEdits?: Switch;
@@ -169,7 +172,7 @@ const verifiedArchiveAccount = `WITH owner AS (
 )
 SELECT 'verified' AS result FROM owner WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?1 LIMIT 1`;
 const importAction = "Ouvrir un fichier d’historique";
-const importedTitle = "Copie issue d’un fichier local";
+const localizedLogFilters = { all: "all", edit: "edits", delete: "deletions", ghost: "deletedMentions" } as const;
 const importedLifetime = 2 * 60_000;
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
 const inclusionsPrefix = "midnightcord.message-journal-inclusions.v1:";
@@ -192,6 +195,7 @@ function safeText(value: string) {
 
 export function registerMessageLogger(host: Host, preferences: LoggerPreferences = {}) {
     const { gateway, ui, commands, stores } = host;
+    const journalLanguage = () => host.readLocale?.().language ?? "fr";
     if (!gateway?.messageCreate || !gateway.messageUpdate || !gateway.messageDelete || !commands
         || typeof commands.register !== "function" || typeof stores?.sql !== "function"
         || typeof host.hook !== "function" || typeof ui.currentPlace !== "function"
@@ -597,10 +601,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 if (live) void eraseLiveMessages(live, messageIds, position, selection, isCurrent);
                 else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent);
             };
+            const language = journalLanguage();
             const diffOptions = {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs,
-                disabledDiffs: live && new Set(live.disabledDiffs)
+                disabledDiffs: live && new Set(live.disabledDiffs),
+                language
             };
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 ...diffOptions,
@@ -615,33 +621,31 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }, messageId => erase([messageId]), erase);
             const spec: HistoryPage = {
                 ...rendered,
-                ...(stored && { title: "Historique enregistré de ce salon" }),
+                ...(stored && { title: messageLoggerLabel(language, "archive") }),
                 ...(ui.supportsRevocablePageOnClose === true && {
                     onClose() { if (view === generation) forgetHistoryPage(); }
                 })
             };
             if (ui.supportsRevocablePageInput === true) spec.sections.push({
-                type: "text", text: "Filtre par auteur (from:ID), message (message:ID), salon (in:ID), serveur (guild:ID), "
-                    + "date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) ou contenu (has:attachment, has:image, has:video, has:embed, has:link). "
-                    + "Ajoute ! devant un filtre pour exclure les correspondances vérifiables."
+                type: "text", text: messageLoggerLabel(language, "searchHelp")
             }, {
-                type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
+                type: "input", label: messageLoggerLabel(language, "search"), maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {
                     if (!isCurrent()) return;
                     const query = normalizeMessageLoggerQuery(value);
-                    if (query === undefined) { ui.toast?.("Ce filtre est indisponible."); return; }
+                    if (query === undefined) { ui.toast?.(messageLoggerLabel(journalLanguage(), "invalidSearch")); return; }
                     refresh(0, { ...selection, filter: { ...selection.filter, query } });
                 }
             });
             if (!selection.messageId) {
-                spec.sections.push({ type: "buttons", buttons: messageLoggerHistoryOptions.map(({ name, value }) => ({
-                    label: name, onPress() {
+                spec.sections.push({ type: "buttons", buttons: messageLoggerHistoryOptions.map(({ value }) => ({
+                    label: messageLoggerLabel(language, localizedLogFilters[value]), onPress() {
                         refresh(0, { ...selection, filter: { ...selection.filter, kind: value } });
                     }
                 })) });
             }
-            const controls = [{ label: "Actualiser", onPress: () => navigate(0) }, {
-                label: newest ? "Plus anciens d’abord" : "Plus récents d’abord",
+            const controls = [{ label: messageLoggerLabel(language, "refresh"), onPress: () => navigate(0) }, {
+                label: messageLoggerLabel(language, newest ? "oldestFirst" : "newestFirst"),
                 onPress() {
                     if (!isCurrent()) return;
                     const next = !newest;
@@ -649,7 +653,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     refresh(0, { ...selection, sortNewest: settings.messageLoggerSortNewest === next ? undefined : next });
                 }
             }];
-            if (selection.filter.query) controls.push({ label: "Effacer la recherche", onPress() {
+            if (selection.filter.query) controls.push({ label: messageLoggerLabel(language, "clearSearch"), onPress() {
                 refresh(0, { ...selection, filter: { kind: selection.filter.kind } });
             } });
             spec.sections.push({ type: "buttons", buttons: controls });
@@ -941,10 +945,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (await verifyImportedHistory(copy) && shown()) showImportedHistory(copy, next);
             else if (importedView === copy && view === generation) close();
         };
-        const content = messageLoggerHistoryPage(copy.entries, position, next => { void navigate(next); });
+        const language = journalLanguage();
+        const content = messageLoggerHistoryPage(copy.entries, position, next => { void navigate(next); }, { language });
         try {
             const nextPage = open({
-                title: importedTitle,
+                title: messageLoggerLabel(language, "imported"),
                 sections: [
                     { type: "text", text: "Événements déclarés dans le fichier sélectionné." },
                     ...content.sections,
@@ -1105,17 +1110,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         };
         try {
             if (!await scopeAllowed()) return;
-            const target = privateChannel ? "cette conversation privée" : "ce salon";
-            const choice = await confirm({
-                title, text: `Suivre les modifications et suppressions des nouveaux messages de ${target} pendant 30 minutes ? `
-                    + (!privateChannel && !ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
-                    + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
-                    + (indexMedia ? "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche. " : "")
-                    + (allowedAuthors ? "Le suivi est limité aux auteurs de la liste d’autorisation. " : "")
-                    + `Le suivi porte sur ${cacheLimit} messages au maximum. `
-                    + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
-                options: ["Démarrer pour ce salon", "Annuler"]
-            });
+            const choice = await confirm(messageLoggerConsent(journalLanguage(), {
+                direct: privateChannel, webhooks: !privateChannel && !ignoreWebhooks, mentions: detectGhostPings,
+                media: indexMedia, allowlist: !!allowedAuthors, limit: cacheLimit
+            }));
             if (choice !== 0 || !stillSelected()) return;
             if ((privateChannel || excludedChannels.length > 0) && (!await scopeAllowed() || !stillSelected())) return;
             const next: Journal = {
@@ -1686,9 +1684,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     });
 
     return {
-        title, description: "Suit les modifications et suppressions observées dans le salon actif, après confirmation.",
+        get title() { return messageLoggerLabel(journalLanguage(), "journal"); },
+        get description() { return messageLoggerLabel(journalLanguage(), "description"); },
         buttons: [
-            { label: "Ouvrir le journal", onPress: openJournal },
+            { get label() { return messageLoggerLabel(journalLanguage(), "open"); }, onPress: openJournal },
             ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
                 ? [{ label: inclusionsTitle, onPress: openInclusions }] : []),
             ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : []),

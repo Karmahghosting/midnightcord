@@ -30,7 +30,7 @@ const liveEraseButtons = page => page.sections.flatMap(section => section.button
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale) {
     const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
     const pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [];
@@ -40,6 +40,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let categoryExcluded = false;
     let writingFails = false;
     const module = registerMessageLogger({
+        readLocale,
         gateway: {
             messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk",
             channelUpdate: "channel-update", channelDelete: "channel-delete"
@@ -180,6 +181,43 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     };
     return f;
 }
+
+test("the native journal reads the interface language for consent, message history and filters", async () => {
+    let language = "es";
+    const f = fixture({ enabled: true }, undefined, true, undefined, true, undefined, () => ({ language }));
+    assert.equal(f.module.title, "Registro de mensajes");
+    assert.equal(f.module.buttons[0].label, "Abrir el registro");
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt.sheet.title, "Registro de mensajes");
+    assert.match(f.prompt.sheet.text, /este canal durante 30 minutos/u);
+    assert.match(f.prompt.sheet.text, /se borra al salir del canal/u);
+    assert.deepEqual(f.prompt.sheet.options, ["Iniciar el registro", "Cancelar"]);
+    f.prompt.decide(0);
+    await f.tick();
+    f.makeRecord("Avant");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Después del café", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.run("afficher");
+    const page = f.pages.at(-1);
+    assert.equal(page.title, "Historial de mensajes");
+    assert.ok(page.sections.some(section => section.title === "Antes" && section.text === "Avant"));
+    assert.ok(page.sections.some(section => section.title === "Después" && section.text === "Después del café"));
+    assert.ok(page.sections.some(section => section.type === "input" && section.label === "Buscar en el registro"));
+    assert.ok(page.sections.some(section => section.title === "Mensaje editado" && section.text.endsWith(" UTC")));
+    const deletions = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Eliminaciones");
+    deletions.onPress();
+    assert.ok(f.pages.at(-1).sections.some(section => section.text === "Ningún mensaje coincide con el filtro."));
+
+    language = "fr";
+    f.run("afficher");
+    assert.equal(f.module.buttons[0].label, "Ouvrir le journal");
+    assert.equal(f.pages.at(-1).title, "Historique des messages");
+    f.unload();
+});
 
 test("opts in for the exact foreground private conversation and tracks verified edits and deletes there", async () => {
     const f = fixture({ enabled: true });

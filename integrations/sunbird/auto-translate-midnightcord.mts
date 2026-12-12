@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { messageLoggerSettingTranslations, translatedLabel } from "./message-logger-locale.mts";
+
 const languages = [
     { value: "fr", label: "Français" },
     { value: "en", label: "English" },
@@ -12,7 +14,8 @@ const languages = [
     { value: "zh", label: "中文" }
 ] as const;
 
-type Language = typeof languages[number]["value"];
+export type MidnightcordLanguage = typeof languages[number]["value"];
+type Language = MidnightcordLanguage;
 type Message = Partial<Record<Language, string>>;
 type Dictionary = Readonly<Record<string, Message>>;
 
@@ -46,8 +49,40 @@ const nativeLabels = {
     backpackOrder: { fr: "Ordre du Backpack", en: "Backpack order", ar: "ترتيب Backpack", es: "Orden de Backpack", ru: "Порядок Backpack", zh: "Backpack 顺序" },
     packed: { fr: "Boutons rangés", en: "Packed buttons", ar: "الأزرار المحفوظة", es: "Botones guardados", ru: "Сохранённые кнопки", zh: "已收纳的按钮" },
     emptyFilter: { fr: "Aucun module pour ce filtre.", en: "No plugins match this filter.", ar: "لا توجد إضافات تطابق هذا الفلتر.", es: "Ningún complemento coincide con este filtro.", ru: "Нет плагинов, соответствующих этому фильтру.", zh: "没有符合筛选条件的插件。" },
-    emptyBackpack: { fr: "Aucun outil Midnightcord disponible.", en: "No Midnightcord tools available.", ar: "لا تتوفر أدوات Midnightcord.", es: "No hay herramientas de Midnightcord disponibles.", ru: "Инструменты Midnightcord недоступны.", zh: "没有可用的 Midnightcord 工具。" }
+    emptyBackpack: { fr: "Aucun outil Midnightcord disponible.", en: "No Midnightcord tools available.", ar: "لا تتوفر أدوات Midnightcord.", es: "No hay herramientas de Midnightcord disponibles.", ru: "Инструменты Midnightcord недоступны.", zh: "没有可用的 Midnightcord 工具。" },
+    languageDescription: {
+        fr: "Langue de Backpack, du catalogue et du journal des messages.",
+        en: "Language for Backpack, the plugin catalogue and the message log.",
+        ar: "لغة Backpack ودليل الإضافات وسجل الرسائل.",
+        es: "Idioma de Backpack, del catálogo de complementos y del registro de mensajes.",
+        ru: "Язык Backpack, каталога плагинов и журнала сообщений.",
+        zh: "Backpack、插件目录和消息日志使用的语言。"
+    }
 } satisfies Record<string, Record<Language, string>>;
+
+const settingTitles = {
+    midnightcordPlugins: ["Plugins Midnightcord", "Midnightcord plugins", "إضافات Midnightcord", "Complementos de Midnightcord", "Плагины Midnightcord", "Midnightcord 插件"],
+    midnightcordImportExport: ["Importer un export", "Import a backup", "استيراد نسخة احتياطية", "Importar una copia de seguridad", "Импортировать резервную копию", "导入备份"],
+    midnightcordSaveExport: ["Enregistrer une sauvegarde JSON", "Save a JSON backup", "حفظ نسخة احتياطية بصيغة JSON", "Guardar una copia de seguridad JSON", "Сохранить резервную копию JSON", "保存 JSON 备份"],
+    midnightcordVencordMigration: ["Migrer depuis Vencord", "Migrate from Vencord", "النقل من Vencord", "Migrar desde Vencord", "Перенести настройки из Vencord", "从 Vencord 迁移"],
+    ...messageLoggerSettingTranslations
+} as const;
+
+/** Rebuild only translated descriptors and preserve setting keys, values and callbacks. */
+export function localizeMidnightcordSettings<T extends Record<string, { title: string; }>>(schema: T, language: Language): T {
+    if (language === "fr") return schema;
+    return Object.fromEntries(Object.entries(schema).map(([key, spec]) => {
+        if (key === "midnightcordLanguage") return [key, {
+            ...spec, title: nativeLabels.language[language], description: nativeLabels.languageDescription[language]
+        }];
+        const label = Object.hasOwn(settingTitles, key) && settingTitles[key as keyof typeof settingTitles];
+        return [key, label ? { ...spec, title: translatedLabel(label, language) } : spec];
+    })) as T;
+}
+
+export function readMidnightcordLanguage(value: unknown): Language | undefined {
+    return languages.find(option => option.value === value)?.value;
+}
 
 export type LocaleLabel = keyof typeof classicLabels | keyof typeof nativeLabels;
 
@@ -79,25 +114,30 @@ type Settings = {
         description: string;
         options: typeof languages;
         default: Language;
+        onChange?: (language: string) => void;
     };
 };
 
 export function registerAutoTranslateMidnightcord(
     host: { settings: { define(schema: Settings): { readonly midnightcordLanguage: string; }; }; },
-    translations = typeof MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS === "undefined" ? {} : MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS
+    translations = typeof MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS === "undefined" ? {} : MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS,
+    { defaultLanguage = "fr", onChange }: { defaultLanguage?: Language; onChange?: (language: Language) => void; } = {}
 ): () => MidnightcordLocale {
     const settings = host.settings.define({
         midnightcordLanguage: {
             type: "select",
             title: nativeLabels.language.fr,
-            description: "Langue de la navigation du Backpack et du catalogue de modules.",
+            description: nativeLabels.languageDescription.fr,
             options: languages,
-            default: "fr"
+            default: defaultLanguage,
+            ...(onChange && { onChange(value: string) {
+                const language = readMidnightcordLanguage(value);
+                if (language) onChange(language);
+            } })
         }
     });
     return () => {
-        const selected = settings.midnightcordLanguage;
-        const language = languages.find(option => option.value === selected)?.value ?? "fr";
+        const language = readMidnightcordLanguage(settings.midnightcordLanguage) ?? defaultLanguage;
         return { label: key => label(language, key, translations), language };
     };
 }

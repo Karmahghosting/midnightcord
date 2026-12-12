@@ -261,7 +261,9 @@ async function runCloudLoopback(key, writeEnabled) {
 const preferenceOptions = restoreJson ? { preserveMissing: true } : undefined;
 let preferences = {};
 if (values.settings) {
-    preferences = readSunbirdPreferences(await readSettingsFile(values.settings), { ...preferenceOptions, includeLocalLoggerExclusions: true });
+    preferences = readSunbirdPreferences(await readSettingsFile(values.settings), {
+        ...preferenceOptions, includeLocalLoggerExclusions: true, includeLocalLanguage: !restoreJson
+    });
 } else if (values["cloud-key-stdin"]) {
     const key = await readKeyFromPipe();
     if (quickCssFile !== undefined) {

@@ -4,7 +4,7 @@
  */
 
 import { registerAbbreviation } from "./abbreviation.mts";
-import { registerAutoTranslateMidnightcord } from "./auto-translate-midnightcord.mts";
+import { localizeMidnightcordSettings, readMidnightcordLanguage, registerAutoTranslateMidnightcord } from "./auto-translate-midnightcord.mts";
 import { registerAvatarViewer } from "./avatar-viewer.mts";
 import { registerBackpack } from "./backpack.mjs";
 import { registerBetterGifAltText } from "./better-gif-alt-text.mts";
@@ -152,6 +152,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         })
     };
     let storedSettings;
+    let settingsLanguage;
+    const defaultLanguage = readMidnightcordLanguage(preferences.AutoTranslateMidnightcord?.language) ?? "fr";
     const writableSettings = new Map();
     const pluginHost = {
         ui: host.ui,
@@ -196,6 +198,19 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             }
         }
     };
+    const locale = registerAutoTranslateMidnightcord(pluginHost, undefined, { defaultLanguage, onChange: defineNativeSettings });
+    pluginHost.readLocale = locale;
+
+    function defineNativeSettings(language) {
+        if (settingsLanguage === language) return;
+        try {
+            storedSettings = host.settings.define(localizeMidnightcordSettings(definitions, language));
+            settingsLanguage = language;
+        } catch (error) {
+            if (!storedSettings) throw error;
+        }
+    }
+
     const stealthMode = registerStealthMode(pluginHost);
     if (stealthMode) pluginHost.ui = stealthMode.ui;
     const hideChatButtons = registerHideChatButtons(pluginHost, preferences.HideChatButtons);
@@ -445,8 +460,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const reminderHost = typeof registerDesktopTools === "function" ? { ...pluginHost, stores: host.stores } : pluginHost;
         addModule(registerMessageReminders(reminderHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
-    const locale = registerAutoTranslateMidnightcord(pluginHost);
-    storedSettings = host.settings.define(definitions);
+    defineNativeSettings(defaultLanguage);
+    defineNativeSettings(locale().language);
     for (const [key, accessors] of writableSettings) {
         if (Object.getOwnPropertyDescriptor(storedSettings, key)?.set) {
             Object.defineProperty(accessors, key, {
