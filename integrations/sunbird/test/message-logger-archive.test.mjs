@@ -83,3 +83,37 @@ test("bounds retained rows and UTF-8 bytes and allows replacing a scope at the l
     assert.equal(archive.save(archive.prepare(scope, [event], now), now), "saved");
     assert.deepEqual(archive.open(scope, now).entries, [event]);
 });
+
+test("erases only the requested message's events without extending expiry, then removes the empty copy", () => {
+    const { archive, records } = fixture();
+    const sibling = { ...event, messageId: "623456789012345678", before: "texte à garder" };
+    const sameMessage = { kind: "delete", messageId: event.messageId, timestamp: now, before: event.after };
+    const otherScope = { ...scope, channelId: "823456789012345678" };
+    assert.equal(archive.save(archive.prepare(otherScope, [event], now), now), "saved");
+    const shown = archive.prepare(scope, [sameMessage, sibling, event], now);
+    assert.equal(archive.save(shown, now), "saved");
+    assert.deepEqual(archive.eraseMessage(shown, event.messageId, now + 500), {
+        status: "erased", snapshot: { ...shown, entries: [sibling] }
+    });
+    const remaining = archive.open(scope, now + 500);
+    assert.deepEqual(remaining, { ...shown, entries: [sibling] });
+    assert.deepEqual(archive.eraseMessage(shown, sibling.messageId, now + 500), { status: "changed" });
+    assert.deepEqual(archive.eraseMessage(remaining, sibling.messageId, now + 500), { status: "erased" });
+    assert.equal(archive.open(scope, now + 500), undefined);
+    assert.equal(records.size, 1);
+    assert.ok(archive.open(otherScope, now + 500));
+});
+
+test("requires the exact physical snapshot even when changed text redacts to the same display", () => {
+    const { archive, records } = fixture();
+    const displayed = archive.prepare(scope, [{ ...event, before: "SECRET" }], now);
+    assert.equal(archive.save(displayed, now), "saved");
+    const [[key, stored]] = records;
+    records.set(key, { ...stored, entries: [{ ...stored.entries[0], before: "SECRET" }] });
+    assert.deepEqual(archive.open(scope, now), displayed);
+    assert.deepEqual(archive.eraseMessage(displayed, event.messageId, now), { status: "changed" });
+    assert.equal(records.get(key).entries[0].before, "SECRET");
+    records.set(key, stored);
+    assert.deepEqual(archive.eraseMessage(displayed, event.messageId, displayed.expiresAt), { status: "changed" });
+    assert.equal(records.get(key), stored);
+});

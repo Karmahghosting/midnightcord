@@ -209,7 +209,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         stillOpen: () => boolean,
         position: number,
         selection: HistoryView,
-        stored = false
+        stored?: MessageLogSnapshot
     ) {
         if (!stillOpen()) return;
         close();
@@ -227,7 +227,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs
-            });
+            }, stored && (messageId => { void eraseSavedMessage(stored, messageId, position, selection, isCurrent); }));
             const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
             spec.sections.push({
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
@@ -265,7 +265,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
-    function openSaved(snapshot: MessageLogSnapshot) {
+    function openSaved(snapshot: MessageLogSnapshot, position = 0, selection = defaultView) {
         savedView = snapshot;
         const currentSaved = () => {
             if (savedView !== snapshot) return false;
@@ -278,7 +278,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (same && expired) void purgeExpiredArchive(snapshot.scope);
             return false;
         };
-        render(() => snapshot.entries, currentSaved, 0, defaultView, true);
+        render(() => snapshot.entries, currentSaved, position, selection, snapshot);
         const monitor = async () => {
             while (currentSaved()) {
                 try { await sleep(Math.min(1_000, Math.max(1, snapshot.expiresAt - Date.now()))); }
@@ -286,6 +286,41 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }
         };
         void monitor();
+    }
+
+    async function eraseSavedMessage(
+        snapshot: MessageLogSnapshot,
+        messageId: string,
+        position: number,
+        selection: HistoryView,
+        isDisplayed: () => boolean
+    ) {
+        if (!archive || archiveOperation || !isDisplayed()) return;
+        const { scope } = snapshot;
+        const ticket = archiveOperation = {};
+        const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
+        const verified = async () => current() && await verifyMessageLogScope(cache, scope) && current();
+        const notify = (text: string) => { if (current()) ui.toast?.(text); };
+        try {
+            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
+            const choice = await confirm({
+                title: "Effacer l’historique de ce message",
+                text: "Effacer toutes les modifications et suppressions de ce message de la copie enregistrée sur cet appareil ?",
+                options: ["Effacer de la copie", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
+            const result = archive.eraseMessage(snapshot, messageId, Date.now());
+            if (result.status === "erased" && result.snapshot) {
+                openSaved(result.snapshot, position, selection);
+            } else {
+                savedView = undefined;
+                close();
+            }
+            ui.toast?.(result.status === "erased" ? "Historique de ce message effacé de la copie."
+                : "La copie enregistrée a changé. Rouvre-la pour vérifier son contenu.");
+        } catch { notify("Impossible d’effacer l’historique de ce message."); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
     async function manageArchive(action: ArchiveAction) {

@@ -19,6 +19,8 @@ export interface MessageLogSnapshot {
     readonly entries: readonly MessageLogEntry[];
 }
 
+type EraseMessageResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
+
 export const messageLogArchiveLifetimeMs = 24 * 60 * 60_000;
 export const messageLogArchiveMaxBytes = 128 * 1024;
 const prefix = "midnightcord.message-journal.v1:";
@@ -70,6 +72,12 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
     const entry: MessageLogEntry = { kind: value.kind, messageId: value.messageId, timestamp: value.timestamp, before: sanitize(value.before) };
     if (value.kind === "delete") return entry;
     if (typeof value.after === "string" && value.after.length <= maxText) return { ...entry, after: sanitize(value.after) };
+}
+
+function sameEntry(raw: unknown, displayed: MessageLogEntry) {
+    const value = record(raw);
+    return value?.kind === displayed.kind && value.messageId === displayed.messageId && value.timestamp === displayed.timestamp
+        && value.before === displayed.before && value.after === displayed.after;
 }
 
 export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanitize: (value: string) => string) {
@@ -134,5 +142,29 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return true;
     }
 
-    return { prepare, save, open, erase, pruneExpired };
+    function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number): EraseMessageResult {
+        const { scope } = displayed;
+        if (!logScopeArgs(scope) || !isSnowflake(messageId) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) {
+            return { status: "changed" };
+        }
+        const key = keyFor(scope);
+        const raw = record(storage.get(key));
+        const stored = raw && header(raw, scope);
+        const entries: unknown[] | undefined = Array.isArray(raw?.entries) ? raw.entries : undefined;
+        // Compare the physical record before sanitizing it: two different texts can share a redacted preview.
+        if (!stored || stored.version !== displayed.version || stored.savedAt !== displayed.savedAt
+            || stored.expiresAt !== displayed.expiresAt || entries?.length !== displayed.entries.length
+            || !displayed.entries.every((entry, index) => sameEntry(entries[index], entry))) return { status: "changed" };
+        const remaining = displayed.entries.filter(entry => entry.messageId !== messageId);
+        if (remaining.length === displayed.entries.length) return { status: "changed" };
+        if (!remaining.length) {
+            storage.delete(key);
+            return { status: "erased" };
+        }
+        const snapshot = { ...displayed, entries: remaining };
+        storage.set(key, snapshot);
+        return { status: "erased", snapshot };
+    }
+
+    return { prepare, save, open, erase, eraseMessage, pruneExpired };
 }

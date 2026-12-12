@@ -14,6 +14,8 @@ const author = "423456789012345678";
 const id = "523456789012345678";
 const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
+const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
+    .filter(button => button.label === "Effacer ce message de la copie");
 
 function fixture(preferences, archiveRecords) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
@@ -226,6 +228,132 @@ test("revalidates visibility when saving or deleting a local history snapshot", 
     assert.equal(disk.size, 0);
     f.openInSettings();
     assert.match(JSON.stringify(f.pages.at(-1).sections), /Texte visible/);
+});
+
+test("erases the chosen archived message only, revokes the old page, and preserves live history", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    const other = "823456789012345678";
+    f.makeRecord("Texte à conserver", null, other);
+    f.emit("create", { id: other });
+    await f.tick();
+    f.makeRecord(undefined, null, other);
+    f.emit("delete", { id: other });
+    await f.tick();
+    f.makeRecord("Version à effacer");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Retouche à effacer", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    assert.deepEqual(archiveEraseButtons(f.pages.at(-1)), []);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [[key, stored]] = disk;
+    f.archiveInSettings("Open");
+    await f.tick();
+    const archivePage = f.pages.at(-1);
+    const [erase] = archiveEraseButtons(archivePage);
+    assert.equal(archiveEraseButtons(archivePage).length, 2);
+    erase.onPress();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /toutes les modifications et suppressions de ce message de la copie/);
+    assert.deepEqual(disk.get(key), stored);
+    f.prompt.decide(1);
+    await f.tick();
+    assert.equal(archivePage.revoked, false);
+    assert.deepEqual(disk.get(key), stored);
+
+    erase.onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(archivePage.revoked, true);
+    assert.deepEqual(disk.get(key), { ...stored, entries: stored.entries.filter(entry => entry.messageId === other) });
+    const remaining = f.pages.at(-1);
+    assert.match(JSON.stringify(remaining.sections), /Texte à conserver/);
+    assert.doesNotMatch(JSON.stringify(remaining.sections), /à effacer/);
+    const prompt = f.prompt;
+    erase.onPress();
+    await f.tick();
+    assert.equal(f.prompt, prompt);
+
+    archiveEraseButtons(remaining)[0].onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(remaining.revoked, true);
+    assert.equal(disk.size, 0);
+    f.openInSettings();
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Texte à conserver/);
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Version à effacer/);
+});
+
+test("denies archive row deletion when access, view generation, account or the physical revision changes", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Texte initial");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [[key, stored]] = disk;
+    f.archiveInSettings("Open");
+    await f.tick();
+    const original = f.pages.at(-1);
+
+    const requestErase = async page => {
+        archiveEraseButtons(page)[0].onPress();
+        await f.tick();
+        return f.prompt;
+    };
+    const denied = await requestErase(original);
+    f.setCacheAvailable(false);
+    denied.decide(0);
+    await f.tick();
+    assert.equal(disk.get(key), stored);
+    assert.match(f.notices.at(-1), /Impossible de vérifier/);
+    f.setCacheAvailable(true);
+
+    const replacedView = await requestErase(original);
+    original.sections.find(section => section.type === "input").onSubmit("initial");
+    replacedView.decide(0);
+    await f.tick();
+    assert.equal(disk.get(key), stored);
+    assert.equal(original.revoked, true);
+
+    const filtered = f.pages.at(-1);
+    const replacedCopy = await requestErase(filtered);
+    const newer = { ...stored, entries: [{ ...stored.entries[0], before: "Nouvelle copie" }] };
+    disk.set(key, newer);
+    replacedCopy.decide(0);
+    await f.tick();
+    assert.equal(disk.get(key), newer);
+    assert.equal(filtered.revoked, true);
+    assert.match(f.notices.at(-1), /copie enregistrée a changé/);
+
+    f.archiveInSettings("Open");
+    await f.tick();
+    const oldAccount = await requestErase(f.pages.at(-1));
+    f.switchTo("923456789012345678");
+    oldAccount.decide(0);
+    await f.tick();
+    assert.equal(disk.get(key), newer);
+    assert.equal(f.pages.at(-1).revoked, true);
 });
 
 test("shows witnessed edits and bulk deletes and masks recognized secret text", async t => {

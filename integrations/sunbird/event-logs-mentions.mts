@@ -15,6 +15,7 @@ type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: But
 type Page = { revoke(): void; };
 type Entry = { id: string; receivedAt: number; };
 type Session = { scope: MessageLogScope; expiresAt: number; pending: Set<string>; entries: Map<string, Entry>; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
     settings: { define(schema: {
@@ -34,6 +35,7 @@ interface Host {
         currentPlace?(): Place;
         openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         copy?(text: string): void;
         toast?(text: string): void;
     };
@@ -42,21 +44,28 @@ interface Host {
 }
 
 const title = "Journal des mentions";
+const exportTitle = "Exporter les mentions";
 const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
 const pageSize = 3;
 
-// The cache reports an absent exact row only after independently proving the scope.
-const verifiedMention = verifiedLogChannel + `, message AS (
-    SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
-), eligible AS (
-SELECT k FROM message
-WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
-    AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
+function sortedEntries(expected: Session) {
+    return Array.from(expected.entries.values()).sort((left, right) => right.receivedAt - left.receivedAt
+        || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
+}
+
+function timestampUtc(receivedAt: number) {
+    return new Date(receivedAt).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+}
+
+function sourceLink({ guildId, channelId }: MessageLogScope, id: string) {
+    return `https://discord.com/channels/${guildId}/${channelId}/${id}`;
+}
+
+const stillMentioned = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
-    AND (CASE WHEN ?7 <> '' THEN CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) = ?7
-        ELSE CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) <> ?1 END)
+    AND CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) <> ?1
     AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
     AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
@@ -67,7 +76,15 @@ WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
         SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'
             AND JSON_ARRAY_LENGTH(doc, '$.mentions') BETWEEN 1 AND 100 THEN JSON_EXTRACT(doc, '$.mentions') END) AS recipient
         WHERE CAST(JSON_EXTRACT(CASE WHEN recipient.type = 'object' THEN recipient.value END, '$.id') AS TEXT) = ?1
-    )
+    )`;
+
+// The cache reports an absent exact row only after independently proving the scope.
+const verifiedMention = verifiedLogChannel + `, message AS (
+    SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+), eligible AS (
+    SELECT k FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
+        AND (?7 = '' OR CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) = ?7)
+        AND ${stillMentioned}
 )
 SELECT CASE WHEN message.k IS NULL THEN 'absent' ELSE 'verified' END AS result
 FROM scope LEFT JOIN message ON 1 = 1 LEFT JOIN eligible ON eligible.k = message.k
@@ -83,6 +100,7 @@ export function registerEventLogsMentions(host: Host) {
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
+    const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const copy = ui.copy.bind(ui);
     const logStore: MessageLogStores = stores;
     const sql = logStore.sql.bind(logStore);
@@ -93,6 +111,7 @@ export function registerEventLogsMentions(host: Host) {
     let consent: object | undefined;
     let page: Page | undefined;
     let copyInFlight: object | undefined;
+    let exportInFlight = false;
     let view = 0;
     const settings = host.settings.define({
         eventLogsMentionsEnabled: { type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange: stop },
@@ -147,6 +166,25 @@ export function registerEventLogsMentions(host: Host) {
             const rows = await sql<{ result?: unknown; }>(verifiedMention, ...args, logCacheKey(scope.channelId, id), id, authorId);
             const result = rows.length === 1 ? rows[0].result : undefined;
             if (result === "verified" || result === "absent") return result;
+        } catch { }
+    }
+
+    async function readExportWitnesses(scope: MessageLogScope, snapshot: Entry[]) {
+        const args = logScopeArgs(scope);
+        if (!args || !snapshot.length || snapshot.length > maxEntries) return;
+        const requested = snapshot.map(() => "(?,?)").join(",");
+        const entries = snapshot.flatMap(({ id }) => [logCacheKey(scope.channelId, id), id]);
+        try {
+            // The scope witness and the exact message witnesses come from one cache snapshot.
+            const rows = await sql<{ id?: unknown; }>(verifiedLogChannel + `, requested(k, id) AS (VALUES ${requested}), message AS (
+                SELECT requested.id, ${logCacheDocument} AS doc
+                FROM scope CROSS JOIN requested JOIN messages ON messages.k = requested.k
+            ) SELECT NULL AS id FROM scope UNION ALL
+            SELECT id FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = id AND ${stillMentioned}`,
+            ...args, ...entries);
+            if (rows.length <= snapshot.length + 1 && rows.some(row => row?.id === null)) {
+                return new Set(rows.map(row => row?.id).filter(isSnowflake));
+            }
         } catch { }
     }
 
@@ -215,10 +253,62 @@ export function registerEventLogsMentions(host: Host) {
                 ui.toast?.("Ce message n’est plus disponible dans le salon actif.");
                 return;
             }
-            const { guildId, channelId } = expected.scope;
-            copy(`https://discord.com/channels/${guildId}/${channelId}/${entry.id}`);
+            copy(sourceLink(expected.scope, entry.id));
         } catch { }
         finally { if (copyInFlight === ticket) copyInFlight = undefined; }
+    }
+
+    async function exportMentions(expected: Session, isVisible: () => boolean) {
+        const permitted = () => isVisible() && current(expected);
+        if (!offer || exportInFlight || !permitted()) return;
+        const snapshot = sortedEntries(expected).slice(0, maxEntries);
+        if (!snapshot.length) {
+            ui.toast?.("Aucune mention à exporter.");
+            return;
+        }
+
+        exportInFlight = true;
+        let bytes: Uint8Array | undefined;
+        try {
+            const choice = await confirm({
+                title: exportTitle,
+                text: "Enregistrer les heures et les liens des mentions encore accessibles de ce salon dans un fichier texte local ?",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (choice !== 0 || !permitted()) return;
+            const candidates = snapshot.filter(entry => expected.entries.get(entry.id) === entry);
+            if (!candidates.length) {
+                ui.toast?.("Aucune mention disponible à exporter.");
+                return;
+            }
+            const verified = await readExportWitnesses(expected.scope, candidates);
+            if (!permitted()) return;
+            if (!verified) {
+                ui.toast?.("Ce salon n’est plus disponible pour l’export.");
+                return;
+            }
+
+            const lines = candidates.filter(entry => verified.has(entry.id) && expected.entries.get(entry.id) === entry)
+                .map(entry => `${timestampUtc(entry.receivedAt)}\t${sourceLink(expected.scope, entry.id)}`);
+            if (!lines.length) {
+                ui.toast?.("Aucune mention disponible à exporter.");
+                return;
+            }
+            const date = new Date().toISOString().slice(0, 10);
+            // Timestamps and links contain only ASCII, encoded identically in UTF-8.
+            bytes = Uint8Array.from(lines.join("\r\n") + "\r\n", character => character.charCodeAt(0));
+            const result = await offer({ filename: `midnightcord_mentions_${date}.txt`, data: bytes });
+            if (!permitted() || result === "cancelled") return;
+            if (result === "saved") ui.toast?.("Journal des mentions enregistré.");
+            else if (result === "exists") ui.toast?.("Ce fichier existe déjà. Choisis un autre nom.");
+            else ui.toast?.("Impossible d’enregistrer le journal avec le sélecteur Sunbird.");
+        } catch {
+            if (permitted()) ui.toast?.("Impossible d’exporter le journal des mentions.");
+        } finally {
+            bytes?.fill(0);
+            // The native dialog owns its copy. Keep one export outstanding even if the page is replaced.
+            exportInFlight = false;
+        }
     }
 
     function display(expected: Session, index = 0) {
@@ -226,16 +316,14 @@ export function registerEventLogsMentions(host: Host) {
         close();
         const generation = view;
         const isVisible = () => view === generation;
-        const entries = Array.from(expected.entries.values()).sort((left, right) => right.receivedAt - left.receivedAt
-            || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
+        const entries = sortedEntries(expected);
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(index, last);
         const sections: Section[] = [];
         if (!entries.length) sections.push({ type: "text", text: "Aucune mention directe enregistrée." });
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
         for (const entry of entries.slice(position * pageSize, (position + 1) * pageSize)) {
-            const timestamp = new Date(entry.receivedAt).toISOString().replace("T", " ").slice(0, 19);
-            sections.push({ type: "text", text: `Mention directe · ${timestamp} UTC` });
+            sections.push({ type: "text", text: `Mention directe · ${timestampUtc(entry.receivedAt)}` });
             sections.push({ type: "buttons", buttons: [{ label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }] });
         }
         const navigate = (next: number) => { if (isVisible() && current(expected)) display(expected, next); };
@@ -243,6 +331,7 @@ export function registerEventLogsMentions(host: Host) {
         if (position > 0) navigation.push({ label: "Page précédente", onPress() { navigate(position - 1); } });
         if (position < last) navigation.push({ label: "Page suivante", onPress() { navigate(position + 1); } });
         sections.push({ type: "buttons", buttons: navigation });
+        if (offer) sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
         try {
             const shown = open({ title, sections });
             if (isVisible() && current(expected)) page = shown;

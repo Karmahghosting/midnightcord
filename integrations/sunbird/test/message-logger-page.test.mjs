@@ -51,6 +51,26 @@ test("page numbers clamp and buttons only request adjacent pages", () => {
     assert.equal(messageLoggerHistoryPage(source, Number.NaN, navigate).sections[0].text, "Page 1 sur 3");
 });
 
+test("offers one bound erase action per visible message even with active differences and a filter", () => {
+    const second = "223456789012345678", hidden = "323456789012345678";
+    const source = [
+        { ...edit, before: "A chercher", after: "B chercher" },
+        { ...edit, before: "C chercher", after: "D chercher" },
+        { ...edit, messageId: second, before: "Autre à chercher" },
+        { ...edit, messageId: hidden, before: "Invisible ici" }
+    ];
+    const observed = [];
+    const page = filteredMessageLoggerHistoryPage(source, { kind: "edit", query: "chercher" }, 0, assert.fail,
+        { showEditDiffs: true }, value => observed.push(value));
+    const actions = page.sections.flatMap(section => section.buttons ?? []);
+    assert.deepEqual(actions.map(action => [action.label, action.danger]),
+        [["Effacer ce message de la copie", true], ["Effacer ce message de la copie", true]]);
+    actions[1].onPress();
+    actions[0].onPress();
+    assert.deepEqual(observed, [second, messageId]);
+    assert.doesNotMatch(JSON.stringify(page), /(?:123456789012345678|223456789012345678|323456789012345678)/);
+});
+
 test("previews are UTF-16 bounded without splitting emoji and distinguish empty from unavailable text", () => {
     const prefix = "x".repeat(1_998);
     const view = messageLoggerHistoryPage([{ ...edit, before: prefix + "🧪 autre texte", after: "", timestamp: Number.NaN },

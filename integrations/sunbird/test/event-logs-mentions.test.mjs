@@ -23,7 +23,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t) {
+function fixture(t, { saveFiles = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -41,11 +41,12 @@ function fixture(t) {
     const toasts = [];
     const replies = [];
     const sheets = [];
+    const downloads = [];
     const sleeps = [];
     const gateway = { messageCreate: {} };
     let schema, command, afterCreate, switched, unloaded;
     let removed = 0;
-    let nextSqlGate, nextSheetGate;
+    let nextSqlGate, nextSheetGate, nextDownloadGate;
     const settings = {};
     const host = {
         gateway,
@@ -90,7 +91,16 @@ function fixture(t) {
                 return { revoke() { shown.revoked = true; } };
             },
             copy(text) { copies.push(text); },
-            toast(text) { toasts.push(text); }
+            toast(text) { toasts.push(text); },
+            ...(saveFiles && {
+                async offerFileDownload({ filename, data }) {
+                    assert.ok(data instanceof Uint8Array);
+                    downloads.push({ filename, data: Buffer.from(data) });
+                    const gate = nextDownloadGate;
+                    nextDownloadGate = undefined;
+                    return gate ? await gate : "saved";
+                }
+            })
         }
     };
     const descriptor = registerEventLogsMentions(host);
@@ -112,7 +122,7 @@ function fixture(t) {
     owner();
     setChannel();
     return {
-        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, descriptor, run, flush, owner, setChannel, event, cache,
+        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, descriptor, run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
         push(eventOptions = event(), ok = true) { afterCreate(eventOptions, ok); },
@@ -127,7 +137,8 @@ function fixture(t) {
             button.onPress();
         },
         pauseNextRead() { const gate = deferred(); nextSqlGate = gate.promise; return gate; },
-        pauseConsent() { const gate = deferred(); nextSheetGate = gate.promise; return gate; }
+        pauseConsent() { const gate = deferred(); nextSheetGate = gate.promise; return gate; },
+        pauseDownload() { const gate = deferred(); nextDownloadGate = gate.promise; return gate; }
     };
 }
 
@@ -149,6 +160,7 @@ test("logs only a positively matched and explicitly approved direct mention and 
     await f.flush();
     assert.equal(f.sheets.length, 1);
     assert.match(f.last().sections[0].text, /Aucune mention/);
+    assert.ok(!f.last().sections.flatMap(row => row.buttons ?? []).some(button => button.label === "Exporter les mentions"));
     const initial = f.last();
     f.push(m);
     f.push(m);
@@ -355,4 +367,116 @@ test("gives up after a single miss and cancels a retained retry on channel leave
     assert.equal(f.queries.length, 6);
     f.run("afficher");
     assert.match(f.replies.at(-1), /Démarre le journal/);
+});
+
+test("exports at most 80 current, still-visible mentions as timestamped links from one approved cache read", async t => {
+    const f = fixture(t, { saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.click("Exporter les mentions");
+    assert.match(f.toasts.at(-1), /Aucune mention/);
+    assert.equal(f.downloads.length, 0);
+
+    const ids = Array.from({ length: 82 }, (_, index) => "623456789012345" + String(index).padStart(3, "0"));
+    for (const id of ids) {
+        const event = f.event(id);
+        f.cache(event);
+        f.push(event);
+        await f.flush();
+    }
+    f.run("afficher");
+    const pending = f.pauseConsent();
+    const queryCount = f.queries.length;
+    f.click("Exporter les mentions");
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.sheets.length, 2);
+    assert.equal(f.queries.length, queryCount);
+    assert.equal(f.downloads.length, 0);
+
+    f.removeCached(ids[81]);
+    f.cache(f.event(ids[80]), { mentions: [] });
+    pending.resolve(0);
+    await f.flush();
+    assert.equal(f.queries.length, queryCount + 1);
+    assert.equal(f.queries.at(-1).args.length, 4 + 80 * 2);
+    assert.equal(f.downloads.length, 1);
+    assert.match(f.downloads[0].filename, /^midnightcord_mentions_\d{4}-\d{2}-\d{2}\.txt$/);
+    const text = f.downloads[0].data.toString("utf8");
+    const lines = text.trimEnd().split("\r\n");
+    assert.equal(lines.length, 78);
+    assert.ok(lines.every(line => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\thttps:\/\/discord\.com\/channels\//.test(line)));
+    assert.deepEqual(lines.map(line => line.split("\t")[1]), ids.slice(2, 80).reverse().map(id => `https://discord.com/channels/${guild}/${channel}/${id}`));
+    assert.ok(!text.includes(privateFixture) && !text.includes(peer) && !text.includes(account));
+    assert.match(f.toasts.at(-1), /enregistré/);
+});
+
+test("requires a fresh channel witness after consent and ignores a cache read from the previous account", async t => {
+    const f = fixture(t, { saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+
+    const declined = f.pauseConsent();
+    const queryCount = f.queries.length;
+    f.click("Exporter les mentions");
+    declined.resolve(1);
+    await f.flush();
+    assert.equal(f.queries.length, queryCount);
+    assert.deepEqual(f.downloads, []);
+
+    const consent = f.pauseConsent();
+    f.click("Exporter les mentions");
+    f.setChannel({ nsfw: true });
+    consent.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    assert.deepEqual(f.downloads, []);
+    assert.match(f.toasts.at(-1), /salon n’est plus disponible/);
+
+    f.setChannel();
+    const pending = f.pauseNextRead();
+    const page = f.last();
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, [{ id: null }, { id: message }]);
+    f.switchTo(another);
+    f.switchTo(account);
+    pending.resolve();
+    await f.flush();
+    assert.equal(page.revoked, true);
+    assert.deepEqual(f.downloads, []);
+});
+
+test("does not offer a second save until an old native picker finishes or report stale success", async t => {
+    const f = fixture(t, { saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+
+    const open = f.pauseDownload();
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.downloads.length, 1);
+    const old = f.last();
+    f.click("Actualiser");
+    assert.equal(old.revoked, true);
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.downloads.length, 1);
+
+    open.resolve("saved");
+    await f.flush();
+    assert.ok(!f.toasts.some(toast => toast.includes("enregistré")));
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.downloads.length, 2);
+    assert.match(f.toasts.at(-1), /enregistré/);
 });
