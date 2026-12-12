@@ -30,6 +30,7 @@ export interface SunbirdGifTeamsCloudSession {
 export interface SunbirdGifTeamsCloudAccess {
     get(accountId: string): SunbirdGifTeamsCloudSession | undefined;
     onSession(listener: (accountId: string) => void): () => void;
+    onSessionEnd?(listener: (accountId: string) => void): () => void;
     onPublicationRevoked?(listener: (accountId: string) => void): () => void;
 }
 

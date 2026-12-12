@@ -71,6 +71,7 @@ interface Host {
         copy(text: string): void;
         toast?(text: string): void;
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
+        chooseLocalFile?: Parameters<typeof registerSunbirdCloudDirect>[0]["ui"]["chooseLocalFile"];
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
 }
@@ -516,6 +517,7 @@ export function registerCloudSettingsImport(
         sleep: host.sleep.bind(host),
         ui: {
             currentPlace: host.ui.currentPlace?.bind(host.ui),
+            chooseLocalFile: host.ui.chooseLocalFile?.bind(host.ui),
             showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui)
         }
     } : undefined;
@@ -684,6 +686,7 @@ export function registerCloudSettingsImport(
         title,
         description: "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
+        openCloudSettings: direct?.openNativeSettings,
         readThemeSelection: direct?.readThemeSelection,
         get buttons() {
             return [{

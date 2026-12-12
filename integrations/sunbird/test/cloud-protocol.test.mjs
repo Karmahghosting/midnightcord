@@ -622,6 +622,118 @@ test("the native bidirectional session recovers a lost write, preserves other fi
     assert.ok(toasts.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
+test("native Cloud settings keep setup and selected backup actions bound to the foreground account", async t => {
+    const cloud = createCloudKey();
+    const accountId = "123456789012345678";
+    const otherAccount = "223456789012345678";
+    const commands = new Map(), dialogs = [], requests = [], clipboard = [], ended = [];
+    let foreground = accountId;
+    let mode = "setup";
+    const direct = registerSunbirdCloudDirect({
+        commands: { register(command) { commands.set(command.name, command); } },
+        async fetch(url) {
+            requests.push(url);
+            return { status: 200, ok: true, text: () => JSON.stringify({ entries: [] }) };
+        },
+        sleep() { return new Promise(() => {}); },
+        ui: {
+            currentPlace: () => ({ currentUserId: foreground, channelId: null }),
+            toast() {},
+            copy(value) { clipboard.push(value); },
+            showSheet(sheet) {
+                if (mode === "manual") return Promise.resolve(sheet.options.indexOf("Transferts manuels"));
+                return new Promise(resolve => dialogs.push({ ...sheet, resolve }));
+            }
+        }
+    }, id => id === accountId, () => true, () => ({}), () => assert.fail("This fixture must not restore settings."));
+    t.after(() => direct.stop());
+    const unsubscribe = direct.gifTeamsCloudAccess.onSessionEnd(id => ended.push(id));
+
+    const setup = direct.openNativeSettings();
+    assert.equal(dialogs.at(-1).title, "Configurer le Cloud");
+    dialogs.at(-1).resolve(0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dialogs.at(-1).title, "Associer une clé existante");
+    foreground = otherAccount;
+    dialogs.at(-1).resolve(0);
+    await setup;
+    assert.deepEqual(clipboard, []);
+    assert.deepEqual(requests, []);
+
+    foreground = accountId;
+    mode = "manual";
+    const data = new TextEncoder().encode(cloud);
+    await commands.get("midnightcord-cloud-direct").execute("", { currentUserId: accountId, options: { fichier: { data } } });
+    assert.ok(data.every(byte => byte === 0));
+    assert.equal(direct.isActive(), true);
+    mode = "menu";
+
+    const menu = direct.openNativeSettings();
+    assert.equal(dialogs.at(-1).title, "Cloud Midnightcord");
+    assert.deepEqual(dialogs.at(-1).options, ["Historique Cloud", "Gérer les sauvegardes Cloud", "Télécharger du Cloud", "Arrêter la synchro Cloud directe", "Fermer"]);
+    const dialogCount = dialogs.length;
+    await direct.openNativeSettings();
+    assert.equal(dialogs.length, dialogCount);
+    foreground = otherAccount;
+    dialogs.at(-1).resolve(0);
+    await menu;
+    assert.deepEqual(requests, []);
+    assert.deepEqual(ended, []);
+    assert.equal(direct.isActive(), true);
+
+    foreground = accountId;
+    const stop = direct.openNativeSettings();
+    dialogs.at(-1).resolve(3);
+    await stop;
+    assert.equal(direct.isActive(), false);
+    assert.deepEqual(ended, [accountId]);
+    unsubscribe();
+    assert.deepEqual(requests, []);
+});
+
+test("the native picker imports only a selected local key while its original account stays active", async () => {
+    const accountId = "123456789012345678";
+    const otherAccount = "223456789012345678";
+    for (const outcome of ["same", "other", "back", "cancel"]) {
+        const file = Promise.withResolvers();
+        const data = new TextEncoder().encode(createCloudKey());
+        const views = [], picks = [];
+        let foreground = accountId;
+        const direct = registerSunbirdCloudDirect({
+            commands: { register() {} },
+            async fetch() { assert.fail("Selecting a key for a manual session must not contact the Cloud."); },
+            sleep: () => new Promise(() => {}),
+            ui: {
+                currentPlace: () => ({ currentUserId: foreground, channelId: null }),
+                toast() {},
+                copy() { assert.fail("Native file selection must not copy a key or a command."); },
+                chooseLocalFile(options) { picks.push(options); return file.promise; },
+                async showSheet(sheet) {
+                    views.push(sheet);
+                    if (sheet.title === "Configurer le Cloud") return sheet.options.indexOf("Associer une clé existante");
+                    return sheet.options.indexOf("Transferts manuels");
+                }
+            }
+        }, id => id === accountId, () => true, () => ({}), () => assert.fail("No backup was selected."));
+        const setup = direct.openNativeSettings();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(picks, [{ maxBytes: 64 }]);
+        assert.equal(views.length, 1);
+        if (outcome === "other") foreground = otherAccount;
+        if (outcome === "back") {
+            foreground = otherAccount;
+            direct.stop();
+            foreground = accountId;
+        }
+        file.resolve(outcome === "cancel" ? null : data);
+        await setup;
+        if (outcome !== "cancel") assert.ok(data.every(byte => byte === 0));
+        assert.equal(direct.isActive(), outcome === "same");
+        assert.equal(views.length, outcome === "same" ? 2 : 1);
+        direct.stop();
+    }
+});
+
 test("direct Cloud history restores Classic ciphertext and rejects a conflicting remote revision", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const key = createCloudKey();

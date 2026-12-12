@@ -76,6 +76,7 @@ interface Host {
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast(text: string): void;
         copy?(text: string): void;
@@ -139,6 +140,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     let setup: object | undefined;
     const remembered = host.remembered;
     const teamsListeners = new Set<(accountId: string) => void>();
+    const teamsEndListeners = new Set<(accountId: string) => void>();
     const publicationRevocationListeners = new Set<(accountId: string) => void>();
 
     function status(message: string) {
@@ -160,6 +162,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         host.automaticWasmSettings?.setScope();
         current?.cancelWasmRestore?.();
         current?.crypto.close();
+        if (current) {
+            for (const listener of teamsEndListeners) {
+                try { listener(current.accountId); } catch { }
+            }
+        }
     }
 
     function isCurrent(current: Session) {
@@ -223,6 +230,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             teamsListeners.add(listener);
             if (session && !session.manual && isCurrent(session)) listener(session.accountId);
             return () => { teamsListeners.delete(listener); };
+        },
+        onSessionEnd(listener) {
+            teamsEndListeners.add(listener);
+            return () => { teamsEndListeners.delete(listener); };
         },
         onPublicationRevoked(listener) {
             publicationRevocationListeners.add(listener);
@@ -919,14 +930,18 @@ export function registerSunbirdCloudDirect<Baseline>(
             && canContinue(current) && !remembered.read(current.accountId));
     }
 
-    async function generateAndConfigure(ticket: object) {
+    async function generateAndConfigure(ticket: object, foregroundAccount?: string) {
         const { createKey, prepareNonceSource, ui } = host;
         if (!remembered || !createKey || !prepareNonceSource || !ui.copy) return;
         const accountId = await remembered.currentAccount();
         if (setup !== ticket) return;
-        if (!accountId) return status("Compte Discord indisponible.");
+        const isForeground = foregroundAccount === undefined ? undefined
+            : () => resolveSunbirdCommandAccount(ui, { currentUserId: foregroundAccount }) === foregroundAccount;
+        if (!accountId || (foregroundAccount !== undefined && (accountId !== foregroundAccount || !isForeground?.()))) {
+            return status("Compte Discord indisponible.");
+        }
         if (remembered.read(accountId)) return status("Ce compte est déjà associé à une clé Cloud sur ce PC.");
-        const current = beginPairing(accountId);
+        const current = beginPairing(accountId, isForeground);
         if (!current) return;
         try {
             const cloudKey = await createKey(() => canContinue(current));
@@ -951,11 +966,39 @@ export function registerSunbirdCloudDirect<Baseline>(
         } finally { releasePairing(current); }
     }
 
-    async function openSetup() {
+    async function configureWithKeyFile(current: Pairing, data: unknown) {
+        let cloudKey: string;
+        try {
+            if (!canContinue(current)) return;
+            cloudKey = readKeyFile(data);
+            current.crypto = createSunbirdCloudCrypto(cloudKey);
+        } catch { return status("Choisis un fichier local contenant uniquement une clé Cloud Midnightcord valide."); }
+        finally { if (data instanceof Uint8Array) data.fill(0); }
+        await configure(current, cloudKey);
+    }
+
+    async function chooseExistingKey(ticket: object, accountId: string, choose: NonNullable<Host["ui"]["chooseLocalFile"]>) {
+        const ready = () => setup === ticket && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
+        if (!ready()) return;
+        const current = beginPairing(accountId, ready);
+        if (!current) return;
+        try {
+            const data = await choose({ maxBytes: maxKeyFileBytes });
+            if (data !== null) await configureWithKeyFile(current, data);
+        } catch {
+            if (canContinue(current)) status("Impossible d’ouvrir le fichier de clé Cloud.");
+        } finally { releasePairing(current); }
+    }
+
+    async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
         setup = ticket;
+        const canChoose = () => setup === ticket && !isActive() && canBegin()
+            && (foregroundAccount === undefined
+                || (canPair(foregroundAccount) && resolveSunbirdCommandAccount(host.ui, { currentUserId: foregroundAccount }) === foregroundAccount));
         try {
+            if (!canChoose()) return;
             const canCreate = Boolean(remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
             const options = canCreate ? ["Créer une clé", "Associer une clé existante", "Fermer"] : ["Associer une clé existante", "Fermer"];
             const selection = await host.ui.showSheet({
@@ -963,19 +1006,49 @@ export function registerSunbirdCloudDirect<Baseline>(
                 text: "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.",
                 options
             });
-            if (setup !== ticket || isActive() || !canBegin()) return;
+            if (!canChoose()) return;
             if (canCreate && selection === 0) {
-                await generateAndConfigure(ticket);
+                await generateAndConfigure(ticket, foregroundAccount);
             } else if (selection === (canCreate ? 1 : 0)) {
+                const accountId = foregroundAccount ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
+                const choose = host.ui.chooseLocalFile;
+                if (accountId && typeof choose === "function") {
+                    await chooseExistingKey(ticket, accountId, choose.bind(host.ui));
+                    return;
+                }
                 const copyCommand = await host.ui.showSheet({
                     title: "Associer une clé existante",
                     text: "Utilise la commande locale /midnightcord-cloud-direct et sélectionne un fichier contenant uniquement ta clé de récupération.",
                     options: host.ui.copy ? ["Copier la commande", "Fermer"] : ["Fermer"]
                 });
-                if (copyCommand === 0 && setup === ticket && !isActive() && canBegin()) host.ui.copy?.("/midnightcord-cloud-direct");
+                if (copyCommand === 0 && canChoose()) host.ui.copy?.("/midnightcord-cloud-direct");
             }
         } catch { if (setup === ticket) status("Impossible d’ouvrir la configuration Cloud."); }
         finally { if (setup === ticket) setup = undefined; }
+    }
+
+    async function openNativeSettings(): Promise<void> {
+        if (typeof host.ui.currentPlace !== "function") return;
+        const accountId = resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
+        if (!accountId || !canPair(accountId)) return status("Compte Discord indisponible.");
+        if (!isActive()) return openSetup(accountId);
+        const current = session;
+        if (!current || current.accountId !== accountId || current.actionOpen) return;
+
+        const active = () => isCurrent(current) && canPair(accountId) && isSessionForeground(current);
+        const actions = [controls.historyButton, ...controls.manageButtons, ...controls.manualButtons, controls.stopButton];
+        current.actionOpen = true;
+        let action: typeof actions[number] | undefined;
+        try {
+            const choice = await host.ui.showSheet({
+                title: "Cloud Midnightcord",
+                text: "Choisis une action pour la synchronisation Cloud de ton compte Discord actif.",
+                options: [...actions.map(item => item.label), "Fermer"]
+            });
+            if (active()) action = actions[choice];
+        } catch { if (active()) status("Impossible d’ouvrir les réglages Cloud."); }
+        finally { current.actionOpen = false; }
+        if (active() && action) await action.onPress();
     }
 
     host.commands.register({
@@ -990,13 +1063,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 const accountId = resolveSunbirdCommandAccount(host.ui, context);
                 current = beginPairing(accountId, () => resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId);
                 if (!current) return;
-                let cloudKey: string;
-                try {
-                    cloudKey = readKeyFile(data);
-                    current.crypto = createSunbirdCloudCrypto(cloudKey);
-                } catch { return status("Choisis un fichier local contenant uniquement une clé Cloud Midnightcord valide."); }
-                finally { if (data instanceof Uint8Array) data.fill(0); }
-                await configure(current, cloudKey);
+                await configureWithKeyFile(current, data);
             } catch {
                 if (current && canContinue(current)) status("Impossible de démarrer la synchronisation Cloud directe.");
             } finally {
@@ -1006,13 +1073,14 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     });
 
-    return {
+    const controls = {
         isActive,
         isSetupOpen: () => setup !== undefined,
         stop,
         resume,
         resumeOnStartup,
-        openSetup,
+        openSetup: () => openSetup(),
+        openNativeSettings,
         gifTeamsCloudAccess,
         historyButton: { label: historyTitle, onPress: () => openHistory() },
         get manageButtons() {
@@ -1023,10 +1091,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             const current = session;
             if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
             return [
-                ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download") }] : []),
+                ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download", current) }] : []),
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
-                    ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload") }] : []),
+                    ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload", current) }] : []),
                 ...(canUploadTheme(current) ? [{ label: cloudThemeUploadTitle, onPress: () => runManualTransfer("uploadTheme", current) }] : [])
             ];
         },
@@ -1062,4 +1130,5 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
         }
     };
+    return controls;
 }

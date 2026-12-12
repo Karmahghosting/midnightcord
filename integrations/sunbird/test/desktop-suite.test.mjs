@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -100,6 +100,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
                 privatePages.push(options);
                 return { revoke() {} };
             },
+            ...(chooseLocalFile && { chooseLocalFile }),
             offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
@@ -112,6 +113,30 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls };
 }
+
+test("Cloud is reachable from native settings and discovers the local picker when supported", async () => {
+    const unavailable = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(unavailable.descriptor.midnightcordCloud, undefined);
+
+    const fetch = () => assert.fail("Opening Cloud settings must not send a request.");
+    const stock = await startFixture("desktop-suite-entry.mjs", { fetch });
+    assert.equal(stock.descriptor.midnightcordCloud.title, "Cloud Midnightcord");
+    stock.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(stock.sheets.map(sheet => sheet.title), ["Configurer le Cloud", "Associer une clé existante"]);
+    assert.deepEqual(stock.clipboard, ["/midnightcord-cloud-direct"]);
+
+    const selections = [];
+    const candidate = await startFixture("desktop-suite-entry.mjs", { fetch, async chooseLocalFile(options) {
+        selections.push(options.maxBytes);
+        return null;
+    } });
+    candidate.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(candidate.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
+    assert.deepEqual(selections, [64]);
+    assert.deepEqual(candidate.clipboard, []);
+});
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {
     const f = await startFixture("desktop-suite-entry.mjs");

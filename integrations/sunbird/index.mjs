@@ -94,11 +94,21 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     // Sunbird exposes a single settings page per plugin. Modules contribute to
     // that page and keep live access to their own settings after registration.
     let openModuleSettings;
+    let openCloudSettings;
+    const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
+        && typeof host.onUnload === "function";
     const definitions = {
         midnightcordPlugins: {
             type: "button", title: "Plugins Midnightcord",
             onPress() { openModuleSettings?.(); }
-        }
+        },
+        ...(canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
+            && typeof host.ui.currentPlace === "function" && typeof host.ui.toast === "function" && {
+            midnightcordCloud: {
+                type: "button", title: "Cloud Midnightcord",
+                onPress() { void openCloudSettings?.(); }
+            }
+        })
     };
     let storedSettings;
     let abbreviationAccessor;
@@ -402,7 +412,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     toneIndicators?.refresh?.();
     fontLoader?.refresh();
     let teamsCloudAccess;
-    if (typeof host.commands?.register === "function" && pluginHost.onAccountSwitch && pluginHost.onUnload) {
+    if (canRegisterCloud) {
         const readOnlySettings = Object.assign({}, ...desktopTools.map(([module]) => module?.readOnlySettings));
         const wasmModule = desktopTools.find(([module]) => module?.automaticWasmSettings || module?.prepareWasmRestore)?.[0];
         const cloud = registerCloudSettingsImport(
@@ -410,6 +420,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings, customCommands?.cloudTags
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
+        openCloudSettings = cloud.openCloudSettings;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);
     }
