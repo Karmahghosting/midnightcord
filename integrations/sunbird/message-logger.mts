@@ -230,6 +230,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }, stored && (messageId => { void eraseSavedMessage(stored, messageId, position, selection, isCurrent); }));
             const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
             spec.sections.push({
+                type: "text", text: "Filtre par auteur (from:ID), message (message:ID) ou date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ)."
+            }, {
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {
                     if (!isCurrent()) return;
@@ -450,7 +452,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (witness?.state !== "absent" || !previous) return;
             expected.tracked.delete(event.id);
             if (settings.messageLoggerLogDeletes) {
-                append(expected, { kind: "delete", messageId: event.id, timestamp: Date.now(), before: previous.text });
+                append(expected, { kind: "delete", messageId: event.id, authorId: previous.author, timestamp: Date.now(), before: previous.text });
             }
             return;
         }
@@ -466,7 +468,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (event.kind === "watch") ui.toast?.("Ce message est suivi pendant la session du journal.");
         if (event.kind === "edit" && previous && text !== previous.text && settings.messageLoggerLogEdits
             && (!settings.messageLoggerIgnoreSelfEdits || event.author !== expected.scope.accountId)) {
-            append(expected, { kind: "edit", messageId: event.id, timestamp: Date.now(), before: previous.text, after: text });
+            append(expected, { kind: "edit", messageId: event.id, authorId: witness.authorId, timestamp: Date.now(), before: previous.text, after: text });
         }
     }
 

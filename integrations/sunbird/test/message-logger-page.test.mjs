@@ -125,6 +125,31 @@ test("text search examines only retained before and after text and never searche
     }
 });
 
+test("combines original author, message and UTC date filters with literal retained text", () => {
+    const authorId = "423456789012345678";
+    const otherAuthor = "523456789012345678";
+    const older = Date.UTC(2026, 11, 11, 23, 59, 59);
+    const midnight = Date.UTC(2026, 11, 12);
+    const source = [
+        { ...edit, authorId, before: "Premier texte" },
+        { ...edit, authorId, timestamp: midnight, before: "Second texte" },
+        { ...edit, authorId, timestamp: older, before: "Texte précédent" },
+        { ...edit, before: "Texte historique sans auteur" },
+        { ...edit, authorId: otherAuthor, before: "Texte d’un autre auteur" }
+    ];
+    const search = query => filteredMessageLoggerHistoryPage(source, { kind: "all", query }, 0, assert.fail).sections;
+    const versions = query => search(query).filter(section => section.title === "Avant").map(section => section.text);
+    assert.deepEqual(versions(`from:${authorId} after:2026-12-12 texte`), ["Premier texte", "Second texte"]);
+    assert.deepEqual(versions(`user:${authorId} before:2026-12-12 message:${messageId}`), ["Texte précédent"]);
+    assert.deepEqual(versions(`near:2026-12-13 from:${authorId}`), ["Premier texte"]);
+    assert.deepEqual(versions("sans auteur"), ["Texte historique sans auteur"]);
+    assert.doesNotMatch(JSON.stringify(search(`from:${authorId}`)), new RegExp(authorId));
+    for (const invalid of ["from:", "user:nom", "message:42", "before:2026-02-29", "after:12/12/2026", "during:2026-13-01"]) {
+        assert.equal(normalizeMessageLoggerQuery(invalid), undefined);
+        assert.equal(search(invalid)[0].text, "Le filtre du journal est invalide.");
+    }
+});
+
 test("invalid filters never fall back to an unfiltered view or echo their input", () => {
     for (const filter of [{ kind: "other" }, { kind: "all", query: "x".repeat(500) }, { kind: "edit", query: null },
         { kind: "all", query: "[privé]\u202e" }]) {

@@ -469,6 +469,32 @@ test("supports local type and literal text filters in the journal command and it
     assert.match(f.replies.at(-1), /filtre est indisponible/);
 });
 
+test("filters verified edits and deletes by their original author in the native history", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant la correction");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après la correction", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete", { author: undefined });
+    await f.tick();
+
+    f.openInSettings();
+    const first = f.pages.at(-1);
+    first.sections.find(section => section.type === "input").onSubmit(`from:${author}`);
+    const exact = f.pages.at(-1);
+    assert.ok(first.revoked);
+    assert.deepEqual(exact.sections.filter(section => /Message (modifié|supprimé)/.test(section.title)).map(section => section.title),
+        ["Message supprimé", "Message modifié"]);
+    assert.doesNotMatch(JSON.stringify(exact.sections), new RegExp(author));
+    exact.sections.find(section => section.type === "input").onSubmit(`from:${account}`);
+    assert.equal(f.pages.at(-1).sections[0].text, "Aucun message ne correspond au filtre.");
+});
+
 test("restores Classic capture filters while retaining a valid deletion baseline for ignored edits", async t => {
     const selected = { enabled: true, logEdits: true, logDeletes: true, ignoreSelfEdits: true };
     const imported = preferencesModule.readSunbirdPreferencesFromObject({

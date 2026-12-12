@@ -44,6 +44,20 @@ test("keeps the approved safe event projection across an archive reload", () => 
     assert.equal(archive.save({ ...snapshot, expiresAt: snapshot.expiresAt + 1 }, now), "invalid");
 });
 
+test("preserves proven author IDs alongside legacy entries and includes them in the erase comparison", () => {
+    const { archive, records } = fixture();
+    const authorId = "923456789012345678";
+    const current = { ...event, authorId };
+    const legacy = { ...event, messageId: "623456789012345678" };
+    const snapshot = archive.prepare(scope, [current, { ...legacy, authorId: "invalid" }], now);
+    assert.deepEqual(snapshot.entries, [current, legacy]);
+    assert.equal(archive.save(snapshot, now), "saved");
+    assert.deepEqual(archive.open(scope, now), snapshot);
+    const [[key, stored]] = records;
+    records.set(key, { ...stored, entries: [{ ...current, authorId: scope.accountId }, legacy] });
+    assert.deepEqual(archive.eraseMessage(snapshot, current.messageId, now), { status: "changed" });
+});
+
 test("separates scopes and purges the expired payload only for the verified account", () => {
     const { archive, records, reads, deletes } = fixture();
     const otherAccount = { ...scope, accountId: "923456789012345678" };

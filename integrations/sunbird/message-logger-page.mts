@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 export type MessageLogEntry = {
     kind: "edit" | "delete";
     messageId: string;
+    authorId?: string;
     timestamp: number;
     before: string;
     after?: string;
@@ -112,10 +114,34 @@ function foldText(value: string) {
 }
 
 export function normalizeMessageLoggerQuery(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length > messageLoggerMaxQueryLength
-        || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value)) return;
-    const text = foldText(value.trim());
-    if (text.length <= messageLoggerMaxQueryLength) return text;
+    return parseSearch(value)?.query;
+}
+
+function parseSearch(input: unknown) {
+    if (typeof input !== "string" || input.length > messageLoggerMaxQueryLength
+        || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(input)) return;
+    const query = foldText(input.trim());
+    if (query.length > messageLoggerMaxQueryLength) return;
+    const filters: ((entry: MessageLogEntry) => boolean)[] = [];
+    const words: string[] = [];
+    for (const word of query.split(/\s+/u)) {
+        const operator = /^(from|user|message|before|after|around|near|during):(.*)$/u.exec(word);
+        if (!operator) { words.push(word); continue; }
+        const [, field, value] = operator;
+        if (field === "from" || field === "user" || field === "message") {
+            if (!isSnowflake(value)) return;
+            filters.push(field === "message" ? entry => entry.messageId === value : entry => entry.authorId === value);
+            continue;
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return;
+        const date = new Date(value + "T00:00:00Z");
+        const timestamp = date.getTime();
+        if (!Number.isFinite(timestamp) || date.toISOString().slice(0, 10) !== value) return;
+        if (field === "before") filters.push(entry => entry.timestamp < timestamp);
+        else if (field === "after") filters.push(entry => entry.timestamp >= timestamp);
+        else filters.push(entry => Math.abs(entry.timestamp - timestamp) < 86_400_000);
+    }
+    return { query, text: filters.length ? words.join(" ") : query, filters };
 }
 
 function matchesRetainedText(text: string | undefined, query: string) {
@@ -131,13 +157,15 @@ export function filteredMessageLoggerHistoryPage(
     eraseMessage?: (messageId: string) => void
 ): HistoryPage {
     const { kind } = filter;
-    const query = normalizeMessageLoggerQuery(filter.query === undefined ? "" : filter.query);
-    if (query === undefined || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
+    const search = parseSearch(filter.query === undefined ? "" : filter.query);
+    if (!search || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
-    if (kind === "all" && !query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage);
+    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage);
+    const { filters, text } = search;
     const matches = entries.filter(entry => (kind === "all" || entry.kind === kind)
-        && (!query || matchesRetainedText(entry.before, query) || (entry.kind === "edit" && matchesRetainedText(entry.after, query))));
+        && filters.every(matchesFilter => matchesFilter(entry))
+        && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
     return messageLoggerHistoryPage(matches, page, navigate, diffOptions, eraseMessage);
 }
