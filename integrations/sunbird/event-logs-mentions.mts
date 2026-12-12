@@ -20,6 +20,7 @@ type Filter = "all" | "unread" | MentionKind;
 type MentionSearch = { query: string; id?: string; from?: string; message?: string; after?: number; before?: number; };
 type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deleted?: true; };
 type Preview = { entry: Entry; expiresAt?: number; };
+type CopyRequest = { entry: Entry; invalidated?: true; };
 type Session = {
     scope: MessageLogScope; expiresAt: number; filter: Filter; search: MentionSearch; pending: Set<string>; entries: Map<string, Entry | undefined>;
 };
@@ -59,6 +60,12 @@ interface Host {
 const title = "Journal des mentions";
 const exportTitle = "Exporter les mentions";
 const clearFilterTitle = "Effacer les mentions du filtre";
+const copyInformationTitle = "Copier des informations";
+const copyInformationOptions = [
+    { field: "author", label: "Copier l’identifiant de l’auteur" },
+    { field: "username", label: "Copier le nom d’utilisateur" },
+    { field: "channel", label: "Copier l’identifiant du salon" }
+] as const;
 const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
@@ -152,6 +159,12 @@ function sourceLink({ guildId, channelId }: MessageLogScope, id: string) {
     return `https://discord.com/channels/${guildId}/${channelId}/${id}`;
 }
 
+function copyableUsername(value: unknown) {
+    if (typeof value !== "string" || value.trim() !== value || !/^[\p{L}\p{M}\p{N}_. -]{2,32}(?![\s\S])/u.test(value)) return;
+    const secrets = inspectSecretText(value.normalize("NFKC"));
+    if (secrets !== "tooLong" && !secrets.length) return value;
+}
+
 const visibleMessage = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
     AND CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) <> ?1
@@ -199,6 +212,12 @@ WHERE JSON_TYPE(doc, '$.content') = 'text'
     AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= ${maxPreviewSource * 4}
     AND INSTR(JSON_EXTRACT(doc, '$.content'), CHAR(0)) = 0
 LIMIT 1`;
+const verifiedMentionUsername = exactMention + `
+SELECT JSON_EXTRACT(doc, '$.author.username') AS username FROM eligible
+WHERE JSON_TYPE(doc, '$.author.username') = 'text'
+    AND LENGTH(JSON_EXTRACT(doc, '$.author.username')) BETWEEN 2 AND 32
+    AND INSTR(JSON_EXTRACT(doc, '$.author.username'), CHAR(0)) = 0
+LIMIT 1`;
 
 export function registerEventLogsMentions(host: Host) {
     const { gateway, ui, commands, stores } = host;
@@ -221,7 +240,7 @@ export function registerEventLogsMentions(host: Host) {
     let session: Session | undefined;
     let consent: object | undefined;
     let page: Page | undefined;
-    let copyInFlight: object | undefined;
+    let copyInFlight: CopyRequest | undefined;
     let preview: Preview | undefined;
     let exportInFlight = false;
     let clearInFlight: object | undefined;
@@ -401,20 +420,44 @@ export function registerEventLogsMentions(host: Host) {
         finally { expected.pending.delete(id); }
     }
 
-    async function copySource(expected: Session, entry: Entry, isVisible: () => boolean) {
+    async function copySource(expected: Session, entry: Entry, isVisible: () => boolean, chooseInformation = false) {
         const permitted = () => isVisible() && current(expected) && availableEntry(expected, entry);
         if (copyInFlight || !permitted()) return;
-        const ticket = copyInFlight = {};
+        const request: CopyRequest = copyInFlight = { entry };
+        const currentRequest = () => copyInFlight === request && !request.invalidated && permitted();
         try {
+            let field: "link" | (typeof copyInformationOptions)[number]["field"] = "link";
+            if (chooseInformation) {
+                const choice = await confirm({
+                    title: copyInformationTitle, text: "Choisis une information de cette mention à copier.",
+                    options: [...copyInformationOptions.map(option => option.label), "Annuler"]
+                });
+                const option = copyInformationOptions[choice];
+                if (!option || !currentRequest()) return;
+                field = option.field;
+            }
+            if (field === "username") {
+                const args = logScopeArgs(expected.scope);
+                if (!args) return;
+                const rows = await sql<{ username?: unknown; }>(verifiedMentionUsername, ...args,
+                    logCacheKey(expected.scope.channelId, entry.id), entry.id, entry.authorId);
+                if (!currentRequest()) return;
+                const username = rows.length === 1 ? copyableUsername(rows[0].username) : undefined;
+                if (username) copy(username);
+                else ui.toast?.("Le nom d’utilisateur vérifié de cette mention est indisponible.");
+                return;
+            }
             const witness = await readMentionWitness(expected.scope, entry.id, entry.authorId);
-            if (copyInFlight !== ticket || !permitted()) return;
+            if (!currentRequest()) return;
             if (witness !== "verified") {
                 ui.toast?.("Ce message n’est plus disponible dans le salon actif.");
                 return;
             }
-            copy(sourceLink(expected.scope, entry.id));
+            if (field === "author") copy(entry.authorId);
+            else if (field === "channel") copy(expected.scope.channelId);
+            else copy(sourceLink(expected.scope, entry.id));
         } catch { }
-        finally { if (copyInFlight === ticket) copyInFlight = undefined; }
+        finally { if (copyInFlight === request) copyInFlight = undefined; }
     }
 
     async function showPreview(expected: Session, entry: Entry, position: number, isVisible: () => boolean) {
@@ -465,11 +508,12 @@ export function registerEventLogsMentions(host: Host) {
             const entry = expected.entries.get(id);
             if (!entry) continue;
             entry.deleted = true;
-            invalidatePreview(entry);
+            invalidateEntryActions(entry);
         }
     }
 
-    function invalidatePreview(entry: Entry) {
+    function invalidateEntryActions(entry: Entry) {
+        if (copyInFlight?.entry === entry) copyInFlight.invalidated = true;
         if (preview?.entry !== entry) return;
         if (preview.expiresAt === undefined) preview = undefined;
         else close();
@@ -583,7 +627,10 @@ export function registerEventLogsMentions(host: Host) {
             });
             if (!entry.deleted) sections.push({ type: "buttons", buttons: [
                 { label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } },
-                { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }
+                { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } },
+                ...(ui.supportsRevocablePageOnClose === true ? [{
+                    label: copyInformationTitle, onPress() { void copySource(expected, entry, isVisible, true); }
+                }] : [])
             ] });
         }
         const navigate = (next: number) => { if (isVisible() && current(expected)) display(expected, next); };
@@ -653,7 +700,7 @@ export function registerEventLogsMentions(host: Host) {
             if (!validEditTimestamp(edited_timestamp)) return;
             edited = edited_timestamp;
             const known = expected.entries.get(id);
-            if (known?.authorId === authorId) invalidatePreview(known);
+            if (known?.authorId === authorId) invalidateEntryActions(known);
         }
         if (expected.pending.size >= maxPending || expected.pending.has(id) || expected.entries.has(id)
             || !Array.isArray(mentions) || mentions.length > 100

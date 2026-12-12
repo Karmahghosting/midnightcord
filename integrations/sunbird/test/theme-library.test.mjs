@@ -9,7 +9,7 @@ import { setImmediate } from "node:timers/promises";
 
 import { registerThemeLibrary } from "../theme-library.mts";
 
-function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchBytes, save } = {}) {
+function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchBytes, save, install, confirm, supportsClose = true } = {}) {
     let themes = initialThemes.slice();
     let option, online;
     let switchAccount;
@@ -18,6 +18,7 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
     const applied = [];
     const pages = [];
     const toasts = [], urls = [];
+    const place = { currentUserId: "123456789012345678" };
     let folderOpens = 0;
     const module = registerThemeLibrary({
         settings: {
@@ -36,6 +37,7 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
                 applied.push(id);
                 themes = themes.map(theme => ({ ...theme, active: theme.id === id }));
             },
+            ...(install && { installLocalCssForForeground: install }),
             openThemesDir() { folderOpens++; }
         },
         ui: {
@@ -46,12 +48,19 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
             },
             ...(fetchBytes && {
                 supportsRevocablePageInput: true,
+                ...(supportsClose && { supportsRevocablePageOnClose: true }),
                 openRevocablePage(options) {
-                    const page = { options, closed: false, revoke() { this.closed = true; } };
+                    const page = { options, closed: false, revoke() {
+                        if (this.closed) return;
+                        this.closed = true;
+                        options.onClose?.();
+                    } };
                     pages.push(page);
                     return page;
                 }
             }),
+            ...(install && { currentPlace: () => ({ ...place }) }),
+            ...(confirm && { showSheet: confirm }),
             ...(save && { offerFileDownload: save }),
             openUrl(url) { urls.push(url); },
             toast(value) { toasts.push(value); }
@@ -60,7 +69,7 @@ function fixture(initialThemes, { enabled, available = true, cloudThemes, fetchB
         onUnload(callback) { unload = callback; }
     }, { enabled }, () => cloudThemes);
     return {
-        module, state, applied, pages, toasts, urls, switchAccount, unload,
+        module, state, applied, pages, toasts, urls, place, switchAccount, unload,
         online,
         get folderOpens() { return folderOpens; },
         launch() { module.buttons[0].onPress(); },
@@ -249,4 +258,87 @@ test("disabling the catalogue or switching accounts revokes pending network acti
     await setImmediate();
     save.onPress();
     assert.deepEqual(responses, []);
+});
+
+const onlineCatalogue = encode('[{"id":42,"name":"Bleu du labo","type":"theme"}]');
+const showOnlineTheme = async f => {
+    f.online.onPress();
+    await setImmediate();
+    actions(f.pages.at(-1)).find(({ label }) => label === "Bleu du labo").onPress();
+    return actions(f.pages.at(-1)).find(({ label }) => label === "Installer dans les thèmes");
+};
+
+test("installs the selected catalogue CSS after consent, without replacing an existing theme or applying it", async () => {
+    const downloads = [], installs = [], choices = [];
+    const f = fixture([baseTheme], {
+        enabled: true,
+        async fetchBytes(url) {
+            if (url === api + "themes") return { status: 200, body: onlineCatalogue };
+            assert.equal(url, api + "download/42");
+            downloads.push(url);
+            return { status: 200, body: encode(css) };
+        },
+        confirm(spec) { const choice = Promise.withResolvers(); choices.push({ spec, ...choice }); return choice.promise; },
+        async install(accountId, filename, data) {
+            installs.push({ accountId, filename, css: new TextDecoder().decode(data) });
+            return installs.length === 1 ? "installed" : "exists";
+        }
+    });
+    const installButton = await showOnlineTheme(f);
+    installButton.onPress();
+    installButton.onPress();
+    assert.equal(choices.length, 1);
+    assert.match(choices[0].spec.text, /Bleu du labo/);
+    assert.deepEqual(downloads, []);
+    choices[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(installs, [{ accountId: f.place.currentUserId, filename: "equicord-42.theme.css", css }]);
+    assert.deepEqual(f.applied, []);
+    assert.match(f.toasts.at(-1), /Thème installé/);
+    installButton.onPress();
+    choices[1].resolve(0);
+    await setImmediate();
+    assert.match(f.toasts.at(-1), /déjà installé/);
+    assert.deepEqual(f.applied, []);
+});
+
+test("withholds installation before consent, after dismissal or account change, and for malformed CSS", async t => {
+    for (const phase of ["cancel", "dismiss-confirmation", "switch-during-download", "not-css"]) {
+        await t.test(phase, async () => {
+            const choice = Promise.withResolvers();
+            const pendingCss = Promise.withResolvers();
+            let downloads = 0;
+            let installs = 0;
+            const f = fixture([], {
+                enabled: true,
+                async fetchBytes(url) {
+                    if (url === api + "themes") return { status: 200, body: onlineCatalogue };
+                    downloads++;
+                    return pendingCss.promise;
+                },
+                confirm() { return choice.promise; },
+                async install() { installs++; return "installed"; }
+            });
+            const button = await showOnlineTheme(f);
+            button.onPress();
+            if (phase === "dismiss-confirmation") f.pages.at(-1).revoke();
+            choice.resolve(phase === "cancel" ? 1 : 0);
+            await setImmediate();
+            if (phase === "cancel" || phase === "dismiss-confirmation") assert.equal(downloads, 0);
+            else {
+                assert.equal(downloads, 1);
+                if (phase === "switch-during-download") f.place.currentUserId = "234567890123456789";
+                pendingCss.resolve({ status: 200, body: encode(phase === "not-css" ? "<html></html>" : css) });
+                await setImmediate();
+                if (phase === "not-css") assert.match(f.toasts.at(-1), /Impossible/);
+            }
+            assert.equal(installs, 0);
+        });
+    }
+
+    const noRevocation = fixture([], {
+        enabled: true, supportsClose: false, async fetchBytes() { return { status: 200, body: onlineCatalogue }; },
+        async confirm() { assert.fail(); }, async install() { assert.fail(); }
+    });
+    assert.equal(await showOnlineTheme(noRevocation), undefined);
 });

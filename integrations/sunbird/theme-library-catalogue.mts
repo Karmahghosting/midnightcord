@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
+import type { InstallLocalCss } from "./cloud-file-themes.mts";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 
 type Kind = "theme" | "snippet";
 type Filter = "all" | Kind;
@@ -12,8 +14,11 @@ type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unava
 export interface ThemeCatalogueHost {
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     ui: {
-        openRevocablePage?(options: { title: string; sections: Section[]; }): { revoke(): void; };
+        currentPlace?(): { currentUserId?: string | null; };
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): { revoke(): void; };
         supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
+        showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         openUrl?(url: string): void;
         toast?(text: string): void;
@@ -67,12 +72,14 @@ function fold(value: string) {
     return value.normalize("NFC").toLowerCase();
 }
 
-export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: () => boolean) {
+export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: () => boolean, installCss?: InstallLocalCss) {
     const { ui } = host;
     if (typeof host.fetchBytes !== "function" || typeof ui.openRevocablePage !== "function") return;
     const fetch = host.fetchBytes.bind(host);
     const open = ui.openRevocablePage.bind(ui);
     const offer = ui.offerFileDownload?.bind(ui);
+    const confirmInstall = installCss && ui.supportsRevocablePageOnClose === true && typeof ui.currentPlace === "function"
+        && typeof ui.showSheet === "function" ? ui.showSheet.bind(ui) : undefined;
     let currentSession: object | undefined;
     let page: { revoke(): void; } | undefined;
     let view = 0;
@@ -95,7 +102,9 @@ export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: (
         if (!enabled() || loading) return;
         close();
         const session = currentSession = {};
-        const current = () => currentSession === session && enabled();
+        const account = confirmInstall ? resolveSunbirdCommandAccount(ui, {}) : null;
+        const current = () => currentSession === session && enabled()
+            && (!account || resolveSunbirdCommandAccount(ui, { currentUserId: account }) === account);
         let pendingDownload = false;
         loading = true;
         try {
@@ -111,7 +120,12 @@ export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: (
                 const expected = view;
                 const visible = () => current() && view === expected;
                 try {
-                    const shown = open(build(visible));
+                    const shown = open({
+                        ...build(visible),
+                        ...(ui.supportsRevocablePageOnClose === true && {
+                            onClose() { if (visible()) close(); }
+                        })
+                    });
                     if (visible()) page = shown;
                     else shown.revoke();
                 } catch { if (visible()) ui.toast?.("Impossible d’afficher le catalogue de thèmes."); }
@@ -159,26 +173,48 @@ export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: (
                         if (visible()) ui.openUrl?.(origin + "/theme/" + theme.id);
                     } });
                     if (offer) buttons.unshift({ label: "Enregistrer le CSS", onPress() {
-                        if (visible()) void download(theme.id, visible);
+                        if (visible()) void download(theme, visible);
+                    } });
+                    if (account && confirmInstall && installCss) buttons.unshift({ label: "Installer dans les thèmes", onPress() {
+                        if (visible()) void download(theme, visible, account);
                     } });
                     sections.push({ type: "buttons", buttons });
                     return { title: theme.name, sections };
                 });
             }
 
-            async function download(id: string, visible: () => boolean) {
-                if (!offer || pendingDownload || !visible()) return;
+            async function download(theme: Theme, visible: () => boolean, installFor?: string) {
+                if (pendingDownload || !visible()) return;
+                const install = installFor && confirmInstall && installCss ? { account: installFor, confirm: confirmInstall, run: installCss } : undefined;
+                if (!install && !offer) return;
                 pendingDownload = true;
                 try {
-                    const { status, body } = await fetch(origin + "/api/download/" + id, { maxBytes: maxCssBytes });
+                    if (install && (await install.confirm({
+                        title: "Installer dans les thèmes",
+                        text: "Ajouter « " + theme.name + " » à la bibliothèque de thèmes installés ? Tu pourras l’activer depuis cette bibliothèque.",
+                        options: ["Installer", "Annuler"]
+                    }) !== 0 || !visible())) return;
+                    const { status, body } = await fetch(origin + "/api/download/" + theme.id, { maxBytes: maxCssBytes });
                     if (!visible()) return;
                     if (status !== 200 || !(body instanceof Uint8Array) || !body.length || body.length > maxCssBytes) throw new Error();
                     const text = decodeSunbirdCloudText(body).trim();
                     if (!text || text.includes("\0") || text.startsWith("<")) throw new Error();
-                    const result = await offer({ filename: "equicord-" + id + ".theme.css", data: body });
+                    const filename = "equicord-" + theme.id + ".theme.css";
+                    if (install) {
+                        const result = await install.run(install.account, filename, body);
+                        if (!visible() || result === "cancelled") return;
+                        ui.toast?.({
+                            installed: "Thème installé. Tu peux l’activer depuis la bibliothèque.",
+                            exists: "Un thème est déjà installé sous ce nom.",
+                            invalid: "Ce fichier CSS n’est pas compatible avec Sunbird.",
+                            failed: "Impossible d’installer le thème."
+                        }[result]);
+                        return;
+                    }
+                    const result = await offer?.({ filename, data: body });
                     if (!visible() || result === "cancelled") return;
                     ui.toast?.(result === "saved" ? "Fichier CSS enregistré." : "Impossible d’enregistrer le fichier CSS.");
-                } catch { if (visible()) ui.toast?.("Impossible de télécharger le fichier CSS."); }
+                } catch { if (visible()) ui.toast?.(install ? "Impossible d’installer le thème." : "Impossible de télécharger le fichier CSS."); }
                 finally { pendingDownload = false; }
             }
         } catch { if (current()) ui.toast?.("Le catalogue de thèmes Equicord est indisponible."); }

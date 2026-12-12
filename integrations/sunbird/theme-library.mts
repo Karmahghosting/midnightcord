@@ -4,6 +4,7 @@
  */
 
 import { createSunbirdThemeCatalogue, type ThemeCatalogueHost } from "./theme-library-catalogue.mts";
+import type { InstallLocalCss } from "./cloud-file-themes.mts";
 
 interface InstalledTheme {
     id: string;
@@ -28,6 +29,7 @@ interface Host extends ThemeCatalogueHost {
         supported(): boolean;
         list(): InstalledTheme[];
         apply(id: string): void;
+        installLocalCssForForeground?: InstallLocalCss;
         openThemesDir?(): void;
     };
     ui: ThemeCatalogueHost["ui"] & {
@@ -77,7 +79,9 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
         previous?.page.close();
     }
 
-    const catalogue = createSunbirdThemeCatalogue(host, () => active && settings.themeLibraryEnabled);
+    const installCss = typeof themeApi.installLocalCssForForeground === "function"
+        ? themeApi.installLocalCssForForeground.bind(themeApi) : undefined;
+    const catalogue = createSunbirdThemeCatalogue(host, () => active && settings.themeLibraryEnabled, installCss);
     function dismiss() {
         catalogue?.close();
         closeInstalled();

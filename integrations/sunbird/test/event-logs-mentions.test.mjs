@@ -202,6 +202,84 @@ test("logs only a positively matched and explicitly approved direct mention and 
     assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }]);
 });
 
+test("copies only an explicit author, username or channel field of an exact verified mention", async t => {
+    const f = fixture(t, { pageOnClose: true });
+    const username = "visible.author_7";
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    const source = f.event(message, { author: { id: peer, username, global_name: privateFixture } });
+    f.cache(source);
+    f.push();
+    await f.flush();
+    f.click("Actualiser");
+    const shown = f.last();
+    assert.doesNotMatch(JSON.stringify(shown.sections), new RegExp([username, peer, privateFixture].join("|")));
+
+    for (const [option, value, projection] of [
+        [0, peer, { result: "verified" }], [1, username, { username }], [2, channel, { result: "verified" }]
+    ]) {
+        const answer = f.pauseConsent();
+        const before = f.copies.length;
+        const reads = f.queries.length;
+        f.click("Copier des informations");
+        await f.flush();
+        assert.deepEqual(f.sheets.at(-1).options, [
+            "Copier l’identifiant de l’auteur", "Copier le nom d’utilisateur", "Copier l’identifiant du salon", "Annuler"
+        ]);
+        assert.equal(f.copies.length, before);
+        assert.equal(f.queries.length, reads);
+        answer.resolve(option);
+        await f.flush();
+        assert.equal(f.copies.length, before + 1);
+        assert.equal(f.copies.at(-1), value);
+        assert.deepEqual(f.queries.at(-1), {
+            args: [account, key(guild, channel), channel, guild, key(channel, message), message, peer],
+            rows: [projection]
+        });
+    }
+
+    for (const unsafe of ["a\0b", "id\n", "https://example.test", "outil".repeat(12), { value: username }]) {
+        f.cache(f.event(message, { author: { id: peer, username: unsafe } }));
+        const answer = f.pauseConsent();
+        f.click("Copier des informations");
+        answer.resolve(1);
+        await f.flush();
+        assert.deepEqual(f.copies, [peer, username, channel]);
+        assert.match(f.toasts.at(-1), /nom d’utilisateur vérifié.*indisponible/);
+    }
+});
+
+test("refuses a stale or unproven mention copy while the information sheet or scoped cache read is pending", async t => {
+    for (const invalidated of ["cancel", "closed", "filter", "account", "channel", "author", "mention", "edit", "delete"]) {
+        const f = fixture(t, { pageOnClose: true, deletes: true, edits: true });
+        f.set(true);
+        f.run("demarrer");
+        await f.flush();
+        f.cache(f.event(message, { author: { id: peer, username: "visible_author" } }));
+        f.push();
+        await f.flush();
+        f.click("Actualiser");
+        const shown = f.last();
+        const decision = f.pauseConsent();
+        f.click("Copier des informations", shown);
+        if (invalidated === "closed") shown.onClose();
+        if (invalidated === "filter") f.click("Messages modifiés", shown);
+        if (invalidated === "account") f.switchTo(another);
+        if (invalidated === "channel") f.place.channelId = otherChannel;
+        if (invalidated === "author") f.cache(f.event(message, { author: { id: another, username: "autre_auteur" } }));
+        if (invalidated === "mention") f.cache(f.event(message, { mentions: [] }));
+        const pending = f.pauseNextRead();
+        decision.resolve(invalidated === "cancel" ? 3 : 1);
+        await f.flush();
+        if (invalidated === "delete") f.pushDelete();
+        if (invalidated === "edit") f.pushEdit(f.event(message, { edited_timestamp: editedAt, mentions: [] }));
+        pending.resolve();
+        await f.flush();
+        assert.deepEqual(f.copies, [], invalidated);
+    }
+});
+
 test("previews only explicitly selected and freshly proven mention text", async t => {
     const f = fixture(t);
     f.set(true);
