@@ -23,8 +23,8 @@ interface Host {
     settings: { define(schema: { unsuppressEmbedsEnabled: Switch; unsuppressEmbedsModeration: Switch; }):
         { readonly unsuppressEmbedsEnabled: boolean; readonly unsuppressEmbedsModeration: boolean; }; };
     discord?: {
-        get?(path: string): Promise<Response>;
-        patch?(path: string, body: { flags: number; }): Promise<Response>;
+        getForForeground?(accountId: string, path: string): Promise<Response>;
+        patchForForeground?(accountId: string, path: string, body: { flags: number; }): Promise<Response>;
     };
     ui: {
         currentPlace?(): Place;
@@ -68,11 +68,11 @@ function matches(message: Message | null | undefined, id: string, channel: strin
 export function registerUnsuppressEmbeds(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { ui, discord } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function"
-        || typeof discord?.get !== "function" || typeof discord.patch !== "function"
+        || typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const currentPlace = ui.currentPlace.bind(ui);
-    const get = discord.get.bind(discord);
-    const patch = discord.patch.bind(discord);
+    const get = discord.getForForeground.bind(discord);
+    const patch = discord.patchForForeground.bind(discord);
     const choose = typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
     let active = true;
     let account: string | null | undefined;
@@ -140,7 +140,7 @@ export function registerUnsuppressEmbeds(host: Host, defaults: { enabled?: boole
                 if (result !== 0 || !current()) return;
             }
             const path = "/channels/" + selected.channel + "/messages/" + selected.id;
-            const response = await get(path);
+            const response = await get(selected.account, path);
             if (!current()) return;
             if (!response.ok) return notify("Ce message n’est plus disponible.");
             const text = response.text();
@@ -154,7 +154,7 @@ export function registerUnsuppressEmbeds(host: Host, defaults: { enabled?: boole
                 return notify("Les aperçus ont changé. Rouvre le menu du message.");
             }
             const next = (selected.hidden ? flags & ~suppressed : flags | suppressed) >>> 0;
-            const updated = await patch(path, { flags: next });
+            const updated = await patch(selected.account, path, { flags: next });
             if (!current()) return;
             if (updated.ok) notify(selected.hidden ? "Aperçus réaffichés." : "Aperçus masqués.");
             else if (updated.status === 403) notify("Discord a refusé la modification des aperçus.");

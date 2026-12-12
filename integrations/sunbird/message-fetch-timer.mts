@@ -9,7 +9,7 @@ import { isMessageFetchTimerColor, isSnowflake } from "./portable-settings.mjs";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Place = { currentUserId?: string | null; channelId?: string | null; };
 type RequestMetadata = { method: string; path: string; };
-type ResponseMetadata = RequestMetadata & { status: number; };
+type ResponseMetadata = RequestMetadata & { status: number; transportStatus?: number; transportDurationMs?: number; };
 type Filter = { method: "GET"; pathPrefix: "/channels/"; pathSuffix: "/messages"; };
 type Remove = () => void;
 type Button = Remove & { update(patch: { tint: number; }): void; };
@@ -158,11 +158,14 @@ export function registerMessageFetchTimer(host: Host, defaults: Preferences = {}
         if (--entry.remaining > 0) return;
         pending.delete(channel);
         const started = entry.started;
-        if (!started || started.generation !== generation || !Number.isInteger(metadata.status) || metadata.status < 200 || metadata.status >= 300) return;
+        const transport = metadata.transportStatus !== undefined || metadata.transportDurationMs !== undefined;
+        const status = transport ? metadata.transportStatus : metadata.status;
+        if (!started || started.generation !== generation || typeof status !== "number"
+            || !Number.isInteger(status) || status < 200 || status >= 300) return;
         const place = foreground();
         if (place?.channel !== channel || place.account !== started.account) return;
-        const elapsed = now() - started.at;
-        if (!Number.isFinite(elapsed) || elapsed < 0) return;
+        const elapsed = transport ? metadata.transportDurationMs : now() - started.at;
+        if (typeof elapsed !== "number" || !Number.isFinite(elapsed) || elapsed < 0) return;
         measured.delete(channel);
         measured.set(channel, { account: place.account, duration: elapsed });
         if (measured.size > maxSamples) {

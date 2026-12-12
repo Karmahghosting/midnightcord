@@ -63,8 +63,8 @@ function fixture(defaults, { nativeButton = true, failRegistration = false } = {
         request(url = path, method = "GET") {
             assert.equal(requestHook.observe({ method, path: url, get body() { assert.fail("request body was read"); } }), undefined);
         },
-        respond(url = path, status = 200, method = "GET") {
-            assert.equal(responseHook.observe({ method, path: url, status, json() { assert.fail("response JSON was read"); },
+        respond(url = path, status = 200, method = "GET", transport = {}) {
+            assert.equal(responseHook.observe({ method, path: url, status, ...transport, json() { assert.fail("response JSON was read"); },
                 get body() { assert.fail("response body was read"); } }), undefined);
         },
         show() { schema.messageFetchTimerShow.onPress(); return toasts.at(-1); },
@@ -231,4 +231,22 @@ test("supports a settings-only host and rolls back an incomplete hook registrati
     assert.equal(unsupported.responseHook().removed, true);
     assert.deepEqual(unsupported.events, ["start response", "stop response"]);
     assert.deepEqual(unsupported.buttons, []);
+});
+
+test("uses the native transport time and original status independently of earlier response hooks", () => {
+    const f = fixture({ enabled: true });
+    f.request();
+    f.advance(500);
+    f.respond(path, 500, "GET", { transportStatus: 200, transportDurationMs: 25.125 });
+    assert.match(f.show(), /25 ms/);
+
+    f.request();
+    f.advance(610);
+    f.respond(path, 200, "GET", { transportStatus: 500, transportDurationMs: 600 });
+    assert.match(f.show(), /25 ms/);
+
+    f.request();
+    f.advance(700);
+    f.respond(path, 200, "GET", { transportStatus: 200, transportDurationMs: -1 });
+    assert.match(f.show(), /25 ms/);
 });

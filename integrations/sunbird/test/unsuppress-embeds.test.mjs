@@ -29,8 +29,16 @@ function fixture({ get, patch, choose, enabled = true } = {}) {
     registerUnsuppressEmbeds({
         settings: { define(spec) { schema = spec; return settings; } },
         discord: {
-            async get(path) { calls.push(["GET", path]); return get ? get(path) : response(recent); },
-            async patch(path, body) { calls.push(["PATCH", path, body]); return patch ? patch(path, body) : response(recent); }
+            async getForForeground(actor, path) {
+                assert.equal(actor, account);
+                calls.push(["GET", path]);
+                return get ? get(path) : response(recent);
+            },
+            async patchForForeground(actor, path, body) {
+                assert.equal(actor, account);
+                calls.push(["PATCH", path, body]);
+                return patch ? patch(path, body) : response(recent);
+            }
         },
         ui: {
             currentPlace: () => place,

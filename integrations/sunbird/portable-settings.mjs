@@ -74,6 +74,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ServerSearch: "serverSearchEnabled",
     ReviewDB: "reviewDbEnabled",
     WriteUpperCase: "writeUpperCaseEnabled",
+    WhoReacted: "whoReactedEnabled",
     ClearURLs: "clearUrlsEnabled",
     ToneIndicators: "toneIndicatorsEnabled",
     ViewIcons: "viewIconsEnabled",
@@ -83,6 +84,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     TextReplace: "textReplaceEnabled",
     ThemeLibrary: "themeLibraryEnabled",
     Signature: "signatureEnabled",
+    SongLink: "songLinkEnabled",
     PinIcon: "pinIconEnabled",
     CustomCommands: "customCommandsEnabled",
     ClientDiagnostics: "clientDiagnosticsEnabled",
@@ -92,6 +94,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     UncompressedImages: "uncompressedImagesEnabled",
     UnsuppressEmbeds: "unsuppressEmbedsEnabled",
     ImageLink: "imageLinkEnabled",
+    IRememberYou: "iRememberYouEnabled",
     BetterGifAltText: "betterGifAltTextEnabled",
     BetterInvites: "betterInvitesEnabled",
     GoogleThat: "googleThatEnabled",
@@ -318,7 +321,8 @@ export const portableSettingFields = [
     { plugin: "MessageFetchTimer", option: "showMs", key: "messageFetchTimerShowMs" },
     { plugin: "MessageFetchTimer", option: "iconColor", key: "messageFetchTimerIconColor", validateText: isMessageFetchTimerColor },
     { plugin: "MessageLinkTooltip", option: "onReply", key: "messageLinkTooltipOnReply" },
-    { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" }
+    { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" },
+    { plugin: "WhoReacted", option: "avatarClick", key: "whoReactedAvatarClick" }
 ];
 
 /** @param {unknown} value @returns {value is string} */

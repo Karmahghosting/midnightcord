@@ -21,6 +21,7 @@ import { registerForceOwnerCrown } from "./force-owner-crown.mts";
 import { registerFriendTags } from "./friend-tags.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
+import { registerIRememberYou } from "./i-remember-you.mts";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerLastActive } from "./last-active.mts";
@@ -41,11 +42,13 @@ import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
 import { registerServerSearch } from "./server-search.mts";
+import { registerSongLink } from "./song-link.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
+import { registerWhoReacted } from "./who-reacted.mts";
 
 function registerDesktopTools(pluginHost, readViewIconOptions) {
     const host = {
@@ -79,6 +82,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
+        [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
@@ -99,9 +103,11 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
+        [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
         [registerTimezones(host, moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
+        [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
             ? registerWasmSettingsBackup(host) : undefined]
     ];

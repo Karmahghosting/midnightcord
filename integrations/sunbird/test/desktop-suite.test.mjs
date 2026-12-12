@@ -84,6 +84,8 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         discord: {
             async me() { return { id: account }; },
             async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
+            async getForForeground() { assert.fail("The fixture must not consult Discord without a native action"); },
+            ...(cacheUi && { async reactingUsers() { assert.fail("The fixture must not read reactions without a choice"); } }),
             async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
         },
         ui: {
@@ -91,6 +93,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             ...(cacheUi && {
                 supportsRevocablePageOnClose: true,
+                supportsPageImages: true,
                 addMessageAccessory(options) {
                     messageAccessories.push(options);
                     return Object.assign(() => { messageAccessories.splice(messageAccessories.indexOf(options), 1); }, { update() {} });
@@ -135,6 +138,7 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     const f = await startFixture("desktop-suite-entry.mjs", {
         cacheUi: true,
         nativePageInput: true,
+        storage: { get() {}, set() {}, delete() {} },
         readStore(query, owner) {
             assert.match(query, /FROM guilds/);
             assert.equal(owner, account);
@@ -144,6 +148,9 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.messageLinkEmbedsEnabled.type, "switch");
     assert.equal(f.descriptor.lastActiveEnabled.type, "switch");
     assert.equal(f.descriptor.betterInvitesEnabled.type, "switch");
+    assert.equal(f.descriptor.whoReactedEnabled.type, "switch");
+    assert.equal(f.descriptor.songLinkEnabled.type, "switch");
+    assert.equal(f.descriptor.iRememberYouEnabled.type, "switch");
     assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message en cache"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
     assert.equal(f.descriptor.serverSearchEnabled.type, "switch");

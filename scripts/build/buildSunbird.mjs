@@ -313,7 +313,7 @@ if (restoreJson) {
             description: "Midnightcord · Vérification locale du texte des modifications de messages"
         },
         {
-            entry: "unsuppress-embeds-entry.mjs", name: "Midnightcord-UnsuppressEmbeds.js", permissions: "discord-read discord-write", platform: "desktop",
+            entry: "unsuppress-embeds-entry.mjs", name: "Midnightcord-UnsuppressEmbeds.js", permissions: "discord-read discord-write", platform: "windows-x86_64",
             description: "Midnightcord · Masquer et réafficher les aperçus d’un message",
             define: { MIDNIGHTCORD_SUNBIRD_UNSUPPRESS_EMBEDS: JSON.stringify(UnsuppressEmbeds ?? {}) }
         },

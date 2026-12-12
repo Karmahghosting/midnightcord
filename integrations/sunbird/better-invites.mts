@@ -23,7 +23,7 @@ interface Host {
     settings: { define(schema: {
         betterInvitesEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly betterInvitesEnabled: boolean; }; };
-    discord?: { get?(path: string): Promise<ReadResponse>; };
+    discord?: { getForForeground?(accountId: string, path: string): Promise<ReadResponse>; };
     gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     on?(signal: unknown, handler: (change: MessageChange) => void): void;
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
@@ -115,13 +115,13 @@ function samePlace(a: Scope, b: Scope | undefined) {
 export function registerBetterInvites(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { ui, discord, gateway } = host;
     if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function"
-        || typeof ui.openRevocablePage !== "function" || typeof ui.choose !== "function" || typeof discord?.get !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof ui.choose !== "function" || typeof discord?.getForForeground !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.on !== "function"
         || gateway?.messageUpdate == null || gateway.messageDelete == null || gateway.messageDeleteBulk == null) return;
     const getPlace = ui.currentPlace.bind(ui);
     const choose = ui.choose.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
-    const get = discord.get.bind(discord);
+    const get = discord.getForForeground.bind(discord);
     let active = true;
     let notedAccount: string | null | undefined;
     let selection: Selection | undefined;
@@ -172,7 +172,7 @@ export function registerBetterInvites(host: Host, defaults: { enabled?: boolean;
             if (!current(source)) return;
             const code = Number.isInteger(index) ? source.codes[index] : undefined;
             if (!code) return;
-            const response = await get(`/invites/${code}?with_counts=true`);
+            const response = await get(source.account, `/invites/${code}?with_counts=true`);
             if (!current(source)) return;
             if (!response.ok) return notice(response.status === 404
                 ? "Cette invitation est introuvable ou a expiré."

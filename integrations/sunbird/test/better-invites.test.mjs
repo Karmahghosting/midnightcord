@@ -49,7 +49,7 @@ function fixture({ enabled = true, supported = true } = {}) {
         on(event, handler) { listeners.set(event, handler); },
         onAccountSwitch(handler) { accountSwitch = handler; },
         onUnload(handler) { unload = handler; },
-        discord: { async get(path) { calls.requests.push(path); return fetchInvite(); } },
+        discord: { async getForForeground(actor, path) { assert.equal(actor, activeUser); calls.requests.push(path); return fetchInvite(); } },
         ui: {
             supportsRevocablePageOnClose: supported,
             currentPlace: () => ({ currentUserId: activeUser, channelId: activeChannel, guildId }),
