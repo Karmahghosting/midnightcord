@@ -111,9 +111,10 @@ interface GifImportCursor {
     total?: number;
 }
 
-export type PausedSunbirdGifImport = SunbirdNativeGifImportSelection & GifImportCursor;
+export type PausedSunbirdGifImport = SunbirdNativeGifImportSelection & GifImportCursor & { remembered?: true; };
 
 export interface SunbirdNativeGifImportSession extends SunbirdNativeGifImportSelection {
+    remembered?: true;
     valid(): boolean;
     maySettleReceipt?(): boolean;
     getTeam(): Promise<TeamDetail>;
@@ -306,7 +307,9 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
 
     return {
         pause(): PausedSunbirdGifImport[] {
-            const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total }) => ({ accountId, teamId, viewerId, offset, total }));
+            const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total, remembered }) => ({
+                accountId, teamId, viewerId, offset, total, ...(remembered && { remembered })
+            }));
             stop();
             return selections;
         },

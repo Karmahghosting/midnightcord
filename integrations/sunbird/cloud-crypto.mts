@@ -9,7 +9,10 @@ import { hmac } from "@noble/hashes/hmac";
 import { sha256 } from "@noble/hashes/sha2";
 import { base64urlnopad } from "@scure/base";
 
-import { parseSunbirdGifPublicationReceipt, type SunbirdGifPublicationReceipt } from "./gif-teams-cloud.mjs";
+import {
+    parseSunbirdGifImportReceipt, parseSunbirdGifPublicationReceipt,
+    type SunbirdGifImportReceipt, type SunbirdGifPublicationReceipt
+} from "./gif-teams-cloud.mjs";
 
 // Wire values used by the existing WebCrypto client. Keep these stable.
 const salt = ascii("Midnightcord Cloud v1");
@@ -21,6 +24,8 @@ const gifTeamsConsentDomain = "midnightcord-gif-teams-consent-v1:";
 const gifTeamsConsentScopes = new Set(["read", "membership", "invitations", "sharing", "management"]);
 const gifTeamsPublicationInfo = ascii("gif-teams-publication-hmac-v1");
 const gifTeamsPublicationDomain = "midnightcord-gif-teams-publication-v1:";
+const gifTeamsImportInfo = ascii("gif-teams-import-hmac-v1");
+const gifTeamsImportDomain = "midnightcord-gif-teams-import-v1:";
 const uploadCheckpointInfo = ascii("cloud-upload-checkpoint-hmac-v1");
 const ivLength = 12;
 const tagLength = 16;
@@ -172,6 +177,15 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
             if (pendingDigest) fields.push(pendingDigest);
             const message = gifTeamsPublicationDomain + JSON.stringify(fields);
             return signGifTeamsRecord(encryptionKey, gifTeamsPublicationInfo, message);
+        },
+        signGifTeamsImport(discordId: string, receipt: SunbirdGifImportReceipt) {
+            if (!authorization) return null;
+            requireDiscordId(discordId);
+            const record = parseSunbirdGifImportReceipt(receipt);
+            if (!record) return null;
+            const { teamId, viewerId, scope } = record;
+            const message = gifTeamsImportDomain + JSON.stringify([discordId, teamId, viewerId, scope]);
+            return signGifTeamsRecord(encryptionKey, gifTeamsImportInfo, message);
         },
         signUploadCheckpoint(payload: string) {
             if (!authorization) return null;

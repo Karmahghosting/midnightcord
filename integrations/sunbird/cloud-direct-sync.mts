@@ -230,7 +230,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 persistent: current.persistent,
                 authorization: () => active() ? current.crypto.getGifTeamsAuthorization(accountId) : null,
                 signConsent: scope => active() && current.persistent ? current.crypto.signGifTeamsConsent(accountId, scope) : null,
-                signPublication: record => active() && current.persistent ? current.crypto.signGifTeamsPublication(accountId, record) : null
+                signPublication: record => active() && current.persistent ? current.crypto.signGifTeamsPublication(accountId, record) : null,
+                signGifImport: record => active() && current.persistent ? current.crypto.signGifTeamsImport(accountId, record) : null
             };
         },
         onSession(listener) {

@@ -7,7 +7,9 @@ import { isCloudAccountId } from "./cloud-remembered.mjs";
 
 const storagePrefix = "gifTeamsCloudConsent.v1.";
 const publicationStoragePrefix = "gifTeamsPublicationConsent.v1.";
+const importStoragePrefix = "gifTeamsImportConsent.v1.";
 const maxPublicationReceipts = 10;
+const maxImportReceipts = 10;
 
 export const sunbirdGifTeamsScopes = [
     { scope: "read", prefix: "mct-link.", label: "Consulter mes teams et leurs GIF" },
@@ -24,6 +26,7 @@ export interface SunbirdGifTeamsCloudSession {
     authorization(): string | null;
     signConsent(scope: SunbirdGifTeamsScope["scope"]): string | null;
     signPublication?(record: SunbirdGifPublicationReceipt): string | null;
+    signGifImport?(record: SunbirdGifImportReceipt): string | null;
     persistent: boolean;
 }
 
@@ -47,6 +50,14 @@ export interface SunbirdGifPublicationReceipt {
 
 interface StoredPublication { record: SunbirdGifPublicationReceipt; proof: string; }
 
+export interface SunbirdGifImportReceipt {
+    teamId: string;
+    viewerId: string;
+    scope: SunbirdGifTeamsScope["scope"];
+}
+
+interface StoredImport { record: SunbirdGifImportReceipt; proof: string; }
+
 export interface SunbirdGifTeamsConsentStorage {
     get(key: string): unknown;
     set(key: string, value: unknown): void;
@@ -69,6 +80,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isTeamId(value: unknown): value is string {
     return typeof value === "string" && value.length === 22 && !/[^A-Za-z0-9_-]/.test(value);
+}
+
+export function parseSunbirdGifImportReceipt(value: unknown): SunbirdGifImportReceipt | undefined {
+    if (!isRecord(value) || Object.keys(value).length !== 3
+        || !Object.hasOwn(value, "teamId") || !Object.hasOwn(value, "viewerId") || !Object.hasOwn(value, "scope")) return;
+    const { teamId, viewerId, scope: rawScope } = value;
+    const scope = sunbirdGifTeamsScopes.find(choice => choice.scope === rawScope)?.scope;
+    if (!isTeamId(teamId) || typeof viewerId !== "string" || viewerId.length !== 24 || /[^A-Za-z0-9_-]/.test(viewerId) || !scope) return;
+    return { teamId, viewerId, scope };
 }
 
 function isFolderId(value: unknown): value is string {
@@ -194,6 +214,86 @@ export function createSunbirdGifPublicationConsent(storage: Partial<SunbirdGifTe
             if (remaining.length === stored.length) return;
             if (remaining.length) set(key, remaining);
             else remove(key);
+        }
+    };
+}
+
+function verifyImports(stored: unknown, sign: NonNullable<SunbirdGifTeamsCloudSession["signGifImport"]>) {
+    const entries: StoredImport[] = [];
+    if (!Array.isArray(stored) || stored.length > maxImportReceipts) return entries;
+    const teams = new Set<string>();
+    for (const entry of stored) {
+        if (!isRecord(entry) || Object.keys(entry).length !== 2 || !Object.hasOwn(entry, "record")
+            || !Object.hasOwn(entry, "proof") || !isProof(entry.proof)) return [];
+        const record = parseSunbirdGifImportReceipt(entry.record);
+        if (!record || teams.has(record.teamId)) return [];
+        const expected = sign(record);
+        if (!isProof(expected) || !equalProofs(expected, entry.proof)) return [];
+        entries.push({ record, proof: entry.proof });
+        teams.add(record.teamId);
+    }
+    return entries;
+}
+
+export function createSunbirdGifImportConsent(storage: Partial<SunbirdGifTeamsConsentStorage> | undefined) {
+    if (typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof storage.delete !== "function") return;
+    const get = storage.get.bind(storage);
+    const set = storage.set.bind(storage);
+    const remove = storage.delete.bind(storage);
+    const consent = createSunbirdGifTeamsConsent(storage);
+
+    function current(accountId: string, cloud: SunbirdGifTeamsCloudSession) {
+        if (!isCloudAccountId(accountId) || cloud.accountId !== accountId || !cloud.persistent || typeof cloud.signGifImport !== "function") return;
+        const scope = consent?.read(accountId, cloud)?.scope;
+        if (scope) return { scope, sign: cloud.signGifImport.bind(cloud) };
+    }
+
+    function sameScope(key: string, context: NonNullable<ReturnType<typeof current>>) {
+        return verifyImports(get(key), context.sign).filter(({ record }) => record.scope === context.scope);
+    }
+
+    function includesTeam(entry: unknown, teamId: string) {
+        return isRecord(entry) && isRecord(entry.record) && entry.record.teamId === teamId;
+    }
+
+    return {
+        readAll(accountId: string, cloud: SunbirdGifTeamsCloudSession) {
+            const context = current(accountId, cloud);
+            return context ? sameScope(importStoragePrefix + accountId, context).map(({ record }) => record) : [];
+        },
+        remember(accountId: string, cloud: SunbirdGifTeamsCloudSession, receipt: SunbirdGifImportReceipt) {
+            const record = parseSunbirdGifImportReceipt(receipt);
+            const context = current(accountId, cloud);
+            if (!record || !context || record.scope !== context.scope) return false;
+            const proof = context.sign(record);
+            if (!isProof(proof)) return false;
+            const key = importStoragePrefix + accountId;
+            const entries = sameScope(key, context);
+            const prior = entries.find(entry => entry.record.teamId === record.teamId);
+            if (prior && equalProofs(prior.proof, proof)) return true;
+            if (!prior && entries.length >= maxImportReceipts) return false;
+            set(key, [...entries.filter(entry => entry.record.teamId !== record.teamId), { record, proof }]);
+            const latest = current(accountId, cloud);
+            return Boolean(latest?.scope === context.scope && sameScope(key, latest).some(entry => equalProofs(entry.proof, proof)));
+        },
+        forget(accountId: string, teamId?: string) {
+            if (!isCloudAccountId(accountId) || (teamId !== undefined && !isTeamId(teamId))) return;
+            const key = importStoragePrefix + accountId;
+            const stored = get(key);
+            if (stored == null) return;
+            if (teamId === undefined || !Array.isArray(stored) || stored.length > maxImportReceipts) {
+                remove(key);
+                if (get(key) != null) throw new Error("Impossible de retirer l’autorisation d’ajout des GIF.");
+                return;
+            }
+            const remaining = stored.filter(entry => !includesTeam(entry, teamId));
+            if (remaining.length === stored.length) return;
+            if (remaining.length) set(key, remaining);
+            else remove(key);
+            const persisted = get(key);
+            if (persisted != null && (!Array.isArray(persisted) || persisted.length > maxImportReceipts || persisted.some(entry => includesTeam(entry, teamId)))) {
+                throw new Error("Impossible de retirer l’autorisation d’ajout des GIF.");
+            }
         }
     };
 }

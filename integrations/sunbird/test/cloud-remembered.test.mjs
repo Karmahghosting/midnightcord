@@ -482,8 +482,12 @@ test("native Cloud settings can retry an unlock without replacing the identity o
     assert.equal(access?.persistent, true);
     assert.equal(access.authorization(), f.crypto.getGifTeamsAuthorization(owner));
     assert.equal(access.signConsent("read"), f.crypto.signGifTeamsConsent(owner, "read"));
+    const importReceipt = { teamId: "T".repeat(22), viewerId: "V".repeat(24), scope: "read" };
+    assert.equal(access.signGifImport(importReceipt), f.crypto.signGifTeamsImport(owner, importReceipt));
     assert.equal(f.direct.gifTeamsCloudAccess.get(other), undefined);
     assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
+    f.direct.stop();
+    assert.equal(access.signGifImport(importReceipt), null);
 });
 
 test("a stale recovery action cannot use a different account or a replaced protected record", async t => {

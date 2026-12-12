@@ -9,8 +9,8 @@ import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import { maxSunbirdGifFolderExportBytes, readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection, readSunbirdGifTeamInvitation, readSunbirdGifTeamsText, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import {
-    createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sameSunbirdGifPublication, sunbirdGifTeamsScopes,
-    type SunbirdGifPublicationReceipt, type SunbirdGifTeamsCloudAccess, type SunbirdGifTeamsCloudSession,
+    createSunbirdGifImportConsent, createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sameSunbirdGifPublication, sunbirdGifTeamsScopes,
+    type SunbirdGifImportReceipt, type SunbirdGifPublicationReceipt, type SunbirdGifTeamsCloudAccess, type SunbirdGifTeamsCloudSession,
     type SunbirdGifTeamsConsentStorage, type SunbirdGifTeamsScope
 } from "./gif-teams-cloud.mjs";
 import { createSunbirdNativeGifSharing, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
@@ -207,7 +207,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let sessionVersion = 0;
     const consent = cloudAccess && createSunbirdGifTeamsConsent(host.storage);
     const publicationConsent = cloudAccess && createSunbirdGifPublicationConsent(host.storage);
+    const importConsent = cloudAccess && createSunbirdGifImportConsent(host.storage);
     let restoringPublications: SessionLink | undefined;
+    let restoringImports: BoundSession | undefined;
+    let restoredImports: BoundSession | undefined;
     let retryAfter = 0;
 
     function retirePage(page: PageHandle | null) {
@@ -228,6 +231,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     function expireSession(renew = false) {
         const pausedImports = renew ? nativeImport?.pause() ?? [] : [];
         session = null;
+        restoringImports = undefined;
+        restoredImports = undefined;
         if (!renew) {
             nativeImport?.stop();
             renewing = undefined;
@@ -337,10 +342,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try { if (activeLink(linked.link, accountId)) return accountId; } catch { }
     }
 
-    function startNativeImport(linked: BoundSession, selected: SunbirdNativeGifImportSelection, paused?: PausedSunbirdGifImport) {
+    function startNativeImport(linked: BoundSession, selected: SunbirdNativeGifImportSelection, paused?: PausedSunbirdGifImport, remembered = false) {
         const { accountId, teamId } = selected;
         return nativeImport?.start({
             ...selected,
+            ...(remembered && { remembered: true }),
             valid() {
                 if (linked === session && linked.expiresAt <= Date.now()) getCredential();
                 return nativeImportAccount(linked) === accountId;
@@ -349,6 +355,55 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             getTeam: () => client.getTeam(teamId),
             getPage: (offset, limit) => client.getSharedGifs(teamId, { offset, limit })
         }, paused) === true;
+    }
+
+    function importAuthority(linked: BoundSession, accountId: string) {
+        const { cloud, resumeScope } = linked.link;
+        if (importConsent && cloud?.persistent && cloud.accountId === accountId && typeof cloud.signGifImport === "function" && resumeScope) {
+            return { accountId, cloud, scope: resumeScope.scope };
+        }
+    }
+
+    function savedImports(linked: BoundSession, accountId: string): SunbirdGifImportReceipt[] {
+        const authority = importAuthority(linked, accountId);
+        if (!authority) return [];
+        try {
+            return importConsent?.readAll(accountId, authority.cloud).filter(receipt => receipt.scope === authority.scope) ?? [];
+        } catch { return []; }
+    }
+
+    function forgetImport(accountId: string, teamId?: string) {
+        try { importConsent?.forget(accountId, teamId); }
+        catch { toast("La reprise de l’ajout aux favoris n’a pas pu être retirée de cet appareil."); }
+    }
+
+    async function restoreNativeImports(linked: BoundSession, accountId: string, pausedImports: readonly PausedSunbirdGifImport[] = []) {
+        if (!nativeImport || nativeImportAccount(linked) !== accountId || restoringImports === linked || restoredImports === linked) return;
+        const saved = savedImports(linked, accountId).filter(receipt => !nativeImport.isEnabled(receipt.teamId));
+        if (!saved.length) return;
+        restoringImports = linked;
+        try {
+            const { teams, viewerId } = await client.listTeams();
+            if (nativeImportAccount(linked) !== accountId) return;
+            restoredImports = linked;
+            const rechecked = savedImports(linked, accountId);
+            for (const receipt of saved) {
+                if (nativeImportAccount(linked) !== accountId) return;
+                const { teamId } = receipt;
+                if (!rechecked.some(item => item.teamId === teamId && item.viewerId === receipt.viewerId && item.scope === receipt.scope)
+                    || nativeImport.isEnabled(teamId)) continue;
+                if (viewerId !== receipt.viewerId || !teams.some(team => team.id === teamId)) {
+                    forgetImport(accountId, teamId);
+                    continue;
+                }
+                const paused = pausedImports.find(item => item.remembered && item.accountId === accountId && item.teamId === teamId && item.viewerId === viewerId);
+                startNativeImport(linked, { accountId, teamId, viewerId }, paused, true);
+            }
+        } catch {
+            // Keep the signed choices if the service could not verify membership.
+        } finally {
+            if (restoringImports === linked) restoringImports = undefined;
+        }
     }
 
     function publicationAuthority(link: SessionLink, accountId: string): PublicationAuthority | undefined {
@@ -491,11 +546,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 if (session?.link !== link) autoShare?.clear();
                 else {
                     if (nativeImportAccount(session) === accountId) {
+                        const renewed = session;
                         for (const selected of pausedImports) {
-                            if (selected.accountId === accountId) startNativeImport(session, {
-                                accountId, teamId: selected.teamId, viewerId: selected.viewerId
-                            }, selected);
+                            if (selected.accountId !== accountId || selected.remembered) continue;
+                            startNativeImport(renewed, { accountId, teamId: selected.teamId, viewerId: selected.viewerId }, selected);
                         }
+                        void restoreNativeImports(renewed, accountId, pausedImports);
                     }
                     if (renewal.requestedView) showTeamList();
                 }
@@ -524,7 +580,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (!next || !current() || consent.read(accountId, cloud) !== scope || !sameAssociation()) return;
             const link = previous ?? { cloud, resumeScope: scope };
             bindSession(next, accountId, link);
-            if (!previous) void restorePublications(accountId, link);
+            if (!previous) {
+                void restorePublications(accountId, link);
+                if (session?.link === link) void restoreNativeImports(session, accountId);
+            }
             if (reopen) showTeamList();
         } catch {
             if (current()) retryAfter = Date.now() + 60_000;
@@ -541,8 +600,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const unwatchEnd = cloudAccess.onSessionEnd?.(endCloudBinding);
         if (unwatchEnd) host.onUnload(unwatchEnd);
         const unrevoke = cloudAccess.onPublicationRevoked?.(accountId => {
-            forgetPublication(accountId);
             endCloudBinding(accountId);
+            forgetPublication(accountId);
+            forgetImport(accountId);
         });
         if (unrevoke) host.onUnload(unrevoke);
     }
@@ -588,7 +648,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 } catch { changedChoice = false; }
             }
             const link = { cloud, resumeScope: automatic ? scope : undefined };
-            if (!automatic) forgetPublication(accountId);
+            if (!automatic) {
+                forgetPublication(accountId);
+                forgetImport(accountId);
+            }
             bindSession(next, accountId, link);
             report(changedChoice && (!remember || automatic)
                 ? (automatic ? "Teams GIF associé. La reprise automatique est activée." : "Teams GIF associé à partir de Midnightcord Cloud.")
@@ -1018,7 +1081,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (action !== "remove") {
                 autoShare?.stop(team.id);
                 nativeImport?.stop(team.id);
-                forgetPublication(session?.accountId, team.id);
+                const accountId = session?.accountId;
+                forgetPublication(accountId, team.id);
+                if (accountId) forgetImport(accountId, team.id);
             }
             if (action === "delete") await client.deleteTeam(team.id);
             else if (action === "leave") await client.leaveTeam(team.id);
@@ -1161,7 +1226,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (!getCredential()) {
             if (renewing) renewing.requestedView = true;
             else if (backpackAccount) void resumeRemembered(backpackAccount, true);
-        } else if (session?.accountId) void restorePublications(session.accountId, session.link);
+        } else if (session?.accountId) {
+            void restorePublications(session.accountId, session.link);
+            void restoreNativeImports(session, session.accountId);
+        }
         showTeamList();
     }
 
@@ -1170,6 +1238,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             try { consent?.forget(accountId); }
             catch { toast("Association arrêtée. Le choix de reprise n’a pas pu être retiré."); }
             forgetPublication(accountId);
+            forgetImport(accountId);
         }
         clearSession();
         showTeamList();
@@ -1275,9 +1344,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const members = getReceivedGifMembers(team, viewerId);
             const showAgain = () => showReceived(teamId, viewerId);
             const buttons: Button[] = [{ label: "Revenir à la team", onPress: () => showTeam(teamId, viewerId) }];
-            if (nativeImport && nativeImportAccount(session) && team.members.some(member => member.id === viewerId)) {
+            const linked = session;
+            const accountId = nativeImportAccount(linked);
+            if (linked && accountId && nativeImport && team.members.some(member => member.id === viewerId)) {
+                const enabled = nativeImport.isEnabled(teamId) || savedImports(linked, accountId).some(receipt => receipt.teamId === teamId);
                 buttons.push({
-                    label: nativeImport.isEnabled(teamId) ? "Arrêter l’ajout automatique aux favoris Discord" : "Ajouter automatiquement aux favoris Discord",
+                    label: enabled ? "Arrêter l’ajout automatique aux favoris Discord" : "Ajouter automatiquement aux favoris Discord",
                     onPress() { void toggleNativeImport(team, viewerId); }
                 });
             }
@@ -1297,10 +1369,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const accountId = nativeImportAccount(linked);
         const selectedView = displayedView;
         const showSheet = host.ui.showSheet?.bind(host.ui);
-        if (!nativeImport || !accountId || !showSheet || !selectedView || selectedView !== view
+        if (!nativeImport || !linked || !accountId || !showSheet || !selectedView || selectedView !== view
             || !team.members.some(member => member.id === viewerId) || teamAction) return;
-        if (nativeImport.isEnabled(team.id)) {
+        if (nativeImport.isEnabled(team.id) || savedImports(linked, accountId).some(receipt => receipt.teamId === team.id)) {
             nativeImport.stop(team.id);
+            forgetImport(accountId, team.id);
             showReceived(team.id, viewerId);
             return;
         }
@@ -1309,16 +1382,27 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const linkedAccount = () => nativeImportAccount(linked) === accountId;
         const confirmIsCurrent = () => linkedAccount() && selectedView === view && selectedView === displayedView && teamAction === ticket;
         try {
+            const authority = importAuthority(linked, accountId);
             const choice = await showSheet({
                 title: team.name,
                 text: "Les GIF partagés par les autres membres seront ajoutés aux favoris Discord de ce compte. "
-                    + (linked?.link.resumeScope ? "L’ajout reprend après renouvellement de cette association Cloud. "
-                        : "L’ajout reste actif jusqu’à la fin de cette session Teams GIF. ")
+                    + (authority ? "Vous pouvez reprendre l’ajout sur cet appareil après redémarrage avec la même association Cloud. "
+                        : linked.link.resumeScope ? "L’ajout reprend après renouvellement de cette association Cloud. "
+                            : "L’ajout reste actif jusqu’à la fin de cette session Teams GIF. ")
                     + "Vous pouvez l’arrêter depuis cette page.",
-                options: ["Activer l’ajout automatique", "Annuler"]
+                options: authority ? ["Activer pour cette session", "Activer et reprendre sur ce PC", "Annuler"]
+                    : ["Activer l’ajout automatique", "Annuler"]
             });
-            if (choice !== 0 || !confirmIsCurrent()) return;
-            if (linked && startNativeImport(linked, { accountId, teamId: team.id, viewerId })) showReceived(team.id, viewerId);
+            if ((choice !== 0 && !(choice === 1 && authority)) || !confirmIsCurrent()) return;
+            let remembered = false;
+            if (choice === 1 && authority) {
+                try { remembered = importConsent?.remember(accountId, authority.cloud, { teamId: team.id, viewerId, scope: authority.scope }) === true; }
+                catch { }
+                if (!remembered) toast("L’ajout est activé pour cette session. La reprise n’a pas pu être enregistrée.");
+            }
+            if (confirmIsCurrent() && startNativeImport(linked, { accountId, teamId: team.id, viewerId }, undefined, remembered)) {
+                showReceived(team.id, viewerId);
+            } else if (remembered) forgetImport(accountId, team.id);
         } catch {
             if (confirmIsCurrent()) toast("Impossible d’activer l’ajout automatique aux favoris Discord.");
         } finally {

@@ -775,7 +775,9 @@ test("incoming favorites resume only under the renewed grant of the same active 
     const first = { ...gif, memberId: peer.id, displayName: peer.displayName };
     const second = { ...first, id: "L".repeat(43), url: "https://tenor.com/view/exemple-456", src: "https://media.tenor.com/autre.gif" };
 
-    for (const change of ["none", "account", "authorization", "stop", "parent-ended"]) {
+    for (const change of ["none", "account", "authorization", "stop", "parent-ended", "remembered", "remembered-viewer"]) {
+        const remember = change.startsWith("remembered");
+        const shouldResume = change === "none" || change === "remembered";
         const renewal = Promise.withResolvers();
         const wakes = [];
         const values = new Map();
@@ -791,7 +793,8 @@ test("incoming favorites resume only under the renewed grant of the same active 
                 if (id !== account) return;
                 return { accountId: account, persistent: true,
                     authorization: () => unauthorized ? null : "mc1." + "J".repeat(42) + "A",
-                    signConsent: scope => scope === "read" ? "A".repeat(43) : null };
+                    signConsent: scope => scope === "read" ? "A".repeat(43) : null,
+                    ...(remember && { signGifImport: receipt => createHash("sha256").update(JSON.stringify(receipt)).digest("base64url") }) };
             },
             onSession() { return () => {}; },
             onSessionEnd(listener) { endCloud = listener; return () => { endCloud = undefined; }; }
@@ -802,12 +805,13 @@ test("incoming favorites resume only under the renewed grant of the same active 
             if (url === base + "/native-session/redeem") {
                 return response({ token: ++redeems === 1 ? token : renewedToken, expiresAt: new Date(clock + lifetime).toISOString() });
             }
+            if (url === base && change === "remembered-viewer" && redeems > 1) return response({ ...list, viewerId: "Q".repeat(24) });
             if (url === base + "/" + teamId) return response(team);
             if (url.startsWith(base + "/" + teamId + "/gifs?")) {
                 pageReads.push(init.headers.Authorization);
                 return response({ items: rows, total: rows.length, offset: 0, nextOffset: null });
             }
-        }, async sheet => sheet.options.includes("Reprendre automatiquement") ? 1 : 0,
+        }, async sheet => sheet.options.includes("Reprendre automatiquement") || (remember && sheet.options.includes("Activer et reprendre sur ce PC")) ? 1 : 0,
         delay => new Promise(resolve => wakes.push({ delay, resolve })), undefined, cloud, {
             get: key => values.get(key),
             set(key, value) { values.set(key, value); },
@@ -842,10 +846,11 @@ test("incoming favorites resume only under the renewed grant of the same active 
         else if (change === "parent-ended") endCloud(account);
         renewal.resolve(issue());
         await f.flush();
-        assert.deepEqual(favoriteWrites, change === "none" ? [first.url, second.url] : [first.url]);
-        assert.deepEqual(pageReads, change === "none" ? ["Bearer " + token, "Bearer " + renewedToken] : ["Bearer " + token]);
+        assert.deepEqual(favoriteWrites, shouldResume ? [first.url, second.url] : [first.url]);
+        assert.deepEqual(pageReads, shouldResume ? ["Bearer " + token, "Bearer " + renewedToken] : ["Bearer " + token]);
         if (change === "parent-ended") assert.equal(redeems, 1);
-        if (change === "none") {
+        if (change === "remembered-viewer") assert.ok(!values.has("gifTeamsImportConsent.v1." + account));
+        if (shouldResume) {
             await f.open();
             await f.press(name);
             await f.press("GIF reçus");
@@ -1907,4 +1912,102 @@ test("the native file picker is hidden for a read-only Teams session", async () 
     await f.open();
     await f.press(name);
     assert.ok(!f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Partager un fichier de GIF"));
+});
+
+function rememberedImportFixture({ values = new Map(), writes = [], rows = [], persistent = true, viewer = memberId, choice = 1 } = {}) {
+    const peer = { ...member, id: "Z".repeat(24), role: "member", displayName: "Une amie" };
+    const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+    const prompts = [];
+    let onSession;
+    let onRevoke;
+    const sign = record => createHash("sha256").update(JSON.stringify(record)).digest("base64url");
+    const cloud = {
+        get(id) {
+            if (id !== account) return;
+            return {
+                accountId: id, persistent, authorization: () => "mc1." + "A".repeat(43),
+                signConsent: scope => sign(["association", id, scope]),
+                signGifImport: receipt => sign(["import", id, receipt.teamId, receipt.viewerId, receipt.scope])
+            };
+        },
+        onSession(listener) { onSession = listener; return () => { onSession = undefined; }; },
+        onPublicationRevoked(listener) { onRevoke = listener; return () => { onRevoke = undefined; }; }
+    };
+    const f = fixture((url, init) => {
+        if (url === base + "/native-session") return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base) return response({ ...list, viewerId: viewer });
+        if (url === base + "/" + teamId) return response(team);
+        if (url.startsWith(base + "/" + teamId + "/gifs?")) {
+            assert.equal(init.method, "GET");
+            return response({ items: rows.map(row => ({ ...row, memberId: peer.id, displayName: peer.displayName })), total: rows.length, offset: 0, nextOffset: null });
+        }
+    }, async sheet => {
+        if (sheet.options.includes("Reprendre automatiquement")) return 1;
+        if (sheet.title === "Associer Teams GIF avec le Cloud") return 0;
+        prompts.push(sheet.options);
+        return choice;
+    }, () => new Promise(() => {}), undefined, cloud, {
+        get: key => values.get(key),
+        set(key, value) { values.set(key, value); },
+        delete(key) { values.delete(key); }
+    }, {
+        nativeCommands: true, revocablePages: true, enableNativeGifSharing: true,
+        gifFavorites: { async add(item) { writes.push(item.url); return "added"; } }
+    });
+    return {
+        ...f, prompts, values, writes,
+        async connect() {
+            await f.run("midnightcord-teams-cloud", {});
+            await f.flush();
+        },
+        async resume() { onSession?.(account); await f.flush(); },
+        async revoke() { onRevoke?.(account); await f.flush(); },
+        async openReceived() { await f.open(); await f.press(name); await f.press("GIF reçus"); }
+    };
+}
+
+test("a chosen native favorites import continues after reload with the same signed account and skips additions already recorded", async () => {
+    const initial = rememberedImportFixture({ rows: [gif] });
+    await initial.connect();
+    await initial.openReceived();
+    await initial.press("Ajouter automatiquement aux favoris Discord");
+    assert.deepEqual(initial.prompts, [["Activer pour cette session", "Activer et reprendre sur ce PC", "Annuler"]]);
+    assert.deepEqual(initial.writes, [gifUrl]);
+    const consentKey = "gifTeamsImportConsent.v1." + account;
+    assert.ok(initial.values.has(consentKey));
+    assert.ok(!JSON.stringify(initial.values.get(consentKey)).includes(gifUrl));
+    initial.unload();
+
+    const next = { ...gif, id: "K".repeat(43), url: "https://gif.fxtwitter.com/tweet_video/new.webp", src: "https://gif.fxtwitter.com/tweet_video/new.webp" };
+    const restart = rememberedImportFixture({ ...initial, rows: [gif, next] });
+    await restart.resume();
+    assert.deepEqual(restart.writes, [gifUrl, next.url]);
+    assert.deepEqual(restart.prompts, []);
+    await restart.openReceived();
+    await restart.press("Arrêter l’ajout automatique aux favoris Discord");
+    assert.ok(!restart.values.has(consentKey));
+    restart.unload();
+
+    const stopped = rememberedImportFixture({ ...restart, rows: [{ ...next, url: "https://gif.fxtwitter.com/tweet_video/later.webp" }] });
+    await stopped.resume();
+    assert.deepEqual(stopped.writes, [gifUrl, next.url]);
+    stopped.unload();
+});
+
+test("does not restore native favorites from a session-only choice or a changed viewer, and clears stored import after Cloud revocation", async t => {
+    for (const change of ["session", "viewer", "cloud revoke"]) {
+        await t.test(change, async () => {
+            const initial = rememberedImportFixture({ choice: change === "session" ? 0 : 1 });
+            await initial.connect();
+            await initial.openReceived();
+            await initial.press("Ajouter automatiquement aux favoris Discord");
+            if (change === "cloud revoke") await initial.revoke();
+            initial.unload();
+            const restart = rememberedImportFixture({ values: initial.values, rows: [gif], viewer: change === "viewer" ? "J".repeat(24) : memberId });
+            await restart.resume();
+            assert.deepEqual(restart.writes, []);
+            assert.ok(!restart.values.has("gifTeamsImportConsent.v1." + account));
+            restart.unload();
+        });
+    }
 });
