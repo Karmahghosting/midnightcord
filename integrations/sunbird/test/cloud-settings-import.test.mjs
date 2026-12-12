@@ -13,7 +13,7 @@ const privateFixture = "fixture-sensitive-content";
 
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
-    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore
+    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -36,6 +36,7 @@ function fixture({
     const sheets = [];
     const replies = [];
     const copied = [];
+    const toasts = [];
     const theme = { css: quickCss, writes: [], localThemes: installedThemes, activeTheme, activations: [] };
     let activeCommand;
     let switchAccount;
@@ -85,6 +86,8 @@ function fixture({
         },
         ui: {
             ...(foregroundAccount !== undefined && { currentPlace: () => ({ currentUserId: foreground }) }),
+            chooseLocalFile,
+            toast: message => toasts.push(message),
             copy(text) { copied.push(JSON.parse(text)); },
             showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve }))
         }
@@ -95,8 +98,9 @@ function fixture({
         reply(message) { replies.push(message); return "fixture-reply"; }
     });
     return {
-        command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, unload, copied, theme,
+        command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, unload, copied, theme, toasts,
         setForeground(userId) { foreground = userId; },
+        importExport: module.importExport,
         exportSettings: module.buttons[0].onPress
     };
 }
@@ -124,6 +128,106 @@ test("the local attachment command requires an account and restores only present
     assert.equal(f.values.unitConverterEnabled, true);
     assert.equal(f.values.secretGuardEnabled, false);
     assert.deepEqual(f.callbacks.map(({ key, value }) => ({ key, value })), [{ key: "unitConverterUnits", value: "metric" }]);
+});
+
+test("the native picker shares the attachment restore and zeroes selected bytes before preview", async () => {
+    const data = Buffer.from("\uFEFF" + JSON.stringify({
+        settings: { plugins: { UnitConverter: { myUnits: "metric" }, Unlisted: { secret: privateFixture } } },
+        quickCss: ".choisi {}"
+    }));
+    const requests = [];
+    const chooseLocalFile = options => { requests.push(options); return Promise.resolve(data); };
+    assert.equal(fixture({ chooseLocalFile }).importExport, undefined);
+    assert.equal(fixture({ foregroundAccount: account }).importExport, undefined);
+    const f = fixture({ foregroundAccount: account, quickCss: ".ancien {}", chooseLocalFile });
+    const running = f.importExport();
+    assert.deepEqual(requests, [{ maxBytes: maxVencordExportBytes }]);
+    await Promise.resolve();
+    assert.equal(f.sheets.length, 1);
+    assert.ok(data.every(byte => byte === 0));
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, ".ancien {}");
+    assert.match(f.sheets[0].text, /impérial → métrique/);
+    assert.doesNotMatch(f.sheets[0].text, new RegExp(privateFixture));
+    assert.deepEqual(f.sheets[0].options, ["Appliquer les réglages", "Importer les réglages et le QuickCSS", "Importer le QuickCSS", "Annuler"]);
+    f.sheets[0].resolve(1);
+    await running;
+    assert.equal(f.values.unitConverterUnits, "metric");
+    assert.equal(f.theme.css, ".choisi {}");
+    assert.match(f.toasts.at(-1), /1 réglage.*QuickCSS a été appliqué/);
+});
+
+test("the native selector and attachment consume one restore slot, and picker cancellation releases it", async () => {
+    const selected = Promise.withResolvers();
+    const source = '{"plugins":{"UnitConverter":{"myUnits":"metric"}}}';
+    let opens = 0;
+    const f = fixture({ foregroundAccount: account, chooseLocalFile() { opens++; return selected.promise; } });
+    const first = f.importExport();
+    await f.importExport();
+    assert.equal(opens, 1);
+    assert.match(f.toasts.at(-1), /déjà en cours/);
+    await f.run(source);
+    assert.match(f.replies.at(-1), /déjà en cours/);
+    assert.equal(f.sheets.length, 0);
+
+    selected.resolve(null);
+    await first;
+    assert.equal(f.toasts.length, 1);
+    const legacy = f.run(source);
+    assert.equal(f.sheets.length, 1);
+    await f.importExport();
+    assert.equal(opens, 1);
+    f.sheets[0].resolve(1);
+    await legacy;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+});
+
+test("the picker wipes stale input and rejects a foreground change during confirmation", async () => {
+    const source = '{"plugins":{"UnitConverter":{"myUnits":"metric"}}}';
+    const selected = Promise.withResolvers();
+    const oldData = Buffer.from(source), nextData = Buffer.from(source);
+    let opens = 0;
+    const f = fixture({
+        foregroundAccount: account,
+        chooseLocalFile: () => ++opens === 1 ? selected.promise : Promise.resolve(nextData)
+    });
+    const stale = f.importExport();
+    f.setForeground(otherAccount);
+    selected.resolve(oldData);
+    await stale;
+    assert.ok(oldData.every(byte => byte === 0));
+    assert.equal(f.sheets.length, 0);
+
+    const current = f.importExport();
+    await Promise.resolve();
+    assert.equal(f.sheets.length, 1);
+    assert.ok(nextData.every(byte => byte === 0));
+    f.setForeground(account);
+    f.sheets[0].resolve(0);
+    await current;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.deepEqual(f.toasts, []);
+});
+
+test("the native file picker rejects over-limit, malformed or unreadable exports without disclosing their contents", async () => {
+    const malformed = Buffer.from("invalid " + privateFixture);
+    const large = Buffer.alloc(maxVencordExportBytes + 1, 200);
+    const inputs = [malformed, large];
+    const f = fixture({ foregroundAccount: account, async chooseLocalFile() {
+        if (inputs.length) return inputs.shift();
+        throw new Error(privateFixture);
+    } });
+    await f.importExport();
+    await f.importExport();
+    await f.importExport();
+    assert.equal(f.sheets.length, 0);
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(malformed.every(byte => byte === 0), true);
+    assert.equal(large.at(-1), 0);
+    assert.match(f.toasts[0], /illisible/);
+    assert.match(f.toasts[1], /8 Mio maximum/);
+    assert.match(f.toasts[2], /Impossible d’ouvrir l’export JSON/);
+    assert.doesNotMatch(f.toasts.join(" "), new RegExp(privateFixture));
 });
 
 test("restores a numeric latency threshold only when the host exposes its setter", async () => {

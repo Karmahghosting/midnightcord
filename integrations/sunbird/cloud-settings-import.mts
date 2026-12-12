@@ -566,6 +566,139 @@ export function registerCloudSettingsImport(
     void direct?.resumeOnStartup();
     void firstRun?.start();
 
+    function beginRestore(accountId: string | null, reply: (message: string) => void, unavailableAccount: string) {
+        if (unloaded) return;
+        if (!isActiveAccount(accountId)) { reply(unavailableAccount); return; }
+        if (pending) { reply("Une restauration est déjà en cours."); return; }
+        if (sync?.isActive() || direct?.isActive()) { reply("Arrête la synchronisation Cloud avant de restaurer un fichier."); return; }
+        const ticket = pending = {};
+        return {
+            active: () => pending === ticket && isActiveAccount(accountId)
+                && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId,
+            finish() { if (pending === ticket) pending = undefined; }
+        };
+    }
+
+    async function restoreExport(data: unknown, accountId: string | null, active: () => boolean, reply: (message: string) => void, owned = false) {
+        let exportData: unknown;
+        let preferences: Preferences;
+        try {
+            if (!active()) return;
+            if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > maxVencordExportBytes) {
+                return reply("Sélectionne un export JSON Midnightcord ou Vencord de 8 Mio maximum.");
+            }
+            const text = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "");
+            exportData = JSON.parse(text);
+            preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true });
+        } catch {
+            if (active()) reply("Le fichier de réglages est illisible.");
+            return;
+        } finally {
+            if (owned && data instanceof Uint8Array) data.fill(0);
+        }
+
+        if (!active()) return;
+        const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
+        const wasmPlans = wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+        const suppliedTags = readClassicTagSettings(exportData);
+        if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
+        const proposed = plan(preferences, wasmPlans, readTextReplaceFileSettings(exportData), accountId ?? undefined);
+        if (suppliedTags && !suppliedTags.incoming) proposed.unavailable.push(tagField.label + " · liste invalide ou trop volumineuse");
+        const { changes, unavailable } = proposed;
+        let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
+        let cssNotice = "";
+        try {
+            const css = readVencordExportQuickCss(exportData);
+            if (css !== undefined) cssPlan = prepareVencordQuickCssImport(host.themes, css, active);
+        } catch { cssNotice = "Le QuickCSS de l’export est invalide ou trop volumineux pour Sunbird."; }
+        if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
+        if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
+        const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
+        const themeSelection = readVencordExportThemeSelection(exportData);
+        const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
+        const theme = themePlan?.kind === "ready" ? themePlan : undefined;
+        const settingsPreview = previewPlan(proposed).trim();
+        const notes = [settingsPreview, cssNotice, themePlan?.preview, wasmPlans.map(candidate => candidate.preview).join("\n")]
+            .filter(Boolean).join("\n\n");
+        if (!changes.length && !css && !theme && !wasmPlans.length) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
+
+        const actions: { label: string; settings?: true; css?: true; theme?: true; wasm?: SunbirdWasmRestore; }[] = [];
+        if (changes.length) actions.push({ label: css || theme || wasmPlans.length ? "Appliquer les réglages" : "Appliquer", settings: true });
+        if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
+        if (css) actions.push({ label: "Importer le QuickCSS", css: true });
+        if (theme) actions.push({ label: "Choisir un thème installé", theme: true });
+        for (const wasm of wasmPlans) actions.push({ label: wasm.label, wasm });
+        if (!active()) return;
+        const selected = actions[await host.ui.showSheet({
+            title,
+            text: [notes, css?.preview].filter(Boolean).join("\n\n"),
+            options: [...actions.map(({ label }) => label), "Annuler"]
+        })];
+        if (!active() || !selected) return;
+        if (selected.wasm) return await runWasmRestore(selected.wasm, wasmIsActive, reply);
+        if (selected.theme && theme) {
+            const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
+            if (!active() || outcome === "cancelled") return;
+            if (outcome === "stale") return reply("Le thème actif ou le fichier choisi a changé pendant l’aperçu. Relance la restauration.");
+            if (outcome === "failed") return reply("Impossible de confirmer le changement. Vérifie le thème actif dans Sunbird.");
+            return reply("Le thème installé a été activé.");
+        }
+        const settingsUnchanged = () => changes.every(change => readPrevious(change) === change.previous);
+        if (selected.settings && !settingsUnchanged()) {
+            return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
+        }
+        if (!active()) return;
+
+        if (selected.css && css) {
+            const outcome = css.apply();
+            if (!active()) return;
+            if (outcome === "stale") return reply("Le QuickCSS a changé pendant l’aperçu. Relance la restauration.");
+            if (outcome === "failed") return reply("Impossible d’appliquer le QuickCSS.");
+        }
+        if (!selected.settings) return reply("Le QuickCSS a été appliqué.");
+
+        const unchanged = settingsUnchanged();
+        if (!active()) return;
+        const { applied, needsRestart } = unchanged ? apply(changes) : { applied: false, needsRestart: false };
+        if (!active()) return;
+        if (!applied) {
+            const reverted = selected.css ? css?.rollback() : undefined;
+            if (!active()) return;
+            const detail = reverted === "restored" ? " Le QuickCSS précédent a été rétabli."
+                : reverted ? " Le QuickCSS doit être vérifié." : "";
+            return reply((unchanged ? "La restauration a échoué. Vérifie les réglages Sunbird avant de réessayer."
+                : "Les réglages ont changé pendant l’application. Relance la restauration.") + detail);
+        }
+        reply(changes.length + " réglage(s) appliqué(s)."
+            + (selected.css ? " Le QuickCSS a été appliqué." : "")
+            + (needsRestart ? " Redémarre le plugin pour terminer l’application." : ""));
+    }
+
+    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
+        ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
+    const importExport = chooseLocalFile && async function () {
+        if (unloaded) return;
+        const reply = (message: string) => {
+            try { host.ui.toast?.(message); } catch { }
+        };
+        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Réessaie depuis le compte actif.");
+        if (!restore) return;
+        try {
+            let data;
+            try { data = await chooseLocalFile({ maxBytes: maxVencordExportBytes }); }
+            catch {
+                if (restore.active()) reply("Impossible d’ouvrir l’export JSON.");
+                return;
+            }
+            if (data !== null) await restoreExport(data, accountId, restore.active, reply, true);
+        } catch {
+            if (restore.active()) reply("Impossible de terminer la restauration Cloud.");
+        } finally {
+            restore.finish();
+        }
+    };
+
     host.commands.register({
         name: "midnightcord-restaurer",
         description: "Restaurer des réglages, du QuickCSS ou un thème déjà installé depuis un export JSON",
@@ -576,115 +709,25 @@ export function registerCloudSettingsImport(
                 try { context.reply(message); } catch { }
             };
             const accountId = resolveSunbirdCommandAccount(host.ui, context);
-            if (!isActiveAccount(accountId)) {
-                return reply("Compte Discord indisponible. Relance la commande depuis le compte actif.");
-            }
-            if (pending) return reply("Une restauration est déjà en cours.");
-            if (sync?.isActive() || direct?.isActive()) return reply("Arrête la synchronisation Cloud avant de restaurer un fichier.");
-
-            const file = context.options?.fichier;
-            const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
-            if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > maxVencordExportBytes) {
-                return reply("Sélectionne un export JSON Midnightcord ou Vencord de 8 Mio maximum.");
-            }
-
-            const ticket = {};
-            pending = ticket;
+            const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Relance la commande depuis le compte actif.");
+            if (!restore) return;
             try {
-                const active = () => pending === ticket && isActiveAccount(accountId)
-                    && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
-                let exportData: unknown;
-                let preferences;
-                try {
-                    const text = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "");
-                    exportData = JSON.parse(text);
-                    preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true });
-                } catch {
-                    return reply("Le fichier de réglages est illisible.");
-                }
-
-                const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
-                const wasmPlans = wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
-                const suppliedTags = readClassicTagSettings(exportData);
-                if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
-                const proposed = plan(preferences, wasmPlans, readTextReplaceFileSettings(exportData), accountId ?? undefined);
-                if (suppliedTags && !suppliedTags.incoming) proposed.unavailable.push(tagField.label + " · liste invalide ou trop volumineuse");
-                const { changes, unavailable } = proposed;
-                let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
-                let cssNotice = "";
-                try {
-                    const css = readVencordExportQuickCss(exportData);
-                    if (css !== undefined) cssPlan = prepareVencordQuickCssImport(host.themes, css, active);
-                } catch { cssNotice = "Le QuickCSS de l’export est invalide ou trop volumineux pour Sunbird."; }
-                if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
-                if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
-                const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
-                const themeSelection = readVencordExportThemeSelection(exportData);
-                const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
-                const theme = themePlan?.kind === "ready" ? themePlan : undefined;
-                const settingsPreview = previewPlan(proposed).trim();
-                const notes = [settingsPreview, cssNotice, themePlan?.preview, wasmPlans.map(candidate => candidate.preview).join("\n")]
-                    .filter(Boolean).join("\n\n");
-                if (!changes.length && !css && !theme && !wasmPlans.length) return reply([unavailable.length ? "Aucun réglage modifiable sur cette version." : "Aucun réglage à modifier.", notes].filter(Boolean).join("\n\n"));
-
-                const actions: { label: string; settings?: true; css?: true; theme?: true; wasm?: SunbirdWasmRestore; }[] = [];
-                if (changes.length) actions.push({ label: css || theme || wasmPlans.length ? "Appliquer les réglages" : "Appliquer", settings: true });
-                if (changes.length && css) actions.push({ label: "Importer les réglages et le QuickCSS", settings: true, css: true });
-                if (css) actions.push({ label: "Importer le QuickCSS", css: true });
-                if (theme) actions.push({ label: "Choisir un thème installé", theme: true });
-                for (const wasm of wasmPlans) actions.push({ label: wasm.label, wasm });
-                const selected = actions[await host.ui.showSheet({
-                    title,
-                    text: [notes, css?.preview].filter(Boolean).join("\n\n"),
-                    options: [...actions.map(({ label }) => label), "Annuler"]
-                })];
-                if (!active() || !selected) return;
-                if (selected.wasm) return await runWasmRestore(selected.wasm, wasmIsActive, reply);
-                if (selected.theme && theme) {
-                    const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
-                    if (!active() || outcome === "cancelled") return;
-                    if (outcome === "stale") return reply("Le thème actif ou le fichier choisi a changé pendant l’aperçu. Relance la restauration.");
-                    if (outcome === "failed") return reply("Impossible de confirmer le changement. Vérifie le thème actif dans Sunbird.");
-                    return reply("Le thème installé a été activé.");
-                }
-                const settingsUnchanged = () => changes.every(change => readPrevious(change) === change.previous);
-                if (selected.settings && !settingsUnchanged()) {
-                    return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
-                }
-
-                if (selected.css && css) {
-                    const outcome = css.apply();
-                    if (!active()) return;
-                    if (outcome === "stale") return reply("Le QuickCSS a changé pendant l’aperçu. Relance la restauration.");
-                    if (outcome === "failed") return reply("Impossible d’appliquer le QuickCSS.");
-                }
-                if (!selected.settings) return reply("Le QuickCSS a été appliqué.");
-
-                const unchanged = settingsUnchanged();
-                const { applied, needsRestart } = unchanged ? apply(changes) : { applied: false, needsRestart: false };
-                if (!active()) return;
-                if (!applied) {
-                    const reverted = selected.css ? css?.rollback() : undefined;
-                    if (!active()) return;
-                    const detail = reverted === "restored" ? " Le QuickCSS précédent a été rétabli."
-                        : reverted ? " Le QuickCSS doit être vérifié." : "";
-                    return reply((unchanged ? "La restauration a échoué. Vérifie les réglages Sunbird avant de réessayer."
-                        : "Les réglages ont changé pendant l’application. Relance la restauration.") + detail);
-                }
-                reply(changes.length + " réglage(s) appliqué(s)."
-                    + (selected.css ? " Le QuickCSS a été appliqué." : "")
-                    + (needsRestart ? " Redémarre le plugin pour terminer l’application." : ""));
+                const file = context.options?.fichier;
+                const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
+                await restoreExport(data, accountId, restore.active, reply);
             } catch {
-                if (pending === ticket) reply("Impossible de terminer la restauration Cloud.");
+                if (restore.active()) reply("Impossible de terminer la restauration Cloud.");
             } finally {
-                if (pending === ticket) pending = undefined;
+                restore.finish();
             }
         }
     });
 
     return {
         title,
-        description: "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
+        description: importExport ? "Sélectionne Importer un export dans les paramètres Midnightcord pour restaurer un export JSON."
+            : "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
+        importExport,
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         openCloudSettings: direct?.openNativeSettings,
         readThemeSelection: direct?.readThemeSelection,

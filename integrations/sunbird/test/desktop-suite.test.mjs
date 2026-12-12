@@ -117,6 +117,8 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
 test("Cloud is reachable from native settings and discovers the local picker when supported", async () => {
     const unavailable = await startFixture("desktop-suite-entry.mjs");
     assert.equal(unavailable.descriptor.midnightcordCloud, undefined);
+    assert.equal(unavailable.descriptor.midnightcordImportExport, undefined);
+    assert.ok(unavailable.commands.has("midnightcord-restaurer"));
 
     const fetch = () => assert.fail("Opening Cloud settings must not send a request.");
     const stock = await startFixture("desktop-suite-entry.mjs", { fetch });
@@ -136,6 +138,29 @@ test("Cloud is reachable from native settings and discovers the local picker whe
     assert.deepEqual(candidate.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
     assert.deepEqual(selections, [64]);
     assert.deepEqual(candidate.clipboard, []);
+});
+
+test("the built desktop bundle imports a Vencord export from native settings without Cloud", async () => {
+    const data = new TextEncoder().encode(JSON.stringify({
+        settings: { plugins: { PreviewMessage: { enabled: true } } }
+    }));
+    const sizes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        async chooseLocalFile(options) { sizes.push(options.maxBytes); return data; }
+    });
+    assert.equal(f.descriptor.midnightcordCloud, undefined);
+    assert.ok(f.commands.has("midnightcord-restaurer"));
+    const button = f.descriptor.midnightcordImportExport;
+    assert.equal(button.type, "button");
+    assert.equal(button.title, "Importer un export");
+    assert.equal(f.values.previewMessageEnabled, false);
+    button.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sizes, [8 * 1024 * 1024]);
+    assert.ok(data.every(byte => byte === 0));
+    assert.match(f.sheets[0].text, /désactivé → activé/);
+    assert.equal(f.values.previewMessageEnabled, true);
+    assert.deepEqual(f.queryCalls, []);
 });
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {

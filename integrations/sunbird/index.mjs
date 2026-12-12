@@ -95,6 +95,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     // that page and keep live access to their own settings after registration.
     let openModuleSettings;
     let openCloudSettings;
+    let importExport;
     const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
         && typeof host.onUnload === "function";
     const definitions = {
@@ -102,6 +103,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             type: "button", title: "Plugins Midnightcord",
             onPress() { openModuleSettings?.(); }
         },
+        ...(canRegisterCloud && typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function" && {
+            midnightcordImportExport: {
+                type: "button", title: "Importer un export",
+                onPress() { void importExport?.(); }
+            }
+        }),
         ...(canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
             && typeof host.ui.currentPlace === "function" && typeof host.ui.toast === "function" && {
             midnightcordCloud: {
@@ -421,6 +428,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         openCloudSettings = cloud.openCloudSettings;
+        importExport = cloud.importExport;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);
     }
