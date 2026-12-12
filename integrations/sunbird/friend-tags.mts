@@ -12,14 +12,19 @@ type CommandContext = Context & { subcommand?: string[]; options?: Record<string
 type Site = { account: string; user: string; };
 type Tag = { name: string; users: string[]; };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Input = { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; } | Input;
 type Page = { revoke(): void; };
-type Guard = (action: () => void) => () => void;
+type Guard = <Args extends unknown[]>(action: (...args: Args) => void) => (...args: Args) => void;
+type TagMutation = "creer" | "renommer" | "supprimer";
 type Option = { name: string; description: string; type: "text"; maxLength: number; required: true; };
 type Setting = { type: "switch"; title: string; default: boolean; onChange(): void; };
 
 interface Host {
-    settings: { define(schema: { friendTagsEnabled: Setting; }): { readonly friendTagsEnabled: boolean; }; };
+    settings: {
+        define(schema: { friendTagsEnabled: Setting; friendTagsManage: { type: "button"; title: string; onPress(): void; }; }):
+        { readonly friendTagsEnabled: boolean; };
+    };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     commands?: { register(command: {
@@ -32,20 +37,23 @@ interface Host {
         currentPlace?(): Context;
         addMenuAction?(options: { target: "user"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void; }): () => void;
         openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        supportsRevocablePageInput?: true;
         copy?(text: string): void;
         toast?(text: string): void;
     };
-    onAccountSwitch?(handler: () => void): void;
+    onAccountSwitch?(handler: (accountId?: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
 
 const title = "Étiquettes de contacts";
+const managerLabel = "Gérer les étiquettes de contacts";
 const storagePrefix = "midnightcord.friend-tags.v1:";
 const unavailable = "Impossible de charger ou d’enregistrer les étiquettes.";
 const maxTags = 24;
 const maxUsers = 64;
 const maxName = 32;
 const maxSearch = 128;
+const maxIdInput = 1_024;
 const pageSize = 8;
 const namePattern = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '’_-]*(?![\s\S])/u;
 const unsafeDisplay = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
@@ -82,6 +90,18 @@ function searchKeys(value: unknown) {
     if (labels.length <= 8 && labels.every(label => label !== undefined)) return new Set(labels.map(key));
 }
 
+function userIds(value: unknown) {
+    if (typeof value !== "string" || value.length > maxIdInput || unsafeDisplay.test(value)) return;
+    const ids = value.split(",").map(id => id.trim());
+    if (ids.length > maxUsers || !ids.every(isSnowflake)) return;
+    return new Set(ids);
+}
+
+function sameTag(first: Tag, second: Tag) {
+    return first.name === second.name && first.users.length === second.users.length
+        && first.users.every((id, index) => id === second.users[index]);
+}
+
 function userFromMenu(context: MenuContext) {
     const { target, id, userId } = context;
     if (target === "user" && isSnowflake(id) && (userId === undefined || userId === id)) return id;
@@ -106,22 +126,24 @@ function cachedNamesSql(count: number) {
 
 export function registerFriendTags(host: Host, preferences: { enabled?: boolean; } = {}) {
     const { ui, storage, commands } = host;
-    if (typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function" || typeof ui.openRevocablePage !== "function"
-        || typeof ui.copy !== "function" || typeof commands?.register !== "function" || typeof storage?.get !== "function"
+    if (typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
+        || typeof ui.copy !== "function" || typeof storage?.get !== "function"
         || typeof storage.set !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     const records = storage;
     let active = true;
+    let observedAccount: string | undefined;
     let menu: Site | undefined;
     let view: object | undefined;
     let page: Page | undefined;
     const settings = host.settings.define({
-        friendTagsEnabled: { type: "switch", default: preferences.enabled === true, title: "Activer les étiquettes locales de contacts", onChange: reset }
+        friendTagsEnabled: { type: "switch", default: preferences.enabled === true, title: "Activer les étiquettes locales de contacts", onChange: reset },
+        friendTagsManage: { type: "button", title: managerLabel, onPress: openManager }
     });
 
     function current(account: string) {
-        if (!active || settings.friendTagsEnabled !== true) return false;
+        if (!active || settings.friendTagsEnabled !== true || (observedAccount && observedAccount !== account)) return false;
         try { return ui.currentPlace?.().currentUserId === account; } catch { return false; }
     }
 
@@ -140,8 +162,8 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
     function show(ticket: object, account: string, sections: (guard: Guard) => Section[]) {
         if (view !== ticket || !current(account)) return;
         let opened: Page | undefined;
-        const content = sections(action => () => {
-            if (opened && page === opened && view === ticket && current(account)) action();
+        const content = sections(action => (...args) => {
+            if (opened && page === opened && view === ticket && current(account)) action(...args);
         });
         opened = open({ title, sections: content });
         if (view === ticket && current(account)) page = opened;
@@ -163,6 +185,157 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
         return buttons.length ? [{ type: "buttons", buttons }] : [];
     }
 
+    function updateTag(account: string, operation: TagMutation, label: unknown, replacement: unknown,
+        report: (text: string) => void, expected?: Tag) {
+        if (!current(account)) return;
+        const text = name(label);
+        if (!text) { report("Utilise 1 à 32 lettres, chiffres, espaces, apostrophes, tirets ou underscores."); return; }
+        try {
+            const all = tags(account);
+            const position = all.findIndex(tag => key(tag.name) === key(text));
+            let saved = text;
+            if (operation === "creer") {
+                if (position !== -1) { report("Cette étiquette existe déjà."); return; }
+                if (all.length >= maxTags) { report("Ce compte a déjà 24 étiquettes."); return; }
+                all.push({ name: text, users: [] });
+            } else {
+                const selected = all[position];
+                if (!selected || (expected && !sameTag(selected, expected))) {
+                    report(expected ? "Cette étiquette a changé. Ouvre-la à nouveau." : "Cette étiquette n’existe pas.");
+                    return;
+                }
+                if (operation === "supprimer") all.splice(position, 1);
+                else {
+                    const next = name(replacement);
+                    if (!next || all.some((tag, index) => index !== position && key(tag.name) === key(next))) {
+                        report("Le nouveau nom est invalide ou déjà utilisé.");
+                        return;
+                    }
+                    selected.name = saved = next;
+                }
+            }
+            records.set(storagePrefix + account, all);
+            report(operation === "supprimer" ? "Étiquette supprimée." : "Étiquette enregistrée.");
+            return saved;
+        } catch { if (current(account)) report(unavailable); }
+    }
+
+    function search(account: string, value: unknown, report: (text: string) => void, back?: () => void) {
+        const wanted = searchKeys(value);
+        if (!wanted) return report("Indique un à huit noms d’étiquettes séparés par &.");
+        try {
+            const users = [...new Set(tags(account).filter(tag => wanted.has(key(tag.name))).flatMap(tag => tag.users))];
+            void showUsers(account, users, wanted, 0, back);
+        } catch { if (current(account)) report(unavailable); }
+    }
+
+    function openManager() {
+        if (!active) return;
+        const account = resolveSunbirdCommandAccount(ui, {});
+        if (!account || !current(account)) {
+            if (!settings.friendTagsEnabled) notify("Active les étiquettes de contacts dans les réglages Midnightcord.");
+            return;
+        }
+        showManager(account);
+    }
+
+    function showManager(account: string, offset = 0) {
+        if (!current(account)) return;
+        revoke();
+        const ticket = view = {};
+        try {
+            const list = tags(account);
+            const lastOffset = Math.max(0, Math.ceil(list.length / pageSize) - 1) * pageSize;
+            const start = Math.min(offset, lastOffset);
+            show(ticket, account, guard => [
+                ...(!list.length ? [{ type: "text" as const, text: "Aucune étiquette créée." }] : []),
+                ...list.slice(start, start + pageSize).map((tag): Section => ({
+                    type: "buttons",
+                    buttons: [{ label: tag.name + " · " + tag.users.length, onPress: guard(() => showTag(account, tag.name, start)) }]
+                })),
+                ...pagination(start, list.length, guard, next => showManager(account, next)),
+                ...(ui.supportsRevocablePageInput === true ? [
+                    { type: "input" as const, label: "Créer une étiquette", maxLength: maxName, onSubmit: guard(text => {
+                        const saved = updateTag(account, "creer", text, undefined, notify);
+                        if (saved) showTag(account, saved, start);
+                    }) },
+                    { type: "input" as const, label: "Rechercher des contacts par étiquette", maxLength: maxSearch,
+                        onSubmit: guard(text => search(account, text, notify, () => showManager(account, start))) }
+                ] : [])
+            ]);
+        } catch { if (current(account)) notify(unavailable); }
+    }
+
+    function showTag(account: string, label: string, offset: number) {
+        if (!current(account)) return;
+        revoke();
+        const ticket = view = {};
+        try {
+            const tag = tags(account).find(item => item.name === label);
+            if (!tag) return showManager(account, offset);
+            const back = () => showManager(account, offset);
+            show(ticket, account, guard => [
+                { type: "text", text: tag.name + " · " + tag.users.length + (tag.users.length === 1 ? " contact" : " contacts") },
+                { type: "buttons", buttons: [
+                    { label: "Voir les contacts", onPress: guard(() => {
+                        void showUsers(account, tag.users, new Set([key(tag.name)]), 0, () => showTag(account, tag.name, offset));
+                    }) },
+                    { label: "Supprimer cette étiquette", onPress: guard(() => confirmDelete(account, tag, offset)) },
+                    { label: "Retour aux étiquettes", onPress: guard(back) }
+                ] },
+                ...(ui.supportsRevocablePageInput === true ? [
+                    { type: "input" as const, label: "Renommer cette étiquette", initial: tag.name, maxLength: maxName, onSubmit: guard(text => {
+                        const saved = updateTag(account, "renommer", tag.name, text, notify, tag);
+                        if (saved) showTag(account, saved, offset);
+                    }) },
+                    { type: "input" as const, label: "Ajouter des identifiants séparés par des virgules", maxLength: maxIdInput,
+                        onSubmit: guard((text: string) => editUsers(account, tag, text, false, offset)) },
+                    { type: "input" as const, label: "Retirer des identifiants séparés par des virgules", maxLength: maxIdInput,
+                        onSubmit: guard((text: string) => editUsers(account, tag, text, true, offset)) }
+                ] : [])
+            ]);
+        } catch { if (current(account)) notify(unavailable); }
+    }
+
+    function confirmDelete(account: string, tag: Tag, offset: number) {
+        if (!current(account)) return;
+        revoke();
+        const ticket = view = {};
+        try {
+            show(ticket, account, guard => [
+                { type: "text", text: "Supprimer « " + tag.name + " » et ses associations de contacts ?" },
+                { type: "buttons", buttons: [
+                    { label: "Confirmer la suppression", onPress: guard(() => {
+                        updateTag(account, "supprimer", tag.name, undefined, notify, tag);
+                        showManager(account, offset);
+                    }) },
+                    { label: "Annuler", onPress: guard(() => showTag(account, tag.name, offset)) }
+                ] }
+            ]);
+        } catch { if (current(account)) notify(unavailable); }
+    }
+
+    function editUsers(account: string, expected: Tag, raw: string, remove: boolean, offset: number) {
+        const ids = userIds(raw);
+        if (!ids || (!remove && ids.has(account))) return notify("Indique des identifiants Discord de contacts, séparés par des virgules.");
+        try {
+            const all = tags(account);
+            const selected = all.find(tag => tag.name === expected.name);
+            if (!selected || !sameTag(selected, expected)) {
+                notify("Cette étiquette a changé. Vérifie ses contacts.");
+                return showTag(account, expected.name, offset);
+            }
+            const next = remove ? selected.users.filter(id => !ids.has(id)) : [...new Set([...selected.users, ...ids])];
+            if (next.length > maxUsers) return notify("Cette étiquette ne peut pas contenir plus de 64 contacts.");
+            if (next.length !== selected.users.length) {
+                selected.users = next;
+                records.set(storagePrefix + account, all);
+                notify("Contacts mis à jour.");
+                showTag(account, selected.name, offset);
+            }
+        } catch { if (current(account)) notify(unavailable); }
+    }
+
     function edit(site: Site, offset = 0) {
         revoke();
         const ticket = view = {};
@@ -170,7 +343,10 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
             const list = tags(site.account);
             show(ticket, site.account, guard => [
                 { type: "text", text: list.length ? "Ajoute ou retire une étiquette à ce contact."
-                    : "Crée une étiquette avec /midnightcord-etiquettes creer." },
+                    : ui.supportsRevocablePageInput === true ? "Aucune étiquette créée." : "Crée une étiquette avec /midnightcord-etiquettes creer." },
+                ...(list.length ? [] : [{ type: "buttons" as const, buttons: [
+                    { label: managerLabel, onPress: guard(() => showManager(site.account)) }
+                ] }]),
                 ...list.slice(offset, offset + pageSize).map((tag): Section => {
                     const included = tag.users.includes(site.user);
                     return { type: "buttons", buttons: [{ label: `${included ? "Retirer de" : "Ajouter à"} ${tag.name}`,
@@ -203,7 +379,7 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
         ]);
     }
 
-    async function showUsers(account: string, users: string[], selected: Set<string>, offset = 0) {
+    async function showUsers(account: string, users: string[], selected: Set<string>, offset = 0, back?: () => void) {
         revoke();
         const ticket = view = {};
         const visible = users.slice(offset, offset + pageSize);
@@ -229,14 +405,15 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
                         notify("Lien du profil copié.");
                     } catch { notify(unavailable); }
                 }) }] })),
-                ...pagination(offset, users.length, guard, next => { void showUsers(account, users, selected, next); })
+                ...pagination(offset, users.length, guard, next => { void showUsers(account, users, selected, next, back); }),
+                ...(back ? [{ type: "buttons" as const, buttons: [{ label: "Retour", onPress: guard(back) }] }] : [])
             ]);
         } catch { if (current(account)) notify(unavailable); }
     }
 
     const option = (field: string, description: string, maxLength = maxName): Option => ({ name: field, description, type: "text", maxLength, required: true });
     const label = option("etiquette", "Nom de l’étiquette");
-    commands.register({
+    if (typeof commands?.register === "function") commands.register({
         name: "midnightcord-etiquettes", description: "Organiser ses contacts avec des étiquettes locales",
         subcommands: [
             { name: "creer", description: "Créer une étiquette", options: [label] },
@@ -252,40 +429,16 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
             const command = context.subcommand?.[0];
             const reply = (text: string) => { if (current(account)) context.reply(text); };
             try {
-                const all = tags(account);
-                if (command === "liste") return showNames(account, all);
-                if (command === "chercher") {
-                    const wanted = searchKeys(context.options?.etiquettes);
-                    if (!wanted) return reply("Indique un à huit noms d’étiquettes séparés par &.");
-                    const users = [...new Set(all.filter(tag => wanted.has(key(tag.name))).flatMap(tag => tag.users))];
-                    void showUsers(account, users, wanted);
-                    return;
+                if (command === "liste") return showNames(account, tags(account));
+                if (command === "chercher") return search(account, context.options?.etiquettes, reply);
+                if (command === "creer" || command === "renommer" || command === "supprimer") {
+                    updateTag(account, command, context.options?.etiquette, context.options?.nouveau, reply);
                 }
-                if (command !== "creer" && command !== "renommer" && command !== "supprimer") return;
-                const text = name(context.options?.etiquette);
-                if (!text) return reply("Utilise 1 à 32 lettres, chiffres, espaces, apostrophes, tirets ou underscores.");
-                const position = all.findIndex(tag => key(tag.name) === key(text));
-                if (command === "creer") {
-                    if (position !== -1) return reply("Cette étiquette existe déjà.");
-                    if (all.length >= maxTags) return reply("Ce compte a déjà 24 étiquettes.");
-                    all.push({ name: text, users: [] });
-                } else {
-                    if (position === -1) return reply("Cette étiquette n’existe pas.");
-                    if (command === "supprimer") all.splice(position, 1);
-                    else {
-                        const next = name(context.options?.nouveau);
-                        if (!next || all.some((tag, index) => index !== position && key(tag.name) === key(next)))
-                            return reply("Le nouveau nom est invalide ou déjà utilisé.");
-                        all[position].name = next;
-                    }
-                }
-                records.set(storagePrefix + account, all);
-                reply(command === "supprimer" ? "Étiquette supprimée." : "Étiquette enregistrée.");
             } catch { reply(unavailable); }
         }
     });
 
-    const removeAction = ui.addMenuAction({
+    const removeAction = typeof ui.addMenuAction === "function" ? ui.addMenuAction({
         target: "user", label: "Étiquettes de ce contact",
         visible(context) {
             const user = userFromMenu(context);
@@ -298,8 +451,15 @@ export function registerFriendTags(host: Host, preferences: { enabled?: boolean;
             menu = undefined;
             if (site && context.currentUserId === site.account && userFromMenu(context) === site.user && current(site.account)) edit(site);
         }
+    }) : undefined;
+    host.onAccountSwitch(accountId => {
+        observedAccount = isSnowflake(accountId) ? accountId : undefined;
+        reset();
     });
-    host.onAccountSwitch(reset);
-    host.onUnload(() => { active = false; reset(); removeAction(); });
-    return { title, description: "Associe des étiquettes locales à des contacts et retrouve-les avec /midnightcord-etiquettes." };
+    host.onUnload(() => { active = false; reset(); removeAction?.(); });
+    return {
+        title,
+        description: "Organise les contacts de ce compte avec des étiquettes locales.",
+        buttons: [{ label: managerLabel, onPress: openManager }]
+    };
 }

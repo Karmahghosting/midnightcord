@@ -23,6 +23,7 @@ function fixture(enabled = true) {
     const host = {
         settings: { define(schema) {
             setup.setting = schema.friendTagsEnabled;
+            setup.manage = schema.friendTagsManage;
             return { get friendTagsEnabled() { return enabled; } };
         } },
         storage: {
@@ -49,7 +50,7 @@ function fixture(enabled = true) {
     };
     return {
         host, data, pages, copied, replies, notifications, setup,
-        switchTo(next) { account = next; setup.switch(); },
+        switchTo(next, updatePlace = true) { if (updatePlace) account = next; setup.switch(next); },
         setEnabled(next) { enabled = next; setup.setting.onChange(); },
         run(subcommand, options = {}, overrides = {}) {
             const result = setup.command.execute("", {
@@ -73,6 +74,11 @@ function fixture(enabled = true) {
             const button = this.buttons().find(item => item.label === label);
             assert.ok(button, label);
             button.onPress();
+        },
+        field(label) {
+            const input = pages.at(-1).spec.sections.find(section => section.type === "input" && section.label === label);
+            assert.ok(input, label);
+            return input;
         }
     };
 }
@@ -195,4 +201,99 @@ test("FriendTags validates stale command contexts, corrupt local data, and clipb
     mock.press(chloe);
     assert.equal(oldPage.revoked, true);
     assert.deepEqual(mock.copied, []);
+});
+
+test("FriendTags offers native creation, membership, renaming, search and confirmed deletion without commands", async () => {
+    const mock = fixture();
+    mock.host.commands = undefined;
+    mock.host.ui.addMenuAction = undefined;
+    mock.host.ui.currentPlace = () => ({ currentUserId: alice, channelId: null });
+    mock.host.ui.supportsRevocablePageInput = true;
+    const plugin = registerFriendTags(mock.host);
+    assert.equal(mock.setup.manage.type, "button");
+    assert.equal(mock.setup.manage.title, "Gérer les étiquettes de contacts");
+    assert.equal(mock.setup.command, undefined);
+
+    mock.setup.manage.onPress();
+    const first = mock.pages.at(-1);
+    plugin.buttons[0].onPress();
+    assert.equal(first.revoked, true);
+    mock.field("Créer une étiquette").onSubmit(" A\u0300 l’école ");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "À l’école", users: [] }]);
+
+    const add = mock.field("Ajouter des identifiants séparés par des virgules");
+    add.onSubmit(chloe + ",@everyone");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "À l’école", users: [] }]);
+    add.onSubmit(chloe + ", " + diane + ", " + chloe);
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "À l’école", users: [chloe, diane] }]);
+    add.onSubmit(bob);
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "À l’école", users: [chloe, diane] }]);
+
+    mock.field("Retirer des identifiants séparés par des virgules").onSubmit(diane);
+    mock.field("Renommer cette étiquette").onSubmit("École");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "École", users: [chloe] }]);
+    mock.press("Voir les contacts");
+    await advance();
+    mock.press(chloe);
+    assert.deepEqual(mock.copied, ["https://discord.com/users/" + chloe]);
+    mock.press("Retour");
+    mock.press("Retour aux étiquettes");
+    mock.field("Rechercher des contacts par étiquette").onSubmit("&E\u0301COLE");
+    await advance();
+    assert.deepEqual(mock.buttons().map(button => button.label), [chloe, "Retour"]);
+    mock.press("Retour");
+    mock.press("École · 1");
+    mock.press("Supprimer cette étiquette");
+    mock.press("Annuler");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "École", users: [chloe] }]);
+    mock.press("Supprimer cette étiquette");
+    mock.press("Confirmer la suppression");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), []);
+    assert.match(mock.pages.at(-1).spec.sections[0].text, /Aucune étiquette créée/);
+});
+
+test("FriendTags rejects native writes from old account pages, even with a delayed foreground observation", () => {
+    const mock = fixture();
+    mock.host.ui.supportsRevocablePageInput = true;
+    registerFriendTags(mock.host);
+    mock.data.set(storagePrefix + alice, [{ name: "Privé", users: [chloe] }]);
+    mock.setup.manage.onPress();
+    mock.press("Privé · 1");
+    const rename = mock.field("Renommer cette étiquette");
+    mock.press("Supprimer cette étiquette");
+    const remove = mock.buttons()[0];
+    mock.switchTo(bob, false);
+    assert.equal(mock.pages.at(-1).revoked, true);
+    mock.setup.manage.onPress();
+    rename.onSubmit("École");
+    remove.onPress();
+    assert.ok(mock.pages.every(page => page.revoked));
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "Privé", users: [chloe] }]);
+    assert.equal(mock.data.has(storagePrefix + bob), false);
+    mock.switchTo(bob);
+    mock.setup.manage.onPress();
+    assert.match(mock.pages.at(-1).spec.sections[0].text, /Aucune étiquette/);
+});
+
+test("FriendTags native actions preserve newer or full contact lists", () => {
+    const mock = fixture();
+    mock.host.ui.supportsRevocablePageInput = true;
+    registerFriendTags(mock.host);
+    mock.data.set(storagePrefix + alice, [{ name: "École", users: [chloe] }]);
+    mock.setup.manage.onPress();
+    mock.press("École · 1");
+    mock.press("Supprimer cette étiquette");
+    const updated = [{ name: "École", users: [chloe, diane] }];
+    mock.data.set(storagePrefix + alice, updated);
+    mock.press("Confirmer la suppression");
+    assert.deepEqual(mock.data.get(storagePrefix + alice), updated);
+    assert.match(mock.notifications.at(-1), /a changé/);
+
+    const full = Array.from({ length: 64 }, (_, index) => String(10_000_000_000_001_000n + BigInt(index)));
+    mock.data.set(storagePrefix + alice, [{ name: "École", users: full }]);
+    mock.setup.manage.onPress();
+    mock.press("École · 64");
+    mock.field("Ajouter des identifiants séparés par des virgules").onSubmit(chloe);
+    assert.deepEqual(mock.data.get(storagePrefix + alice), [{ name: "École", users: full }]);
+    assert.match(mock.notifications.at(-1), /64 contacts/);
 });
