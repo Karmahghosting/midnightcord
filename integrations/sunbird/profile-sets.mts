@@ -78,6 +78,10 @@ function captureImage(profile: Record<string, unknown>, account: string, field: 
     return { field, hash, format, url: `https://cdn.discordapp.com/${segment}/${account}/${hash}.${format}?size=${size}` };
 }
 
+function samePreset(current: ProfileSet | undefined, previous: ProfileSet) {
+    return current?.name === previous.name && current.avatar === previous.avatar && current.banner === previous.banner;
+}
+
 function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
     const presets = new Map(existing.map(item => [profileSetsNameKey(item.name), item]));
     for (const item of incoming) presets.set(profileSetsNameKey(item.name), item);
@@ -178,6 +182,14 @@ export function registerProfileSets(host: Host) {
                 button("Retirer ce profil", () => removePreset(next, selected), true),
                 button("Retour", () => render(owner, presets))
             ] });
+            const position = presets.indexOf(selected);
+            if (position >= 0 && presets.length > 1) sections.push({
+                type: "buttons", title: "Ordre du profil", buttons: [
+                    ...(position > 1 ? [button("Placer en tête", () => movePreset(next, selected, 0))] : []),
+                    ...(position > 0 ? [button("Monter", () => movePreset(next, selected, position - 1))] : []),
+                    ...(position < presets.length - 1 ? [button("Descendre", () => movePreset(next, selected, position + 1))] : [])
+                ]
+            });
         } else {
             if (!presets.length) sections.push({ type: "text", text: "Aucun profil d’images sur cet appareil." });
             sections.push({ type: "buttons", buttons: [
@@ -334,8 +346,7 @@ export function registerProfileSets(host: Host) {
             if (!isCurrent()) return;
             if (!stored) return notice("Impossible de relire les profils d’images de ce compte.");
             const latest = [...stored];
-            const index = latest.findIndex(item =>
-                item.name === previous.name && item.avatar === previous.avatar && item.banner === previous.banner);
+            const index = latest.findIndex(item => samePreset(item, previous));
             if (index < 0) return notice("Ce profil enregistré a changé. Rouvre la liste avant de le renommer.");
             const key = profileSetsNameKey(name);
             if (latest.some((item, position) => position !== index && profileSetsNameKey(item.name) === key)) {
@@ -351,6 +362,26 @@ export function registerProfileSets(host: Host) {
         }, "Impossible de renommer le profil enregistré.");
     }
 
+    function movePreset(selected: View, preset: ProfileSet, destination: number) {
+        run(selected, async isCurrent => {
+            const position = selected.presets.indexOf(preset);
+            const target = selected.presets[destination];
+            if (position < 0 || !target || destination === position) return;
+            const latest = readPresets(selected.account);
+            if (!isCurrent()) return;
+            if (!latest) return notice("Impossible de relire les profils d’images de ce compte.");
+            if (!samePreset(latest[position], preset) || !samePreset(latest[destination], target)) {
+                notice("L’ordre des profils a changé. Vérifie la liste avant de déplacer le profil.");
+                render(selected.account, latest);
+                return;
+            }
+            const [moved] = latest.splice(position, 1);
+            latest.splice(destination, 0, moved);
+            save(localPrefix + selected.account, latest);
+            if (isCurrent()) render(selected.account, latest, moved);
+        }, "Impossible de déplacer le profil enregistré.");
+    }
+
     function removePreset(selected: View, preset: ProfileSet) {
         run(selected, async isCurrent => {
             const choice = await confirm({
@@ -358,9 +389,14 @@ export function registerProfileSets(host: Host) {
                 options: ["Retirer", "Annuler"]
             });
             if (!isCurrent() || choice !== 0) return;
-            const presets = selected.presets.filter(item => item !== preset);
-            save(localPrefix + selected.account, presets);
-            render(selected.account, presets);
+            const latest = readPresets(selected.account);
+            if (!isCurrent()) return;
+            if (!latest) return notice("Impossible de relire les profils d’images de ce compte.");
+            const index = latest.findIndex(item => samePreset(item, preset));
+            if (index < 0) return notice("Ce profil enregistré a changé. Rouvre la liste avant de le retirer.");
+            latest.splice(index, 1);
+            save(localPrefix + selected.account, latest);
+            if (isCurrent()) render(selected.account, latest);
         }, "Impossible de retirer le profil enregistré.");
     }
 

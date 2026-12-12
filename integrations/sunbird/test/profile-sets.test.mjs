@@ -618,3 +618,42 @@ test("renames against the precise stored selection and discards stale submission
     await tick();
     assert.equal(f.writes.length, 1);
 });
+
+test("reorders presets directly from the native profile page and keeps order on reopening", async () => {
+    const night = { name: "Nuit", avatar: gif };
+    const evening = { name: "Soir", banner: png };
+    const f = fixture({ storage: new Map([[prefix + A, [image, night, evening]], [prefix + B, [image]]]) });
+    f.open();
+    await f.press("Soir");
+    await f.press("Placer en tête");
+    assert.deepEqual(f.save.get(prefix + A), [evening, image, night]);
+    await f.press("Descendre");
+    assert.deepEqual(f.save.get(prefix + A), [image, evening, night]);
+    await f.press("Monter");
+    assert.deepEqual(f.save.get(prefix + A), [evening, image, night]);
+    f.open();
+    const order = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).slice(0, 3).map(action => action.label);
+    assert.deepEqual(order, ["Soir", "Jour", "Nuit"]);
+    assert.deepEqual(f.save.get(prefix + B), [image]);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+});
+
+test("rejects a stale destination and keeps another edit made while removal is pending", async () => {
+    const night = { name: "Nuit", avatar: gif };
+    const evening = { name: "Soir", banner: png };
+    const f = fixture({ storage: new Map([[prefix + A, [image, night]]]) });
+    f.open();
+    await f.press("Jour");
+    f.save.set(prefix + A, [image, evening, night]);
+    await f.press("Descendre");
+    assert.match(f.notices.at(-1), /ordre des profils a changé/u);
+    assert.deepEqual(f.writes, []);
+    await f.press("Jour");
+    await f.press("Retirer ce profil");
+    const remoteEdit = { name: "Crépuscule", banner: gif };
+    f.save.set(prefix + A, [image, evening, night, remoteEdit]);
+    await f.answer(0);
+    assert.deepEqual(f.save.get(prefix + A), [evening, night, remoteEdit]);
+    assert.deepEqual(f.writes, [[prefix + A, [evening, night, remoteEdit]]]);
+});
