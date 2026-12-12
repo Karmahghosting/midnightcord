@@ -285,6 +285,7 @@ name = "midnightcord-voice-stats"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639)",
+ "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=e97acae83b985a7ac5d8018110741623c130ecea)",
 ]
 
 [[package]]

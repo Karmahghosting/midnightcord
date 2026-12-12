@@ -46,7 +46,7 @@ function response(data, status = 200) {
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile,
-    nativePageInput = false, nativePageImages = false, nativePageClose = false
+    nativePageInput = false, nativePageImages = false, nativePageClose = false, insertComposer
 } = {}) {
     const calls = [];
     const pages = [];
@@ -88,6 +88,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             ...(nativePageImages && { supportsPageImages: true }),
             ...(nativePageClose && { supportsRevocablePageOnClose: true }),
+            ...(insertComposer && { insertComposerForForeground: insertComposer }),
             openPage: spec => openNativePage(spec, false),
             ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
@@ -831,6 +832,106 @@ test("a delayed favorites read cannot open its native picker after an account sw
     await f.flush();
     assert.ok(!f.pages.some(page => page.spec.title === manualSelection));
     assert.deepEqual(f.writes, []);
+    f.unload();
+});
+
+function nativeDraftFixture({ item = gif, insertComposer, canClose = true, canPreview = true } = {}) {
+    const inserted = [];
+    const f = fixture((url, init) => {
+        if (url.startsWith(`${base}/${teamId}/gifs?`)) return response({ items: [item], total: 1, offset: 0, nextOffset: null });
+        if (init.method === "PUT") assert.fail("draft insertion never changes sharing");
+    }, undefined, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, nativePageImages: canPreview, revocablePages: true, nativePageClose: canClose,
+        async insertComposer(options) {
+            assert.equal(f.pages.at(-1).revoked, true, "return to the composer before inserting");
+            inserted.push(options);
+            return insertComposer ? insertComposer() : true;
+        }
+    });
+    const listGifs = async () => {
+        await f.execute();
+        await f.open();
+        await f.press(name);
+        await f.press("Tous les GIF · 2");
+    };
+    return { ...f, inserted, listGifs, async viewGif() {
+        await listGifs();
+        await f.press(`${item.title} · ${item.displayName}`);
+    } };
+}
+
+test("adds the displayed GIF URL to the verified native draft only on an explicit click", async () => {
+    const f = nativeDraftFixture();
+    await f.viewGif();
+    assert.deepEqual(f.inserted, []);
+    assert.equal(f.pages.at(-1).spec.sections[0].url, gif.src);
+    const add = f.button("Ajouter au brouillon");
+    f.button("Copier le lien");
+    add.onPress();
+    add.onPress();
+    await f.flush();
+    assert.deepEqual(f.inserted, [{ accountId: account, channelId: channel, text: gif.url + " " }]);
+    assert.deepEqual(f.copied, []);
+    assert.deepEqual(f.calls.filter(call => call.init.method !== "GET").map(call => call.url), [base + "/native-session/redeem"]);
+    f.unload();
+});
+
+test("the native draft action is available for playable URLs without fabricating a video preview", async () => {
+    const item = { ...gif, ...favoriteVideo, title: "Vidéo du labo" };
+    const f = nativeDraftFixture({ item });
+    await f.viewGif();
+    assert.ok(!f.pages.at(-1).spec.sections.some(section => section.type === "image"));
+    await f.press("Ajouter au brouillon");
+    assert.deepEqual(f.inserted, [{ accountId: account, channelId: channel, text: item.url + " " }]);
+    f.unload();
+});
+
+test("draft actions stop after channel or account changes, dismissal, or unload", async t => {
+    for (const [label, change] of [
+        ["current channel", f => { f.place.channelId = "423456789012345679"; }],
+        ["current account", f => f.switchAccount("234567890123456789")],
+        ["closed page", f => f.pages.at(-1).dismiss()],
+        ["unload", f => f.unload()]
+    ]) await t.test(label, async () => {
+        const f = nativeDraftFixture();
+        await f.viewGif();
+        const stale = f.button("Ajouter au brouillon");
+        change(f);
+        stale.onPress();
+        await f.flush();
+        assert.deepEqual(f.inserted, []);
+        f.unload();
+    });
+});
+
+test("keeps copy available if the verified draft action cannot be offered", async t => {
+    for (const [label, options] of [
+        ["no verified page close", { canClose: false }],
+        ["a signed Discord attachment", { item: { ...gif, url: "https://cdn.discordapp.com/attachments/5/7/gif.webp?ex=20&hm=secret" } }]
+    ]) await t.test(label, async () => {
+        const f = nativeDraftFixture(options);
+        await f.viewGif();
+        assert.ok(!f.pages.at(-1).spec.sections.some(section => section.buttons?.some(button => button.label === "Ajouter au brouillon")));
+        await f.press("Copier le lien");
+        assert.deepEqual(f.copied, [(options.item ?? gif).url]);
+        assert.deepEqual(f.inserted, []);
+        f.unload();
+    });
+});
+
+test("only inserts from the channel that opened the list and reports a refused native draft", async () => {
+    const f = nativeDraftFixture({ insertComposer: () => false });
+    await f.listGifs();
+    f.place.channelId = "423456789012345679";
+    await f.press(`${gif.title} · ${gif.displayName}`);
+    assert.ok(!f.pages.at(-1).spec.sections.some(section => section.buttons?.some(button => button.label === "Ajouter au brouillon")));
+    assert.deepEqual(f.inserted, []);
+    f.place.channelId = channel;
+    await f.press("Revenir aux GIF");
+    await f.press(`${gif.title} · ${gif.displayName}`);
+    await f.press("Ajouter au brouillon");
+    assert.equal(f.inserted.length, 1);
+    assert.equal(f.toasts.at(-1), "Impossible d’ajouter ce GIF au brouillon.");
     f.unload();
 });
 

@@ -65,7 +65,7 @@ if (values.help) {
     console.log("Ajoute --native-stream-proof-library-url <https://…/Midnightcord-Native-Stream-Proof-x64.dll> pour le plugin séparé de protection des captures.");
     console.log("Ajoute --native-vc-narrator-library-url <https://…/Midnightcord-Native-Vc-Narrator-x64.dll> pour les annonces vocales VcNarrator.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
-    console.log("Utilise --wasm-voice-intent pour inclure CallTimer avec sélection native du salon dans les SDK compatibles.");
+    console.log("Utilise --wasm-voice-intent pour lier CallTimer et VoiceStats à la sélection native du salon dans les SDK compatibles.");
     process.exit(0);
 }
 

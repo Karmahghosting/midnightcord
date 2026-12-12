@@ -26,6 +26,8 @@ const PROFILE: u32 = 4;
 const TICK: u32 = 5;
 const USER_MENU: u32 = 6;
 const VIEW_TICK: u32 = 7;
+#[cfg(feature = "local-voice-intent")]
+const JOIN_REQUEST: u32 = 8;
 const FIRST_PROFILE_VIEW: u32 = 10;
 const SAVE_INTERVAL: u32 = 30_000;
 const MAX_BATCH: usize = 256;
@@ -56,6 +58,8 @@ struct State {
     view: Option<View>,
     next_view: u32,
     subscriptions: Vec<Subscription>,
+    #[cfg(feature = "local-voice-intent")]
+    _local_join: Option<Mounted>,
 }
 
 thread_local! {
@@ -69,6 +73,8 @@ thread_local! {
         view: None,
         next_view: FIRST_PROFILE_VIEW,
         subscriptions: Vec::new(),
+        #[cfg(feature = "local-voice-intent")]
+        _local_join: None,
     });
 }
 
@@ -181,7 +187,7 @@ impl State {
 fn device_tag(payload: &Value) -> Option<u64> {
     let session = payload.get("session_id")?.text()?;
     if session.is_empty() || session.len() > 128 || session.chars().any(char::is_control) { return None; }
-    // Same conservative device gate as VoiceChannelLog. No session identifier is stored to disk.
+    // Keep an in-memory tag only. No session identifier is stored to disk.
     let mut tag = DefaultHasher::new();
     session.hash(&mut tag);
     Some(tag.finish())
@@ -242,6 +248,8 @@ fn update(change: impl FnOnce(&mut State, u64, u64)) {
 
 struct MidnightcordVoiceStats;
 
+macro_rules! define_voice_stats {
+    ($($join_handler:tt)*) => {
 #[sunbird_sdk::plugin(
     platform: "windows-x86_64",
     grants: [gateway],
@@ -265,19 +273,30 @@ impl Plugin for MidnightcordVoiceStats {
         }
         let mut subscriptions = vec![subscribe(READY, Event::Ready.name(), scope)?, subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?];
         if let Ok(batch) = subscribe(BATCH, Event::VoiceStateUpdateBatch.name(), scope) { subscriptions.push(batch); }
+        #[cfg(feature = "local-voice-intent")]
+        let local_join = sunbird::plugin::ui::hook_voice_join_requests(JOIN_REQUEST).ok();
         STATE.with_borrow_mut(|state| {
             state.tab = tab;
             state.user_menu = user_menu;
             state.subscriptions = subscriptions;
+            #[cfg(feature = "local-voice-intent")]
+            { state._local_join = local_join; }
             state.select_account(current_account(), host::now());
         });
         host::defer(TICK, 1);
         Ok(())
     }
 
-    async fn account_switched(_user: u64) {
-        update(|_, _, _| {});
+    async fn account_switched(user: u64) {
+        let account = current_account().filter(|&current| current == user);
+        let now = host::now();
+        STATE.with_borrow_mut(|state| {
+            state.select_account(None, now);
+            state.select_account(account, now);
+        });
     }
+
+    $($join_handler)*
 
     async fn gateway_event(tag: u32, payload: &Payload) {
         update(|state, owner, now| {
@@ -365,5 +384,21 @@ impl Plugin for MidnightcordVoiceStats {
             });
             host::sleep(SAVE_INTERVAL).await;
         }
+    }
+}
+    };
+}
+
+#[cfg(not(feature = "local-voice-intent"))]
+define_voice_stats!();
+
+#[cfg(feature = "local-voice-intent")]
+define_voice_stats! {
+    fn voice_join_requested(tag: u32, channel: u64) -> exports::sunbird::plugin::voice_join_handler::Verdict {
+        if tag == JOIN_REQUEST && let Some(owner) = current_account() {
+            let now = host::now();
+            STATE.with_borrow_mut(|state| state.tracker.requested_join(owner, channel, now));
+        }
+        exports::sunbird::plugin::voice_join_handler::Verdict::Keep
     }
 }

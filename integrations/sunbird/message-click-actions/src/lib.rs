@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of MessageClickActions' edit and reply gestures.
+ * Midnightcord port of MessageClickActions' double-click gestures.
  * Copyright (c) 2026 Vendicated and contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  */

@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of MessageClickActions' edit and reply gestures.
+ * Midnightcord port of MessageClickActions' double-click gestures.
  * Copyright (c) 2026 Vendicated and contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -9,7 +9,7 @@ use sunbird::plugin::{
     entities::{Message, MessageFlags},
     host::current_user,
     log::{Level, write},
-    ui::{Gesture, Mounted, TapModifier, add_double_tap_with_modifier, current_place},
+    ui::{Gesture, Mounted, TapModifier, add_double_tap_with_modifier, copy, current_place},
 };
 
 // The SDK's derived choice methods have to be in the same module as Options.
@@ -75,7 +75,7 @@ struct MidnightcordMessageClickActions;
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [],
-    description: "Ouvre une réponse ou le mode édition par double-clic sur un message.",
+    description: "Répond, modifie ou copie par double-clic sur un message.",
     version: "0.1.0",
     author: "Midnightcord, port de MessageClickActions",
     settings: Options,
@@ -95,20 +95,36 @@ impl Plugin for MidnightcordMessageClickActions {
     }
 
     fn double_tapped(tag: u32, message: &Message) -> Option<Gesture> {
-        if tag != MESSAGE_GESTURE || !message.id().is_some_and(|id| id != 0) {
+        if tag != MESSAGE_GESTURE {
             return None;
         }
-        let active = current_place().channel.filter(|id| *id != 0)?;
-        if message.channel() != Some(active)
+        let message_id = message.id().filter(|id| *id != 0)?;
+        let place = current_place();
+        let channel = place.channel.filter(|id| *id != 0)?;
+        if message.channel() != Some(channel)
             || message.flags().intersects(MessageFlags::EPHEMERAL | MessageFlags::LOADING)
         {
             return None;
         }
         let options = Options::load();
+        let account = current_user();
         let author = message.author().and_then(|author| author.id());
-        match select_draft(current_user(), author, options.own, options.others)? {
-            DraftAction::Edit => Some(Gesture::Edit),
-            DraftAction::Reply => Some(Gesture::Reply),
+        match select_action(account, author, options.own, options.others)? {
+            Action::Edit => Some(Gesture::Edit),
+            Action::Reply => Some(Gesture::Reply),
+            Action::Copy(action) => {
+                let guild = message.guild();
+                if place.guild.zip(guild).is_some_and(|(active, observed)| active != observed) {
+                    return None;
+                }
+                let content = if action == CopyAction::Content { message.content() } else { None };
+                let text = clipboard_text(action, message_id, channel, place.guild.or(guild), author?, content)?;
+                let now = current_place();
+                if current_user() == account && now.channel == place.channel && now.guild == place.guild {
+                    copy(&text);
+                }
+                None
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ pub(crate) const MAX_TOTALS: usize = 256;
 pub(crate) const MAX_STORAGE_BYTES: usize = 12_288;
 const MAX_TOTAL_MS: u64 = 10 * 366 * 24 * 60 * 60 * 1_000;
 const MAX_CLOCK_GAP_MS: u64 = 120_000;
+const JOIN_CONFIRMATION_MS: u64 = 15_000;
 
 pub(crate) fn is_id(id: u64) -> bool {
     id > 1 << 40
@@ -19,13 +20,13 @@ pub(crate) struct Room {
     pub(crate) guild: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Location {
     Joined(Room),
     Left(Option<u64>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Update {
     pub(crate) user: u64,
     pub(crate) device: Option<u64>,
@@ -68,10 +69,22 @@ impl Totals {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Call {
+    room: Room,
+    device: u64,
+}
+
+struct JoinRequest {
+    channel: u64,
+    selected_at: u64,
+}
+
 pub(crate) struct Tracker {
     owner: Option<u64>,
-    device: Option<u64>,
-    room: Option<Room>,
+    gateway_device: Option<u64>,
+    call: Option<Call>,
+    pending: Option<JoinRequest>,
     last: Option<u64>,
     present: BTreeSet<u64>,
     totals: Totals,
@@ -80,18 +93,31 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     pub(crate) fn new(owner: Option<u64>, totals: Totals) -> Self {
-        Self { owner, device: None, room: None, last: None, present: BTreeSet::new(), totals, dirty: false }
+        Self {
+            owner, gateway_device: None, call: None, pending: None, last: None,
+            present: BTreeSet::new(), totals, dirty: false,
+        }
     }
 
     pub(crate) fn owner(&self) -> Option<u64> { self.owner }
 
     pub(crate) fn ready(&mut self, owner: u64, device: u64) {
-        if self.owner == Some(owner) && self.device != Some(device) {
-            self.device = Some(device);
-            self.room = None;
+        if self.owner == Some(owner) && self.gateway_device != Some(device) {
+            self.gateway_device = Some(device);
+            self.call = None;
+            self.pending = None;
             self.last = None;
             self.present.clear();
         }
+    }
+
+    #[cfg(any(test, feature = "local-voice-intent"))]
+    pub(crate) fn requested_join(&mut self, owner: u64, channel: u64, now: u64) {
+        if self.owner != Some(owner) || !is_id(channel) {
+            return;
+        }
+        self.pending = self.call.is_none_or(|call| call.room.channel != channel)
+            .then_some(JoinRequest { channel, selected_at: now });
     }
 
     pub(crate) fn advance(&mut self, now: u64) {
@@ -105,19 +131,14 @@ impl Tracker {
     pub(crate) fn observe(&mut self, now: u64, updates: &[Update]) {
         self.advance(now);
         let Some(owner) = self.owner else { return };
-        for update in updates.iter().filter(|update| update.user == owner) {
-            if self.device.is_none() || self.device != update.device { continue; }
-            let next = match update.location {
-                Location::Joined(room) => Some(room),
-                Location::Left(guild) if self.room.is_some_and(|room| room.guild == guild) => None,
-                Location::Left(_) => continue,
-            };
-            if self.room != next {
-                self.room = next;
-                self.present.clear();
+        let mut own_updates = updates.iter().filter(|update| update.user == owner);
+        if let Some(first) = own_updates.next() {
+            if own_updates.any(|update| update != first) {
+                return;
             }
+            self.observe_own(now, first);
         }
-        let Some(room) = self.room else { return };
+        let Some(Call { room, .. }) = self.call else { return };
         for update in updates.iter().filter(|update| is_id(update.user) && update.user != owner) {
             match update.location {
                 Location::Joined(next) if next == room => {
@@ -128,6 +149,37 @@ impl Tracker {
                 _ => {}
             }
         }
+    }
+
+    fn observe_own(&mut self, now: u64, update: &Update) {
+        let Some(device) = update.device else { return };
+        self.pending = self.pending.take().filter(|pending| {
+            now.checked_sub(pending.selected_at).is_some_and(|age| age <= JOIN_CONFIRMATION_MS)
+        });
+        let matched_call = self.call.filter(|call| call.device == device);
+        let next = match update.location {
+            Location::Joined(room) => {
+                let call = Call { room, device };
+                if matched_call == Some(call) {
+                    return;
+                }
+                let from_gateway = self.gateway_device == Some(device)
+                    && (self.call.is_none() || matched_call.is_some());
+                if from_gateway || self.pending.as_ref().is_some_and(|request| request.channel == room.channel) {
+                    Some(call)
+                } else if matched_call.is_some() {
+                    // This device moved, but the new room was not selected in this client.
+                    None
+                } else {
+                    return;
+                }
+            }
+            Location::Left(guild) if matched_call.is_some_and(|call| call.room.guild == guild) => None,
+            Location::Left(_) => return,
+        };
+        self.call = next;
+        self.pending = None;
+        self.present.clear();
     }
 
     pub(crate) fn seconds(&self, owner: u64, user: u64) -> u64 {
@@ -265,5 +317,99 @@ mod tests {
         assert_eq!(current.seconds(OTHER, PEER), 5);
         assert_eq!(current.seconds(OWNER, PEER), 0);
         assert!(current.saved_value().is_none());
+    }
+
+    #[test]
+    fn a_local_selection_confirms_only_the_owners_voice_session_in_the_selected_room() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        stats.ready(OWNER, DEVICE);
+        let voice = 42;
+        let join_peer = update(PEER, None, Location::Joined(HERE));
+        let join_owner = update(OWNER, Some(voice), Location::Joined(HERE));
+        stats.observe(1_000, &[join_owner, join_peer]);
+        stats.requested_join(OTHER, HERE.channel, 1_500);
+        stats.observe(2_000, &[join_owner, join_peer]);
+        stats.requested_join(OWNER, HERE.channel, 2_500);
+        stats.observe(3_000, &[
+            update(OWNER, Some(voice), Location::Joined(NEXT)),
+            update(OTHER, Some(voice), Location::Joined(HERE)),
+            join_peer,
+        ]);
+        assert_eq!(stats.preview_seconds(OWNER, PEER, 4_000), 0);
+
+        stats.observe(4_000, &[join_peer, join_owner, join_owner]);
+        stats.observe(5_000, &[
+            update(OWNER, Some(DEVICE), Location::Joined(NEXT)),
+            update(OWNER, Some(voice), Location::Joined(HERE)),
+        ]);
+        stats.observe(6_000, &[update(OWNER, Some(DEVICE), Location::Left(HERE.guild))]);
+        assert_eq!(stats.seconds(OWNER, PEER), 2);
+        stats.observe(7_000, &[update(OWNER, Some(voice), Location::Left(HERE.guild))]);
+        stats.observe(8_000, &[join_owner, join_peer]);
+        stats.advance(10_000);
+        assert_eq!(stats.seconds(OWNER, PEER), 3);
+    }
+
+    #[test]
+    fn a_new_selection_replaces_the_old_one_and_cannot_replay_after_expiry_or_ready() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        let own_here = update(OWNER, Some(42), Location::Joined(HERE));
+        let own_next = update(OWNER, Some(42), Location::Joined(NEXT));
+        let peer_here = update(PEER, None, Location::Joined(HERE));
+        let peer_next = update(PEER, None, Location::Joined(NEXT));
+
+        stats.requested_join(OWNER, HERE.channel, 100);
+        stats.requested_join(OWNER, NEXT.channel, 150);
+        stats.observe(200, &[own_here, peer_here]); // replaced
+        stats.observe(150 + JOIN_CONFIRMATION_MS + 1, &[own_next, peer_next]); // expired
+        stats.requested_join(OWNER, HERE.channel, 17_000);
+        stats.observe(16_999, &[own_here, peer_here]); // clock moved backward
+        stats.requested_join(OWNER, HERE.channel, 18_000);
+        stats.ready(OWNER, DEVICE);
+        stats.observe(19_000, &[own_here, peer_here]); // stale before the new READY
+        stats.requested_join(OWNER, HERE.channel, 19_500);
+        stats.observe(20_000, &[own_here, own_next, peer_here]); // conflicting owner events
+        assert_eq!(stats.preview_seconds(OWNER, PEER, 21_000), 0);
+
+        stats.observe(21_000, &[own_here, peer_here]);
+        stats.advance(22_000);
+        assert_eq!(stats.seconds(OWNER, PEER), 1);
+    }
+
+    #[test]
+    fn a_distinct_voice_session_requires_local_selection_each_time_it_moves() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        let own_here = update(OWNER, Some(42), Location::Joined(HERE));
+        let own_next = update(OWNER, Some(42), Location::Joined(NEXT));
+        let peer_here = update(PEER, None, Location::Joined(HERE));
+        let peer_next = update(PEER, None, Location::Joined(NEXT));
+        stats.requested_join(OWNER, HERE.channel, 100);
+        stats.observe(200, &[own_here, peer_here]);
+        stats.requested_join(OWNER, NEXT.channel, 1_000);
+        stats.observe(1_200, &[own_here]); // old call still active during selection
+        stats.observe(2_200, &[own_next, peer_next]);
+        stats.observe(3_200, &[own_here, peer_here]); // external move ends the tracked call
+        stats.advance(6_200);
+        assert_eq!(stats.seconds(OWNER, PEER), 3);
+    }
+
+    #[test]
+    fn a_pending_selection_is_revoked_on_departure_and_never_follows_the_tracker_to_another_account() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        let own_here = update(OWNER, Some(42), Location::Joined(HERE));
+        let own_next = update(OWNER, Some(42), Location::Joined(NEXT));
+        let peer_here = update(PEER, None, Location::Joined(HERE));
+        let peer_next = update(PEER, None, Location::Joined(NEXT));
+        stats.requested_join(OWNER, HERE.channel, 100);
+        stats.observe(200, &[own_here, peer_here]);
+        stats.requested_join(OWNER, NEXT.channel, 1_000);
+        stats.observe(1_200, &[update(OWNER, Some(42), Location::Left(HERE.guild))]);
+        stats.observe(2_200, &[own_next, peer_next]);
+        assert_eq!(stats.preview_seconds(OWNER, PEER, 3_200), 1);
+
+        let mut other = Tracker::new(Some(OTHER), Totals::default());
+        other.requested_join(OWNER, NEXT.channel, 3_200);
+        other.observe(4_200, &[update(OTHER, Some(42), Location::Joined(NEXT)), peer_next]);
+        assert_eq!(other.preview_seconds(OTHER, PEER, 5_200), 0);
     }
 }

@@ -146,7 +146,9 @@ export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = f
         }
     }
 
-    const features = localVoiceIntent ? ["--features", "midnightcord-call-timer/local-voice-intent"] : [];
+    const features = localVoiceIntent ? [
+        "--features", "midnightcord-call-timer/local-voice-intent,midnightcord-voice-stats/local-voice-intent"
+    ] : [];
     const build = run(root, "cargo", [
         "build", ...manifestArg, "--workspace", "--release", "--target", "wasm32-unknown-unknown",
         ...features, "--message-format", "json-render-diagnostics"

@@ -6,6 +6,7 @@
 
 import { logCacheDocument, logCacheKey, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { safeProfileName } from "./save-profile-fields.mts";
 
 type Kind = "relationship" | "guild" | "group";
 type Entry = { type: number; name: string };
@@ -13,10 +14,17 @@ type CountRow = { owner?: unknown; count?: unknown };
 type Row = { owner?: unknown; id?: unknown; type?: unknown; name?: unknown };
 type GatewayEvent = { id?: unknown; type?: unknown; unavailable?: unknown; guild_id?: unknown; user?: { id?: unknown; }; };
 type Defaults = { enabled?: boolean; notices?: boolean; friends?: boolean; friendRequestCancels?: boolean; servers?: boolean; groups?: boolean };
-type Setting = `relationshipNotifier${"Enabled" | "Notices" | "Friends" | "FriendRequestCancels" | "Servers" | "Groups"}`;
+type Setting = `relationshipNotifier${"Enabled" | "Notices" | "Friends" | "FriendRequestCancels" | "Servers" | "Groups" | "HistoryEnabled"}`;
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type Action = { label: string; onPress(): void; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Action[]; };
+type HistoryEntry = { at: number; body: string; };
+type HistoryPage = { revoke(): void; };
+type History = { account: string; expiresAt: number; entries: HistoryEntry[]; view?: { page: HistoryPage; position: number; }; };
 interface Host {
-    settings: { define(schema: Partial<Record<Setting, Switch>>): Partial<Record<Setting, boolean>>; };
+    settings: { define(schema: Partial<Record<Setting, Switch>> & {
+        relationshipNotifierOpenHistory?: { type: "button"; title: string; onPress(): void; };
+    }): Partial<Record<Setting, boolean>>; };
     stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
     gateway?: Partial<Record<"ready" | "relationshipAdd" | "relationshipUpdate" | "relationshipRemove" | "guildCreate" | "guildDelete" | "channelCreate" | "channelDelete", unknown>>;
@@ -26,12 +34,19 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
         notify?(options: { title: string; body: string; durationMs?: number; }): () => void;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): HistoryPage;
+        toast?(text: string): void;
     };
 }
 
 const title = "Alertes de relations et de départs";
+const historyTitle = "Historique des relations";
 const capacity = 1_500;
 const maxNotices = 5;
+const maxHistoryEntries = 32;
+const historyPageSize = 8;
+const historyLifetime = 30 * 60_000;
 const owner = `owner AS (
     SELECT ?1 AS account FROM meta WHERE k = 'me' AND JSON_EXTRACT(${logCacheDocument}, '$.id') = ?1
 )`;
@@ -117,7 +132,7 @@ function removalText(kind: Kind, entry: Entry) {
     return entry.name ? `${entry.name} ne figure plus dans ta liste d’amis.` : "Une personne a été retirée de ta liste d’amis.";
 }
 
-export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}) {
+export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}, now = Date.now) {
     const { gateway, stores, ui, hook } = host;
     if (!gateway || typeof hook !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.notify !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -132,6 +147,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
     const getPlace = ui.currentPlace.bind(ui);
     const notify = ui.notify.bind(ui);
     const cache = stores;
+    const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
+    const openHistoryPage = supports("relationship") && sleep && ui.supportsRevocablePageOnClose === true && typeof ui.openRevocablePage === "function"
+        ? ui.openRevocablePage.bind(ui) : undefined;
     const shown = new Map<string, () => void>();
     const tracked = new Map<Kind, Map<string, Entry>>();
     const pending = new Map<string, { removed: boolean; }>();
@@ -139,6 +157,8 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
     let trackedAccount: string | undefined;
     let active = true;
     let generation = 0;
+    let history: History | undefined;
+    let historyConsent = {};
     const settings = host.settings.define({
         relationshipNotifierEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: reset },
         relationshipNotifierNotices: {
@@ -158,7 +178,13 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         } }),
         ...(supports("group") && { relationshipNotifierGroups: {
             type: "switch", title: "Alerter pour les groupes privés retirés", default: defaults.groups !== false, onChange: reset
-        } })
+        } }),
+        ...(openHistoryPage && {
+            relationshipNotifierHistoryEnabled: {
+                type: "switch", title: "Conserver un historique local des relations", default: false, onChange: revokeHistory
+            },
+            relationshipNotifierOpenHistory: { type: "button", title: historyTitle, onPress: openHistory }
+        })
     });
 
     function foreground() {
@@ -174,6 +200,88 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         if (kind === "group") return settings.relationshipNotifierGroups === true;
         return (type !== 3 && settings.relationshipNotifierFriends === true)
             || (type !== 1 && settings.relationshipNotifierFriendRequestCancels === true);
+    }
+
+    function eraseHistory() {
+        const previous = history;
+        history = undefined;
+        if (!previous) return;
+        previous.entries.length = 0;
+        try { previous.view?.page.revoke(); } catch { }
+        previous.view = undefined;
+    }
+
+    function revokeHistory() {
+        historyConsent = {};
+        eraseHistory();
+    }
+
+    function historyAccount() {
+        return settings.relationshipNotifierHistoryEnabled === true ? foreground() : undefined;
+    }
+
+    function currentHistory(expected: History) {
+        return history === expected && historyAccount() === expected.account && now() < expected.expiresAt;
+    }
+
+    function historyFor(account: string) {
+        if (!openHistoryPage || !sleep || historyAccount() !== account) return;
+        if (history && currentHistory(history)) return history;
+        eraseHistory();
+        const start = now();
+        if (!Number.isFinite(start)) return;
+        const session: History = history = { account, expiresAt: start + historyLifetime, entries: [] };
+        const expire = () => { if (history === session) eraseHistory(); };
+        void Promise.resolve().then(() => sleep(historyLifetime)).then(expire, expire);
+        return session;
+    }
+
+    function showHistory(expected: History, position: number) {
+        if (!openHistoryPage || !currentHistory(expected)) {
+            if (history === expected) eraseHistory();
+            return;
+        }
+        const previous = expected.view;
+        const start = position * historyPageSize;
+        const sections: Section[] = [];
+        for (const entry of expected.entries.slice(start, start + historyPageSize)) {
+            sections.push({ type: "text", title: new Date(entry.at).toISOString().slice(0, 16).replace("T", " ") + " UTC", text: entry.body });
+        }
+        if (sections.length === 0) sections.push({ type: "text", text: "Aucun retrait confirmé pendant cette période." });
+        const buttons: Action[] = [];
+        let next: HistoryPage | undefined;
+        const step = (label: string, page: number) => ({
+            label, onPress() { if (expected.view?.page === next) showHistory(expected, page); }
+        });
+        if (position > 0) buttons.push(step("Précédente", position - 1));
+        if (start + historyPageSize < expected.entries.length) buttons.push(step("Suivante", position + 1));
+        if (buttons.length) sections.push({ type: "buttons", buttons });
+        try {
+            next = openHistoryPage({
+                title: historyTitle, sections,
+                onClose() { if (next && expected.view?.page === next) expected.view = undefined; }
+            });
+            if (!currentHistory(expected)) { next.revoke(); return; }
+            expected.view = { page: next, position };
+            previous?.page.revoke();
+        } catch { }
+    }
+
+    function openHistory() {
+        const account = historyAccount();
+        const expected = account && historyFor(account);
+        if (expected) showHistory(expected, 0);
+        else ui.toast?.("Active l’historique local des relations dans les réglages Midnightcord.");
+    }
+
+    function rememberRemoval(account: string, entry: Entry) {
+        const expected = historyFor(account);
+        const at = now();
+        if (!expected || !currentHistory(expected) || !Number.isFinite(at)) return;
+        const body = removalText("relationship", { type: entry.type, name: safeProfileName(entry.name) ?? "" });
+        expected.entries.unshift({ at, body });
+        if (expected.entries.length > maxHistoryEntries) expected.entries.pop();
+        if (expected.view) showHistory(expected, expected.view.position);
     }
 
     function dismiss(key: string) {
@@ -200,6 +308,7 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
 
     function reset() {
         invalidate();
+        if (history && historyAccount() !== history.account) revokeHistory();
         const version = generation;
         // The desktop suite registers settings first, then attaches the persisted values.
         void Promise.resolve().then(() => {
@@ -229,6 +338,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         if (removed && (!previous || !categoryEnabled(kind, previous.type)
             || (kind === "relationship" && event.type != null && event.type !== previous.type))) return;
         if (removed && pending.get(key)?.removed) return;
+        const historyApproval = removed && kind === "relationship" && historyAccount() === account ? historyConsent : undefined;
+        if (historyApproval && history && !currentHistory(history)) eraseHistory();
+        const previousHistory = history;
         const token = { removed };
         pending.set(key, token);
         const current = () => foreground() === account && tracked.get(kind) === entries && pending.get(key) === token;
@@ -257,6 +369,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
             if (!previous || !current() || !categoryEnabled(kind, previous.type)
                 || rows.length !== 1 || rows[0]?.owner !== account || rows[0].count !== 0) return;
             entries.delete(id);
+            if (historyApproval && historyApproval === historyConsent && (!previousHistory || currentHistory(previousHistory))) {
+                try { rememberRemoval(account, previous); } catch { }
+            }
             if (shown.has(key)) dismiss(key);
             if (shown.size >= maxNotices) {
                 const oldest = shown.keys().next().value;
@@ -285,9 +400,9 @@ export function registerRelationshipNotifier(host: Host, defaults: Defaults = {}
         if (host.sleep) void host.sleep(messageLogCacheRetryMs).then(refresh).catch(() => undefined);
         else refresh();
     } });
-    host.onAccountSwitch(account => { expectedAccount = account; reset(); });
-    const dispose = () => { active = false; invalidate(); };
+    host.onAccountSwitch(account => { expectedAccount = account; revokeHistory(); reset(); });
+    const dispose = () => { active = false; revokeHistory(); invalidate(); };
     host.onUnload(dispose);
     reset();
-    return { title, dispose };
+    return { title, dispose, ...(openHistoryPage && { buttons: [{ label: historyTitle, onPress: openHistory }] }) };
 }
