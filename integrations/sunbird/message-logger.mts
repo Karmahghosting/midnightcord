@@ -51,6 +51,7 @@ type Journal = {
     scope: MessageLogScope;
     excludedAuthors: ReadonlySet<string>;
     excludedChannels: readonly string[];
+    allowedAuthors?: ReadonlySet<string>;
     ignoreBots: boolean;
     ignoreWebhooks: boolean;
     cacheLimit: number;
@@ -87,6 +88,7 @@ type LoggerPreferences = Partial<Record<
     "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreWebhooks" | "ignoreSelf" | "ignoreSelfEdits"
     | "showEditDiffs" | "separatedDiffs" | "sortNewest" | "inlineEdits", boolean
 >> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; cacheLimit?: number; };
+type CaptureListKey = MessageLoggerExclusionKey | "whitelistedIds";
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreWebhooks" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
     | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
@@ -95,7 +97,7 @@ type Select = { type: "select"; title: string; default: string; options: { label
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting =
     | "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions"
-    | "messageLoggerImportHistory";
+    | "messageLoggerEditInclusions" | "messageLoggerImportHistory";
 type ArchiveAction = "save" | "open" | "erase";
 type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
@@ -153,6 +155,8 @@ const maxPending = 64;
 const maxBatch = 100;
 const maxLiveExportBytes = 1_048_576;
 const exclusionsTitle = "Exclusions du journal";
+const inclusionsTitle = "Liste d’autorisation du journal";
+const inclusionFields = [{ key: "whitelistedIds", label: "Identifiants autorisés" }] as const;
 const exclusionMenuTargets = [
     { target: "user", identity: "userId", key: "ignoreUsers", label: "cet auteur" },
     { target: "channel", identity: "channelId", key: "ignoreChannels", label: "ce salon" },
@@ -163,6 +167,7 @@ const importAction = "Ouvrir un fichier d’historique";
 const importedTitle = "Copie issue d’un fichier local";
 const importedLifetime = 2 * 60_000;
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
+const inclusionsPrefix = "midnightcord.message-journal-inclusions.v1:";
 const defaultView: HistoryView = { filter: { kind: "all" } };
 const discordWebhookEndpoint = /\bdiscord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\//iu;
 
@@ -269,6 +274,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         ...(canStoreExclusions && ui.supportsRevocablePageInput === true && {
             messageLoggerEditExclusions: { type: "button" as const, title: exclusionsTitle, onPress: openExclusions }
         }),
+        ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true && {
+            messageLoggerEditInclusions: { type: "button" as const, title: inclusionsTitle, onPress: openInclusions }
+        }),
         messageLoggerOpen: { type: "button", title: "Ouvrir le journal des messages", onPress: openJournal },
         messageLoggerClear: {
             type: "button", title: "Arrêter et effacer le journal des messages", onPress() {
@@ -318,22 +326,25 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
-    function exclusionStorageKey(accountId: string, key: MessageLoggerExclusionKey) {
-        return exclusionsPrefix + accountId + ":" + key;
+    function captureListStorageKey(accountId: string, key: CaptureListKey) {
+        return key === "whitelistedIds" ? inclusionsPrefix + accountId : exclusionsPrefix + accountId + ":" + key;
     }
 
-    function readExclusions(accountId: string, key: MessageLoggerExclusionKey) {
+    function readCaptureList(accountId: string, key: CaptureListKey) {
         try {
-            const stored = canStoreExclusions ? storage.get(exclusionStorageKey(accountId, key)) : undefined;
-            const configured = stored === undefined ? preferences[key] : stored;
+            const stored = canStoreExclusions ? storage.get(captureListStorageKey(accountId, key)) : undefined;
+            const configured = stored === undefined && key !== "whitelistedIds" ? preferences[key] : stored;
             return parseMessageLoggerExclusions(configured === undefined ? "" : configured);
         } catch { }
     }
 
-    function saveExclusions(accountId: string, key: MessageLoggerExclusionKey, value: string) {
+    function saveCaptureList(accountId: string, key: CaptureListKey, value: string) {
         if (!canStoreExclusions) return false;
-        try { storage.set(exclusionStorageKey(accountId, key), value); }
-        catch { ui.toast?.("Impossible d’enregistrer la liste d’exclusions."); return false; }
+        try { storage.set(captureListStorageKey(accountId, key), value); }
+        catch {
+            ui.toast?.(key === "whitelistedIds" ? "Impossible d’enregistrer la liste d’autorisation." : "Impossible d’enregistrer la liste d’exclusions.");
+            return false;
+        }
         stop();
         return true;
     }
@@ -345,17 +356,25 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         try { previous?.revoke(); } catch { }
     }
 
-    function openExclusions() {
+    function openExclusions() { openCaptureLists(false); }
+
+    function openInclusions() { openCaptureLists(true); }
+
+    function openCaptureLists(inclusions: boolean) {
         if (!canStoreExclusions) return;
         const id = exclusionsAccount();
-        if (!id) return ui.toast?.("Connecte un compte Discord pour régler les exclusions.");
+        if (!id) return ui.toast?.(inclusions ? "Connecte un compte Discord pour régler la liste d’autorisation."
+            : "Connecte un compte Discord pour régler les exclusions.");
         closeExclusions();
         const generation = exclusionView;
         const currentEditor = () => generation === exclusionView && id === exclusionsAccount();
-        const fields = messageLoggerExclusionFields.map(field => ({ ...field, list: readExclusions(id, field.key) }));
+        const fields = (inclusions ? inclusionFields : messageLoggerExclusionFields)
+            .map(field => ({ ...field, list: readCaptureList(id, field.key) }));
         const sections: HistoryPage["sections"] = [{
             type: "text",
-            text: `Sépare jusqu’à ${messageLoggerMaxExcludedIds} identifiants Discord par des virgules. Une liste vide retire ses exclusions.`
+            text: `Sépare jusqu’à ${messageLoggerMaxExcludedIds} identifiants Discord par des virgules. ` + (inclusions
+                ? "Une liste renseignée limite le suivi aux auteurs, salons ou serveurs indiqués. Une liste vide rétablit le suivi habituel du salon confirmé."
+                : "Une liste vide retire ses exclusions.")
         }];
         if (fields.some(field => !field.list)) {
             sections.push({ type: "text", text: "Corrige les listes marquées comme invalides pour démarrer le journal." });
@@ -368,13 +387,18 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     if (!currentEditor()) return;
                     const next = parseMessageLoggerExclusions(input);
                     if (!next) return ui.toast?.("Saisis une liste d’identifiants Discord valides, séparés par des virgules.");
-                    if (next.value === readExclusions(id, key)?.value) return;
-                    if (saveExclusions(id, key, next.value) && currentEditor()) openExclusions();
+                    if (next.value === readCaptureList(id, key)?.value) return;
+                    if (saveCaptureList(id, key, next.value) && currentEditor()) openCaptureLists(inclusions);
                 }
             });
         }
         try {
-            const shown = open({ title: exclusionsTitle, sections });
+            const shown = open({ title: inclusions ? inclusionsTitle : exclusionsTitle, sections, onClose() {
+                if (currentEditor()) {
+                    exclusionView++;
+                    exclusionPage = undefined;
+                }
+            } });
             if (currentEditor()) exclusionPage = shown;
             else shown.revoke();
         } catch { }
@@ -979,14 +1003,18 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (consent) return;
         const cacheLimit = currentCacheLimit();
         if (cacheLimit === undefined) return ui.toast?.("Choisis un nombre de messages suivis disponible dans les paramètres du journal.");
-        const users = readExclusions(scope.accountId, "ignoreUsers");
-        const channels = readExclusions(scope.accountId, "ignoreChannels");
-        const guilds = readExclusions(scope.accountId, "ignoreGuilds");
+        const users = readCaptureList(scope.accountId, "ignoreUsers");
+        const channels = readCaptureList(scope.accountId, "ignoreChannels");
+        const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
         if (!users || !channels || !guilds) return ui.toast?.("Corrige les exclusions dans les paramètres du journal.");
+        const allowed = readCaptureList(scope.accountId, "whitelistedIds");
+        if (!allowed) return ui.toast?.("Corrige la liste d’autorisation dans les paramètres du journal.");
         if (channels.ids.has(scope.channelId) || guilds.ids.has(scope.guildId)) {
             return ui.toast?.("Ce salon ou ce serveur est exclu du journal.");
         }
         const excludedChannels = [...channels.ids];
+        const allowedAuthors = allowed.ids.size && !allowed.ids.has(scope.channelId) && !allowed.ids.has(scope.guildId)
+            ? allowed.ids : undefined;
         const ignoreBots = ignoresBots();
         const ignoreWebhooks = ignoresWebhooks();
         const detectGhostPings = settings.messageLoggerDetectGhostPings === true;
@@ -996,7 +1024,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             && cacheLimit === currentCacheLimit()
             && detectGhostPings === (settings.messageLoggerDetectGhostPings === true)
             && indexMedia === (settings.messageLoggerIndexMedia === true) && sameLogScope(scope, selected());
-        const allowed = async () => {
+        const scopeAllowed = async () => {
             const result = await verifyMessageLoggerCapture(cache, scope, excludedChannels);
             if (!stillSelected()) return false;
             if (result === "verified") return true;
@@ -1005,20 +1033,21 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             return false;
         };
         try {
-            if (!await allowed()) return;
+            if (!await scopeAllowed()) return;
             const choice = await confirm({
                 title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
                     + (!ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
                     + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
                     + (indexMedia ? "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche. " : "")
+                    + (allowedAuthors ? "Le suivi est limité aux auteurs de la liste d’autorisation. " : "")
                     + `Le suivi porte sur ${cacheLimit} messages au maximum. `
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
-            if (excludedChannels.length > 0 && (!await allowed() || !stillSelected())) return;
+            if (excludedChannels.length > 0 && (!await scopeAllowed() || !stillSelected())) return;
             const next: Journal = {
-                scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, ignoreWebhooks, cacheLimit, until: Date.now() + lifetime,
+                scope, excludedAuthors: users.ids, excludedChannels, allowedAuthors, ignoreBots, ignoreWebhooks, cacheLimit, until: Date.now() + lifetime,
                 detectGhostPings, indexMedia, metadataUpdates: new Map(), inlineDeleted: new Set(),
                 tracked: new Map(), events: [], disabledDiffs: new Set(), pending: [], processing: false, revision: 0
             };
@@ -1037,7 +1066,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function ignoresAuthor(expected: Journal, author: string) {
-        return expected.excludedAuthors.has(author) || (settings.messageLoggerIgnoreSelf && author === expected.scope.accountId);
+        return expected.excludedAuthors.has(author) || (expected.allowedAuthors !== undefined && !expected.allowedAuthors.has(author))
+            || (settings.messageLoggerIgnoreSelf && author === expected.scope.accountId);
     }
 
     async function consume(expected: Journal, event: JournalEvent, reading: JournalRead) {
@@ -1216,7 +1246,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const validVersion = kind === "create" ? edited === null
                 : typeof edited === "string" && edited.length <= 40 && Number.isFinite(Date.parse(edited));
             const accepted = matchingGuild && origin !== undefined
-                && !(origin.webhookId && expected.ignoreWebhooks) && !expected.excludedAuthors.has(origin.author) && expected.pending.length < maxPending
+                && !(origin.webhookId && expected.ignoreWebhooks) && !ignoresAuthor(expected, origin.author) && expected.pending.length < maxPending
                 && (bot === undefined || typeof bot === "boolean") && !(bot === true && expected.ignoreBots)
                 && (message.author?.system === undefined || message.author.system === false) && validVersion;
             if (kind === "edit" && (!expected.ignoreWebhooks || message.webhook_id != null)) {
@@ -1424,21 +1454,26 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         });
     }
 
-    function exclusionMenuAction({ target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean) {
+    function captureListMenuAction(
+        { target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean, inclusions = false
+    ) {
+        const listKey = inclusions ? "whitelistedIds" : key;
         function identify(context: MenuContext) {
             const scope = selected();
             if (!scope || context?.target !== target || context.currentUserId !== scope.accountId
                 || !isSnowflake(context.id) || context[identity] !== context.id) return;
             const id = context.id;
             if ((target === "channel" && id !== scope.channelId) || (target === "guild" && id !== scope.guildId)) return;
-            const list = readExclusions(scope.accountId, key);
+            const list = readCaptureList(scope.accountId, listKey);
             if (list && list.ids.has(id) === remove) return { scope, id, list, revision: exclusionMenuRevision };
         }
 
         let offered: ReturnType<typeof identify>;
         return ui.addMenuAction?.({
             target,
-            label: remove ? "Retirer " + label + " des exclusions du journal" : "Exclure " + label + " du journal",
+            label: inclusions
+                ? (remove ? "Retirer " + label + " des autorisations du journal" : "Ajouter " + label + " aux autorisations du journal")
+                : (remove ? "Retirer " + label + " des exclusions du journal" : "Exclure " + label + " du journal"),
             visible(context) {
                 offered = identify(context);
                 return offered !== undefined;
@@ -1454,17 +1489,21 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 if (remove) list.ids.delete(id);
                 else list.ids.add(id);
                 const next = parseMessageLoggerExclusions([...list.ids].join(", "));
-                if (!next) return ui.toast?.(`Cette liste est limitée à ${messageLoggerMaxExcludedIds} exclusions.`);
-                if (!saveExclusions(scope.accountId, key, next.value)) return;
+                if (!next) return ui.toast?.(`Cette liste est limitée à ${messageLoggerMaxExcludedIds} ` + (inclusions ? "autorisations." : "exclusions."));
+                if (!saveCaptureList(scope.accountId, listKey, next.value)) return;
                 closeExclusions();
-                ui.toast?.(remove ? "Exclusion retirée." : "Exclusion enregistrée.");
+                ui.toast?.(inclusions ? (remove ? "Autorisation retirée." : "Autorisation enregistrée.")
+                    : (remove ? "Exclusion retirée." : "Exclusion enregistrée."));
             }
         });
     }
 
     const menuActions = [
         ...(canStoreExclusions && typeof ui.addMenuAction === "function"
-            ? exclusionMenuTargets.flatMap(target => [exclusionMenuAction(target, false), exclusionMenuAction(target, true)]) : []),
+            ? exclusionMenuTargets.flatMap(target => [
+                captureListMenuAction(target, false), captureListMenuAction(target, true),
+                captureListMenuAction(target, false, true), captureListMenuAction(target, true, true)
+            ]) : []),
         channelHistoryAction(false),
         ...(archive ? [channelHistoryAction(true)] : []),
         ui.addMenuAction?.({
@@ -1572,6 +1611,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         title, description: "Suit les modifications et suppressions observées dans le salon actif, après confirmation.",
         buttons: [
             { label: "Ouvrir le journal", onPress: openJournal },
+            ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
+                ? [{ label: inclusionsTitle, onPress: openInclusions }] : []),
             ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : [])
         ]
     };

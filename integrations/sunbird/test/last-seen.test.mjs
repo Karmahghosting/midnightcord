@@ -26,7 +26,9 @@ function fixture(t, preferences) {
         CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB);`);
     const put = (table, key, value) => db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(key, JSON.stringify(value));
     const store = new Map(), queries = [], toasts = [], controls = {}, hooks = new Map();
-    const gateway = Object.fromEntries(["messageCreate", "typingStart", "messageReactionAdd", "presenceUpdate"].map(key => [key, key]));
+    const gateway = Object.fromEntries([
+        "messageCreate", "typingStart", "messageReactionAdd", "presenceUpdate", "ready", "voiceStateUpdate", "voiceStateUpdateBatch"
+    ].map(key => [key, key]));
     let schema, profile, changedAccount, unload, beforeQuery, onWait, removed = 0;
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let clock = new Date(2026, 11, 12, 12, 34, 56).getTime();
@@ -275,4 +277,74 @@ test("LastSeen applies the latest queued presence when rapid updates arrive duri
     await tick();
     assert.equal(f.queries.length, 2);
     assert.equal(f.seen(), "Today at 12:34:57 (presence observed in the open server)");
+});
+
+test("LastSeen observes a verified call participant and their departure without persisting session details", async t => {
+    const f = fixture(t, { enabled: true, language: "fr" });
+    const participant = { user_id: author, guild_id: guild, channel_id: channel, session_id: "fixture-participant" };
+    const own = { user_id: account, guild_id: guild, channel_id: channel, session_id: "fixture-voice" };
+    f.channel({ type: 2 });
+    f.member();
+    f.event("voiceStateUpdate", participant);
+    f.event("ready", { user: { id: account }, session_id: "fixture-ready" });
+    f.event("voiceStateUpdate", participant);
+    assert.deepEqual(f.queries, []);
+    f.event("voiceStateUpdate", own);
+    f.event("voiceStateUpdate", { ...participant, guild_id: second });
+    f.event("voiceStateUpdate", { ...participant, channel_id: null });
+    assert.deepEqual(f.queries, []);
+    f.event("voiceStateUpdate", participant);
+    await tick();
+    assert.deepEqual(f.store.get(storageKey), [{ user: author, at: f.clock, kind: "voice" }]);
+    assert.equal(f.seen(), "Aujourd’hui à 12:34:56 (activité dans le salon vocal rejoint)");
+    f.advance(1000);
+    f.event("voiceStateUpdate", { ...participant, channel_id: null, session_id: "another-participant-session" });
+    await tick();
+    assert.equal(f.seen(), "Aujourd’hui à 12:34:56 (activité dans le salon vocal rejoint)");
+    f.event("voiceStateUpdate", { ...participant, channel_id: null });
+    await tick();
+    assert.deepEqual(f.store.get(storageKey), [{ user: author, at: f.clock, kind: "voice" }]);
+    assert.equal(f.seen(), "Aujourd’hui à 12:34:57 (activité dans le salon vocal rejoint)");
+});
+
+test("LastSeen drops a voice observation if the foreground room or call session changes before verification", async t => {
+    const f = fixture(t, { enabled: true });
+    const participant = { user_id: author, guild_id: guild, channel_id: channel, session_id: "fixture-participant" };
+    const own = { user_id: account, guild_id: guild, channel_id: channel, session_id: "fixture-voice" };
+    f.channel({ type: 2 });
+    f.member();
+    f.event("ready", { user: { id: account }, session_id: "fixture-ready" });
+    f.event("voiceStateUpdate", own);
+    const query = Promise.withResolvers();
+    f.afterQuery(() => query.promise);
+    f.event("voiceStateUpdate", participant);
+    f.event("voiceStateUpdate", { ...own, session_id: "new-voice" });
+    query.resolve();
+    await tick();
+    assert.equal(f.store.size, 0);
+    f.afterQuery();
+    f.select({ currentUserId: account, channelId: second, guildId: guild });
+    f.event("voiceStateUpdate", participant);
+    assert.equal(f.queries.length, 1);
+    f.select({ currentUserId: account, channelId: channel, guildId: guild });
+    f.channel({ type: 2, hidden: true });
+    f.event("voiceStateUpdate", participant);
+    await tick();
+    assert.equal(f.store.size, 0);
+});
+
+test("LastSeen checks the entire batch for the active call before recording another participant", async t => {
+    const f = fixture(t, { enabled: true });
+    const participant = { user_id: author, guild_id: guild, channel_id: channel, session_id: "fixture-participant" };
+    const own = { user_id: account, guild_id: guild, channel_id: channel, session_id: "fixture-voice" };
+    f.channel({ type: 2 });
+    f.member();
+    f.event("ready", { user: { id: account }, session_id: "fixture-ready" });
+    f.event("voiceStateUpdateBatch", { voice_states: [participant, own, { ...own, channel_id: second }] });
+    assert.deepEqual(f.queries, []);
+    f.event("voiceStateUpdateBatch", { voice_states: [{ ...participant, member: { user: { id: second } } }, own] });
+    assert.deepEqual(f.queries, []);
+    f.event("voiceStateUpdateBatch", { voice_states: [participant, own] });
+    await tick();
+    assert.equal(f.seen(), "Today at 12:34:56 (activity in a joined voice channel)");
 });

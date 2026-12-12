@@ -9,6 +9,7 @@ import {
     sameLogScope, verifiedLogChannel, type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { vcNarratorRoomSql } from "./vc-narrator.mts";
 
 type Language = "en" | "fr";
 type Place = { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
@@ -19,13 +20,18 @@ type MemberEvent = ChannelEvent & { user_id?: unknown; member?: { user?: User; }
 type Typing = MemberEvent & { timestamp?: unknown; };
 type Reaction = MemberEvent & { message_id?: unknown; };
 type Presence = { guild_id?: unknown; user?: User; status?: unknown; };
+type Ready = { user?: User; session_id?: unknown; };
+type Voice = { user_id?: unknown; guild_id?: unknown; channel_id?: unknown; session_id?: unknown; member?: { user?: User; }; };
+type VoiceBatch = Voice[] | { voice_states?: Voice[]; };
 type Status = "online" | "idle" | "dnd" | "offline";
-type Activity = { at: number; kind?: "typing" | "reaction" | "presence"; };
+type Activity = { at: number; kind?: "typing" | "reaction" | "presence" | "voice"; };
 type Profile = { userId?: string | null; currentUserId?: string | null; };
 type Entry = { user: string; } & Activity;
 type Book = { account: string; entries: Map<string, Activity>; };
 type PresenceChange = { user: string; status: Status; at: number; };
-type Pending = { presence?: PresenceChange; queued?: PresenceChange; };
+type Call = { scope: MessageLogScope; session: string; };
+type VoiceParticipation = { call: Call; session: string; inside: boolean; };
+type Pending = { presence?: PresenceChange; queued?: PresenceChange; voice?: VoiceParticipation; };
 type Preferences = { enabled?: boolean; language?: Language; };
 
 interface Host {
@@ -34,7 +40,10 @@ interface Host {
         lastSeenLanguage: { type: "select"; title: string; default: Language; options: { value: Language; label: string; }[]; };
         lastSeenClear: { type: "button"; title: string; onPress(): void; };
     }): { readonly lastSeenEnabled: boolean; readonly lastSeenLanguage: Language; }; };
-    gateway?: { messageCreate?: unknown; typingStart?: unknown; messageReactionAdd?: unknown; presenceUpdate?: unknown; };
+    gateway?: {
+        messageCreate?: unknown; typingStart?: unknown; messageReactionAdd?: unknown; presenceUpdate?: unknown;
+        ready?: unknown; voiceStateUpdate?: unknown; voiceStateUpdateBatch?: unknown;
+    };
     hook?<Payload>(signal: unknown, handler: { after(payload: Payload, ok: boolean): void; }): void;
     stores?: MessageLogStores;
     storage?: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void; delete(key: string): void; };
@@ -74,7 +83,7 @@ SELECT CASE WHEN source.k IS NULL THEN 'absent' ELSE 'verified' END AS result
 FROM scope LEFT JOIN source ON 1 = 1 LEFT JOIN eligible ON eligible.k = source.k
 WHERE source.k IS NULL OR eligible.k IS NOT NULL LIMIT 1`;
 
-const visibleMember = verifiedLogChannel + `, member AS (
+const verifiedSubject = `, member AS (
     SELECT ${logCacheDocument} AS doc FROM members WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
 ), subject AS (
     SELECT 1 FROM member WHERE ?6 <> ?1
@@ -84,11 +93,13 @@ const visibleMember = verifiedLogChannel + `, member AS (
         AND COALESCE(CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT), ?4) = ?4
         AND COALESCE(JSON_TYPE(doc, '$.user.bot'), 'false') = 'false'
 )`;
-const memberActivity = visibleMember + `
+const memberResult = `
 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM member) THEN 'absent'
             WHEN EXISTS (SELECT 1 FROM subject) THEN 'verified' END AS result
 FROM scope LIMIT 1`;
-const reactionActivity = visibleMember + `, reaction_target AS (
+const memberActivity = verifiedLogChannel + verifiedSubject + memberResult;
+const voiceActivity = `WITH scope AS (${vcNarratorRoomSql})` + verifiedSubject + memberResult;
+const reactionActivity = verifiedLogChannel + verifiedSubject + `, reaction_target AS (
     SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?7 AND EXISTS (SELECT 1 FROM scope)
 ), readable AS (
     SELECT 1 FROM reaction_target WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?8
@@ -109,7 +120,8 @@ const descriptionByKind = {
     message: { fr: "message dans un salon consulté", en: "message in an open channel" },
     typing: { fr: "saisie dans un salon consulté", en: "typing in an open channel" },
     reaction: { fr: "réaction dans un salon consulté", en: "reaction in an open channel" },
-    presence: { fr: "statut observé sur le serveur consulté", en: "presence observed in the open server" }
+    presence: { fr: "statut observé sur le serveur consulté", en: "presence observed in the open server" },
+    voice: { fr: "activité dans le salon vocal rejoint", en: "activity in a joined voice channel" }
 };
 const statusLabels = {
     online: { fr: "En ligne", en: "Online" },
@@ -121,6 +133,10 @@ function usable(at: unknown, now: number): at is number {
     return typeof at === "number" && Number.isSafeInteger(at) && at <= now && at > now - lifetimeMs;
 }
 
+function validSession(value: unknown): value is string {
+    return typeof value === "string" && /^[!-~]{1,128}(?![\s\S])/u.test(value);
+}
+
 function readEntries(value: unknown, account: string, now: number) {
     const entries = new Map<string, Activity>();
     if (!Array.isArray(value) || value.length > maxEntries) return entries;
@@ -128,7 +144,7 @@ function readEntries(value: unknown, account: string, now: number) {
         if (!isSnowflake(entry?.user) || entry.user === account || !usable(entry.at, now)
             || (entries.get(entry.user)?.at ?? 0) >= entry.at) continue;
         const { at, kind } = entry;
-        if (kind === undefined || kind === "typing" || kind === "reaction" || kind === "presence")
+        if (kind === undefined || kind === "typing" || kind === "reaction" || kind === "presence" || kind === "voice")
             entries.set(entry.user, { at, ...(kind && { kind }) });
     }
     return entries;
@@ -159,9 +175,12 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     const wait = host.sleep?.bind(host);
     const pending = new Map<string, Pending>();
     const observedPresence = new Map<string, PresenceChange & { scope: MessageLogScope; }>();
+    const voicePeers = new Map<string, string>();
     let active = true;
     let account: string | null | undefined;
     let book: Book | undefined;
+    let ready: { account: string; session: string; } | undefined;
+    let call: Call | undefined;
     const settings = host.settings.define({
         lastSeenEnabled: { type: "switch", title: "Dernière activité visible sur les profils", default: preferences.enabled === true, onChange: reset },
         lastSeenLanguage: {
@@ -189,7 +208,13 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     function reset() {
         pending.clear();
         observedPresence.clear();
+        voicePeers.clear();
         book = undefined;
+    }
+
+    function clearCall() {
+        call = undefined;
+        voicePeers.clear();
     }
 
     function clear() {
@@ -210,7 +235,8 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     }
 
     async function record(scope: MessageLogScope, user: string, activity: Activity, query: string, tail: string[], request: Pending) {
-        const current = () => pending.get(user) === request && sameLogScope(scope, currentScope());
+        const current = () => pending.get(user) === request && sameLogScope(scope, currentScope())
+            && (!request.voice || request.voice.call === call);
         const args = logScopeArgs(scope);
         if (!args) return;
         args.push(...tail);
@@ -225,6 +251,16 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
             if (!current() || rows.length !== 1 || rows[0].result !== "verified") return;
             const currentTime = now();
             if (!usable(activity.at, currentTime)) return;
+            if (request.voice) {
+                if (!request.voice.inside) voicePeers.delete(user);
+                else {
+                    if (!voicePeers.has(user) && voicePeers.size === maxEntries) {
+                        const oldest = voicePeers.keys().next().value;
+                        if (oldest !== undefined) voicePeers.delete(oldest);
+                    }
+                    voicePeers.set(user, request.voice.session);
+                }
+            }
             if (request.presence) {
                 observedPresence.delete(user);
                 observedPresence.set(user, { ...request.presence, scope });
@@ -234,7 +270,8 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
                 }
             }
             const observed = new Map(entries(scope.accountId, currentTime));
-            if ((observed.get(user)?.at ?? 0) >= activity.at) return;
+            const previousAt = observed.get(user)?.at ?? 0;
+            if (previousAt >= activity.at || (request.voice?.inside && activity.at - previousAt < writeIntervalMs)) return;
             observed.set(user, activity);
             const data = [...observed].filter(([, value]) => usable(value.at, currentTime))
                 .sort((left, right) => right[1].at - left[1].at).slice(0, maxEntries);
@@ -249,18 +286,19 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
         }
     }
 
-    function schedule(scope: MessageLogScope, user: string, activity: Activity, query: string, tail: string[], presence?: PresenceChange) {
+    function schedule(scope: MessageLogScope, user: string, activity: Activity, query: string, tail: string[], request: Pending = {}) {
         const waiting = pending.get(user);
         if (waiting) {
-            if (presence) waiting.queued = presence;
+            if (request.presence) waiting.queued = request.presence;
             return;
         }
         if (pending.size >= maxPending) return;
         try {
             const old = entries(scope.accountId, activity.at).get(user);
-            if (!presence && old && activity.at - old.at < writeIntervalMs) return;
+            const ordinaryUpdate = !request.presence && !request.voice;
+            const knownVoicePeer = request.voice?.inside === true && voicePeers.get(user) === request.voice.session;
+            if ((ordinaryUpdate || knownVoicePeer) && old && activity.at - old.at < writeIntervalMs) return;
         } catch { return; }
-        const request: Pending = { presence };
         pending.set(user, request);
         void record(scope, user, activity, query, tail, request);
     }
@@ -269,7 +307,7 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
         const previous = observedPresence.get(change.user);
         if (previous?.status === change.status && sameLogScope(previous.scope, scope) && change.at - previous.at < writeIntervalMs) return;
         schedule(scope, change.user, { at: change.at, kind: "presence" }, memberActivity,
-            [logCacheKey(scope.guildId, change.user), change.user], change);
+            [logCacheKey(scope.guildId, change.user), change.user], { presence: change });
     }
 
     function eventScope(event: ChannelEvent | undefined, user: unknown) {
@@ -339,8 +377,57 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
             && (status === "online" || status === "idle" || status === "dnd" || status === "offline"))
             queuePresence(scope, { user, status, at: now() });
     });
-    host.onAccountSwitch(next => { account = next; reset(); });
-    host.onUnload(() => { active = false; reset(); removeSection(); });
+
+    function observeVoice(states: Voice[]) {
+        const selected = place();
+        if (!selected || ready?.account !== selected.currentUserId) return;
+        const self = states.filter(state => state?.user_id === selected.currentUserId);
+        const currentVoice = self[0];
+        if (currentVoice) {
+            const { guild_id: guildId, channel_id: channelId, session_id: session } = currentVoice;
+            if (self.length !== 1 || !isSnowflake(guildId) || !isSnowflake(channelId) || !validSession(session)) clearCall();
+            else {
+                const scope = { accountId: selected.currentUserId, guildId, channelId };
+                if (call?.session !== session || !sameLogScope(scope, call.scope)) {
+                    clearCall();
+                    call = { scope, session };
+                }
+            }
+        }
+        const expected = call;
+        if (!expected || !sameLogScope(expected.scope, currentScope())) return;
+        const received = new Map<string, Voice | null>();
+        for (const state of states) {
+            const id = state?.user_id;
+            if (isSnowflake(id) && id !== expected.scope.accountId) received.set(id, received.has(id) ? null : state);
+        }
+        for (const [user, state] of received) {
+            if (!state || state.guild_id !== expected.scope.guildId || !validSession(state.session_id)
+                || (state.channel_id !== null && !isSnowflake(state.channel_id))) continue;
+            const identity = state.member?.user;
+            if (identity != null && (identity.id !== user || identity.bot === true)) continue;
+            const inside = state.channel_id === expected.scope.channelId;
+            if (!inside && voicePeers.get(user) !== state.session_id) continue;
+            schedule(expected.scope, user, { at: now(), kind: "voice" }, voiceActivity, [logCacheKey(expected.scope.guildId, user), user],
+                { voice: { call: expected, session: state.session_id, inside } });
+        }
+    }
+
+    if (gateway.ready != null && gateway.voiceStateUpdate != null) {
+        hookIfAvailable<Ready>(gateway.ready, event => {
+            const selected = place();
+            if (!selected || event?.user?.id !== selected.currentUserId || !validSession(event.session_id)) return;
+            if (ready?.account !== selected.currentUserId || ready.session !== event.session_id) clearCall();
+            ready = { account: selected.currentUserId, session: event.session_id };
+        });
+        hookIfAvailable<Voice>(gateway.voiceStateUpdate, event => observeVoice([event]));
+        hookIfAvailable<VoiceBatch>(gateway.voiceStateUpdateBatch, event => {
+            const states = Array.isArray(event) ? event : event?.voice_states;
+            if (Array.isArray(states) && states.length <= maxEntries) observeVoice(states);
+        });
+    }
+    host.onAccountSwitch(next => { account = next; ready = undefined; clearCall(); reset(); });
+    host.onUnload(() => { active = false; ready = undefined; clearCall(); reset(); removeSection(); });
 
     return {
         title: "Dernière activité visible",

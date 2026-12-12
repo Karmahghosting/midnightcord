@@ -16,6 +16,7 @@ const id = "523456789012345678";
 const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
 const exclusionKey = (name, id = account) => "midnightcord.message-journal-exclusions.v1:" + id + ":" + name;
+const inclusionKey = (id = account) => "midnightcord.message-journal-inclusions.v1:" + id;
 const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer ce message de la copie");
 const archiveEraseDisplayedButton = page => page.sections.flatMap(section => section.buttons ?? [])
@@ -141,6 +142,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         importInSettings() { schema.messageLoggerImportHistory?.onPress(); return !!schema.messageLoggerImportHistory; },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
+        editInclusionsInSettings() { schema.messageLoggerEditInclusions?.onPress(); return !!schema.messageLoggerEditInclusions; },
         archiveInSettings(action) {
             const setting = schema[`messageLogger${action}Snapshot`];
             setting?.onPress();
@@ -1176,6 +1178,114 @@ test("edits canonical per-account capture exclusions in the native Settings page
     assert.equal(field(reopened, "Auteurs").initial, author + ", " + other);
     field(reopened, "Auteurs").onSubmit("");
     assert.deepEqual([...records.values()], ["", account]);
+});
+
+test("edits the account-local inclusion list from settings, Backpack and guarded native menus", async t => {
+    const records = new Map(), otherAccount = "623456789012345678";
+    const f = fixture({ enabled: true }, records);
+    t.after(f.unload);
+    const input = page => page.sections.find(section => section.type === "input");
+    const openFromBackpack = f.module.buttons.find(button => button.label === "Liste d’autorisation du journal");
+    assert.ok(openFromBackpack);
+    openFromBackpack.onPress();
+    const first = f.pages.at(-1);
+    assert.match(first.sections[0].text, /limite le suivi/);
+    input(first).onSubmit(` ${author}, ${channel},  ${author} `);
+    assert.ok(first.revoked);
+    assert.deepEqual([...records], [[inclusionKey(), channel + ", " + author]]);
+    const fresh = f.pages.at(-1);
+    fresh.onClose();
+    input(fresh).onSubmit("");
+    assert.equal(records.get(inclusionKey()), channel + ", " + author);
+    f.switchTo(otherAccount);
+    assert.equal(f.editInclusionsInSettings(), true);
+    assert.equal(input(f.pages.at(-1)).initial, "");
+    const context = { target: "guild", id: guild, guildId: guild, currentUserId: otherAccount };
+    const add = f.menuActions.get("Ajouter ce serveur aux autorisations du journal");
+    const remove = f.menuActions.get("Retirer ce serveur des autorisations du journal");
+    assert.equal(add.visible({ ...context, currentUserId: account }), false);
+    assert.equal(add.visible(context), true);
+    add.onPress(context);
+    assert.equal(records.get(inclusionKey(otherAccount)), guild);
+    assert.equal(records.get(inclusionKey()), channel + ", " + author);
+    assert.equal(remove.visible(context), true);
+    remove.onPress(context);
+    assert.equal(records.get(inclusionKey(otherAccount)), "");
+});
+
+test("limits the active journal to whitelisted authors before reading the cache or showing watch actions", async t => {
+    const otherAuthor = "623456789012345678", otherId = "723456789012345678";
+    const records = new Map([[inclusionKey(), author]]);
+    const f = fixture({}, records);
+    t.after(f.unload);
+    await f.start();
+    assert.match(f.prompt.sheet.text, /limité aux auteurs/);
+    f.makeRecord("Texte sans autorisation", null, otherId, otherAuthor);
+    f.emit("create", { id: otherId, author: { id: otherAuthor } });
+    await f.tick();
+    assert.deepEqual(f.reads, []);
+    const watch = f.actions.get("Suivre ce message dans le journal");
+    const context = f.messageContext(otherId);
+    context.message.author.id = otherAuthor;
+    assert.equal(watch.visible(context), false);
+
+    f.makeRecord("Texte autorisé");
+    f.emit("create");
+    await f.tick();
+    assert.deepEqual(f.reads.map(row => row.messageId), [id]);
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1)), /Texte autorisé/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1)), /Texte sans autorisation/);
+});
+
+test("accepts allowed channel and guild IDs without overriding exclusions, bot policy or foreground checks", async t => {
+    const otherAuthor = "623456789012345678", otherId = "723456789012345678", botId = "823456789012345678";
+    for (const wideId of [channel, guild]) {
+        const f = fixture({ ignoreUsers: author }, new Map([[inclusionKey(), wideId]]));
+        t.after(f.unload);
+        await f.start();
+        f.emit("create");
+        f.emit("create", { id: botId, author: { id: otherAuthor, bot: true } });
+        f.emit("create", { id: otherId, author: { id: otherAuthor }, channel_id: otherAuthor });
+        await f.tick();
+        assert.deepEqual(f.reads, []);
+        f.makeRecord("Texte dans le salon confirmé", null, otherId, otherAuthor);
+        f.emit("create", { id: otherId, author: { id: otherAuthor } });
+        await f.tick();
+        assert.deepEqual(f.reads.map(row => row.messageId), [otherId]);
+    }
+});
+
+test("rejects malformed authorizations and discards an in-flight read when the list is changed", async t => {
+    const records = new Map([[inclusionKey(), false]]), other = "923456789012345678";
+    const f = fixture({ enabled: true }, records);
+    t.after(f.unload);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    assert.match(f.notices.at(-1), /liste d’autorisation/);
+    f.editInclusionsInSettings();
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit(author);
+    await f.start();
+    const live = f.pages.at(-1);
+    const barrier = Promise.withResolvers();
+    f.barrier(barrier.promise);
+    f.makeRecord("Capture devenue obsolète");
+    f.emit("create");
+    await f.tick();
+    f.editInclusionsInSettings();
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit(other);
+    assert.ok(live.revoked);
+    barrier.resolve();
+    await f.tick();
+    await f.start();
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    assert.match(JSON.stringify(f.pages.at(-1)), /Aucune modification ni suppression/);
 });
 
 test("native user, channel and guild menus update only their scoped exclusion list and stop current capture", async t => {

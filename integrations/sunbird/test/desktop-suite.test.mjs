@@ -231,6 +231,26 @@ test("the built desktop bundle restores FastPing and inserts a mention through t
     assert.deepEqual(changes, [{ accountId: account, channelId: "223456789012345678", text: "<@523456789012345678>" }]);
 });
 
+test("the built desktop bundle restores the incoming translation settings without starting a session", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativePageInput: true,
+        fetchLoopback() { assert.fail("Translated messages require an explicitly paired provider and channel consent"); }
+    });
+    assert.equal(f.descriptor.translateReceivedEnabled.default, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
+            plugins: { Translate: { autoTranslateReceived: true, receivedOutput: "ja" } }
+        })) } }, reply() {}
+    });
+    assert.equal(f.values.translateReceivedEnabled, true);
+    assert.equal(f.values.translateReceivedLanguage, "ja");
+    f.descriptor.translateReceivedSession.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Restauration Cloud"]);
+    assert.deepEqual(f.queryCalls, []);
+});
+
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
     const opens = [];
     const f = await startFixture("desktop-suite-entry.mjs", {

@@ -72,6 +72,7 @@ import { registerSongLink } from "./song-link.mts";
 import { registerStreaks } from "./streaks.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
+import { registerTranslateReceived } from "./translate-received.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
@@ -171,6 +172,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
+        [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
+            preferences.Translate), "translateReceivedEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],

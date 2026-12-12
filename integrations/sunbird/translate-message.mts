@@ -64,7 +64,7 @@ function blockedText(text: string) {
     return linkLike.test(text) || projectSecret.test(text) || credentialAssignment.test(text);
 }
 
-function visibleText(content: unknown) {
+export function visibleTranslationText(content: unknown) {
     // Refuse ambiguous source markup instead of projecting content that may be hidden.
     if (typeof content !== "string" || content.length > aiMaxPrompt || content.includes("||")
         || /[\x60<>]|\]\s*\(/u.test(content) || blockedText(content)) return;
@@ -109,7 +109,7 @@ export function registerTranslateMessage(host: Host, getCompanion: GetCompanion,
                 || !hasVisibleMessageFlags(message.flags) || ((message.flags ?? 0) & ((1 << 7) | (1 << 14)))
                 || (message.type !== undefined && message.type !== 0 && message.type !== 19)
                 || message.deleted || message.redacted) return;
-            const text = visibleText(message.content);
+            const text = visibleTranslationText(message.content);
             if (text) return { account, channel, guild, id: messageId, text };
         } catch { }
     }

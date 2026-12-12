@@ -168,6 +168,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     ShowTimeoutDuration: { displayStyle: ["ssalggnikool", "tooltip"] },
     Abbreviation: { matchMode: ["word", "exact"] },
     AutoCorrect: { language: ["en", "fr", "es", "de", "it", "pt"], aggressiveness: ["low", "medium", "high"] },
+    Translate: { receivedOutput: ["fr", "en", "es", "de", "it", "pt", "nl", "pl", "ja", "ko", "zh-CN", "zh"] },
     LastSeen: { language: ["en", "fr"] },
     Quoter: { quoteFont: ["M PLUS Rounded 1c", "Open Sans", "Momo Signature", "Lora", "Merriweather"] },
     GoogleThat: { defaultEngine: [
@@ -269,6 +270,8 @@ export const portableSettingFields = [
     { plugin: "Abbreviation", option: "matchMode", key: "abbreviationMatchMode", choices: portableChoices.Abbreviation.matchMode },
     { plugin: "AutoCorrect", option: "language", key: "autoCorrectLanguage", choices: portableChoices.AutoCorrect.language },
     { plugin: "AutoCorrect", option: "aggressiveness", key: "autoCorrectAggressiveness", choices: portableChoices.AutoCorrect.aggressiveness },
+    { plugin: "Translate", option: "autoTranslateReceived", key: "translateReceivedEnabled" },
+    { plugin: "Translate", option: "receivedOutput", key: "translateReceivedLanguage", choices: portableChoices.Translate.receivedOutput },
     { plugin: "LastSeen", option: "language", key: "lastSeenLanguage", choices: portableChoices.LastSeen.language },
     { plugin: "FastPing", option: "trailingSpace", key: "fastPingTrailingSpace" },
     { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },

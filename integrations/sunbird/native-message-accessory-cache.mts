@@ -3,7 +3,7 @@
 import { logCacheDocument, logCacheKey, messageLogCacheRetryMs, nonVisibleLogMessageFlags, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Projection = "header" | "reply" | "body" | "media";
+type Projection = "header" | "reply" | "body" | "media" | "translation";
 type Scope = { accountId: string; channelId: string; guildId: string | null; };
 type Place = { currentUserId?: unknown; channelId?: unknown; guildId?: unknown; };
 type Context = { messageId: string; channelId?: string | null; currentUserId?: string | null; guildId?: string | null; message?: unknown; };
@@ -119,6 +119,10 @@ const fields = {
     header: headerFields,
     reply: [...headerFields, "'referenced_message', JSON(" + parent + ")"],
     body: ["'content', " + boundedText("source.doc", "content", 32_000)],
+    translation: [
+        "'content', " + boundedText("source.doc", "content", 16_000),
+        "'author', JSON_OBJECT('id', " + boundedText("source.doc", "author.id", 20) + ")"
+    ],
     media: [
         "'content', " + boundedText("source.doc", "content", 8_000),
         "'attachments', CASE WHEN JSON_TYPE(source.doc, '$.attachments') = 'array' THEN JSON((" + mediaAttachments + ")) END",
