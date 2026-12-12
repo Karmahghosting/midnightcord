@@ -7,12 +7,14 @@ import { safeProfileName } from "./save-profile-fields.mts";
 type Place = { account: string; guild: string; channel: string | null; };
 type NativePlace = { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
 type GuildMenu = { target: string; id: string; currentUserId?: string | null; guildId?: string | null; };
-type Friend = { id: string; username?: string; displayName?: string; };
-type Feed = { friends: Friend[]; bounded: boolean; };
+type Contact = { id: string; username?: string; displayName?: string; };
+type Feed = { contacts: Contact[]; bounded: boolean; };
 type Section = { type: "text"; title?: string; text: string; }
     | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Page = { revoke(): void; };
-type Ticket = { place: Place; expiresAt: number; page?: Page; };
+type List = "friends" | "blocked" | "ignored";
+type Selection = { list: List; };
+type Ticket = { place: Place; expiresAt: number; selection?: Selection; page?: Page; };
 type Sort = "username" | "displayname" | "none";
 type Preferences = { enabled?: boolean; sorting?: Sort; };
 
@@ -40,9 +42,15 @@ interface Host {
 
 const title = "Amis dans ce serveur";
 const maxRelationships = 2_048;
-const maxFriends = 100;
+const maxContacts = 100;
 const pageSize = 8;
 const viewLifetime = 30_000;
+const lists = ["friends", "blocked", "ignored"] as const;
+const listLabels = {
+    friends: { button: "Amis", title, singular: "ami", plural: "amis" },
+    blocked: { button: "Utilisateurs bloqués", title: "Utilisateurs bloqués dans ce serveur", singular: "utilisateur bloqué", plural: "utilisateurs bloqués" },
+    ignored: { button: "Utilisateurs ignorés", title: "Utilisateurs ignorés dans ce serveur", singular: "utilisateur ignoré", plural: "utilisateurs ignorés" }
+};
 const options: { value: Sort; label: string; }[] = [
     { value: "displayname", label: "Nom d’affichage" },
     { value: "username", label: "Nom d’utilisateur" },
@@ -68,7 +76,7 @@ function nameField(doc: string, field: string) {
 }
 
 // An exact relationship and an exact server membership must both exist in the active account's cache.
-const friendsInGuildSql = `
+const contactsInGuildSql = `
 WITH owner AS (
     SELECT ${document("v", 65_536)} AS doc FROM meta WHERE k = 'me'
 ), guild AS (
@@ -92,67 +100,73 @@ WITH owner AS (
     FROM (SELECT * FROM candidates ORDER BY k LIMIT ${maxRelationships})
     WHERE LENGTH(k) BETWEEN 17 AND 20 AND k NOT GLOB '*[^0-9]*'
         AND (k = LTRIM(k, '0') OR LENGTH(k) = 20)
-), friends AS (
+), selected_relationships AS (
     SELECT id, doc FROM relationships_at_keys
     WHERE LENGTH(id) BETWEEN 17 AND 20 AND id <> ?1
         AND (LENGTH(id) < 20 OR id <= '18446744073709551615')
     GROUP BY id
-    HAVING COUNT(*) = 1 AND MIN(CASE WHEN JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
-        AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 1
+    HAVING COUNT(*) = 1
+        AND (SELECT COUNT(*) FROM relationships WHERE k IN (id, SUBSTR('00000000000000000000' || id, -20))) = 1
+        AND MIN(CASE WHEN JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
+        AND CASE ?5
+            WHEN 'friends' THEN JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 1
+            WHEN 'blocked' THEN JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 2
+            WHEN 'ignored' THEN JSON_TYPE(doc, '$.user_ignored') = 'true'
+        END
         AND (JSON_EXTRACT(doc, '$.user') IS NULL OR JSON_EXTRACT(doc, '$.user.id') = id)
         AND ${present("doc")} THEN 1 ELSE 0 END) = 1
 ), members_in_guild AS (
-    SELECT friends.id, friends.doc AS relationship, ${document("members.v", 16_384)} AS doc
-    FROM friends JOIN members ON members.k = ?3 || ':' || SUBSTR('00000000000000000000' || friends.id, -20)
+    SELECT selected_relationships.id, selected_relationships.doc AS relationship, ${document("members.v", 16_384)} AS doc
+    FROM selected_relationships JOIN members
+        ON members.k = ?3 || ':' || SUBSTR('00000000000000000000' || selected_relationships.id, -20)
 ), matched AS (
     SELECT id, relationship FROM members_in_guild
     WHERE CAST(JSON_EXTRACT(doc, '$.user_id') AS TEXT) = id
         AND (JSON_EXTRACT(doc, '$.user') IS NULL OR CAST(JSON_EXTRACT(doc, '$.user.id') AS TEXT) = id)
         AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?2)
         AND ${present("doc")}
-    ORDER BY id LIMIT ${maxFriends + 1}
+    ORDER BY id LIMIT ${maxContacts + 1}
 ), profiles AS (
     SELECT matched.id, matched.relationship, ${document("users.v", 16_384)} AS doc
     FROM matched LEFT JOIN users ON users.k = SUBSTR('00000000000000000000' || matched.id, -20)
 ), names AS (
     SELECT id,
-        CASE WHEN JSON_EXTRACT(doc, '$.id') = id AND ${present("doc")} THEN doc END AS user,
-        JSON_EXTRACT(relationship, '$.user') AS old_user
+        CASE WHEN JSON_EXTRACT(doc, '$.id') = id THEN CASE WHEN ${present("doc")} THEN doc END
+            ELSE JSON_EXTRACT(relationship, '$.user') END AS user
     FROM profiles
 )
 SELECT 0 AS kind, NULL AS id, NULL AS username, NULL AS displayName,
-    (SELECT COUNT(*) FROM candidates) > ${maxRelationships} OR (SELECT COUNT(*) FROM matched) > ${maxFriends} AS bounded FROM scope
+    (SELECT COUNT(*) FROM candidates) > ${maxRelationships} OR (SELECT COUNT(*) FROM matched) > ${maxContacts} AS bounded FROM scope
 UNION ALL SELECT 1, id,
-    COALESCE(${nameField("user", "username")}, ${nameField("old_user", "username")}),
-    COALESCE(${nameField("user", "global_name")}, ${nameField("old_user", "global_name")}), NULL
+    ${nameField("user", "username")}, ${nameField("user", "global_name")}, NULL
 FROM names ORDER BY kind, id;`;
 
 function sortMode(value: unknown): Sort {
     return value === "username" || value === "none" ? value : "displayname";
 }
 
-async function readFriendList(store: MessageLogStores, place: Place, sorting: Sort): Promise<Feed | undefined> {
+async function readContactList(store: MessageLogStores, place: Place, list: List, sorting: Sort): Promise<Feed | undefined> {
     const rows = await store.sql<{
         kind?: unknown; id?: unknown; username?: unknown; displayName?: unknown; bounded?: unknown;
-    }>(friendsInGuildSql, place.account, place.guild, place.guild.padStart(20, "0"), logCacheKey(place.guild, place.account));
+    }>(contactsInGuildSql, place.account, place.guild, place.guild.padStart(20, "0"), logCacheKey(place.guild, place.account), list);
     const witness = rows[0];
     if (witness?.kind !== 0 || witness.id !== null || (witness.bounded !== 0 && witness.bounded !== 1)
-        || rows.length > maxFriends + 2) return;
-    const friends: Friend[] = [];
+        || rows.length > maxContacts + 2) return;
+    const contacts: Contact[] = [];
     const seen = new Set<string>();
     for (const row of rows.slice(1)) {
         const { id } = row;
         if (row.kind !== 1 || !isSnowflake(id) || id === place.account || seen.has(id)) return;
         seen.add(id);
-        if (friends.length >= maxFriends) continue;
-        friends.push({ id, username: safeProfileName(row.username) ?? undefined, displayName: safeProfileName(row.displayName) ?? undefined });
+        if (contacts.length >= maxContacts) continue;
+        contacts.push({ id, username: safeProfileName(row.username) ?? undefined, displayName: safeProfileName(row.displayName) ?? undefined });
     }
-    function sortLabel(friend: Friend) {
-        return sorting === "username" ? friend.username ?? friend.displayName ?? friend.id
-            : friend.displayName ?? friend.username ?? friend.id;
+    function sortLabel(contact: Contact) {
+        return sorting === "username" ? contact.username ?? contact.displayName ?? contact.id
+            : contact.displayName ?? contact.username ?? contact.id;
     }
-    if (sorting !== "none") friends.sort((a, b) => sortLabel(a).localeCompare(sortLabel(b)) || a.id.localeCompare(b.id));
-    return { friends, bounded: witness.bounded === 1 };
+    if (sorting !== "none") contacts.sort((a, b) => sortLabel(a).localeCompare(sortLabel(b)) || a.id.localeCompare(b.id));
+    return { contacts, bounded: witness.bounded === 1 };
 }
 
 function samePlace(before: Place, after?: Place) {
@@ -207,41 +221,62 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
         }
     }
 
-    function show(ticket: Ticket, { friends, bounded }: Feed, pageIndex: number) {
+    function show(ticket: Ticket, selection: Selection, result: Feed | string, pageIndex = 0) {
+        if (ticket.selection !== selection) return;
         if (!current(ticket)) { if (viewing === ticket) invalidate(); return; }
         const previous = ticket.page;
+        const label = listLabels[selection.list];
         const start = pageIndex * pageSize;
-        const text = friends.length === 0 ? "Aucun ami confirmé dans le cache de ce serveur."
-            : friends.length === 1 ? "Un ami figure dans le cache de ce serveur."
-            : `${friends.length} amis figurent dans le cache de ce serveur.`;
+        const contacts = typeof result === "string" ? [] : result.contacts;
+        const countLabel = contacts.length === 0 ? `Aucun ${label.singular} confirmé dans le cache de ce serveur.`
+            : contacts.length === 1 ? `Un ${label.singular} figure dans le cache de ce serveur.`
+            : `${contacts.length} ${label.plural} figurent dans le cache de ce serveur.`;
+        const text = typeof result === "string" ? result : result.bounded ? countLabel + " La recherche a atteint sa limite locale." : countLabel;
+        let next: Page | undefined;
+        const buttons = lists.filter(list => list !== selection.list).map(list => ({
+            label: listLabels[list].button,
+            onPress() { if (ticket.page === next) void browse(ticket, list); }
+        }));
         const sections: Section[] = [
-            { type: "text", text: bounded ? text + " La recherche a atteint sa limite locale." : text },
-            ...friends.slice(start, start + pageSize).map(({ id, username, displayName }) => ({
+            { type: "buttons", buttons },
+            { type: "text", text },
+            ...contacts.slice(start, start + pageSize).map(({ id, username, displayName }) => ({
                 type: "text" as const, title: displayName ?? username ?? id, text: username && displayName && username !== displayName ? "@" + username + " · " + id : id
             }))
         ];
-        let next: Page | undefined;
-        const buttons = [];
+        const pagination = [];
         const navigate = (label: string, index: number) => ({
-            label, onPress() { if (ticket.page === next) show(ticket, { friends, bounded }, index); }
+            label, onPress() { if (ticket.page === next) show(ticket, selection, result, index); }
         });
-        if (pageIndex > 0) buttons.push(navigate("Précédente", pageIndex - 1));
-        if (start + pageSize < friends.length) buttons.push(navigate("Suivante", pageIndex + 1));
-        if (buttons.length) sections.push({ type: "buttons", buttons });
-        next = open({ title, sections, onClose() { if (next && viewing === ticket && ticket.page === next) invalidate(); } });
-        if (!current(ticket)) { next.revoke(); return; }
+        if (pageIndex > 0) pagination.push(navigate("Précédente", pageIndex - 1));
+        if (start + pageSize < contacts.length) pagination.push(navigate("Suivante", pageIndex + 1));
+        if (pagination.length) sections.push({ type: "buttons", buttons: pagination });
+        try {
+            next = open({ title: label.title, sections, onClose() { if (next && viewing === ticket && ticket.page === next) invalidate(); } });
+        } catch { invalidate(); return; }
+        if (!current(ticket) || ticket.selection !== selection) { next.revoke(); return; }
         ticket.page = next;
         previous?.revoke();
     }
 
-    async function browse(ticket: Ticket) {
+    async function browse(ticket: Ticket, list: List) {
+        if (!current(ticket)) { if (viewing === ticket) invalidate(); return; }
+        const selection = ticket.selection = { list };
+        if (ticket.page) show(ticket, selection, "Vérification du cache du compte actif…");
+        const isCurrent = () => current(ticket) && ticket.selection === selection;
+        if (!isCurrent()) return;
+        function failure(text: string) {
+            if (!isCurrent()) return;
+            if (ticket.page) show(ticket, selection, text);
+            else { invalidate(); ui.toast?.(text); }
+        }
         try {
-            const friends = await readFriendList(cache, ticket.place, sortMode(settings.serverInfoFriendsSorting));
-            if (!current(ticket)) return;
-            if (friends) show(ticket, friends, 0);
-            else { invalidate(); ui.toast?.("Impossible de vérifier le serveur dans le cache du compte actif."); }
+            const result = await readContactList(cache, ticket.place, list, sortMode(settings.serverInfoFriendsSorting));
+            if (!isCurrent()) return;
+            if (result) show(ticket, selection, result);
+            else failure("Impossible de vérifier le serveur dans le cache du compte actif.");
         } catch {
-            if (current(ticket)) { invalidate(); ui.toast?.("Impossible de lire la liste des amis de ce serveur."); }
+            failure("Impossible de lire cette liste dans le cache du serveur.");
         }
     }
 
@@ -260,10 +295,10 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
             if (!Number.isFinite(expiresAt)) return;
             const ticket = viewing = { place, expiresAt };
             void expire(ticket).catch(() => undefined);
-            void browse(ticket);
+            void browse(ticket, "friends");
         }
     });
     host.onAccountSwitch(account => { observedAccount = isSnowflake(account) ? account : null; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); try { remove(); } catch { } });
-    return { title, description: "Affiche depuis le menu du serveur ses amis confirmés dans le cache du compte actif.", refresh: invalidate };
+    return { title, description: "Affiche les amis et les utilisateurs bloqués ou ignorés qui figurent dans le cache du serveur actif.", refresh: invalidate };
 }

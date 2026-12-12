@@ -9,10 +9,14 @@ use sunbird::plugin::{
     json::{Kind, Value},
     storage,
     types::Place,
-    ui::{Component, Mounted, Node, ProfileTab, Text, TextStyle, add_profile_tab},
+    ui::{
+        Action, Choice, Component, Dialog, DialogSize, MenuAction, MenuTarget, Mounted, Node,
+        ProfileTab, Text, TextStyle, add_menu_action, add_profile_tab, open_dialog, toast,
+    },
 };
 use sunbird_sdk::Event;
 
+use crate::native_view::{MenuOffer, active_tick};
 use crate::stats::{Location, MAX_STORAGE_BYTES, MAX_TOTALS, Room, Totals, Tracker, Update, format_seconds, is_id};
 
 const READY: u32 = 1;
@@ -20,10 +24,18 @@ const VOICE: u32 = 2;
 const BATCH: u32 = 3;
 const PROFILE: u32 = 4;
 const TICK: u32 = 5;
+const USER_MENU: u32 = 6;
+const VIEW_TICK: u32 = 7;
 const FIRST_PROFILE_VIEW: u32 = 10;
 const SAVE_INTERVAL: u32 = 30_000;
 const MAX_BATCH: usize = 256;
 const INACTIVE: &str = "Aucune durée observée sur cet appareil.";
+
+#[derive(Clone, Copy)]
+enum Surface {
+    Profile,
+    UserMenu,
+}
 
 struct View {
     tag: u32,
@@ -39,6 +51,8 @@ struct State {
     can_save: bool,
     last_save: u64,
     tab: Option<ProfileTab>,
+    user_menu: Option<Action>,
+    menu_offer: Option<MenuOffer>,
     view: Option<View>,
     next_view: u32,
     subscriptions: Vec<Subscription>,
@@ -50,6 +64,8 @@ thread_local! {
         can_save: false,
         last_save: 0,
         tab: None,
+        user_menu: None,
+        menu_offer: None,
         view: None,
         next_view: FIRST_PROFILE_VIEW,
         subscriptions: Vec::new(),
@@ -110,6 +126,7 @@ impl State {
     fn select_account(&mut self, current: Option<u64>, now: u64) {
         if self.tracker.owner() == current { return; }
         self.close_view();
+        self.menu_offer = None;
         self.save();
         let totals = current.and_then(read_totals);
         self.can_save = totals.is_some();
@@ -117,16 +134,40 @@ impl State {
         self.tracker = Tracker::new(current, totals.unwrap_or_default());
     }
 
-    fn show(&mut self, owner: u64, user: u64) {
+    fn show(&mut self, owner: u64, user: u64, surface: Surface) {
         self.close_view();
-        if owner == user || !is_id(user) || current_account() != Some(owner) { return; }
-        let Some(tab) = self.tab.as_ref() else { return };
+        if owner == user || !is_id(user) || current_account() != Some(owner) {
+            return;
+        }
         let seconds = self.tracker.seconds(owner, user);
+        if matches!(surface, Surface::UserMenu) && seconds == 0 {
+            return;
+        }
         let tag = self.next_view;
-        self.next_view = tag.checked_add(1).unwrap_or(FIRST_PROFILE_VIEW);
-        let Ok(node) = Node::create(tag, &text(voice_duration(seconds))) else { return };
-        if let Ok(mount) = tab.show(user, &node) {
+        let Some(next_tag) = tag.checked_add(1) else { return };
+        self.next_view = next_tag;
+        let Ok(node) = Node::create(tag, &text(voice_duration(seconds))) else {
+            if matches!(surface, Surface::UserMenu) {
+                toast("Impossible d’afficher le temps vocal.");
+            }
+            return;
+        };
+        let mounted = match surface {
+            Surface::Profile => {
+                let Some(tab) = self.tab.as_ref() else { return };
+                tab.show(user, &node)
+            }
+            Surface::UserMenu => open_dialog(&Dialog {
+                title: "Temps vocal".to_owned(),
+                subtitle: Some("Cumuls observés sur cet appareil".to_owned()),
+                size: DialogSize::Small,
+            }, &node, None),
+        };
+        if let Ok(mount) = mounted {
             self.view = Some(View { tag, owner, user, seconds, node, _mount: mount });
+            host::defer(VIEW_TICK, u64::from(tag));
+        } else if matches!(surface, Surface::UserMenu) {
+            toast("Impossible d’afficher le temps vocal.");
         }
     }
 
@@ -212,11 +253,21 @@ struct MidnightcordVoiceStats;
 impl Plugin for MidnightcordVoiceStats {
     async fn init() -> Result<(), String> {
         let scope = Filter { channel: None, guild: None, author: None };
-        let tab = add_profile_tab(PROFILE, "Temps vocal", 0).map_err(|error| error.name().to_owned())?;
+        let tab = add_profile_tab(PROFILE, "Temps vocal", 0).ok();
+        let user_menu = add_menu_action(USER_MENU, MenuTarget::User, &MenuAction {
+            row: Choice { label: "Temps passé ensemble en vocal".to_owned(), icon: None, danger: false },
+            priority: 0,
+            conditional: true,
+            children: Vec::new(),
+        }).ok();
+        if tab.is_none() && user_menu.is_none() {
+            return Err("Ce client Sunbird ne fournit aucun accès au temps vocal.".into());
+        }
         let mut subscriptions = vec![subscribe(READY, Event::Ready.name(), scope)?, subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?];
         if let Ok(batch) = subscribe(BATCH, Event::VoiceStateUpdateBatch.name(), scope) { subscriptions.push(batch); }
         STATE.with_borrow_mut(|state| {
-            state.tab = Some(tab);
+            state.tab = tab;
+            state.user_menu = user_menu;
             state.subscriptions = subscriptions;
             state.select_account(current_account(), host::now());
         });
@@ -253,17 +304,57 @@ impl Plugin for MidnightcordVoiceStats {
         update(|state, owner, now| match (tag, event) {
             (PROFILE, UiEvent::Opened(user)) => {
                 state.tracker.advance(now);
-                state.show(owner, user);
+                state.show(owner, user, Surface::Profile);
             }
             (tag, UiEvent::Dismissed) if state.view.as_ref().is_some_and(|view| view.tag == tag) => state.close_view(),
             _ => {}
         });
     }
 
-    async fn deferred(tag: u32, _id: u64) {
+    fn menu_action_visible(tag: u32, target: MenuTarget, user: u64) -> bool {
+        if tag != USER_MENU || !matches!(target, MenuTarget::User) {
+            return false;
+        }
+        let account = current_account();
+        let now = host::now();
+        STATE.with_borrow_mut(|state| {
+            state.menu_offer = MenuOffer::for_user(&state.tracker, account, user, now);
+            state.menu_offer.is_some()
+        })
+    }
+
+    async fn menu_action(tag: u32, child: Option<u32>, target: MenuTarget, user: u64) {
+        if tag != USER_MENU || child.is_some() || !matches!(target, MenuTarget::User) {
+            return;
+        }
+        update(|state, owner, now| {
+            if !state.menu_offer.take().is_some_and(|offer| offer.accepts(owner, user)) {
+                return;
+            }
+            state.tracker.advance(now);
+            state.show(owner, user, Surface::UserMenu);
+        });
+    }
+
+    async fn deferred(tag: u32, id: u64) {
+        if tag == VIEW_TICK {
+            loop {
+                host::sleep(1_000).await;
+                let mut opened = false;
+                update(|state, owner, now| {
+                    opened = state.view.as_ref().is_some_and(|view| active_tick(id, view.tag, view.owner, owner));
+                    if opened {
+                        state.tracker.advance(now);
+                        state.refresh_view();
+                    }
+                });
+                if !opened {
+                    return;
+                }
+            }
+        }
         if tag != TICK { return; }
         loop {
-            let mut wait = SAVE_INTERVAL;
             update(|state, _, now| {
                 state.tracker.advance(now);
                 state.refresh_view();
@@ -271,9 +362,8 @@ impl Plugin for MidnightcordVoiceStats {
                     state.save();
                     state.last_save = now;
                 }
-                if state.view.is_some() { wait = 1_000; }
             });
-            host::sleep(wait).await;
+            host::sleep(SAVE_INTERVAL).await;
         }
     }
 }

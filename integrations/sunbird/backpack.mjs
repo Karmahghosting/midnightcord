@@ -6,6 +6,9 @@
 const backpackIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">
     <path fill="currentColor" d="M3.3 15.7a1 1 0 0 0 1.4 0L12 8.42l7.3 7.3a1 1 0 0 0 1.4-1.42l-8-8a1 1 0 0 0-1.4 0l-8 8a1 1 0 0 0 0 1.42Z"/>
 </svg>`;
+const backpackOpenIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">
+    <path fill="currentColor" d="M3.3 8.3a1 1 0 0 1 1.4 0L12 15.58l7.3-7.3a1 1 0 0 1 1.4 1.42l-8 8a1 1 0 0 1-1.4 0l-8-8a1 1 0 0 1 0-1.42Z"/>
+</svg>`;
 
 const filters = [
     { key: "all", label: "Tous" },
@@ -24,36 +27,68 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
     let page;
     let settingsPage = false;
     let pageGeneration = 0;
+    let composerOpen = false;
+    let packedCount = 0;
+    let removeComposer;
+    let unsubscribePackedCount;
+    const composerOnClose = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function";
 
-    function release(handle, fromSettings) {
+    function updateComposer() {
         try {
-            if (fromSettings && typeof handle?.revoke === "function") handle.revoke();
+            removeComposer?.update?.({
+                icon: composerOpen ? backpackOpenIcon : backpackIcon,
+                label: packedCount ? `Backpack (${packedCount})` : "Backpack"
+            });
+        } catch { }
+    }
+
+    function setComposerOpen(open) {
+        if (composerOpen === open) return;
+        composerOpen = open;
+        updateComposer();
+    }
+
+    function release(handle) {
+        try {
+            if (typeof handle?.revoke === "function") handle.revoke();
             else handle?.close?.();
         } catch { }
     }
 
-    function closePage() {
+    function closePage(resetComposer = true) {
         pageGeneration++;
         const previous = page;
-        const fromSettings = settingsPage;
         page = undefined;
         settingsPage = false;
-        release(previous, fromSettings);
+        release(previous);
+        if (resetComposer) setComposerOpen(false);
     }
 
     function open(context, view, fromSettings = false) {
         if (!active || (!fromSettings && stealth?.isHidden())) return;
-        closePage();
+        closePage(fromSettings || !composerOnClose);
         const generation = pageGeneration;
         const current = () => active && pageGeneration === generation && (fromSettings || !stealth?.isHidden());
         const go = next => { if (current()) open(context, next, fromSettings); };
         const mount = options => {
             if (!current()) return;
             settingsPage = fromSettings;
-            const opened = fromSettings && typeof host.ui.openRevocablePage === "function"
-                ? host.ui.openRevocablePage(options) : host.ui.openPage(options);
-            if (current()) page = opened;
-            else release(opened, fromSettings);
+            const revocable = composerOnClose || fromSettings && typeof host.ui.openRevocablePage === "function";
+            try {
+                const onClose = () => {
+                    if (pageGeneration !== generation) return;
+                    pageGeneration++;
+                    page = undefined;
+                    settingsPage = false;
+                    setComposerOpen(false);
+                };
+                const opened = revocable ? host.ui.openRevocablePage({ ...options, ...(composerOnClose && { onClose }) }) : host.ui.openPage(options);
+                if (!current()) return release(opened);
+                page = opened;
+                if (composerOnClose && !fromSettings) setComposerOpen(typeof opened?.revoke === "function" || typeof opened?.close === "function");
+            } catch {
+                if (current()) closePage();
+            }
         };
         if (!fromSettings) for (const module of modules) module.observeAccount?.(context, () => go(view));
         if (view?.pickingOrder) {
@@ -133,13 +168,23 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         if (!active) return;
         active = false;
         stopWatching?.();
+        unsubscribePackedCount?.();
+        unsubscribePackedCount = undefined;
         closePage();
     }
     host.onUnload?.(stop);
-    const removeComposer = host.ui.addComposerButton({
+    removeComposer = host.ui.addComposerButton({
         icon: backpackIcon,
         label: "Backpack",
-        onPress(context) { open(context); }
+        onPress(context) {
+            if (composerOpen) closePage();
+            else open(context);
+        }
+    });
+    unsubscribePackedCount = management?.subscribePackedCount?.(count => {
+        if (!active || count === packedCount || !Number.isSafeInteger(count) || count < 0) return;
+        packedCount = count;
+        updateComposer();
     });
     management?.connect?.(() => open(undefined, { filter: "all", order: "name" }, true));
     return Object.assign(() => { stop(); removeComposer?.(); }, typeof removeComposer?.update === "function"

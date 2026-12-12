@@ -135,6 +135,21 @@ impl Tracker {
         self.totals.0.get(&user).copied().unwrap_or_default() / 1_000
     }
 
+    pub(crate) fn preview_seconds(&self, owner: u64, user: u64, now: u64) -> u64 {
+        if self.owner != Some(owner) || owner == user {
+            return 0;
+        }
+        let stored = self.totals.0.get(&user).copied().unwrap_or_default();
+        let can_accrue = stored > 0 || self.totals.0.len() < MAX_TOTALS;
+        let live = if can_accrue && self.present.contains(&user) {
+            self.last.and_then(|previous| now.checked_sub(previous))
+                .filter(|&elapsed| elapsed <= MAX_CLOCK_GAP_MS).unwrap_or_default()
+        } else {
+            0
+        };
+        stored.saturating_add(live).min(MAX_TOTAL_MS) / 1_000
+    }
+
     pub(crate) fn saved_value(&self) -> Option<(u64, String)> {
         self.owner.filter(|_| self.dirty).map(|owner| (owner, self.totals.encode()))
     }

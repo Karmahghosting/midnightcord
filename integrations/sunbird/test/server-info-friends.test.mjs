@@ -16,6 +16,13 @@ const ada = "623456789012345678";
 const zoe = "723456789012345678";
 const pad = id => id.padStart(20, "0");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const textSections = page => page.sections.filter(section => section.type === "text");
+
+function press(page, label) {
+    const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+    assert.ok(button, "Missing server contact action " + label);
+    button.onPress();
+}
 
 function fixture(t, { enabled = true, capable = true, sorting, readGate } = {}) {
     const db = new DatabaseSync(":memory:");
@@ -41,7 +48,7 @@ function fixture(t, { enabled = true, capable = true, sorting, readGate } = {}) 
             queries.push(args);
             const result = db.prepare(query).all(...args);
             rows.push(result.map(row => ({ ...row })));
-            await readGate?.();
+            await readGate?.(args.at(-1), queries.length);
             return result;
         } },
         onAccountSwitch(handler) { switchAccount = handler; },
@@ -93,12 +100,12 @@ test("reads only confirmed friends in the chosen guild and projects only needed 
     assert.deepEqual(f.queries, []);
     assert.equal(f.menu.label, "Amis dans ce serveur");
     await f.open();
-    assert.deepEqual(f.queries, [[account, guild, pad(guild), logCacheKey(guild, account)]]);
+    assert.deepEqual(f.queries, [[account, guild, pad(guild), logCacheKey(guild, account), "friends"]]);
     assert.deepEqual(f.rows[0], [
         { kind: 0, id: null, displayName: null, username: null, bounded: 0 },
         { kind: 1, id: ada, displayName: "Ada", username: "adac", bounded: null }
     ]);
-    assert.deepEqual(f.pages[0].sections[1], { type: "text", title: "Ada", text: "@adac · " + ada });
+    assert.deepEqual(textSections(f.pages[0])[1], { type: "text", title: "Ada", text: "@adac · " + ada });
     assert.ok(!JSON.stringify(f.pages[0]).includes("Zoe"));
 });
 
@@ -135,9 +142,9 @@ test("rejects malformed or contradictory relationship and membership witnesses",
         if (bad === "member redacted") f.member(ada, { redacted: true });
         await f.open();
         if (bad === "profile wrong user") {
-            assert.equal(f.pages[0].sections[1].title, "adac");
+            assert.equal(textSections(f.pages[0])[1].title, "adac");
         } else {
-            assert.match(f.pages[0].sections[0].text, /Aucun ami confirmé/, bad);
+            assert.match(textSections(f.pages[0])[0].text, /Aucun ami confirmé/, bad);
         }
         assert.ok(!JSON.stringify(f.pages[0]).includes("wrong"), bad);
     }
@@ -159,11 +166,11 @@ test("honors Classic sorting, keeps only safe labels, and paginates without read
             f.profile(friend, { username: "personnal@example.test", global_name: "Membre " + index });
         }
         await f.open();
-        assert.equal(f.pages[0].sections[1].title, expected);
-        f.pages[0].sections.at(-1).buttons[0].onPress();
+        assert.equal(textSections(f.pages[0])[1].title, expected);
+        press(f.pages[0], "Suivante");
         assert.equal(f.pages[0].revoked, true);
         assert.equal(f.pages.length, 2);
-        assert.equal(f.pages[1].sections.length, 4);
+        assert.equal(textSections(f.pages[1]).length, 3);
         assert.equal(f.queries.length, 1);
         assert.ok(!JSON.stringify(f.pages).includes("@example.test"));
     }
@@ -230,5 +237,127 @@ test("limits the local results and leaves account data untouched when the module
     }
     await f.open();
     assert.equal(f.rows[0].length, 102);
-    assert.match(f.pages[0].sections[0].text, /100 amis.*limite locale/);
+    assert.match(textSections(f.pages[0])[0].text, /100 amis.*limite locale/);
+});
+
+test("queries blocked and ignored separately on explicit navigation and proves exact active membership", async t => {
+    const f = fixture(t);
+    const friend = ada, blocked = zoe, ignored = "823456789012345678";
+    const ignoredElsewhere = "823456789012345679", ambiguous = "823456789012345680";
+    const wrongType = "823456789012345681", overlap = "823456789012345682";
+    f.relation(friend);
+    f.member(friend);
+    f.profile(friend, { global_name: "Ami visible" });
+    f.relation(blocked, { type: 2 });
+    f.member(blocked);
+    f.profile(blocked, { global_name: "Compte bloqué" });
+    f.relation(ignored, { type: 0, user_ignored: true });
+    f.member(ignored);
+    f.profile(ignored, { global_name: "Compte ignoré" });
+    f.relation(ignoredElsewhere, { type: 0, user_ignored: true });
+    f.member(ignoredElsewhere, {}, otherGuild);
+    f.relation(ambiguous, { type: 2, user_ignored: true });
+    f.relation(ambiguous, { type: 1 }, ambiguous);
+    f.member(ambiguous);
+    f.relation(wrongType, { type: "2", user_ignored: "true" });
+    f.member(wrongType);
+    f.relation(overlap, { type: 1, user_ignored: true });
+    f.member(overlap);
+    await f.open();
+    assert.deepEqual(f.queries.map(args => args.at(-1)), ["friends"]);
+    assert.deepEqual(f.rows[0].slice(1).map(row => row.id), [friend, overlap]);
+    const first = f.pages[0];
+    assert.equal(first.title, "Amis dans ce serveur");
+
+    press(first, "Utilisateurs bloqués");
+    assert.equal(first.revoked, true);
+    assert.match(textSections(f.pages.at(-1))[0].text, /Vérification du cache/);
+    await tick();
+    const blockedPage = f.pages.at(-1);
+    assert.equal(blockedPage.title, "Utilisateurs bloqués dans ce serveur");
+    assert.deepEqual(f.rows[1].slice(1).map(row => row.id), [blocked]);
+    assert.equal(textSections(blockedPage)[1].title, "Compte bloqué");
+    assert.doesNotMatch(JSON.stringify(blockedPage), /Compte ignoré|Ami visible/);
+
+    press(blockedPage, "Utilisateurs ignorés");
+    await tick();
+    const ignoredPage = f.pages.at(-1);
+    assert.equal(ignoredPage.title, "Utilisateurs ignorés dans ce serveur");
+    assert.deepEqual(f.rows[2].slice(1).map(row => row.id), [ignored, overlap]);
+    assert.match(JSON.stringify(ignoredPage), /Compte ignoré/);
+    assert.doesNotMatch(JSON.stringify(ignoredPage), /Compte bloqué|Ami visible/);
+
+    press(ignoredPage, "Amis");
+    await tick();
+    assert.equal(f.pages.at(-1).title, "Amis dans ce serveur");
+    assert.deepEqual(f.queries.map(args => args.at(-1)), ["friends", "blocked", "ignored", "friends"]);
+});
+
+test("a superseded list response and buttons from a revoked page cannot change the active list", async t => {
+    const gate = Promise.withResolvers();
+    const f = fixture(t, { readGate: list => list === "blocked" ? gate.promise : undefined });
+    f.relation(ada, { type: 2, user: { id: ada, username: "blocage ancien" } });
+    f.member(ada);
+    f.relation(zoe, { type: 0, user_ignored: true, user: { id: zoe, username: "ignore actif" } });
+    f.member(zoe);
+    await f.open();
+    const first = f.pages[0];
+    press(first, "Utilisateurs bloqués");
+    const loading = f.pages.at(-1);
+    assert.equal(loading.title, "Utilisateurs bloqués dans ce serveur");
+    press(loading, "Utilisateurs ignorés");
+    await tick();
+    const latest = f.pages.at(-1);
+    assert.equal(latest.title, "Utilisateurs ignorés dans ce serveur");
+    assert.match(JSON.stringify(latest), /ignore actif/);
+    gate.resolve();
+    await tick();
+    assert.equal(f.pages.at(-1), latest);
+    assert.doesNotMatch(JSON.stringify(latest), /blocage ancien/);
+    press(first, "Utilisateurs bloqués");
+    assert.equal(f.queries.length, 3);
+});
+
+test("the selected list uses the latest exact profile and rejects duplicates beyond the relationship scan", async t => {
+    const f = fixture(t);
+    f.relation(ada, { type: 2, user: { id: ada, username: "ancien_compte", global_name: "Ancien nom" } });
+    f.member(ada);
+    f.profile(ada, { username: "nouveau_compte", global_name: null });
+    f.relation(zoe, { type: 2 });
+    f.relation(zoe, { type: 1 }, zoe);
+    f.member(zoe);
+    for (let index = 0; index < 2048; index++) f.relation(String(923456789012345678n + BigInt(index)), { type: 0 });
+    await f.open();
+    press(f.pages[0], "Utilisateurs bloqués");
+    await tick();
+    const shown = f.pages.at(-1);
+    assert.deepEqual(f.rows[1].slice(1).map(row => row.id), [ada]);
+    assert.equal(textSections(shown)[1].title, "nouveau_compte");
+    assert.doesNotMatch(JSON.stringify(shown), /Ancien nom|ancien_compte/);
+});
+
+test("changing account or entering a DM revokes a pending category and its previous results", async t => {
+    for (const change of ["account", "dm"]) {
+        const gate = Promise.withResolvers();
+        const f = fixture(t, { readGate: list => list === "ignored" ? gate.promise : undefined });
+        f.relation(ada, { type: 0, user_ignored: true, user: { id: ada, username: "nom restreint" } });
+        f.member(ada);
+        await f.open();
+        press(f.pages[0], "Utilisateurs ignorés");
+        const loading = f.pages.at(-1);
+        if (change === "account") {
+            f.account(otherAccount, false);
+            f.account(account);
+        } else {
+            f.place.guildId = null;
+            f.timers[0].resolve();
+        }
+        gate.resolve();
+        await tick();
+        assert.equal(loading.revoked, true, change);
+        assert.equal(f.pages.at(-1), loading, change);
+        press(loading, "Amis");
+        assert.equal(f.queries.length, 2, change);
+        assert.doesNotMatch(JSON.stringify(f.pages), /nom restreint/, change);
+    }
 });

@@ -1,6 +1,6 @@
 # VoiceStats sur Sunbird
 
-Sur Windows, le module optionnel **Midnightcord-VoiceStats.wasm** ajoute l’onglet **Temps vocal** aux profils. Il affiche la durée cumulée des appels partagés sur cet appareil. Active le module dans Sunbird et autorise la lecture des événements vocaux.
+Sur Windows, active le module optionnel **Midnightcord-VoiceStats.wasm** dans Sunbird et autorise la lecture des événements vocaux. Ouvre le menu d’un utilisateur puis **Temps passé ensemble en vocal** pour consulter la durée cumulée des appels partagés sur cet appareil. Le dialogue s’actualise chaque seconde et se ferme au changement de compte. L’action **Temps vocal** reste accessible depuis un message de cette personne.
 
 La mesure commence quand le module reconnaît le compte, sa session et son salon vocal. Elle compte uniquement les participants observés dans ce salon. Si le module est activé après la connexion du compte, il attend une nouvelle connexion à la passerelle Discord et une mise à jour vocale de cette session. Un long écart sans observation est ignoré.
 

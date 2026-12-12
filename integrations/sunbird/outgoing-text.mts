@@ -33,6 +33,8 @@ interface Host {
         addComposerButton(options: {
             icon: string;
             label: string;
+            backpackId?: string;
+            backpackLabel?: string;
             onPress(context: ComposerContext): void;
         }): ComposerButton;
     };
@@ -173,7 +175,9 @@ export function registerOutgoingTextTools(host: Host, preferences: Preferences =
             button = undefined;
             return;
         }
-        button ??= host.ui.addComposerButton({ icon: reverseIcon, label: reverseOffLabel, onPress: toggleReverse });
+        button ??= host.ui.addComposerButton({
+            icon: reverseIcon, label: reverseOffLabel, backpackId: "TalkInReverse", backpackLabel: "Écriture à l’envers", onPress: toggleReverse
+        });
     }
 
     const settings = host.settings.define({

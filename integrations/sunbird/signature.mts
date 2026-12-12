@@ -29,7 +29,9 @@ interface Host {
     };
     ui: {
         currentPlace?(): ComposerContext;
-        addComposerButton(options: { label: string; icon: string; onPress(context: ComposerContext): void; }): ButtonRemover;
+        addComposerButton(options: {
+            label: string; icon: string; backpackId?: string; backpackLabel?: string; onPress(context: ComposerContext): void;
+        }): ButtonRemover;
     };
     commands?: {
         register(command: {
@@ -91,6 +93,8 @@ export function registerSignature(host: Host, defaults: Defaults = {}) {
         }
         if (!button) {
             const mounted = host.ui.addComposerButton({
+                backpackId: "Signature",
+                backpackLabel: "Signature",
                 label: paused(activeAccount) ? pausedLabel : runningLabel,
                 icon: signatureIcon,
                 onPress(context) {

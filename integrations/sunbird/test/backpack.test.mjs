@@ -79,6 +79,61 @@ function moduleNames(page) {
     return page.sections.filter(({ type, title }) => type === "text" && title).map(({ title }) => title);
 }
 
+test("the native composer chevron follows Backpack and its tooltip displays the current number of packed buttons", () => {
+    const { host } = createHost();
+    const panels = [];
+    let updateCount;
+    let composer;
+    let subscriptions = 0;
+    let onAccountSwitch;
+    host.ui.supportsRevocablePageOnClose = true;
+    host.ui.addComposerButton = options => {
+        composer = { ...options };
+        return Object.assign(() => { composer = undefined; }, { update: patch => Object.assign(composer, patch) });
+    };
+    host.ui.openRevocablePage = options => {
+        const panel = { options, revoked: false, revoke() { this.revoked = true; options.onClose(); } };
+        panels.push(panel);
+        return panel;
+    };
+    host.onAccountSwitch = callback => { onAccountSwitch = callback; };
+    const dispose = registerBackpack(host, [{ title: "Signature" }], undefined, () => undefined, {
+        subscribePackedCount(callback) {
+            subscriptions++;
+            updateCount = callback;
+            callback(0);
+            return () => { subscriptions--; };
+        }
+    });
+
+    const closedIcon = composer.icon;
+    updateCount(2);
+    assert.equal(composer.label, "Backpack (2)");
+    composer.onPress();
+    assert.notEqual(composer.icon, closedIcon);
+    const old = panels.at(-1);
+    press(old.options, "Modules de Midnightcord");
+    const newest = panels.at(-1);
+    assert.equal(old.revoked, true);
+    old.options.onClose();
+    assert.notEqual(composer.icon, closedIcon);
+    composer.onPress();
+    assert.equal(newest.revoked, true);
+    assert.equal(composer.icon, closedIcon);
+
+    composer.onPress();
+    panels.at(-1).options.onClose();
+    assert.equal(composer.icon, closedIcon);
+    composer.onPress();
+    onAccountSwitch(undefined);
+    updateCount(0);
+    assert.equal(panels.at(-1).revoked, true);
+    assert.equal(composer.icon, closedIcon);
+    assert.equal(composer.label, "Backpack");
+    dispose();
+    assert.equal(subscriptions, 0);
+});
+
 test("the native catalog sorts modules, refreshes live filters, and invalidates actions on an account change", () => {
     const { host, calls } = createHost();
     const switched = [];
@@ -326,6 +381,82 @@ test("the running bundle binds catalog entries to each native setting, including
     assert.ok(!moduleNames(current()).includes("Mentions"));
     press(current(), "Activés");
     assert.ok(moduleNames(current()).includes("Mentions"));
+});
+
+test("the suite packs Signature from the native settings and runs it from Backpack with a minimal composer callback", async () => {
+    const { host, calls, values } = createHost();
+    const account = "123456789012345678";
+    const channel = "223456789012345678";
+    const otherAccount = "323456789012345678";
+    const storage = new Map();
+    const accountCallbacks = [];
+    const unload = [];
+    let activeAccount = account;
+    let settings;
+    let send;
+    host.settings.define = schema => {
+        settings = schema;
+        for (const [key, spec] of Object.entries(schema)) values[key] = spec.default;
+        return values;
+    };
+    host.messages = { onSend(transform) { send = transform; } };
+    host.storage = { get: key => storage.get(key), set: (key, value) => storage.set(key, value) };
+    host.onAccountSwitch = callback => accountCallbacks.push(callback);
+    host.onUnload = callback => unload.push(callback);
+    host.ui.copy = () => {};
+    host.ui.addMessageAction = () => () => {};
+    host.ui.choose = () => assert.fail("An individually packed button is directly available in Backpack");
+    host.ui.supportsRevocablePageOnClose = true;
+    host.ui.currentPlace = () => ({ channelId: channel, currentUserId: activeAccount });
+    host.ui.openRevocablePage = options => {
+        calls.pages.push(options);
+        return { revoke() { options.onClose?.(); } };
+    };
+    host.ui.addComposerButton = options => {
+        const button = { ...options };
+        calls.composer.push(button);
+        return Object.assign(() => { calls.composer.splice(calls.composer.indexOf(button), 1); }, { update: patch => Object.assign(button, patch) });
+    };
+    startMidnightcord(host, {
+        Signature: { enabled: true, name: "Midnightcord" },
+        TalkInReverse: { enabled: true }
+    });
+
+    const page = () => calls.pages.at(-1);
+    const backpack = () => calls.composer.find(button => button.label.startsWith("Backpack"));
+    const composerContext = { currentUserId: null, channelId: null, reply: () => assert.fail("Unexpected reply") };
+    const sendContext = { currentUserId: account, channelId: channel };
+    assert.ok(calls.composer.some(button => button.label === "Mettre la signature en pause"));
+    assert.equal(send("Bonjour", sendContext), "Bonjour\n> Midnightcord");
+
+    settings.compactModeManageComposerButtons.onPress();
+    assert.equal(page().title, "Ranger les boutons du composeur");
+    press(page(), "Ranger dans Backpack : Signature");
+    assert.deepEqual(storage.get("midnightcord.backpack-buttons.v1:" + account), ["Signature"]);
+    assert.equal(calls.composer.some(button => button.label === "Mettre la signature en pause"), false);
+    assert.ok(calls.composer.some(button => button.label === "Activer l’écriture à l’envers"));
+    assert.equal(backpack().label, "Backpack (1)");
+    page().onClose();
+
+    backpack().onPress(composerContext);
+    await press(page(), "Mettre la signature en pause");
+    assert.equal(send("Bonjour", sendContext), undefined);
+    const oldPage = page();
+    activeAccount = otherAccount;
+    for (const callback of accountCallbacks) callback(otherAccount);
+    await press(oldPage, "Reprendre la signature");
+    assert.equal(backpack().label, "Backpack");
+    assert.ok(calls.composer.some(button => button.label === "Mettre la signature en pause"));
+    assert.equal(storage.has("midnightcord.backpack-buttons.v1:" + otherAccount), false);
+
+    activeAccount = account;
+    for (const callback of accountCallbacks) callback(account);
+    assert.equal(backpack().label, "Backpack (1)");
+    settings.compactModeManageComposerButtons.onPress();
+    press(page(), "Remettre dans le composeur : Signature");
+    assert.equal(backpack().label, "Backpack");
+    assert.ok(calls.composer.some(button => button.label === "Mettre la signature en pause"));
+    for (const callback of unload) callback();
 });
 
 test("conversion awaits an enabled action on a cached message and reads the current setting", async () => {

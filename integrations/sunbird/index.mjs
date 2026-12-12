@@ -495,6 +495,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
     registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {
         connect(open) { openModuleSettings = open; },
-        toggleFor: moduleToggle
+        toggleFor: moduleToggle,
+        subscribePackedCount: compactMode?.subscribePackedCount
     });
 }

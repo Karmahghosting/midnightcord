@@ -25,7 +25,9 @@ interface Host {
         };
     };
     ui?: {
-        addComposerButton?(options: { icon: string; label: string; tint?: number; onPress(): void; }): ComposerButton;
+        addComposerButton?(options: {
+            icon: string; label: string; tint?: number; backpackId?: string; backpackLabel?: string; onPress(): void;
+        }): ComposerButton;
     };
     onUnload?(cleanup: () => void): void;
 }
@@ -119,6 +121,8 @@ export function registerIngtoninator(host: Host, defaults: Defaults = {}, random
             return;
         }
         button = host.ui.addComposerButton({
+            backpackId: "Ingtoninator",
+            backpackLabel: "Ingtoninator",
             icon, label, ...(running && { tint: enabledTint }),
             onPress() {
                 if (!active || !button || settings.ingtoninatorEnabled !== true || settings.ingtoninatorShowIcon !== true) return;

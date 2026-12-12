@@ -272,7 +272,7 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     f.descriptor.serverSearchEnabled.onChange(true);
     assert.equal(f.serverListButtons[0].label, "Rechercher un serveur");
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    const backpack = f.pages.at(-1);
+    const backpack = f.privatePages.at(-1);
     backpack.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Rechercher un serveur").onPress();
     await new Promise(resolve => setImmediate(resolve));
     const search = f.privatePages.at(-1);
@@ -543,7 +543,7 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     assert.deepEqual(f.queryCalls, []);
 
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.Ghosted, ghosted);
     assert.deepEqual(f.copies.at(-1).plugins.Streaks, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.PinDMs, pins);
@@ -582,7 +582,7 @@ test("the native settings open the owned BetterSessions view after restoring its
     assert.doesNotMatch(JSON.stringify([...storage.entries()]), /offline-integration-session/);
 
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.BetterSessions, options);
     assert.deepEqual(f.copies.at(-1).plugins.FriendsSince, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
@@ -608,7 +608,7 @@ test("CommandPalette opens real native actions from the shortcut and Backpack af
 
     const backpack = f.composer.find(button => button.label === "Backpack");
     backpack.onPress({ currentUserId: account });
-    f.pages.at(-1).sections.flatMap(section => section.buttons ?? [])
+    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? [])
         .find(button => button.label === "Ouvrir la palette de commandes").onPress();
     assert.equal(launch().title, "Palette de commandes");
     f.values.commandPaletteShortcut = false;
@@ -779,7 +779,7 @@ test("the native role and stream actions use the account-bound reader after acti
     assert.equal(f.privatePages.at(-1).sections[0].width, 512);
 
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
-    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.BetterRoleContext, plugins.BetterRoleContext);
     assert.deepEqual(f.copies.at(-1).plugins.BiggerStreamPreview, plugins.BiggerStreamPreview);
 });

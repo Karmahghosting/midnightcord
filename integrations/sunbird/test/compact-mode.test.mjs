@@ -11,13 +11,20 @@ import { registerBackpack } from "../backpack.mjs";
 import { registerCompactMode } from "../compact-mode.mts";
 
 const current = { channelId: "123456789012345678", currentUserId: "234567890123456789", reply: text => text };
+const minimalContext = { channelId: null, currentUserId: null, reply: current.reply };
+const second = { ...current, currentUserId: "345678901234567890" };
+const storageKey = accountId => "midnightcord.backpack-buttons.v1:" + accountId;
 
-function fixture(initialLayout = "expanded") {
+function fixture(initialLayout = "expanded", { storage, refuseWrites = false } = {}) {
     const buttons = new Set();
     const choices = [];
     const page = {};
     const values = { compactModeLayout: initialLayout };
     let update;
+    let activePlace = current;
+    let schema;
+    const managedPages = [];
+    const notices = [];
     const accountCallbacks = [];
     const unloadCallbacks = [];
     const ui = Object.freeze({
@@ -35,7 +42,23 @@ function fixture(initialLayout = "expanded") {
         choose(options) {
             assert.equal(this, ui);
             return new Promise(resolve => choices.push({ options, resolve }));
-        }
+        },
+        ...(storage && {
+            supportsRevocablePageOnClose: true,
+            currentPlace() { return activePlace; },
+            openRevocablePage(options) {
+                const handle = { options, revoked: false, revoke() {
+                    if (handle.revoked) return;
+                    handle.revoked = true;
+                    if (page.handle === handle) { page.options = undefined; page.handle = undefined; }
+                    options.onClose?.();
+                } };
+                if (options.title === "Ranger les boutons du composeur") managedPages.push(handle);
+                else { page.options = options; page.handle = handle; }
+                return handle;
+            },
+            toast(value) { notices.push(value); }
+        })
     });
     function add(place, options) {
         const button = { ...options, place, patches: [] };
@@ -49,8 +72,17 @@ function fixture(initialLayout = "expanded") {
     }
     const host = {
         ui,
+        ...(storage && { storage: {
+            get: key => storage.get(key),
+            set(key, value) {
+                if (refuseWrites) throw new Error("storage failure");
+                storage.set(key, value);
+            }
+        } }),
         settings: {
-            define({ compactModeLayout }) {
+            define(definitions) {
+                schema = definitions;
+                const { compactModeLayout } = definitions;
                 assert.equal(compactModeLayout.default, "expanded");
                 update = compactModeLayout.onChange;
                 return values;
@@ -61,13 +93,19 @@ function fixture(initialLayout = "expanded") {
     };
     const currentPageButtons = () => page.options?.sections.find(section => section.type === "buttons")?.buttons;
     return {
-        host, buttons, choices, currentPageButtons,
+        host, buttons, choices, managedPages, notices, currentPageButtons,
+        settings: () => schema,
         showBackpack(context = current) {
+            page.handle?.revoke();
             [...buttons].find(button => button.label === "Backpack").onPress(context);
             return currentPageButtons();
         },
         setLayout(value) { values.compactModeLayout = value; update(); },
-        switchAccount: () => accountCallbacks.forEach(handler => handler()),
+        setPlace(place) { activePlace = place; },
+        switchAccount: account => {
+            if (account) activePlace = account;
+            accountCallbacks.forEach(handler => handler(account?.currentUserId));
+        },
         unload: () => unloadCallbacks.forEach(handler => handler())
     };
 }
@@ -160,4 +198,186 @@ test("restores the saved layout and invalidates obsolete chooser actions", async
 test("does not register settings without the public chooser", () => {
     const { host } = fixture();
     assert.equal(registerCompactMode({ ...host, ui: { addComposerButton: host.ui.addComposerButton } }), undefined);
+});
+
+function installPacked(compact, id, label, onPress = () => { }) {
+    return compact.ui.addComposerButton({ icon: id, label, backpackId: id, backpackLabel: id, onPress });
+}
+
+function manageButton(environment, name) {
+    const { sections } = environment.managedPages.at(-1).options;
+    const found = sections.flatMap(section => section.buttons ?? []).find(button => button.label === name);
+    assert.ok(found, name);
+    return found;
+}
+
+test("native settings range selected composer buttons and Backpack runs their real scoped callbacks", async () => {
+    const storage = new Map();
+    const env = fixture("expanded", { storage });
+    const compact = registerCompactMode(env.host);
+    const counts = [];
+    compact.subscribePackedCount(count => counts.push(count));
+    const pressed = [];
+    const signature = installPacked(compact, "Signature", "Activer la signature", context => pressed.push(context));
+    installPacked(compact, "TalkInReverse", "Inverser le texte");
+    compact.ui.addHeaderButton({ backpackId: "Header", label: "En-tête", icon: "header", onPress() { } });
+    registerBackpack(env.host, [compact.module]);
+    compact.refresh();
+    const labels = () => [...env.buttons].map(button => button.label);
+    const old = [...env.buttons][0];
+    assert.equal("backpackId" in old, false);
+    assert.equal("backpackLabel" in old, false);
+    old.onPress(minimalContext);
+    assert.deepEqual(pressed.splice(0), [current]);
+    old.onPress(second);
+    assert.deepEqual(pressed, []);
+    assert.equal(env.settings().compactModeManageComposerButtons.title, "Ranger les boutons du composeur");
+
+    env.setPlace({ currentUserId: current.currentUserId, channelId: null });
+    env.settings().compactModeManageComposerButtons.onPress();
+    const stale = manageButton(env, "Ranger dans Backpack : Signature");
+    stale.onPress();
+    assert.ok(env.managedPages[0].revoked);
+    stale.onPress();
+    old.onPress(minimalContext);
+    assert.deepEqual(pressed, []);
+    assert.deepEqual(labels(), ["Inverser le texte", "En-tête", "Backpack"]);
+    assert.deepEqual(storage.get(storageKey(current.currentUserId)), ["Signature"]);
+    assert.deepEqual(counts, [0, 1]);
+    env.managedPages.at(-1).options.onClose();
+
+    env.setPlace(current);
+    signature.update({ label: "Signature active" });
+    const backpack = env.showBackpack(minimalContext);
+    assert.deepEqual(backpack.map(button => button.label), [
+        "Regrouper les boutons", "Ranger les boutons du composeur", "Signature active"
+    ]);
+    await backpack[2].onPress();
+    assert.deepEqual(pressed, [current]);
+    assert.equal(env.choices.length, 0);
+
+    backpack[1].onPress();
+    manageButton(env, "Remettre dans le composeur : Signature").onPress();
+    env.managedPages.at(-1).options.onClose();
+    assert.deepEqual(env.currentPageButtons().map(button => button.label), [
+        "Regrouper les boutons", "Ranger les boutons du composeur"
+    ]);
+    assert.deepEqual(labels(), ["Inverser le texte", "En-tête", "Backpack", "Signature active"]);
+    assert.deepEqual(storage.get(storageKey(current.currentUserId)), []);
+    assert.deepEqual(counts, [0, 1, 0]);
+});
+
+test("packing survives a reload, stays local per account and rejects obsolete pages", async () => {
+    const storage = new Map([
+        [storageKey(current.currentUserId), ["Signature"]],
+        [storageKey(second.currentUserId), ["TalkInReverse"]]
+    ]);
+    const env = fixture("expanded", { storage });
+    const compact = registerCompactMode(env.host);
+    const launched = [];
+    const signature = installPacked(compact, "Signature", "Signature", context => launched.push(context.currentUserId));
+    const reverse = installPacked(compact, "TalkInReverse", "Inverser", context => launched.push(context.currentUserId));
+    registerBackpack(env.host, [compact.module]);
+    compact.refresh();
+    const counts = [];
+    const removeCount = compact.subscribePackedCount(count => counts.push(count));
+    const old = env.showBackpack(minimalContext);
+    env.settings().compactModeManageComposerButtons.onPress();
+    const stale = manageButton(env, "Remettre dans le composeur : Signature");
+    env.switchAccount(second);
+    assert.ok(env.managedPages[0].revoked);
+    stale.onPress();
+    await old.at(-1).onPress();
+    assert.deepEqual(launched, []);
+    assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack", "Signature"]);
+
+    const currentButtons = env.showBackpack(minimalContext);
+    assert.equal(currentButtons.at(-1).label, "Inverser");
+    env.setPlace({ ...second, channelId: "456789012345678901" });
+    await currentButtons.at(-1).onPress();
+    assert.deepEqual(launched, []);
+    assert.deepEqual(env.showBackpack(current).map(button => button.label), [
+        "Regrouper les boutons", "Ranger les boutons du composeur"
+    ]);
+    env.setPlace(second);
+    await env.showBackpack(minimalContext).at(-1).onPress();
+    assert.deepEqual(launched, [second.currentUserId]);
+    reverse();
+    assert.deepEqual(counts, [1, 0]);
+    removeCount();
+    env.switchAccount(current);
+    signature();
+    assert.deepEqual(counts, [1, 0]);
+    assert.deepEqual(storage.get(storageKey(current.currentUserId)), ["Signature"]);
+    assert.deepEqual(storage.get(storageKey(second.currentUserId)), ["TalkInReverse"]);
+});
+
+test("the legacy compact group still controls header and account buttons without duplicating packed composer actions", async () => {
+    const storage = new Map([[storageKey(current.currentUserId), ["Signature"]]]);
+    const env = fixture("compact", { storage });
+    const compact = registerCompactMode(env.host);
+    compact.refresh();
+    const launched = [];
+    installPacked(compact, "Signature", "Signature", () => launched.push("signature"));
+    installPacked(compact, "TalkInReverse", "Inverser", () => launched.push("reverse"));
+    compact.ui.addHeaderButton({ label: "En-tête", icon: "header", onPress: () => launched.push("header") });
+    compact.ui.addAccountButton({ label: "Compte", icon: "account", onPress: () => launched.push("account") });
+    registerBackpack(env.host, [compact.module]);
+    assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack"]);
+    const actions = env.showBackpack(minimalContext);
+    assert.deepEqual(actions.map(action => action.label), [
+        "Afficher les boutons séparément", "Ranger les boutons du composeur", "Signature", "Ouvrir les actions regroupées"
+    ]);
+    actions[2].onPress();
+    actions[3].onPress();
+    assert.deepEqual(env.choices[0].options.options, ["Inverser", "En-tête", "Compte"]);
+    env.choices[0].resolve(2);
+    await setImmediate();
+    assert.deepEqual(launched, ["signature", "account"]);
+    env.setLayout("expanded");
+    assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack", "Inverser", "En-tête", "Compte"]);
+});
+
+test("malformed or failed local storage does not hide a button", () => {
+    const malformed = new Map([[storageKey(current.currentUserId), ["Signature", "Signature"]]]);
+    const invalid = fixture("expanded", { storage: malformed });
+    const compact = registerCompactMode(invalid.host);
+    compact.refresh();
+    installPacked(compact, "Signature", "Signature");
+    invalid.settings().compactModeManageComposerButtons.onPress();
+    assert.ok(invalid.managedPages[0].options.sections.some(section => section.text?.startsWith("Impossible de lire")));
+    assert.equal(invalid.buttons.size, 1);
+    assert.deepEqual(malformed.get(storageKey(current.currentUserId)), ["Signature", "Signature"]);
+
+    const storage = new Map();
+    const failing = fixture("expanded", { storage, refuseWrites: true });
+    const tools = registerCompactMode(failing.host);
+    installPacked(tools, "Signature", "Signature");
+    failing.settings().compactModeManageComposerButtons.onPress();
+    manageButton(failing, "Ranger dans Backpack : Signature").onPress();
+    assert.equal(failing.buttons.size, 1);
+    assert.equal(storage.size, 0);
+    assert.deepEqual(failing.notices, ["Impossible d’enregistrer le rangement de Backpack."]);
+});
+
+test("hiding the composer revokes its packing management without disabling the settings entry", () => {
+    const storage = new Map();
+    const env = fixture("expanded", { storage });
+    const compact = registerCompactMode(env.host);
+    installPacked(compact, "Signature", "Signature");
+    registerBackpack(env.host, [compact.module]);
+    env.showBackpack(minimalContext)[1].onPress();
+    const stale = manageButton(env, "Ranger dans Backpack : Signature");
+    compact.invalidateContext();
+    assert.ok(env.managedPages[0].revoked);
+    stale.onPress();
+    assert.equal(storage.size, 0);
+
+    env.settings().compactModeManageComposerButtons.onPress();
+    compact.invalidateContext();
+    assert.equal(env.managedPages[1].revoked, false);
+    manageButton(env, "Ranger dans Backpack : Signature").onPress();
+    assert.deepEqual(storage.get(storageKey(current.currentUserId)), ["Signature"]);
+    env.unload();
+    assert.ok(env.managedPages.at(-1).revoked);
 });
