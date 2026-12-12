@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 
+import classicCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
+import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
+
 const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("../gif-teams.mts", import.meta.url))], bundle: true, write: false, format: "esm", platform: "neutral"
 });
@@ -138,6 +141,104 @@ function temporaryCloud(getAuthorization) {
         onSession() { return () => {}; }
     };
 }
+
+async function classicRecoveryFixture(t, { status = 200, teams = list.teams, cloudAccount = account } = {}) {
+    const key = classicCrypto.createCloudKey();
+    const nativeCrypto = createSunbirdCloudCrypto(key);
+    const classicBearer = await classicCrypto.deriveGifTeamsAuthorization(key, account);
+    const consentKey = "gifTeamsCloudConsent.v1." + account;
+    const existing = { scope: "sharing", proof: "A".repeat(43) };
+    const data = new Map([[consentKey, existing]]);
+    const reviewed = [];
+    const state = { allow: true, review: () => 0, listing: () => response({ ...list, teams }) };
+    const expiresAt = new Date(Date.now() + 120_000).toISOString();
+    const f = fixture((url, init) => {
+        if (url === base + "/native-session") {
+            assert.equal(init.method, "POST");
+            assert.equal(init.headers.Authorization, "Bearer " + classicBearer);
+            return status === 200 ? response({ code, expiresAt }) : response({}, status);
+        }
+        if (url === base + "/native-session/redeem") {
+            assert.equal(init.method, "POST");
+            assert.equal(init.headers.Authorization, undefined);
+            assert.deepEqual(JSON.parse(init.body), { code });
+            return response({ token, expiresAt });
+        }
+        if (url === base) {
+            assert.equal(init.method, "GET");
+            assert.equal(init.headers.Authorization, "Bearer " + token);
+            return state.listing();
+        }
+    }, async sheet => { reviewed.push(sheet); return state.review(); }, undefined, undefined, {
+        get(id) {
+            if (id === account) return {
+                accountId: cloudAccount,
+                persistent: false,
+                authorization: () => state.allow ? nativeCrypto.getGifTeamsAuthorization(account) : null,
+                signConsent() { assert.fail("a temporary Classic recovery must never sign new consent"); }
+            };
+        },
+        onSession() { return () => {}; }
+    }, {
+        get: key => data.get(key),
+        set() { assert.fail("Classic recovery must never change stored consent"); },
+        delete() { assert.fail("disconnecting a temporary recovery must keep stored consent"); }
+    }, { nativeCommands: true, revocablePages: true, nativePageClose: true });
+    t.after(() => { f.unload(); nativeCrypto.close(); });
+    return { ...f, reviewed, state, data, existing, consentKey,
+        labels: () => f.pages.at(-1)?.spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []) ?? [] };
+}
+
+test("recovers verified Classic memberships using the same account and key without changing the saved scope", async t => {
+    const f = await classicRecoveryFixture(t);
+    await f.openSettings();
+    assert.deepEqual(f.calls, []);
+    await f.press("Retrouver mes teams Classic");
+    assert.deepEqual(f.reviewed[0].options, ["Retrouver mes teams", "Annuler"]);
+    assert.deepEqual(f.calls.map(({ url, init }) => [url, init.method]), [
+        [base + "/native-session", "POST"], [base + "/native-session/redeem", "POST"], [base, "GET"]
+    ]);
+    assert.ok(f.labels().includes(name));
+    assert.ok(!f.labels().includes("Créer une team"));
+    assert.ok(!f.labels().includes("Rejoindre une team"));
+    await f.press("Dissocier cette session");
+    assert.deepEqual(f.data.get(f.consentKey), f.existing);
+    assert.ok(f.labels().includes("Retrouver mes teams Classic"));
+    assert.equal(f.calls.length, 3);
+});
+
+test("Classic recovery keeps pairing available after missing, empty or stale membership responses", async t => {
+    for (const [options, expectedRequests] of [[{ status: 404 }, 1], [{ teams: [] }, 3]]) {
+        const f = await classicRecoveryFixture(t, options);
+        await f.openSettings();
+        await f.press("Retrouver mes teams Classic");
+        assert.equal(f.calls.length, expectedRequests);
+        assert.ok(f.labels().includes("Retrouver mes teams Classic"));
+        assert.ok(!f.labels().includes("Dissocier cette session"));
+        assert.match(f.toasts.at(-1), /Aucune team retrouvée.*clé Cloud/u);
+    }
+
+    const foreign = await classicRecoveryFixture(t, { cloudAccount: "223456789012345678" });
+    await foreign.openSettings();
+    assert.ok(!foreign.labels().includes("Retrouver mes teams Classic"));
+    assert.deepEqual(foreign.calls, []);
+
+    for (const stale of ["view", "account", "Cloud"]) {
+        const f = await classicRecoveryFixture(t);
+        await f.openSettings();
+        const delayed = Promise.withResolvers();
+        f.state.listing = () => delayed.promise;
+        await f.press("Retrouver mes teams Classic");
+        if (stale === "view") f.pages.at(-1).dismiss();
+        if (stale === "account") f.place.currentUserId = "223456789012345678";
+        if (stale === "Cloud") f.state.allow = false;
+        delayed.resolve(response(list));
+        await f.flush();
+        assert.ok(!f.labels().includes(name), stale);
+        assert.ok(!f.labels().includes("Dissocier cette session"), stale);
+        assert.deepEqual(f.toasts, [], stale);
+    }
+});
 
 test("native Cloud pairing with a null command account asks for scope and uses only the matching grant route", async () => {
     const staged = Promise.withResolvers();

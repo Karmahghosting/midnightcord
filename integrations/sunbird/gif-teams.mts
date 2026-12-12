@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { GifInput, GifPage, TeamDetail, TeamSummary } from "../../src/midnightcordplugins/gifTeams/types.js";
+import type { GifInput, GifPage, TeamDetail, TeamsResponse, TeamSummary } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
@@ -93,6 +93,7 @@ interface Session { token: string; expiresAt: number; }
 interface SessionLink {
     cloud?: SunbirdGifTeamsCloudSession;
     resumeScope?: SunbirdGifTeamsScope;
+    temporaryRecovery?: true;
 }
 interface BoundSession extends Session { accountId?: string; link: SessionLink; }
 interface RememberedPairing { accountId: string; reopenView?: number; wake?: () => void; }
@@ -218,6 +219,7 @@ async function redeem(host: Host, code: string): Promise<Session | null> {
 }
 
 class GifTeamsPairError extends Error { }
+class GifTeamsNoMembership extends GifTeamsPairError { }
 class GifTeamsIssueUnavailable extends GifTeamsPairError {
     constructor(message: string, readonly minimumDelay = 0) { super(message); }
 }
@@ -244,7 +246,7 @@ async function requestCloudSession(host: Host, cloud: SunbirdGifTeamsCloudSessio
     if (!current()) return;
     if (cloud.authorization() !== authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
     if (response.status === 404 && scope.scope === "read") {
-        throw new GifTeamsPairError("Aucune team n’est associée à ce compte. Choisissez un accès permettant de créer ou rejoindre une team.");
+        throw new GifTeamsNoMembership("Aucune team n’est associée à ce compte. Choisissez un accès permettant de créer ou rejoindre une team.");
     }
     if (response.status === 429) throw new GifTeamsIssueUnavailable("Trop de tentatives d’association. Patientez avant de réessayer.", 60_000);
     if (response.status >= 500 && response.status < 600) throw new GifTeamsIssueUnavailable(unavailable);
@@ -826,6 +828,44 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             showTeams();
         } catch (error) {
             if (current()) report(error instanceof GifTeamsPairError ? error.message : "Impossible d’associer Teams GIF avec cette session Cloud.");
+        } finally {
+            if (pairing === attempt) pairing = null;
+        }
+    }
+
+    async function recoverClassicTeams(accountId: string, selectedView: number) {
+        if (!active || currentAccount() !== accountId || !stillViewing(selectedView) || getCredential()) return;
+        if (rememberedPairing?.wake) cancelRememberedPairing();
+        if (pairing) return toast("Une association Teams GIF est déjà en cours.");
+        const cloud = cloudAccess?.get(accountId);
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        const authorization = cloud?.authorization();
+        if (!showSheet || !cloud || cloud.accountId !== accountId || !authorization) return;
+
+        const attempt = pairing = {};
+        const current = () => active && pairing === attempt && currentAccount() === accountId && stillViewing(selectedView)
+            && cloud.authorization() === authorization;
+        const noTeams = "Aucune team retrouvée. Vérifiez que le compte Discord et la clé Cloud correspondent à ceux utilisés dans Midnightcord Classic.";
+        try {
+            const choice = await showSheet({
+                title: "Retrouver mes teams Classic",
+                text: "Retrouvez les teams déjà liées à ce compte Discord et à la clé Cloud active. Cet accès permet de consulter les teams et les GIF partagés pendant cette session.",
+                options: ["Retrouver mes teams", "Annuler"]
+            });
+            if (choice !== 0 || !current()) return;
+            const next = await requestCloudSession(host, cloud, sunbirdGifTeamsScopes[0], current);
+            if (!next || !current()) return;
+            const verified = createSunbirdGifTeamsClient((url, init) => host.fetch(url, init),
+                () => current() && next.expiresAt > Date.now() ? next.token : undefined);
+            const listing = await verified.listTeams();
+            if (!current() || next.expiresAt <= Date.now()) return;
+            if (!listing.teams.length) return toast(noTeams);
+
+            bindSession(next, accountId, { cloud, temporaryRecovery: true });
+            showTeamList(listing);
+        } catch (error) {
+            if (current()) toast(error instanceof GifTeamsNoMembership ? noTeams
+                : error instanceof GifTeamsPairError ? error.message : "Impossible de retrouver les teams de ce compte pour le moment.");
         } finally {
             if (pairing === attempt) pairing = null;
         }
@@ -1442,6 +1482,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 label: "Associer avec le Cloud",
                 onPress() { void pairWithCloud(accountId, toast); }
             }];
+            if (cloud.accountId === accountId && pairingAccount === accountId && host.ui.supportsRevocablePageOnClose === true
+                && typeof host.ui.openRevocablePage === "function") buttons.push({
+                label: "Retrouver mes teams Classic",
+                onPress() { void recoverClassicTeams(accountId, displayedView); }
+            });
             try {
                 if (consent?.read(accountId, cloud)) buttons.push({
                     label: "Oublier l’association automatique",
@@ -1527,9 +1572,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }, back] }, firstView, stillBound);
     }
 
-    function showTeamList() {
+    function showTeamList(verified?: TeamsResponse) {
+        const recovered = verified ? session : null;
         void open(async () => {
-            const { viewerId, teams } = await client.listTeams();
+            const { viewerId, teams } = verified ?? await client.listTeams();
             const sections: Section[] = teams.length
                 ? buttonList("Mes teams", teams.map(team => ({ label: team.name, onPress: () => showTeam(team.id, viewerId) })))
                 : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
@@ -1563,10 +1609,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             }
             sections.push({ type: "buttons", buttons: [{
                 label: session?.link.resumeScope ? "Dissocier Teams GIF" : "Dissocier cette session",
-                onPress() { disconnect(session?.accountId); }
+                onPress() { disconnect(session?.link.temporaryRecovery ? undefined : session?.accountId); }
             }, ...folderButtons(session?.accountId ?? backpackAccount)] });
             return { title, sections, onClose() { view++; closePage(); } };
-        });
+        }, () => !recovered || (session === recovered && currentAccount() === recovered.accountId && Boolean(recovered.link.cloud?.authorization())));
     }
 
     async function startAllNativeImports(linked: BoundSession, accountId: string, viewerId: string, teams: readonly TeamSummary[]) {
