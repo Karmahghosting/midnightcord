@@ -1,6 +1,8 @@
 # Alias d’émojis sur Sunbird
 
-Active **Midnightcord Emoji Aliases** dans Sunbird sur un client de bureau compatible. Gère tes alias depuis le composeur.
+Active **Midnightcord Emoji Aliases** dans Sunbird sur un client de bureau compatible. Dans les réglages du composant, sélectionne **Gérer les alias d’émojis**. Saisis un nom et un émoji Unicode, puis enregistre. Les alias du compte actif s’affichent dans la même boîte et leur retrait demande une confirmation.
+
+Les commandes restent disponibles depuis le composeur.
 
 - `/midnightcord-emoji-alias ajouter` prend un `nom` et un `emoji` Unicode. Un nouveau nom pour le même émoji remplace son alias précédent.
 - `/midnightcord-emoji-alias lister` affiche les alias enregistrés pour le compte actif.

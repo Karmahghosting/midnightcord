@@ -292,3 +292,47 @@ test("hidden media, suppressed previews and malformed lists do not add type bits
         assert.equal(snapshot.media, undefined, JSON.stringify(fields));
     }
 });
+
+test("projects exact allowed webhook messages without webhook fields or bot exemptions", async t => {
+    const f = fixture(t);
+    const webhook = { id: differentId, authorId };
+    const read = (expected, allowBots = false, currentScope = scope) => f.read(currentScope, messageId, [], allowBots, false, false, expected);
+    f.message({
+        webhook_id: differentId, author: { id: authorId, bot: true }, webhook_token: "fixture-no-projection",
+        webhook_url: "https://example.invalid/fixture-no-projection"
+    });
+    assert.equal(await read(undefined, true), undefined);
+    assert.equal(await read(webhook), undefined);
+    assert.deepEqual(await read(webhook, true), { state: "present", authorId, bot: true, editedTimestamp: null, content: "Bonjour" });
+    assert.deepEqual(Object.keys(f.rows()[0]), ["state", "authorId", "bot", "content", "editedTimestamp"]);
+    assert.doesNotMatch(JSON.stringify(f.rows()), new RegExp(differentId + "|fixture-no-projection"));
+    assert.equal(await read({ ...webhook, id: channelId }, true), undefined);
+    assert.equal(await read({ ...webhook, authorId: differentId }, true), undefined);
+    assert.equal(await read(webhook, true, { ...scope, accountId: differentId }), undefined);
+    assert.equal(await read(webhook, true, { ...scope, channelId: differentId }), undefined);
+    assert.equal(await read(webhook, true, { ...scope, guildId: differentId }), undefined);
+
+    f.message({ webhook_id: differentId, author: { id: authorId }, flags: 1 << 6 });
+    assert.equal(await read(webhook, true), undefined);
+    f.message({ webhook_id: differentId, author: { id: authorId } });
+    assert.equal((await read(webhook)).content, "Bonjour");
+    f.db.prepare("DELETE FROM messages WHERE k=?").run(key(channelId, messageId));
+    assert.deepEqual(await read(webhook), { state: "absent" });
+});
+
+test("rejects malformed or stripped webhook identity before or inside the exact SQL witness", async t => {
+    const f = fixture(t);
+    const webhook = { id: differentId, authorId };
+    const read = (expected = webhook) => f.read(scope, messageId, [], false, false, false, expected);
+    const calls = f.calls();
+    for (const invalid of [null, { id: "junk", authorId }, { id: Number(differentId), authorId }, { id: differentId, authorId: "junk" }]) {
+        assert.equal(await read(invalid), undefined);
+    }
+    assert.equal(f.calls(), calls);
+    for (const value of [undefined, null, {}, Number(differentId), differentId + "\u0000", differentId + " ", authorId]) {
+        f.message({ webhook_id: value });
+        assert.equal(await read(), undefined);
+    }
+    f.message({ webhook_id: differentId, author: { id: Number(authorId) } });
+    assert.equal(await read(), undefined);
+});

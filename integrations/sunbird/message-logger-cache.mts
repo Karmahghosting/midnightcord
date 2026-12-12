@@ -10,6 +10,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 export type ConfirmedMention = "direct" | "general";
 type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; mention?: ConfirmedMention; media?: number; };
 type Snapshot = { state: "absent" | "excluded"; } | Present;
+type WebhookWitness = { id: string; authorId: string; };
 type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; mediaMask?: unknown; };
 
 const maxContentBytes = 4_000 * 4;
@@ -53,7 +54,9 @@ function snapshotQuery(checkMentions: boolean, checkMedia: boolean) {
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
     AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
-    AND COALESCE(JSON_TYPE(doc, '$.webhook_id'), 'null') = 'null'
+    AND ((?9 = '' AND COALESCE(JSON_TYPE(doc, '$.webhook_id'), 'null') = 'null')
+      OR (?9 <> '' AND JSON_TYPE(doc, '$.webhook_id') = 'text' AND JSON_EXTRACT(doc, '$.webhook_id') = ?9
+        AND JSON_TYPE(doc, '$.author.id') = 'text' AND JSON_EXTRACT(doc, '$.author.id') = ?10))
     AND JSON_TYPE(doc, '$.author') = 'object'
     AND LENGTH(CAST(authorId AS BLOB)) BETWEEN 17 AND 20
     AND INSTR(CAST(authorId AS BLOB), X'00') = 0 AND authorId NOT GLOB '*[^0-9]*'
@@ -112,20 +115,22 @@ export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope
 
 export function createMessageLoggerCache(stores: MessageLogStores) {
     return async function readMessage(
-        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false, checkMedia = false
+        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false, checkMedia = false,
+        webhook?: WebhookWitness
     ): Promise<Snapshot | undefined> {
         const args = logScopeArgs(scope);
-        if (!args || !isSnowflake(id)) return;
+        if (!args || !isSnowflake(id) || (webhook !== undefined && (!isSnowflake(webhook?.id) || !isSnowflake(webhook.authorId)))) return;
         try {
             const query = checkMentions
                 ? (checkMedia ? snapshotFullSql : snapshotMentionSql)
                 : (checkMedia ? snapshotMediaSql : snapshotSql);
             const rows = await stores.sql<Row>(query, ...args, logCacheKey(scope.channelId, id), id,
-                JSON.stringify(excludedChannels), allowBots === true ? "1" : "0");
+                JSON.stringify(excludedChannels), allowBots === true ? "1" : "0", webhook?.id ?? "", webhook?.authorId ?? "");
             if (rows.length !== 1) return;
             const row = rows[0];
             if (row.state === "absent" || row.state === "excluded") return { state: row.state };
-            if (row.state !== "present" || !isSnowflake(row.authorId) || (row.bot !== 0 && (row.bot !== 1 || allowBots !== true))
+            if (row.state !== "present" || !isSnowflake(row.authorId) || (webhook && row.authorId !== webhook.authorId)
+                || (row.bot !== 0 && (row.bot !== 1 || allowBots !== true))
                 || typeof row.content !== "string"
                 || row.content.length > maxContentUnits || row.content.includes("||")
                 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u.test(row.content)

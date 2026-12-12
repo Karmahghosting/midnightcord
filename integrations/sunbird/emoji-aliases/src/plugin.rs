@@ -4,6 +4,8 @@
  */
 
 use super::aliases::{Aliases, account_key};
+use super::settings_ui;
+use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
     commands::{
@@ -16,7 +18,7 @@ use sunbird::plugin::{
 };
 
 const MANAGEMENT: u32 = 0;
-const ACCOUNT_UNKNOWN: &str = "Le compte Discord actif n’a pas pu être identifié.";
+pub(super) const ACCOUNT_UNKNOWN: &str = "Le compte Discord actif n’a pas pu être identifié.";
 const NO_COMPLETIONS: &str = "L’autocomplétion n’est pas disponible sur ce client.";
 
 thread_local! {
@@ -25,7 +27,7 @@ thread_local! {
     static ACCOUNT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-fn current_account() -> Option<u64> {
+pub(super) fn current_account() -> Option<u64> {
     host::current_user().filter(|&id| id != 0)
 }
 
@@ -53,7 +55,7 @@ fn refresh_rows(account: u64, aliases: &Aliases) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn load_aliases(account: u64) -> Result<Aliases, &'static str> {
+pub(super) fn load_aliases(account: u64) -> Result<Aliases, &'static str> {
     Aliases::from_storage(storage::get(&account_key(account)).as_deref())
 }
 
@@ -115,7 +117,6 @@ fn manage_aliases(invocation: &Invocation) -> Result<String, &'static str> {
     if ACCOUNT.get() != Some(account) {
         clear_rows();
     }
-    let key = account_key(account);
     let mut aliases = load_aliases(account)?;
     let [action] = invocation.path.as_slice() else {
         return Err("Choisis ajouter, lister ou retirer.");
@@ -144,12 +145,16 @@ fn manage_aliases(invocation: &Invocation) -> Result<String, &'static str> {
         }
         _ => return Err("Choisis ajouter, lister ou retirer."),
     };
+    save_aliases(account, &aliases, response)
+}
+
+pub(super) fn save_aliases(account: u64, aliases: &Aliases, response: &'static str) -> Result<String, &'static str> {
     if current_account() != Some(account) {
         clear_rows();
         return Err(ACCOUNT_UNKNOWN);
     }
-    storage::set(&key, &aliases.to_storage()).map_err(|_| "Impossible d’enregistrer les alias.")?;
-    let availability = refresh_rows(account, &aliases);
+    storage::set(&account_key(account), &aliases.to_storage()).map_err(|_| "Impossible d’enregistrer les alias.")?;
+    let availability = refresh_rows(account, aliases);
     if current_account() != Some(account) {
         return Err(ACCOUNT_UNKNOWN);
     }
@@ -171,25 +176,34 @@ struct MidnightcordEmojiAliases;
 )]
 impl Plugin for MidnightcordEmojiAliases {
     async fn init() -> Result<(), String> {
+        settings_ui::register();
         let command = declare_command(
             MANAGEMENT,
             "midnightcord-emoji-alias",
             "Gérer les alias d’émojis de ce compte",
             None,
             &shape(),
-        )
-        .map_err(|_| "Impossible d’inscrire la commande des alias.".to_owned())?;
-        COMMAND.set(Some(command));
+        );
+        COMMAND.set(command.ok());
         load_active();
         Ok(())
     }
 
     async fn account_switched(user: u64) {
+        settings_ui::close();
         if current_account() == Some(user) {
             load_active();
         } else {
             clear_rows();
         }
+    }
+
+    async fn setting_pressed(key: String) {
+        settings_ui::setting_pressed(&key);
+    }
+
+    async fn ui_event(tag: u32, event: Event, _place: Place) {
+        settings_ui::handle(tag, event).await;
     }
 
     async fn invoked(tag: u32, invocation: Invocation, place: Place) -> Outcome {

@@ -199,6 +199,9 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.recentDmSwitcherOpen.type, "button");
     assert.equal(f.descriptor.relationshipNotifierEnabled.default, false);
     assert.equal(f.descriptor.relationshipNotifierFriends.default, true);
+    assert.equal(f.descriptor.replyPingControlEnabled.default, false);
+    assert.equal(f.descriptor.replyPingControlWhitelist.type, "text");
+    assert.equal(f.descriptor.messageLoggerIgnoreWebhooks.default, true);
     assert.equal(f.descriptor.messageLoggerArchiveRetention.default, "86400000");
     assert.ok(f.menuActions.some(action => action.label === "Ouvrir dans un nouvel onglet"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
@@ -463,9 +466,10 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     const pins = { enabled: true, pinOrder: 1 };
     const recent = { enabled: true, amountOfUsers: 40 };
     const relationships = { enabled: false, notices: true, friends: false, friendRequestCancels: false };
+    const replies = { enabled: false, alwaysPingOnReply: true, replyPingWhitelist: account, replyPingBlacklist: "" };
     const data = new TextEncoder().encode(JSON.stringify({ plugins: {
         Ghosted: { ...ghosted, exemptedChannels: "723456789012345678", showDmIcons: true }, Streaks: { enabled: true },
-        PinDMs: pins, RecentDMSwitcher: recent, RelationshipNotifier: relationships
+        PinDMs: pins, RecentDMSwitcher: recent, RelationshipNotifier: relationships, ReplyPingControl: replies
     } }));
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account, channelId: "223456789012345678",
@@ -478,6 +482,7 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     assert.equal(f.values.pinDmsPinOrder, "1");
     assert.equal(f.values.recentDmSwitcherHistoryLimit, "40");
     assert.equal(f.values.relationshipNotifierFriends, false);
+    assert.equal(f.values.replyPingControlWhitelist, account);
     assert.deepEqual(f.queryCalls, []);
 
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
@@ -487,6 +492,7 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     assert.deepEqual(f.copies.at(-1).plugins.PinDMs, pins);
     assert.deepEqual(f.copies.at(-1).plugins.RecentDMSwitcher, recent);
     assert.deepEqual(f.copies.at(-1).plugins.RelationshipNotifier, relationships);
+    assert.deepEqual(f.copies.at(-1).plugins.ReplyPingControl, replies);
 });
 
 test("the native settings open the owned BetterSessions view after restoring its portable options", async () => {
@@ -576,12 +582,13 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
         options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
             plugins: {
                 QuickReply: { enabled: true, shouldMention: 0, ignoreBlockedAndIgnored: true },
-                MessageLoggerEnhanced: { sortNewest: false }
+                MessageLoggerEnhanced: { sortNewest: false, ignoreWebhooks: false }
             }
         })) } }, reply() {}
     });
     assert.equal(f.values.quickReplyShouldMention, "0");
     assert.equal(f.values.messageLoggerSortNewest, false);
+    assert.equal(f.values.messageLoggerIgnoreWebhooks, false);
     const up = f.shortcuts.find(shortcut => shortcut.key === "up");
     assert.equal(up.ctrl, true);
     up.run();

@@ -85,6 +85,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
+    const pingNotifications = registerPingNotifications(host, preferences.PingNotifications, preferences.ReplyPingControl);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
@@ -120,6 +121,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [registerMessageLogger(host, {
             ...preferences.MessageLogger,
+            ignoreWebhooks: preferences.MessageLoggerEnhanced?.ignoreWebhooks,
             sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
@@ -129,7 +131,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { ...preferences.PermissionsViewer, enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
-        [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
+        [pingNotifications, "pingNotificationsEnabled"],
+        [pingNotifications?.reply, "replyPingControlEnabled"],
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],

@@ -273,6 +273,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         CustomTimestamps: "時".repeat(80),
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
         NoReplyMention: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
+        ReplyPingControl: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         Quoter: "時".repeat(32),
         AnonymiseFileNames: "時".repeat(64),
         AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),

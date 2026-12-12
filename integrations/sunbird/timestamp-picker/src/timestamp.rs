@@ -221,18 +221,44 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Composer(Scope),
+    Clipboard(u64),
+}
+
+impl Target {
+    pub fn is_current(self, account: Option<u64>, place: Option<Scope>) -> bool {
+        match self {
+            Self::Composer(scope) => account == Some(scope.account) && place == Some(scope)
+                && scope.account != 0 && scope.channel != 0,
+            Self::Clipboard(owner) => account == Some(owner) && owner != 0,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Output {
+    Insert(String),
+    Copy(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Picker {
-    pub scope: Scope,
+    pub target: Target,
     pub format: Format,
     pub selection: Option<Selection>,
 }
 
 impl Picker {
-    pub fn draft(self, current: Scope) -> Option<String> {
-        if current != self.scope || current.account == 0 || current.channel == 0 {
+    pub fn output(self, account: Option<u64>, place: Option<Scope>) -> Option<Output> {
+        if !self.target.is_current(account, place) {
             return None;
         }
-        Some(timestamp_markup(self.selection?.instant, self.format) + " ")
+        let markup = timestamp_markup(self.selection?.instant, self.format);
+        Some(match self.target {
+            Target::Composer(_) => Output::Insert(markup + " "),
+            Target::Clipboard(_) => Output::Copy(markup),
+        })
     }
 }
 
@@ -289,19 +315,36 @@ mod tests {
         let instant = resolve_local(civil, |_| Some(0)).unwrap();
         let home = Scope { account: 1, channel: 2, guild: Some(3) };
         let mut picker = Picker {
-            scope: home, format: FORMATS[0], selection: Some(Selection { civil, instant })
+            target: Target::Composer(home), format: FORMATS[0], selection: Some(Selection { civil, instant })
         };
-        assert_eq!(picker.draft(home).as_deref(), Some("<t:1709209800> "));
+        assert_eq!(picker.output(Some(home.account), Some(home)), Some(Output::Insert("<t:1709209800> ".to_owned())));
         for key in ["t", "T", "d", "D", "f", "F", "s", "S", "R"] {
             picker.format = format_for(key).unwrap();
-            assert_eq!(picker.draft(home).unwrap(), format!("<t:1709209800:{key}> "));
+            assert_eq!(picker.output(Some(home.account), Some(home)), Some(Output::Insert(format!("<t:1709209800:{key}> "))));
         }
         assert_eq!(format_for("R><@everyone>"), None);
-        assert_eq!(picker.draft(Scope { account: 4, ..home }), None);
-        assert_eq!(picker.draft(Scope { channel: 4, ..home }), None);
-        assert_eq!(picker.draft(Scope { guild: None, ..home }), None);
+        assert_eq!(picker.output(Some(4), Some(Scope { account: 4, ..home })), None);
+        assert_eq!(picker.output(Some(home.account), Some(Scope { channel: 4, ..home })), None);
+        assert_eq!(picker.output(Some(home.account), Some(Scope { guild: None, ..home })), None);
         picker.selection = None;
-        assert_eq!(picker.draft(home), None);
+        assert_eq!(picker.output(Some(home.account), Some(home)), None);
+    }
+
+    #[test]
+    fn settings_can_copy_without_a_composer_and_never_prepare_an_insertion() {
+        let civil = CivilTime::parse("2024-02-29 12:30").unwrap();
+        let instant = resolve_local(civil, |_| Some(0)).unwrap();
+        let mut picker = Picker {
+            target: Target::Clipboard(1), format: format_for("R").unwrap(),
+            selection: Some(Selection { civil, instant }),
+        };
+
+        assert_eq!(picker.output(Some(1), None), Some(Output::Copy("<t:1709209800:R>".to_owned())));
+        assert_eq!(picker.output(Some(2), None), None);
+        assert_eq!(picker.output(None, None), None);
+        picker.selection = None;
+        assert_eq!(picker.output(Some(1), None), None);
+        assert!(!Target::Clipboard(0).is_current(Some(0), None));
     }
 
     #[test]

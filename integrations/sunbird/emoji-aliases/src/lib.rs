@@ -5,5 +5,10 @@
 
 mod aliases;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+mod manager;
+
 #[cfg(target_arch = "wasm32")]
 mod plugin;
+#[cfg(target_arch = "wasm32")]
+mod settings_ui;

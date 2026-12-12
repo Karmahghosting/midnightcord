@@ -9,7 +9,7 @@ import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
-export const maxPortableSettingsBytes = 16_384;
+export const maxPortableSettingsBytes = 32 * 1024;
 
 /** @param {string} text */
 export function isWithinPortableSettingsLimit(text) {
@@ -38,6 +38,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MessageNotifier: "messageNotifierEnabled",
     RelationshipNotifier: "relationshipNotifierEnabled",
     PingNotifications: "pingNotificationsEnabled",
+    ReplyPingControl: "replyPingControlEnabled",
     MutualGroupDMs: "mutualGroupDmsEnabled",
     FriendTags: "friendTagsEnabled",
     FriendshipRanks: "friendshipRanksEnabled",
@@ -281,6 +282,7 @@ export const portableSettingFields = [
     { plugin: "MessageLogger", option: "logEdits", key: "messageLoggerLogEdits" },
     { plugin: "MessageLogger", option: "logDeletes", key: "messageLoggerLogDeletes" },
     { plugin: "MessageLogger", option: "ignoreBots", key: "messageLoggerIgnoreBots" },
+    { plugin: "MessageLoggerEnhanced", option: "ignoreWebhooks", key: "messageLoggerIgnoreWebhooks" },
     { plugin: "MessageLogger", option: "ignoreSelf", key: "messageLoggerIgnoreSelf" },
     { plugin: "MessageLogger", option: "ignoreSelfEdits", key: "messageLoggerIgnoreSelfEdits" },
     { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
@@ -362,6 +364,9 @@ export const portableSettingFields = [
     { plugin: "PingNotifications", option: "dms", key: "pingNotificationsDms" },
     { plugin: "PingNotifications", option: "showInActive", key: "pingNotificationsShowInActive" },
     { plugin: "PingNotifications", option: "ignoreMuted", key: "pingNotificationsIgnoreMuted" },
+    { plugin: "ReplyPingControl", option: "alwaysPingOnReply", key: "replyPingControlAlwaysPingOnReply" },
+    { plugin: "ReplyPingControl", option: "replyPingWhitelist", key: "replyPingControlWhitelist", validateText: isPortableReplyMentionIds },
+    { plugin: "ReplyPingControl", option: "replyPingBlacklist", key: "replyPingControlBlacklist", validateText: isPortableReplyMentionIds },
     { plugin: "MusicControls", option: "showSpotifyControls", key: "musicControlsSpotify" },
     { plugin: "MusicControls", option: "showTidalControls", key: "musicControlsTidal" },
     { plugin: "MusicControls", option: "previousButtonRestartsTrack", key: "musicControlsRestartPrevious" },

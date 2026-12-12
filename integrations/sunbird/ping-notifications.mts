@@ -3,21 +3,30 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { isSnowflake } from "./portable-settings.mjs";
+import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
+import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 
-type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; author?: { id?: unknown; }; };
-type Place = { currentUserId: string | null; channelId: string | null; };
-type Match = { type?: unknown; mentioned?: unknown; };
+type Incoming = {
+    id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; };
+    message_reference?: { type?: unknown; message_id?: unknown; channel_id?: unknown; guild_id?: unknown; };
+};
+type Place = { currentUserId?: string | null; channelId?: string | null; };
+type Match = { type?: unknown; mentioned?: unknown; ownReply?: unknown; };
 type Settings = {
     pingNotificationsEnabled: boolean;
     pingNotificationsMentions: boolean;
     pingNotificationsDms: boolean;
     pingNotificationsShowInActive: boolean;
     pingNotificationsIgnoreMuted: boolean;
+    replyPingControlEnabled: boolean;
+    replyPingControlAlwaysPingOnReply: boolean;
+    replyPingControlWhitelist: string;
+    replyPingControlBlacklist: string;
 };
-type Switch = { type: "switch"; title: string; default: boolean; description?: string; onChange(): void; };
+type Setting<T> = { type: T extends string ? "text" : "switch"; title: string; default: T; description?: string; onChange(): void; };
+type ReplyPreferences = { enabled?: boolean; alwaysPingOnReply?: boolean; replyPingWhitelist?: string; replyPingBlacklist?: string; };
 interface Host {
-    settings: { define(schema: Record<keyof Settings, Switch>): Settings; };
+    settings: { define(schema: { [K in keyof Settings]: Setting<Settings[K]> }): Settings; };
     gateway?: { messageCreate?: unknown; };
     on?(signal: unknown, handler: (message: Incoming) => void): void;
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
@@ -30,6 +39,7 @@ interface Host {
 }
 
 const title = "Notifications de mentions et de DM";
+const replyTitle = "Notifications de réponse";
 const maxPending = 8;
 const maxRecent = 256;
 const maxNotices = 4;
@@ -37,19 +47,40 @@ const notificationDuration = 6_000;
 const hiddenChannel = 1 << 17;
 const hiddenOrSilentMessage = (1 << 6) | (1 << 7) | (1 << 12);
 
-// Select only the flags, channel type and explicit mention match of an exact known message.
-const findAlert = `
+// Reference metadata is checked against both exact cache rows without retrieving message content.
+const verifyReply = `
+    JSON_EXTRACT(message.doc, '$.type') = 19
+    AND COALESCE(JSON_EXTRACT(message.doc, '$.message_reference.type'), 0) = 0
+    AND JSON_EXTRACT(message.doc, '$.message_reference.message_id') = ?8
+    AND COALESCE(JSON_EXTRACT(message.doc, '$.message_reference.channel_id'), ?4) = ?4
+    AND COALESCE(JSON_EXTRACT(message.doc, '$.message_reference.guild_id'), ?5) = ?5
+    AND EXISTS (
+        SELECT 1 FROM (SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?9) AS replied
+        WHERE JSON_EXTRACT(replied.doc, '$.id') = ?8
+            AND JSON_EXTRACT(replied.doc, '$.channel_id') = ?4
+            AND COALESCE(JSON_EXTRACT(replied.doc, '$.guild_id'), ?5) = ?5
+            AND JSON_EXTRACT(replied.doc, '$.author.id') = ?7
+            AND JSON_EXTRACT(replied.doc, '$.type') IN (0, 19)
+            AND COALESCE(JSON_TYPE(replied.doc, '$.webhook_id'), 'null') = 'null'
+            AND COALESCE(JSON_TYPE(replied.doc, '$.deleted'), 'null') IN ('null', 'false')
+            AND COALESCE(JSON_TYPE(replied.doc, '$.deleted_at'), 'null') = 'null'
+            AND COALESCE(JSON_TYPE(replied.doc, '$.redacted'), 'null') IN ('null', 'false')
+            AND (JSON_TYPE(replied.doc, '$.flags') IS NULL OR (JSON_TYPE(replied.doc, '$.flags') = 'integer'
+                AND JSON_EXTRACT(replied.doc, '$.flags') BETWEEN 0 AND 4294967295
+                AND (JSON_EXTRACT(replied.doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
+    )`;
+
+function findAlertQuery(replies: boolean) {
+    return `
 WITH messages_in_cache AS (
-    SELECT CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
-    FROM messages WHERE k = ?1
+    SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?1
 ), channels_in_cache AS (
-    SELECT CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
-    FROM channels WHERE k = ?2
+    SELECT ${logCacheDocument} AS doc FROM channels WHERE k = ?2
 )
 SELECT json_extract(channel.doc, '$.type') AS type,
     EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(message.doc, '$.mentions') = 'array'
         AND json_array_length(message.doc, '$.mentions') <= 100 THEN json_extract(message.doc, '$.mentions') END) AS mention
-        WHERE json_extract(CASE WHEN mention.type = 'object' THEN mention.value END, '$.id') = ?7) AS mentioned
+        WHERE json_extract(CASE WHEN mention.type = 'object' THEN mention.value END, '$.id') = ?7) AS mentioned${replies ? ", (" + verifyReply + ") AS ownReply" : ""}
 FROM messages_in_cache AS message CROSS JOIN channels_in_cache AS channel
 WHERE CAST(json_extract(message.doc, '$.id') AS TEXT) = ?3
     AND CAST(json_extract(message.doc, '$.channel_id') AS TEXT) = ?4
@@ -76,6 +107,10 @@ WHERE CAST(json_extract(message.doc, '$.id') AS TEXT) = ?3
     AND EXISTS (SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN json_valid(CAST(v AS TEXT))
         THEN CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) END = ?7)
 LIMIT 1`;
+}
+
+const findAlert = findAlertQuery(false);
+const findAlertWithReply = findAlertQuery(true);
 
 const sources = {
     dm: "Dans tes messages privés.",
@@ -85,7 +120,7 @@ const sources = {
 
 export function registerPingNotifications(host: Host, defaults: {
     enabled?: boolean; mentions?: boolean; dms?: boolean; showInActive?: boolean; ignoreMuted?: boolean;
-} = {}) {
+} = {}, replyDefaults: ReplyPreferences = {}) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
     if (!messageCreate || typeof host.on !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
@@ -107,8 +142,22 @@ export function registerPingNotifications(host: Host, defaults: {
         pingNotificationsIgnoreMuted: {
             type: "switch", title: "Exiger la vérification des sourdines et du statut Discord", default: defaults.ignoreMuted !== false, onChange: invalidate,
             description: "Désactive ce filtre pour autoriser les alertes supplémentaires sur cette version de Sunbird."
+        },
+        replyPingControlEnabled: { type: "switch", title: replyTitle, default: replyDefaults.enabled === true, onChange: invalidate },
+        replyPingControlAlwaysPingOnReply: {
+            type: "switch", title: "Alerter pour toutes les réponses à mes messages", default: replyDefaults.alwaysPingOnReply === true, onChange: invalidate
+        },
+        replyPingControlWhitelist: {
+            type: "text", title: "Alerter pour les réponses de ces personnes", default: replyList(replyDefaults.replyPingWhitelist), onChange: invalidate
+        },
+        replyPingControlBlacklist: {
+            type: "text", title: "Ignorer les réponses de ces personnes", default: replyList(replyDefaults.replyPingBlacklist), onChange: invalidate
         }
     });
+
+    function replyList(value: unknown) {
+        return typeof value === "string" && parseReplyMentionIds(value) ? value : "";
+    }
 
     function dismiss(key: string) {
         const close = notices.get(key);
@@ -122,13 +171,17 @@ export function registerPingNotifications(host: Host, defaults: {
         for (const key of notices.keys()) dismiss(key);
     }
 
+    function pingEnabled() {
+        return settings.pingNotificationsEnabled === true && (settings.pingNotificationsMentions || settings.pingNotificationsDms);
+    }
+
     function foreground(channel: string) {
-        if (!active || settings.pingNotificationsEnabled !== true || settings.pingNotificationsIgnoreMuted !== false
-            || (!settings.pingNotificationsMentions && !settings.pingNotificationsDms)) return;
+        if (!active || settings.pingNotificationsIgnoreMuted !== false
+            || (!pingEnabled() && settings.replyPingControlEnabled !== true)) return;
         try {
             const place = getPlace();
             if (!isSnowflake(place?.currentUserId) || (account !== undefined && account !== place.currentUserId)
-                || (place.channelId !== null && !isSnowflake(place.channelId))
+                || (place.channelId != null && !isSnowflake(place.channelId))
                 || (settings.pingNotificationsShowInActive !== true && place.channelId === channel)) return;
             return place.currentUserId;
         } catch { }
@@ -138,6 +191,13 @@ export function registerPingNotifications(host: Host, defaults: {
         const { id, channel_id: channel, guild_id: guild, author } = event ?? {};
         const authorId = author?.id;
         if (!isSnowflake(id) || !isSnowflake(channel) || !isSnowflake(authorId) || (guild != null && !isSnowflake(guild))) return;
+        const reference = event.message_reference;
+        const replyId = settings.replyPingControlEnabled === true && event.type === 19
+            && isSnowflake(reference?.message_id) && reference.message_id !== id
+            && (reference.type == null || reference.type === 0)
+            && (reference.channel_id == null || reference.channel_id === channel)
+            && (reference.guild_id == null || reference.guild_id === guild) ? reference.message_id : undefined;
+        if (!replyId && !pingEnabled()) return;
         const owner = foreground(channel);
         if (!owner || owner === authorId) return;
         const key = owner + ":" + id;
@@ -145,18 +205,23 @@ export function registerPingNotifications(host: Host, defaults: {
         const ticket = {};
         const then = generation;
         pending.set(key, ticket);
-        const paddedChannel = channel.padStart(20, "0");
-        const messageKey = paddedChannel + ":" + id.padStart(20, "0");
-        const channelKey = (guild ?? "0").padStart(20, "0") + ":" + paddedChannel;
+        const scope = [logCacheKey(channel, id), logCacheKey(guild ?? "0", channel), id, channel, guild ?? "", authorId, owner];
         try {
-            const rows = await sql<Match>(findAlert, messageKey, channelKey, id, channel, guild ?? "", authorId, owner);
+            const rows = replyId
+                ? await sql<Match>(findAlertWithReply, ...scope, replyId, logCacheKey(channel, replyId))
+                : await sql<Match>(findAlert, ...scope);
             if (generation !== then || foreground(channel) !== owner || pending.get(key) !== ticket || rows.length !== 1) return;
-            const { type, mentioned } = rows[0];
-            const direct = mentioned === 1 && settings.pingNotificationsMentions === true;
-            const dm = type === 1 || type === 3;
-            if (!direct && !(dm && settings.pingNotificationsDms === true)) return;
+            const { type, mentioned, ownReply } = rows[0];
+            const reply = ownReply === 1 && settings.replyPingControlEnabled === true;
+            const blocked = reply ? parseReplyMentionIds(settings.replyPingControlBlacklist) : undefined;
+            const forced = blocked && !blocked.has(authorId)
+                && (settings.replyPingControlAlwaysPingOnReply === true || parseReplyMentionIds(settings.replyPingControlWhitelist)?.has(authorId));
+            const ordinary = pingEnabled();
+            const direct = !reply && ordinary && mentioned === 1 && settings.pingNotificationsMentions === true;
+            const dm = ordinary && (type === 1 || type === 3) && settings.pingNotificationsDms === true;
+            if (!forced && !direct && !dm) return;
             const close = notify({
-                title: direct ? "Nouvelle mention Discord" : "Nouveau message privé Discord",
+                title: forced ? "Nouvelle réponse Discord" : direct ? "Nouvelle mention Discord" : "Nouveau message privé Discord",
                 body: type === 1 ? sources.dm : type === 3 ? sources.group : sources.guild,
                 durationMs: notificationDuration
             });
@@ -175,5 +240,8 @@ export function registerPingNotifications(host: Host, defaults: {
     host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); recent.clear(); });
     try { host.on(messageCreate, message => { void receive(message); }); } catch { return; }
-    return { title, description: "Affiche des alertes locales pour les mentions directes et les messages privés." };
+    return {
+        title, description: "Affiche des alertes locales pour les mentions directes et les messages privés.",
+        reply: { title: replyTitle, description: "Règle les alertes Midnightcord pour les réponses à tes messages." }
+    };
 }

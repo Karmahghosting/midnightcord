@@ -31,18 +31,22 @@ type MessageEvent = {
     guild_id?: unknown;
     author?: { id?: unknown; bot?: unknown; system?: unknown; };
     edited_timestamp?: unknown;
+    webhook_id?: unknown;
 };
 type GatewayEventKind = "create" | "edit" | "delete";
-type JournalEvent = { kind: "create" | "edit"; id: string; author: string; bot?: boolean; edited: string | null; metadataRevision?: object; }
-    | { kind: "watch"; id: string; author: string; bot?: boolean; }
-    | { kind: "delete"; id: string; };
-type Tracked = { author: string; bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number; metadataRevision?: object; };
-type JournalRead = { id: string; revoked: boolean; };
+type MessageOrigin = { author: string; webhookId?: string; };
+type CaptureEvent = MessageOrigin & { id: string; bot?: boolean; } & (
+    { kind: "create" | "edit"; edited: string | null; metadataRevision?: object; } | { kind: "watch"; }
+);
+type JournalEvent = CaptureEvent | { kind: "delete"; id: string; };
+type Tracked = MessageOrigin & { bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number; metadataRevision?: object; };
+type JournalRead = { event: JournalEvent; revoked: boolean; };
 type Journal = {
     scope: MessageLogScope;
     excludedAuthors: ReadonlySet<string>;
     excludedChannels: readonly string[];
     ignoreBots: boolean;
+    ignoreWebhooks: boolean;
     detectGhostPings: boolean;
     indexMedia: boolean;
     metadataUpdates: Map<string, object>;
@@ -57,7 +61,7 @@ type Journal = {
 type Context = Place & { reply(text: string): void; subcommand?: string[]; options?: Record<string, unknown>; };
 type UserMenuContext = { target: "user"; id: string; userId?: string; currentUserId: string | null; };
 type MessageContext = Place & { messageId: string; message?: MessageEvent & {
-    type?: number; flags?: number; webhook_id?: string | null; deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
+    type?: number; flags?: number; deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
 }; };
 type AuthorHistorySelection = { author: string; scope: MessageLogScope; } & (
     { live: Journal; saved?: never; } | { live?: never; saved: MessageLogSnapshot; }
@@ -66,10 +70,10 @@ type HistorySource = { live: Journal; stored?: never; } | { live?: never; stored
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
-    "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs" | "sortNewest", boolean
+    "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreWebhooks" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs" | "sortNewest", boolean
 >> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; };
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
-    | "messageLoggerIgnoreBots" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
+    | "messageLoggerIgnoreBots" | "messageLoggerIgnoreWebhooks" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
     | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Select = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange?(): void; };
@@ -127,10 +131,19 @@ const exclusionsTitle = "Exclusions du journal";
 const archiveExportTitle = "Exporter la copie en JSON";
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
 const defaultView: HistoryView = { filter: { kind: "all" } };
+const discordWebhookEndpoint = /\bdiscord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\//iu;
+
+function observedOrigin(message: MessageEvent): MessageOrigin | undefined {
+    const author = message.author?.id;
+    const webhookId = message.webhook_id ?? undefined;
+    if (isSnowflake(author) && (webhookId === undefined || isSnowflake(webhookId))) return { author, webhookId };
+}
 
 function safeText(value: string) {
     const secrets = inspectSecretText(value);
     if (secrets === "tooLong" || secrets.length) return messageLoggerRedactedText;
+    const routes = value.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\\\//g, "/").replace(/%2f/gi, "/");
+    if (discordWebhookEndpoint.test(routes)) return messageLoggerRedactedText;
     return value.replace(/[\p{Bidi_Control}\uD800-\uDFFF]/gu, "").slice(0, 4_000).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
@@ -180,6 +193,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         messageLoggerIgnoreBots: {
             type: "switch", title: "Ignorer les messages des bots", default: preferences.ignoreBots !== false, onChange: stop
+        },
+        messageLoggerIgnoreWebhooks: {
+            type: "switch", title: "Ignorer les messages des webhooks", default: preferences.ignoreWebhooks !== false, onChange: stop
         },
         messageLoggerIgnoreSelf: { type: "switch", title: "Ignorer mes messages", default: preferences.ignoreSelf === true },
         messageLoggerIgnoreSelfEdits: { type: "switch", title: "Ignorer mes propres modifications", default: preferences.ignoreSelfEdits === true },
@@ -334,9 +350,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return settings.messageLoggerIgnoreBots !== false;
     }
 
+    function ignoresWebhooks() {
+        return settings.messageLoggerIgnoreWebhooks !== false;
+    }
+
     function current(expected: Journal) {
         if (journal !== expected) return false;
-        if (Date.now() >= expected.until || expected.ignoreBots !== ignoresBots() || !sameLogScope(expected.scope, selected())) {
+        if (Date.now() >= expected.until || expected.ignoreBots !== ignoresBots() || expected.ignoreWebhooks !== ignoresWebhooks()
+            || !sameLogScope(expected.scope, selected())) {
             stop();
             return false;
         }
@@ -657,10 +678,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
         const excludedChannels = [...channels.ids];
         const ignoreBots = ignoresBots();
+        const ignoreWebhooks = ignoresWebhooks();
         const detectGhostPings = settings.messageLoggerDetectGhostPings === true;
         const indexMedia = settings.messageLoggerIndexMedia === true;
         const ticket = consent = {};
-        const stillSelected = () => consent === ticket && ignoreBots === ignoresBots()
+        const stillSelected = () => consent === ticket && ignoreBots === ignoresBots() && ignoreWebhooks === ignoresWebhooks()
             && detectGhostPings === (settings.messageLoggerDetectGhostPings === true)
             && indexMedia === (settings.messageLoggerIndexMedia === true) && sameLogScope(scope, selected());
         const allowed = async () => {
@@ -675,6 +697,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (!await allowed()) return;
             const choice = await confirm({
                 title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
+                    + (!ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
                     + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
                     + (indexMedia ? "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche. " : "")
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
@@ -683,7 +706,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (choice !== 0 || !stillSelected()) return;
             if (excludedChannels.length > 0 && (!await allowed() || !stillSelected())) return;
             const next: Journal = {
-                scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, until: Date.now() + lifetime,
+                scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, ignoreWebhooks, until: Date.now() + lifetime,
                 detectGhostPings, indexMedia, metadataUpdates: new Map(),
                 tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
@@ -706,19 +729,21 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     async function consume(expected: Journal, event: JournalEvent, reading: JournalRead) {
         const previous = expected.tracked.get(event.id);
-        const author = event.kind === "delete" ? previous?.author : event.author;
+        const origin = event.kind === "delete" ? previous : event;
+        const author = origin?.author;
+        const webhook = origin?.webhookId ? { id: origin.webhookId, authorId: origin.author } : undefined;
         if (author && ignoresAuthor(expected, author)) {
             expected.tracked.delete(event.id);
             return;
         }
         if (event.kind === "delete" && (!previous || (previous.bot && expected.ignoreBots))) return;
         if ((event.kind === "watch" || event.kind === "create") && previous) return;
-        if (event.kind === "edit" && (previous?.author !== event.author
+        if (event.kind === "edit" && (previous?.author !== event.author || previous.webhookId !== event.webhookId
             || previous.edited === event.edited || (previous.edited && Date.parse(previous.edited) > Date.parse(event.edited ?? "")))) return;
         const activeRead = () => current(expected) && !reading.revoked;
         const readForCapture = async () => {
             const snapshot = await read(expected.scope, event.id, expected.excludedChannels, !expected.ignoreBots,
-                expected.detectGhostPings && event.kind !== "delete", expected.indexMedia && event.kind !== "delete");
+                expected.detectGhostPings && event.kind !== "delete", expected.indexMedia && event.kind !== "delete", webhook);
             if (activeRead() && snapshot?.state === "excluded") {
                 stop();
                 ui.toast?.("Journal arrêté : la catégorie de ce salon est exclue ou indisponible.");
@@ -749,8 +774,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 const ghostPing = expected.detectGhostPings && verifiedMetadata ? previous.mention : undefined;
                 const media = expected.indexMedia && verifiedMetadata ? previous.media : undefined;
                 append(expected, {
-                    kind: "delete", messageId: event.id, authorId: previous.author, timestamp: Date.now(), before: previous.text,
-                    ...(ghostPing && { ghostPing }), ...(media && { media })
+                    kind: "delete", messageId: event.id, timestamp: Date.now(), before: previous.text,
+                    ...(!previous.webhookId && { authorId: previous.author }), ...(ghostPing && { ghostPing }), ...(media && { media })
                 });
             }
             return;
@@ -761,10 +786,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (event.kind === "edit") expected.tracked.delete(event.id);
             return;
         }
-        const text = safeText(witness.content);
+        const text = webhook && witness.content.includes(webhook.id) ? messageLoggerRedactedText : safeText(witness.content);
         expected.tracked.delete(event.id);
         expected.tracked.set(event.id, {
-            author: event.author, bot: witness.bot, text, edited: witness.editedTimestamp,
+            author: event.author, webhookId: event.webhookId, bot: witness.bot, text, edited: witness.editedTimestamp,
             ...(witness.mention && { mention: witness.mention }), ...(witness.media && { media: witness.media }),
             metadataRevision: event.kind === "edit" ? event.metadataRevision : undefined
         });
@@ -778,8 +803,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             && (!settings.messageLoggerIgnoreSelfEdits || event.author !== expected.scope.accountId)) {
             const media = expected.indexMedia && expected.metadataUpdates.get(event.id) === event.metadataRevision ? witness.media : undefined;
             append(expected, {
-                kind: "edit", messageId: event.id, authorId: witness.authorId, timestamp: Date.now(), before: previous.text, after: text,
-                ...(media && { media })
+                kind: "edit", messageId: event.id, timestamp: Date.now(), before: previous.text, after: text,
+                ...(!webhook && { authorId: witness.authorId }), ...(media && { media })
             });
         }
     }
@@ -796,7 +821,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             while (current(expected)) {
                 const event = expected.pending.shift();
                 if (!event) return;
-                const reading = expected.reading = { id: event.id, revoked: false };
+                const reading = expected.reading = { event, revoked: false };
                 try { await consume(expected, event, reading); } catch { }
                 finally {
                     expected.reading = undefined;
@@ -807,7 +832,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function hasMetadataSource(expected: Journal, id: string) {
-        return expected.tracked.has(id) || (expected.reading?.id === id && !expected.reading.revoked)
+        return expected.tracked.has(id) || (expected.reading?.event.id === id && !expected.reading.revoked)
             || expected.pending.some(event => event.id === id);
     }
 
@@ -828,15 +853,20 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return revision;
     }
 
+    function knownOrigin(expected: Journal, id: string): MessageOrigin | undefined {
+        const tracked = expected.tracked.get(id);
+        if (tracked) return tracked;
+        const reading = expected.reading;
+        if (reading?.event.id === id && !reading.revoked && reading.event.kind !== "delete") return reading.event;
+        return expected.pending.find((event): event is CaptureEvent => event.id === id && event.kind !== "delete");
+    }
+
     function observe(kind: GatewayEventKind, message: MessageEvent, ok: boolean) {
         const expected = journal;
         if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId) return;
         const matchingGuild = message.guild_id === expected.scope.guildId;
-        // An accepted partial update invalidates earlier metadata even without an author or version.
-        const metadataRevision = (expected.detectGhostPings || expected.indexMedia) && kind === "edit" && isSnowflake(message.id)
-            && (matchingGuild || message.guild_id == null) ? trackMetadataRevision(expected, message.id) : undefined;
-        if (!matchingGuild) return;
         if (kind === "delete") {
+            if (!matchingGuild) return;
             const ids = Array.isArray(message.ids) ? message.ids : [message.id];
             if (ids.length > maxBatch) return;
             for (const id of new Set(ids)) {
@@ -845,15 +875,30 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }
         } else {
             const id = message.id;
-            const author = message.author?.id;
+            if (!isSnowflake(id) || (!matchingGuild && message.guild_id != null)) return;
+            const origin = observedOrigin(message);
             const bot = message.author?.bot;
             const edited = message.edited_timestamp ?? null;
-            if (!isSnowflake(id) || !isSnowflake(author) || expected.excludedAuthors.has(author) || expected.pending.length >= maxPending
-                || (bot !== undefined && typeof bot !== "boolean") || (bot === true && expected.ignoreBots)
-                || (message.author?.system !== undefined && message.author.system !== false)
-                || (kind === "edit" && (typeof edited !== "string" || edited.length > 40 || !Number.isFinite(Date.parse(edited))))
-                || (kind === "create" && edited !== null)) return;
-            expected.pending.push({ kind, id, author, bot, edited: kind === "edit" ? edited as string : null, metadataRevision });
+            const validVersion = kind === "create" ? edited === null
+                : typeof edited === "string" && edited.length <= 40 && Number.isFinite(Date.parse(edited));
+            const accepted = matchingGuild && origin !== undefined
+                && !(origin.webhookId && expected.ignoreWebhooks) && !expected.excludedAuthors.has(origin.author) && expected.pending.length < maxPending
+                && (bot === undefined || typeof bot === "boolean") && !(bot === true && expected.ignoreBots)
+                && (message.author?.system === undefined || message.author.system === false) && validVersion;
+            if (kind === "edit" && (!expected.ignoreWebhooks || message.webhook_id != null)) {
+                const previous = knownOrigin(expected, id);
+                // A webhook edit must repeat its exact author and origin, even across a pending read.
+                if (previous && (previous.webhookId || message.webhook_id != null)
+                    && (!accepted || previous.author !== origin?.author || previous.webhookId !== origin?.webhookId)) {
+                    discardCaptures(expected, new Set([id]));
+                    return;
+                }
+            }
+            // An accepted partial update invalidates earlier metadata even without an author or version.
+            const metadataRevision = (expected.detectGhostPings || expected.indexMedia) && kind === "edit"
+                ? trackMetadataRevision(expected, id) : undefined;
+            if (!accepted || !origin) return;
+            expected.pending.push({ kind, id, ...origin, bot, edited: kind === "edit" ? edited as string : null, metadataRevision });
         }
         void drain(expected);
     }
@@ -870,33 +915,38 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const { messageId, message, channelId, guildId } = context;
         const { scope } = expected;
         const bot = message?.author?.bot;
+        const origin = message && observedOrigin(message);
         if (!isSnowflake(messageId) || message?.id !== messageId || channelId !== scope.channelId
             || message.channel_id !== scope.channelId || (guildId != null && guildId !== scope.guildId)
             || (message.guild_id != null && message.guild_id !== scope.guildId)
             || resolveSunbirdCommandAccount(ui, context) !== scope.accountId
-            || (message.type !== 0 && message.type !== 19) || !isSnowflake(message.author?.id)
-            || message.webhook_id != null || !hasVisibleMessageFlags(message.flags)
+            || (message.type !== 0 && message.type !== 19) || !origin || (origin.webhookId && expected.ignoreWebhooks)
+            || !hasVisibleMessageFlags(message.flags)
             || (message.deleted != null && message.deleted !== false) || message.deleted_at != null
             || (message.redacted != null && message.redacted !== false)
             || (bot !== undefined && typeof bot !== "boolean") || (bot === true && expected.ignoreBots)
-            || (message.author.system !== undefined && message.author.system !== false)
-            || ignoresAuthor(expected, message.author.id)) return;
-        return { expected, messageId, author: message.author.id, bot };
+            || (message.author?.system !== undefined && message.author.system !== false)
+            || ignoresAuthor(expected, origin.author)) return;
+        return { expected, messageId, origin, bot };
     }
 
     function hasHistory(expected: Journal, id: string) {
         return expected.events.some(entry => entry.messageId === id);
     }
 
-    function discardLiveMessages(expected: Journal, ids: ReadonlySet<string>) {
-        expected.revision++;
-        expected.events = expected.events.filter(entry => !ids.has(entry.messageId));
+    function discardCaptures(expected: Journal, ids: ReadonlySet<string>) {
         expected.pending = expected.pending.filter(event => !ids.has(event.id));
-        if (expected.reading && ids.has(expected.reading.id)) expected.reading.revoked = true;
+        if (expected.reading && ids.has(expected.reading.event.id)) expected.reading.revoked = true;
         for (const id of ids) {
             expected.tracked.delete(id);
             pruneMetadataRevision(expected, id);
         }
+    }
+
+    function discardLiveMessages(expected: Journal, ids: ReadonlySet<string>) {
+        expected.revision++;
+        expected.events = expected.events.filter(entry => !ids.has(entry.messageId));
+        discardCaptures(expected, ids);
     }
 
     function authorMenuTarget(context: UserMenuContext, scope: MessageLogScope) {
@@ -966,8 +1016,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             onPress(context) {
                 const found = messageInScope(context);
                 if (!found || found.expected.pending.length >= maxPending) return;
-                const { expected, messageId, author, bot } = found;
-                expected.pending.push({ kind: "watch", id: messageId, author, bot });
+                const { expected, messageId, origin, bot } = found;
+                expected.pending.push({ kind: "watch", id: messageId, ...origin, bot });
                 void drain(expected);
             }
         }),

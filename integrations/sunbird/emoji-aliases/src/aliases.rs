@@ -151,6 +151,13 @@ impl Aliases {
         Ok(())
     }
 
+    pub fn remove_if_unchanged(&mut self, name: &str, expected: &str) -> Result<(), &'static str> {
+        if self.0.get(name).map(String::as_str) != Some(expected) {
+            return Err("Cet alias a changé. Rouvre la liste pour le retirer.");
+        }
+        self.remove(name)
+    }
+
     pub fn remove(&mut self, input: &str) -> Result<(), &'static str> {
         let name = alias_name(input).ok_or("Utilise un alias de 2 à 32 lettres, chiffres ou underscores.")?;
         self.0.remove(&name).map(|_| ()).ok_or("Cet alias est introuvable.")
@@ -220,5 +227,17 @@ mod tests {
         assert!(book.insert("first", "🇦🇦").is_ok());
         assert_eq!(book.rows().count(), MAX_ALIASES);
         assert!(book.remove("flag0").is_err());
+    }
+
+    #[test]
+    fn checks_the_selected_alias_and_emoji_before_removal() {
+        let mut book = Aliases::default();
+        book.insert("test", "🙂").unwrap();
+        assert!(book.remove_if_unchanged("test", "😎").is_err());
+        assert_eq!(book.rows().collect::<Vec<_>>(), [("test", "🙂")]);
+        book.remove_if_unchanged("test", "🙂").unwrap();
+        book.insert("test", "😎").unwrap();
+        assert!(book.remove_if_unchanged("test", "🙂").is_err());
+        assert_eq!(book.rows().collect::<Vec<_>>(), [("test", "😎")]);
     }
 }

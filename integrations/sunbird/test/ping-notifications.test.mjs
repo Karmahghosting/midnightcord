@@ -17,7 +17,7 @@ const second = "823456789012345678";
 const nextId = n => String(BigInt(first) + BigInt(n));
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 
-function fixture(t, { defaults = { enabled: true, ignoreMuted: false }, readGate } = {}) {
+function fixture(t, { defaults = { enabled: true, ignoreMuted: false }, replies, readGate } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE messages(k TEXT PRIMARY KEY,v TEXT);");
     t.after(() => db.close());
@@ -57,7 +57,7 @@ function fixture(t, { defaults = { enabled: true, ignoreMuted: false }, readGate
             return db.prepare(query).all(...args);
         } },
         ui, onAccountSwitch(listener) { switchAccount = listener; }, onUnload(listener) { unload = listener; }
-    }, defaults);
+    }, defaults, replies);
     async function flush() { await new Promise(resolve => setImmediate(resolve)); }
     return {
         module, place, notices, queries, receive, switchAccount, unload, flush, settings,
@@ -70,6 +70,10 @@ function fixture(t, { defaults = { enabled: true, ignoreMuted: false }, readGate
             const event = { id, channel_id: channel, ...(guild && { guild_id: guild }), author: { id: peer } };
             messages.run(key(channel, id), JSON.stringify({ ...event, type: 0, content: "synthetic private body", ...fields }));
             return event;
+        },
+        addReply(id, parent, { channel = channelId, guild = guildId, fields = {}, reference = {} } = {}) {
+            const message_reference = { message_id: parent, channel_id: channel, ...(guild && { guild_id: guild }), ...reference };
+            return { ...this.addMessage(id, channel, guild, { type: 19, message_reference, ...fields }), type: 19, message_reference };
         },
         async push(event) { receive(event); await flush(); }
     };
@@ -170,6 +174,66 @@ test("checks the foreground channel again after a lookup and clears notices on a
     await f.push(event);
     assert.equal(f.notices.length, 1);
     f.unload();
+});
+
+test("ReplyPingControl alone alerts for allowed replies to the active user's exact message", async t => {
+    const f = fixture(t, { defaults: { ignoreMuted: false }, replies: { enabled: true, replyPingWhitelist: peer } });
+    f.addChannel();
+    f.addMessage(first, channelId, guildId, { author: { id: account } });
+    const reply = f.addReply(second, first);
+    await f.push(reply);
+    await f.push(reply);
+    assert.deepEqual(f.notices, [{ title: "Nouvelle réponse Discord", body: "Dans un salon de serveur.", durationMs: 6_000, closed: false }]);
+    assert.match(f.queries[0].query, /AS ownReply/);
+    assert.doesNotMatch(f.queries[0].query, /\$\.content|\$\.embeds/u);
+    assert.deepEqual(f.queries[0].args.slice(-3), [account, first, key(channelId, first)]);
+    f.set("replyPingControlAlwaysPingOnReply", true);
+    f.set("replyPingControlBlacklist", peer);
+    await f.push(f.addReply(nextId(2), first));
+    assert.equal(f.notices.length, 1);
+    f.set("replyPingControlBlacklist", "invalid");
+    await f.push(f.addReply(nextId(3), first));
+    assert.equal(f.notices.length, 1);
+});
+
+test("does not elevate forged, cross-channel, wrong-author, hidden, webhook or silent replies", async t => {
+    const f = fixture(t, { defaults: { ignoreMuted: false }, replies: { enabled: true, alwaysPingOnReply: true } });
+    f.addChannel();
+    const fake = f.addReply(nextId(1), first);
+    await f.push(fake);
+    f.addMessage(first, channelId, guildId, { author: { id: peer } });
+    await f.push(fake);
+    f.addMessage(first, channelId, guildId, { author: { id: account }, webhook_id: activeChannel });
+    await f.push(fake);
+    f.addMessage(first, channelId, guildId, { author: { id: account }, deleted: true });
+    await f.push(fake);
+    f.addMessage(first, channelId, guildId, { author: { id: account }, flags: 1 << 14 });
+    await f.push(fake);
+    f.addMessage(first, channelId, guildId, { author: { id: account } });
+    await f.push(f.addReply(nextId(2), first, { fields: { flags: 1 << 12 } }));
+    await f.push(f.addReply(nextId(3), first, { reference: { channel_id: privateChannel } }));
+    await f.push(f.addReply(nextId(4), first, { reference: { type: 1 } }));
+    await f.push({ ...fake, message_reference: { ...fake.message_reference, message_id: nextId(9) } });
+    assert.deepEqual(f.notices, []);
+    // This returns after the cache receives the exact matching reply.
+    await f.push(fake);
+    assert.equal(f.notices.length, 1);
+});
+
+test("reply policy suppresses only verified reply pings and preserves ordinary DM notices", async t => {
+    const f = fixture(t, { replies: { enabled: true } });
+    f.addChannel();
+    f.addChannel(privateChannel, null);
+    f.addMessage(first, channelId, guildId, { author: { id: account } });
+    await f.push(f.addReply(second, first, { fields: { mentions: [{ id: account }] } }));
+    await f.push(f.addMessage(nextId(1), channelId, guildId, { mentions: [{ id: account }] }));
+    assert.deepEqual(f.notices.map(notice => notice.title), ["Nouvelle mention Discord"]);
+    f.addMessage(nextId(2), privateChannel, null, { author: { id: account } });
+    await f.push(f.addReply(nextId(3), nextId(2), { channel: privateChannel, guild: null, fields: { mentions: [{ id: account }] } }));
+    assert.equal(f.notices[1].title, "Nouveau message privé Discord");
+    f.set("replyPingControlEnabled", false);
+    await f.push(f.addReply(nextId(4), first, { fields: { mentions: [{ id: account }] } }));
+    assert.equal(f.notices[2].title, "Nouvelle mention Discord");
 });
 
 test("requires an actual public callback, scoped cache and native alert API", () => {

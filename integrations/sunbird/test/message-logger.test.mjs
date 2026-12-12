@@ -27,7 +27,7 @@ const liveEraseDisplayed = page => page.sections.flatMap(section => section.butt
 
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true) {
     const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = {}, botPolicies = [];
+    const settings = {}, botPolicies = [], webhookPolicies = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
     let cacheAvailable = true;
@@ -48,16 +48,24 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             return settings;
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
-        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots) {
+        stores: { async sql(
+            _query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
+        ) {
             if (messageId === undefined) {
                 if (scopeReadBarrier) await scopeReadBarrier;
                 return cacheAvailable ? [{ result: cacheMessage && categoryExcluded ? "excluded" : "verified" }] : [];
             }
             reads.push({ cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId });
             botPolicies.push(allowBots);
-            const snapshot = records.get(messageId) ?? { state: "absent" };
+            webhookPolicies.push(webhookId ? { id: webhookId, authorId: webhookAuthor } : undefined);
+            const stored = records.get(messageId);
+            const { webhookId: recordedWebhook, ...snapshot } = stored ?? { state: "absent" };
             if (readBarrier) await readBarrier;
-            return categoryExcluded && excludedChannels !== "[]" ? [{ state: "excluded" }] : [snapshot];
+            if (categoryExcluded && excludedChannels !== "[]") return [{ state: "excluded" }];
+            if (stored && ((recordedWebhook ?? "") !== webhookId || (webhookId && webhookAuthor !== snapshot.authorId))) {
+                return [{ state: "unproven" }];
+            }
+            return [snapshot];
         } },
         ui: {
             ...(supportsInput && { supportsRevocablePageInput: true }),
@@ -85,7 +93,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, tick,
+        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -95,6 +103,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         get prompt() { return prompt; },
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
         setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
+        setIgnoreWebhooks(value) { settings.messageLoggerIgnoreWebhooks = value; schema.messageLoggerIgnoreWebhooks.onChange(); },
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
         setPageSize(value) { settings.messageLoggerPageSize = value; schema.messageLoggerPageSize.onChange(); },
@@ -115,9 +124,9 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind, mediaMask) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind, mediaMask, webhookId) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind, mediaMask });
+            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind, mediaMask, webhookId });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -1850,4 +1859,128 @@ test("cancels a save when its approved retention changes, including change-and-r
     await f.tick();
     const [sixHours] = disk.values();
     assert.equal(sixHours.expiresAt - sixHours.savedAt, 21_600_000);
+});
+
+test("webhook capture additionally requires the native setting, exact bot policy and fresh consent", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    const webhookId = "623456789012345678";
+    const payload = { webhook_id: webhookId, author: { id: webhookId, bot: true } };
+    assert.equal(f.settings.messageLoggerIgnoreWebhooks, true);
+    f.setIgnoreBots(false);
+    await f.start();
+    assert.doesNotMatch(f.prompt.sheet.text, /messages de webhooks/);
+    f.makeRecord("Webhook", null, id, webhookId, 1, undefined, undefined, webhookId);
+    f.emit("create", payload);
+    assert.equal(f.reads.length, 0);
+    f.setIgnoreWebhooks(false);
+    f.emit("create", payload);
+    assert.equal(f.reads.length, 0);
+
+    f.setIgnoreBots(true);
+    await f.start();
+    assert.match(f.prompt.sheet.text, /messages de webhooks visibles/);
+    f.emit("create", payload);
+    assert.equal(f.reads.length, 0);
+    f.setIgnoreBots(false);
+    await f.start();
+    f.emit("create", payload);
+    await f.tick();
+    assert.deepEqual(f.webhookPolicies, [{ id: webhookId, authorId: webhookId }]);
+});
+
+test("uses a stable webhook origin for witnessed edits and deletions without storing any webhook identity or admin route", async t => {
+    const disk = new Map(), f = fixture({ ignoreWebhooks: false, ignoreBots: false }, disk);
+    t.after(f.unload);
+    const webhookId = "623456789012345678";
+    const payload = { webhook_id: webhookId, author: { id: webhookId, bot: true } };
+    const withWebhook = (content, stamp = null) => f.makeRecord(content, stamp, id, webhookId, 1, undefined, undefined, webhookId);
+    await f.start();
+    withWebhook("Webhook avant");
+    f.emit("create", payload);
+    await f.tick();
+    const adminId = "723456789012345678";
+    const admin = "https://discord.com/api/v10/webhooks/" + adminId + "/fixture-admin-token";
+    withWebhook(admin, edited);
+    f.emit("edit", { ...payload, edited_timestamp: edited });
+    await f.tick();
+    withWebhook("Webhook après", later);
+    f.emit("edit", { ...payload, edited_timestamp: later });
+    await f.tick();
+    withWebhook(undefined);
+    f.emit("delete", { author: undefined });
+    await f.tick();
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [snapshot] = disk.values();
+    assert.deepEqual(snapshot.entries.map(row => [row.kind, row.before, row.after]), [
+        ["delete", "Webhook après", undefined],
+        ["edit", "[texte sensible masqué]", "Webhook après"],
+        ["edit", "Webhook avant", "[texte sensible masqué]"]
+    ]);
+    assert.ok(snapshot.entries.every(row => !Object.hasOwn(row, "authorId")));
+    assert.doesNotMatch(JSON.stringify(snapshot), new RegExp(webhookId + "|" + adminId + "|fixture-admin-token|https://discord.com"));
+    assert.deepEqual(f.webhookPolicies, Array(4).fill({ id: webhookId, authorId: webhookId }));
+});
+
+test("drops an accepted partial or divergent webhook origin including a create read still in flight", async t => {
+    const webhookId = "623456789012345678";
+    const alternate = "723456789012345678";
+    const payload = { webhook_id: webhookId, author: { id: author } };
+    for (const [mode, changed] of [
+        ["pending", { webhook_id: undefined, author: undefined, guild_id: undefined }],
+        ["established", { webhook_id: alternate }],
+        ["established", { author: { id: alternate } }],
+        ["established", { edited_timestamp: undefined }],
+        ["cache only", {}]
+    ]) {
+        const f = fixture({ ignoreWebhooks: false });
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Ancienne version", null, id, author, 0, undefined, undefined, webhookId);
+        const gate = mode === "pending" && Promise.withResolvers();
+        if (gate) f.barrier(gate.promise);
+        f.emit("create", payload);
+        if (!gate) await f.tick();
+        if (mode === "cache only") f.makeRecord("Cache divergent", edited, id, author, 0, undefined, undefined, alternate);
+        f.emit("edit", { ...payload, edited_timestamp: edited, ...changed });
+        if (gate) {
+            f.barrier(undefined);
+            gate.resolve();
+        }
+        await f.tick();
+        f.makeRecord(undefined);
+        f.emit("delete");
+        await f.tick();
+        f.run("afficher");
+        assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucune modification ni suppression enregistrée."));
+    }
+});
+
+test("watches an explicitly selected webhook only when its cache origin matches the native message menu", async t => {
+    const f = fixture({ ignoreWebhooks: false });
+    t.after(f.unload);
+    await f.start();
+    const webhookId = "623456789012345678";
+    const context = f.messageContext();
+    context.message.webhook_id = webhookId;
+    const watch = f.actions.get("Suivre ce message dans le journal");
+    f.makeRecord("Témoin d’un autre webhook", null, id, author, 0, undefined, undefined, "723456789012345678");
+    assert.equal(watch.visible(context), true);
+    watch.onPress(context);
+    await f.tick();
+    assert.equal(watch.visible(context), true);
+    f.makeRecord("Témoin exact", null, id, author, 0, undefined, undefined, webhookId);
+    watch.onPress(context);
+    await f.tick();
+    assert.equal(watch.visible(context), false);
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Témoin exact/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Témoin d’un autre webhook/);
 });

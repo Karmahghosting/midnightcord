@@ -91,7 +91,7 @@ test("simultaneous and recent polls share a single source result", async t => {
 
 test("load errors and oversized responses are bounded and redacted", async t => {
     const marker = "fixture-sensitive-value";
-    for (const load of [() => { throw new Error(marker); }, () => ({ unexpected: marker.repeat(1024) })]) {
+    for (const load of [() => { throw new Error(marker); }, () => ({ unexpected: marker.repeat(Math.ceil(maxPortableSettingsBytes / marker.length) + 1) })]) {
         const session = await startSunbirdCloudLoopback(load, { port: 0 });
         t.after(session.close);
         const reply = await request(session.port, { headers: { Authorization: `Bearer ${session.code}` } });

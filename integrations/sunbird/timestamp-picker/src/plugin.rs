@@ -5,28 +5,30 @@
  */
 
 use super::timestamp::{
-    CivilTime, FORMATS, Picker, Scope, Selection, TimeError, current_civil_time, format_for, resolve_local,
-    timestamp_markup,
+    CivilTime, FORMATS, Output, Picker, Scope, Selection, Target, TimeError, current_civil_time, format_for,
+    resolve_local, timestamp_markup,
 };
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
     host::{current_user, local_offset, now},
+    settings::{Kind, Spec, define},
     types::{Icon, Place},
     ui::{
         Align, Button, ButtonStyle, Component, Dialog, DialogSize, Input, InputStyle, Mounted,
-        Node, Select, SelectEntry, Space, Stack, Text, TextStyle, UiError, current_place,
+        Node, Select, SelectEntry, Space, Stack, Text, TextStyle, UiError, copy, current_place,
         insert_composer, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::Slot;
 
+const OPEN_KEY: &str = "openTimestampPicker";
 const COMPOSER: u32 = 1;
 const ROOT: u32 = 0;
 const DATE: u32 = 1;
 const FORMAT: u32 = 2;
 const PREVIEW: u32 = 3;
-const INSERT: u32 = 4;
+const CONFIRM: u32 = 4;
 const FIRST_DIALOG: u32 = 8;
 const CALENDAR_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-2 .89-2 2v14c0 1.11.89 2 2 2h14c1.11 0 2-.89 2-2V5c0-1.11-.89-2-2-2zm0 16H5V8h14v11zM7 10h5v5H7z"/></svg>"#;
 
@@ -45,16 +47,21 @@ struct ActiveDialog {
     error: &'static str,
 }
 
-fn context(place: Place) -> Option<Scope> {
+fn account() -> Option<u64> {
+    current_user().filter(|&id| id != 0)
+}
+
+fn context(place: Place, account: Option<u64>) -> Option<Scope> {
     Some(Scope {
-        account: current_user().filter(|&id| id != 0)?,
+        account: account?,
         channel: place.channel.filter(|&id| id != 0)?,
         guild: place.guild,
     })
 }
 
-fn same_scope(scope: Scope) -> bool {
-    context(current_place()) == Some(scope)
+fn is_current(target: Target) -> bool {
+    let owner = account();
+    target.is_current(owner, context(current_place(), owner))
 }
 
 fn panel(gap: Space) -> Component {
@@ -65,9 +72,13 @@ fn label(value: String, style: TextStyle) -> Component {
     Component::Text(Text { value, style, color: None })
 }
 
-fn insert_button(disabled: bool) -> Component {
+fn confirm_button(target: Target, disabled: bool) -> Component {
+    let label = match target {
+        Target::Composer(_) => "Insérer dans le message",
+        Target::Clipboard(_) => "Copier le code",
+    };
     Component::Button(Button {
-        label: "Insérer dans le message".to_owned(), icon: None, style: ButtonStyle::Primary,
+        label: label.to_owned(), icon: None, style: ButtonStyle::Primary,
         active: false, disabled,
     })
 }
@@ -89,7 +100,7 @@ fn preview_text(picker: Picker, error: &str, now: i64) -> String {
     format!("Aperçu local : {approximate}\n{}{note}", timestamp_markup(instant, picker.format))
 }
 
-fn show_picker(scope: Scope) -> Result<ActiveDialog, UiError> {
+fn show_picker(target: Target) -> Result<ActiveDialog, UiError> {
     let tag = DIALOG_TAG.get().wrapping_add(FIRST_DIALOG).max(FIRST_DIALOG);
     DIALOG_TAG.set(tag);
     let now_ms = now();
@@ -99,7 +110,7 @@ fn show_picker(scope: Scope) -> Result<ActiveDialog, UiError> {
         Ok(selection) => (Some(selection), ""),
         Err(error) => (None, error),
     };
-    let picker = Picker { scope, format: FORMATS[0], selection };
+    let picker = Picker { target, format: FORMATS[0], selection };
     let root = Node::create(tag + ROOT, &panel(Space::Sm))?;
     root.insert(&Node::create(tag + ROOT, &label("Date et heure locales".to_owned(), TextStyle::Label))?, None);
     root.insert(
@@ -120,12 +131,15 @@ fn show_picker(scope: Scope) -> Result<ActiveDialog, UiError> {
     );
     let preview = Node::create(tag + PREVIEW, &label(preview_text(picker, error, now_seconds()), TextStyle::Body))?;
     root.insert(&preview, None);
-    let confirm = Node::create(tag + INSERT, &insert_button(selection.is_none()))?;
+    let confirm = Node::create(tag + CONFIRM, &confirm_button(target, selection.is_none()))?;
     // The confirmation is in the page body. Enter in the date field must never
     // invoke the dialog's default footer action and insert an unconfirmed date.
     root.insert(&confirm, None);
     let mounted = open_dialog(&Dialog {
-        title: "Insérer un horodatage".to_owned(),
+        title: match target {
+            Target::Composer(_) => "Insérer un horodatage",
+            Target::Clipboard(_) => "Créer un horodatage",
+        }.to_owned(),
         subtitle: None,
         size: DialogSize::Medium,
     }, &root, None)?;
@@ -139,7 +153,7 @@ fn now_seconds() -> i64 {
 impl ActiveDialog {
     fn refresh(&self) {
         let _ = self.preview.update(&label(preview_text(self.picker, self.error, now_seconds()), TextStyle::Body));
-        let _ = self.confirm.update(&insert_button(self.picker.selection.is_none()));
+        let _ = self.confirm.update(&confirm_button(self.picker.target, self.picker.selection.is_none()));
     }
 
     fn edit_date(&mut self, value: &str) {
@@ -164,26 +178,58 @@ impl ActiveDialog {
     }
 }
 
+fn open_picker(target: Target) {
+    if !is_current(target)
+        || OPEN.with_borrow(|opened| opened.as_ref().is_some_and(|dialog| dialog.picker.target == target))
+    {
+        return;
+    }
+    OPEN.replace(None);
+    match show_picker(target) {
+        Ok(dialog) => OPEN.set(Some(dialog)),
+        Err(_) => toast("Impossible d’ouvrir le sélecteur d’horodatage."),
+    }
+}
+
 struct MidnightcordTimestampPicker;
 
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [],
-    description: "Insère un horodatage Discord depuis le sélecteur du composeur.",
+    description: "Crée un horodatage Discord dans les réglages ou depuis le composeur.",
     author: "Midnightcord, port de SendTimestamps",
     version: "0.1.0",
     enabled: false,
 )]
 impl Plugin for MidnightcordTimestampPicker {
     async fn init() -> Result<(), String> {
+        define(&[Spec {
+            key: OPEN_KEY.to_owned(),
+            title: "Créer un horodatage à copier".to_owned(),
+            description: None,
+            kind: Kind::Button(Some(Icon::Svg(CALENDAR_ICON.to_owned()))),
+        }]);
+
         let button = Node::create(COMPOSER, &Component::Button(Button {
             label: "Insérer un horodatage".to_owned(),
             icon: Some(Icon::Svg(CALENDAR_ICON.to_owned())),
             style: ButtonStyle::Icon, active: false, disabled: false,
-        })).map_err(|error| error.name())?;
-        let mounted = mount(Slot::ComposerActions.name(), &button).map_err(|error| error.name())?;
-        BUTTON.set(Some(mounted));
+        }));
+        if let Ok(button) = button {
+            BUTTON.set(mount(Slot::ComposerActions.name(), &button).ok());
+        }
         Ok(())
+    }
+
+    async fn setting_pressed(key: String) {
+        if key != OPEN_KEY {
+            return;
+        }
+        let Some(owner) = account() else {
+            toast("Compte Discord actif indisponible.");
+            return;
+        };
+        open_picker(Target::Clipboard(owner));
     }
 
     async fn account_switched(_user: u64) {
@@ -192,23 +238,17 @@ impl Plugin for MidnightcordTimestampPicker {
 
     async fn ui_event(tag: u32, event: Event, place: Place) {
         if tag == COMPOSER && matches!(event, Event::Press) {
-            let Some(scope) = context(place).filter(|&scope| same_scope(scope)) else { return };
-            if OPEN.with_borrow(|opened| opened.as_ref().is_some_and(|dialog| dialog.picker.scope == scope)) {
-                return;
-            }
-            OPEN.replace(None);
-            match show_picker(scope) {
-                Ok(dialog) => { OPEN.set(Some(dialog)); }
-                Err(_) => toast("Impossible d’ouvrir le sélecteur d’horodatage."),
+            if let Some(scope) = context(place, account()) {
+                open_picker(Target::Composer(scope));
             }
             return;
         }
 
-        let Some((base, scope)) = OPEN.with_borrow(|opened| opened.as_ref().map(|dialog| (dialog.tag, dialog.picker.scope))) else {
+        let Some((base, target)) = OPEN.with_borrow(|opened| opened.as_ref().map(|dialog| (dialog.tag, dialog.picker.target))) else {
             return;
         };
-        let Some(relative) = tag.checked_sub(base).filter(|&delta| delta <= INSERT) else { return };
-        if !same_scope(scope) || matches!((relative, &event), (ROOT, Event::Dismissed)) {
+        let Some(relative) = tag.checked_sub(base).filter(|&delta| delta <= CONFIRM) else { return };
+        if !is_current(target) || matches!((relative, &event), (ROOT, Event::Dismissed)) {
             OPEN.replace(None);
             return;
         }
@@ -219,12 +259,20 @@ impl Plugin for MidnightcordTimestampPicker {
             (FORMAT, Event::Input(value)) => OPEN.with_borrow_mut(|opened| {
                 if let Some(dialog) = opened { dialog.choose_format(&value); }
             }),
-            (INSERT, Event::Press) => {
-                let Some(draft) = OPEN.with_borrow(|opened| opened.as_ref()?.picker.draft(context(current_place())?)) else {
-                    return;
-                };
-                if insert_composer(&draft).is_ok() { OPEN.replace(None); }
-                else { toast("Le champ du message n’est pas disponible."); }
+            (CONFIRM, Event::Press) => {
+                let owner = account();
+                let output = OPEN.with_borrow(|opened| opened.as_ref()?.picker.output(owner, context(current_place(), owner)));
+                match output {
+                    Some(Output::Insert(draft)) => {
+                        if insert_composer(&draft).is_ok() { OPEN.replace(None); }
+                        else { toast("Le champ du message n’est pas disponible."); }
+                    }
+                    Some(Output::Copy(markup)) => {
+                        copy(&markup);
+                        OPEN.replace(None);
+                    }
+                    None => {}
+                }
             }
             _ => {}
         }
