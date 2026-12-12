@@ -33,6 +33,7 @@ const title = "Teams GIF";
 const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session";
 const pageSize = 12;
 const maxSessionMs = 20 * 60_000;
+const restoreImportDelays = [0, 30_000, 60_000, 120_000] as const;
 const maxGifSearchLength = 128;
 const unsafeGifSearch = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
 
@@ -428,28 +429,43 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function restoreNativeImports(linked: BoundSession, accountId: string, pausedImports: readonly PausedSunbirdGifImport[] = []) {
         if (!nativeImport || nativeImportAccount(linked) !== accountId || restoringImports === linked || restoredImports === linked) return;
-        const saved = savedImports(linked, accountId).filter(receipt => !nativeImport.isEnabled(receipt.teamId));
-        if (!saved.length) return;
         restoringImports = linked;
         try {
-            const { teams, viewerId } = await client.listTeams();
-            if (nativeImportAccount(linked) !== accountId) return;
-            restoredImports = linked;
-            const rechecked = savedImports(linked, accountId);
-            for (const receipt of saved) {
+            for (const delay of restoreImportDelays) {
+                if (delay) {
+                    if (!host.sleep || Date.now() + delay >= linked.expiresAt) return;
+                    await host.sleep(delay);
+                }
                 if (nativeImportAccount(linked) !== accountId) return;
-                const { teamId } = receipt;
-                if (!rechecked.some(item => item.teamId === teamId && item.viewerId === receipt.viewerId && item.scope === receipt.scope)
-                    || nativeImport.isEnabled(teamId)) continue;
-                if (viewerId !== receipt.viewerId || !teams.some(team => team.id === teamId)) {
-                    forgetImport(accountId, teamId);
+                const saved = savedImports(linked, accountId).filter(receipt => !nativeImport.isEnabled(receipt.teamId));
+                if (!saved.length) return;
+                let listing: Awaited<ReturnType<typeof client.listTeams>>;
+                try { listing = await client.listTeams(); }
+                catch (error) {
+                    if (nativeImportAccount(linked) !== accountId || !(error instanceof SunbirdGifTeamsError)
+                        || (error.code !== "unavailable" && error.code !== "rate_limited")) return;
                     continue;
                 }
-                const paused = pausedImports.find(item => item.remembered && item.accountId === accountId && item.teamId === teamId && item.viewerId === viewerId);
-                startNativeImport(linked, { accountId, teamId, viewerId }, paused, true);
+                if (nativeImportAccount(linked) !== accountId) return;
+                const { teams, viewerId } = listing;
+                restoredImports = linked;
+                const rechecked = savedImports(linked, accountId);
+                for (const receipt of saved) {
+                    if (nativeImportAccount(linked) !== accountId) return;
+                    const { teamId } = receipt;
+                    if (!rechecked.some(item => item.teamId === teamId && item.viewerId === receipt.viewerId && item.scope === receipt.scope)
+                        || nativeImport.isEnabled(teamId)) continue;
+                    if (viewerId !== receipt.viewerId || !teams.some(team => team.id === teamId)) {
+                        forgetImport(accountId, teamId);
+                        continue;
+                    }
+                    const paused = pausedImports.find(item => item.remembered && item.accountId === accountId && item.teamId === teamId && item.viewerId === viewerId);
+                    startNativeImport(linked, { accountId, teamId, viewerId }, paused, true);
+                }
+                return;
             }
         } catch {
-            // Keep the signed choices if the service could not verify membership.
+            // A timer failure leaves the signed choices for the next authorized session.
         } finally {
             if (restoringImports === linked) restoringImports = undefined;
         }

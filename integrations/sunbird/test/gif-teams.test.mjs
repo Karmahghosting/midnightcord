@@ -2476,7 +2476,10 @@ test("the native file picker is hidden for a read-only Teams session", async () 
     assert.ok(!f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Partager un fichier de GIF"));
 });
 
-function rememberedImportFixture({ values = new Map(), writes = [], rows = [], persistent = true, viewer = memberId, choice = 1 } = {}) {
+function rememberedImportFixture({
+    values = new Map(), writes = [], rows = [], persistent = true, viewer = memberId, choice = 1,
+    sleep = () => new Promise(() => {}), listResponse
+} = {}) {
     const peer = { ...member, id: "Z".repeat(24), role: "member", displayName: "Une amie" };
     const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
     const prompts = [];
@@ -2497,7 +2500,10 @@ function rememberedImportFixture({ values = new Map(), writes = [], rows = [], p
     };
     const f = fixture((url, init) => {
         if (url === base + "/native-session") return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
-        if (url === base) return response({ ...list, viewerId: viewer });
+        if (url === base + "/native-session/redeem" && listResponse) {
+            return response({ token, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() });
+        }
+        if (url === base) return listResponse?.() ?? response({ ...list, viewerId: viewer });
         if (url === base + "/" + teamId) return response(team);
         if (url.startsWith(base + "/" + teamId + "/gifs?")) {
             assert.equal(init.method, "GET");
@@ -2508,7 +2514,7 @@ function rememberedImportFixture({ values = new Map(), writes = [], rows = [], p
         if (sheet.title === "Associer Teams GIF avec le Cloud") return 0;
         prompts.push(sheet.options);
         return choice;
-    }, () => new Promise(() => {}), undefined, cloud, {
+    }, sleep, undefined, cloud, {
         get: key => values.get(key),
         set(key, value) { values.set(key, value); },
         delete(key) { values.delete(key); }
@@ -2554,6 +2560,76 @@ test("a chosen native favorites import continues after reload with the same sign
     await stopped.resume();
     assert.deepEqual(stopped.writes, [gifUrl, next.url]);
     stopped.unload();
+});
+
+test("remembered import retries membership verification after transient failures and rate limits", async t => {
+    for (const outcome of ["recovered", "account switched", "Cloud revoked", "consent removed", "denied", "retry budget reached"]) {
+        await t.test(outcome, async t => {
+            const initial = rememberedImportFixture();
+            await initial.connect();
+            await initial.openReceived();
+            await initial.press("Ajouter automatiquement aux favoris Discord");
+            initial.unload();
+            const storedConsent = "gifTeamsImportConsent.v1." + account;
+            assert.ok(initial.values.has(storedConsent));
+            const waits = [];
+            let requestCount = 0;
+            const restarted = rememberedImportFixture({
+                values: initial.values, rows: [gif],
+                sleep: milliseconds => {
+                    if (milliseconds > 120_000) return new Promise(() => {});
+                    const timer = Promise.withResolvers();
+                    waits.push({ milliseconds, ...timer });
+                    return timer.promise;
+                },
+                listResponse: () => {
+                    requestCount++;
+                    if (outcome === "denied") return response({}, 401);
+                    if (outcome === "retry budget reached" || requestCount === 1) return response({}, 503);
+                    if (requestCount === 2) return response({}, 429);
+                }
+            });
+            t.after(restarted.unload);
+            await restarted.resume();
+            assert.equal(requestCount, 1);
+            assert.deepEqual(restarted.writes, []);
+            if (outcome === "denied") {
+                assert.deepEqual(waits, []);
+                assert.ok(initial.values.has(storedConsent));
+                return;
+            }
+            assert.deepEqual(waits.map(timer => timer.milliseconds), [30_000]);
+            if (outcome === "account switched" || outcome === "Cloud revoked" || outcome === "consent removed") {
+                if (outcome === "account switched") restarted.switchAccount("223456789012345678");
+                else if (outcome === "Cloud revoked") await restarted.revoke();
+                else restarted.values.delete(storedConsent);
+                waits[0].resolve();
+                await restarted.flush();
+                assert.equal(requestCount, 1);
+                assert.deepEqual(restarted.writes, []);
+                return;
+            }
+            waits[0].resolve();
+            await restarted.flush();
+            assert.deepEqual(waits.map(timer => timer.milliseconds), [30_000, 60_000]);
+            waits[1].resolve();
+            await restarted.flush();
+            if (outcome === "retry budget reached") {
+                assert.deepEqual(waits.map(timer => timer.milliseconds), [30_000, 60_000, 120_000]);
+                waits[2].resolve();
+                await restarted.flush();
+                assert.equal(requestCount, 4);
+                assert.equal(waits.length, 3);
+                assert.deepEqual(restarted.writes, []);
+                assert.ok(initial.values.has(storedConsent));
+            } else {
+                assert.equal(requestCount, 3);
+                assert.deepEqual(restarted.writes, [gifUrl]);
+                assert.deepEqual(restarted.prompts, []);
+                assert.ok(restarted.calls.every(call => call.url !== base || call.init.method === "GET"));
+            }
+        });
+    }
 });
 
 test("global native import can remember the confirmed teams and removes that consent when stopped", async () => {
