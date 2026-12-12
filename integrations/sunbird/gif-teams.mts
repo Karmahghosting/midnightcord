@@ -33,7 +33,7 @@ interface Button {
 
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
 interface Page { title: string; sections: Section[]; }
-interface PageHandle { close(): void; }
+interface PageHandle { close(): void; revoke?(): void; }
 interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
 interface Host {
     fetch(url: string, init: { method: "GET" | "POST" | "PUT" | "DELETE"; headers: Record<string, string>; body?: string; }): Promise<{
@@ -61,6 +61,7 @@ interface Host {
     ui: SunbirdGifMenu & {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
         openPage(page: Page): PageHandle;
+        openRevocablePage?(page: Page): PageHandle & { revoke(): void; };
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
         copy(text: string): void;
@@ -158,7 +159,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let active = true;
     let session: BoundSession | null = null;
     let pairing: object | null = null;
-    let renewing: { link: SessionLink; requestedView: boolean; } | undefined;
+    let renewing: { link: SessionLink; accountId: string; requestedView: boolean; } | undefined;
     let activeAccount: string | undefined;
     let backpackAccount: string | undefined;
     let teamAction: object | null = null;
@@ -171,11 +172,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let restoringPublications: SessionLink | undefined;
     let retryAfter = 0;
 
+    function retirePage(page: PageHandle | null) {
+        try {
+            if (typeof page?.revoke === "function") page.revoke();
+            else page?.close();
+        } catch { }
+    }
+
     function closePage() {
         const page = currentPage;
         currentPage = null;
         displayedView = 0;
-        try { page?.close(); } catch { }
+        retirePage(page);
     }
 
     function expireSession(renew = false) {
@@ -196,6 +204,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     function clearSession() {
         pairing = null;
         expireSession();
+    }
+
+    function endCloudBinding(accountId: string) {
+        if ((session?.accountId === accountId && session.link.cloud) || renewing?.accountId === accountId) clearSession();
     }
 
     function getCredential() {
@@ -423,7 +435,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     async function renewSession(link: SessionLink, accountId: string, pausedImports: readonly PausedSunbirdGifImport[]) {
-        const renewal = { link, requestedView: false };
+        const renewal = { link, accountId, requestedView: false };
         renewing = renewal;
         try {
             await resumeRemembered(accountId, false, link);
@@ -475,14 +487,16 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    if (consent && cloudAccess) {
-        const unwatch = cloudAccess.onSession(accountId => { void resumeRemembered(accountId); });
-        host.onUnload(unwatch);
+    if (cloudAccess) {
+        if (consent) {
+            const unwatch = cloudAccess.onSession(accountId => { void resumeRemembered(accountId); });
+            host.onUnload(unwatch);
+        }
+        const unwatchEnd = cloudAccess.onSessionEnd?.(endCloudBinding);
+        if (unwatchEnd) host.onUnload(unwatchEnd);
         const unrevoke = cloudAccess.onPublicationRevoked?.(accountId => {
             forgetPublication(accountId);
-            if ((session?.accountId === accountId && session.link.cloud) || renewing?.link.cloud?.accountId === accountId) {
-                clearSession();
-            }
+            endCloudBinding(accountId);
         });
         if (unrevoke) host.onUnload(unrevoke);
     }
@@ -929,30 +943,43 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    function present(page: Page, expectedView: number) {
+    function present(page: Page, expectedView: number, stillBound: () => boolean) {
+        const isCurrent = () => stillBound() && view === expectedView;
         closePage();
-        currentPage = host.ui.openPage({
+        if (!isCurrent()) return;
+        const spec: Page = {
             title: page.title,
             sections: page.sections.map(section => section.type === "text" ? section : {
                 ...section,
-                buttons: section.buttons.map(button => ({ ...button, onPress() { if (active && displayedView === expectedView) button.onPress(); } }))
+                buttons: section.buttons.map(button => ({
+                    ...button,
+                    onPress() { if (displayedView === expectedView && stillBound()) button.onPress(); }
+                }))
             })
-        });
+        };
+        const shown = typeof host.ui.openRevocablePage === "function" ? host.ui.openRevocablePage(spec) : host.ui.openPage(spec);
+        if (!isCurrent()) {
+            retirePage(shown);
+            return;
+        }
+        currentPage = shown;
         displayedView = expectedView;
     }
 
     async function open(load: () => Promise<Page>) {
         if (!active) return;
         const token = getCredential();
+        const expectedSession = sessionVersion;
         const nextView = ++view;
+        const stillBound = () => active && getCredential() === token && sessionVersion === expectedSession;
         try {
             const page = token ? await load() : {
                 title,
                 sections: pairingSections()
             };
-            if (active && view === nextView && getCredential() === token) present(page, nextView);
+            if (stillBound() && view === nextView) present(page, nextView, stillBound);
         } catch (error) {
-            if (active && view === nextView && getCredential() === token) {
+            if (stillBound() && view === nextView) {
                 if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
                 try { host.ui.toast(error instanceof SunbirdGifTeamsError ? error.message : "Impossible d’ouvrir Teams GIF."); } catch { }
             }

@@ -44,7 +44,9 @@ function response(data, status = 200) {
     return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
 }
 
-function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { discord, gifFavorites, enableNativeGifSharing, nativeCommands = false } = {}) {
+function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen
+} = {}) {
     const calls = [];
     const pages = [];
     const replies = [];
@@ -54,6 +56,16 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
     const accountListeners = [];
     const cleanup = [];
     const place = { currentUserId: account, channelId: channel };
+
+    function openNativePage(spec, revocable) {
+        const page = { spec, open: true, revocable, suspended: false, revoked: false };
+        pages.push(page);
+        afterNativeOpen?.(page);
+        return {
+            close() { if (!page.suspended) page.open = false; },
+            ...(revocable && { revoke() { page.revoked = true; page.open = false; } })
+        };
+    }
 
     const module = registerGifTeams({
         sleep,
@@ -67,11 +79,8 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, { dis
             ...(nativeCommands && { currentPlace: () => ({ ...place }) }),
             showSheet,
             choose,
-            openPage(spec) {
-                const page = { spec, open: true };
-                pages.push(page);
-                return { close() { page.open = false; } };
-            },
+            openPage: spec => openNativePage(spec, false),
+            ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
             toast(text) { toasts.push(text); }
         },
@@ -694,7 +703,7 @@ test("native favorites pause during grant renewal and resume under the same sign
         if (sheet.options.includes("Reprendre automatiquement")) return 1;
         return 3;
     }, delay => new Promise(resolve => wakes.push({ delay, resolve })), undefined, cloud, storage, {
-        enableNativeGifSharing: true, discord: {
+        revocablePages: true, enableNativeGifSharing: true, discord: {
             async me() { return { id: account }; },
             async favoriteGifs() { reads++; return rows; }
         }
@@ -713,6 +722,9 @@ test("native favorites pause during grant renewal and resume under the same sign
     assert.equal(reads, 1);
     assert.equal(writes.length, 1);
     assert.equal(writes[0].authorization, "Bearer " + sharingToken);
+    const suspended = f.pages.at(-1);
+    const staleButton = f.button("Tous les GIF · 2");
+    suspended.suspended = true;
 
     rows = [extra, ...rows];
     clock += lifetime + 1;
@@ -721,13 +733,18 @@ test("native favorites pause during grant renewal and resume under the same sign
     await wake(lifetime);
     assert.equal(reads, 1);
     assert.equal(writes.length, 1);
-    assert.equal(f.pages.at(-1).open, false);
+    assert.equal(suspended.open, false);
+    assert.equal(suspended.revoked, true);
     await f.open();
 
     renewal.resolve(issue());
     await f.flush();
     assert.equal(redeems, 2);
     f.button(name);
+    const requestsAfterRenewal = f.calls.length;
+    staleButton.onPress();
+    await f.flush();
+    assert.equal(f.calls.length, requestsAfterRenewal);
     await wake(60_000);
     assert.equal(reads, 2);
     assert.equal(writes.length, 2);
@@ -753,7 +770,7 @@ test("incoming favorites resume only under the renewed grant of the same active 
     const first = { ...gif, memberId: peer.id, displayName: peer.displayName };
     const second = { ...first, id: "L".repeat(43), url: "https://tenor.com/view/exemple-456", src: "https://media.tenor.com/autre.gif" };
 
-    for (const change of ["none", "account", "authorization", "stop"]) {
+    for (const change of ["none", "account", "authorization", "stop", "parent-ended"]) {
         const renewal = Promise.withResolvers();
         const wakes = [];
         const values = new Map();
@@ -761,6 +778,7 @@ test("incoming favorites resume only under the renewed grant of the same active 
         const pageReads = [];
         let issues = 0;
         let redeems = 0;
+        let endCloud;
         let unauthorized = false;
         let rows = [first];
         const cloud = {
@@ -770,7 +788,8 @@ test("incoming favorites resume only under the renewed grant of the same active 
                     authorization: () => unauthorized ? null : "mc1." + "J".repeat(42) + "A",
                     signConsent: scope => scope === "read" ? "A".repeat(43) : null };
             },
-            onSession() { return () => {}; }
+            onSession() { return () => {}; },
+            onSessionEnd(listener) { endCloud = listener; return () => { endCloud = undefined; }; }
         };
         const issue = () => response({ code, expiresAt: new Date(clock + lifetime).toISOString() });
         const f = fixture((url, init) => {
@@ -815,10 +834,12 @@ test("incoming favorites resume only under the renewed grant of the same active 
             f.place.currentUserId = "223456789012345678";
             f.switchAccount(f.place.currentUserId);
         } else if (change === "authorization") unauthorized = true;
+        else if (change === "parent-ended") endCloud(account);
         renewal.resolve(issue());
         await f.flush();
         assert.deepEqual(favoriteWrites, change === "none" ? [first.url, second.url] : [first.url]);
         assert.deepEqual(pageReads, change === "none" ? ["Bearer " + token, "Bearer " + renewedToken] : ["Bearer " + token]);
+        if (change === "parent-ended") assert.equal(redeems, 1);
         if (change === "none") {
             await f.open();
             await f.press(name);
@@ -826,6 +847,7 @@ test("incoming favorites resume only under the renewed grant of the same active 
             f.button("Arrêter l’ajout automatique aux favoris Discord");
         }
         f.unload();
+        assert.equal(endCloud, undefined);
     }
 });
 
@@ -1454,19 +1476,188 @@ test("an account switch discards a late pairing response and never displays the 
     assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
 });
 
-test("unloading closes private pages and disables stale UI actions", async () => {
+test("the stock page fallback closes visible pages and disables stale UI actions on unload", async () => {
     const f = fixture();
     await f.execute();
     await f.open();
     await f.press(name);
     await f.press("Tous les GIF · 2");
     const copy = f.button(`Exemple · ${displayName}`);
+    assert.ok(f.pages.every(page => !page.revocable));
     f.unload();
     copy.onPress();
     await f.open();
     assert.ok(f.pages.every(page => !page.open));
     assert.deepEqual(f.copied, []);
     assert.equal(f.calls.length, 4);
+});
+
+test("revokes suspended Teams pages on account change, expiry before the timer, or unload", async t => {
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    for (const reason of ["account", "expiry", "unload"]) {
+        const f = fixture(undefined, undefined, undefined, undefined, undefined, undefined, { revocablePages: true });
+        await f.execute();
+        await f.open();
+        const page = f.pages.at(-1), stale = f.button(name);
+        assert.equal(page.revocable, true);
+        page.suspended = true;
+        const requests = f.calls.length;
+        if (reason === "account") f.switchAccount("223456789012345678");
+        if (reason === "unload") f.unload();
+        if (reason === "expiry") {
+            clock += 60_000;
+            stale.onPress();
+        }
+        assert.equal(page.revoked, true, reason);
+        page.suspended = false;
+        assert.equal(page.open, false, reason);
+        stale.onPress();
+        await f.flush();
+        assert.equal(f.calls.length, requests, reason);
+        assert.deepEqual(f.copied, []);
+        f.unload();
+    }
+});
+
+test("a natural Cloud session end revokes suspended Teams data and pending imports but preserves remembered consent", async t => {
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const latePage = Promise.withResolvers();
+    const sessions = new Set(), endings = new Set(), records = new Map(), writes = [];
+    const peer = { ...member, id: "Z".repeat(24), role: "member", displayName: "Une amie" };
+    const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+    const resumedToken = "mct1." + "K".repeat(43);
+    const expiresAt = new Date(now + 120_000).toISOString();
+    let active = true;
+    let issued = 0;
+    const cloud = {
+        get(id) {
+            if (id !== account || !active) return;
+            return { accountId: id, persistent: true,
+                authorization: () => active ? "mc1." + "J".repeat(42) + "A" : null,
+                signConsent: scope => scope === "read" ? "A".repeat(43) : null };
+        },
+        onSession(listener) { sessions.add(listener); return () => sessions.delete(listener); },
+        onSessionEnd(listener) { endings.add(listener); return () => endings.delete(listener); }
+    };
+    const f = fixture(url => {
+        if (url === base + "/native-session") return response({ code, expiresAt });
+        if (url === base + "/native-session/redeem") return response({ token: ++issued === 1 ? token : resumedToken, expiresAt });
+        if (url === base + "/" + teamId) return response(team);
+        if (url.startsWith(base + "/" + teamId + "/gifs?")) return latePage.promise;
+    }, async sheet => sheet.options.includes("Reprendre automatiquement") ? 1 : 0,
+    () => new Promise(() => {}), undefined, cloud, {
+        get: key => records.get(key),
+        set(key, value) { records.set(key, value); },
+        delete(key) { records.delete(key); }
+    }, {
+        revocablePages: true, nativeCommands: true, enableNativeGifSharing: true,
+        gifFavorites: { async add(item) { writes.push(item.url); return "added"; } }
+    });
+    t.after(f.unload);
+
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    await f.press(name);
+    await f.press("GIF reçus");
+    await f.press("Ajouter automatiquement aux favoris Discord");
+    assert.ok(f.calls.some(call => call.url.includes("/gifs?")));
+    const shown = f.pages.at(-1), stale = f.button("Revenir à la team");
+    const remembered = structuredClone(records);
+    assert.ok(remembered.size > 0);
+    shown.suspended = true;
+    endings.forEach(end => end("223456789012345678"));
+    assert.equal(shown.revoked, false);
+
+    active = false;
+    const pending = f.calls.length;
+    endings.forEach(end => end(account));
+    assert.equal(shown.revoked, true);
+    assert.equal(shown.open, false);
+    assert.deepEqual(records, remembered);
+    latePage.resolve(response({ items: [{ ...gif, memberId: peer.id }], total: 1, offset: 0, nextOffset: null }));
+    stale.onPress();
+    await f.flush();
+    assert.deepEqual(writes, []);
+    assert.equal(f.calls.length, pending);
+
+    active = true;
+    sessions.forEach(start => start(account));
+    await f.flush();
+    assert.equal(issued, 2);
+    await f.open();
+    f.button(name);
+    assert.equal(f.calls.at(-1).init.headers.Authorization, "Bearer " + resumedToken);
+    assert.deepEqual(records, remembered);
+    f.unload();
+    assert.equal(endings.size, 0);
+    assert.equal(sessions.size, 0);
+});
+
+test("a Cloud session end preserves a manual association and closes a temporary Cloud association without storage", async () => {
+    let endCloud;
+    let cloudReads = 0;
+    const f = fixture(url => {
+        if (url === base + "/native-session") return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    }, async () => 0, undefined, undefined, {
+        get(id) {
+            cloudReads++;
+            return { accountId: id, authorization: () => "mc1." + "A".repeat(43), persistent: false, signConsent: () => null };
+        },
+        onSession() { return () => {}; },
+        onSessionEnd(listener) { endCloud = listener; return () => { endCloud = undefined; }; }
+    }, undefined, { revocablePages: true });
+    await f.execute();
+    await f.open();
+    const paired = f.pages.at(-1);
+    endCloud(account);
+    assert.equal(paired.revoked, false);
+    assert.equal(paired.open, true);
+    await f.press(name);
+    assert.equal(f.pages.at(-1).spec.title, name);
+    assert.equal(cloudReads, 0);
+
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    assert.match(f.replies.at(-1), /Teams GIF associé à partir de Midnightcord Cloud/);
+    assert.equal(cloudReads, 1);
+    const temporary = f.pages.at(-1);
+    assert.equal(temporary.open, true);
+    temporary.suspended = true;
+    endCloud(account);
+    assert.equal(temporary.revoked, true);
+    assert.equal(temporary.open, false);
+    f.unload();
+    assert.equal(endCloud, undefined);
+});
+
+test("revokes a native page that was superseded before its handle returned", async () => {
+    let duringOpen;
+    const f = fixture(undefined, undefined, undefined, undefined, undefined, undefined, {
+        revocablePages: true,
+        afterNativeOpen(page) {
+            if (page.spec.title !== name) return;
+            duringOpen = page;
+            page.suspended = true;
+            f.switchAccount("223456789012345678");
+        }
+    });
+    await f.execute();
+    await f.open();
+    const teamList = f.pages.at(-1);
+    await f.press(name);
+    assert.equal(teamList.revoked, true);
+    assert.equal(duringOpen.revoked, true);
+    assert.equal(duringOpen.open, false);
+
+    const requestsAfterSwitch = f.calls.length;
+    duringOpen.spec.sections.flatMap(section => section.buttons ?? []).forEach(button => button.onPress());
+    await f.flush();
+    assert.equal(f.calls.length, requestsAfterSwitch);
+    await f.open();
+    assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+    f.unload();
 });
 
 test("temporary API failures use redacted notifications and leave the last page usable", async () => {
