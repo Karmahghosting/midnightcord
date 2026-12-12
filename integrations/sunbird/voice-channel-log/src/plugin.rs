@@ -5,13 +5,14 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, hash_map::DefaultHasher},
+    collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     fmt::Write,
     hash::{Hash, Hasher},
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
+use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
 use crate::view::{CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
@@ -36,12 +37,15 @@ const MENU: u32 = 3;
 const HEADER: u32 = 4;
 const RELATIONSHIP_CHANGE: u32 = 5;
 const GUILD_ROSTER: u32 = 6;
+const PRIVATE_CALL: u32 = 7;
 const READ_BLOCKED: u32 = 1;
+const READ_PRIVATE: u32 = 2;
 const FIRST_PANEL_TAG: u32 = 10;
 const OPEN_KEY: &str = "openVoiceChannelLog";
 const LOG_TITLE: &str = "Journal vocal";
 
 const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
+const PRIVATE_SQL: &str = include_str!("private_call.sql");
 
 struct Switch {
     key: &'static str,
@@ -212,6 +216,7 @@ struct State {
     ignore_blocked: bool,
     relationship_events: bool,
     blocked: BlockedUsers,
+    private: Pending,
 }
 
 thread_local! {
@@ -241,6 +246,15 @@ impl State {
     fn allows_peer(&self, account: u64, room: Room, user: u64) -> bool {
         !self.ignore_blocked || self.blocked.allows(Scope { account, room }, user)
     }
+
+    fn queue_private(&mut self, scope: Scope, entry: Observation) {
+        match self.private.queue(scope, entry) {
+            Ok(Some(ticket)) => host::defer(READ_PRIVATE, ticket),
+            Err(()) => self.journal.reset_private_observations(),
+            Ok(None) => {}
+        }
+    }
+
     fn close_view(&mut self) {
         if let Some(view) = self.view.take()
             && let LogHandle::Panel(panel) = view.handle
@@ -251,6 +265,12 @@ impl State {
 
     fn refresh(&mut self, account: Option<u64>) {
         let room = self.journal.room(account);
+        let private_visible = room.is_some_and(|room| room.guild.is_none() && selected(room));
+        self.private.follow(account.zip(room.filter(|_| private_visible))
+            .map(|(account, room)| Scope { account, room }));
+        if room.is_some_and(|room| room.guild.is_none()) && !private_visible {
+            self.journal.reset_private_observations();
+        }
         let scope = account.zip(room).filter(|_| self.ignore_blocked && self.relationship_events)
             .map(|(account, room)| Scope { account, room });
         if let Some(ticket) = self.blocked.set_scope(scope) {
@@ -270,7 +290,9 @@ impl State {
             self.tried_header = false;
             return;
         };
-        if self.view.as_ref().is_some_and(|view| view.scope.room != room || Some(view.scope.account) != account) {
+        if self.view.as_ref().is_some_and(|view| {
+            view.scope.room != room || Some(view.scope.account) != account || (room.guild.is_none() && !private_visible)
+        }) {
             self.close_view();
         }
         if !self.tried_header {
@@ -475,6 +497,10 @@ fn member_name(payload: &Value) -> Option<String> {
         let user = user.as_ref()?;
         text(user, "global_name").or_else(|| text(user, "username"))
     })?;
+    display_name(&raw)
+}
+
+fn display_name(raw: &str) -> Option<String> {
     let clean: String = raw.chars()
         .filter(|character| !character.is_control() && !matches!(*character,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -513,6 +539,84 @@ fn observe_peer(
 fn selected(room: Room) -> bool {
     let place = current_place();
     place.channel == Some(room.channel) && place.guild == room.guild
+}
+
+fn observe_private_call(state: &mut State, account: u64, payload: &Payload, now: u64) {
+    let event = payload.json();
+    let active = state.journal.room(Some(account));
+    if payload.event() != Event::CallCreate.name() {
+        let channel = if payload.event() == Event::CallDelete.name() { private_call::channel(&event) }
+            else { field_id(&event, "id") };
+        let Some(room) = active.filter(|room| room.guild.is_none() && Some(room.channel) == channel) else { return };
+        if payload.event() == Event::ChannelUpdate.name() {
+            state.private.invalidate();
+            state.journal.retain_people(|user| user == account);
+        } else {
+            state.journal.end_private_call(account, room.channel, now);
+        }
+        return;
+    }
+    let place = current_place();
+    let (Some(channel), Some(filters)) = (place.channel, state.filters) else { return };
+    if place.guild.is_some() { return; }
+    let room = Room { channel, guild: None };
+    if private_call::channel(&event) != Some(channel) || active.is_some_and(|active| active != room) { return; }
+    let scope = Scope { account, room };
+    let Some((snapshot, device)) = private_call::roster(&event, scope).and_then(|snapshot| {
+        let device = device_tag(&snapshot.own)?;
+        Some((snapshot, device))
+    }) else {
+        state.private.invalidate();
+        state.journal.reset_private_observations();
+        return;
+    };
+    if active.is_none() {
+        state.journal.own_state(account, device, Location::Joined(room), now, filters.join_leave);
+        state.journal.observe_own_mute(account, device, room, read_self_mute(&snapshot.own), now, filters);
+    }
+    if !state.journal.confirmed_device(account, room, device) { return; }
+    let peers: Option<Vec<_>> = snapshot.peers.into_iter().map(|(user, voice)| Some(Peer {
+        user, device: device_tag(&voice)?, location: Location::Joined(room), flags: read_flags(&voice),
+    })).collect();
+    let Some(peers) = peers else {
+        state.private.invalidate();
+        state.journal.reset_private_observations();
+        return;
+    };
+    state.private.follow(Some(scope));
+    state.queue_private(scope, Observation::Roster { device, peers });
+}
+
+fn observe_private_peer(state: &mut State, scope: Scope, user: u64, location: Location, voice: &Value, now: u64) {
+    let inside = matches!(location, Location::Joined(joined) if joined == scope.room);
+    let private = match location { Location::Joined(room) => room.guild.is_none(), Location::Left(guild) => guild.is_none() };
+    if !private || !(state.journal.observes(user, location) || state.private.observes(user, scope.room)) {
+        return;
+    }
+    if !selected(scope.room) {
+        state.private.invalidate();
+        state.journal.reset_private_observations();
+        return;
+    }
+    let Some(device) = device_tag(voice) else {
+        state.private.invalidate();
+        state.journal.reset_private_observations();
+        return;
+    };
+    let flags = if inside { read_flags(voice) } else { Flags::default() };
+    state.private.follow(Some(scope));
+    state.queue_private(scope, Observation::Peer { at: now, peer: Peer { user, device, location, flags } });
+}
+
+async fn load_private_recipients(scope: Scope) -> Option<BTreeMap<u64, Option<String>>> {
+    let rows = sql(PRIVATE_SQL.to_owned(), vec![
+        scope.account.to_string(), format!("{:020}:{:020}", 0, scope.room.channel), scope.room.channel.to_string(),
+    ]).await.ok()?;
+    private_call::recipients(scope, rows.rows.iter().map(|row| match row.as_slice() {
+        [Cell::Text(kind), Cell::Text(id), Cell::Text(name)] => Some((kind.as_str(), id.as_str(), Some(name.as_str()))),
+        [Cell::Text(kind), Cell::Text(id), Cell::Null] => Some((kind.as_str(), id.as_str(), None)),
+        _ => None,
+    }), display_name)
 }
 
 fn observe_guild_roster(state: &mut State, account: u64, payload: &Payload) {
@@ -626,6 +730,10 @@ fn open_log(channel: Option<u64>, surface: Surface) {
             }
             return;
         };
+        if room.guild.is_none() && !selected(room) {
+            if surface == Surface::Dialog { toast("Affiche l’appel privé pour ouvrir son journal."); }
+            return;
+        }
         if channel.is_none_or(|channel| channel == room.channel)
             && state.open(Scope { account, room }, surface).is_err()
         {
@@ -657,6 +765,8 @@ impl Plugin for MidnightcordVoiceChannelLog {
         let relationship_events = subscriptions.len() == 5;
         subscriptions.extend([Event::GuildCreate, Event::GuildDelete]
             .into_iter().filter_map(|event| subscribe(GUILD_ROSTER, event.name(), scope).ok()));
+        subscriptions.extend([Event::CallCreate, Event::CallDelete, Event::ChannelUpdate, Event::ChannelDelete]
+            .into_iter().filter_map(|event| subscribe(PRIVATE_CALL, event.name(), scope).ok()));
         let action = MenuAction {
             row: Choice { label: LOG_TITLE.to_owned(), icon: None, danger: false },
             priority: 0,
@@ -707,10 +817,12 @@ impl Plugin for MidnightcordVoiceChannelLog {
                             state.journal.observe_own_mute(account, device, room, read_self_mute(&voice), now, filters);
                         }
                     }
-                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
-                    && state.allows_peer(account, room, user)
-                {
-                    observe_peer(&mut state.journal, room, user, location, &voice, now, filters, true);
+                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
+                    if room.guild.is_none() {
+                        observe_private_peer(state, Scope { account, room }, user, location, &voice, now);
+                    } else if state.allows_peer(account, room, user) {
+                        observe_peer(&mut state.journal, room, user, location, &voice, now, filters, true);
+                    }
                 }
             } else if tag == RELATIONSHIP_CHANGE && state.ignore_blocked && state.journal.room(Some(account)).is_some() {
                 state.journal.invalidate_roster();
@@ -731,6 +843,8 @@ impl Plugin for MidnightcordVoiceChannelLog {
                 }
             } else if tag == GUILD_ROSTER {
                 observe_guild_roster(state, account, payload);
+            } else if tag == PRIVATE_CALL {
+                observe_private_call(state, account, payload, host::now());
             } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
                 if state.voice_batch.owns(tag, account, room) && payload.event() == Event::VoiceStateUpdateBatch.name() {
                     observe_batch(state, account, room, payload, host::now(), filters);
@@ -751,6 +865,40 @@ impl Plugin for MidnightcordVoiceChannelLog {
     }
 
     async fn deferred(tag: u32, ticket: u64) {
+        if tag == READ_PRIVATE {
+            let Some((scope, count)) = STATE.with_borrow(|state| state.private.begin(ticket)) else { return };
+            if current_account() != Some(scope.account) || !selected(scope.room) {
+                update(|state, _| {
+                    if state.private.request(ticket) == Some(scope) {
+                        state.private.invalidate();
+                        state.journal.reset_private_observations();
+                    }
+                });
+                return;
+            }
+            let recipients = load_private_recipients(scope).await;
+            update(|state, account| {
+                let Some((events, next)) = state.private.finish(scope, ticket, count) else { return };
+                if account != Some(scope.account) || state.journal.room(account) != Some(scope.room) || !selected(scope.room) {
+                    state.private.invalidate();
+                    state.journal.reset_private_observations();
+                    return;
+                }
+                match (recipients, state.filters) {
+                    (Some(recipients), Some(filters)) => {
+                        let ignore_blocked = state.ignore_blocked;
+                        let blocked = &state.blocked;
+                        let ready = !ignore_blocked || blocked.available();
+                        private_call::apply(&mut state.journal, scope, events, recipients, filters, ready,
+                            |peer| !ignore_blocked || blocked.allows(scope, peer));
+                    }
+                    (None, _) => state.journal.retain_people(|user| user == scope.account),
+                    _ => {}
+                }
+                if let Some(ticket) = next { host::defer(READ_PRIVATE, ticket); }
+            });
+            return;
+        }
         if tag != READ_BLOCKED { return; }
         let Some(scope) = STATE.with_borrow(|state| state.blocked.request(ticket)) else { return };
         if current_account() != Some(scope.account) { return; }

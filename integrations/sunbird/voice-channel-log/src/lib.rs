@@ -8,6 +8,8 @@ mod blocked_users;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod journal;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod private_call;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod room_feed;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod soundboard;

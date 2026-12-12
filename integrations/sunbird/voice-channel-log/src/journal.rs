@@ -80,6 +80,7 @@ struct Member {
     name: Option<String>,
     flags: Flags,
     present: bool,
+    private_device: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -172,6 +173,33 @@ impl Journal {
 
     pub(crate) fn roster_confirmed(&self) -> bool { self.roster_confirmed }
 
+    pub(crate) fn confirmed_device(&self, account: u64, room: Room, device: u64) -> bool {
+        self.room(Some(account)) == Some(room) && self.device == Some(device)
+    }
+
+    pub(crate) fn end_private_call(&mut self, account: u64, channel: u64, now: u64) {
+        if self.room(Some(account)) == Some(Room { channel, guild: None })
+            && let Some(device) = self.device
+        {
+            self.own_state(account, device, Location::Left(None), now, false);
+        }
+    }
+
+    pub(crate) fn reset_private_observations(&mut self) {
+        if self.room.is_some_and(|room| room.guild.is_none()) {
+            self.members.clear();
+            self.invalidate_roster();
+        }
+    }
+
+    pub(crate) fn retain_private_baselines(&mut self, keep: impl Fn(u64) -> bool) {
+        let before = self.members.len();
+        self.members.retain(|&user, _| keep(user));
+        if self.members.len() != before {
+            self.invalidate_roster();
+        }
+    }
+
     pub(crate) fn seed_roster(
         &mut self,
         account: u64,
@@ -179,14 +207,40 @@ impl Journal {
         device: u64,
         occupants: impl Iterator<Item = (u64, Flags, Option<String>)>,
     ) {
-        if self.room(Some(account)) != Some(room) || self.device != Some(device) {
+        self.replace_roster(account, room, device, occupants.map(|(user, flags, name)| {
+            (user, Member { flags, name, present: true, private_device: None })
+        }));
+    }
+
+    pub(crate) fn seed_private_roster(
+        &mut self,
+        account: u64,
+        room: Room,
+        device: u64,
+        occupants: impl Iterator<Item = (u64, u64, Flags, Option<String>)>,
+    ) {
+        if room.guild.is_some() {
+            return;
+        }
+        self.replace_roster(account, room, device, occupants.map(|(user, peer_device, flags, name)| {
+            (user, Member { flags, name, present: true, private_device: Some(peer_device) })
+        }));
+    }
+
+    fn replace_roster(
+        &mut self,
+        account: u64,
+        room: Room,
+        device: u64,
+        occupants: impl Iterator<Item = (u64, Member)>,
+    ) {
+        if !self.confirmed_device(account, room, device) {
             self.invalidate_roster();
             return;
         }
         let members: BTreeMap<_, _> = occupants
-            .filter(|(user, _, _)| *user != account)
+            .filter(|(user, _)| *user != account)
             .take(MAX_PARTICIPANTS + 1)
-            .map(|(user, flags, name)| (user, Member { flags, name, present: true }))
             .collect();
         if members.len() >= MAX_PARTICIPANTS {
             // A full roster cannot safely track another arrival.
@@ -214,6 +268,28 @@ impl Journal {
             && let Some(name) = self.members.get(&user).map(|member| member.name.clone())
         {
             self.append(user, name, Action::Joined, now);
+        }
+    }
+
+    pub(crate) fn observe_private(
+        &mut self, user: u64, device: u64, location: Location, flags: Flags, name: Option<String>, now: u64, filters: Filters,
+    ) {
+        let Some(room) = self.room.filter(|room| room.guild.is_none()) else { return };
+        if !self.observes(user, location) || self.account == Some(user) { return; }
+        let inside = matches!(location, Location::Joined(joined) if joined == room);
+        if let Some(member) = self.members.get_mut(&user)
+            && member.present && member.private_device != Some(device)
+        {
+            // An update from a different private voice session cannot prove a departure
+            // or a change to the previous device's flags.
+            if inside {
+                *member = Member { name, flags, present: true, private_device: Some(device) };
+            }
+            return;
+        }
+        self.observe_individual(user, location, flags, name, now, filters);
+        if inside && let Some(member) = self.members.get_mut(&user) {
+            member.private_device = Some(device);
         }
     }
 
@@ -276,7 +352,7 @@ impl Journal {
         let Some(member) = self.members.get_mut(&user) else {
             // An untracked event could be an update for a person already here.
             if present && !at_capacity {
-                self.members.insert(user, Member { name, flags, present });
+                self.members.insert(user, Member { name, flags, present, private_device: None });
             }
             return;
         };
@@ -362,6 +438,47 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
+    }
+
+    #[test]
+    fn a_private_roster_records_first_later_arrivals_and_only_same_device_departures() {
+        let room = Room { channel: 10, guild: None };
+        let joined = Location::Joined(room);
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(1, 123, joined, 1_000, false);
+        journal.seed_private_roster(1, room, 123, [(2, 20, Flags::default(), Some("Camille".into()))].into_iter());
+        journal.observe_private(2, 20, joined, Flags::default(), None, 1_100, FILTERS);
+        journal.observe_private(3, 30, joined, Flags::default(), Some("Morgan".into()), 1_200, FILTERS);
+        journal.observe_private(3, 31, Location::Left(None), Flags::default(), None, 1_300, FILTERS);
+        journal.observe_private(3, 30, Location::Left(None), Flags::default(), None, 1_400, FILTERS);
+        journal.observe_private(3, 31, joined, Flags::default(), Some("Morgan".into()), 1_500, FILTERS);
+        assert_eq!(journal.entries().map(|event| (event.user, event.action, event.elapsed_ms)).collect::<Vec<_>>(), [
+            (3, Action::Joined, 200), (3, Action::Left, 400), (3, Action::Joined, 500)
+        ]);
+        journal.end_private_call(1, 11, 1_600);
+        assert_eq!(journal.room(Some(1)), Some(room));
+        journal.end_private_call(1, room.channel, 1_700);
+        assert!(journal.room(Some(1)).is_none());
+        assert_eq!(journal.entries().count(), 0);
+    }
+
+    #[test]
+    fn private_baselines_are_cleared_on_recipient_or_room_uncertainty() {
+        let room = Room { channel: 10, guild: None };
+        let joined = Location::Joined(room);
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(1, 123, joined, 1_000, false);
+        journal.seed_private_roster(1, room, 123, [(2, 20, Flags::default(), None)].into_iter());
+        journal.retain_private_baselines(|id| id != 2);
+        assert!(!journal.roster_confirmed());
+        journal.observe_private(2, 20, joined, Flags::default(), None, 1_100, FILTERS);
+        journal.reset_private_observations();
+        journal.observe_private(2, 20, Location::Left(None), Flags::default(), None, 1_200, FILTERS);
+        assert_eq!(journal.entries().count(), 0);
     }
 
     #[test]

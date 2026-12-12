@@ -208,6 +208,25 @@ mod tests {
     }
 
     #[test]
+    fn a_private_snapshot_needs_unique_members_of_the_exact_conversation() {
+        use crate::{blocked_users::Scope, private_call::roster};
+        let room = Room { channel: ROOM.channel, guild: None };
+        let scope = Scope { account: 1, room };
+        let envelope = |rows| Value::Object(vec![("channel_id", Value::Id(room.channel)), ("voice_states", Value::Array(rows))]);
+        let own = voice(1, Some(room.channel), None);
+        let peer = voice(2, Some(room.channel), Some(Value::Null));
+        let event = envelope(vec![own.clone(), peer.clone()]);
+        let baseline = roster(&event, scope).unwrap();
+        assert_eq!(baseline.own.field("user_id").unwrap().id(), Some(1));
+        assert_eq!(baseline.peers[0].0, 2);
+        assert!(roster(&event, Scope { room: OTHER, ..scope }).is_none());
+        assert!(roster(&envelope(vec![peer.clone()]), scope).is_none());
+        assert!(roster(&envelope(vec![own.clone(), peer.clone(), peer]), scope).is_none());
+        assert!(roster(&envelope(vec![own.clone(), voice(2, Some(OTHER.channel), None)]), scope).is_none());
+        assert!(roster(&envelope(vec![own, voice(2, Some(room.channel), ROOM.guild.map(Value::Id))]), scope).is_none());
+    }
+
+    #[test]
     fn guild_roster_contains_only_the_exact_confirmed_room() {
         let rows = vec![
             voice(1, Some(ROOM.channel), None),
