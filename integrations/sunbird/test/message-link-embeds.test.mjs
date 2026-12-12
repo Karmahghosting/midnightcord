@@ -19,7 +19,7 @@ const third = "923456789012345679";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 const link = (id, location = guild, room = channel) => `https://discord.com/channels/${location}/${room}/${id}`;
 
-function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted } = {}) {
+function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted, dmKind, includeDms } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels", "messages"]) {
@@ -27,10 +27,11 @@ function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted } = {
     }
     const put = (table, id, value) => db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?, ?)`)
         .run(id, Buffer.from(JSON.stringify(value)));
+    const channelGuild = dmKind ? null : guild;
     put("meta", "me", { id: user });
-    put("channels", key(guild, channel), { id: channel, guild_id: guild, type: 0 });
+    put("channels", key(channelGuild ?? "0", channel), { id: channel, guild_id: channelGuild, type: dmKind ?? 0 });
 
-    const place = { currentUserId: user, guildId: guild, channelId: channel };
+    const place = { currentUserId: user, guildId: channelGuild, channelId: channel };
     const settings = { messageLinkEmbedsEnabled: enabled };
     const queries = [];
     const draws = [];
@@ -39,7 +40,7 @@ function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted } = {
     const host = {
         settings: { define(spec) {
             schema = spec;
-            settings.messageLinkEmbedsEnabled = spec.messageLinkEmbedsEnabled.default;
+            for (const [name, definition] of Object.entries(spec)) settings[name] = definition.default;
             return settings;
         } },
         ui: {
@@ -63,18 +64,19 @@ function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted } = {
         onAccountSwitch(change) { switchAccount = change; },
         onUnload(cleanup) { unload = cleanup; }
     };
-    const module = registerMessageLinkEmbeds(host, { enabled });
+    const module = registerMessageLinkEmbeds(host, { enabled, includeDms });
     return {
         module, host, place, queries, draws, handlers,
         get schema() { return schema; },
         get accessory() { return accessory; },
         toggle(value) { settings.messageLinkEmbedsEnabled = value; schema.messageLinkEmbedsEnabled.onChange(); },
+        toggleDms(value) { settings.messageLinkEmbedsIncludeDms = value; schema.messageLinkEmbedsIncludeDms.onChange(); },
         defer(promise) { pending = promise; },
         switchTo(value) { place.currentUserId = value; switchAccount(value); },
         unload() { unload(); },
         put,
         message(id, content, extra = {}) {
-            const value = { id, channel_id: channel, guild_id: guild, type: 0, content, ...extra };
+            const value = { id, channel_id: channel, guild_id: channelGuild, type: 0, content, ...extra };
             put("messages", key(channel, id), value);
             return value;
         },
@@ -103,6 +105,61 @@ test("adds an opt-in plain accessible accessory and deduplicates same-channel li
     f.unload();
     assert.equal(f.draws.at(-1), "removed");
     assert.equal(await f.render(message), undefined);
+});
+
+test("previews an @me link only within the active DM after enabling the private setting", async t => {
+    const f = fixture(t, { dmKind: 1 });
+    assert.equal(f.schema.messageLinkEmbedsIncludeDms.default, false);
+    const valid = link(first, "@me");
+    const row = f.message(source, `${valid} ${link(second, "@me", otherChannel)} ${link(third)}`);
+    f.message(first, "Extrait de la conversation ouverte");
+    f.message(second, "Autre conversation privée");
+    f.message(third, "Autre contexte");
+    assert.equal(await f.render(row), undefined);
+    assert.deepEqual(f.queries, []);
+    f.toggleDms(true);
+    assert.deepEqual(await f.render(row, { currentUserId: null, channelId: null }), { text: "Message lié · Extrait de la conversation ouverte" });
+    assert.deepEqual(f.queries[0].slice(0, 4), [user, key("0", channel), channel, ""]);
+    assert.deepEqual(JSON.parse(f.queries[0][4]).map(([id]) => id), [source, first]);
+    f.toggleDms(false);
+    assert.equal(await f.render(row), undefined);
+});
+
+test("private link previews require a verified active group and reject unavailable or mismatched rows", async t => {
+    const f = fixture(t, { dmKind: 3, includeDms: true });
+    const row = f.message(source, link(first, "@me"));
+    f.message(first, "Message du groupe");
+    assert.deepEqual(await f.render(row), { text: "Message lié · Message du groupe" });
+    f.put("channels", key("0", channel), { id: channel, type: 3, unavailable: true });
+    assert.equal(await f.render(row), undefined);
+    f.put("channels", key("0", channel), { id: channel, type: 3 });
+    f.message(first, "Mauvais serveur", { guild_id: guild });
+    assert.equal(await f.render(row), undefined);
+    f.message(first, "Éphémère", { ephemeral: true });
+    assert.equal(await f.render(row), undefined);
+    f.message(first, "Message du groupe");
+    f.put("meta", "me", { id: otherUser });
+    assert.equal(await f.render(row), undefined);
+});
+
+test("private previews are dropped when the foreground changes or private previews are disabled mid-read", async t => {
+    const f = fixture(t, { dmKind: 1, includeDms: true });
+    const row = f.message(source, link(first, "@me"));
+    f.message(first, "Texte masqué par le changement de salon");
+    const opened = Promise.withResolvers();
+    f.defer(opened.promise);
+    const reading = f.render(row);
+    f.place.channelId = otherChannel;
+    opened.resolve();
+    assert.equal(await reading, undefined);
+
+    f.place.channelId = channel;
+    const again = Promise.withResolvers();
+    f.defer(again.promise);
+    const next = f.render(row);
+    f.toggleDms(false);
+    again.resolve();
+    assert.equal(await next, undefined);
 });
 
 test("coalesces repeated native renders and refreshes the preview after a linked message changes", async t => {

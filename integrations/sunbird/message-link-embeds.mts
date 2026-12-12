@@ -2,8 +2,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import {
-    logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, sameLogScope, verifiedLogChannel,
-    type MessageLogScope, type MessageLogStores
+    logCacheDocument, logCacheKey, logScopeArgs, type MessageLogPlace, type MessageLogStores, nonVisibleLogMessageFlags,
+    sameLogScope, verifiedLogChannel, verifiedPrivateLogChannel
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
@@ -17,10 +17,13 @@ type Change = { id?: unknown; ids?: unknown; channel_id?: unknown; guild_id?: un
 type Remover = (() => void) & { update?(id?: string): void; };
 type Preview = { text: string; };
 type Watched = { links: string[]; source: string; pending?: Promise<Preview | undefined>; preview?: Preview; expires: number; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 
 interface Host {
-    settings: { define(schema: { messageLinkEmbedsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
-        { readonly messageLinkEmbedsEnabled: boolean; }; };
+    settings: { define(schema: { messageLinkEmbedsEnabled: Switch; messageLinkEmbedsIncludeDms: Switch; }): {
+        readonly messageLinkEmbedsEnabled: boolean;
+        readonly messageLinkEmbedsIncludeDms: boolean;
+    }; };
     stores?: MessageLogStores;
     gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     on?(signal: unknown, handler: (change: Change) => void): void;
@@ -43,7 +46,7 @@ const desktopRepaintWindowMs = 2_000;
 const blockedFlags = nonVisibleLogMessageFlags | (1 << 2) | (1 << 13);
 const unsafeText = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u;
 const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b/iu;
-const messageLinks = /(?:^|[\s(\[])https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/([1-9]\d{16,19})\/([1-9]\d{16,19})\/([1-9]\d{16,19})(?=$|\s|[)\].,!?:;]+(?:$|\s))/gi;
+const messageLinks = /(?:^|[\s(\[])https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/([1-9]\d{16,19}|@me)\/([1-9]\d{16,19})\/([1-9]\d{16,19})(?=$|\s|[)\].,!?:;]+(?:$|\s))/gi;
 
 function acceptedContent(value: unknown): value is string {
     return typeof value === "string" && value.length <= maxContent && !unsafeText.test(value);
@@ -53,12 +56,12 @@ function inspection(text: string) {
     return text.normalize("NFKC").replace(/\p{Cf}/gu, "");
 }
 
-function targets(source: string, scope: MessageLogScope, sourceId: string) {
+function targets(source: string, scope: MessageLogPlace, sourceId: string) {
     const ids = new Set<string>();
     const examined = inspection(source);
     if (examined.includes("||") || examined.includes("`")) return [];
-    for (const [, guild, channel, id] of source.matchAll(messageLinks)) {
-        if (guild !== scope.guildId || channel !== scope.channelId || id === sourceId || !isSnowflake(id)) continue;
+    for (const [, location, channel, id] of source.matchAll(messageLinks)) {
+        if (location.toLowerCase() !== (scope.guildId ?? "@me") || channel !== scope.channelId || id === sourceId || !isSnowflake(id)) continue;
         ids.add(id);
         if (ids.size >= maxLinks) break;
     }
@@ -74,7 +77,7 @@ function excerpt(value: string) {
     return text.slice(0, maxExcerpt - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
-const previewSql = verifiedLogChannel + `, requested AS (
+const previewRows = `, requested AS (
     SELECT JSON_EXTRACT(value, '$[0]') AS id, JSON_EXTRACT(value, '$[1]') AS entry FROM JSON_EACH(?5)
 ), scoped_messages AS (
     SELECT requested.id, ${logCacheDocument} AS doc
@@ -82,20 +85,23 @@ const previewSql = verifiedLogChannel + `, requested AS (
 )
 SELECT id, JSON_EXTRACT(doc, '$.content') AS content FROM scoped_messages
 WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = id AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
-    AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
+    AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR (?4 <> '' AND CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4))
     AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
     AND COALESCE(JSON_TYPE(doc, '$.author.system'), 'false') = 'false'
     AND COALESCE(JSON_TYPE(doc, '$.webhook_id'), 'null') = 'null'
     AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
     AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(doc, '$.ephemeral'), 'null') IN ('null', 'false')
     AND (JSON_TYPE(doc, '$.flags') IS NULL OR (JSON_TYPE(doc, '$.flags') = 'integer'
         AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${blockedFlags}) = 0))
     AND JSON_TYPE(doc, '$.content') = 'text'
     AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= ${maxContent * 4}
     AND INSTR(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB), X'00') = 0`;
+const guildPreviewSql = verifiedLogChannel + previewRows;
+const dmPreviewSql = verifiedPrivateLogChannel + previewRows;
 
-export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: boolean; includeDms?: boolean; } = {}) {
     const { ui, stores, gateway } = host;
     if (typeof ui?.currentPlace !== "function" || typeof ui.addMessageAccessory !== "function" || typeof stores?.sql !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.on !== "function"
@@ -106,22 +112,26 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
     const sql = stores.sql.bind(stores);
     let active = true;
     let account: string | null | undefined;
-    let view: MessageLogScope | undefined;
+    let view: MessageLogPlace | undefined;
     let accessory: Remover | undefined;
     const watched = new Map<string, Watched>();
     const deletedMessages = new Set<string>();
     const settings = host.settings.define({
         messageLinkEmbedsEnabled: {
             type: "switch", title: "Aperçus des liens de messages", default: defaults.enabled === true, onChange: invalidate
+        },
+        messageLinkEmbedsIncludeDms: {
+            type: "switch", title: "Afficher les aperçus dans les conversations privées", default: defaults.includeDms === true, onChange: invalidate
         }
     });
 
-    function foreground(): MessageLogScope | undefined {
+    function foreground(): MessageLogPlace | undefined {
         if (!active || settings.messageLinkEmbedsEnabled !== true) return;
         try {
             const { currentUserId: accountId, guildId, channelId } = currentPlace();
-            if (isSnowflake(accountId) && isSnowflake(guildId) && isSnowflake(channelId)
-                && (account === undefined || account === accountId)) return { accountId, guildId, channelId };
+            if (isSnowflake(accountId) && isSnowflake(channelId) && (account === undefined || account === accountId)
+                && (isSnowflake(guildId) || (guildId == null && settings.messageLinkEmbedsIncludeDms === true)))
+                return { accountId, guildId: guildId ?? null, channelId };
         } catch { }
     }
 
@@ -135,7 +145,7 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
         return accountId + ":" + channelId + ":" + id;
     }
 
-    function wasDeleted(scope: MessageLogScope, id: string) {
+    function wasDeleted(scope: MessageLogPlace, id: string) {
         return deletedMessages.has(deleteKey(scope.accountId, scope.channelId, id))
             || nativeDeleted?.(scope.accountId, id) === true;
     }
@@ -164,11 +174,12 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
         }
     }
 
-    async function readPreview(scope: MessageLogScope, args: string[], messageId: string, entry: Watched) {
+    async function readPreview(scope: MessageLogPlace, args: string[], messageId: string, entry: Watched) {
         try {
             const ids = [messageId, ...entry.links];
             const requested = JSON.stringify(ids.map(id => [id, logCacheKey(scope.channelId, id)]));
-            const rows = await sql<{ id: unknown; content: unknown; }>(previewSql, ...args, requested);
+            const query = scope.guildId === null ? dmPreviewSql : guildPreviewSql;
+            const rows = await sql<{ id: unknown; content: unknown; }>(query, ...args, requested);
             if (watched.get(messageId) !== entry || !sameLogScope(scope, foreground())
                 || wasDeleted(scope, messageId) || rows.length > ids.length) return;
 
@@ -226,7 +237,7 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
             if (watched.size >= maxWatched) return;
             const links = targets(source, scope, messageId).filter(id => !wasDeleted(scope, id));
             if (!links.length) return;
-            const args = logScopeArgs(scope);
+            const args = logScopeArgs(scope, true);
             if (!args) return;
             const entry: Watched = { source, links, expires: 0 };
             watched.set(messageId, entry);
