@@ -148,6 +148,10 @@ function transformCodeAndText(text: string, unindent: boolean, reverse: boolean)
     return transformOutsideCode(text, reverse ? reverseOutsideTokens : content => content, unindent ? unindentCode : undefined);
 }
 
+export function unindentCodeBlocks(text: string) {
+    return transformCodeAndText(text, true, false);
+}
+
 export function registerOutgoingTextTools(host: Host, preferences: Preferences = {}) {
     let button: ComposerButton | undefined;
     let reversingFor: string | undefined;

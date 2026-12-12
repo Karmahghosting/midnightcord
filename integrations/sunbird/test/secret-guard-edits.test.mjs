@@ -11,14 +11,14 @@ import { registerSecretGuardEdits } from "../secret-guard-edits.mts";
 const editPath = "/channels/123456789012345678/messages/223456789012345678";
 const placeholder = "ghp_aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY";
 
-function fixture(enabled = true) {
+function fixture(enabled = true, formatEdits = false) {
     let callback;
     let filter;
     let settingsChanged;
     let cleanup;
     let registrations = 0;
     const notices = [];
-    const settings = { secretGuardEditsEnabled: enabled };
+    const settings = { secretGuardEditsEnabled: enabled, unindentEditsEnabled: formatEdits };
     return {
         notices,
         host: {
@@ -27,6 +27,9 @@ function fixture(enabled = true) {
                     settingsChanged = definition.secretGuardEditsEnabled.onChange;
                     assert.equal(definition.secretGuardEditsEnabled.type, "switch");
                     assert.equal(definition.secretGuardEditsEnabled.default, true);
+                    assert.equal(definition.unindentEditsEnabled.type, "switch");
+                    assert.equal(definition.unindentEditsEnabled.default, false);
+                    assert.equal(definition.unindentEditsEnabled.onChange, settingsChanged);
                     return settings;
                 }
             },
@@ -46,6 +49,7 @@ function fixture(enabled = true) {
         get filter() { return filter; },
         get registrations() { return registrations; },
         setEnabled(value) { settings.secretGuardEditsEnabled = value; settingsChanged(); },
+        setFormatting(value) { settings.unindentEditsEnabled = value; settingsChanged(); },
         unload() { cleanup(); }
     };
 }
@@ -138,6 +142,65 @@ test("the opt-in sidecar removes its hook when disabled or unloaded", () => {
     assert.equal(f.callback, undefined);
 });
 
+test("Unindent can format an edited code block while keeping the message's other fields", () => {
+    const f = fixture();
+    registerSecretGuardEdits(f.host);
+    const value = {
+        content: "Bonjour `  inline  `\n```ts\n    const one = 1;\n        const two = 2;\n```",
+        attachments: [{ id: "423456789012345678", filename: "image.png", description: "Description" }],
+        flags: 4,
+        allowed_mentions: { parse: [], replied_user: false }
+    };
+    const edit = request(JSON.stringify(value));
+    assert.equal(f.callback(edit), undefined);
+
+    f.setFormatting(true);
+    assert.deepEqual(f.callback(edit), {
+        body: { ...value, content: "Bonjour `  inline  `\n```ts\nconst one = 1;\n    const two = 2;\n```" }
+    });
+    assert.equal(edit.body, JSON.stringify(value));
+    assert.equal(f.registrations, 1);
+    assert.deepEqual(f.notices, []);
+});
+
+test("the formatter alone leaves multipart, metadata edits and text beyond the existing limit unchanged", () => {
+    const f = fixture(false, true);
+    registerSecretGuardEdits(f.host);
+    for (const body of [
+        "--opaque-multipart\nattachment-file",
+        '{"attachments":[{"id":"423456789012345678"}]}',
+        '{"content":null}',
+        '{"content":7}',
+        JSON.stringify({ content: "```\n x" + "\t".repeat(1500) + "\n```" })
+    ]) {
+        assert.equal(f.callback(request(body)), undefined);
+    }
+    assert.deepEqual(f.notices, []);
+    f.setFormatting(false);
+    assert.equal(f.callback, undefined);
+});
+
+test("SecretGuard checks edits before formatting and blocks a replacement that would expose a secret", () => {
+    const f = fixture(true, true);
+    registerSecretGuardEdits(f.host);
+    const edit = request(JSON.stringify({ content: "```\n  " + placeholder + "\n```" }));
+    assert.equal(f.callback(edit), false);
+    assert.equal(f.notices.length, 1);
+    assert.doesNotMatch(f.notices[0], /aB3dE5/);
+    // Two indented fixture lines become one contiguous PEM-shaped body after Unindent.
+    const fixturePem = "```\n    -----BEGIN PRIVATE KEY-----\n    A1B2C3D4E5F6G7H8I9J0\n    K1L2M3N4O5P6Q7R8S9T0\n```";
+    const pemEdit = request(JSON.stringify({ content: fixturePem }));
+    f.setFormatting(false);
+    assert.equal(f.callback(pemEdit), undefined);
+    f.setFormatting(true);
+    assert.equal(f.callback(pemEdit), false);
+    assert.match(f.notices.at(-1), /clé privée/);
+    assert.doesNotMatch(f.notices.at(-1), /A1B2C3/);
+    f.setEnabled(false);
+    assert.deepEqual(f.callback(edit), { body: { content: "```\n" + placeholder + "\n```" } });
+    assert.equal(f.registrations, 1);
+});
+
 test("the standalone bundle registers using only its typed edit hook and native settings", async () => {
     const f = fixture();
     const { outputFiles } = await build({
@@ -147,4 +210,7 @@ test("the standalone bundle registers using only its typed edit hook and native 
     runInNewContext(outputFiles[0].text, { phoenix: f.host });
     assert.equal(f.callback(request(JSON.stringify({ content: placeholder }))), false);
     assert.match(f.notices[0], /clé API/);
+    f.setFormatting(true);
+    const result = f.callback(request(JSON.stringify({ content: "```\n    input\n```" })));
+    assert.equal(result?.body?.content, "```\ninput\n```");
 });
