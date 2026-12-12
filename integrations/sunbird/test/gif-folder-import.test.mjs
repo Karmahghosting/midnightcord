@@ -115,4 +115,17 @@ test("bounds export bytes, structure, folder counts and selected GIF counts with
     assert.throws(() => result.selectFolder(1), failure("no_shareable_gifs"));
     assert.throws(() => result.selectFolder(2), failure("no_shareable_gifs", 1));
     assert.equal(result.selectFolder(3).gifs.length, 1);
+    assert.throws(() => result.readFolders(), failure("folder_too_large"));
+});
+
+test("reads every collection for a backup, including empty folders and skipped links", () => {
+    const result = readSunbirdGifFolderExport(exportBytes(
+        collection("gc:Vide", []),
+        collection("gc:Non partageable", [{ url: "https://a.internal/sample.gif" }]),
+        collection("gc:Disponible", [{ url: "https://c.tenor.com/known.gif" }])
+    ));
+    const [empty, omitted, valid] = result.readFolders();
+    assert.deepEqual(empty, { name: "gc:Vide", gifs: [], skipped: 0, duplicates: 0 });
+    assert.deepEqual(omitted, { name: "gc:Non partageable", gifs: [], skipped: 1, duplicates: 0 });
+    assert.equal(valid.gifs[0].url, "https://c.tenor.com/known.gif");
 });

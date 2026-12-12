@@ -10,6 +10,8 @@ export const maxSunbirdGifFolderExportBytes = 1_048_576;
 export const maxSunbirdGifSelectionLength = 1_500_000;
 const maxFolders = 100;
 export const maxSunbirdGifShareItems = 1_000;
+export const classicGifCollectionPrefix = "gc:";
+export const classicGifItemPrefix = "gc-item:";
 const maxUrlLength = 2_048;
 const maxDimension = 16_384;
 const blockedHosts = /(?:^|\.)(?:localhost|local|localdomain|internal|test|invalid|example|onion|lan|home\.arpa)$/;
@@ -24,7 +26,7 @@ interface Folder {
     readonly count: number;
 }
 
-interface FolderSelection {
+export interface SunbirdGifFolderSelection {
     name: string;
     gifs: GifInput[];
     skipped: number;
@@ -186,15 +188,24 @@ export function readSunbirdGifFolderExport(file: unknown) {
     const folders: readonly Folder[] = Object.freeze(folderRecords.map(({ index, name, gifRows }) =>
         Object.freeze({ index, name, count: gifRows.length })));
 
-    function selectFolder(index: number): FolderSelection {
+    function readFolder(index: number): SunbirdGifFolderSelection {
         const selected = Number.isSafeInteger(index) && index >= 0 ? folderRecords[index] : undefined;
         if (!selected) throw new SunbirdGifFolderImportError("unknown_folder");
         if (selected.gifRows.length > maxSunbirdGifShareItems) throw new SunbirdGifFolderImportError("folder_too_large");
         const { gifs, skipped, duplicates } = normalizeSunbirdGifRows(selected.gifRows);
-        if (!gifs.length) throw new SunbirdGifFolderImportError("no_shareable_gifs", skipped);
         if (JSON.stringify(gifs).length > maxSunbirdGifSelectionLength) throw new SunbirdGifFolderImportError("folder_too_large", skipped);
         return { name: selected.name, gifs, skipped, duplicates };
     }
 
-    return { folders, selectFolder };
+    return {
+        folders,
+        selectFolder(index: number) {
+            const selected = readFolder(index);
+            if (!selected.gifs.length) throw new SunbirdGifFolderImportError("no_shareable_gifs", selected.skipped);
+            return selected;
+        },
+        readFolders() {
+            return folders.map(({ index }) => readFolder(index));
+        }
+    };
 }

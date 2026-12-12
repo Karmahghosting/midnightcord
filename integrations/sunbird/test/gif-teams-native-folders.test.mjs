@@ -245,17 +245,166 @@ test("exports one named folder in the Classic GifCollections format and round-tr
     assert.equal(file.filename, "gif-collections.json");
     const raw = Buffer.from(file.bytes).toString("utf8");
     const payload = JSON.parse(raw);
+    assert.ok(payload.collections[0].gifs.every(gif => /^gc-item:[\w-]{43}$/.test(gif.id)));
     assert.deepEqual(payload, { collections: [{
-        type: "Category", name: "À partager 🌙", src: second.src, format: 1,
-        gifs: [first, second].map(gif => ({ id: fingerprint(gif), ...gif }))
+        type: "Category", name: "gc:À partager 🌙", src: second.src, format: 1,
+        gifs: [first, second].map((gif, index) => ({ id: payload.collections[0].gifs[index].id, ...gif }))
     }] });
     const reopened = readSunbirdGifFolderExport(file.bytes).selectFolder(0);
-    assert.deepEqual(reopened, { name: "À partager 🌙", gifs: [first, second], skipped: 0, duplicates: 0 });
+    assert.deepEqual(reopened, { name: "gc:À partager 🌙", gifs: [first, second], skipped: 0, duplicates: 0 });
     assert.doesNotMatch(raw, /private\.gif|hm=secret|Autre dossier/u);
     assert.ok(file.data.every(byte => byte === 0));
     assert.deepEqual(tool.writes, []);
     assert.equal(tool.pages.at(-1), page);
     assert.equal(tool.toasts.at(-1), "Dossier GIF exporté.");
+});
+
+test("backs up all folders and restores the Classic archive atomically with fresh folder identities", async () => {
+    const first = gif(1);
+    const second = gif(2);
+    const unavailable = gif(3);
+    const privateGif = { ...gif(4), url: "https://cdn.discordapp.com/attachments/5/6/private.gif?ex=a&hm=secret" };
+    const offers = [];
+    const source = fixture({
+        [firstAccount]: [
+            { name: "Favoris", selected: [fingerprint(first), fingerprint(second), fingerprint(privateGif), fingerprint(unavailable)] },
+            { name: "gc:Favoris", selected: [fingerprint(first)] },
+            { name: "Vide", selected: [] }
+        ],
+        [secondAccount]: [{ name: "Autre compte", selected: [] }]
+    }, { nativeManager: "input", nativeClose: true, offerFileDownload(file) {
+        offers.push({ ...file, snapshot: Uint8Array.from(file.data) });
+        return Promise.resolve("saved");
+    } });
+    source.setFavorites(firstAccount, [second, first, privateGif]);
+    await source.controller.manageFolders(firstAccount, () => true, message => source.toasts.push(message));
+    managerButton(source.pages.at(-1), "Sauvegarder tous mes dossiers GIF").onPress();
+    const approval = await source.takeDialog("confirmation", /^Sauvegarder tous mes dossiers GIF$/);
+    assert.match(approval.sheet.text, /3 dossiers et 3 GIF/);
+    assert.match(approval.sheet.text, /2 GIF sont absents des favoris partageables/);
+    assert.deepEqual(offers, []);
+    source.select(approval, "Choisir où enregistrer");
+    await setImmediate();
+    assert.equal(offers.length, 1);
+    const archive = offers[0];
+    assert.equal(archive.filename, "gif-collections.json");
+    assert.ok(archive.data.every(byte => byte === 0));
+    const raw = Buffer.from(archive.snapshot).toString("utf8");
+    const collections = JSON.parse(raw).collections;
+    assert.deepEqual(collections.map(folder => folder.name), ["gc:Favoris", "gc:gc:Favoris", "gc:Vide"]);
+    assert.deepEqual(collections[0].gifs.map(row => row.url), [first.url, second.url]);
+    const ids = collections.flatMap(folder => folder.gifs.map(row => row.id));
+    assert.equal(ids.length, new Set(ids).size);
+    assert.ok(ids.every(id => id.startsWith("gc-item:")));
+    assert.deepEqual(collections[2].gifs, []);
+    assert.match(collections[2].src, /^https:\/\/c\.tenor\.com\//);
+    assert.ok(!raw.includes(unavailable.url));
+    assert.doesNotMatch(raw, /hm=secret|Autre compte|1290070000000000001/u);
+    assert.deepEqual(source.writes, []);
+
+    const bytes = archive.snapshot;
+    const foreignFolders = [{ name: "Autre compte", selected: [fingerprint(second)] }];
+    const destination = fixture({
+        [firstAccount]: { version: 1, nextId: 7, folders: [{ id: "f4", name: "Favoris", selected: [fingerprint(first)] }] },
+        [secondAccount]: foreignFolders
+    }, { nativeManager: "input", nativeClose: true, async chooseLocalFile(options) {
+        assert.deepEqual(options, { maxBytes: maxSunbirdGifFolderExportBytes });
+        return bytes;
+    } });
+    destination.setFavorites(firstAccount, [first]);
+    const oldShare = destination.controller.resumeAutomaticSharing(firstAccount, "f4");
+    assert.ok(oldShare);
+    await destination.controller.manageFolders(firstAccount, () => true, message => destination.toasts.push(message));
+    managerButton(destination.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+    const review = await destination.takeDialog("confirmation", /^Restaurer mes dossiers GIF$/);
+    assert.match(review.sheet.text, /locaux \(1\).*fichier \(3\)/);
+    assert.match(review.sheet.text, /Favoris · 1 GIF\ngc:Favoris · 1 GIF\nVide · 0 GIF/);
+    assert.match(review.sheet.text, /1 GIF absent/);
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.deepEqual(destination.writes, []);
+    destination.select(review, "Remplacer mes dossiers");
+    await setImmediate();
+    assert.deepEqual(destination.registry(firstAccount), { version: 1, nextId: 10, folders: [
+        { id: "f7", name: "Favoris", selected: [fingerprint(first)] },
+        { id: "f8", name: "gc:Favoris", selected: [fingerprint(first)] },
+        { id: "f9", name: "Vide", selected: [] }
+    ] });
+    assert.deepEqual(destination.registry(secondAccount), foreignFolders);
+    assert.equal(destination.writes.length, 1);
+    assert.throws(() => oldShare.select([first]), SunbirdGifFolderRemovedError);
+});
+
+test("never restores the backup after cancellation, account ABA, dismissal or intervening edits", async t => {
+    const favorite = gif(1);
+    const initial = [{ name: "Dossier actif", selected: [] }];
+    for (const reason of ["cancel", "dismiss", "account", "favorites", "folder"]) await t.test(reason, async () => {
+        const { data } = exportFile({ name: "gc:Archive", gifs: [favorite] });
+        const tool = fixture({ [firstAccount]: initial }, {
+            nativeManager: "input", nativeClose: true, chooseLocalFile: async () => data
+        });
+        tool.setFavorites(firstAccount, [favorite]);
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+        const review = await tool.takeDialog("confirmation", /^Restaurer mes dossiers GIF$/);
+        assert.ok(data.every(byte => byte === 0));
+        if (reason === "dismiss") tool.pages.at(-1).onClose();
+        if (reason === "account") { tool.switchTo(secondAccount); tool.switchTo(firstAccount); }
+        if (reason === "favorites") tool.setFavorites(firstAccount, []);
+        if (reason === "folder") tool.replaceFolders(firstAccount, [{ name: "Autre dossier", selected: [] }]);
+        tool.select(review, reason === "cancel" ? "Annuler" : "Remplacer mes dossiers");
+        await setImmediate();
+        assert.deepEqual(tool.writes, [], reason);
+    });
+});
+
+test("rejects duplicate names after Classic prefix removal and files over the local folder cap", async () => {
+    for (const names of [["gc:Duplicata", "duplicata"], Array.from({ length: 33 }, (_, index) => "Dossier " + index)]) {
+        const { data } = exportFile(...names.map(name => ({ name, gifs: [] })));
+        const tool = fixture({ [firstAccount]: [{ name: "Conservé", selected: [] }] }, {
+            nativeManager: "input", chooseLocalFile: async () => data
+        });
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+        await setImmediate();
+        assert.ok(data.every(byte => byte === 0));
+        assert.deepEqual(tool.writes, []);
+        assert.deepEqual(tool.dialogs, []);
+        assert.match(tool.toasts.at(-1), /nom de dossier invalide ou utilisé plusieurs fois|limite de 32 dossiers GIF/);
+    }
+});
+
+test("rechecks the whole collection before saving a bulk backup", async () => {
+    const first = { name: "Première", selected: [fingerprint(gif(1))] };
+    const second = { name: "Deuxième", selected: [] };
+    const tool = fixture({ [firstAccount]: [first, second] }, {
+        nativeManager: "input", nativeClose: true,
+        offerFileDownload() { assert.fail("the stale backup opened a save dialog"); }
+    });
+    tool.setFavorites(firstAccount, [gif(1)]);
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "Sauvegarder tous mes dossiers GIF").onPress();
+    const review = await tool.takeDialog("confirmation", /^Sauvegarder tous mes dossiers GIF$/);
+    tool.replaceFolders(firstAccount, [first, { ...second, name: "Renommée" }]);
+    tool.select(review, "Choisir où enregistrer");
+    await setImmediate();
+    assert.deepEqual(tool.writes, []);
+    assert.match(tool.toasts.at(-1), /ont changé/);
+});
+
+test("an empty Classic archive clears local folders only after an explicit replacement confirmation", async () => {
+    const tool = fixture({ [firstAccount]: [{ name: "À conserver avant confirmation", selected: [] }] }, {
+        nativeManager: "input", nativeClose: true, chooseLocalFile: async () => exportFile().data
+    });
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "Restaurer mes dossiers GIF").onPress();
+    const review = await tool.takeDialog("confirmation", /^Restaurer mes dossiers GIF$/);
+    assert.match(review.sheet.text, /Ce fichier ne contient aucun dossier/);
+    assert.deepEqual(tool.writes, []);
+    tool.select(review, "Remplacer mes dossiers");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount), []);
+    assert.deepEqual(tool.favoriteReads, []);
+    assert.equal(tool.writes.length, 1);
 });
 
 test("the export uses a confirmed snapshot and never saves after dismissal, account ABA, or a favorite or folder change", async () => {

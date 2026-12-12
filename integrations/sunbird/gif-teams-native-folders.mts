@@ -8,8 +8,9 @@ import { checksumSunbirdBytes, encodeSunbirdText } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
+    classicGifCollectionPrefix, classicGifItemPrefix,
     maxSunbirdGifFolderExportBytes, maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
-    readSunbirdGifFolderExport, SunbirdGifFolderImportError
+    readSunbirdGifFolderExport, SunbirdGifFolderImportError, type SunbirdGifFolderSelection
 } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-client.mjs";
 import { chooseSunbirdGifFolderMove } from "./gif-teams-native-folder-move.mjs";
@@ -67,6 +68,9 @@ const pageSize = 24;
 const foldersPerPage = 8;
 const invalidFolderName = "Choisissez un nom de dossier valide de 1 à 64 caractères.";
 const fingerprintPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const classicEmptyCollectionImage = "https://c.tenor.com/YEG33HsLEaIAAAAC/parksandrec-oops.gif";
+const exportAllTitle = "Sauvegarder tous mes dossiers GIF";
+const restoreAllTitle = "Restaurer mes dossiers GIF";
 
 export class SunbirdGifFolderRemovedError extends SunbirdNativeGifError {
     constructor() {
@@ -82,6 +86,10 @@ function folderName(input: unknown) {
     if (typeof input !== "string" || input.length > maxName) return;
     const name = input.normalize("NFC").trim();
     if (name.length && name.length <= maxName && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\uD800-\uDFFF\p{Bidi_Control}]/u.test(name)) return name;
+}
+
+function importedFolderName(name: string) {
+    return name.startsWith(classicGifCollectionPrefix) ? name.slice(classicGifCollectionPrefix.length) : name;
 }
 
 function matchingFolder(folders: Folder[], name: string) {
@@ -159,6 +167,8 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
     const choose = host.ui.choose.bind(host.ui);
     const showSheet = host.ui.showSheet.bind(host.ui);
     const offerFile = typeof host.ui.offerFileDownload === "function" ? host.ui.offerFileDownload.bind(host.ui) : undefined;
+    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
+        ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
     // Each polling pass shares its normalized GIF objects between active folders.
     const fingerprints = new WeakMap<GifInput, string>();
     function favoriteFingerprint(gif: GifInput) {
@@ -179,6 +189,10 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
         if (!snapshot || !valid()) return;
         const favorites = new Map(snapshot.gifs.map(gif => [gif.url, gif]));
+        return matchingFingerprints(gifs, favorites);
+    }
+
+    function matchingFingerprints(gifs: readonly GifInput[], favorites: ReadonlyMap<string, GifInput>) {
         return gifs.flatMap(({ url }) => {
             const match = favorites.get(url);
             return match ? [favoriteFingerprint(match)] : [];
@@ -355,7 +369,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             });
             const selectedFolder = Number.isSafeInteger(chosen) ? folders[chosen] : undefined;
             if (!selectedFolder || !valid()) return;
-            const name = folderName(desiredName ?? selectedFolder.name);
+            const name = folderName(desiredName ?? importedFolderName(selectedFolder.name));
             if (!name) return "Renseignez l’option nom pour choisir un nom de dossier valide de 1 à 64 caractères.";
             checkNewFolder(load(accountId), name);
             const { gifs, skipped } = exported.selectFolder(selectedFolder.index);
@@ -380,6 +394,82 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             if (error instanceof SunbirdGifFolderImportError) return error.message;
             throw error;
         }
+    }
+
+    async function restoreFolders(accountId: string, valid: IsCurrent) {
+        if (!chooseLocalFile || !valid()) return;
+        const baseline = load(accountId);
+        const original = JSON.stringify(baseline);
+        let bytes: Uint8Array | null;
+        try { bytes = await chooseLocalFile({ maxBytes: maxSunbirdGifFolderExportBytes }); }
+        catch { return "Impossible d’ouvrir l’export GifCollections."; }
+        if (!bytes) return;
+        let exported;
+        try {
+            if (!valid()) return;
+            exported = readSunbirdGifFolderExport(bytes);
+        } catch (error) {
+            if (error instanceof SunbirdGifFolderImportError) return error.message;
+            throw error;
+        } finally { bytes.fill(0); }
+        if (exported.folders.length > maxFolders) return "Ce fichier dépasse la limite de 32 dossiers GIF.";
+        if (!Number.isSafeInteger(baseline.nextId + exported.folders.length)) return "Impossible de recréer les identifiants des dossiers GIF.";
+        let incoming: SunbirdGifFolderSelection[];
+        try { incoming = exported.readFolders(); }
+        catch (error) {
+            if (error instanceof SunbirdGifFolderImportError) return error.message;
+            throw error;
+        }
+        const names: string[] = [];
+        const used = new Set<string>();
+        for (const folder of incoming) {
+            const name = folderName(importedFolderName(folder.name));
+            const key = name?.toLowerCase();
+            if (!name || !key || used.has(key)) return "Ce fichier contient un nom de dossier invalide ou utilisé plusieurs fois.";
+            used.add(key);
+            names.push(name);
+        }
+        if (JSON.stringify(load(accountId)) !== original) return "Vos dossiers ont changé. Relancez la restauration pour vérifier la sauvegarde.";
+
+        async function resolveFavorites() {
+            if (!incoming.some(folder => folder.gifs.length)) {
+                if ((await reader.me())?.id === accountId && valid()) return incoming.map(() => []);
+                return;
+            }
+            const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+            if (!snapshot || !valid()) return;
+            const favorites = new Map(snapshot.gifs.map(gif => [gif.url, gif]));
+            return incoming.map(({ gifs }) => matchingFingerprints(gifs, favorites));
+        }
+
+        const selected = await resolveFavorites();
+        if (!selected || !valid()) return;
+        const selectedCount = selected.reduce((total, picks) => total + picks.length, 0);
+        if (selectedCount > maxStoredSelections) return "Ce fichier dépasse la limite de sélections enregistrées.";
+        const receivedCount = incoming.reduce((total, item) => total + item.gifs.length + item.skipped + item.duplicates, 0);
+        const omitted = receivedCount - selectedCount;
+        const replacement = selected.map((items, index) => `${names[index]} · ${items.length} GIF`).join("\n");
+        const choice = await showSheet({
+            title: restoreAllTitle,
+            text: `Remplacer vos dossiers locaux (${baseline.folders.length}) par ceux du fichier (${incoming.length}) ?`
+                + "\nVos favoris Discord et les collections déjà publiées dans vos teams restent disponibles."
+                + (baseline.folders.length ? "\nLes synchronisations liées à vos anciens dossiers devront être reconfigurées." : "")
+                + (omitted === 1 ? "\n1 GIF absent, non partageable ou en double sera ignoré."
+                    : omitted ? `\n${omitted} GIF absents, non partageables ou en double seront ignorés.` : "")
+                + (replacement ? "\n\n" + replacement : "\n\nCe fichier ne contient aucun dossier."),
+            options: ["Remplacer mes dossiers", "Annuler"]
+        });
+        if (choice !== 0 || !valid()) return;
+        const latest = await resolveFavorites();
+        if (!latest || !valid()) return;
+        if (JSON.stringify(load(accountId)) !== original || JSON.stringify(latest) !== JSON.stringify(selected)) {
+            return "Les favoris ou les dossiers ont changé. Relancez la restauration pour revoir la sélection.";
+        }
+        let nextId = baseline.nextId;
+        const folders = latest.map((items, index) => ({ id: "f" + nextId++, name: names[index], selected: items }));
+        if (!valid()) return;
+        save(accountId, { version: 1, nextId, folders });
+        return `Dossiers GIF restaurés · ${folders.length} dossier${folders.length === 1 ? "" : "s"}, ${selectedCount} GIF.`;
     }
 
     async function moveBetweenFolders(accountId: string, valid: IsCurrent) {
@@ -505,42 +595,72 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         return "Dossier supprimé.";
     }
 
-    async function exportFolder(accountId: string, valid: IsCurrent, folder: Folder) {
+    function buildFolderExport(folders: readonly Folder[], favorites: readonly GifInput[]) {
+        const byFingerprint = new Map(favorites.map(gif => [favoriteFingerprint(gif), gif]));
+        const parts = [];
+        let size = '{"collections":[]}\n'.length;
+        let count = 0;
+        for (const folder of folders) {
+            const gifs = folder.selected.flatMap(id => {
+                const gif = byFingerprint.get(id);
+                return gif ? [{ id: classicGifItemPrefix + fingerprint(folder.id + ":" + id), ...gif }] : [];
+            });
+            const cover = gifs.findLast(gif => gif.src);
+            const part = JSON.stringify({
+                type: "Category", name: classicGifCollectionPrefix + folder.name,
+                src: cover?.src ?? classicEmptyCollectionImage, format: cover?.format ?? 1, gifs
+            });
+            size += part.length + (parts.length ? 1 : 0);
+            if (size > maxSunbirdGifFolderExportBytes) return;
+            parts.push(part);
+            count += gifs.length;
+        }
+        return { json: '{"collections":[' + parts.join(",") + "]}\n", count };
+    }
+
+    async function exportFolders(accountId: string, valid: IsCurrent, folder?: Folder) {
         if (!offerFile || !valid()) return;
         if (exporting) return "Un export de dossier est déjà en cours.";
         exporting = true;
         let data: Uint8Array | undefined;
         try {
-            const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
-            if (!snapshot || !valid()) return;
-            if (!unchangedFolder(load(accountId).folders, folder)) return "Le dossier a changé. Rouvrez-le pour l’exporter.";
-            const gifs = favoritesInFolder(folder, snapshot.gifs);
-            if (!gifs.length) return "Aucun GIF de ce dossier ne figure encore dans vos favoris partageables.";
-            const cover = gifs.reduce<GifInput | undefined>((previous, gif) => gif.src ? gif : previous, undefined);
-            const rows = gifs.map(gif => ({ id: favoriteFingerprint(gif), url: gif.url, src: gif.src,
-                width: gif.width, height: gif.height, format: gif.format }));
-            data = encodeSunbirdText(JSON.stringify({ collections: [{
-                type: "Category", name: folder.name, src: cover?.src ?? "", format: cover?.format ?? 1, gifs: rows
-            }] }) + "\n", maxSunbirdGifFolderExportBytes);
-            if (!data) return "Le dossier dépasse la limite de 1 Mio du format d’import.";
-            const missing = folder.selected.length - gifs.length;
+            const baseline = load(accountId);
+            const folders = folder ? [folder] : baseline.folders;
+            const unchanged = () => {
+                const current = load(accountId);
+                return folder ? Boolean(unchangedFolder(current.folders, folder)) : JSON.stringify(current) === JSON.stringify(baseline);
+            };
+            const total = folders.reduce((count, item) => count + item.selected.length, 0);
+            const snapshot = async () => {
+                if (total) return readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                if ((await reader.me())?.id === accountId && valid()) return { gifs: [] };
+            };
+            if (!folders.length) return "Aucun dossier GIF à sauvegarder.";
+            const observed = await snapshot();
+            if (!observed || !valid()) return;
+            if (!unchanged()) return "Vos dossiers ont changé. Relancez l’export pour revoir la sélection.";
+            const archive = buildFolderExport(folders, observed.gifs);
+            if (folder && archive?.count === 0) return "Aucun GIF de ce dossier ne figure encore dans vos favoris partageables.";
+            data = archive && encodeSunbirdText(archive.json, maxSunbirdGifFolderExportBytes);
+            if (!data || !archive) return "Cet export dépasse la limite de 1 Mio du format d’import.";
+            const missing = total - archive.count;
             const choice = await showSheet({
-                title: "Exporter ce dossier GIF",
-                text: `L’export GifCollections contiendra ${gifs.length} GIF du dossier « ${folder.name} ».`
+                title: folder ? "Exporter ce dossier GIF" : exportAllTitle,
+                text: (folder ? `L’export GifCollections contiendra ${archive.count} GIF du dossier « ${folder.name} ».`
+                    : `L’export GifCollections contiendra ${folders.length} dossiers et ${archive.count} GIF.`)
                     + (missing === 1 ? " Un GIF est absent des favoris partageables."
                         : missing ? ` ${missing} GIF sont absents des favoris partageables.` : ""),
                 options: ["Choisir où enregistrer", "Annuler"]
             });
             if (choice !== 0 || !valid()) return;
-            const latest = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+            const latest = await snapshot();
             if (!latest || !valid()) return;
-            if (!unchangedFolder(load(accountId).folders, folder)
-                || JSON.stringify(favoritesInFolder(folder, latest.gifs)) !== JSON.stringify(gifs)) {
+            if (!unchanged() || buildFolderExport(folders, latest.gifs)?.json !== archive.json) {
                 return "Les favoris ou le dossier ont changé. Relancez l’export pour revoir la sélection.";
             }
             const result = await offerFile({ filename: "gif-collections.json", data });
             if (!valid() || result === "cancelled") return;
-            if (result === "saved") return "Dossier GIF exporté.";
+            if (result === "saved") return folder ? "Dossier GIF exporté." : "Dossiers GIF sauvegardés.";
             if (result === "exists") return "Ce fichier existe déjà. Choisissez un autre nom.";
             return "Impossible d’enregistrer le dossier GIF.";
         } finally {
@@ -600,7 +720,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                 sections.push({ type: "buttons", buttons: [
                     button("Modifier la sélection", () => apply(valid => editFolder(accountId, valid, folder))),
                     ...(offerFile && folder.selected.length ? [button("Exporter ce dossier GIF", () => {
-                        void runForAccount(accountId, visible, valid => exportFolder(accountId, valid, folder), report);
+                        void runForAccount(accountId, visible, valid => exportFolders(accountId, valid, folder), report);
                     })] : []),
                     button("Supprimer le dossier", () => apply(valid => deleteFolder(accountId, valid, folder))),
                     button("Tous les dossiers", () => render(undefined, offset))
@@ -623,6 +743,10 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                     type: "buttons", buttons: [button(`${item.name} · ${item.selected.length} GIF`, () => render(item.id, start))]
                 });
                 const actions: FolderButton[] = [];
+                if (offerFile && folders.length) actions.push(button(exportAllTitle, () => {
+                    void runForAccount(accountId, visible, valid => exportFolders(accountId, valid), report);
+                }));
+                if (chooseLocalFile) actions.push(button(restoreAllTitle, () => apply(valid => restoreFolders(accountId, valid))));
                 if (folders.length > 1 && folders.some(item => item.selected.length)) {
                     actions.push(button("Déplacer des GIF", () => apply(valid => moveBetweenFolders(accountId, valid))));
                 }
@@ -752,8 +876,6 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         return deleteFolder(accountId, valid, folder);
     });
 
-    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
-        ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
     return {
         importLocal: chooseLocalFile && function (accountId: string, current: IsCurrent, report: (message: string) => void) {
             const stillSelected = () => resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId && current();

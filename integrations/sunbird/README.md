@@ -459,6 +459,8 @@ Dans **Mon partage**, choisis **Choisir mes favoris à partager** pour sélectio
 
 Avec cette variante, **Mes dossiers GIF** permet de créer et renommer des dossiers à partir des champs natifs de Sunbird, puis d’y ranger tes favoris Discord, de les déplacer et de supprimer un dossier après confirmation. Un partage existant reste disponible après la suppression du dossier local. Le bouton **Importer un dossier GIF** propose de recréer un dossier à partir d’un export GifCollections si Sunbird fournit le sélecteur de fichiers natif. Dans un dossier, **Exporter ce dossier GIF** prépare un fichier réimportable avec les GIF partageables encore présents dans les favoris du compte actif. Vérifie la sélection avant d’enregistrer le fichier. Les commandes locales `/midnightcord-dossier-*` restent disponibles.
 
+**Sauvegarder tous mes dossiers GIF** enregistre un fichier `gif-collections.json` compatible avec les réglages par défaut de GifCollections dans Classic. **Restaurer mes dossiers GIF** affiche le contenu du fichier avant de remplacer les dossiers locaux. La restauration rattache les GIF déjà présents dans les favoris du compte actif. Réassocie ensuite les dossiers restaurés aux teams que tu souhaites synchroniser.
+
 Dans une team où tu as l’accès de partage, **Partager un dossier GIF** publie la sélection après confirmation. **Récupérer mon partage en dossier GIF** recrée un dossier local à partir de ton propre partage publié. L’import et la récupération conservent uniquement les GIF déjà présents dans tes favoris Discord.
 
 Avec l’API JavaScript `ui.addGifAction` du SDK local, **Ranger dans un dossier GIF** apparaît au clic droit dans le sélecteur. L’action vérifie que le GIF fait partie de tes favoris et demande le dossier à modifier.
