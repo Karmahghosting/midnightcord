@@ -21,7 +21,7 @@ const crypto = {
     deriveKey: (secret, salt, iterations) => pbkdf2Sync(secret, salt, iterations, 32, "sha256")
 };
 
-function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true, nativeInput, nativeClose } = {}) {
+function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true, nativeInput, nativeClose, insertComposer } = {}) {
     let place = { channelId: channel, currentUserId: account };
     let command, action, changeAccount, unload, schema;
     const prefs = {};
@@ -45,6 +45,7 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
             ...(nativeInput && { supportsRevocablePageInput: true }),
             ...(nativeClose && { supportsRevocablePageOnClose: true }),
             addMessageAction(value) { action = value; registrations++; return () => { registrations--; }; },
+            insertComposerForForeground: insertComposer,
             openRevocablePage(options) {
                 const page = { options, revoked: false, revoke() { this.revoked = true; } };
                 pages.push(page);
@@ -182,6 +183,120 @@ test("the native compose action accepts one Unicode line and copies only a Class
     assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), f.copied[0])), text);
     input.onSubmit("Ancien champ");
     assert.equal(f.pages.length, 2);
+});
+
+const insertLabel = "Insérer le texte chiffré dans le brouillon";
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("the native result inserts one scoped ciphertext after an explicit click and never copies it", async () => {
+    const calls = [];
+    const pending = Promise.withResolvers();
+    const f = fixture(undefined, { nativeInput: true, nativeClose: true, insertComposer(draft) {
+        calls.push(draft);
+        return pending.promise;
+    } });
+    await f.command("ouvrir", f.file(password));
+    await f.setting("Compose");
+    const text = "Bonjour 😀 et à bientôt.";
+    f.pages[0].options.sections[1].onSubmit(text);
+
+    const result = f.pages[1];
+    assert.match(result.options.sections[0].text, /brouillon vide/);
+    const button = result.options.sections[1].buttons.find(entry => entry.label === insertLabel);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(f.copied, []);
+    button.onPress();
+    button.onPress();
+    assert.equal(calls.length, 1);
+    const [draft] = calls;
+    assert.deepEqual([draft.accountId, draft.channelId], [account, channel]);
+    assert.match(draft.text, /^SC:[\w-]+:SC$/);
+    assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), draft.text)), text);
+    pending.resolve(true);
+    await settle();
+    assert.equal(result.revoked, true);
+    assert.match(f.toasts.at(-1), /Texte chiffré inséré/);
+    button.onPress();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(f.copied, []);
+});
+
+test("expired pages, switched accounts and moved channels cannot submit a stale encrypted draft", async () => {
+    let inserted = 0;
+    const f = fixture(undefined, { nativeClose: true, async insertComposer() { inserted++; return true; } });
+    await f.command("ouvrir", f.file(password));
+    await f.command("chiffrer", f.file(plaintext));
+    let button = f.pages.at(-1).options.sections[1].buttons[0];
+    f.setPlace({ channelId: otherChannel });
+    button.onPress();
+    assert.equal(inserted, 0);
+    f.setPlace({ channelId: channel });
+    const timer = f.timers.findLast(({ ms }) => ms === 30_000);
+    timer.resolve();
+    await settle();
+    button.onPress();
+    assert.equal(inserted, 0);
+
+    await f.command("chiffrer", f.file(plaintext));
+    button = f.pages.at(-1).options.sections[1].buttons[0];
+    f.switchAccount(otherAccount);
+    f.switchAccount(account);
+    button.onPress();
+    assert.equal(inserted, 0);
+});
+
+test("the result preserves its copy action when insertion is rejected or unavailable", async () => {
+    let attempts = 0;
+    const f = fixture(undefined, { nativeClose: true, async insertComposer() {
+        attempts++;
+        if (attempts === 1) return false;
+        throw new Error("internal native detail");
+    } });
+    await f.command("ouvrir", f.file(password));
+    await f.command("chiffrer", f.file(plaintext));
+    const result = f.pages[0];
+    const [insert, copy] = result.options.sections[1].buttons;
+    insert.onPress();
+    await settle();
+    assert.match(f.toasts.at(-1), /composeur actif n’a pas confirmé/);
+    insert.onPress();
+    await settle();
+    assert.match(f.toasts.at(-1), /Vérifie le brouillon/);
+    assert.doesNotMatch(f.toasts.at(-1), /internal/);
+    insert.onPress();
+    assert.equal(attempts, 2, "an ambiguous result must not risk a duplicate insertion");
+    assert.equal(result.revoked, false);
+    copy.onPress();
+    assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), f.copied[0])), plaintext);
+
+    const older = fixture(undefined, { async insertComposer() { assert.fail("lack of revocable close support"); } });
+    await older.command("ouvrir", older.file(password));
+    await older.command("chiffrer", older.file(plaintext));
+    assert.deepEqual(older.pages[0].options.sections[1].buttons.map(button => button.label), ["Copier le texte chiffré"]);
+});
+
+test("a pending insertion cannot open or acknowledge another page after the account changes", async () => {
+    const result = Promise.withResolvers();
+    let attempts = 0;
+    const f = fixture(undefined, { nativeClose: true, insertComposer() { attempts++; return result.promise; } });
+    await f.command("ouvrir", f.file(password));
+    await f.command("chiffrer", f.file(plaintext));
+    const first = f.pages[0];
+    first.options.sections[1].buttons[0].onPress();
+    f.switchAccount(otherAccount);
+    f.switchAccount(account);
+    await f.command("ouvrir", f.file(password));
+    await f.command("chiffrer", f.file(plaintext));
+    const second = f.pages[1];
+    second.options.sections[1].buttons[0].onPress();
+    assert.equal(attempts, 1, "only one native insertion is permitted at a time");
+    result.resolve(true);
+    await settle();
+    assert.equal(first.revoked, true);
+    assert.equal(second.revoked, false);
+    assert.deepEqual(f.toasts, []);
+    first.options.sections[1].buttons[0].onPress();
+    assert.equal(attempts, 1);
 });
 
 test("dismissing or timing out the native composer revokes the old input callback", async () => {

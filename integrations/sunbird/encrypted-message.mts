@@ -56,6 +56,7 @@ interface Host {
     ui: {
         currentPlace?(): Context;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+        insertComposerForForeground?(options: { accountId: string; channelId: string; text: string; }): Promise<boolean>;
         addMessageAction(options: { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; }): Unregister;
         supportsRevocablePageInput?: true;
         supportsRevocablePageOnClose?: true;
@@ -121,6 +122,8 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     const { ui, commands, sleep } = host;
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const chooseFile = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    const insertComposer = ui.supportsRevocablePageOnClose === true && typeof ui.insertComposerForForeground === "function"
+        ? ui.insertComposerForForeground.bind(ui) : undefined;
     if ((!registerCommand && !chooseFile) || typeof ui.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function" || typeof ui.copy !== "function"
         || typeof sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -134,6 +137,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     let account: string | null | undefined;
     let view: { guard: ChannelGuard; page: Page; } | undefined;
     let picker: { scope: Scope; } | undefined;
+    let inserting = false;
     const compose = ui.supportsRevocablePageInput === true
         ? { label: "Composer un message chiffré", onPress: openComposer }
         : undefined;
@@ -234,7 +238,9 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         let page: typeof view;
         try {
             page = present(guard, lease, "Composer un message chiffré", [
-                { type: "text", text: "Saisis ton texte sur une seule ligne. Tu pourras copier le résultat chiffré pour l’envoyer." },
+                { type: "text", text: insertComposer
+                    ? "Saisis ton texte sur une seule ligne. Tu pourras insérer le résultat chiffré dans un brouillon ou le copier."
+                    : "Saisis ton texte sur une seule ligne. Tu pourras copier le résultat chiffré pour l’envoyer." },
                 { type: "input", label: "Saisir le texte à chiffrer", maxLength: composeMaxLength, onSubmit(text) {
                     if (!page || view !== page) return;
                     if (!isHere(guard) || currentLease(guard) !== lease) { clearPage(); return; }
@@ -263,13 +269,41 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
             urlSafe: settings.encryptedMessageUrlSafeBase64 !== false
         });
         let page: typeof view;
+        const current = () => page !== undefined && view === page && isHere(guard) && currentLease(guard) === lease;
+        const buttons: Button[] = [{ label: "Copier le texte chiffré", onPress() {
+            if (!current()) return;
+            try { copy(encrypted); notify("Message chiffré copié."); }
+            catch { notify("Impossible de copier le message chiffré."); }
+        } }];
+        if (insertComposer) {
+            let attempted = false;
+            const insert = insertComposer;
+            async function insertEncryptedDraft() {
+                if (attempted || inserting || !current()) return;
+                attempted = inserting = true;
+                try {
+                    const inserted = await insert({ accountId: guard.account, channelId: guard.channel, text: encrypted });
+                    if (!current()) return;
+                    if (inserted === true) {
+                        clearPage();
+                        notify("Texte chiffré inséré. Vérifie le brouillon avant d’envoyer.");
+                    } else if (inserted === false) {
+                        attempted = false;
+                        notify("Le composeur actif n’a pas confirmé l’insertion. Tu peux aussi copier le texte chiffré.");
+                    } else {
+                        notify("Impossible de confirmer l’insertion. Vérifie le brouillon.");
+                    }
+                } catch {
+                    if (current()) notify("Impossible de confirmer l’insertion. Vérifie le brouillon.");
+                } finally { inserting = false; }
+            }
+            buttons.unshift({ label: "Insérer le texte chiffré dans le brouillon", onPress() { void insertEncryptedDraft(); } });
+        }
         page = present(guard, lease, "Message chiffré", [
-            { type: "text", text: "Copie le texte chiffré pour l’envoyer depuis le composeur Discord." },
-            { type: "buttons", buttons: [{ label: "Copier le texte chiffré", onPress() {
-                if (!page || view !== page || !isHere(guard) || currentLease(guard) !== lease) return;
-                try { copy(encrypted); notify("Message chiffré copié."); }
-                catch { notify("Impossible de copier le message chiffré."); }
-            } }] }
+            { type: "text", text: insertComposer
+                ? "Insère le texte chiffré dans un brouillon vide pour que le message soit déchiffrable. Vérifie le brouillon avant d’envoyer."
+                : "Copie le texte chiffré pour l’envoyer depuis le composeur Discord." },
+            { type: "buttons", buttons }
         ]);
     }
 
