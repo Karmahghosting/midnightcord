@@ -14,12 +14,12 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUnini
 use windows::core::RuntimeType;
 use windows_future::{AsyncStatus, IAsyncOperation};
 
-use super::{Action, Failure, MAX_SOURCES, Request, Result, Snapshot, Ticket, valid_source};
+use super::{Action, Failure, MAX_POSITION_MS, MAX_SOURCES, Request, Result, SeekRange, Snapshot, Ticket, valid_source};
 
 const MAX_SYSTEM_SESSIONS: u32 = 128;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 const MIN_RESTART_TICKS: i64 = 3_000 * TICKS_PER_MILLISECOND;
-const MAX_TIMELINE_TICKS: i64 = 86_400_000 * TICKS_PER_MILLISECOND;
+const MAX_TIMELINE_TICKS: i64 = MAX_POSITION_MS as i64 * TICKS_PER_MILLISECOND;
 const UNIX_EPOCH_WINDOWS_TICKS: i64 = 116_444_736_000_000_000;
 const EXTRAPOLATION_END_TOLERANCE: i64 = 15_000 * TICKS_PER_MILLISECOND;
 
@@ -110,6 +110,7 @@ struct Timeline {
     elapsed: i64,
     duration: i64,
     can_restart: bool,
+    seek_bounds: Option<(i64, i64)>,
 }
 
 impl Timeline {
@@ -119,10 +120,13 @@ impl Timeline {
             return None;
         }
         let elapsed = position.checked_sub(start)?.clamp(0, duration);
+        let first = min_seek.max(start);
+        let last = max_seek.min(end);
         Some(Self {
             start,
             elapsed,
             duration,
+            seek_bounds: (min_seek >= 0 && first < last).then_some((first, last)),
             can_restart: min_seek >= 0
                 && (min_seek..=max_seek).contains(&start)
                 && elapsed > MIN_RESTART_TICKS,
@@ -152,6 +156,25 @@ impl Timeline {
 
     fn duration_ms(self) -> u64 {
         (self.duration / TICKS_PER_MILLISECOND) as u64
+    }
+
+    fn seek_range(self, track_revision: &str) -> Option<SeekRange> {
+        let (first, last) = self.seek_bounds?;
+        let first_ms = (first - self.start + TICKS_PER_MILLISECOND - 1) / TICKS_PER_MILLISECOND;
+        let last_ms = (last - self.start) / TICKS_PER_MILLISECOND;
+        if first_ms > last_ms {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        (track_revision, self.start, self.duration).hash(&mut hasher);
+        Some(SeekRange { first_ms: first_ms as u64, last_ms: last_ms as u64, revision: format!("{:016x}", hasher.finish()) })
+    }
+
+    fn seek_position(self, position_ms: u64) -> Option<i64> {
+        let (first, last) = self.seek_bounds?;
+        let elapsed = i64::try_from(position_ms).ok()?.checked_mul(TICKS_PER_MILLISECOND)?;
+        let position = self.start.checked_add(elapsed)?;
+        (first..=last).contains(&position).then_some(position)
     }
 }
 
@@ -224,12 +247,14 @@ fn read_snapshot(
     if !can_seek {
         if let Some(timeline) = timeline.as_mut() {
             timeline.can_restart = false;
+            timeline.seek_bounds = None;
         }
     }
     let title = clean_text(properties.Title());
     let artist = clean_text(properties.Artist());
     let album = clean_text(properties.AlbumTitle());
     let revision = revision(source, &title, &artist, &album, status.0);
+    let seek = timeline.and_then(|timeline| timeline.seek_range(&revision));
     ticket.check()?;
 
     Ok((
@@ -243,6 +268,7 @@ fn read_snapshot(
             playback_rate,
             position_ms: timeline.map(Timeline::position_ms),
             duration_ms: timeline.map(Timeline::duration_ms),
+            seek,
             play: controls.IsPlayEnabled().unwrap_or(false),
             pause: controls.IsPauseEnabled().unwrap_or(false),
             previous: controls.IsPreviousEnabled().unwrap_or(false),
@@ -303,6 +329,22 @@ pub(super) fn perform(ticket: &Ticket, request: Request) -> Result<Value> {
                 Err(Failure::Unavailable)
             }
         }
+        Request::Seek { source, revision, position_ms } => {
+            let session = sessions.exact(&source)?;
+            let (snapshot, timeline) = read_snapshot(session, &source, ticket)?;
+            if snapshot.seek.as_ref().map(|range| range.revision.as_str()) != Some(revision.as_str()) {
+                return Err(Failure::SourceChanged);
+            }
+            let requested = timeline
+                .and_then(|timeline| timeline.seek_position(position_ms))
+                .ok_or(Failure::Unavailable)?;
+            ticket.check()?;
+            if wait(session.TryChangePlaybackPositionAsync(requested), ticket)? {
+                Ok(json!({ "applied": true }))
+            } else {
+                Err(Failure::Unavailable)
+            }
+        }
     }
 }
 
@@ -321,6 +363,23 @@ mod tests {
         assert!(timeline.can_restart);
         assert!(!Timeline::sample(start, end, position, start + 1, end).unwrap().can_restart);
         assert!(Timeline::sample(start, i64::MAX, position, start, end).is_none());
+    }
+
+    #[test]
+    fn seek_offsets_respect_start_time_precise_bounds_and_disabled_ranges() {
+        let start = 10_000_000;
+        let timeline = Timeline::sample(start, start + 80_000_000, start, start + 10_001, start + 50_009_999).unwrap();
+        let range = timeline.seek_range("0123456789abcdef").unwrap();
+        assert_eq!((range.first_ms, range.last_ms), (2, 5_000));
+        assert_eq!(timeline.seek_position(1), None);
+        assert_eq!(timeline.seek_position(2), Some(start + 20_000));
+        assert_eq!(timeline.seek_position(5_000), Some(start + 50_000_000));
+        assert_eq!(timeline.seek_position(5_001), None);
+        assert_eq!(timeline.seek_position(u64::MAX), None);
+        assert!(Timeline::sample(start, start + 80_000_000, start, 0, 0).unwrap().seek_range("0123456789abcdef").is_none());
+        assert_ne!(range.revision, timeline.seek_range("fedcba9876543210").unwrap().revision);
+        let longer = Timeline::sample(start, start + 85_000_000, start, start + 10_001, start + 50_009_999).unwrap();
+        assert_ne!(range.revision, longer.seek_range("0123456789abcdef").unwrap().revision);
     }
 
     #[test]

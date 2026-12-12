@@ -7,10 +7,13 @@ import { createMusicLyrics } from "./music-lyrics.mts";
 import { isMusicLyricDelay, isSnowflake } from "./portable-settings.mjs";
 
 type Action = "play" | "pause" | "previous" | "previousOrRestart" | "next";
+type Mutation = { kind: "control"; source: string; action: Action; revision: string; }
+    | { kind: "seek"; source: string; positionMs: number; revision: string; };
 type Request =
     | { kind: "sources"; }
     | { kind: "snapshot"; source: string; }
-    | { kind: "control"; source: string; action: Action; revision: string; };
+    | Mutation;
+type SeekRange = { firstMs: number; lastMs: number; revision: string; };
 type Snapshot = {
     source: string;
     title: string;
@@ -22,6 +25,7 @@ type Snapshot = {
     sampledAt: number;
     positionMs: number | null;
     durationMs: number | null;
+    seek?: SeekRange;
     play: boolean;
     pause: boolean;
     previous: boolean;
@@ -29,6 +33,9 @@ type Snapshot = {
     next: boolean;
 };
 type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+type Page = { revoke(): void; };
 type Panel = {
     title: string;
     subtitle?: string;
@@ -58,6 +65,7 @@ type Settings = {
     musicControlsLyricsPosition?: Position;
 };
 type Session = { source: string; account: string; };
+type SeekView = { selected: Session; revision: string; page?: Page; };
 interface Host {
     platform?: string;
     native?: Partial<Native>;
@@ -71,9 +79,11 @@ interface Host {
         currentPlace?(): { currentUserId: string | null; };
         choose?(options: { title: string; options: string[]; }): Promise<number>;
         addUserPanel?(panel: Panel): PanelHandle;
+        supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
         openRevocablePage?(page: {
-            title: string; sections: ({ type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; })[];
-        }): { revoke(): void; };
+            title: string; sections: Section[]; onClose?(): void;
+        }): Page;
         showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(text: string): void;
     };
@@ -83,6 +93,7 @@ const title = "Contrôles de lecture";
 const refreshMilliseconds = 5_000;
 const maxMediaDuration = 86_400_000;
 const unavailable = "Impossible de joindre ce lecteur Windows.";
+const revisionPattern = /^[a-f0-9]{16}(?![\s\S])/u;
 
 function object(value: unknown): Record<string, unknown> | undefined {
     if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -102,7 +113,7 @@ function service(source: string) {
 
 function readSnapshot(value: unknown, source: string): Snapshot | undefined {
     const data = object(value);
-    if (!data || data.source !== source || typeof data.revision !== "string" || !/^[a-f0-9]{16}(?![\s\S])/.test(data.revision)) return;
+    if (!data || data.source !== source || typeof data.revision !== "string" || !revisionPattern.test(data.revision)) return;
     if (typeof data.title !== "string" || typeof data.artist !== "string" || typeof data.album !== "string") return;
     const metadata = [data.title, data.artist, data.album];
     if (metadata.some(text => text.length > 240 || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(text))) return;
@@ -113,10 +124,16 @@ function readSnapshot(value: unknown, source: string): Snapshot | undefined {
         if (typeof positionMs !== "number" || typeof durationMs !== "number" || !Number.isInteger(positionMs)
             || !Number.isInteger(durationMs) || positionMs < 0 || durationMs < positionMs || durationMs > maxMediaDuration) return;
     }
+    const range = object(data.seek);
+    const { firstMs, lastMs, revision } = range ?? {};
+    const seek = typeof durationMs === "number" && typeof firstMs === "number" && typeof lastMs === "number"
+        && typeof revision === "string" && revisionPattern.test(revision)
+        && Number.isInteger(firstMs) && Number.isInteger(lastMs) && firstMs >= 0 && lastMs <= durationMs
+        && Math.ceil(firstMs / 1000) <= Math.floor(lastMs / 1000) ? { firstMs, lastMs, revision } : undefined;
     const rate = typeof data.playbackRate === "number" && data.playbackRate >= 0.125 && data.playbackRate <= 8 ? data.playbackRate : 1;
     return {
         source, title: data.title, artist: data.artist, album: data.album, revision: data.revision,
-        playing, playbackRate: playing ? rate : 0, sampledAt: Date.now(), play, pause, previous, restart, next, positionMs, durationMs
+        playing, playbackRate: playing ? rate : 0, sampledAt: Date.now(), play, pause, previous, restart, next, positionMs, durationMs, seek
     };
 }
 
@@ -129,6 +146,12 @@ function readSources(value: unknown) {
 function formatTime(ms: number) {
     const seconds = Math.floor(ms / 1000);
     return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
+function parseSeekTime(value: unknown) {
+    if (typeof value !== "string" || value.length > 10) return;
+    const parsed = /^([0-9]{1,4}):([0-5][0-9])(?![\s\S])/u.exec(value.trim());
+    if (parsed) return (Number(parsed[1]) * 60 + Number(parsed[2])) * 1000;
 }
 
 function createMediaTransport(native: Native, library: Library, sleep: (ms: number) => Promise<void>) {
@@ -210,8 +233,11 @@ export function registerMusicControls(host: Host, library: Library | null | unde
     let selection: Session | undefined;
     let panel: PanelHandle | undefined;
     let snapshot: Snapshot | undefined;
+    let seekView: SeekView | undefined;
     let choosing = false;
     let pending = false;
+    const openSeek = ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
+        ? ui.openRevocablePage?.bind(ui) : undefined;
     const lyricHost = host.supportsFetchBytesUserAgent === true && typeof host.fetchBytes === "function"
         && typeof ui.openRevocablePage === "function" && typeof ui.showSheet === "function"
         ? { fetchBytes: host.fetchBytes.bind(host), open: ui.openRevocablePage.bind(ui), ask: ui.showSheet.bind(ui), sleep, notice }
@@ -253,6 +279,7 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         const previous = panel;
         panel = undefined;
         snapshot = undefined;
+        closeSeekPage();
         lyrics?.reset();
         try { previous?.(); } catch { }
     }
@@ -278,6 +305,12 @@ export function registerMusicControls(host: Host, library: Library | null | unde
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
 
+    function closeSeekPage() {
+        const view = seekView;
+        seekView = undefined;
+        try { view?.page?.revoke(); } catch { }
+    }
+
     function redraw() {
         if (selection && snapshot && current(selection)) {
             try { draw(selection, snapshot); } catch { removePanel(); }
@@ -298,16 +331,62 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         });
     }
 
-    async function control(selected: Session, viewed: Snapshot, action: Action) {
-        if (!current(selected) || snapshot !== viewed || pending) return;
+    async function applyControl(selected: Session, request: Mutation, ready: () => boolean) {
+        if (!ready() || pending) return;
         pending = true;
         try {
-            const result = await transport.request({ kind: "control", source: selected.source, revision: viewed.revision, action },
-                () => current(selected) && snapshot === viewed);
+            const result = await transport.request(request, ready);
             if (current(selected) && object(result)?.applied !== true) notice("La lecture a changé ou la commande a été refusée.");
         } catch { if (current(selected)) notice(unavailable); }
         finally { pending = false; }
         await refresh(selected);
+    }
+
+    function control(selected: Session, viewed: Snapshot, action: Action) {
+        return applyControl(selected, { kind: "control", source: selected.source, revision: viewed.revision, action },
+            () => current(selected) && snapshot === viewed);
+    }
+
+    function seekSnapshot(view: SeekView) {
+        if (current(view.selected) && snapshot?.seek?.revision === view.revision) return snapshot;
+    }
+
+    function showSeekPage(selected: Session, revision: string) {
+        if (!openSeek || pending) return;
+        const view: SeekView = { selected, revision };
+        const viewed = seekSnapshot(view);
+        const bounds = viewed?.seek;
+        if (!bounds) return;
+        closeSeekPage();
+        seekView = view;
+        const first = Math.ceil(bounds.firstMs / 1000) * 1000;
+        const last = Math.floor(bounds.lastMs / 1000) * 1000;
+        const initial = Math.min(last, Math.max(first, viewed.positionMs ?? first));
+        try {
+            const page = openSeek({
+                title: "Aller à un instant du morceau",
+                sections: [
+                    { type: "text", text: (viewed.title || service(selected.source)) + "\nDe " + formatTime(first) + " à " + formatTime(last) },
+                    { type: "input", label: "Position dans le morceau (min:s)", initial: formatTime(initial), maxLength: 10,
+                        onSubmit(text) {
+                            if (seekView !== view || pending) return;
+                            const positionMs = parseSeekTime(text);
+                            function ready() {
+                                const range = seekSnapshot(view)?.seek;
+                                return Boolean(range && positionMs !== undefined && range.firstMs <= positionMs && positionMs <= range.lastMs);
+                            }
+                            if (positionMs === undefined || !ready()) return notice("Entre une position disponible au format minutes:secondes.");
+                            closeSeekPage();
+                            void applyControl(selected, { kind: "seek", source: selected.source, revision, positionMs }, ready);
+                        } }
+                ],
+                onClose() { if (seekView === view) seekView = undefined; }
+            });
+            if (seekView === view && seekSnapshot(view)) view.page = page;
+            else page.revoke();
+        } catch {
+            if (seekView === view) { closeSeekPage(); notice(unavailable); }
+        }
     }
 
     function draw(selected: Session, viewed: Snapshot) {
@@ -321,6 +400,11 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         if (viewed.playing && viewed.pause) controls.push(button("Pause", "pause"));
         if (!viewed.playing && viewed.play) controls.push(button("Lire", "play"));
         if (viewed.next) controls.push(button("Suivant", "next"));
+        if (seekView && !seekSnapshot(seekView)) closeSeekPage();
+        const seek = viewed.seek;
+        if (openSeek && seek) controls.push({
+            label: "Aller à un instant…", onPress() { showSeekPage(selected, seek.revision); }
+        });
         const action = lyrics?.button();
         if (action) controls.push(action);
         const description = [viewed.artist, viewed.album].filter(Boolean).join(" · ") || service(selected.source);

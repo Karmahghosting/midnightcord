@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 const MAX_REQUEST: usize = 1024;
 const MAX_SOURCE_LENGTH: usize = 160;
 const MAX_SOURCES: usize = 24;
+const MAX_POSITION_MS: u64 = 86_400_000;
 const JOB_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +31,12 @@ enum Request {
         source: String,
         revision: String,
         action: Action,
+    },
+    Seek {
+        source: String,
+        revision: String,
+        #[serde(rename = "positionMs")]
+        position_ms: u64,
     },
 }
 
@@ -45,6 +52,14 @@ enum Action {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SeekRange {
+    first_ms: u64,
+    last_ms: u64,
+    revision: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
     source: String,
     title: String,
@@ -55,6 +70,8 @@ struct Snapshot {
     playback_rate: f64,
     position_ms: Option<u64>,
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seek: Option<SeekRange>,
     play: bool,
     pause: bool,
     previous: bool,
@@ -101,6 +118,11 @@ fn read_request(bytes: &[u8]) -> Result<Request> {
         Request::Control {
             source, revision, ..
         } if !valid_source(source) || !valid_revision(revision) => Err(Failure::InvalidRequest),
+        Request::Seek { source, revision, position_ms }
+            if !valid_source(source) || !valid_revision(revision) || *position_ms > MAX_POSITION_MS =>
+        {
+            Err(Failure::InvalidRequest)
+        }
         _ => Ok(request),
     }
 }
@@ -349,6 +371,21 @@ mod tests {
         }
         let request = read_request(br#"{"kind":"control","source":"Spotify.exe","revision":"0123456789abcdef","action":"previousOrRestart"}"#).unwrap();
         assert!(matches!(request, Request::Control { action: Action::PreviousOrRestart, .. }));
+    }
+
+    #[test]
+    fn accepts_only_bounded_integer_positions_for_an_exact_revision() {
+        for bytes in [
+            br#"{"kind":"seek","source":"Spotify.exe","revision":"123","positionMs":15000}"#.as_slice(),
+            br#"{"kind":"seek","source":"Spotify.exe","revision":"0123456789abcdef"}"#,
+            br#"{"kind":"seek","source":"Spotify.exe","revision":"0123456789abcdef","positionMs":86400001}"#,
+            br#"{"kind":"seek","source":"Spotify.exe","revision":"0123456789abcdef","positionMs":1.5}"#,
+            br#"{"kind":"seek","source":"Spotify.exe","revision":"0123456789abcdef","positionMs":-1}"#,
+        ] {
+            assert_eq!(read_request(bytes).unwrap_err(), Failure::InvalidRequest);
+        }
+        let value = read_request(br#"{"kind":"seek","source":"Spotify.exe","revision":"0123456789abcdef","positionMs":15000}"#).unwrap();
+        assert!(matches!(value, Request::Seek { position_ms: 15_000, .. }));
     }
 
     #[test]

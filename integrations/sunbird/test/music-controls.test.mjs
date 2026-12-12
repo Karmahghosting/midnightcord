@@ -13,14 +13,16 @@ const tidal = "TIDAL.exe";
 const hash = "a".repeat(64);
 const library = { url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: hash };
 
-function fixture(defaults, { choice = 0, pending, providedLibrary = library, omit, loadResult, lyrics } = {}) {
+function fixture(defaults, { choice = 0, pending, providedLibrary = library, omit, loadResult, lyrics, seek, seekInput = true } = {}) {
     let identity = account;
     let switchAccount, unload, schema;
     let ticket = 0;
     let playing = true;
+    let revision = "0123456789abcdef";
+    let positionMs = 20_000;
     const jobs = new Map();
     const settings = {};
-    const calls = { loads: [], requests: [], cancels: [], notices: [], panels: [], choosers: [], lyrics: [], lyricPages: [] };
+    const calls = { loads: [], requests: [], cancels: [], notices: [], panels: [], choosers: [], lyrics: [], lyricPages: [], waiters: [] };
     const host = {
         platform: "windows",
         ...(lyrics && { supportsFetchBytesUserAgent: true, async fetchBytes(url) {
@@ -55,11 +57,13 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
                 if (pending?.(request)) return JSON.stringify({ pending: true });
                 jobs.delete(input);
                 const value = request.kind === "sources" ? { sources: [spotify, tidal] }
-                    : request.kind === "control" ? { applied: true }
+                    : request.kind === "control" || request.kind === "seek" ? { applied: true }
                     : { source: request.source, title: "Test", artist: "Artiste", album: "Album",
-                        playing, revision: "0123456789abcdef", positionMs: 20_000, durationMs: 60_000,
+                        playing, revision, positionMs, durationMs: 60_000,
+                        seek: seek && { revision: revision.split("").reverse().join(""), ...seek },
                         play: true, pause: true, previous: true, restart: true, next: true };
                 if (request.kind === "control") playing = request.action === "play";
+                if (request.kind === "seek") positionMs = request.positionMs;
                 return JSON.stringify({ value });
             }
         },
@@ -71,14 +75,15 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
                 return Object.assign(() => { state.removed = true; }, { update(options) { state.options = options; } });
             },
             async choose(options) { calls.choosers.push(options); return choice; },
-            ...(lyrics && {
+            ...((lyrics || seek) && {
                 async showSheet() { return 0; },
                 openRevocablePage(spec) {
                     const page = { spec, revoked: false };
                     calls.lyricPages.push(page);
-                    return { revoke() { page.revoked = true; } };
+                    return { revoke() { page.revoked = true; spec.onClose?.(); } };
                 }
             }),
+            ...(seek && seekInput && { supportsRevocablePageInput: true, supportsRevocablePageOnClose: true }),
             toast(text) { calls.notices.push(text); }
         },
         settings: { define(spec) {
@@ -86,7 +91,7 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
             for (const [key, value] of Object.entries(spec)) settings[key] = value.default;
             return settings;
         } },
-        sleep() { return new Promise(() => {}); },
+        sleep(ms) { return new Promise(resolve => calls.waiters.push({ ms, resolve })); },
         onAccountSwitch(fn) { switchAccount = fn; },
         onUnload(fn) { unload = fn; }
     };
@@ -94,6 +99,8 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
     const module = registerMusicControls(host, providedLibrary, defaults);
     return {
         module, calls, settings,
+        setRevision(value) { revision = value; },
+        setSeek(value) { seek = value; },
         set(key, state) { settings[key] = state; schema[key].onChange?.(); },
         switch(id) { identity = id; switchAccount(id); },
         unload() { unload(); }
@@ -189,4 +196,84 @@ test("requires a native panel and an HTTPS pinned media library", () => {
     assert.equal(fixture({ enabled: true }, { omit: "addUserPanel" }).module, undefined);
     assert.equal(fixture({ enabled: true }, { providedLibrary: { ...library, url: library.url.replace("https", "http") } }).module, undefined);
     assert.equal(fixture({ enabled: true }, { providedLibrary: { ...library, url: library.url + "?token=ignored" } }).module, undefined);
+});
+
+test("seeks the exact selected player after explicit native time entry", async () => {
+    const f = fixture({ enabled: true, showSpotifyControls: true }, { seek: { firstMs: 2_500, lastMs: 55_990 } });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    panel.options.buttons.find(button => button.label === "Aller à un instant…").onPress();
+    const page = f.calls.lyricPages[0];
+    assert.match(page.spec.sections[0].text, /De 0:03 à 0:55/);
+    const input = page.spec.sections.find(section => section.type === "input");
+    assert.equal(input.initial, "0:20");
+    for (const bad of ["0:02", "0:56", "0:60", "1.5", "spotify:track:x"]) input.onSubmit(bad);
+    assert.equal(f.calls.requests.length, 2);
+    input.onSubmit("0:44");
+    await setImmediate();
+    assert.deepEqual(f.calls.requests.slice(2), [
+        { kind: "seek", source: spotify, revision: "fedcba9876543210", positionMs: 44_000 },
+        { kind: "snapshot", source: spotify }
+    ]);
+    assert.equal(panel.options.progress.start, "0:44");
+    assert.equal(page.revoked, true);
+    input.onSubmit("0:45");
+    assert.equal(f.calls.requests.length, 4);
+});
+
+test("keeps the native seek page across normal samples and rechecks the seekable bounds", async () => {
+    const f = fixture({ enabled: true, showSpotifyControls: true }, { seek: { firstMs: 0, lastMs: 55_000 } });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    f.calls.panels[0].options.buttons.find(button => button.label === "Aller à un instant…").onPress();
+    const page = f.calls.lyricPages[0];
+    const input = page.spec.sections.find(section => section.type === "input");
+    f.setSeek({ firstMs: 0, lastMs: 30_000 });
+    f.calls.waiters.find(item => item.ms === 5_000).resolve();
+    await setImmediate();
+    assert.equal(page.revoked, false);
+    input.onSubmit("0:44");
+    assert.equal(f.calls.requests.filter(request => request.kind === "seek").length, 0);
+    input.onSubmit("0:25");
+    await setImmediate();
+    assert.equal(f.calls.requests.find(request => request.kind === "seek")?.positionMs, 25_000);
+});
+
+test("revokes seek on a different track, account switch or UI dismissal", async () => {
+    const f = fixture({ enabled: true, showSpotifyControls: true }, { seek: { firstMs: 0, lastMs: 59_000 } });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    const open = () => panel.options.buttons.find(button => button.label === "Aller à un instant…").onPress();
+    const input = page => page.spec.sections.find(section => section.type === "input");
+    open();
+    const first = f.calls.lyricPages[0];
+    f.setRevision("fedcba9876543210");
+    f.calls.waiters.find(item => item.ms === 5_000).resolve();
+    await setImmediate();
+    assert.equal(first.revoked, true);
+    input(first).onSubmit("0:10");
+    open();
+    const secondPage = f.calls.lyricPages[1];
+    secondPage.spec.onClose();
+    input(secondPage).onSubmit("0:10");
+    open();
+    const third = f.calls.lyricPages[2];
+    f.switch(other);
+    assert.equal(third.revoked, true);
+    input(third).onSubmit("0:10");
+    assert.equal(f.calls.requests.filter(request => request.kind === "seek").length, 0);
+});
+
+test("keeps playback controls available with old SDKs, older DLLs and invalid seek capabilities", async () => {
+    for (const options of [{}, { seek: { firstMs: 0, lastMs: 50_000 }, seekInput: false },
+        { seek: { firstMs: 0, lastMs: 60_001 } }, { seek: { firstMs: 201, lastMs: 999 } }]) {
+        const f = fixture({ enabled: true, showSpotifyControls: true }, options);
+        f.module.buttons[0].onPress();
+        await setImmediate();
+        const buttons = f.calls.panels[0].options.buttons;
+        assert.ok(buttons.some(button => button.label === "Pause"));
+        assert.ok(!buttons.some(button => button.label === "Aller à un instant…"));
+    }
 });
