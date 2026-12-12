@@ -312,13 +312,16 @@ export function registerCloudSettingsImport(
         };
     }
 
-    function maySendSettings(sent: ReadonlyMap<string, Value>, accountId?: string) {
+    function maySendSettings(sent: ReadonlyMap<SettingField, Value>, uploadOnly: boolean, accountId?: string) {
         return () => {
-            for (const [key, value] of sent) {
-                if (sharedSettingTitles.has(key) && readOnlySettings[key]?.read() !== value) return false;
+            try {
+                for (const [field, value] of sent) {
+                    if (readSyncSetting(field, uploadOnly, accountId)?.local !== value) return false;
+                }
+                return true;
+            } catch {
+                return false;
             }
-            if (sent.has(tagField.key) && readLocalSetting(tagField.key, accountId) !== sent.get(tagField.key)) return false;
-            return textRuleFields.every(field => !sent.has(field.key) || backupValue(field, readLocalSetting(field.key)) === sent.get(field.key));
         };
     }
 
@@ -335,7 +338,7 @@ export function registerCloudSettingsImport(
         applyIncoming: boolean, queueWasm: ((change: PendingWasmSetting) => void) | undefined, unsupportedSettings: readonly string[]
     ) {
         const plugins: Preferences = {};
-        const sent = new Map<string, Value>();
+        const sent = new Map<SettingField, Value>();
         const received = new Set<string>();
         let changedBeforeVerification = false;
         let newConflict = false;
@@ -382,7 +385,7 @@ export function registerCloudSettingsImport(
             }
             if (action !== "send") continue;
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
-            sent.set(key, local);
+            sent.set(field, local);
         }
         if (received.size) {
             const changes = plan(preferences, [], undefined, state.accountId).changes.filter(({ key }) => received.has(key));
@@ -399,9 +402,9 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
-            canSend: maySendSettings(sent, state.accountId),
+            canSend: maySendSettings(sent, !applyIncoming, state.accountId),
             acknowledge() {
-                for (const [key, value] of sent) progress.record(key, value);
+                for (const [field, value] of sent) progress.record(field.key, value);
             }
         };
     }
@@ -428,7 +431,7 @@ export function registerCloudSettingsImport(
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
         const plugins: Preferences = {};
-        const sent = new Map<string, Value>();
+        const sent = new Map<SettingField, Value>();
         let newConflict = false;
         let changedBeforeVerification = false;
         for (const field of state.fields) {
@@ -485,7 +488,7 @@ export function registerCloudSettingsImport(
                 continue;
             }
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
-            sent.set(key, local);
+            sent.set(field, local);
         }
 
         let needsRestart = false;
@@ -504,11 +507,11 @@ export function registerCloudSettingsImport(
         if (!sent.size) return;
         return {
             plugins,
-            canSend: maySendSettings(sent, state.accountId),
+            canSend: maySendSettings(sent, !applyIncoming, state.accountId),
             acknowledge() {
-                for (const [key, value] of sent) {
-                    baseline.set(key, value);
-                    incoming.set(key, value);
+                for (const [field, value] of sent) {
+                    baseline.set(field.key, value);
+                    incoming.set(field.key, value);
                 }
             }
         };

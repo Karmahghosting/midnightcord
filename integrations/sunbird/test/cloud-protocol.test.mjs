@@ -1303,6 +1303,7 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
     let lateEnabled;
     let unregistered = false;
     let firstManifest = true;
+    let editWhileSealing;
     let css = ".local {}";
     let cycle = Promise.withResolvers();
     const setters = [];
@@ -1354,7 +1355,12 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
         get unindentEnabled() { return unindentEnabled; },
         get secretGuardEnabled() { return lateEnabled; },
         get pinIconEnabled() { return unregistered; }
-    }, { prepareNonceSource: async () => () => randomBytes(12) }, undefined, {
+    }, { prepareNonceSource: async () => () => {
+        const edit = editWhileSealing;
+        editWhileSealing = undefined;
+        edit?.();
+        return randomBytes(12);
+    } }, undefined, {
         sunbirdNotificationVolume: { title: "Volume des notifications", default: 100, read: () => notificationVolume }
     });
     t.after(() => cleanups.forEach(cleanup => cleanup()));
@@ -1384,6 +1390,14 @@ test("send-only Cloud publishes later getter-only changes and preserves local an
     unregistered = true;
     await advance();
     assert.deepEqual(writes, [], "a newly readable or unregistered field is not an edit");
+
+    engine = "Ecosia";
+    unindentEnabled = false;
+    editWhileSealing = () => { engine = "Bing"; unindentEnabled = true; };
+    await advance();
+    assert.equal(editWhileSealing, undefined);
+    assert.deepEqual(writes, [], "changed native settings must not reach the Cloud as stale ciphertext");
+    assert.deepEqual(JSON.parse((await read(settingsPath)).text), original);
 
     engine = "Ecosia";
     unindentEnabled = false;
@@ -1466,6 +1480,7 @@ test("remembered send-only Cloud resumes local edits and retains both conflicts 
     let cssApplications = 0;
     let activeAccount = account;
     let switchOnNextNonce = false;
+    let editOnNextNonce = false;
     let editAfterCreation = false;
     let unindentEnabled = true;
     let engine = "Google";
@@ -1560,6 +1575,10 @@ test("remembered send-only Cloud resumes local edits and retains both conflicts 
                     switchOnNextNonce = false;
                     activeAccount = otherAccount;
                 }
+                if (editOnNextNonce) {
+                    editOnNextNonce = false;
+                    engine = "Google";
+                }
                 return randomBytes(12);
             },
             async protect(id, mode, supplied, active) {
@@ -1632,6 +1651,14 @@ test("remembered send-only Cloud resumes local edits and retains both conflicts 
     const afterRestartCss = await read(quickCssPath);
     assert.deepEqual(JSON.parse(afterRestartSettings.text), backup(false, "Ecosia"));
     assert.equal(afterRestartCss.text, css);
+    assert.equal(engine, "Google");
+
+    engine = "Bing";
+    editOnNextNonce = true;
+    await second.advance();
+    assert.equal(editOnNextNonce, false);
+    assert.equal(writes.length, 2, "a superseded remembered upload must not reach the transport");
+    assert.equal((await read(settingsPath)).etag, afterRestartSettings.etag);
     assert.equal(engine, "Google");
 
     engine = "Bing";

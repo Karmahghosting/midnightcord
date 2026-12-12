@@ -72,6 +72,7 @@ function fixture(pairingCode = code, writableSwitches = []) {
         setApproval(next) { approval = next; },
         setResponder(next) { respond = next; },
         waitForWrite() { return new Promise(resolve => { onWrite = resolve; }); },
+        onSettingWrite(listener) { onWrite = listener; },
         setSnapshot(next) { snapshot = next; },
         async tick() { wakes.shift().resolve(); await setImmediate(); },
         switchAccount() { switches.forEach(handler => handler("123456789012345679")); },
@@ -167,6 +168,31 @@ test("two-way pairing starts with a pull and sends only the local patch against 
     assert.equal(f.settings.copyEmojiMarkdownEnabled, true);
     await f.tick();
     assert.deepEqual(f.requests.map(({ init }) => init.method), ["GET", "GET", "PUT", "GET"]);
+    f.stop();
+    await f.tick();
+});
+
+test("the companion skips a queued switch write if applying another Cloud setting supersedes it", async () => {
+    const f = fixture(writeCode, ["copyEmojiMarkdownEnabled"]);
+    let remote = { schema: 1, write: true, revision: revision(1), plugins: {
+        UnitConverter: { myUnits: "metric" }, CopyEmojiMarkdown: { enabled: false }
+    } };
+    f.setResponder(async (_, init) => {
+        if (init.method === "GET") return json(remote);
+        assert.fail("a stale switch should not be published");
+    });
+    await f.pair();
+    assert.equal(f.settings.unitConverterUnits, "metric");
+    f.settings.copyEmojiMarkdownEnabled = true;
+    f.onSettingWrite(key => {
+        if (key === "unitConverterUnits") f.settings.copyEmojiMarkdownEnabled = false;
+    });
+    remote = { ...remote, revision: revision(2), plugins: { ...remote.plugins, UnitConverter: { myUnits: "imperial" } } };
+    await f.tick();
+    assert.equal(f.settings.unitConverterUnits, "imperial");
+    assert.equal(f.settings.copyEmojiMarkdownEnabled, false);
+    await f.tick();
+    assert.deepEqual(f.requests.map(({ init }) => init.method), ["GET", "GET", "GET"]);
     f.stop();
     await f.tick();
 });
