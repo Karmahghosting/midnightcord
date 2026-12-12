@@ -611,7 +611,7 @@ export function registerCloudSettingsImport(
         activeAccount = userId;
         pending = undefined;
         if (pendingExport) pendingExport.revoked = true;
-        void direct?.resume(userId);
+        void direct?.resumeOnStartup(userId);
     });
     host.onUnload(() => {
         sync?.stop();

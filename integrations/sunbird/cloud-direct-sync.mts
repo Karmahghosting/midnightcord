@@ -180,13 +180,17 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    function canUseAccount(accountId: string) {
+        return canPair(accountId) && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
+    }
+
     function isCurrent(current: Session) {
-        return session === current && Date.now() < current.deadline;
+        return session === current && Date.now() < current.deadline && canUseAccount(current.accountId);
     }
 
     function ownsRememberedProfile(current: Session) {
         const profile = current.rememberedProfile;
-        if (!remembered || !profile || !isCurrent(current) || !canPair(current.accountId)) return false;
+        if (!remembered || !profile || !isCurrent(current)) return false;
         const latest = remembered.read(current.accountId);
         return sameRememberedAssociation(profile, latest) && !latest.paused;
     }
@@ -202,7 +206,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         const progress = createSunbirdUploadProgress(createUploadCheckpoint(current.crypto, {
             accountId: current.accountId, mode: profile.mode, protectedKey: profile.protectedKey, item
         }), persisted);
-        const active = () => isCurrent(current) && canPair(current.accountId);
+        const active = () => isCurrent(current);
         return {
             progress,
             fresh,
@@ -227,8 +231,8 @@ export function registerSunbirdCloudDirect<Baseline>(
     const gifTeamsCloudAccess: SunbirdGifTeamsCloudAccess = {
         get(accountId) {
             const current = session;
-            if (!current || current.accountId !== accountId || !canPair(accountId) || !isCurrent(current)) return;
-            const active = () => isCurrent(current) && canPair(accountId);
+            if (!current || current.accountId !== accountId || !isCurrent(current)) return;
+            const active = () => isCurrent(current);
             return {
                 accountId,
                 persistent: current.persistent,
@@ -254,7 +258,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     };
 
     function canContinue(current: Pairing) {
-        return pairing === current && canPair(current.accountId) && canBegin() && current.isForeground?.() !== false;
+        return pairing === current && canUseAccount(current.accountId) && canBegin() && current.isForeground?.() !== false;
     }
 
     function releasePairing(current: Pairing) {
@@ -289,11 +293,11 @@ export function registerSunbirdCloudDirect<Baseline>(
                 // precede the request. Recheck the account and association at dispatch.
                 if (!await checkRememberedOwner(started) || !ownsRememberedProfile(started)) throw new SunbirdCloudJsonError("credential_changed");
             }
-            if (init.method === "PUT" && (started.sendingSettings?.canSend?.() === false || started.themeUploadGuard?.() === false)) {
+            if (!isCurrent(started) || (init.method === "PUT" && (started.sendingSettings?.canSend?.() === false || started.themeUploadGuard?.() === false))) {
                 throw new SunbirdCloudJsonError("credential_changed");
             }
             return host.fetch(url, init);
-        }, crypto.getAuthorization);
+        }, () => isCurrent(started) ? crypto.getAuthorization() : null);
         const started: Session = {
             accountId, persistent, rememberedProfile, crypto, cloud, settings, ...options,
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
@@ -329,7 +333,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     async function pauseSync(current: Session) {
         const profile = current.rememberedProfile;
         if (!remembered || !profile || current.actionOpen || !isSessionForeground(current)) return;
-        const active = () => isCurrent(current) && canPair(current.accountId) && isSessionForeground(current);
+        const active = () => isCurrent(current) && isSessionForeground(current);
         current.actionOpen = true;
         try {
             if (!active() || !ownsRememberedProfile(current)) return;
@@ -354,7 +358,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     async function resume(accountId: string, selection?: ResumeSelection) {
-        if (!remembered || !isCloudAccountId(accountId) || !canPair(accountId) || selection?.isForeground() === false) return;
+        if (!remembered || !isCloudAccountId(accountId) || !canUseAccount(accountId) || selection?.isForeground() === false) return;
         knownAccount = accountId;
         if (isActive() || !canBegin()) return;
         if (selection) startup = undefined;
@@ -404,19 +408,20 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
-    async function resumeOnStartup() {
+    async function resumeOnStartup(expectedAccount?: string) {
         if (!remembered || isActive()) return;
+        if (expectedAccount !== undefined && !isCloudAccountId(expectedAccount)) return;
         const ticket = {};
         startup = ticket;
         try {
-            if (!remembered.anyConfigured()) return;
+            if (expectedAccount === undefined ? !remembered.anyConfigured() : !remembered.read(expectedAccount)) return;
             for (const delay of [0, ...startupRetryMs]) {
                 if (delay) await host.sleep(delay);
                 if (startup !== ticket || isActive()) return;
                 let accountId: string | undefined;
                 try { accountId = await remembered.currentAccount(); } catch { }
                 if (startup !== ticket || isActive()) return;
-                if (accountId) {
+                if (accountId && (expectedAccount === undefined || accountId === expectedAccount) && canUseAccount(accountId)) {
                     await resume(accountId);
                     return;
                 }
@@ -428,7 +433,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     function isWasmSyncActive(current: Session) {
-        return isCurrent(current) && !current.manual && !current.uploadOnly && canPair(current.accountId)
+        return isCurrent(current) && !current.manual && !current.uploadOnly
             && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
     }
 
@@ -604,7 +609,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function runManualTransfer(direction: "upload" | "uploadTheme" | "download" | "downloadWasm", expected?: Session) {
         const current = session;
-        if (!current || (expected && expected !== current) || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        if (!current || (expected && expected !== current) || !isCurrent(current) || current.actionOpen) return;
         const onlyWasm = direction === "downloadWasm";
         const onlyTheme = direction === "uploadTheme";
         if (direction === "upload" && !canUploadManually(current)) return;
@@ -613,7 +618,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (download && !canDownloadManually(current)) return;
         if (onlyWasm && !canDownloadWasm(current)) return;
         current.actionOpen = true;
-        const active = () => isCurrent(current) && canPair(current.accountId) && (!onlyWasm || isSessionForeground(current))
+        const active = () => isCurrent(current) && (!onlyWasm || isSessionForeground(current))
             && (!download || canDownloadManually(current))
             && (!onlyTheme || canUploadTheme(current));
         try {
@@ -723,12 +728,12 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function openHistory(initialSettings = false) {
         const current = session;
-        if (!current || !isCurrent(current) || !canPair(current.accountId)) {
+        if (!current || !isCurrent(current)) {
             return status("Démarre la synchronisation directe pour consulter l’historique Cloud.");
         }
         if (current.actionOpen) return;
         current.actionOpen = true;
-        const active = () => isCurrent(current) && canPair(current.accountId);
+        const active = () => isCurrent(current);
         const versionLabel = (entry: CloudManifestEntry) => "v" + entry.version + " · " + entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
         try {
             await current.receiving;
@@ -871,9 +876,9 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function manageCloud() {
         const current = session;
-        if (!current || !isCurrent(current) || !canPair(current.accountId) || current.actionOpen) return;
+        if (!current || !isCurrent(current) || current.actionOpen) return;
         current.actionOpen = true;
-        const active = () => isCurrent(current) && canPair(current.accountId);
+        const active = () => isCurrent(current);
         const label = (key: CloudManifestEntry["key"]) => key === "settings" ? "Réglages" : "QuickCSS";
         const describe = ({ key, version }: CloudManifestEntry) => label(key) + " · v" + version;
         let removed = 0;
@@ -936,7 +941,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     function beginPairing(accountId: string | null, isForeground?: () => boolean): Pairing | undefined {
-        if (!isCloudAccountId(accountId) || !canPair(accountId)) {
+        if (!isCloudAccountId(accountId) || !canUseAccount(accountId)) {
             status("Compte Discord indisponible.");
             return;
         }
@@ -1147,7 +1152,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         const current = session;
         if (!current || current.accountId !== accountId || current.actionOpen) return;
 
-        const active = () => isCurrent(current) && canPair(accountId) && isSessionForeground(current);
+        const active = () => isCurrent(current) && isSessionForeground(current);
         const actions = [
             controls.historyButton, ...controls.manageButtons, ...controls.manualButtons,
             ...(current.rememberedProfile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
@@ -1201,11 +1206,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         historyButton: { label: historyTitle, onPress: () => openHistory() },
         get manageButtons() {
             const current = session;
-            return current && isCurrent(current) && canPair(current.accountId) ? [{ label: manageTitle, onPress: manageCloud }] : [];
+            return current && isCurrent(current) ? [{ label: manageTitle, onPress: manageCloud }] : [];
         },
         get manualButtons() {
             const current = session;
-            if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
+            if (!current || !isCurrent(current)) return [];
             return [
                 ...(canDownloadManually(current) ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download", current) }] : []),
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
@@ -1216,7 +1221,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         },
         readThemeSelection() {
             const current = session;
-            if (current && !current.uploadOnly && isCurrent(current) && canPair(current.accountId)) {
+            if (current && !current.uploadOnly && isCurrent(current)) {
                 return current.settingsSnapshot?.enabledThemes?.slice();
             }
         },
@@ -1225,7 +1230,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             onPress() {
                 const hadWork = isActive() || Boolean(startup);
                 const accountId = session?.accountId ?? pairing?.accountId ?? knownAccount;
-                const activeAccount = accountId && canPair(accountId) ? accountId : undefined;
+                const activeAccount = accountId && canUseAccount(accountId) ? accountId : undefined;
                 stop();
                 if (activeAccount) revokePublication(activeAccount);
                 if (remembered && activeAccount) {
@@ -1236,7 +1241,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                         status("Synchronisation arrêtée. La clé enregistrée n’a pas pu être retirée.");
                         return;
                     }
-                } else if (remembered && !accountId && hadWork) {
+                } else if (remembered && !activeAccount && hadWork) {
                     status("Synchronisation arrêtée. Le compte actif est indisponible pour retirer une clé enregistrée.");
                     return;
                 } else if (!hadWork) {

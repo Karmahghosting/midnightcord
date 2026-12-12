@@ -679,14 +679,20 @@ test("native Cloud settings keep setup and selected backup actions bound to the 
     await menu;
     assert.deepEqual(requests, []);
     assert.deepEqual(ended, []);
-    assert.equal(direct.isActive(), true);
+    assert.equal(direct.isActive(), false);
+    assert.deepEqual(ended, [accountId]);
 
     foreground = accountId;
+    mode = "manual";
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: accountId, options: { fichier: { data: new TextEncoder().encode(cloud) } }
+    });
+    mode = "menu";
     const stop = direct.openNativeSettings();
     dialogs.at(-1).resolve(3);
     await stop;
     assert.equal(direct.isActive(), false);
-    assert.deepEqual(ended, [accountId]);
+    assert.deepEqual(ended, [accountId, accountId]);
     unsubscribe();
     assert.deepEqual(requests, []);
 });
@@ -2963,6 +2969,113 @@ test("continuous Cloud sends authorized Rust edits and rechecks the grant before
     assert.equal(writes.length, 1);
 });
 
+
+for (const action of ["read", "write"]) {
+    test(`continuous Cloud stops an in-flight ${action} when the foreground account switches before the callback`, { timeout: 8000 }, async t => {
+        const { request, transport } = await localCloud(t);
+        const key = createCloudKey();
+        const account = "123456789012345678";
+        const other = "223456789012345678";
+        const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key) };
+        async function putRemote(units, etag) {
+            const payload = await encryptCloudPayload(key, JSON.stringify({ settings: { plugins: { UnitConverter: { myUnits: units } } } }));
+            const response = await request(settingsPath, {
+                method: "PUT", headers: {
+                    ...headers, "If-Match": etag, "Content-Type": "application/octet-stream",
+                    "X-Midnightcord-Checksum": await checksumBytes(payload)
+                }, body: payload
+            });
+            assert.equal(response.status, etag === "*" ? 201 : 200);
+            return (await response.json()).etag;
+        }
+
+        const initialEtag = await putRemote("metric", "*");
+        const commands = new Map();
+        const writes = [];
+        const changes = [];
+        const firstPoll = Promise.withResolvers();
+        const responseReady = Promise.withResolvers();
+        const allowResponse = Promise.withResolvers();
+        const ended = Promise.withResolvers();
+        let foreground = account;
+        let holdNextRead = false;
+        let responseParsed = false;
+        let nonceCount = 0;
+        let units = "metric";
+        let unload;
+        const setup = registerCloudSettingsImport({
+            commands: { register(command) { commands.set(command.name, command); } },
+            onAccountSwitch() {},
+            onUnload(fn) { unload = fn; },
+            sleep() {
+                const pause = Promise.withResolvers();
+                firstPoll.resolve(pause.resolve);
+                return pause.promise;
+            },
+            async fetch(url, init) {
+                if (init.method === "PUT") writes.push(init.headers["If-Match"]);
+                const response = await transport(url, init);
+                const body = await response.text();
+                const held = holdNextRead && new URL(url).pathname === settingsPath;
+                if (held) {
+                    holdNextRead = false;
+                    responseReady.resolve();
+                    await allowResponse.promise;
+                }
+                return { status: response.status, ok: response.ok, text: () => {
+                    if (held) responseParsed = true;
+                    return body;
+                } };
+            },
+            ui: {
+                copy() {},
+                currentPlace: () => ({ currentUserId: foreground }),
+                toast() {},
+                async showSheet(sheet) {
+                    return sheet.options.indexOf(action === "read" ? "Recevoir les réglages" : "Envoyer et recevoir les réglages");
+                }
+            }
+        }, { unitConverterUnits: { title: "Unités" } }, {
+            get unitConverterUnits() { return units; },
+            set unitConverterUnits(value) { changes.push(value); units = value; }
+        }, action === "write" ? { prepareNonceSource: async () => () => {
+            nonceCount++;
+            foreground = other;
+            return randomBytes(12);
+        } } : undefined);
+        const teams = setup.gifTeamsCloudAccess;
+        const unsubscribe = teams.onSessionEnd(ended.resolve);
+        t.after(() => { unsubscribe(); unload(); allowResponse.resolve(); });
+
+        await commands.get("midnightcord-cloud-direct").execute("", { currentUserId: account, options: { fichier: { data: Buffer.from(key) } } });
+        const wake = await firstPoll.promise;
+        const priorAccess = teams.get(account);
+        assert.ok(priorAccess.authorization());
+        changes.length = 0;
+
+        let expectedEtag = initialEtag;
+        if (action === "read") {
+            expectedEtag = await putRemote("imperial", initialEtag);
+            holdNextRead = true;
+            wake();
+            await responseReady.promise;
+            foreground = other;
+            assert.equal(priorAccess.authorization(), null);
+            assert.equal(teams.get(account), undefined);
+            allowResponse.resolve();
+        } else {
+            units = "imperial";
+            wake();
+        }
+        assert.equal(await ended.promise, account);
+        assert.deepEqual(changes, []);
+        assert.deepEqual(writes, []);
+        assert.equal(responseParsed, false);
+        assert.equal(nonceCount, action === "write" ? 1 : 0);
+        const latest = await request(settingsPath, { headers });
+        assert.equal(latest.headers.get("etag"), expectedEtag);
+    });
+}
 
 for (const remembered of [false, true]) {
     test("continuous Cloud receives only approved Rust settings against the reviewed revision " + (remembered ? "(remembered)" : "(receive-only)"), { timeout: 8000 }, async t => {

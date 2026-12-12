@@ -424,7 +424,7 @@ test("a locally edited profile mode does not turn a remembered read into a write
     f.unload();
 });
 
-function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage) {
+function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, identity = {}) {
     const crypto = createSunbirdCloudCrypto(cloudKey);
     const mode = "write";
     const codec = createUploadCheckpoint(crypto, { accountId: owner, mode, protectedKey: blob });
@@ -440,7 +440,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage) {
             if (!canUnlock) throw new Error("Unlock unavailable");
             return cloudKey;
         }
-    }, async () => ({ id: activeAccount }));
+    }, identity.cached ?? (async () => ({ id: activeAccount })));
     const direct = registerSunbirdCloudDirect({
         remembered,
         createKey: () => assert.fail("Retrying Cloud must not generate a key"),
@@ -454,9 +454,9 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage) {
             requests.push({ path: route.pathname, method: init.method, authorization: init.headers.Authorization });
             return { status: 200, ok: true, text: () => JSON.stringify(route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload) };
         },
-        sleep: () => new Promise(() => {}),
+        sleep: identity.sleep ?? (() => new Promise(() => {})),
         ui: {
-            currentPlace: () => ({ currentUserId: activeAccount }),
+            currentPlace: identity.currentPlace ?? (() => ({ currentUserId: activeAccount })),
             chooseLocalFile: () => assert.fail("Retrying Cloud must not select a replacement key"),
             showSheet(sheet) {
                 const pending = Promise.withResolvers();
@@ -474,6 +474,34 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage) {
         setAccount: id => { activeAccount = id; }
     };
 }
+
+test("a saved Cloud profile waits for both native account views after the switch callback", async t => {
+    let cached = other;
+    let foreground = other;
+    const delays = [];
+    const f = nativeRecovery(t, undefined, undefined, {
+        cached: async () => ({ id: cached }),
+        currentPlace: () => ({ currentUserId: foreground }),
+        sleep(delay) {
+            if (delay >= 60_000) return new Promise(() => {});
+            delays.push(delay);
+            assert.deepEqual(f.accesses, []);
+            assert.deepEqual(f.requests, []);
+            if (delays.length === 1) cached = owner;
+            else if (delays.length === 2) foreground = owner;
+            return Promise.resolve();
+        }
+    });
+    f.allowUnlock();
+
+    await f.direct.resumeOnStartup(owner);
+    await pause();
+    assert.deepEqual(delays, [1_000, 3_000]);
+    assert.deepEqual(f.accesses, [{ accountId: owner, currentMode: "write", protectedKey: blob }]);
+    assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+    assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+    assert.ok(f.direct.gifTeamsCloudAccess.get(owner)?.persistent);
+});
 
 test("native Cloud settings can retry an unlock without replacing the identity or its settings receipt", async t => {
     const f = nativeRecovery(t);
@@ -621,7 +649,7 @@ test("cancelled or stale pause confirmations do not change another account or a 
         await open;
         assert.deepEqual(f.storage.get(profileKey(owner)), change === "replacement" ? replacement : f.stored);
         assert.equal(f.storage.get(profileKey(other)), undefined);
-        assert.equal(f.direct.isActive(), true);
+        assert.equal(f.direct.isActive(), change !== "account");
         if (change === "failed write") assert.match(f.toasts.at(-1), /pause n’a pas pu être enregistrée/);
     }
 });
