@@ -7,7 +7,13 @@ import { base64urlnopad } from "@scure/base";
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 
-interface Job { id?: string; code: string; cancelled: boolean; }
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import {
+    createNativeImageOptimizer, imageOptimizationDefaults, imageOptimizerPairingCode, maxNativeImageOptimizerBytes,
+    type ImageOptimizationOptions, type ImageOptimizerInput, type ImageOptimizerNativeUi
+} from "./image-optimizer-native.mts";
+
+interface Job { id?: string; code: string; cancelled: boolean; current(): boolean; }
 type DownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 interface Receipt {
     id: string;
@@ -32,9 +38,10 @@ interface CommandOption {
 }
 interface Host {
     settings: {
-        define(schema: { imageOptimizerEnabled: {
-            type: "switch"; title: string; default: boolean; onChange(value: boolean): void;
-        }; }): { readonly imageOptimizerEnabled: boolean; };
+        define(schema: {
+            imageOptimizerEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; };
+            imageOptimizerOpen?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly imageOptimizerEnabled: boolean; };
     };
     commands?: {
         register(command: {
@@ -43,16 +50,18 @@ interface Host {
             options: CommandOption[];
             execute(args: string, context: {
                 currentUserId?: string | null;
+                channelId?: string | null;
                 options?: Record<string, unknown>;
                 reply(text: string): string;
             }): Promise<void>;
         }): void;
     };
-    ui?: {
+    ui?: ImageOptimizerNativeUi & {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(options: { filename: string; data: Uint8Array; }): Promise<DownloadResult>;
     };
     sleep?(milliseconds: number): Promise<void>;
+    fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     fetch?(url: string, init: {
         method: "POST" | "GET" | "PUT" | "DELETE";
         headers: Record<string, string>;
@@ -67,10 +76,7 @@ const { inspectBytes, MAX_INPUT_BYTES, MAX_INPUT_EDGE, MAX_INPUT_PIXELS, MAX_OUT
     (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const endpoint = "http://127.0.0.1:43921/v1/image";
 const jobId = /^[a-f0-9]{32}$/;
-const pairingCode = /^mci1\.[A-Za-z0-9_-]{43}$/;
-const accountId = /^\d{17,20}$/;
 const imageFormats = ["image/webp", "image/jpeg", "image/png"] as const;
-const maxNativeSaveBytes = 8 * 1024 * 1024;
 const pollDelay = 250;
 const maxPolls = 120;
 const waitExpired = "La préparation locale a dépassé le délai imparti.";
@@ -111,20 +117,29 @@ function readReceipt(data: Record<string, unknown>, maximum: number): Receipt | 
 
 export function registerImageOptimizer(host: Host, preferences: { enabled?: boolean; } = {}) {
     const { commands, ui } = host;
-    if (typeof commands?.register !== "function" || typeof ui?.showSheet !== "function"
-        || typeof host.fetch !== "function" || typeof host.sleep !== "function" || typeof host.onAccountSwitch !== "function"
-        || typeof host.onUnload !== "function") return;
+    if (typeof ui?.showSheet !== "function" || typeof host.fetch !== "function" || typeof host.sleep !== "function"
+        || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
     const fetch = host.fetch.bind(host);
     const sleep = host.sleep.bind(host);
+    const showSheet = ui.showSheet.bind(ui);
+    const offerFileDownload = ui.offerFileDownload?.bind(ui);
     let account: string | undefined;
     let active = true;
     let pending: Job | undefined;
+    const accountIsCurrent = (id: string) => !account || account === id;
+    const native = createNativeImageOptimizer(host, () => active && settings.imageOptimizerEnabled, accountIsCurrent, MAX_OUTPUT_EDGE,
+        (code, image, options, current, report) => optimize(code, image, options, current, report, true), current => {
+            if (pending?.current === current) cancel(pending);
+        });
+    if (typeof commands?.register !== "function" && !native) return;
     const settings = host.settings.define({
         imageOptimizerEnabled: {
             type: "switch", title: "Activer la préparation d’images avec ImageOptimizer", default: preferences.enabled === true,
-            onChange(enabled) { if (!enabled) cancel(); }
-        }
+            onChange(enabled) { if (!enabled) invalidate(); }
+        },
+        ...(native?.openFile && { imageOptimizerOpen: { type: "button", title: native.label, onPress: native.openFile } })
     });
+    const unregisterAction = native?.registerMessageAction();
 
     function request(method: "POST" | "GET" | "PUT" | "DELETE", code: string, id?: string, body?: string) {
         return fetch(id ? endpoint + "/" + id : endpoint, {
@@ -137,18 +152,123 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
         });
     }
 
-    function cancel() {
-        if (!pending) return;
-        pending.cancelled = true;
-        if (pending.id) {
-            try { void request("DELETE", pending.code, pending.id).catch(() => { }); } catch { }
-            pending.id = undefined;
+    function cancel(job = pending) {
+        if (!job) return;
+        job.cancelled = true;
+        if (job.id) {
+            try { void request("DELETE", job.code, job.id).catch(() => { }); } catch { }
+            job.id = undefined;
         }
     }
-    host.onAccountSwitch(id => { account = id; cancel(); });
-    host.onUnload(() => { active = false; cancel(); });
+    function invalidate() {
+        native?.invalidate();
+        cancel();
+    }
+    host.onAccountSwitch(id => { account = id; invalidate(); });
+    host.onUnload(() => { active = false; invalidate(); unregisterAction?.(); });
 
-    commands.register({
+    async function optimize(code: string, image: ImageOptimizerInput, options: ImageOptimizationOptions, current: () => boolean,
+        report: (text: string) => void, owned = false) {
+        const ready = () => active && settings.imageOptimizerEnabled && current();
+        if (!ready() || pending) {
+            if (owned) image.data.fill(0);
+            if (ready()) report("Termine la préparation de l’image en cours.");
+            return;
+        }
+        try { inspectBytes(image.data); } catch {
+            if (owned) image.data.fill(0);
+            if (ready()) report("Choisis une image statique valide de 20 Mio et 16 mégapixels maximum.");
+            return;
+        }
+        const { maximum, format, quality, background } = options;
+        const originalBytes = image.data.length;
+        const job: Job = { code, cancelled: false, current };
+        pending = job;
+        const canShow = () => ready() && !job.cancelled;
+        try {
+            let body: string;
+            try {
+                body = JSON.stringify({
+                    data: base64urlnopad.encode(image.data), filename: image.filename,
+                    maximum, format, quality: quality / 100, background
+                });
+            } finally { if (owned) image.data.fill(0); }
+            report("Préparation locale de l’image…");
+            if (!canShow()) return;
+            const response = await request("POST", code, undefined, body);
+            const { id } = responseObject(response, 202);
+            if (typeof id !== "string" || !jobId.test(id)) throw new Error("Réponse locale invalide.");
+            job.id = id;
+            let receipt: Receipt | undefined;
+            for (let poll = 0; poll < maxPolls && canShow(); poll++) {
+                await sleep(pollDelay);
+                if (!canShow()) return;
+                const progress = await request("GET", code, id);
+                if (!canShow()) return;
+                if (progress.status === 202) continue;
+                receipt = readReceipt(responseObject(progress, 200), maximum);
+                if (!receipt || receipt.id !== id) throw new Error("Réponse locale invalide.");
+                break;
+            }
+            if (!canShow()) return;
+            if (!receipt) throw new Error(waitExpired);
+            const name = outputName(image.filename, receipt.mime);
+            const change = receipt.bytes < originalBytes
+                ? "Réduction de " + ((1 - receipt.bytes / originalBytes) * 100).toFixed(1) + " %."
+                : "La copie est aussi lourde ou plus lourde que l’original.";
+            const download = receipt.bytes <= maxNativeImageOptimizerBytes ? offerFileDownload : undefined;
+            const choice = await showSheet({
+                title: "ImageOptimizer",
+                text: name + "\n"
+                    + receipt.originalWidth + " × " + receipt.originalHeight + " → " + receipt.width + " × " + receipt.height + " px\n"
+                    + filesize(originalBytes) + " → " + filesize(receipt.bytes) + "\n" + change,
+                options: download ? ["Choisir un fichier de destination", "Enregistrer dans le dossier du compagnon", "Annuler"]
+                    : ["Enregistrer une copie", "Annuler"]
+            });
+            if (!canShow()) return;
+            if (download && choice === 0) {
+                const { data } = responseObject(await request("GET", code, receipt.id + "/data"), 200, Math.ceil(4 * receipt.bytes / 3) + 32);
+                if (!canShow()) return;
+                if (typeof data !== "string" || data.length !== Math.ceil(4 * receipt.bytes / 3)) throw new Error("Réponse locale invalide.");
+                let copy: Uint8Array | undefined;
+                let result: DownloadResult;
+                try {
+                    try {
+                        copy = base64urlnopad.decode(data);
+                        const checked = inspectBytes(copy);
+                        if (copy.length !== receipt.bytes || checked.width !== receipt.width || checked.height !== receipt.height
+                            || checked.mime !== receipt.mime) throw new Error();
+                    } catch { throw new Error("Réponse locale invalide."); }
+                    try { result = await download({ filename: name, data: copy }); }
+                    catch { result = "failed"; }
+                } finally { copy?.fill(0); }
+                if (!canShow() || result === "cancelled") return;
+                if (result === "saved") report("Copie optimisée enregistrée.");
+                else if (result === "exists") report("Ce fichier de destination existe déjà. Choisis un nouveau nom.");
+                else if (result === "invalid-location") report("Choisis un dossier local pour enregistrer la copie.");
+                else report("Impossible d’enregistrer avec le sélecteur Sunbird. Relance la préparation et choisis le dossier du compagnon.");
+                return;
+            }
+            if (choice !== (download ? 1 : 0)) return;
+            const saved = responseObject(await request("PUT", code, receipt.id), 200);
+            if (!canShow()) return;
+            if (typeof saved.filename !== "string" || saved.filename.length > 120 || /[\\/:*?"<>|\u0000-\u001f]/.test(saved.filename)
+                || !saved.filename.endsWith("." + name.split(".").at(-1))) throw new Error("Réponse locale invalide.");
+            report("Copie enregistrée dans le dossier du compagnon.\n" + saved.filename);
+        } catch (error) {
+            if (canShow()) {
+                const message = error instanceof Error ? error.message : "";
+                const known = message === waitExpired || message === "Réponse locale invalide." || message === "Le compagnon ImageOptimizer a rencontré une erreur."
+                    || Object.values(responseErrors).includes(message);
+                report(known ? message : "Impossible de joindre le compagnon ImageOptimizer.");
+            }
+        } finally {
+            cancel(job);
+            pending = undefined;
+        }
+    }
+
+    if (typeof commands?.register === "function") commands.register({
         name: "midnightcord-optimiser-image",
         description: "Préparer une copie d’image compressée localement",
         options: [
@@ -164,8 +284,8 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
             ] }
         ],
         async execute(_args, context) {
-            const userId = context.currentUserId;
-            if (!active || typeof userId !== "string" || !accountId.test(userId) || (account && account !== userId)) return;
+            const userId = resolveSunbirdCommandAccount(ui, context);
+            if (!active || !userId || !accountIsCurrent(userId)) return;
             if (!settings.imageOptimizerEnabled) {
                 context.reply("Active ImageOptimizer dans les réglages Midnightcord.");
                 return;
@@ -174,8 +294,10 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
                 context.reply("Termine la préparation de l’image en cours.");
                 return;
             }
-            const { image, code, taille = 1920, format = "image/webp", qualite = 85, fond = "#ffffff" } = context.options ?? {};
-            if (typeof code !== "string" || !pairingCode.test(code)
+            const defaults = imageOptimizationDefaults;
+            const { image, code, taille = defaults.maximum, format = defaults.format,
+                qualite = defaults.quality, fond = defaults.background } = context.options ?? {};
+            if (typeof code !== "string" || !imageOptimizerPairingCode.test(code)
                 || !integerInRange(taille, 64, MAX_OUTPUT_EDGE) || !integerInRange(qualite, 10, 100)
                 || !imageFormats.includes(format as ImageMime) || (fond !== "#ffffff" && fond !== "#000000")) {
                 context.reply("Vérifie le code du compagnon et les réglages d’optimisation.");
@@ -186,93 +308,14 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
                 context.reply("Choisis un fichier PNG, JPEG ou WebP.");
                 return;
             }
-            try { inspectBytes(image.data); } catch {
-                context.reply("Choisis une image statique valide de 20 Mio et 16 mégapixels maximum.");
-                return;
-            }
-            const job: Job = { code, cancelled: false };
-            pending = job;
-            const canShow = () => active && settings.imageOptimizerEnabled && !job.cancelled;
-            context.reply("Préparation locale de l’image…");
-            try {
-                const response = await request("POST", code, undefined, JSON.stringify({
-                    data: base64urlnopad.encode(image.data), filename: image.filename,
-                    maximum: taille, format, quality: qualite / 100, background: fond
-                }));
-                const { id } = responseObject(response, 202);
-                if (typeof id !== "string" || !jobId.test(id)) throw new Error("Réponse locale invalide.");
-                job.id = id;
-                let receipt: Receipt | undefined;
-                for (let poll = 0; poll < maxPolls && canShow(); poll++) {
-                    await sleep(pollDelay);
-                    if (!canShow()) return;
-                    const progress = await request("GET", code, id);
-                    if (!canShow()) return;
-                    if (progress.status === 202) continue;
-                    receipt = readReceipt(responseObject(progress, 200), taille);
-                    if (!receipt || receipt.id !== id) throw new Error("Réponse locale invalide.");
-                    break;
-                }
-                if (!canShow()) return;
-                if (!receipt) throw new Error(waitExpired);
-                const name = outputName(image.filename, receipt.mime);
-                const change = receipt.bytes < image.data.length
-                    ? "Réduction de " + ((1 - receipt.bytes / image.data.length) * 100).toFixed(1) + " %."
-                    : "La copie est aussi lourde ou plus lourde que l’original.";
-                const download = receipt.bytes <= maxNativeSaveBytes && typeof ui.offerFileDownload === "function"
-                    ? ui.offerFileDownload.bind(ui) : undefined;
-                const choice = await ui.showSheet({
-                    title: "ImageOptimizer",
-                    text: name + "\n"
-                        + receipt.originalWidth + " × " + receipt.originalHeight + " → " + receipt.width + " × " + receipt.height + " px\n"
-                        + filesize(image.data.length) + " → " + filesize(receipt.bytes) + "\n" + change,
-                    options: download ? ["Choisir un fichier de destination", "Enregistrer dans le dossier du compagnon", "Annuler"]
-                        : ["Enregistrer une copie", "Annuler"]
-                });
-                if (!canShow()) return;
-                if (download && choice === 0) {
-                    const { data } = responseObject(await request("GET", code, receipt.id + "/data"), 200, Math.ceil(4 * receipt.bytes / 3) + 32);
-                    if (!canShow()) return;
-                    if (typeof data !== "string" || data.length !== Math.ceil(4 * receipt.bytes / 3)) throw new Error("Réponse locale invalide.");
-                    let copy;
-                    try {
-                        copy = base64urlnopad.decode(data);
-                        const checked = inspectBytes(copy);
-                        if (copy.length !== receipt.bytes || checked.width !== receipt.width || checked.height !== receipt.height
-                            || checked.mime !== receipt.mime) throw new Error();
-                    } catch { throw new Error("Réponse locale invalide."); }
-                    let result: DownloadResult;
-                    try { result = await download({ filename: name, data: copy }); }
-                    catch { result = "failed"; }
-                    if (!canShow() || result === "cancelled") return;
-                    if (result === "saved") context.reply("Copie optimisée enregistrée.");
-                    else if (result === "exists") context.reply("Ce fichier de destination existe déjà. Choisis un nouveau nom.");
-                    else if (result === "invalid-location") context.reply("Choisis un dossier local pour enregistrer la copie.");
-                    else context.reply("Impossible d’enregistrer avec le sélecteur Sunbird. Relance la commande et choisis le dossier du compagnon.");
-                    return;
-                }
-                if (choice !== (download ? 1 : 0)) return;
-                const saved = responseObject(await request("PUT", code, receipt.id), 200);
-                if (!canShow()) return;
-                if (typeof saved.filename !== "string" || saved.filename.length > 120 || /[\\/:*?"<>|\u0000-\u001f]/.test(saved.filename)
-                    || !saved.filename.endsWith("." + name.split(".").at(-1))) throw new Error("Réponse locale invalide.");
-                context.reply("Copie enregistrée dans le dossier du compagnon.\n" + saved.filename);
-            } catch (error) {
-                if (canShow()) {
-                    const message = error instanceof Error ? error.message : "";
-                    const known = message === waitExpired || message === "Réponse locale invalide." || message === "Le compagnon ImageOptimizer a rencontré une erreur."
-                        || Object.values(responseErrors).includes(message);
-                    context.reply(known ? message : "Impossible de joindre le compagnon ImageOptimizer.");
-                }
-            } finally {
-                cancel();
-                pending = undefined;
-            }
+            await optimize(code, { data: image.data, filename: image.filename }, { maximum: taille, format: format as ImageMime, quality: qualite, background: fond },
+                () => accountIsCurrent(userId) && resolveSunbirdCommandAccount(ui, context) === userId, message => { context.reply(message); });
         }
     });
 
     return {
         title: "ImageOptimizer",
-        description: "Prépare une copie compressée avec /midnightcord-optimiser-image et le compagnon local."
+        description: "Prépare une copie compressée avec le compagnon ImageOptimizer local.",
+        ...(native?.openFile && { buttons: [{ label: native.label, onPress: native.openFile }] })
     };
 }
