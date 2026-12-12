@@ -39,6 +39,7 @@ const { values } = parseArgs({ options: {
     "native-cursors-library-url": { type: "string" },
     "native-image-viewer-library-url": { type: "string" },
     "native-stream-proof-library-url": { type: "string" },
+    "native-vc-narrator-library-url": { type: "string" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "wasm-voice-intent": { type: "boolean" },
@@ -62,6 +63,7 @@ if (values.help) {
     console.log("Ajoute --native-cursors-library-url <https://…/Midnightcord-Native-Cursors-x64.dll> pour le plugin séparé CursorMacOS.");
     console.log("Ajoute --native-image-viewer-library-url <https://…/Midnightcord-Native-Image-Viewer-x64.dll> pour inclure ImageZoom dans la suite de bureau.");
     console.log("Ajoute --native-stream-proof-library-url <https://…/Midnightcord-Native-Stream-Proof-x64.dll> pour le plugin séparé de protection des captures.");
+    console.log("Ajoute --native-vc-narrator-library-url <https://…/Midnightcord-Native-Vc-Narrator-x64.dll> pour les annonces vocales VcNarrator.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     console.log("Utilise --wasm-voice-intent pour inclure CallTimer avec sélection native du salon dans les SDK compatibles.");
     process.exit(0);
@@ -120,9 +122,11 @@ function readWindowsLibraryUrl(option, filename) {
 const cursorsFile = "Midnightcord-Native-Cursors-x64.dll";
 const imageViewerFile = "Midnightcord-Native-Image-Viewer-x64.dll";
 const streamProofFile = "Midnightcord-Native-Stream-Proof-x64.dll";
+const vcNarratorFile = "Midnightcord-Native-Vc-Narrator-x64.dll";
 const nativeCursorsLibraryUrl = readWindowsLibraryUrl("native-cursors-library-url", cursorsFile);
 const nativeImageViewerLibraryUrl = readWindowsLibraryUrl("native-image-viewer-library-url", imageViewerFile);
 const nativeStreamProofLibraryUrl = readWindowsLibraryUrl("native-stream-proof-library-url", streamProofFile);
+const nativeVcNarratorLibraryUrl = readWindowsLibraryUrl("native-vc-narrator-library-url", vcNarratorFile);
 if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
     throw new Error("L’option --desktop-suite pour un profil existant requiert --native-cloud-library-url.");
 }
@@ -446,10 +450,11 @@ if (restoreJson) {
         const sha256 = createHash("sha256").update(image).digest("hex");
         return { url: url.href, sha256 };
     }
-    const [nativeCursors, nativeImageViewer, nativeStreamProof] = await Promise.all([
+    const [nativeCursors, nativeImageViewer, nativeStreamProof, nativeVcNarrator] = await Promise.all([
         readWindowsLibrary(nativeCursorsLibraryUrl, cursorsFile, 16 * 1024 * 1024),
         readWindowsLibrary(nativeImageViewerLibraryUrl, imageViewerFile, 8 * 1024 * 1024),
-        readWindowsLibrary(nativeStreamProofLibraryUrl, streamProofFile, 8 * 1024 * 1024)
+        readWindowsLibrary(nativeStreamProofLibraryUrl, streamProofFile, 8 * 1024 * 1024),
+        readWindowsLibrary(nativeVcNarratorLibraryUrl, vcNarratorFile, 8 * 1024 * 1024)
     ]);
     if (nativeCursors) {
         builds.push({
@@ -463,6 +468,13 @@ if (restoreJson) {
             entry: "stream-proof-entry.mjs", name: "Midnightcord-StreamProof.js", permissions: "native", platform: "windows-x86_64",
             description: "Midnightcord · Protection des captures de la fenêtre Discord",
             define: { MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF: JSON.stringify(nativeStreamProof) }
+        });
+    }
+    if (nativeVcNarrator) {
+        builds.push({
+            entry: "vc-narrator-entry.mjs", name: "Midnightcord-VcNarrator.js", permissions: "gateway native", platform: "windows-x86_64",
+            description: "Midnightcord · Annonces des événements vocaux",
+            define: { MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator) }
         });
     }
     const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer);
@@ -534,5 +546,6 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-MemberCount.js (comptage dans les infobulles).");
     if (nativeCursorsLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CursorMacOS.js (module optionnel Windows x64).");
     if (nativeStreamProofLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-StreamProof.js (protection optionnelle Windows x64).");
+    if (nativeVcNarratorLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-VcNarrator.js (annonces vocales locales sous Windows x64).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
 }

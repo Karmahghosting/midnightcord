@@ -59,6 +59,7 @@ import { registerReviewDb } from "./review-db.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
+import { registerServerInfoFriends } from "./server-info-friends.mts";
 import { registerServerSearch } from "./server-search.mts";
 import { registerShowConnections } from "./show-connections.mts";
 import { registerSongLink } from "./song-link.mts";
@@ -67,6 +68,7 @@ import { registerTimezones } from "./timezones.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
+import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
 import { registerWordBomb } from "./word-bomb.mts";
@@ -150,6 +152,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
+        [registerServerInfoFriends(host, { sorting: preferences.ServerInfo?.sorting }), "serverInfoFriendsEnabled"],
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
         [registerShowConnections(host, preferences.ShowConnections), "showConnectionsEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
@@ -157,6 +160,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
+        [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS

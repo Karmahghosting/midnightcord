@@ -1,0 +1,253 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { registerVoiceChannelSearch } from "../voice-channel-search.mts";
+
+const account = "123456789012345679";
+const foreignAccount = "223456789012345679";
+const guildId = "323456789012345679";
+const foreignGuild = "423456789012345679";
+const current = "523456789012345679";
+const voice = "623456789012345679";
+const stage = "723456789012345679";
+const hidden = "823456789012345679";
+const unobserved = "923456789012345679";
+const synthetic = "1234567890123456789";
+const mislabeled = "2234567890123456789";
+const freshKey = (guild, id) => guild.padStart(20, "0") + ":" + id.padStart(20, "0");
+
+function fixture(t, { enabled = true, nativeProof = true, hasHeader = true } = {}) {
+    const database = new DatabaseSync(":memory:");
+    t.after(() => database.close());
+    database.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB)");
+    function add(table, key, value) {
+        database.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(key, Buffer.from(JSON.stringify(value)));
+    }
+    const owner = id => add("meta", "me", { id });
+    const put = (id, name, extra = {}, guild = guildId) => add("channels", freshKey(guild, id), { name, id, type: 2, ...extra });
+    owner(account);
+    put(current, "Texte", { type: 0 });
+    put(voice, "Café du labo");
+    put(stage, "Conférence", { type: 13, guild_id: guildId });
+    put(hidden, "Masqué", { flags: 1 << 17 });
+    put(unobserved, "Autre vocal");
+    put(synthetic, "Rafraîchi sans avoir été rendu");
+    put(mislabeled, "Mauvais serveur déclaré", { guild_id: foreignGuild });
+
+    const reads = [];
+    const opened = [];
+    const notices = [];
+    const pages = [];
+    const observations = [];
+    const timers = [];
+    const on = new Map();
+    const settings = {};
+    let place = { currentUserId: account, channelId: current, guildId };
+    let schema, header, headerRemovals = 0, unload, switchAccount;
+    const plugin = registerVoiceChannelSearch({
+        platform: "windows",
+        settings: { define(spec) {
+            schema = spec;
+            for (const [key, entry] of Object.entries(spec)) settings[key] = entry.default;
+            return settings;
+        } },
+        stores: { async sql(query, ...args) {
+            const bindings = { "?1": args[0], "?2": args[1], "?3": args[2] };
+            const candidates = JSON.parse(args[1]).map(([id]) => id);
+            reads.push({ candidates, plan: database.prepare("EXPLAIN QUERY PLAN " + query).all(bindings).map(row => row.detail) });
+            return database.prepare(query).all(bindings);
+        } },
+        ui: {
+            supportsVisibleChannelDecorationContext: nativeProof,
+            supportsRevocablePageInput: true,
+            supportsRevocablePageOnClose: true,
+            currentPlace: () => ({ ...place }),
+            addHeaderButton: hasHeader ? entry => { header = entry; return () => { headerRemovals++; }; } : undefined,
+            addChannelDecoration(options) {
+                const subscription = { ...options, removed: false };
+                observations.push(subscription);
+                return () => { subscription.removed = true; };
+            },
+            openRevocablePage(spec) {
+                const page = { ...spec, closed: false, revoke() { page.closed = true; spec.onClose(); } };
+                pages.push(page);
+                return page;
+            },
+            openUrl(url) { opened.push(url); },
+            toast(value) { notices.push(value); }
+        },
+        gateway: { channelDelete: "channel-delete", guildRoleUpdate: "role-update" },
+        on(name, callback) { on.set(name, callback); },
+        sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); },
+        onUnload(fn) { unload = fn; },
+        onAccountSwitch(fn) { switchAccount = fn; }
+    }, { enabled });
+    plugin?.refresh();
+
+    function draw(id, actor = account) {
+        return observations.at(-1)?.render({ channelId: id, currentUserId: actor, visible: true });
+    }
+    async function wake(delay = 250) {
+        const index = timers.findIndex(timer => timer.ms === delay);
+        assert.ok(index >= 0, "native delay requested");
+        timers.splice(index, 1)[0].resolve();
+        await setImmediate();
+    }
+    function buttons() { return pages.at(-1)?.sections.flatMap(section => section.buttons ?? []) ?? []; }
+    function button(pattern) {
+        const found = buttons().find(({ label }) => pattern.test(label));
+        assert.ok(found, String(pattern));
+        return found;
+    }
+    return {
+        plugin, schema, header, opened, pages, reads, notices, observations, draw, wake, button, put, owner,
+        labels: () => buttons().map(entry => entry.label),
+        removeChannel(id) { database.prepare("DELETE FROM channels WHERE k = ?").run(freshKey(guildId, id)); },
+        headerRemovals: () => headerRemovals,
+        input() { return pages.at(-1).sections.find(section => section.type === "input"); },
+        setPlace(next) { place = next; },
+        disable() { settings.voiceChannelSearchEnabled = false; schema.voiceChannelSearchEnabled.onChange(); },
+        emit(name, event) { on.get(name)?.(event); },
+        unload() { unload(); },
+        switchAccount(id) { switchAccount(id); }
+    };
+}
+
+test("native header searches only freshly rendered, verified voice and Stage rows", async t => {
+    const f = fixture(t);
+    assert.equal(f.header.label, "Rechercher un salon vocal");
+    assert.equal(f.header.icon, "res://ic_mana_search");
+    assert.equal(f.reads.length, 0);
+    f.header.onPress();
+    assert.equal(f.observations[0].observeVisible, true);
+    assert.equal(f.draw(voice), null);
+    for (const id of [voice, stage, hidden, mislabeled, current]) f.draw(id);
+    f.draw(unobserved, foreignAccount);
+    f.observations[0].render({ channelId: synthetic });
+    f.observations[0].render({ channelId: unobserved, visible: true });
+    assert.equal(f.reads.length, 0);
+    await f.wake();
+    assert.equal(f.observations[0].removed, true);
+    assert.deepEqual(f.reads[0].candidates, [voice, stage, hidden, mislabeled, current]);
+    assert.ok(f.reads[0].plan.some(node => /SEARCH channels USING INDEX/.test(node)));
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal", "Conférence · Conférence"]);
+
+    const stale = f.button(/Conférence/);
+    f.input().onSubmit("CAFE LABO");
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal"]);
+    assert.equal(f.pages[0].closed, true);
+    stale.onPress();
+    assert.equal(f.observations.length, 1);
+    f.button(/Café/).onPress();
+    assert.equal(f.pages.at(-1).closed, true);
+    f.draw(unobserved);
+    f.draw(voice);
+    await f.wake();
+    assert.deepEqual(f.reads[1].candidates, [voice]);
+    assert.deepEqual(f.opened, [`discord://-/channels/${guildId}/${voice}`]);
+});
+
+test("settings and Backpack work without a native header on the host build", async t => {
+    const f = fixture(t, { hasHeader: false });
+    assert.ok(f.plugin);
+    assert.equal(f.header, undefined);
+    f.schema.voiceChannelSearchOpen.onPress();
+    f.draw(stage);
+    await f.wake();
+    assert.deepEqual(f.labels(), ["Conférence · Conférence"]);
+    f.pages.at(-1).revoke();
+    f.plugin.buttons[0].onPress();
+    f.draw(voice);
+    await f.wake();
+    assert.deepEqual(f.labels(), ["Café du labo · Vocal"]);
+});
+
+test("feature stays off when disabled or native visibility proof is unavailable", t => {
+    const old = fixture(t, { nativeProof: false });
+    assert.equal(old.plugin, undefined);
+    assert.equal(old.schema, undefined);
+    const disabled = fixture(t, { enabled: false });
+    assert.equal(disabled.header, undefined);
+    disabled.schema.voiceChannelSearchOpen.onPress();
+    disabled.plugin.buttons[0].onPress();
+    assert.equal(disabled.observations.length, 0);
+    assert.equal(disabled.reads.length, 0);
+});
+
+test("unobserved, deleted, permission-changed or foreign-account channels cannot open", async t => {
+    const f = fixture(t);
+    f.header.onPress();
+    f.draw(voice);
+    f.draw(stage);
+    await f.wake();
+    f.button(/Café/).onPress();
+    f.draw(voice, foreignAccount);
+    await f.wake();
+    assert.equal(f.reads.length, 1);
+    assert.deepEqual(f.opened, []);
+
+    f.header.onPress();
+    f.draw(voice);
+    await f.wake();
+    f.button(/Café/).onPress();
+    f.draw(voice);
+    f.removeChannel(voice);
+    await f.wake();
+    assert.deepEqual(f.opened, []);
+
+    f.header.onPress();
+    f.draw(stage);
+    await f.wake();
+    const stageAction = f.button(/Conférence/);
+    f.emit("role-update", { guild_id: foreignGuild });
+    assert.equal(f.pages.at(-1).closed, false);
+    f.emit("role-update", { guild_id: guildId });
+    assert.equal(f.pages.at(-1).closed, true);
+    stageAction.onPress();
+    assert.deepEqual(f.opened, []);
+});
+
+test("account, selected channel, settings and unload revoke stale work", async t => {
+    const f = fixture(t);
+    f.header.onPress();
+    f.draw(voice);
+    f.switchAccount(foreignAccount);
+    assert.equal(f.observations[0].removed, true);
+    await f.wake();
+    assert.equal(f.reads.length, 0);
+
+    f.switchAccount(account);
+    f.header.onPress();
+    f.draw(stage);
+    await f.wake();
+    f.setPlace({ currentUserId: account, channelId: stage, guildId });
+    const pending = f.button(/Conférence/);
+    pending.onPress();
+    assert.equal(f.observations.length, 2);
+    while (!f.pages.at(-1).closed) await f.wake(500);
+    assert.deepEqual(f.opened, []);
+
+    f.header.onPress();
+    f.draw(stage);
+    f.disable();
+    assert.equal(f.observations.at(-1).removed, true);
+    assert.equal(f.headerRemovals(), 1);
+    await f.wake();
+    f.unload();
+    f.header.onPress();
+    assert.equal(f.observations.length, 3);
+});
+
+test("declines rows when the cache owner differs from the foreground account", async t => {
+    const f = fixture(t);
+    f.owner(foreignAccount);
+    f.header.onPress();
+    f.draw(voice);
+    await f.wake();
+    assert.equal(f.pages.length, 0);
+    assert.deepEqual(f.notices, ["Impossible de vérifier les salons vocaux du serveur actif."]);
+});

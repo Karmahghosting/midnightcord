@@ -84,6 +84,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ReplyTimestamp: "replyTimestampEnabled",
     ReportServer: "reportServerEnabled",
     ServerSearch: "serverSearchEnabled",
+    VoiceChannelSearch: "voiceChannelSearchEnabled",
     ReviewDB: "reviewDbEnabled",
     WriteUpperCase: "writeUpperCaseEnabled",
     WhoReacted: "whoReactedEnabled",
@@ -156,6 +157,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
 
 export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
+    ServerInfo: { sorting: ["displayname", "username", "none"] },
     ViewIcons: { format: ["webp", "png", "jpg"], imgSize: ["128", "256", "512", "1024", "2048", "4096"] },
     FavoriteGifSearch: { searchOption: ["url", "path", "hostandpath"] },
     MusicControls: { lyricsPosition: ["above", "below"] },
@@ -239,6 +241,7 @@ export const portableSettingFields = [
     { plugin: "UnitConverter", option: "myUnits", key: "unitConverterUnits", choices: portableChoices.UnitConverter.myUnits },
     ...Object.entries(booleanSettingKeys).map(([plugin, key]) => ({ plugin, option: "enabled", key })),
     { plugin: "OpenInApp", option: "spotify", key: "openInAppSpotify" },
+    { plugin: "ServerInfo", option: "sorting", key: "serverInfoFriendsSorting", choices: portableChoices.ServerInfo.sorting },
     { plugin: "FriendshipRanks", option: "showFriendsInChat", key: "friendshipRanksShowFriendsInChat" },
     { plugin: "ImageZoom", option: "saveZoomValues", key: "imageZoomSaveValues" },
     { plugin: "ImageZoom", option: "invertScroll", key: "imageZoomInvertScroll" },
