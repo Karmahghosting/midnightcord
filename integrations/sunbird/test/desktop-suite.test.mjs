@@ -190,6 +190,20 @@ async function startFixture(entry, {
         menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications };
 }
 
+test("the desktop bundle reads the native interface language when Backpack opens", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs");
+    const catalogue = f.descriptor.midnightcordPlugins;
+    assert.equal(f.descriptor.midnightcordLanguage.type, "select");
+    catalogue.onPress();
+    assert.equal(f.privatePages.at(-1).title, "Modules de Midnightcord");
+
+    f.values.midnightcordLanguage = "es";
+    catalogue.onPress();
+    const translated = f.privatePages.at(-1);
+    assert.equal(translated.title, "Complementos de Midnightcord");
+    assert.equal(translated.sections[0].buttons[0].label, "Ordenar");
+});
+
 test("the built desktop bundle suppresses only managed message banners when the foreground account is sharing", async () => {
     const recipient = "423456789012345678";
     const message = {

@@ -4,6 +4,7 @@
  */
 
 import { registerAbbreviation } from "./abbreviation.mts";
+import { registerAutoTranslateMidnightcord } from "./auto-translate-midnightcord.mts";
 import { registerAvatarViewer } from "./avatar-viewer.mts";
 import { registerBackpack } from "./backpack.mjs";
 import { registerBetterGifAltText } from "./better-gif-alt-text.mts";
@@ -444,6 +445,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const reminderHost = typeof registerDesktopTools === "function" ? { ...pluginHost, stores: host.stores } : pluginHost;
         addModule(registerMessageReminders(reminderHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
+    const locale = registerAutoTranslateMidnightcord(pluginHost);
     storedSettings = host.settings.define(definitions);
     for (const [key, accessors] of writableSettings) {
         if (Object.getOwnPropertyDescriptor(storedSettings, key)?.set) {
@@ -508,6 +510,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
     registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {
         connect(open) { openModuleSettings = open; },
+        locale,
         toggleFor: moduleToggle,
         subscribePackedCount: compactMode?.subscribePackedCount
     });

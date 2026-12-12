@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { frenchLocale } from "./auto-translate-midnightcord.mts";
+
 const backpackIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">
     <path fill="currentColor" d="M3.3 15.7a1 1 0 0 0 1.4 0L12 8.42l7.3 7.3a1 1 0 0 0 1.4-1.42l-8-8a1 1 0 0 0-1.4 0l-8 8a1 1 0 0 0 0 1.42Z"/>
 </svg>`;
@@ -11,18 +13,19 @@ const backpackOpenIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="20" hei
 </svg>`;
 
 const filters = [
-    { key: "all", label: "Tous" },
-    { key: "enabled", label: "Activés" },
-    { key: "disabled", label: "Désactivés" }
+    { key: "all", label: "all" },
+    { key: "enabled", label: "enabledFilter" },
+    { key: "disabled", label: "disabledFilter" }
 ];
 const orders = [
-    { key: "name", label: "Nom A–Z" },
-    { key: "reverse", label: "Nom Z–A" },
-    { key: "enabled", label: "Activés d’abord" },
-    { key: "original", label: "Ordre du Backpack" }
+    { key: "name", label: "nameAsc" },
+    { key: "reverse", label: "nameDesc" },
+    { key: "enabled", label: "enabledFirst" },
+    { key: "original", label: "backpackOrder" }
 ];
 
 export function registerBackpack(host, modules, stealth, readModuleState, management) {
+    const readLocale = management?.locale ?? frenchLocale;
     let active = true;
     let page;
     let settingsPage = false;
@@ -66,6 +69,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
 
     function open(context, view, fromSettings = false) {
         if (!active || (!fromSettings && stealth?.isHidden())) return;
+        const { label, language } = readLocale();
         closePage(fromSettings || !composerOnClose);
         const generation = pageGeneration;
         const current = () => active && pageGeneration === generation && (fromSettings || !stealth?.isHidden());
@@ -94,11 +98,11 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         if (view?.pickingOrder) {
             const { pickingOrder, ...catalog } = view;
             mount({
-                title: "Trier les modules",
+                title: label("sortModules"),
                 sections: [
-                    { type: "buttons", buttons: [{ label: "Retour aux modules", onPress: () => go(catalog) }] },
-                    { type: "buttons", buttons: orders.map(({ key, label }) => ({
-                        label: key === view.order ? label + " ✓" : label,
+                    { type: "buttons", buttons: [{ label: label("backToModules"), onPress: () => go(catalog) }] },
+                    { type: "buttons", buttons: orders.map(({ key, label: order }) => ({
+                        label: label(order) + (key === view.order ? " ✓" : ""),
                         onPress: () => go({ ...catalog, order: key })
                     })) }
                 ]
@@ -111,7 +115,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         if (view && view.order !== "original") {
             shown.sort((a, b) => {
                 if (view.order === "enabled" && (a.enabled === true) !== (b.enabled === true)) return a.enabled === true ? -1 : 1;
-                const byName = a.module.title.localeCompare(b.module.title, "fr");
+                const byName = a.module.title.localeCompare(b.module.title, language);
                 return view.order === "reverse" ? -byName : byName;
             });
         }
@@ -119,7 +123,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const sections = shown.flatMap(({ module, enabled }) => {
             const { title, description } = module;
             const sections = [];
-            const state = view && typeof enabled === "boolean" ? enabled ? "Activé" : "Désactivé" : "";
+            const state = view && typeof enabled === "boolean" ? label(enabled ? "enabled" : "disabled") : "";
             const detail = [description, state].filter(Boolean).join("\n");
             if (detail) sections.push({ type: "text", title, text: detail });
             const buttons = [];
@@ -133,7 +137,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             });
             const toggle = fromSettings && typeof enabled === "boolean" ? management?.toggleFor?.(module) : undefined;
             if (typeof toggle === "function") sections.push({ type: "buttons", buttons: [{
-                label: (enabled ? "Désactiver " : "Activer ") + title,
+                label: label(enabled ? "disable" : "enable") + " " + title,
                 onPress() {
                     if (!current() || readModuleState?.(module) !== enabled) return;
                     try { if (toggle(!enabled) === true) go(view); } catch { }
@@ -145,23 +149,23 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
 
         const navigation = view ? [
             { type: "buttons", buttons: [
-                ...(!fromSettings ? [{ label: "Retour au Backpack", onPress: () => go() }] : []),
-                { label: "Trier", onPress: () => go({ ...view, pickingOrder: true }) }
+                ...(!fromSettings ? [{ label: label("backToBackpack"), onPress: () => go() }] : []),
+                { label: label("sort"), onPress: () => go({ ...view, pickingOrder: true }) }
             ] },
-            { type: "buttons", title: "État", buttons: filters.map(({ key, label }) => ({
-                label: key === view.filter ? label + " ✓" : label,
+            { type: "buttons", title: label("status"), buttons: filters.map(({ key, label: filter }) => ({
+                label: label(filter) + (key === view.filter ? " ✓" : ""),
                 onPress: () => go({ ...view, filter: key })
             })) }
         ] : readModuleState ? [{
             type: "buttons",
-            buttons: [{ label: "Modules de Midnightcord", onPress: () => go({ filter: "all", order: "name" }) }]
+            buttons: [{ label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" }) }]
         }] : [];
         mount({
-            title: view ? "Modules de Midnightcord" : "Midnightcord Backpack",
+            title: view ? label("catalogue") : "Midnightcord Backpack",
             sections: [
-                ...(packedButtons.length ? [{ type: "buttons", title: "Boutons rangés", buttons: packedButtons }] : []),
+                ...(packedButtons.length ? [{ type: "buttons", title: label("packed"), buttons: packedButtons }] : []),
                 ...navigation, ...(sections.length || packedButtons.length ? sections : [{
-                    type: "text", text: view ? "Aucun module pour ce filtre." : "Aucun outil Midnightcord disponible."
+                    type: "text", text: label(view ? "emptyFilter" : "emptyBackpack")
                 }])
             ]
         });

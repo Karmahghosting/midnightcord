@@ -16,6 +16,7 @@ import { createSunbirdGifTeamsClient } from "../../integrations/sunbird/gif-team
 import preferencesModule from "../../integrations/sunbird/preferences.ts";
 import cloudCrypto from "../../src/api/SettingsSync/cloudCrypto.ts";
 import migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+import { readSunbirdClassicTranslations } from "./sunbirdLocale.mjs";
 
 const { readSunbirdPreferences } = preferencesModule;
 const { MAX_JSON_BYTES } = migrationEngine;
@@ -314,6 +315,9 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
+    const classicTranslations = JSON.stringify(readSunbirdClassicTranslations(await readFile(
+        resolve(root, "src/midnightcordplugins/autoTranslateMidnightcord/index.ts"), "utf8"
+    )));
     const { ChannelBadges, FindReply, GameActivityToggle, MemberCount, MessageFetchTimer, MessageNotifier, PermissionsViewer, PreviewMessage,
         UnsuppressEmbeds, ...basePreferences } = preferences;
     const installedVersion = JSON.stringify(version);
@@ -321,6 +325,7 @@ if (restoreJson) {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
         MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
         MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+        MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS: classicTranslations,
         MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
     };
     const builds = [
@@ -490,6 +495,7 @@ if (restoreJson) {
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null),
             MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: JSON.stringify(nativeMedia),
             MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER: JSON.stringify(nativeImageViewer),
+            MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS: classicTranslations,
             MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }
     };
