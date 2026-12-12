@@ -43,6 +43,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
     let unsubscribePackedCount;
     const composerOnClose = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function";
     const catalogueSearch = composerOnClose && host.ui.supportsRevocablePageInput === true;
+    const compactHome = composerOnClose && management?.packedShortcuts === true;
 
     function updateComposer() {
         try {
@@ -103,7 +104,31 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             }
         };
         if (!fromSettings) for (const module of modules) module.observeAccount?.(context, () => go(view));
-        if (view?.pickingOrder) {
+        const forward = ({ packed, backpackHome, ...button }) => ({
+            ...button, onPress(...args) { if (current()) return button.onPress(...args); }
+        });
+        if (compactHome && !fromSettings && !view) {
+            const buttons = modules.flatMap(module => module.buttons ?? []);
+            const packed = buttons.filter(button => button.packed).map(forward);
+            const shortcuts = buttons.filter(button => button.backpackHome).map(forward);
+            mount({
+                title: "Midnightcord Backpack",
+                sections: [
+                    ...(packed.length ? [{ type: "buttons", title: label("packed"), buttons: packed }] : []),
+                    { type: "buttons", buttons: [
+                        ...shortcuts,
+                        { label: label("backpackTools"), onPress: () => go({ tools: true }) },
+                        ...(readModuleState ? [{
+                            label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" })
+                        }] : [])
+                    ] }
+                ]
+            });
+            return;
+        }
+        const toolsOnly = view?.tools === true;
+        const catalogue = view && !toolsOnly;
+        if (catalogue && view.pickingOrder) {
             const { pickingOrder, ...catalog } = view;
             mount({
                 title: label("sortModules"),
@@ -117,38 +142,40 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             });
             return;
         }
-        const query = catalogueSearch && view ? view.query ?? "" : "";
+        const query = catalogueSearch && catalogue ? view.query ?? "" : "";
         const search = query ? searchKey(query).split(/\s+/u) : [];
-        const entries = modules.map(module => ({ module, enabled: view ? readModuleState?.(module) : undefined }));
-        const matches = view ? entries.filter(({ module, enabled }) => {
+        const entries = modules.map(module => ({ module, enabled: catalogue ? readModuleState?.(module) : undefined }));
+        const matches = catalogue ? entries.filter(({ module, enabled }) => {
             if (view.filter !== "all" && enabled !== (view.filter === "enabled")) return false;
             if (!search.length) return true;
             const text = searchKey([module.title, module.description, management?.classicNameFor?.(module)].filter(Boolean).join(" "));
             return search.every(word => text.includes(word));
         }) : entries;
-        if (view && view.order !== "original") {
+        if (catalogue && view.order !== "original") {
             matches.sort((a, b) => {
                 if (view.order === "enabled" && (a.enabled === true) !== (b.enabled === true)) return a.enabled === true ? -1 : 1;
                 const byName = a.module.title.localeCompare(b.module.title, language);
                 return view.order === "reverse" ? -byName : byName;
             });
         }
-        const lastPage = catalogueSearch && view ? Math.max(0, Math.ceil(matches.length / cataloguePageSize) - 1) : 0;
+        const lastPage = catalogueSearch && catalogue ? Math.max(0, Math.ceil(matches.length / cataloguePageSize) - 1) : 0;
         const currentPage = Math.min(view?.page ?? 0, lastPage);
-        const shown = catalogueSearch && view
+        const shown = catalogueSearch && catalogue
             ? matches.slice(currentPage * cataloguePageSize, (currentPage + 1) * cataloguePageSize) : matches;
         const packedButtons = [];
         const sections = shown.flatMap(({ module, enabled }) => {
             const { title, description } = module;
             const sections = [];
-            const state = view && typeof enabled === "boolean" ? label(enabled ? "enabled" : "disabled") : "";
+            const state = catalogue && typeof enabled === "boolean" ? label(enabled ? "enabled" : "disabled") : "";
             const detail = [description, state].filter(Boolean).join("\n");
-            if (detail) sections.push({ type: "text", title, text: detail });
             const buttons = [];
-            for (const { packed, ...button } of (fromSettings ? [] : module.buttons ?? [])) {
-                const target = packed && !view ? packedButtons : buttons;
-                target.push({ ...button, onPress(...args) { if (current()) return button.onPress(...args); } });
+            for (const button of (fromSettings || compactHome && catalogue ? [] : module.buttons ?? [])) {
+                if (toolsOnly && (button.packed || button.backpackHome)) continue;
+                const target = button.packed && !view ? packedButtons : buttons;
+                target.push(forward(button));
             }
+            if (toolsOnly && !buttons.length) return sections;
+            if (detail) sections.push({ type: "text", title, text: detail });
             if (buttons.length) sections.push({
                 type: "buttons", title: detail ? undefined : title,
                 buttons
@@ -165,7 +192,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             return sections;
         });
 
-        const navigation = view ? [
+        const navigation = catalogue ? [
             { type: "buttons", buttons: [
                 ...(!fromSettings ? [{ label: label("backToBackpack"), onPress: () => go() }] : []),
                 { label: label("sort"), onPress: () => go({ ...view, pickingOrder: true }) }
@@ -184,7 +211,9 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             ...(query ? [{ type: "buttons", buttons: [{
                 label: label("clearSearch"), onPress: () => go({ ...view, query: "", page: 0 })
             }] }] : [])
-        ] : readModuleState ? [{
+        ] : toolsOnly ? [{
+            type: "buttons", buttons: [{ label: label("backToBackpack"), onPress: () => go() }]
+        }] : readModuleState ? [{
             type: "buttons",
             buttons: [{ label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" }) }]
         }] : [];
@@ -196,18 +225,18 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             ] }
         ] : [];
         mount({
-            title: view ? label("catalogue") : "Midnightcord Backpack",
+            title: catalogue ? label("catalogue") : toolsOnly ? label("backpackTools") : "Midnightcord Backpack",
             sections: [
                 ...(packedButtons.length ? [{ type: "buttons", title: label("packed"), buttons: packedButtons }] : []),
                 ...navigation, ...(sections.length || packedButtons.length ? sections : [{
-                    type: "text", text: label(view ? (query ? "emptySearch" : "emptyFilter") : "emptyBackpack")
+                    type: "text", text: label(catalogue ? (query ? "emptySearch" : "emptyFilter") : "emptyBackpack")
                 }]), ...pages
             ]
         });
     }
 
     const stopWatching = stealth?.onVisibilityChange(hidden => { if (hidden && !settingsPage) closePage(); });
-    host.onAccountSwitch?.(closePage);
+    host.onAccountSwitch?.(() => closePage());
     function stop() {
         if (!active) return;
         active = false;

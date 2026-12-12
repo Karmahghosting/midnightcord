@@ -533,6 +533,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         classicNameFor(module) { return classicPluginNames.get(moduleStates.get(module)?.setting); },
         locale,
         toggleFor: moduleToggle,
+        packedShortcuts: compactMode?.packedShortcuts,
         subscribePackedCount: compactMode?.subscribePackedCount
     });
 }

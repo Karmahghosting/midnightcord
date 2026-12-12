@@ -125,13 +125,63 @@ test("the native composer chevron follows Backpack and its tooltip displays the 
     panels.at(-1).options.onClose();
     assert.equal(composer.icon, closedIcon);
     composer.onPress();
-    onAccountSwitch(undefined);
+    onAccountSwitch(null);
     updateCount(0);
     assert.equal(panels.at(-1).revoked, true);
     assert.equal(composer.icon, closedIcon);
     assert.equal(composer.label, "Backpack");
     dispose();
     assert.equal(subscriptions, 0);
+});
+
+test("packing-capable composeurs open a compact shelf and preserve native tools and catalogue pages", () => {
+    const { host, calls } = createHost();
+    const seen = [];
+    let openSettings;
+    host.ui.supportsRevocablePageOnClose = true;
+    host.ui.openRevocablePage = options => {
+        calls.pages.push(options);
+        return { revoke() { options.onClose(); } };
+    };
+    const shortcuts = { title: "Shortcuts", buttons: [
+        { packed: true, label: "Signature", icon: "res://ic_mana_plus", onPress: () => { seen.push("signature"); } },
+        { backpackHome: true, label: "Ranger les boutons", onPress: () => { seen.push("rangement"); } }
+    ] };
+    const tool = { title: "QuickCSS", description: "Éditeur local", buttons: [
+        { label: "Modifier le QuickCSS", onPress: () => { seen.push("quickcss"); } }
+    ] };
+    const internal = { title: "Journal", description: "Module sans outil de composeur" };
+    registerBackpack(host, [shortcuts, tool, internal], undefined, () => true, {
+        packedShortcuts: true,
+        connect(open) { openSettings = open; }
+    });
+
+    const current = () => calls.pages.at(-1);
+    calls.composer[0].onPress();
+    const home = current();
+    assert.deepEqual(home.sections.map(section => section.type), ["buttons", "buttons"]);
+    assert.deepEqual(home.sections[0].buttons.map(({ label, icon }) => [label, icon]), [["Signature", "res://ic_mana_plus"]]);
+    assert.deepEqual(home.sections[1].buttons.map(({ label }) => label), [
+        "Ranger les boutons", "Tous les outils", "Modules de Midnightcord"
+    ]);
+    press(home, "Signature");
+    press(home, "Ranger les boutons");
+    press(home, "Tous les outils");
+    assert.equal(current().title, "Tous les outils");
+    assert.deepEqual(moduleNames(current()), ["QuickCSS"]);
+    assert.deepEqual(current().sections.flatMap(section => section.buttons ?? []).map(({ label }) => label),
+        ["Retour au Backpack", "Modifier le QuickCSS"]);
+    press(home, "Signature");
+    press(current(), "Modifier le QuickCSS");
+    press(current(), "Retour au Backpack");
+    press(current(), "Modules de Midnightcord");
+    assert.deepEqual(moduleNames(current()), ["Journal", "QuickCSS", "Shortcuts"]);
+    assert.equal(current().sections.flatMap(section => section.buttons ?? []).some(({ label }) => label.startsWith("Modifier")), false);
+    assert.deepEqual(seen, ["signature", "rangement", "quickcss"]);
+
+    openSettings();
+    assert.deepEqual(moduleNames(current()), ["Journal", "QuickCSS", "Shortcuts"]);
+    assert.equal(current().sections.flatMap(section => section.buttons ?? []).some(({ label }) => label === "Retour au Backpack"), false);
 });
 
 test("the native catalog sorts modules, refreshes live filters, and invalidates actions on an account change", () => {

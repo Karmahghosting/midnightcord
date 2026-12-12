@@ -34,7 +34,7 @@ interface ButtonRemover {
 
 type AddButton = (options: ButtonOptions) => ButtonRemover;
 type Layout = "expanded" | "compact";
-type PageButton = { label: string; icon?: string; packed?: true; onPress(): void; };
+type PageButton = { label: string; icon?: string; packed?: true; backpackHome?: true; onPress(): void; };
 type Section = { type: "buttons"; buttons: PageButton[]; } | { type: "text"; text: string; };
 type Page = { revoke(): void; };
 type Place = { currentUserId?: unknown; channelId?: unknown; };
@@ -362,6 +362,7 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
         ui,
         refresh,
         invalidateContext,
+        packedShortcuts: canPack,
         subscribePackedCount(listener: (count: number) => void) {
             if (!active) return () => { };
             packListeners.add(listener);
@@ -391,6 +392,7 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
                 }];
                 if (canPack) buttons.push({
                     label: manageTitle,
+                    backpackHome: true,
                     onPress() {
                         if (!pageContext || !activeContext(pageContext, generation)) return;
                         openManagement(() => {
@@ -420,6 +422,7 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
                 if (layout === "compact" && pageContext && [...entries].some(entry => !entry.mounted && !isPacked(entry))) {
                     buttons.push({
                         label: "Ouvrir les actions regroupées",
+                        backpackHome: true,
                         onPress: () => { void openActions(pageContext, generation).catch(() => undefined); }
                     });
                 }

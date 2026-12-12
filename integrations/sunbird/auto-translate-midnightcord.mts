@@ -36,6 +36,7 @@ export const classicLocaleKeys = Object.values(classicLabels).map(({ key }) => k
 const nativeLabels = {
     language: { fr: "Langue de Midnightcord", en: "Midnightcord language", ar: "لغة Midnightcord", es: "Idioma de Midnightcord", ru: "Язык Midnightcord", zh: "Midnightcord 语言" },
     catalogue: { fr: "Modules de Midnightcord", en: "Midnightcord plugins", ar: "إضافات Midnightcord", es: "Complementos de Midnightcord", ru: "Плагины Midnightcord", zh: "Midnightcord 插件" },
+    backpackTools: { fr: "Tous les outils", en: "All tools", ar: "جميع الأدوات", es: "Todas las herramientas", ru: "Все инструменты", zh: "全部工具" },
     sortModules: { fr: "Trier les modules", en: "Sort plugins", ar: "ترتيب الإضافات", es: "Ordenar complementos", ru: "Сортировать плагины", zh: "排序插件" },
     backToModules: { fr: "Retour aux modules", en: "Back to plugins", ar: "العودة إلى الإضافات", es: "Volver a los complementos", ru: "Назад к плагинам", zh: "返回插件列表" },
     backToBackpack: { fr: "Retour au Backpack", en: "Back to Backpack", ar: "العودة إلى Backpack", es: "Volver a Backpack", ru: "Назад в Backpack", zh: "返回 Backpack" },

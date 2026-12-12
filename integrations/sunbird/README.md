@@ -1,6 +1,6 @@
 # Midnightcord pour Sunbird
 
-Ce build compile un plugin pour l’API native de Sunbird. Dans les paramètres Discord, ouvre **Sunbird → Midnightcord** pour utiliser les interrupteurs de chaque module et le catalogue **Plugins Midnightcord**. Le catalogue peut modifier les interrupteurs quand Sunbird autorise cette écriture. Avec la saisie native, la recherche par nom ou description se combine avec le tri et les filtres d’état. Backpack ouvre les outils depuis le composeur et affiche le même catalogue en lecture. Les composants distribués séparément s’activent dans la liste des plugins de Sunbird.
+Ce build compile un plugin pour l’API native de Sunbird. Dans les paramètres Discord, ouvre **Sunbird → Midnightcord** pour utiliser les interrupteurs de chaque module et le catalogue **Plugins Midnightcord**. Le catalogue peut modifier les interrupteurs quand Sunbird autorise cette écriture. Avec la saisie native, la recherche par nom ou description se combine avec le tri et les filtres d’état. Sur les versions de Sunbird qui gèrent le rangement, Backpack ouvre depuis le composeur une page compacte avec les raccourcis rangés et le bouton de rangement. **Tous les outils** ouvre les autres actions, et **Modules de Midnightcord** affiche le catalogue en lecture. Les composants distribués séparément s’activent dans la liste des plugins de Sunbird.
 
 ## Modules en test
 
