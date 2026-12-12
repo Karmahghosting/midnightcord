@@ -91,9 +91,10 @@ function fixture(initialLayout = "expanded", { storage, refuseWrites = false } =
         onAccountSwitch(handler) { accountCallbacks.push(handler); },
         onUnload(handler) { unloadCallbacks.push(handler); }
     };
-    const currentPageButtons = () => page.options?.sections.find(section => section.type === "buttons")?.buttons;
+    const currentPageButtons = () => page.options?.sections.flatMap(section => section.buttons ?? []);
     return {
         host, buttons, choices, managedPages, notices, currentPageButtons,
+        sections: () => page.options?.sections,
         settings: () => schema,
         showBackpack(context = current) {
             page.handle?.revoke();
@@ -250,13 +251,13 @@ test("native settings range selected composer buttons and Backpack runs their re
     signature.update({ label: "Signature active" });
     const backpack = env.showBackpack(minimalContext);
     assert.deepEqual(backpack.map(button => button.label), [
-        "Regrouper les boutons", "Ranger les boutons du composeur", "Signature active"
+        "Signature active", "Regrouper les boutons", "Ranger les boutons du composeur"
     ]);
-    await backpack[2].onPress();
+    await backpack[0].onPress();
     assert.deepEqual(pressed, [current]);
     assert.equal(env.choices.length, 0);
 
-    backpack[1].onPress();
+    backpack[2].onPress();
     manageButton(env, "Remettre dans le composeur : Signature").onPress();
     env.managedPages.at(-1).options.onClose();
     assert.deepEqual(env.currentPageButtons().map(button => button.label), [
@@ -287,20 +288,20 @@ test("packing survives a reload, stays local per account and rejects obsolete pa
     env.switchAccount(second);
     assert.ok(env.managedPages[0].revoked);
     stale.onPress();
-    await old.at(-1).onPress();
+    await old[0].onPress();
     assert.deepEqual(launched, []);
     assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack", "Signature"]);
 
     const currentButtons = env.showBackpack(minimalContext);
-    assert.equal(currentButtons.at(-1).label, "Inverser");
+    assert.equal(currentButtons[0].label, "Inverser");
     env.setPlace({ ...second, channelId: "456789012345678901" });
-    await currentButtons.at(-1).onPress();
+    await currentButtons[0].onPress();
     assert.deepEqual(launched, []);
     assert.deepEqual(env.showBackpack(current).map(button => button.label), [
         "Regrouper les boutons", "Ranger les boutons du composeur"
     ]);
     env.setPlace(second);
-    await env.showBackpack(minimalContext).at(-1).onPress();
+    await env.showBackpack(minimalContext)[0].onPress();
     assert.deepEqual(launched, [second.currentUserId]);
     reverse();
     assert.deepEqual(counts, [1, 0]);
@@ -326,9 +327,9 @@ test("the legacy compact group still controls header and account buttons without
     assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack"]);
     const actions = env.showBackpack(minimalContext);
     assert.deepEqual(actions.map(action => action.label), [
-        "Afficher les boutons séparément", "Ranger les boutons du composeur", "Signature", "Ouvrir les actions regroupées"
+        "Signature", "Afficher les boutons séparément", "Ranger les boutons du composeur", "Ouvrir les actions regroupées"
     ]);
-    actions[2].onPress();
+    actions[0].onPress();
     actions[3].onPress();
     assert.deepEqual(env.choices[0].options.options, ["Inverser", "En-tête", "Compte"]);
     env.choices[0].resolve(2);
@@ -336,6 +337,33 @@ test("the legacy compact group still controls header and account buttons without
     assert.deepEqual(launched, ["signature", "account"]);
     env.setLayout("expanded");
     assert.deepEqual([...env.buttons].map(button => button.label), ["Backpack", "Inverser", "En-tête", "Compte"]);
+});
+
+test("the native Backpack starts with the packed buttons in packing order, with native icons and no duplicate actions", async () => {
+    const storage = new Map([[storageKey(current.currentUserId), ["TalkInReverse", "Signature"]]]);
+    const env = fixture("expanded", { storage });
+    const compact = registerCompactMode(env.host);
+    const launched = [];
+    installPacked(compact, "Signature", "Signature", place => launched.push(["signature", place.channelId]));
+    compact.ui.addComposerButton({
+        backpackId: "TalkInReverse", label: "Inverser", icon: "res://ic_mana_arrow_left",
+        onPress: place => launched.push(["reverse", place.channelId])
+    });
+    registerBackpack(env.host, [compact.module, { title: "Autres options", buttons: [{ label: "Autre", onPress() { } }] }]);
+    compact.refresh();
+    const all = env.showBackpack(minimalContext);
+    const packed = env.sections()[0];
+    assert.equal(packed.title, "Boutons rangés");
+    assert.deepEqual(packed.buttons.map(({ label, icon }) => [label, icon]), [
+        ["Inverser", "res://ic_mana_arrow_left"], ["Signature", undefined]
+    ]);
+    assert.deepEqual(all.map(({ label }) => label), [
+        "Inverser", "Signature", "Regrouper les boutons", "Ranger les boutons du composeur", "Autre"
+    ]);
+    assert.ok(packed.buttons.every(button => !Object.hasOwn(button, "packed")));
+    await packed.buttons[0].onPress();
+    await packed.buttons[1].onPress();
+    assert.deepEqual(launched, [["reverse", current.channelId], ["signature", current.channelId]]);
 });
 
 test("malformed or failed local storage does not hide a button", () => {

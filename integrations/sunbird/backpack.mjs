@@ -115,19 +115,21 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
                 return view.order === "reverse" ? -byName : byName;
             });
         }
+        const packedButtons = [];
         const sections = shown.flatMap(({ module, enabled }) => {
             const { title, description } = module;
             const sections = [];
             const state = view && typeof enabled === "boolean" ? enabled ? "Activé" : "Désactivé" : "";
             const detail = [description, state].filter(Boolean).join("\n");
             if (detail) sections.push({ type: "text", title, text: detail });
-            const buttons = fromSettings ? [] : module.buttons;
-            if (buttons?.length) sections.push({
+            const buttons = [];
+            for (const { packed, ...button } of (fromSettings ? [] : module.buttons ?? [])) {
+                const target = packed && !view ? packedButtons : buttons;
+                target.push({ ...button, onPress(...args) { if (current()) return button.onPress(...args); } });
+            }
+            if (buttons.length) sections.push({
                 type: "buttons", title: detail ? undefined : title,
-                buttons: buttons.map(button => ({
-                    ...button,
-                    onPress(...args) { if (current()) return button.onPress(...args); }
-                }))
+                buttons
             });
             const toggle = fromSettings && typeof enabled === "boolean" ? management?.toggleFor?.(module) : undefined;
             if (typeof toggle === "function") sections.push({ type: "buttons", buttons: [{
@@ -156,9 +158,12 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         }] : [];
         mount({
             title: view ? "Modules de Midnightcord" : "Midnightcord Backpack",
-            sections: [...navigation, ...(sections.length ? sections : [{
-                type: "text", text: view ? "Aucun module pour ce filtre." : "Aucun outil Midnightcord disponible."
-            }])]
+            sections: [
+                ...(packedButtons.length ? [{ type: "buttons", title: "Boutons rangés", buttons: packedButtons }] : []),
+                ...navigation, ...(sections.length || packedButtons.length ? sections : [{
+                    type: "text", text: view ? "Aucun module pour ce filtre." : "Aucun outil Midnightcord disponible."
+                }])
+            ]
         });
     }
 

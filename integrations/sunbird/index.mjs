@@ -104,6 +104,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let openModuleSettings;
     let openCloudSettings;
     let importExport;
+    let saveExport;
     let migrateVencord;
     let openGifTeams;
     let commandPalette;
@@ -125,6 +126,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             midnightcordImportExport: {
                 type: "button", title: "Importer un export",
                 onPress() { void importExport?.(); }
+            }
+        }),
+        ...(canRegisterCloud && typeof host.ui.offerFileDownload === "function" && typeof host.ui.currentPlace === "function" && {
+            midnightcordSaveExport: {
+                type: "button", title: "Enregistrer une sauvegarde JSON",
+                onPress() { void saveExport?.(); }
             }
         }),
         ...(canRegisterCloud && typeof host.ui.chooseLocalFiles === "function" && typeof host.ui.offerFileDownload === "function"
@@ -325,7 +332,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(betterGifAltText, "betterGifAltTextEnabled");
     const avatarViewer = registerAvatarViewer(pluginHost, preferences.ViewIcons);
     addModule(avatarViewer, "viewIconsNativeViewerEnabled");
-    const moreCommands = registerMoreCommands(pluginHost, preferences.MoreCommands);
+    const moreCommands = registerMoreCommands({
+        ...pluginHost, ...(enableNativeGifSharing && { discord: host.discord, stores: host.stores })
+    }, preferences.MoreCommands);
     addModule(moreCommands, "moreCommandsEnabled");
     const calculator = registerCommandPaletteCalculator(pluginHost, preferences.CommandPalette, () => commandPalette?.refresh());
     if (calculator) {
@@ -483,6 +492,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         openCloudSettings = cloud.openCloudSettings;
         importExport = cloud.importExport;
+        saveExport = cloud.saveExport;
         migrateVencord = cloud.migrateVencord;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);

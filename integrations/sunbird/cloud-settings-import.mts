@@ -1,5 +1,5 @@
 /*
- * Restore Midnightcord Cloud preferences through Sunbird's local file picker.
+ * Save and restore supported Midnightcord settings through Sunbird's local file dialogs.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -51,7 +51,7 @@ interface CommandContext {
     options?: Record<string, unknown>;
     reply(text: string): string;
 }
-type SaveRecovery = (file: { filename: string; data: Uint8Array; }) => Promise<
+type SaveLocalFile = (file: { filename: string; data: Uint8Array; }) => Promise<
     "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed"
 >;
 interface Host {
@@ -84,7 +84,7 @@ interface Host {
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         chooseLocalFile?: Parameters<typeof registerSunbirdCloudDirect>[0]["ui"]["chooseLocalFile"];
         chooseLocalFiles?(options: { maxBytes: number; maxFiles: number; }): Promise<VencordSettingsFile[] | null>;
-        offerFileDownload?: SaveRecovery;
+        offerFileDownload?: SaveLocalFile;
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
 }
@@ -138,6 +138,7 @@ export function registerCloudSettingsImport(
     let unloaded = false;
     let activeAccount: string | undefined;
     let pending: object | undefined;
+    let pendingExport: { revoked: boolean; } | undefined;
 
     function isActiveAccount(userId: string | null) {
         return !unloaded && Boolean(userId && /^\d{17,20}$/.test(userId) && (activeAccount === undefined || activeAccount === userId));
@@ -595,6 +596,7 @@ export function registerCloudSettingsImport(
         direct?.stop();
         activeAccount = userId;
         pending = undefined;
+        if (pendingExport) pendingExport.revoked = true;
         void direct?.resume(userId);
     });
     host.onUnload(() => {
@@ -603,6 +605,7 @@ export function registerCloudSettingsImport(
         firstRun?.stop();
         unloaded = true;
         pending = undefined;
+        if (pendingExport) pendingExport.revoked = true;
     });
     void direct?.resumeOnStartup();
     void firstRun?.start();
@@ -611,6 +614,7 @@ export function registerCloudSettingsImport(
         if (unloaded) return;
         if (!isActiveAccount(accountId)) { reply(unavailableAccount); return; }
         if (pending) { reply("Une restauration est déjà en cours."); return; }
+        if (pendingExport) { reply("Un enregistrement local est déjà en cours."); return; }
         if (sync?.isActive() || direct?.isActive()) { reply("Arrête la synchronisation Cloud avant de restaurer un fichier."); return; }
         const ticket = pending = {};
         return {
@@ -639,7 +643,7 @@ export function registerCloudSettingsImport(
     }
 
     async function restoreSettings(exportData: unknown, accountId: string | null, active: () => boolean,
-        reply: (message: string) => void, saveRecovery?: SaveRecovery) {
+        reply: (message: string) => void, saveRecovery?: SaveLocalFile) {
         if (!active()) return;
         let preferences: Preferences;
         try { preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
@@ -769,10 +773,58 @@ export function registerCloudSettingsImport(
     };
 
     const selectVencordFiles = typeof host.ui.currentPlace === "function" && host.ui.chooseLocalFiles?.bind(host.ui);
-    const saveRecovery = host.ui.offerFileDownload?.bind(host.ui);
+    const saveLocalFile = typeof host.ui.currentPlace === "function" && host.ui.offerFileDownload?.bind(host.ui);
+    const saveExport = saveLocalFile ? async function () {
+        if (unloaded) return;
+        const reply = (message: string) => {
+            try { host.ui.toast?.(message); } catch { }
+        };
+        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        if (!isActiveAccount(accountId)) return reply("Compte Discord indisponible. Réessaie depuis le compte actif.");
+        if (pendingExport || pending) return reply("Une sauvegarde ou une restauration locale est déjà en cours.");
+
+        const ticket = pendingExport = { revoked: false };
+        const active = () => !ticket.revoked && isActiveAccount(accountId)
+            && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
+        let bytes: Uint8Array | undefined;
+        try {
+            const backup: { settings: ReturnType<typeof exportLocalSettings>; quickCss?: string; } = {
+                settings: exportLocalSettings(accountId)
+            };
+            if (!active()) return;
+
+            const themes = host.themes;
+            if (themes?.supported?.() && typeof themes.quickCss === "function") {
+                try {
+                    const quickCss = themes.quickCss();
+                    if (typeof quickCss !== "string") throw new Error();
+                    backup.quickCss = readVencordExportQuickCss({ settings: backup.settings, quickCss });
+                } catch {
+                    if (active()) reply("Impossible d’enregistrer le QuickCSS local dans la sauvegarde.");
+                    return;
+                }
+            }
+
+            bytes = encodeSunbirdText(JSON.stringify(backup, null, 2), maxVencordExportBytes);
+            if (!active()) return;
+            if (!bytes) return reply("La sauvegarde JSON dépasse 8 Mio.");
+
+            const timestamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
+            const outcome = await saveLocalFile({ filename: "midnightcord-reglages-" + timestamp + ".json", data: bytes });
+            if (!active() || outcome === "cancelled") return;
+            if (outcome === "saved") return reply("Sauvegarde JSON enregistrée.");
+            if (outcome === "exists") return reply("Ce fichier existe déjà. Choisis un autre nom.");
+            reply("Impossible d’enregistrer la sauvegarde JSON.");
+        } catch {
+            if (active()) reply("Impossible d’enregistrer la sauvegarde JSON.");
+        } finally {
+            bytes?.fill(0);
+            pendingExport = undefined;
+        }
+    } : undefined;
     const installTheme = typeof host.themes?.installLocalCssForForeground === "function"
         ? host.themes.installLocalCssForForeground.bind(host.themes) : undefined;
-    const migrateVencord = selectVencordFiles && saveRecovery ? async function () {
+    const migrateVencord = selectVencordFiles && saveLocalFile ? async function () {
         const reply = (message: string) => {
             try { host.ui.toast?.(message); } catch { }
         };
@@ -801,7 +853,7 @@ export function registerCloudSettingsImport(
             } finally {
                 for (const file of files) if (file?.data instanceof Uint8Array) file.data.fill(0);
             }
-            await restoreSettings(source, accountId, restore.active, reply, saveRecovery);
+            await restoreSettings(source, accountId, restore.active, reply, saveLocalFile);
         } catch {
             if (restore.active()) reply("Impossible de terminer la migration Vencord.");
         } finally { restore.finish(); }
@@ -836,6 +888,7 @@ export function registerCloudSettingsImport(
         description: importExport ? "Sélectionne Importer un export dans les paramètres Midnightcord pour restaurer un export JSON."
             : "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
         importExport,
+        saveExport,
         migrateVencord,
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         openCloudSettings: direct?.openNativeSettings,
@@ -849,7 +902,8 @@ export function registerCloudSettingsImport(
                     host.ui.copy(JSON.stringify(exportLocalSettings(accountId), null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
-            }, ...(migrateVencord ? [{ label: "Migrer depuis Vencord", onPress: migrateVencord }] : []),
+            }, ...(saveExport ? [{ label: "Enregistrer une sauvegarde JSON", onPress: saveExport }] : []),
+            ...(migrateVencord ? [{ label: "Migrer depuis Vencord", onPress: migrateVencord }] : []),
             ...(sync ? [sync.stopButton] : []), ...(direct ? [
                 { label: "Configurer le Cloud", onPress: direct.openSetup }, ...direct.manualButtons,
                 direct.historyButton, ...direct.manageButtons, direct.stopButton

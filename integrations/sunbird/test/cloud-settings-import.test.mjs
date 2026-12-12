@@ -106,7 +106,9 @@ function fixture({
         setForeground(userId) { foreground = userId; },
         importExport: module.importExport,
         migrateVencord: module.migrateVencord,
-        exportSettings: module.buttons[0].onPress
+        exportSettings: module.buttons.find(button => button.label === "Copier mes réglages").onPress,
+        saveExport: module.saveExport,
+        saveButton: module.buttons.find(button => button.label === "Enregistrer une sauvegarde JSON")
     };
 }
 
@@ -133,6 +135,106 @@ test("the local attachment command requires an account and restores only present
     assert.equal(f.values.unitConverterEnabled, true);
     assert.equal(f.values.secretGuardEnabled, false);
     assert.deepEqual(f.callbacks.map(({ key, value }) => ({ key, value })), [{ key: "unitConverterUnits", value: "metric" }]);
+});
+
+test("local saving uses the native Settings button and produces a reimportable settings and QuickCSS snapshot", async () => {
+    const quickCss = "/* aperçu */ .local { color: red }";
+    let backup;
+    let offeredBytes;
+    const source = fixture({
+        foregroundAccount: account, quickCss,
+        async offerFileDownload({ filename, data }) {
+            assert.match(filename, /^midnightcord-reglages-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.json$/);
+            offeredBytes = data;
+            backup = JSON.parse(new TextDecoder().decode(data));
+            return "saved";
+        }
+    });
+    source.values.cloudCredential = privateFixture;
+    assert.equal(source.saveButton.onPress, source.saveExport);
+    await source.saveButton.onPress();
+    assert.deepEqual(source.toasts, ["Sauvegarde JSON enregistrée."]);
+    assert.ok(offeredBytes.length && offeredBytes.every(byte => byte === 0));
+    assert.deepEqual(source.theme.writes, []);
+    assert.deepEqual(source.callbacks, []);
+
+    source.exportSettings();
+    assert.deepEqual(backup, { settings: source.copied[0], quickCss });
+    assert.ok(!JSON.stringify(backup).includes(privateFixture));
+
+    const target = fixture({ foregroundAccount: account, quickCss: ".other { color: blue }" });
+    target.values.unitConverterUnits = "metric";
+    const restoring = target.run(JSON.stringify(backup));
+    const sheet = target.sheets[0];
+    sheet.resolve(sheet.options.indexOf("Importer les réglages et le QuickCSS"));
+    await restoring;
+    assert.equal(target.values.unitConverterUnits, "imperial");
+    assert.equal(target.theme.css, quickCss);
+});
+
+test("local saving requires the file capability and active account and can save without a QuickCSS provider", async () => {
+    const unavailable = () => assert.fail("This host has no active native save scope");
+    assert.equal(fixture({ offerFileDownload: unavailable }).saveButton, undefined);
+    assert.equal(fixture({ foregroundAccount: account }).saveButton, undefined);
+    const signedOut = fixture({ foregroundAccount: null, offerFileDownload: unavailable });
+    await signedOut.saveExport();
+    assert.match(signedOut.toasts[0], /Compte Discord indisponible/);
+
+    const settingsOnly = fixture({
+        foregroundAccount: account,
+        async offerFileDownload({ data }) {
+            assert.deepEqual(Object.keys(JSON.parse(new TextDecoder().decode(data))), ["settings"]);
+            return "cancelled";
+        }
+    });
+    await settingsOnly.saveExport();
+    assert.deepEqual(settingsOnly.toasts, []);
+
+    const invalidCss = fixture({ foregroundAccount: account, quickCss: "a" + "\x00", offerFileDownload: unavailable });
+    await invalidCss.saveExport();
+    assert.deepEqual(invalidCss.toasts, ["Impossible d’enregistrer le QuickCSS local dans la sauvegarde."]);
+});
+
+test("local saving holds its dialog slot and suppresses a late result after account changes or unload", async () => {
+    for (const revoke of [
+        f => {
+            f.setForeground(otherAccount);
+            f.switchAccount(otherAccount);
+            f.setForeground(account);
+            f.switchAccount(account);
+        },
+        f => f.unload()
+    ]) {
+        let finish;
+        let offeredBytes;
+        let saves = 0;
+        const f = fixture({
+            foregroundAccount: account,
+            offerFileDownload({ data }) {
+                saves++;
+                offeredBytes = data;
+                return new Promise(resolve => { finish = resolve; });
+            }
+        });
+        const saving = f.saveExport();
+        await f.saveExport();
+        assert.equal(saves, 1);
+        assert.match(f.toasts[0], /déjà en cours/);
+        revoke(f);
+        finish("saved");
+        await saving;
+        assert.equal(f.toasts.length, 1);
+        assert.ok(offeredBytes.length && offeredBytes.every(byte => byte === 0));
+    }
+
+    let attempts = 0;
+    const f = fixture({
+        foregroundAccount: account,
+        async offerFileDownload() { return ++attempts === 1 ? "exists" : "saved"; }
+    });
+    await f.saveExport();
+    await f.saveExport();
+    assert.deepEqual(f.toasts, ["Ce fichier existe déjà. Choisis un autre nom.", "Sauvegarde JSON enregistrée."]);
 });
 
 test("the native picker shares the attachment restore and zeroes selected bytes before preview", async () => {

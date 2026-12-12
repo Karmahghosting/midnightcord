@@ -34,7 +34,7 @@ interface ButtonRemover {
 
 type AddButton = (options: ButtonOptions) => ButtonRemover;
 type Layout = "expanded" | "compact";
-type PageButton = { label: string; onPress(): void; };
+type PageButton = { label: string; icon?: string; packed?: true; onPress(): void; };
 type Section = { type: "buttons"; buttons: PageButton[]; } | { type: "text"; text: string; };
 type Page = { revoke(): void; };
 type Place = { currentUserId?: unknown; channelId?: unknown; };
@@ -399,11 +399,13 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
                     }
                 });
                 if (canPack && pageContext) {
-                    for (const entry of entries) {
-                        if (!isPacked(entry)) continue;
-                        const { label } = entry.options;
+                    const registered = [...entries];
+                    for (const id of packed) {
+                        const entry = registered.find(item => item.packing?.id === id);
+                        if (!entry) continue;
+                        const { label, icon } = entry.options;
                         buttons.push({
-                            label,
+                            label, packed: true, ...(typeof icon === "string" && icon.startsWith("res://") && { icon }),
                             async onPress() {
                                 if (activeContext(pageContext, generation) && entries.has(entry) && isPacked(entry) && !entry.mounted) {
                                     try { await entry.options.onPress(pageContext); } catch { }

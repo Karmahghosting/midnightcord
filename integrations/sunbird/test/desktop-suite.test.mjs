@@ -15,7 +15,8 @@ async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
-    guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername, initialSettings = {}
+    guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
+    supportsFileDownloads = true, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -150,7 +151,7 @@ async function startFixture(entry, {
             ...(chooseLocalFile && { chooseLocalFile }),
             ...(chooseLocalFiles && { chooseLocalFiles }),
             ...(nativePageInput && { supportsRevocablePageInput: true }),
-            offerFileDownload: saveLocalFile ?? (() => assert.fail("Unexpected file export")),
+            ...(supportsFileDownloads && { offerFileDownload: saveLocalFile ?? (() => assert.fail("Unexpected file export")) }),
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
             toast() {},
@@ -313,9 +314,10 @@ test("cache-backed modules expose native switches and ServerSearch works from th
 });
 
 test("Cloud is reachable from native settings and discovers the local picker when supported", async () => {
-    const unavailable = await startFixture("desktop-suite-entry.mjs");
+    const unavailable = await startFixture("desktop-suite-entry.mjs", { supportsFileDownloads: false });
     assert.equal(unavailable.descriptor.midnightcordCloud, undefined);
     assert.equal(unavailable.descriptor.midnightcordImportExport, undefined);
+    assert.equal(unavailable.descriptor.midnightcordSaveExport, undefined);
     assert.ok(unavailable.commands.has("midnightcord-restaurer"));
 
     const fetch = () => assert.fail("Opening Cloud settings must not send a request.");
@@ -336,6 +338,28 @@ test("Cloud is reachable from native settings and discovers the local picker whe
     assert.deepEqual(candidate.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
     assert.deepEqual(selections, [64]);
     assert.deepEqual(candidate.clipboard, []);
+});
+
+test("the built desktop bundle saves a restorable local JSON backup from settings without connecting to Cloud", async () => {
+    const saved = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        initialSettings: { previewMessageEnabled: true },
+        async saveLocalFile({ filename, data }) {
+            saved.push({ filename, backup: JSON.parse(new TextDecoder().decode(data)), data });
+            return "saved";
+        }
+    });
+    const button = f.descriptor.midnightcordSaveExport;
+    assert.equal(button.title, "Enregistrer une sauvegarde JSON");
+    assert.equal(f.descriptor.midnightcordCloud, undefined);
+    assert.deepEqual(saved, []);
+    button.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(saved.length, 1);
+    assert.match(saved[0].filename, /^midnightcord-reglages-.+\.json$/);
+    assert.equal(saved[0].backup.settings.plugins.PreviewMessage.enabled, true);
+    assert.ok(saved[0].data.every(byte => byte === 0));
+    assert.deepEqual(f.queryCalls, []);
 });
 
 test("the built desktop bundle opens local GIF-folder import from native settings without a Teams session", async () => {

@@ -911,8 +911,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { if (importedView === copy) close(); }
     }
 
-    async function manageArchive(action: ArchiveAction) {
-        if (!archive || archiveOperation) return;
+    async function manageArchive(action: ArchiveAction, fromMenu?: () => boolean) {
+        if (!archive || archiveOperation || fromMenu?.() === false) return;
         const requireEnabled = action !== "erase";
         const scope = selected(requireEnabled);
         if (!scope) return ui.toast?.("Ouvre un salon textuel de serveur pour gérer son historique enregistré.");
@@ -927,6 +927,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const revision = live?.revision;
         const ticket = archiveOperation = {};
         const stillSelected = () => archiveOperation === ticket && sameLogScope(scope, selected(requireEnabled))
+            && fromMenu?.() !== false
             && (action !== "save" || (retentionRevision === archiveRetentionRevision && retentionValue === settings.messageLoggerArchiveRetention));
         const notify = (text: string) => { if (stillSelected()) ui.toast?.(text); };
         const verified = async () => stillSelected() && await verifyMessageLogScope(cache, scope) && stillSelected();
@@ -1386,6 +1387,43 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         finally { if (authorMenuRequest === ticket) authorMenuRequest = undefined; }
     }
 
+    function channelHistoryScope(context: MenuContext) {
+        const scope = selected();
+        if (scope && context?.target === "channel" && context.currentUserId === scope.accountId
+            && context.id === scope.channelId && context.channelId === scope.channelId) return scope;
+    }
+
+    function channelHistoryAction(saved: boolean) {
+        let offered: { scope: MessageLogScope; live?: Journal; generation: number; } | undefined;
+        return ui.addMenuAction?.({
+            target: "channel",
+            label: saved ? "Historique enregistré de ce salon" : "Historique de ce salon",
+            visible(context) {
+                offered = undefined;
+                const scope = channelHistoryScope(context);
+                if (!scope) return false;
+                const live = saved ? undefined : journal;
+                if (saved ? !archive : !live || !current(live)) return false;
+                offered = { scope, live, generation: view };
+                return true;
+            },
+            onPress(context) {
+                const choice = offered;
+                offered = undefined;
+                if (!choice) return;
+                const { scope, live, generation } = choice;
+                const stillSelected = () => generation === view && sameLogScope(scope, channelHistoryScope(context))
+                    && (!live || current(live));
+                if (!stillSelected()) return;
+                if (live) {
+                    void verifyMessageLoggerCapture(cache, scope, live.excludedChannels).then(allowed => {
+                        if (allowed === "verified" && stillSelected()) display(live);
+                    });
+                } else void manageArchive("open", stillSelected);
+            }
+        });
+    }
+
     function exclusionMenuAction({ target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean) {
         function identify(context: MenuContext) {
             const scope = selected();
@@ -1427,6 +1465,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const menuActions = [
         ...(canStoreExclusions && typeof ui.addMenuAction === "function"
             ? exclusionMenuTargets.flatMap(target => [exclusionMenuAction(target, false), exclusionMenuAction(target, true)]) : []),
+        channelHistoryAction(false),
+        ...(archive ? [channelHistoryAction(true)] : []),
         ui.addMenuAction?.({
             target: "user", label: "Historique de cet auteur dans ce salon",
             visible(context) {

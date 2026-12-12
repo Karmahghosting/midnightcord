@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import type { GifRoulette, RouletteScope } from "./gif-roulette.mts";
 import { maximumCountdownSeconds, type registerLocalCountdown } from "./local-countdown.mts";
 import type { LocalTool } from "./more-commands.mts";
 
@@ -16,6 +17,7 @@ export interface MoreCommandsNativeUi {
     supportsRevocablePageOnClose?: true;
     openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
     copy?(text: string): void;
+    insertComposerForForeground?(options: { accountId: string; channelId: string; text: string; }): Promise<boolean>;
     toast?(message: string): void;
 }
 
@@ -25,16 +27,23 @@ interface Services {
     foreground(): string | undefined;
     tools(): readonly LocalTool[];
     run(tool: LocalTool, options: Record<string, unknown>): string;
+    gifRoulette?: GifRoulette;
     countdown(): ReturnType<typeof registerLocalCountdown>;
 }
 
 const label = "Ouvrir les outils locaux";
+const drawLabel = "Tirer un GIF favori au hasard";
+const gifTitle = "Roulette des GIF";
+const gifDrawFailed = "Impossible de tirer un GIF à partir de tes favoris.";
+const wrongPlace = "Le salon actif a changé. Relance le tirage depuis le salon voulu.";
 const unsafeInput = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
 
 export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Services) {
     if (ui.supportsRevocablePageInput !== true || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
     const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
+    const insert = typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
+    const roulette = ui.supportsRevocablePageOnClose === true && (copy || insert) ? services.gifRoulette : undefined;
     let view: { page?: Page; } | undefined;
     let timer: object | undefined;
     const report = (message: string) => { try { ui.toast?.(message); } catch { } };
@@ -53,8 +62,9 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
     function launch() {
         if (!services.active()) return;
         if (!services.enabled()) return report("Active MoreCommands dans les réglages Midnightcord.");
-        const account = services.foreground();
-        if (!account) return report("Le compte Discord actif n’a pas pu être identifié.");
+        const foreground = services.foreground();
+        if (!foreground) return report("Le compte Discord actif n’a pas pu être identifié.");
+        const account: string = foreground;
         invalidate();
         const inAccount = () => services.enabled() && services.foreground() === account;
 
@@ -82,7 +92,10 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
                     title, sections: build(guard),
                     ...(ui.supportsRevocablePageOnClose === true && { onClose: userDismissed })
                 });
-                if (current()) ticket.page = page;
+                if (current()) {
+                    ticket.page = page;
+                    return ticket;
+                }
                 else page.revoke();
             } catch {
                 if (current()) {
@@ -98,11 +111,90 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
                 const sections: Section[] = services.tools().map(tool => ({
                     type: "buttons", buttons: [{ label: tool.title, onPress: guard(() => toolPage(tool)) }]
                 }));
+                if (roulette?.scope(account)) sections.push({
+                    type: "buttons", buttons: [{ label: drawLabel, onPress: guard(drawGif) }]
+                });
                 if (services.countdown()) sections.push({
                     type: "buttons", buttons: [{ label: "Compte à rebours", onPress: guard(() => countdownPage()) }]
                 });
                 return sections;
             });
+        }
+
+        function drawGif() {
+            const scope = roulette?.scope(account);
+            if (!roulette || !scope) return report(wrongPlace);
+            const ticket = show(gifTitle, guard => [
+                { type: "text", text: "Lecture de tes GIF favoris…" },
+                { type: "buttons", buttons: [{ label: "Retour aux outils", onPress: guard(catalog) }] }
+            ]);
+            if (!ticket) return;
+            const current = () => view === ticket && inAccount();
+            void roulette.draw(scope, current).then(result => {
+                if (!current()) return;
+                if (!roulette.stillInPlace(scope)) { report(wrongPlace); catalog(); return; }
+                if (result?.url) gifResult(scope, result.url);
+                else show(gifTitle, guard => [
+                    { type: "text", text: result?.error ?? gifDrawFailed },
+                    { type: "buttons", buttons: [
+                        { label: "Relancer le tirage", onPress: guard(drawGif) },
+                        { label: "Retour aux outils", onPress: guard(catalog) }
+                    ] }
+                ]);
+            }, () => {
+                if (current()) { report(roulette.stillInPlace(scope) ? gifDrawFailed : wrongPlace); catalog(); }
+            });
+        }
+
+        function gifResult(scope: RouletteScope, url: string) {
+            if (!roulette?.stillInPlace(scope)) return;
+            show(gifTitle, guard => [
+                { type: "text", text: url },
+                { type: "buttons", buttons: [
+                    ...(insert ? [{ label: "Insérer le GIF dans le brouillon", onPress: guard(() => { void insertGif(scope, url); }) }] : []),
+                    ...(copy ? [{ label: "Copier le lien du GIF", onPress: guard(() => {
+                        if (!roulette.stillInPlace(scope)) return report(wrongPlace);
+                        copy(url);
+                        report("Lien du GIF copié.");
+                    }) }] : []),
+                    { label: "Relancer le tirage", onPress: guard(() => {
+                        if (roulette.stillInPlace(scope)) drawGif();
+                        else report(wrongPlace);
+                    }) },
+                    { label: "Retour aux outils", onPress: guard(catalog) }
+                ] }
+            ]);
+        }
+
+        async function insertGif(scope: RouletteScope, url: string) {
+            const previous = view;
+            if (!insert || !roulette || !previous?.page || !roulette.stillInPlace(scope)) return report(wrongPlace);
+            const pending = {};
+            view = pending;
+            const current = () => view === pending && inAccount() && roulette.stillInPlace(scope);
+            try { previous.page.revoke(); }
+            catch {
+                if (current()) { view = previous; report("Impossible de revenir au composeur."); }
+                return;
+            }
+            if (!current()) {
+                if (view === pending) close();
+                return;
+            }
+            let inserted = false;
+            const { accountId, channelId } = scope;
+            try { inserted = await insert({ accountId, channelId, text: url + " " }); } catch { }
+            if (!current()) {
+                if (view === pending) close();
+                return;
+            }
+            if (inserted) {
+                close();
+                report("GIF ajouté au brouillon.");
+            } else {
+                gifResult(scope, url);
+                report("Impossible d’insérer le GIF dans ce brouillon.");
+            }
         }
 
         function toolPage(tool: LocalTool) {

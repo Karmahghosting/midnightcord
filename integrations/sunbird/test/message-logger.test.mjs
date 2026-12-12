@@ -1293,7 +1293,8 @@ test("a failed native exclusion write preserves current capture and oversized li
 
 test("native exclusion registration requires local storage and does not expose a DM context", () => {
     const noStorage = fixture({ enabled: true });
-    assert.equal(noStorage.menuActions.size, 1);
+    assert.ok([...noStorage.menuActions.keys()].every(label => !label.includes("exclusion") && !label.startsWith("Exclure ")));
+    assert.equal(noStorage.menuActions.has("Historique enregistré de ce salon"), false);
     noStorage.unload();
     const records = new Map();
     const f = fixture({ enabled: true }, records);
@@ -1303,6 +1304,8 @@ test("native exclusion registration requires local storage and does not expose a
     f.navigate(channel, null);
     exclude.onPress(room);
     assert.equal(exclude.visible(room), false);
+    assert.equal(f.menuActions.get("Historique de ce salon").visible(room), false);
+    assert.equal(f.menuActions.get("Historique enregistré de ce salon").visible(room), false);
     assert.equal(records.size, 0);
     f.unload();
 });
@@ -2057,6 +2060,96 @@ test("invalid imported and native page sizes fall back to the existing bound", a
     }
     f.run("afficher");
     assert.equal(f.pages.at(-1).sections[0].text, "Page 1 sur 2");
+});
+
+test("the native channel menu opens the exact live or saved history without starting a session", async t => {
+    const { disk, key, snapshot } = prefillArchive([{ kind: "delete", messageId: id, before: "Archive du salon actif" }]);
+    const f = fixture(undefined, disk);
+    t.after(f.unload);
+    const liveMenu = f.menuActions.get("Historique de ce salon");
+    const savedMenu = f.menuActions.get("Historique enregistré de ce salon");
+    const context = { target: "channel", id: channel, channelId: channel, currentUserId: account };
+    const other = "923456789012345678";
+    assert.equal(liveMenu.target, "channel");
+    assert.equal(savedMenu.target, "channel");
+    assert.equal(savedMenu.visible(context), false);
+    f.setEnabled(true);
+    assert.equal(liveMenu.visible(context), false);
+    assert.equal(savedMenu.visible({ ...context, currentUserId: null }), false);
+    assert.equal(savedMenu.visible({ ...context, currentUserId: other }), false);
+    assert.equal(savedMenu.visible({ ...context, channelId: other }), false);
+    assert.equal(savedMenu.visible({ ...context, id: other, channelId: other }), false);
+    assert.equal(savedMenu.visible({ ...context, target: "user" }), false);
+    savedMenu.onPress(context);
+    await f.tick();
+    assert.equal(f.pages.length, 0);
+
+    assert.equal(savedMenu.visible(context), true);
+    savedMenu.onPress(context);
+    await f.tick();
+    assert.equal(f.pages.at(-1).title, "Historique enregistré de ce salon");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Archive du salon actif/);
+    assert.equal(f.prompt, undefined);
+    f.makeRecord("Texte hors session");
+    f.emit("create");
+    await f.tick();
+    assert.deepEqual(f.reads, []);
+    assert.equal(disk.get(key), snapshot);
+
+    await f.start();
+    f.makeRecord("Historique valide de la session");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    const page = f.pages.at(-1);
+    const prompt = f.prompt;
+    const reads = f.reads.length;
+    assert.equal(liveMenu.visible(context), true);
+    liveMenu.onPress(context);
+    await f.tick();
+    assert.equal(page.revoked, true);
+    assert.equal(f.pages.at(-1).title, "Historique des messages");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Historique valide de la session/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Archive du salon actif|Texte hors session/);
+    assert.equal(f.prompt, prompt);
+    assert.equal(f.reads.length, reads);
+    assert.equal(disk.get(key), snapshot);
+});
+
+test("stale live and saved channel actions cannot reopen history after verification", async t => {
+    const context = { target: "channel", id: channel, channelId: channel, currentUserId: account };
+    const other = "923456789012345678";
+    for (const [label, invalidated] of [
+        ["Historique de ce salon", "category"],
+        ["Historique de ce salon", "account"],
+        ["Historique enregistré de ce salon", "channel"],
+        ["Historique enregistré de ce salon", "cache"],
+        ["Historique enregistré de ce salon", "view"]
+    ]) {
+        const { disk, key, snapshot } = prefillArchive([{ kind: "delete", messageId: id, before: "Copie inactive" }]);
+        const f = fixture({ ignoreChannels: other }, disk);
+        t.after(f.unload);
+        await f.start();
+        const action = f.menuActions.get(label);
+        assert.equal(action.visible(context), true);
+        const gate = Promise.withResolvers();
+        f.scopeBarrier(gate.promise);
+        action.onPress(context);
+        if (invalidated === "category") f.setCategoryExcluded(true);
+        if (invalidated === "account") f.switchTo(other);
+        if (invalidated === "channel") f.navigate(other);
+        if (invalidated === "cache") f.setCacheAvailable(false);
+        if (invalidated === "view") f.pages.at(-1).onClose();
+        await f.tick();
+        const pages = f.pages.length;
+        gate.resolve();
+        await f.tick();
+        assert.equal(f.pages.length, pages, invalidated);
+        assert.equal(disk.get(key), snapshot, invalidated);
+        assert.deepEqual(f.reads, [], invalidated);
+    }
 });
 
 test("opens only the selected in-room author's verified live history from the native user menu", async t => {

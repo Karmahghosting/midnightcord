@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -11,10 +12,17 @@ import { registerMoreCommands } from "../more-commands.mts";
 
 const account = "123456789012345678";
 const otherAccount = "223456789012345678";
+const channel = "323456789012345678";
+const guild = "423456789012345678";
+const secondChannel = "523456789012345678";
+const supportGuilds = ["1173279886065029291", "1015060230222131221"];
+const drawLabel = "Tirer un GIF favori au hasard";
+const gifUrls = ["https://tenor.com/view/exemple-1", "https://media.tenor.com/exemple-2.gif"];
+const nativeGif = url => ({ url, src: url, width: 120, height: 80 });
 
 function fixture({
     enabled = true, random = 0, date = new Date(2026, 11, 11, 14, 15, 16), native = false,
-    withCommands = true, canCopy = true, controlledTime = false, userDismissal = false
+    withCommands = true, canCopy = true, controlledTime = false, userDismissal = false, favoriteHost, insert
 } = {}) {
     let command, countdown, launcher, changeSetting;
     const settings = { moreCommandsEnabled: false };
@@ -26,6 +34,7 @@ function fixture({
     const unloads = [];
     const ticks = [];
     const module = registerMoreCommands({
+        ...favoriteHost,
         settings: {
             define(schema) {
                 assert.equal(schema.moreCommandsEnabled.type, "switch");
@@ -50,6 +59,7 @@ function fixture({
                     return page;
                 },
                 ...(canCopy && { copy(result) { copied.push(result); } }),
+                ...(insert && { insertComposerForForeground: insert }),
                 toast(text) { notices.push(text); }
             }
         }),
@@ -97,6 +107,41 @@ function fixture({
     };
 }
 
+function gifFixture(t, {
+    random = 0, currentGuild = guild, channelGuild = currentGuild, cacheOwner = account, flags = 0,
+    rows = gifUrls.map(nativeGif), insert, userDismissal = true, platform = "windows", omitReader = false
+} = {}) {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);");
+    db.prepare("INSERT INTO meta VALUES ('me', ?)").run(Buffer.from(JSON.stringify({ id: cacheOwner })));
+    const key = (channelGuild ?? "0").padStart(20, "0") + ":" + channel.padStart(20, "0");
+    db.prepare("INSERT INTO channels VALUES (?, ?)").run(key, Buffer.from(JSON.stringify({
+        id: channel, ...(channelGuild && { guild_id: channelGuild }), type: channelGuild ? 0 : 1, flags
+    })));
+    const reads = [], queries = [];
+    let readNative = () => rows;
+    let me = () => ({ id: account });
+    const f = fixture({ random, native: true, withCommands: false, userDismissal, insert, favoriteHost: {
+        platform,
+        ...(!omitReader && { discord: {
+            async me() { reads.push("me"); return me(); },
+            async favoriteGifs() { reads.push("favorites"); return readNative(); }
+        } }),
+        stores: { async sql(query, ...args) {
+            queries.push(args);
+            return db.prepare(query).all(...args);
+        } }
+    } });
+    f.place.channelId = channel;
+    f.place.guildId = currentGuild;
+    t.after(() => { f.unload(); db.close(); });
+    return {
+        ...f, reads, queries, key,
+        changeRead(callback) { readNative = callback; },
+        changeAccountProof(callback) { me = callback; }
+    };
+}
+
 test("registers exactly the supported local subcommands, with live opt-in", () => {
     assert.equal(registerMoreCommands({ settings: { define() { assert.fail(); } } }), undefined);
     const { command, module, run, settings } = fixture({ enabled: false });
@@ -115,6 +160,133 @@ test("registers exactly the supported local subcommands, with live opt-in", () =
     assert.equal(run("rolldice"), "Le dé est tombé sur 1.");
     assert.equal(run(["unknown"]), undefined);
     assert.equal(run(["nested", "rolldice"]), undefined);
+});
+
+test("the native tools draw an actual favorite after a click and insert it only after returning to the origin composer", async t => {
+    let preview;
+    const insertions = [];
+    const f = gifFixture(t, { random: 0.9, insert: async options => {
+        assert.equal(preview.revoked, true);
+        insertions.push(options);
+        return true;
+    } });
+    f.launcher.onPress();
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.queries, []);
+    f.press(drawLabel);
+    await setImmediate();
+    assert.deepEqual(f.queries, [[account, f.key, channel, guild]]);
+    assert.deepEqual(f.reads, ["me", "favorites", "me"]);
+    assert.equal(f.result(), gifUrls[1]);
+    assert.deepEqual(f.copied, []);
+    assert.deepEqual(insertions, []);
+    f.press("Copier le lien du GIF");
+    assert.deepEqual(f.copied, [gifUrls[1]]);
+    preview = f.pages.at(-1);
+    f.press("Insérer le GIF dans le brouillon");
+    f.press("Insérer le GIF dans le brouillon");
+    await setImmediate();
+    assert.deepEqual(insertions, [{ accountId: account, channelId: channel, text: gifUrls[1] + " " }]);
+    assert.match(f.notices.at(-1), /ajouté au brouillon/u);
+    assert.equal(f.command, undefined);
+});
+
+test("roulette is absent without its public capabilities and in both Classic excluded guilds", t => {
+    for (const options of [{ userDismissal: false }, { platform: "linux" }, { omitReader: true },
+        ...supportGuilds.map(id => ({ currentGuild: id }))]) {
+        const f = gifFixture(t, options);
+        f.launcher.onPress();
+        assert.equal(f.buttons().some(button => button.label === drawLabel), false);
+        assert.deepEqual(f.reads, []);
+        assert.deepEqual(f.queries, []);
+    }
+});
+
+test("roulette verifies cached DMs and fails closed if a protected guild was presented as a DM", async t => {
+    const dm = gifFixture(t, { currentGuild: null });
+    dm.launcher.onPress();
+    dm.press(drawLabel);
+    await setImmediate();
+    assert.equal(dm.result(), gifUrls[0]);
+    assert.deepEqual(dm.queries, [[account, dm.key, channel, ""]]);
+    assert.equal(dm.buttons().some(button => button.label === "Insérer le GIF dans le brouillon"), false);
+
+    for (const options of [{ currentGuild: null, channelGuild: supportGuilds[0] }, { cacheOwner: otherAccount }, { flags: 1 << 17 }]) {
+        const f = gifFixture(t, options);
+        f.launcher.onPress();
+        f.press(drawLabel);
+        await setImmediate();
+        assert.match(f.result(), /vérifier le salon/u);
+        assert.deepEqual(f.reads, []);
+    }
+});
+
+test("roulette skips nonpublic favorites, handles an empty list and rejects a different native account", async t => {
+    const unsafe = ["https://localhost/a.gif", "https://user:pass@example.com/secret.gif", "https://cdn.discordapp.com/attachments/1/2/example.gif?ex=dead&is=beef&hm=secret"];
+    const valid = gifFixture(t, { rows: [...unsafe.map(nativeGif), nativeGif(gifUrls[1])] });
+    valid.launcher.onPress();
+    valid.press(drawLabel);
+    await setImmediate();
+    assert.equal(valid.result(), gifUrls[1]);
+    const empty = gifFixture(t, { rows: [] });
+    empty.launcher.onPress();
+    empty.press(drawLabel);
+    await setImmediate();
+    assert.match(empty.result(), /aucun GIF favori/u);
+    const foreign = gifFixture(t);
+    foreign.changeAccountProof(() => ({ id: otherAccount }));
+    foreign.launcher.onPress();
+    foreign.press(drawLabel);
+    await setImmediate();
+    assert.deepEqual(foreign.reads, ["me"]);
+    assert.match(foreign.result(), /Impossible de lire les GIF/u);
+});
+
+test("no pending draw revives a dismissed view or publishes after switching accounts", async t => {
+    for (const abandon of [
+        f => f.pages.at(-1).onClose(),
+        f => { f.place.currentUserId = otherAccount; f.signalSwitch(otherAccount); },
+        f => { f.place.channelId = secondChannel; }
+    ]) {
+        const pending = Promise.withResolvers();
+        const f = gifFixture(t);
+        f.changeRead(() => pending.promise);
+        f.launcher.onPress();
+        f.press(drawLabel);
+        await setImmediate();
+        assert.deepEqual(f.reads, ["me", "favorites"]);
+        abandon(f);
+        pending.resolve([nativeGif(gifUrls[0])]);
+        await setImmediate();
+        assert.deepEqual(f.reads, ["me", "favorites"]);
+        assert.equal(f.pages.some(page => page.sections.some(section => section.text === gifUrls[0])), false);
+        assert.deepEqual(f.copied, []);
+    }
+});
+
+test("the failed native insertion restores only the originally drawn GIF in the same scope", async t => {
+    for (const change of [f => f.place.channelId = secondChannel, f => f.launcher.onPress(), null]) {
+        const insertion = Promise.withResolvers();
+        const f = gifFixture(t, { insert: () => insertion.promise });
+        f.launcher.onPress();
+        f.press(drawLabel);
+        await setImmediate();
+        const preview = f.pages.at(-1);
+        f.press("Insérer le GIF dans le brouillon");
+        assert.equal(preview.revoked, true);
+        change?.(f);
+        const last = f.pages.at(-1);
+        insertion.resolve(false);
+        await setImmediate();
+        if (change) assert.equal(f.pages.at(-1), last);
+        else {
+            assert.notEqual(f.pages.at(-1), last);
+            assert.equal(f.result(), gifUrls[0]);
+            f.press("Copier le lien du GIF");
+            assert.deepEqual(f.copied, [gifUrls[0]]);
+        }
+        assert.deepEqual(f.reads, ["me", "favorites", "me"]);
+    }
 });
 
 test("random utilities cover inclusive endpoints, trim choices and reject malformed input", () => {

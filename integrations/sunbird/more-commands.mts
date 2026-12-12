@@ -4,7 +4,10 @@
  */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { createGifRoulette } from "./gif-roulette.mts";
+import type { SunbirdNativeGifReader } from "./gif-teams-native-favorites.mts";
 import { type CountdownCommand, registerLocalCountdown } from "./local-countdown.mts";
+import type { MessageLogStores } from "./message-log-cache-scope.mts";
 import { createNativeMoreCommands, type MoreCommandsNativeUi } from "./more-commands-native.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -30,13 +33,16 @@ interface ToolsContext {
     reply(text: string): string;
 }
 interface Host {
+    platform?: string;
+    discord?: Partial<SunbirdNativeGifReader>;
+    stores?: MessageLogStores;
     settings: {
         define(schema: {
             moreCommandsEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; };
             moreCommandsOpen?: { type: "button"; title: string; onPress(): void; };
         }): { readonly moreCommandsEnabled: boolean; };
     };
-    ui?: MoreCommandsNativeUi & { currentPlace?(): { currentUserId?: string | null; channelId?: string | null; }; };
+    ui?: MoreCommandsNativeUi & { currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; }; };
     commands?: {
         register(command: CountdownCommand | {
             name: string;
@@ -149,6 +155,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
     let active = true;
     let expectedAccount: string | null | undefined;
     const enabled = (): boolean => active && settings.moreCommandsEnabled;
+    const gifRoulette = scoped ? createGifRoulette(host, random) : undefined;
     const native = scoped && ui ? createNativeMoreCommands(ui, {
         active: () => active, enabled,
         foreground() {
@@ -157,6 +164,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
         },
         tools: () => tools,
         run: runTool,
+        gifRoulette,
         countdown: () => countdown
     }) : undefined;
     if (!register && !native) return;
