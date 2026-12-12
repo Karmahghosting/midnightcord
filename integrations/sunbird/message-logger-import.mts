@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
-import { nonVisibleLogMessageFlags, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { logScopeArgs, nonVisibleLogMessageFlags, type MessageLogPlace } from "./message-log-cache-scope.mts";
 import { messageLogArchiveMaxBytes, messageLogArchiveRetentions } from "./message-logger-archive.mts";
 import { messageLoggerRedactedText, type MessageLogEntry } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -53,7 +53,7 @@ function safeImportedText(value: unknown, sanitize: (value: string) => string) {
         .replace(/(?<!\d)[1-9]\d{16,19}(?!\d)/gu, "[identifiant masqué]");
 }
 
-function readArchive(value: Record<string, unknown>, scope: MessageLogScope, now: number, sanitize: (text: string) => string) {
+function readArchive(value: Record<string, unknown>, scope: MessageLogPlace, now: number, sanitize: (text: string) => string) {
     if (!exactKeys(value, ["format", "version", "scope", "savedAt", "expiresAt", "entries"]) || value.format !== archiveFormat || value.version !== 1) return;
     const savedScope = record(value.scope);
     if (!savedScope || !exactKeys(savedScope, ["accountId", "channelId", "guildId"])
@@ -118,8 +118,9 @@ function readClassicMessage(message: Record<string, unknown>, status: unknown, n
     return entries;
 }
 
-function readClassic(value: Record<string, unknown>, scope: MessageLogScope, now: number, sanitize: (text: string) => string) {
-    if (!exactKeys(value, ["messages"]) || !Array.isArray(value.messages) || value.messages.length > maxClassicRecords) return;
+function readClassic(value: Record<string, unknown>, scope: MessageLogPlace, now: number, sanitize: (text: string) => string) {
+    // Classic exports do not identify the account that captured these entries.
+    if (scope.guildId === null || !exactKeys(value, ["messages"]) || !Array.isArray(value.messages) || value.messages.length > maxClassicRecords) return;
     let count = 0;
     const seen = new Set<string>();
     const entries: ImportedLogEntry[] = [];
@@ -151,9 +152,9 @@ function readClassic(value: Record<string, unknown>, scope: MessageLogScope, now
     if (entries.length) return entries;
 }
 
-export function parseMessageLoggerImport(bytes: Uint8Array, scope: MessageLogScope, now: number, sanitize: (value: string) => string) {
+export function parseMessageLoggerImport(bytes: Uint8Array, scope: MessageLogPlace, now: number, sanitize: (value: string) => string) {
     if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > messageLogImportMaxBytes
-        || !isSnowflake(scope.accountId) || !isSnowflake(scope.guildId) || !isSnowflake(scope.channelId)) return;
+        || !logScopeArgs(scope, true)) return;
     try {
         const value = record(JSON.parse(decodeSunbirdCloudText(bytes)));
         if (!value) return;

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { createMessageLoggerCache, verifyMessageLoggerCapture } from "../message-logger-cache.mts";
+import { verifyMessageLogScope } from "../message-log-cache-scope.mts";
 
 const accountId = "123456789012345678";
 const guildId = "223456789012345678";
@@ -51,7 +52,7 @@ function fixture(t) {
     owner();
     channel();
     return {
-        db, set, owner, channel, message, read: createMessageLoggerCache(stores),
+        db, set, owner, channel, message, stores, read: createMessageLoggerCache(stores),
         canCapture: (scope, excludedChannels) => verifyMessageLoggerCapture(stores, scope, excludedChannels),
         calls: () => calls, rows: () => lastRows?.map(row => ({ ...row }))
     };
@@ -72,6 +73,39 @@ test("reads only the exact padded, account-bound text snapshot from native-shape
     assert.equal(f.calls(), 1);
     f.message({ content: "", edited_timestamp: undefined });
     assert.deepEqual(await f.read(scope, messageId), { state: "present", authorId, bot: false, editedTimestamp: null, content: "" });
+});
+
+test("proves only the requested zero-guild DM or group cache row when private logging opts in", async t => {
+    const f = fixture(t);
+    const privateScope = { ...scope, guildId: null };
+    const privateKey = key("0", channelId);
+    assert.equal(await f.canCapture(privateScope, []), undefined);
+    for (const type of [1, 3]) {
+        f.channel({ type, guild_id: undefined }, privateKey);
+        assert.equal(await verifyMessageLogScope(f.stores, privateScope), false);
+        assert.equal(await f.canCapture(privateScope, [differentId]), "verified");
+        assert.deepEqual(await f.read(privateScope, messageId), { state: "absent" });
+        f.message({ guild_id: null, content: "Bonjour du DM" });
+        assert.equal((await f.read(privateScope, messageId))?.content, "Bonjour du DM");
+        f.message({ guild_id: "" });
+        assert.equal(await f.read(privateScope, messageId), undefined);
+        f.message({ guild_id: undefined });
+        assert.equal(await f.read(privateScope, messageId, [], false, false, false, { id: differentId, authorId }), undefined);
+        f.db.prepare("DELETE FROM messages WHERE k=?").run(key(channelId, messageId));
+    }
+
+    for (const overrides of [
+        { id: differentId }, { type: 0 }, { type: "3" }, { guild_id: guildId }, { parent_id: guildId }, { deleted: true },
+        { deleted_at: "2026-01-01" }, { redacted: true }, { unavailable: true }, { nsfw: true }, { flags: 1 << 17 }
+    ]) {
+        f.channel({ type: 1, guild_id: undefined, ...overrides }, privateKey);
+        assert.equal(await f.canCapture(privateScope, []), undefined, JSON.stringify(overrides));
+        assert.equal(await f.read(privateScope, messageId), undefined, JSON.stringify(overrides));
+    }
+    f.channel({ type: 1, guild_id: undefined }, privateKey);
+    f.owner({ id: differentId });
+    assert.equal(await f.canCapture(privateScope, []), undefined);
+    assert.equal(await f.read(privateScope, messageId), undefined);
 });
 
 test("only a missing exact key after proving the cache owner and guild text channel reports absence", async t => {

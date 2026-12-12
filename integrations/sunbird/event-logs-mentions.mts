@@ -16,13 +16,15 @@ type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: But
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(value: string): void; };
 type Page = { revoke(): void; };
 type MentionKind = "received" | "edited";
-type Filter = "all" | "unread" | MentionKind;
+type Filter = "all" | "unread" | "deleted" | MentionKind;
 type MentionSearch = { query: string; id?: string; from?: string; message?: string; after?: number; before?: number; };
-type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deleted?: true; };
+type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deletedAt?: number; };
 type Preview = { entry: Entry; expiresAt?: number; };
 type CopyRequest = { entry: Entry; invalidated?: true; };
+type PendingReceipt = { deleted?: true; };
 type Session = {
-    scope: MessageLogScope; expiresAt: number; filter: Filter; search: MentionSearch; pending: Set<string>; entries: Map<string, Entry | undefined>;
+    scope: MessageLogScope; expiresAt: number; filter: Filter; search: MentionSearch;
+    pending: Map<string, PendingReceipt>; entries: Map<string, Entry | undefined>;
 };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Header = { remove?(): void; };
@@ -79,7 +81,8 @@ const filterLabels: Record<Filter, string> = {
     all: "Toutes les mentions",
     unread: "Mentions non lues",
     received: "Nouveaux messages",
-    edited: "Messages modifiés"
+    edited: "Messages modifiés",
+    deleted: "Messages supprimés"
 };
 const editTimestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
 
@@ -139,16 +142,19 @@ function matchesSearch(entry: Entry, { id, from, message, after, before }: Menti
 }
 
 function sortedEntries(expected: Session) {
+    const { filter, search } = expected;
+    const time = (entry: Entry) => filter === "deleted" ? entry.deletedAt ?? entry.receivedAt : entry.receivedAt;
     return Array.from(expected.entries.values())
         .filter((entry): entry is Entry => entry !== undefined
-            && (expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread))
-            && matchesSearch(entry, expected.search))
-        .sort((left, right) => right.receivedAt - left.receivedAt
+            && (filter === "all" || entry.kind === filter || (filter === "unread" && entry.unread)
+                || (filter === "deleted" && entry.deletedAt !== undefined))
+            && matchesSearch(entry, search))
+        .sort((left, right) => time(right) - time(left)
             || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
 }
 
 function availableEntry(expected: Session, entry: Entry) {
-    return !entry.deleted && expected.entries.get(entry.id) === entry;
+    return entry.deletedAt === undefined && expected.entries.get(entry.id) === entry;
 }
 
 function timestampUtc(receivedAt: number) {
@@ -245,6 +251,7 @@ export function registerEventLogsMentions(host: Host) {
     let exportInFlight = false;
     let clearInFlight: object | undefined;
     let editsAvailable = false;
+    let deletionsAvailable = false;
     let view = 0;
     let header: Header | undefined;
     const settings = host.settings.define({
@@ -387,12 +394,13 @@ export function registerEventLogsMentions(host: Host) {
                 title, text: (editsAvailable
                     ? "Garder les liens des mentions directes reçues dans ce salon, y compris dans les messages modifiés, pendant 30 minutes ? "
                     : "Garder les liens des mentions directes de ce salon pendant 30 minutes ? ")
+                    + (deletionsAvailable ? "Après une suppression, le journal garde seulement les identifiants et les heures, sans lien ni texte. " : "")
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
             const next: Session = {
-                scope, expiresAt: Date.now() + durationMs, filter: "all", search: { query: "" }, entries: new Map(), pending: new Set()
+                scope, expiresAt: Date.now() + durationMs, filter: "all", search: { query: "" }, entries: new Map(), pending: new Map()
             };
             session = next;
             void watch(next);
@@ -401,21 +409,26 @@ export function registerEventLogsMentions(host: Host) {
         finally { if (consent === ticket) consent = undefined; }
     }
 
+    function rememberEntry(expected: Session, id: string, entry: Entry | undefined) {
+        expected.entries.set(id, entry);
+        if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
+    }
+
     async function record(expected: Session, id: string, authorId: string, edited?: string) {
         const receivedAt = Date.now();
-        expected.pending.add(id);
+        const pending: PendingReceipt = {};
+        expected.pending.set(id, pending);
         try {
             let witness = await readMentionWitness(expected.scope, id, authorId, edited);
-            if (!current(expected)) return;
+            if (!current(expected) || pending.deleted) return;
             if (witness === "absent" || witness === "unpublished") {
                 // A handled event can precede the cache write. Recheck just this key once.
                 await sleep(messageLogCacheRetryMs);
-                if (!current(expected)) return;
+                if (!current(expected) || pending.deleted) return;
                 witness = await readMentionWitness(expected.scope, id, authorId, edited);
             }
-            if (witness !== "verified" || !current(expected)) return;
-            expected.entries.set(id, { id, authorId, receivedAt, kind: edited ? "edited" : "received", unread: true });
-            if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
+            if (witness !== "verified" || !current(expected) || pending.deleted) return;
+            rememberEntry(expected, id, { id, authorId, receivedAt, kind: edited ? "edited" : "received", unread: true });
         } catch { }
         finally { expected.pending.delete(id); }
     }
@@ -497,17 +510,23 @@ export function registerEventLogsMentions(host: Host) {
         finally { if (!displayed && preview === request) preview = undefined; }
     }
 
-    function revokeDeletedPreview(message: Incoming, ok: boolean) {
+    function observeDeletion(message: Incoming, ok: boolean, bulk: boolean) {
         const expected = session;
         if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId
             || (message.guild_id != null && message.guild_id !== expected.scope.guildId)) return;
-        const ids = Array.isArray(message.ids) ? message.ids : [message.id];
-        if (ids.length > 100) return;
+        const ids = bulk ? message.ids : [message.id];
+        if (!Array.isArray(ids) || !ids.length || ids.length > 100) return;
+        const deletedAt = Date.now();
         for (const id of ids) {
             if (!isSnowflake(id)) continue;
+            const pending = expected.pending.get(id);
+            if (pending) {
+                pending.deleted = true;
+                rememberEntry(expected, id, undefined);
+            }
             const entry = expected.entries.get(id);
-            if (!entry) continue;
-            entry.deleted = true;
+            if (!entry || entry.deletedAt !== undefined) continue;
+            entry.deletedAt = deletedAt;
             invalidateEntryActions(entry);
         }
     }
@@ -615,6 +634,7 @@ export function registerEventLogsMentions(host: Host) {
             if (expected.search.query) text = "Aucune mention ne correspond à la recherche.";
             else if (expected.filter === "all") text = "Aucune mention directe enregistrée.";
             else if (expected.filter === "unread") text = "Aucune mention non lue.";
+            else if (expected.filter === "deleted") text = "Aucune mention supprimée dans ce salon.";
             sections.push({ type: "text", text });
         }
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
@@ -622,10 +642,11 @@ export function registerEventLogsMentions(host: Host) {
         for (const entry of displayed) {
             const label = entry.kind === "edited" ? "Mention dans un message modifié" : "Mention directe";
             sections.push({
-                type: "text", text: `${label} · ${timestampUtc(entry.receivedAt)}${entry.deleted ? " · Message supprimé" : ""}`
+                type: "text", text: `${label} · ${timestampUtc(entry.receivedAt)}`
+                    + (entry.deletedAt === undefined ? "" : ` · Message supprimé le ${timestampUtc(entry.deletedAt)}`)
                     + (entry.unread ? " · Nouvelle" : "")
             });
-            if (!entry.deleted) sections.push({ type: "buttons", buttons: [
+            if (availableEntry(expected, entry)) sections.push({ type: "buttons", buttons: [
                 { label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } },
                 { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } },
                 ...(ui.supportsRevocablePageOnClose === true ? [{
@@ -666,7 +687,9 @@ export function registerEventLogsMentions(host: Host) {
             }
         }] });
         sections.push({ type: "text", text: `Filtre · ${filterLabels[expected.filter]}` });
-        const filters: Filter[] = editsAvailable ? ["all", "unread", "received", "edited"] : ["all", "unread"];
+        const filters: Filter[] = ["all", "unread"];
+        if (editsAvailable) filters.push("received", "edited");
+        if (deletionsAvailable) filters.push("deleted");
         sections.push({ type: "buttons", buttons: filters.filter(filter => filter !== expected.filter)
             .map(filter => ({ label: filterLabels[filter], onPress() {
                 if (!isVisible() || !current(expected)) return;
@@ -677,7 +700,9 @@ export function registerEventLogsMentions(host: Host) {
         if (entries.length) sections.push({ type: "buttons", buttons: [{
             label: clearFilterTitle, danger: true, onPress() { void clearFilteredMentions(expected, entries, isVisible); }
         }] });
-        if (offer) sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
+        if (offer && expected.filter !== "deleted") {
+            sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
+        }
         try {
             const shown = open({
                 title, sections,
@@ -716,9 +741,12 @@ export function registerEventLogsMentions(host: Host) {
             editsAvailable = true;
         } catch { }
     }
-    for (const signal of [gateway.messageDelete, gateway.messageDeleteBulk]) {
+    for (const [signal, bulk] of [[gateway.messageDelete, false], [gateway.messageDeleteBulk, true]] as const) {
         if (signal) {
-            try { host.hook(signal, { after: revokeDeletedPreview }); } catch { }
+            try {
+                host.hook(signal, { after(message, ok) { observeDeletion(message, ok, bulk); } });
+                deletionsAvailable = true;
+            } catch { }
         }
     }
 

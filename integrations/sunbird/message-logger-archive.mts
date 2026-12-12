@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { logScopeArgs, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { logScopeArgs, type MessageLogPlace } from "./message-log-cache-scope.mts";
 import { messageLogMediaMask } from "./message-logger-media.mts";
 import type { MessageLogEntry } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -14,7 +14,7 @@ export interface MessageLogArchiveStorage {
 
 export interface MessageLogSnapshot {
     readonly version: 1;
-    readonly scope: MessageLogScope;
+    readonly scope: MessageLogPlace;
     readonly savedAt: number;
     readonly expiresAt: number;
     readonly entries: readonly MessageLogEntry[];
@@ -47,15 +47,15 @@ function time(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= Number.MAX_SAFE_INTEGER - messageLogArchiveLifetimeMs;
 }
 
-function keyFor({ accountId, guildId, channelId }: MessageLogScope) {
-    return `${prefix}${accountId}:${guildId}:${channelId}`;
+function keyFor({ accountId, guildId, channelId }: MessageLogPlace) {
+    return `${prefix}${accountId}:${guildId ?? "dm"}:${channelId}`;
 }
 
 function scopeFromKey(key: string) {
     if (!key.startsWith(prefix) || key.length > prefix.length + 62) return;
     const [accountId, guildId, channelId, extra] = key.slice(prefix.length).split(":");
-    if (extra === undefined && isSnowflake(accountId) && isSnowflake(guildId) && isSnowflake(channelId)) {
-        return { accountId, guildId, channelId };
+    if (extra === undefined && isSnowflake(accountId) && (guildId === "dm" || isSnowflake(guildId)) && isSnowflake(channelId)) {
+        return { accountId, guildId: guildId === "dm" ? null : guildId, channelId };
     }
 }
 
@@ -68,7 +68,7 @@ function byteLength(text: string) {
     return bytes;
 }
 
-function header(raw: Record<string, unknown>, expected: MessageLogScope) {
+function header(raw: Record<string, unknown>, expected: MessageLogPlace) {
     const scope = record(raw.scope);
     if (raw.version !== 1 || scope?.accountId !== expected.accountId || scope.guildId !== expected.guildId
         || scope.channelId !== expected.channelId || !time(raw.savedAt) || typeof raw.expiresAt !== "number") return;
@@ -124,8 +124,8 @@ function exportJsonBytes(text: string) {
 }
 
 export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanitize: (value: string) => string) {
-    function prepare(scope: MessageLogScope, events: readonly unknown[], now: number, lifetime = messageLogArchiveLifetimeMs): MessageLogSnapshot | undefined {
-        if (!logScopeArgs(scope) || !time(now) || !isArchiveLifetime(lifetime)) return;
+    function prepare(scope: MessageLogPlace, events: readonly unknown[], now: number, lifetime = messageLogArchiveLifetimeMs): MessageLogSnapshot | undefined {
+        if (!logScopeArgs(scope, true) || !time(now) || !isArchiveLifetime(lifetime)) return;
         const { accountId, guildId, channelId } = scope;
         const entries: MessageLogEntry[] = [];
         const snapshot: MessageLogSnapshot = { version: 1, scope: { accountId, guildId, channelId }, savedAt: now,
@@ -167,8 +167,8 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return "saved";
     }
 
-    function open(scope: MessageLogScope, now: number): MessageLogSnapshot | undefined {
-        if (!logScopeArgs(scope) || !time(now)) return;
+    function open(scope: MessageLogPlace, now: number): MessageLogSnapshot | undefined {
+        if (!logScopeArgs(scope, true) || !time(now)) return;
         pruneExpired(scope.accountId, now);
         const raw = record(storage.get(keyFor(scope)));
         const info = raw && header(raw, scope);
@@ -177,8 +177,8 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         if (snapshot && snapshot.entries.length === raw.entries.length) return snapshot;
     }
 
-    function erase(scope: MessageLogScope) {
-        if (!logScopeArgs(scope)) return false;
+    function erase(scope: MessageLogPlace) {
+        if (!logScopeArgs(scope, true)) return false;
         const key = keyFor(scope);
         if (!storage.keys().includes(key)) return false;
         storage.delete(key);
@@ -231,7 +231,7 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
 
     function matchesStored(displayed: MessageLogSnapshot, now: number) {
         const { scope } = displayed;
-        if (!logScopeArgs(scope) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) return false;
+        if (!logScopeArgs(scope, true) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) return false;
         const raw = record(storage.get(keyFor(scope)));
         if (!raw || Object.keys(raw).length !== 5 || !sameFields(raw.scope, scope)) return false;
         const stored = header(raw, scope);

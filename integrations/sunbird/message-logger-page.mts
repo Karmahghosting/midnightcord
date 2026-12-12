@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import type { MessageLogScope } from "./message-log-cache-scope.mts";
+import type { MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
 import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
@@ -38,7 +38,7 @@ type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; }
 type MessageLoggerDiffOptions = {
     showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>;
 };
-type SearchScope = Pick<MessageLogScope, "channelId" | "guildId">;
+type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
@@ -229,7 +229,7 @@ function searchPredicate(field: string, value: string): SearchPredicate | undefi
             return isSnowflake(value) ? (_entry, scope) => sameId(scope?.channelId) : undefined;
         case "guild":
         case "server":
-            return isSnowflake(value) ? (_entry, scope) => sameId(scope?.guildId) : undefined;
+            return isSnowflake(value) ? (_entry, scope) => scope?.guildId === null ? false : sameId(scope?.guildId) : undefined;
     }
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return;
     const date = new Date(value + "T00:00:00Z");

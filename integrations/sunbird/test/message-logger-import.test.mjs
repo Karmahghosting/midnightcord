@@ -73,6 +73,12 @@ test("opens Classic batched history for the selected channel and drops identitie
     assert.equal(parse({ messages: [outside] }), undefined);
 });
 
+test("refuses an older account-agnostic Classic import for a private conversation", () => {
+    const input = { messages: [classicRecord({}, { guildId: undefined })] };
+    assert.equal(parse(input).length, 3);
+    assert.equal(parseMessageLoggerImport(bytes(input), { ...scope, guildId: null }, now, text => text), undefined);
+});
+
 test("rejects ambiguous Classic records and malformed archives", () => {
     for (const invalid of [
         classicRecord({ channel_id: alternate }),

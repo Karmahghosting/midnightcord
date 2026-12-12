@@ -41,7 +41,8 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let writingFails = false;
     const module = registerMessageLogger({
         gateway: {
-            messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk", channelUpdate: "channel-update"
+            messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk",
+            channelUpdate: "channel-update", channelDelete: "channel-delete"
         },
         hook(signal, handler) { hooks.set(signal, handler.after); },
         storage: archiveRecords && {
@@ -132,6 +133,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         get prompt() { return prompt; },
         get inlineActive() { return Boolean(inlineAccessory); },
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
+        setPrivateChannels(value) { settings.messageLoggerPrivateChannels = value; schema.messageLoggerPrivateChannels.onChange(); },
         setInlineEdits(value) { settings.messageLoggerInlineEdits = value; schema.messageLoggerInlineEdits.onChange(); },
         setDiffs(value) { settings.messageLoggerShowEditDiffs = value; schema.messageLoggerShowEditDiffs.onChange(); },
         renderInline(context = {}) { return inlineAccessory?.render({ messageId: id, channelId: null, currentUserId: null, ...context }); },
@@ -157,6 +159,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setCategoryExcluded(value) { categoryExcluded = value; },
         failStorageWrites(value) { writingFails = value; },
         onRetry(handler) { retry = handler; },
+        changeForegroundAccount(next) { place.currentUserId = next; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next, nextGuild = place.guildId) { place.channelId = next; place.guildId = nextGuild; wake?.(); },
         pulse() { wake?.(); },
@@ -177,6 +180,139 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     };
     return f;
 }
+
+test("opts in for the exact foreground private conversation and tracks verified edits and deletes there", async () => {
+    const f = fixture({ enabled: true });
+    f.navigate(channel, null);
+    assert.equal(f.settings.messageLoggerPrivateChannels, false);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    f.setPrivateChannels(true);
+    f.openInSettings();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /cette conversation privée/u);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(f.pages.length, 1);
+    f.makeRecord("Avant");
+    f.emit("create", { guild_id: guild });
+    f.emit("create", { guild_id: undefined, channel_id: guild });
+    await f.tick();
+    assert.deepEqual(f.reads, []);
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    f.makeRecord("Après", edited);
+    f.emit("edit", { guild_id: null, author: undefined, edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete", { guild_id: undefined });
+    await f.tick();
+    f.run("afficher");
+    const summary = JSON.stringify(f.pages.at(-1).sections);
+    assert.match(summary, /Avant/u);
+    assert.match(summary, /Après/u);
+    assert.match(summary, /Message supprimé/u);
+    assert.equal(f.reads.length, 3);
+    assert.ok(f.reads.every(read => read.user === account && read.selectedGuild === ""
+        && read.cacheChannel === "00000000000000000000:" + channel.padStart(20, "0")));
+    const displayed = f.pages.at(-1);
+    f.setPrivateChannels(false);
+    assert.ok(displayed.revoked);
+    assert.equal(f.inlineActive, false);
+    f.unload();
+});
+
+test("rechecks private consent and revokes pending captures on account and conversation changes", async () => {
+    const f = fixture({ enabled: true });
+    f.navigate(channel, null);
+    f.setPrivateChannels(true);
+    f.openInSettings();
+    await f.tick();
+    f.setCacheAvailable(false);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(f.pages.length, 0);
+    f.setCacheAvailable(true);
+    await f.start();
+    const prior = f.pages.at(-1);
+    f.makeRecord("Ancienne conversation");
+    const query = Promise.withResolvers();
+    f.barrier(query.promise);
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.navigate(guild, null);
+    query.resolve();
+    await f.tick();
+    assert.ok(prior.revoked);
+    f.navigate(channel, null);
+    await f.start();
+    const next = f.pages.at(-1);
+    const pending = Promise.withResolvers();
+    f.barrier(pending.promise);
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    assert.equal(f.reads.length, 2);
+    f.changeForegroundAccount(author);
+    pending.resolve();
+    await f.tick();
+    assert.ok(next.revoked);
+    f.switchTo(author);
+    f.unload();
+});
+
+test("saves a private archive only with explicit consent and can erase it after private capture is disabled", async () => {
+    const records = new Map();
+    const f = fixture({ enabled: true }, records);
+    f.navigate(channel, null);
+    f.setPrivateChannels(true);
+    await f.start();
+    f.makeRecord("Avant DM");
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    f.makeRecord("Après DM", edited);
+    f.emit("edit", { guild_id: undefined, edited_timestamp: edited });
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /en clair/u);
+    assert.equal(records.size, 0);
+    f.prompt.decide(0);
+    await f.tick();
+    const [snapshot] = records.values();
+    assert.deepEqual(snapshot.scope, { accountId: account, channelId: channel, guildId: null });
+    assert.equal(snapshot.entries[0].before, "Avant DM");
+    f.archiveInSettings("Open");
+    await f.tick();
+    const saved = f.pages.at(-1);
+    assert.match(JSON.stringify(saved.sections), /Après DM/u);
+    f.setPrivateChannels(false);
+    assert.ok(saved.revoked);
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.equal(f.pages.at(-1), saved);
+    f.archiveInSettings("Delete");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(records.size, 0);
+    f.unload();
+});
+
+test("revokes the private journal when the native channel disappears even without inline edits", async () => {
+    const f = fixture({ enabled: true });
+    f.navigate(channel, null);
+    f.setPrivateChannels(true);
+    await f.start();
+    assert.equal(f.inlineActive, false);
+    const prior = f.pages.at(-1);
+    f.emit("channel-delete", { id: channel, guild_id: guild });
+    assert.equal(prior.revoked, false);
+    f.emit("channel-delete", { id: channel, guild_id: undefined });
+    assert.equal(prior.revoked, true);
+    f.unload();
+});
 
 test("hosts without native input can open the journal and use command filters", async t => {
     const f = fixture({}, new Map(), false);

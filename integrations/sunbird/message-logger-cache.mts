@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import {
-    logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel, verifyMessageLogScope,
-    type MessageLogScope, type MessageLogStores
+    logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel, verifiedPrivateLogChannel,
+    verifyMessageLogScope, type MessageLogPlace, type MessageLogStores
 } from "./message-log-cache-scope.mts";
 import { messageLogMediaMask, messageLogMediaProjection } from "./message-logger-media.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -16,8 +16,9 @@ type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
 
-function permittedLogChannel(exclusionsParam: "?5" | "?7") {
-    return verifiedLogChannel + `, parent AS (
+function permittedLogChannel(exclusionsParam: "?5" | "?7", privateChannel: boolean) {
+    const verified = privateChannel ? verifiedPrivateLogChannel : verifiedLogChannel;
+    return verified + `, parent AS (
   SELECT JSON_TYPE(doc, '$.parent_id') AS kind, JSON_EXTRACT(doc, '$.parent_id') AS id FROM channel
 ), capture_scope AS (
   SELECT 1 FROM scope CROSS JOIN parent
@@ -31,7 +32,7 @@ function permittedLogChannel(exclusionsParam: "?5" | "?7") {
 }
 
 // A missing message is a deletion witness only while the current channel remains permitted.
-function snapshotQuery(checkMentions: boolean, checkMedia: boolean) {
+function snapshotQuery(checkMentions: boolean, checkMedia: boolean, privateChannel: boolean) {
     const mentionColumn = checkMentions ? ", e.mentionKind" : "";
     const mediaColumn = checkMedia ? ", e.mediaMask" : "";
     const mediaProjection = checkMedia ? messageLogMediaProjection : "";
@@ -44,7 +45,7 @@ function snapshotQuery(checkMentions: boolean, checkMedia: boolean) {
         + " ) THEN 'direct'"
         + " WHEN JSON_TYPE(doc, '$.mention_everyone') = 'true' THEN 'general'"
         + " END AS mentionKind" : "";
-    return permittedLogChannel("?7") + `, message AS (
+    return permittedLogChannel("?7", privateChannel) + `, message AS (
   SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM capture_scope)
 ), eligible AS (
   SELECT k, CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) AS authorId,
@@ -52,7 +53,7 @@ function snapshotQuery(checkMentions: boolean, checkMedia: boolean) {
     JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp${mentionKind}${mediaProjection}
   FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
-    AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
+    AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR (?4 <> '' AND CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4))
     AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
     AND ((?9 = '' AND COALESCE(JSON_TYPE(doc, '$.webhook_id'), 'null') = 'null')
       OR (?9 <> '' AND JSON_TYPE(doc, '$.webhook_id') = 'text' AND JSON_EXTRACT(doc, '$.webhook_id') = ?9
@@ -85,10 +86,15 @@ FROM scope LEFT JOIN message m ON 1 = 1 LEFT JOIN eligible e ON e.k = m.k LIMIT 
 `;
 }
 
-const snapshotSql = snapshotQuery(false, false);
-const snapshotMentionSql = snapshotQuery(true, false);
-const snapshotMediaSql = snapshotQuery(false, true);
-const snapshotFullSql = snapshotQuery(true, true);
+function snapshotQueries(privateChannel: boolean) {
+    return [
+        snapshotQuery(false, false, privateChannel), snapshotQuery(false, true, privateChannel),
+        snapshotQuery(true, false, privateChannel), snapshotQuery(true, true, privateChannel)
+    ];
+}
+
+const serverSnapshots = snapshotQueries(false);
+const privateSnapshots = snapshotQueries(true);
 
 function knownTimestamp(value: unknown): value is string {
     if (typeof value !== "string" || value.length > 35) return false;
@@ -99,15 +105,18 @@ function knownTimestamp(value: unknown): value is string {
     return Number.isFinite(localDate.getTime()) && localDate.getUTCDate() === Number(day);
 }
 
-const verifyCaptureSql = permittedLogChannel("?5") + `
+const captureVerification = `
 SELECT CASE WHEN EXISTS (SELECT 1 FROM capture_scope) THEN 'verified' ELSE 'excluded' END AS result FROM scope LIMIT 1`;
+const verifyCaptureSql = permittedLogChannel("?5", false) + captureVerification;
+const verifyPrivateCaptureSql = permittedLogChannel("?5", true) + captureVerification;
 
-export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope: MessageLogScope, excludedChannels: readonly string[]) {
-    if (!excludedChannels.length) return await verifyMessageLogScope(stores, scope) ? "verified" : undefined;
-    const args = logScopeArgs(scope);
+export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope: MessageLogPlace, excludedChannels: readonly string[]) {
+    if (!excludedChannels.length) return await verifyMessageLogScope(stores, scope, true) ? "verified" : undefined;
+    const args = logScopeArgs(scope, true);
     if (!args) return;
     try {
-        const rows = await stores.sql<{ result: unknown; }>(verifyCaptureSql, ...args, JSON.stringify(excludedChannels));
+        const query = scope.guildId === null ? verifyPrivateCaptureSql : verifyCaptureSql;
+        const rows = await stores.sql<{ result: unknown; }>(query, ...args, JSON.stringify(excludedChannels));
         const result = rows.length === 1 ? rows[0].result : undefined;
         if (result === "verified" || result === "excluded") return result;
     } catch { }
@@ -115,15 +124,16 @@ export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope
 
 export function createMessageLoggerCache(stores: MessageLogStores) {
     return async function readMessage(
-        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false, checkMedia = false,
+        scope: MessageLogPlace, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false, checkMedia = false,
         webhook?: WebhookWitness
     ): Promise<Snapshot | undefined> {
-        const args = logScopeArgs(scope);
-        if (!args || !isSnowflake(id) || (webhook !== undefined && (!isSnowflake(webhook?.id) || !isSnowflake(webhook.authorId)))) return;
+        const privateChannel = scope.guildId === null;
+        const args = logScopeArgs(scope, true);
+        if (!args || !isSnowflake(id)
+            || (webhook !== undefined && (privateChannel || !isSnowflake(webhook?.id) || !isSnowflake(webhook.authorId)))) return;
         try {
-            const query = checkMentions
-                ? (checkMedia ? snapshotFullSql : snapshotMentionSql)
-                : (checkMedia ? snapshotMediaSql : snapshotSql);
+            const queries = privateChannel ? privateSnapshots : serverSnapshots;
+            const query = queries[Number(checkMentions) * 2 + Number(checkMedia)];
             const rows = await stores.sql<Row>(query, ...args, logCacheKey(scope.channelId, id), id,
                 JSON.stringify(excludedChannels), allowBots === true ? "1" : "0", webhook?.id ?? "", webhook?.authorId ?? "");
             if (rows.length !== 1) return;

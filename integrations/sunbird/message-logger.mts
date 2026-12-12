@@ -5,7 +5,7 @@
 
 import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
-import { logCacheDocument, messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { logCacheDocument, messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogPlace } from "./message-log-cache-scope.mts";
 import {
     createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
 } from "./message-logger-archive.mts";
@@ -48,7 +48,7 @@ type JournalEvent = CaptureEvent | { kind: "delete"; id: string; };
 type Tracked = MessageOrigin & { bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number; metadataRevision?: object; };
 type JournalRead = { event: JournalEvent; revoked: boolean; };
 type Journal = {
-    scope: MessageLogScope;
+    scope: MessageLogPlace;
     excludedAuthors: ReadonlySet<string>;
     excludedChannels: readonly string[];
     allowedAuthors?: ReadonlySet<string>;
@@ -77,7 +77,7 @@ type MessageContext = Place & { messageId: string; message?: MessageEvent & {
 }; };
 type InlineContext = { messageId: string; channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
 type InlineAccessory = { (): void; update?(messageId?: string): void; };
-type AuthorHistorySelection = { author: string; scope: MessageLogScope; } & (
+type AuthorHistorySelection = { author: string; scope: MessageLogPlace; } & (
     { live: Journal; saved?: never; } | { live?: never; saved: MessageLogSnapshot; }
 );
 type HistorySource = { live: Journal; stored?: never; } | { live?: never; stored: MessageLogSnapshot; };
@@ -89,7 +89,7 @@ type LoggerPreferences = Partial<Record<
     | "showEditDiffs" | "separatedDiffs" | "sortNewest" | "inlineEdits", boolean
 >> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; cacheLimit?: number; };
 type CaptureListKey = MessageLoggerExclusionKey | "whitelistedIds";
-type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
+type SettingKey = "messageLoggerEnabled" | "messageLoggerPrivateChannels" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreWebhooks" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
     | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
@@ -235,6 +235,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         messageLoggerEnabled: {
             type: "switch", title: "Autoriser un journal local des messages", default: preferences.enabled === true, onChange: stop
         },
+        messageLoggerPrivateChannels: {
+            type: "switch", title: "Autoriser le journal dans mes messages privés", default: false, onChange: stop
+        },
         messageLoggerLogEdits: { type: "switch", title: "Consigner les modifications", default: preferences.logEdits !== false, onChange: syncInline },
         messageLoggerLogDeletes: { type: "switch", title: "Consigner les suppressions", default: preferences.logDeletes !== false },
         messageLoggerDetectGhostPings: {
@@ -316,13 +319,16 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         })
     });
 
-    function selected(requireEnabled = true): MessageLogScope | undefined {
+    function selected(requireEnabled = true): MessageLogPlace | undefined {
         if (!active || (requireEnabled && !settings.messageLoggerEnabled)) return;
         try {
             const place = getPlace();
             const { currentUserId, channelId, guildId } = place;
-            if (isSnowflake(currentUserId) && isSnowflake(channelId) && isSnowflake(guildId)
-                && (account === undefined || account === currentUserId)) return { accountId: currentUserId, channelId, guildId };
+            if (!isSnowflake(currentUserId) || !isSnowflake(channelId) || (account !== undefined && account !== currentUserId)) return;
+            if (isSnowflake(guildId)) return { accountId: currentUserId, channelId, guildId };
+            if (guildId == null && (!requireEnabled || settings.messageLoggerPrivateChannels === true)) {
+                return { accountId: currentUserId, channelId, guildId: null };
+            }
         } catch { }
     }
 
@@ -497,9 +503,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         redrawInline();
     }
 
-    function recheckInlineChannel(event: ChannelEvent, ok: boolean) {
+    function recheckChannel(event: ChannelEvent, ok: boolean) {
+        if (ok === true && event?.guild_id == null && savedView?.scope.guildId === null
+            && event?.id === savedView.scope.channelId) {
+            savedView = undefined;
+            close();
+        }
         const expected = journal;
-        if (ok !== true || !expected || (!inlineAccessory && !inlineScopeCheck)
+        if (ok !== true || !expected || (!inlineAccessory && !inlineScopeCheck && expected.scope.guildId !== null)
             || event?.id !== expected.scope.channelId || (event.guild_id != null && event.guild_id !== expected.scope.guildId)
             || !current(expected)) return;
         if (event.nsfw === true || (typeof event.parent_id === "string" && expected.excludedChannels.includes(event.parent_id))) {
@@ -658,10 +669,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
-    async function purgeExpiredArchive(scope: MessageLogScope) {
+    async function purgeExpiredArchive(scope: MessageLogPlace) {
         if (!archive || !sameLogScope(scope, selected(false))) return;
         try {
-            if (await verifyMessageLogScope(cache, scope) && sameLogScope(scope, selected(false))) {
+            if (await verifyMessageLogScope(cache, scope, true) && sameLogScope(scope, selected(false))) {
                 archive.pruneExpired(scope.accountId, Date.now());
             }
         } catch { }
@@ -736,7 +747,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const { scope } = snapshot;
         const ticket = archiveOperation = {};
         const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
-        const verified = async () => current() && await verifyMessageLogScope(cache, scope) && current();
+        const verified = async () => current() && await verifyMessageLogScope(cache, scope, true) && current();
         const notify = (text: string) => { if (current()) ui.toast?.(text); };
         const changed = () => {
             if (!current()) return;
@@ -822,7 +833,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const { scope } = snapshot;
         const ticket = archiveOperation = {};
         const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
-        const verified = async () => current() && await verifyMessageLogScope(cache, scope) && current();
+        const verified = async () => current() && await verifyMessageLogScope(cache, scope, true) && current();
         const notify = (text: string) => { if (current()) ui.toast?.(text); };
         const accessError = "Impossible de vérifier l’accès à ce salon.";
         let bytes: Uint8Array | undefined;
@@ -989,7 +1000,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (!archive || archiveOperation || fromMenu?.() === false) return;
         const requireEnabled = action !== "erase";
         const scope = selected(requireEnabled);
-        if (!scope) return ui.toast?.("Ouvre un salon textuel de serveur pour gérer son historique enregistré.");
+        if (!scope) return ui.toast?.("Ouvre le salon textuel ou la conversation privée dont tu veux gérer l’historique.");
         const live = action === "save" ? journal : undefined;
         if (action === "save" && (!live || !current(live) || !live.events.length)) {
             return ui.toast?.("Aucune modification ni suppression à enregistrer pour ce salon.");
@@ -1004,7 +1015,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             && fromMenu?.() !== false
             && (action !== "save" || (retentionRevision === archiveRetentionRevision && retentionValue === settings.messageLoggerArchiveRetention));
         const notify = (text: string) => { if (stillSelected()) ui.toast?.(text); };
-        const verified = async () => stillSelected() && await verifyMessageLogScope(cache, scope) && stillSelected();
+        const verified = async () => stillSelected() && await verifyMessageLogScope(cache, scope, true) && stillSelected();
         try {
             if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
             if (action === "open") {
@@ -1045,11 +1056,20 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     function openJournal() {
         const scope = selected();
         if (scope) void start(scope);
-        else ui.toast?.("Active le journal puis ouvre un salon textuel de serveur.");
+        else ui.toast?.("Active le journal et ouvre un salon textuel. Pour un DM, autorise aussi le journal dans les messages privés.");
     }
 
-    async function start(scope: MessageLogScope) {
-        if (journal && current(journal)) return display(journal);
+    async function start(scope: MessageLogPlace) {
+        const privateChannel = scope.guildId === null;
+        if (journal && current(journal)) {
+            const existing = journal;
+            if (privateChannel) {
+                const allowed = await verifyMessageLoggerCapture(cache, scope, existing.excludedChannels);
+                if (!current(existing)) return;
+                if (allowed !== "verified") return stop();
+            }
+            return display(existing);
+        }
         if (consent) return;
         const cacheLimit = currentCacheLimit();
         if (cacheLimit === undefined) return ui.toast?.("Choisis un nombre de messages suivis disponible dans les paramètres du journal.");
@@ -1059,11 +1079,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (!users || !channels || !guilds) return ui.toast?.("Corrige les exclusions dans les paramètres du journal.");
         const allowed = readCaptureList(scope.accountId, "whitelistedIds");
         if (!allowed) return ui.toast?.("Corrige la liste d’autorisation dans les paramètres du journal.");
-        if (channels.ids.has(scope.channelId) || guilds.ids.has(scope.guildId)) {
+        if (channels.ids.has(scope.channelId) || (scope.guildId !== null && guilds.ids.has(scope.guildId))) {
             return ui.toast?.("Ce salon ou ce serveur est exclu du journal.");
         }
         const excludedChannels = [...channels.ids];
-        const allowedAuthors = allowed.ids.size && !allowed.ids.has(scope.channelId) && !allowed.ids.has(scope.guildId)
+        const allowedAuthors = allowed.ids.size && !allowed.ids.has(scope.channelId) && (scope.guildId === null || !allowed.ids.has(scope.guildId))
             ? allowed.ids : undefined;
         const ignoreBots = ignoresBots();
         const ignoreWebhooks = ignoresWebhooks();
@@ -1079,14 +1099,16 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (!stillSelected()) return false;
             if (result === "verified") return true;
             ui.toast?.(result === "excluded" ? "La catégorie de ce salon est exclue ou indisponible."
-                : "Le journal est disponible dans les salons textuels de serveur pris en charge.");
+                : privateChannel ? "Impossible de vérifier l’accès à cette conversation privée."
+                    : "Le journal est disponible dans les salons textuels de serveur pris en charge.");
             return false;
         };
         try {
             if (!await scopeAllowed()) return;
+            const target = privateChannel ? "cette conversation privée" : "ce salon";
             const choice = await confirm({
-                title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
-                    + (!ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
+                title, text: `Suivre les modifications et suppressions des nouveaux messages de ${target} pendant 30 minutes ? `
+                    + (!privateChannel && !ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
                     + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
                     + (indexMedia ? "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche. " : "")
                     + (allowedAuthors ? "Le suivi est limité aux auteurs de la liste d’autorisation. " : "")
@@ -1095,7 +1117,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
-            if (excludedChannels.length > 0 && (!await scopeAllowed() || !stillSelected())) return;
+            if ((privateChannel || excludedChannels.length > 0) && (!await scopeAllowed() || !stillSelected())) return;
             const next: Journal = {
                 scope, excludedAuthors: users.ids, excludedChannels, allowedAuthors, ignoreBots, ignoreWebhooks, cacheLimit, until: Date.now() + lifetime,
                 detectGhostPings, indexMedia, metadataUpdates: new Map(), inlineDeleted: new Set(),
@@ -1272,7 +1294,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     function observe(kind: GatewayEventKind, message: MessageEvent, ok: boolean) {
         const expected = journal;
         if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId) return;
-        const matchingGuild = message.guild_id === expected.scope.guildId;
+        const privateChannel = expected.scope.guildId === null;
+        const matchingGuild = privateChannel ? message.guild_id == null : message.guild_id === expected.scope.guildId;
         if (kind === "delete") {
             if (!matchingGuild) return;
             const ids = Array.isArray(message.ids) ? message.ids : [message.id];
@@ -1290,13 +1313,15 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } else {
             const id = message.id;
             if (!isSnowflake(id) || (!matchingGuild && message.guild_id != null)) return;
-            const origin = observedOrigin(message);
+            const origin = observedOrigin(message) ?? (privateChannel && kind === "edit" && message.author === undefined
+                && message.webhook_id == null ? knownOrigin(expected, id) : undefined);
             const bot = message.author?.bot;
             const edited = message.edited_timestamp ?? null;
             const validVersion = kind === "create" ? edited === null
                 : typeof edited === "string" && edited.length <= 40 && Number.isFinite(Date.parse(edited));
             const accepted = matchingGuild && origin !== undefined
-                && !(origin.webhookId && expected.ignoreWebhooks) && !ignoresAuthor(expected, origin.author) && expected.pending.length < maxPending
+                && !(origin.webhookId && (privateChannel || expected.ignoreWebhooks))
+                && !ignoresAuthor(expected, origin.author) && expected.pending.length < maxPending
                 && (bot === undefined || typeof bot === "boolean") && !(bot === true && expected.ignoreBots)
                 && (message.author?.system === undefined || message.author.system === false) && validVersion;
             if (kind === "edit" && (!expected.ignoreWebhooks || message.webhook_id != null)) {
@@ -1322,12 +1347,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         host.hook(gateway.messageUpdate, { after(message, ok) { observe("edit", message, ok); } });
         host.hook(gateway.messageDelete, { after(message, ok) { observe("delete", message, ok); } });
         if (gateway.messageDeleteBulk) host.hook(gateway.messageDeleteBulk, { after(message, ok) { observe("delete", message, ok); } });
-        if (gateway.channelUpdate) host.hook(gateway.channelUpdate, { after: recheckInlineChannel });
+        if (gateway.channelUpdate) host.hook(gateway.channelUpdate, { after: recheckChannel });
         if (gateway.channelDelete) host.hook(gateway.channelDelete, { after(message, ok) {
-            if (ok === true && journal && message?.id === journal.scope.channelId) stop();
+            const scope = journal?.scope ?? savedView?.scope;
+            if (ok === true && scope && message?.id === scope.channelId
+                && (message.guild_id == null || message.guild_id === scope.guildId)) stop();
         } });
         if (gateway.guildDelete) host.hook(gateway.guildDelete, { after(message, ok) {
-            if (ok === true && journal && message?.id === journal.scope.guildId) stop();
+            if (ok === true && journal?.scope.guildId != null && message?.id === journal.scope.guildId) stop();
         } });
     } catch { return; }
     function messageInScope(context: MessageContext) {
@@ -1341,7 +1368,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             || message.channel_id !== scope.channelId || (guildId != null && guildId !== scope.guildId)
             || (message.guild_id != null && message.guild_id !== scope.guildId)
             || resolveSunbirdCommandAccount(ui, context) !== scope.accountId
-            || (message.type !== 0 && message.type !== 19) || !origin || (origin.webhookId && expected.ignoreWebhooks)
+            || (message.type !== 0 && message.type !== 19) || !origin
+            || (origin.webhookId && (scope.guildId === null || expected.ignoreWebhooks))
             || !hasVisibleMessageFlags(message.flags)
             || (message.deleted != null && message.deleted !== false) || message.deleted_at != null
             || (message.redacted != null && message.redacted !== false)
@@ -1418,7 +1446,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         discardCaptures(expected, ids);
     }
 
-    function authorMenuTarget(context: MenuContext, scope: MessageLogScope) {
+    function authorMenuTarget(context: MenuContext, scope: MessageLogPlace) {
         return context?.target === "user" && isSnowflake(context.id) && context.userId === context.id
             && context.currentUserId === scope.accountId ? context.id : undefined;
     }
@@ -1427,7 +1455,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return entries.some(entry => entry.authorId === author);
     }
 
-    function eligibleSavedAuthor(snapshot: MessageLogSnapshot, scope: MessageLogScope, author: string) {
+    function eligibleSavedAuthor(snapshot: MessageLogSnapshot, scope: MessageLogPlace, author: string) {
         const now = Date.now();
         return snapshot === savedView && sameLogScope(snapshot.scope, scope) && now >= snapshot.savedAt && now < snapshot.expiresAt
             && hasAuthorHistory(snapshot.entries, author);
@@ -1459,7 +1487,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     display(choice.live, 0, selection);
                 }
             } else if (archive && !archiveOperation && eligibleSavedAuthor(choice.saved, scope, author)
-                && await verifyMessageLogScope(cache, scope) && stillSelected() && !archiveOperation
+                && await verifyMessageLogScope(cache, scope, true) && stillSelected() && !archiveOperation
                 && eligibleSavedAuthor(choice.saved, scope, author) && archive.matchesStored(choice.saved, Date.now())) {
                 openSaved(choice.saved, 0, selection);
             }
@@ -1474,7 +1502,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function channelHistoryAction(saved: boolean) {
-        let offered: { scope: MessageLogScope; live?: Journal; generation: number; } | undefined;
+        let offered: { scope: MessageLogPlace; live?: Journal; generation: number; } | undefined;
         return ui.addMenuAction?.({
             target: "channel",
             label: saved ? "Historique enregistré de ce salon" : "Historique de ce salon",
@@ -1622,7 +1650,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         ],
         execute(_args, context) {
             const scope = selected();
-            if (!scope || context.channelId !== scope.channelId
+            if (!scope || context.channelId !== scope.channelId || (context.guildId != null && context.guildId !== scope.guildId)
                 || resolveSunbirdCommandAccount(ui, context) !== scope.accountId) return;
             switch (context.subcommand?.[0]) {
                 case "demarrer": void start(scope); break;

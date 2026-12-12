@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveMaxBytes } from "../message-logger-archive.mts";
+import { parseMessageLoggerImport } from "../message-logger-import.mts";
 
 const scope = { accountId: "123456789012345678", guildId: "223456789012345678", channelId: "323456789012345678" };
 const now = Date.parse("2026-12-12T10:00:00Z");
@@ -83,6 +84,26 @@ test("separates scopes and purges the expired payload only for the verified acco
     assert.ok(deletes.every(key => !key.includes(otherAccount.accountId)));
     archive.pruneExpired(otherAccount.accountId, now + messageLogArchiveLifetimeMs);
     assert.equal(records.size, 0);
+});
+
+test("separates private copies from guild and other-account copies and round-trips the native export", () => {
+    const { archive, records } = fixture();
+    const privateScope = { ...scope, guildId: null };
+    const otherScope = { ...privateScope, accountId: "923456789012345678" };
+    for (const candidate of [scope, privateScope, otherScope]) {
+        assert.equal(archive.save(archive.prepare(candidate, [event], now), now), "saved");
+    }
+    assert.equal(records.size, 3);
+    const snapshot = archive.open(privateScope, now);
+    assert.deepEqual(snapshot.scope, privateScope);
+    const bytes = archive.exportSnapshot(snapshot, now);
+    assert.deepEqual(parseMessageLoggerImport(bytes, privateScope, now, text => text), [{
+        kind: "edit", timestamp: event.timestamp, before: "a", after: "b"
+    }]);
+    assert.equal(parseMessageLoggerImport(bytes, scope, now, text => text), undefined);
+    assert.equal(parseMessageLoggerImport(bytes, otherScope, now, text => text), undefined);
+    assert.deepEqual(archive.prepareEraseAccount(scope.accountId).erase(), { status: "erased", count: 2 });
+    assert.deepEqual(archive.open(otherScope, now)?.scope, otherScope);
 });
 
 test("clears every physical local snapshot of one account without reading other accounts or settings", () => {

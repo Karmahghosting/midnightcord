@@ -1209,3 +1209,69 @@ test("rejects malformed or obsolete native search drafts and resets search after
     assert.equal(input().initial, "");
     assert.equal(f.last().sections[0].text, "Aucune mention directe enregistrée.");
 });
+
+
+test("filters verified mentions by deletion and shows the deletion time without restoring their links or content", async t => {
+    let clock = Date.parse("2026-01-02T03:04:05.000Z");
+    t.mock.method(Date, "now", () => clock);
+    const f = fixture(t, { deletes: true, saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+
+    const first = f.event();
+    const second = f.event("823456789012345678");
+    for (const mention of [first, second]) {
+        f.cache(mention);
+        f.push(mention);
+    }
+    await f.flush();
+    f.click("Messages supprimés");
+    assert.ok(f.last().sections.some(row => row.text === "Aucune mention supprimée dans ce salon."));
+
+    f.pushDelete(first, false);
+    f.pushDelete({ ...first, guild_id: another });
+    f.pushDelete({ channel_id: otherChannel, guild_id: guild, ids: [second.id] });
+    f.click("Actualiser");
+    assert.ok(f.last().sections.some(row => row.text === "Aucune mention supprimée dans ce salon."));
+
+    clock += 1_000;
+    f.pushDelete(first);
+    clock += 1_000;
+    f.pushDelete({ channel_id: channel, guild_id: guild, ids: [first.id, second.id, "923456789012345678"] });
+    const readCount = f.queries.length;
+    f.click("Actualiser");
+    const rows = f.last().sections;
+    assert.deepEqual(rows.filter(row => row.text?.includes("Message supprimé")).map(row => row.text), [
+        "Mention directe · 2026-01-02 03:04:05 UTC · Message supprimé le 2026-01-02 03:04:07 UTC · Nouvelle",
+        "Mention directe · 2026-01-02 03:04:05 UTC · Message supprimé le 2026-01-02 03:04:06 UTC · Nouvelle"
+    ]);
+    assert.ok(rows.some(row => row.text === "Filtre · Messages supprimés"));
+    assert.ok(!rows.some(row => row.text?.includes(privateFixture)));
+    assert.ok(!rows.flatMap(row => row.buttons ?? []).some(button =>
+        ["Voir l’aperçu", "Copier le lien", "Exporter les mentions"].includes(button.label)));
+    assert.equal(f.queries.length, readCount);
+});
+
+test("discards a pending verified snapshot when the observed mention was deleted and refuses its replay", async t => {
+    const f = fixture(t, { deletes: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    const receipt = f.pauseNextRead();
+    f.push();
+    assert.equal(f.queries.at(-1).rows[0].result, "verified");
+
+    f.pushDelete();
+    receipt.resolve();
+    await f.flush();
+    const queryCount = f.queries.length;
+    f.push();
+    await f.flush();
+    assert.equal(f.queries.length, queryCount);
+    f.run("afficher");
+    assert.ok(f.last().sections.some(row => row.text === "Aucune mention directe enregistrée."));
+    f.click("Messages supprimés");
+    assert.ok(f.last().sections.some(row => row.text === "Aucune mention supprimée dans ce salon."));
+});
