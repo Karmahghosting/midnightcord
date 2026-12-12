@@ -60,6 +60,7 @@ interface Host {
     onUnload(cleanup: () => void): void;
     ui: SunbirdGifMenu & {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         openPage(page: Page): PageHandle;
         openRevocablePage?(page: Page): PageHandle & { revoke(): void; };
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
@@ -242,6 +243,13 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         : undefined;
     const folderTools = reader && registerSunbirdGifFolders(host, reader,
         accountId => active && (activeAccount === undefined || activeAccount === accountId));
+    const importLocalFolder = folderTools?.importLocal;
+    const importGifFolder = importLocalFolder && function (current = () => true) {
+        if (!active || !current()) return;
+        const accountId = currentAccount();
+        if (!accountId) return toast("Compte Discord actif indisponible.");
+        return importLocalFolder(accountId, current, toast);
+    };
     const autoShare = reader && typeof host.sleep === "function"
         ? createSunbirdNativeGifSharing(
             reader,
@@ -988,13 +996,21 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     function folderButtons(accountId: string | undefined): Button[] {
         if (!folderTools || !accountId) return [];
-        return [{
+        const buttons: Button[] = [{
             label: "Mes dossiers GIF",
             onPress() {
                 const selectedView = displayedView;
                 void folderTools.edit(accountId, () => active && selectedView === view && selectedView === displayedView, toast);
             }
         }];
+        if (importGifFolder) buttons.push({
+            label: "Importer un dossier GIF",
+            onPress() {
+                const selectedView = displayedView;
+                void importGifFolder(() => selectedView === view && selectedView === displayedView && currentAccount() === accountId);
+            }
+        });
+        return buttons;
     }
 
     function pairingSections(): Section[] {
@@ -1261,6 +1277,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     return {
         title, description: "Retrouvez les GIF que vos teams partagent avec vous.",
+        openFromSettings() {
+            if (!active) return;
+            if (typeof host.ui.currentPlace === "function") backpackAccount = currentAccount();
+            showTeams();
+        },
         observeAccount(context: CommandContext) { backpackAccount = currentAccount(context); },
         buttons: [{ label: "Ouvrir Teams GIF", onPress: showTeams }]
     };

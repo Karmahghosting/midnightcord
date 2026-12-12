@@ -140,6 +140,27 @@ test("Cloud is reachable from native settings and discovers the local picker whe
     assert.deepEqual(candidate.clipboard, []);
 });
 
+test("the built desktop bundle opens local GIF-folder import from native settings without a Teams session", async () => {
+    const sizes = [];
+    const fetch = () => assert.fail("Opening local folders must not send a Teams request.");
+    const storage = {
+        get() { assert.fail("Cancelling the picker must not read any local folders."); },
+        set() { assert.fail("Cancelling the picker must not create any local folders."); }
+    };
+    const f = await startFixture("desktop-suite-entry.mjs", { fetch, storage,
+        async chooseLocalFile(options) { sizes.push(options.maxBytes); return null; }
+    });
+    f.descriptor.midnightcordGifTeams.onPress();
+    const page = f.privatePages.at(-1);
+    assert.equal(page.title, "Teams GIF");
+    const action = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Importer un dossier GIF");
+    assert.ok(action);
+    action.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sizes, [1024 * 1024]);
+    assert.deepEqual(f.sheets, []);
+});
+
 test("the built desktop bundle imports a Vencord export from native settings without Cloud", async () => {
     const data = new TextEncoder().encode(JSON.stringify({
         settings: { plugins: { PreviewMessage: { enabled: true } } }

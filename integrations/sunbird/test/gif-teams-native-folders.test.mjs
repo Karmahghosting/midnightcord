@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
+import { maxSunbirdGifFolderExportBytes } from "../gif-folder-import.mts";
 import { registerSunbirdGifFolders, SunbirdGifFolderRemovedError } from "../gif-teams-native-folders.mts";
 
 const firstAccount = "1290070000000000001";
@@ -32,7 +33,7 @@ function exportFile(...folders) {
     };
 }
 
-function fixture(initial = {}, { nativeMenu = false, nativeCommands = false } = {}) {
+function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile } = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
     const dialogs = [];
@@ -65,6 +66,7 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false } = 
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
             ...(nativeCommands && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
+            chooseLocalFile,
             choose: sheet => enqueue("choice", sheet),
             showSheet: sheet => enqueue("confirmation", sheet),
             toast: message => toasts.push(message),
@@ -386,8 +388,78 @@ test("imports one Classic collection as a reusable local folder with only existi
     assert.doesNotMatch(JSON.stringify(f.writes), /https|private-fixture|fixture-signed/);
     assert.equal(f.registry(secondAccount), undefined);
     assert.match(f.replies.at(-1), /Dossier importé · 2 GIF/);
+    assert.ok(file.data.some(byte => byte !== 0), "the command does not own its attached bytes");
     const imported = f.registry(firstAccount).folders.at(-1);
     assert.deepEqual(f.controller.resumeAutomaticSharing(firstAccount, imported.id).select([first, second, missing]), [first, second]);
+});
+
+test("the native picker opens only on an identified account and wipes bytes before the existing import review", async () => {
+    const saved = gif(1);
+    const file = exportFile({ name: "Dossier à reprendre", gifs: [saved, gif(2)] });
+    const requests = [];
+    async function chooseLocalFile(options) {
+        requests.push(options);
+        return file.data;
+    }
+    assert.equal(fixture({}, { chooseLocalFile }).controller.importLocal, undefined);
+    assert.equal(fixture({}, { nativeCommands: true }).controller.importLocal, undefined);
+    const f = fixture({}, { nativeCommands: true, chooseLocalFile });
+    f.setFavorites(firstAccount, [saved]);
+    const pending = f.controller.importLocal(firstAccount, () => true, message => f.toasts.push(message));
+    const choosing = await f.takeDialog("choice", /Dossier GifCollections/);
+    assert.deepEqual(requests, [{ maxBytes: maxSunbirdGifFolderExportBytes }]);
+    assert.ok(file.data.every(byte => byte === 0));
+    f.select(choosing, /^Dossier à reprendre/);
+    const confirming = await f.takeDialog("confirmation", /Dossier à reprendre/);
+    assert.match(confirming.sheet.text, /1 GIF déjà dans vos favoris Discord/);
+    assert.match(confirming.sheet.text, /1 GIF absents ou non partageables/);
+    assert.deepEqual(f.writes, []);
+    f.select(confirming, "Créer le dossier");
+    await pending;
+    assert.deepEqual(f.folders(firstAccount), [{ name: "Dossier à reprendre", selected: [fingerprint(saved)] }]);
+    assert.match(f.toasts[0], /Dossier importé · 1 GIF/);
+});
+
+test("the shared folder lock covers the picker and its stale bytes cannot cross an account switch", async () => {
+    const selected = Promise.withResolvers();
+    const file = exportFile({ name: "Dossier d’un autre compte", gifs: [gif(1)] });
+    let opens = 0;
+    const f = fixture({}, { nativeCommands: true, chooseLocalFile() { opens++; return selected.promise; } });
+    const local = accountId => f.controller.importLocal(accountId, () => true, message => f.toasts.push(message));
+    const pending = local(firstAccount);
+    await local(firstAccount);
+    assert.match(f.toasts.at(-1), /déjà en cours/);
+    await f.run("importer", { fichier: file });
+    assert.match(f.replies.at(-1), /déjà en cours/);
+    assert.equal(opens, 1);
+    f.switchTo(secondAccount);
+    selected.resolve(file.data);
+    await pending;
+    assert.ok(file.data.every(byte => byte === 0));
+    assert.deepEqual(f.dialogs, []);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.favoriteReads, []);
+});
+
+test("the GIF file picker handles cancellation, malformed input, size limits and picker failures", async () => {
+    const malformed = Buffer.from('{"private": "fixture-local-value"}');
+    const oversized = Buffer.alloc(maxSunbirdGifFolderExportBytes + 1, 200);
+    const inputs = [null, malformed, oversized];
+    const f = fixture({}, { nativeCommands: true, async chooseLocalFile() {
+        if (inputs.length) return inputs.shift();
+        throw new Error("fixture-local-path");
+    } });
+    const start = () => f.controller.importLocal(firstAccount, () => true, message => f.toasts.push(message));
+    for (let count = 0; count < 4; count++) await start();
+    assert.ok(malformed.every(byte => byte === 0));
+    assert.equal(oversized.at(-1), 0);
+    assert.equal(f.toasts.length, 3);
+    assert.match(f.toasts[0], /export JSON valide/);
+    assert.match(f.toasts[1], /1 Mio au maximum/);
+    assert.match(f.toasts[2], /Impossible d’ouvrir l’export GifCollections/);
+    assert.doesNotMatch(f.toasts.join(" "), /fixture-local/);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dialogs, []);
 });
 
 test("folder import declines a cancelled, stale or conflicting selection", async () => {

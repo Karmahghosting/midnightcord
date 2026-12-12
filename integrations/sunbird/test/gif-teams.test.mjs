@@ -45,7 +45,7 @@ function response(data, status = 200) {
 }
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
-    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile
 } = {}) {
     const calls = [];
     const pages = [];
@@ -79,6 +79,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             ...(nativeCommands && { currentPlace: () => ({ ...place }) }),
             showSheet,
             choose,
+            chooseLocalFile,
             openPage: spec => openNativePage(spec, false),
             ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
@@ -111,7 +112,10 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     const execute = (value = code) => run("midnightcord-teams", { code: value });
     const switchAccount = userId => accountListeners.forEach(listener => listener(userId));
     const unload = () => cleanup.splice(0).forEach(listener => listener());
-    return { calls, pages, replies, copied, toasts, commands, command: commands.get("midnightcord-teams"), place, open, button, press, execute, run, flush, switchAccount, unload };
+    return {
+        calls, pages, replies, copied, toasts, commands, command: commands.get("midnightcord-teams"),
+        place, open, button, press, execute, run, flush, switchAccount, unload, observeAccount: module.observeAccount
+    };
 }
 
 function temporaryCloud(getAuthorization) {

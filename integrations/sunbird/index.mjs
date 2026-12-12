@@ -96,13 +96,21 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let openModuleSettings;
     let openCloudSettings;
     let importExport;
+    let openGifTeams;
     const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
         && typeof host.onUnload === "function";
+    const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
     const definitions = {
         midnightcordPlugins: {
             type: "button", title: "Plugins Midnightcord",
             onPress() { openModuleSettings?.(); }
         },
+        ...(canRegisterGifTeams && {
+            midnightcordGifTeams: {
+                type: "button", title: "Teams GIF",
+                onPress() { openGifTeams?.(); }
+            }
+        }),
         ...(canRegisterCloud && typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function" && {
             midnightcordImportExport: {
                 type: "button", title: "Importer un export",
@@ -432,9 +440,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);
     }
-    if (typeof host.fetch === "function" && typeof host.commands?.register === "function"
-        && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function") {
-        addModule(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
+    if (canRegisterGifTeams) {
+        const gifTeams = registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing);
+        openGifTeams = gifTeams.openFromSettings;
+        addModule(gifTeams);
     }
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
     registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {

@@ -6,7 +6,7 @@
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 
-const maxExportBytes = 1_048_576;
+export const maxSunbirdGifFolderExportBytes = 1_048_576;
 export const maxSunbirdGifSelectionLength = 1_500_000;
 const maxFolders = 100;
 export const maxSunbirdGifShareItems = 1_000;
@@ -149,7 +149,7 @@ export function normalizeSunbirdGifRows(rows: readonly unknown[]) {
 
 export function readSunbirdGifFolderExport(file: unknown) {
     const bytes = file instanceof Uint8Array ? file : record(file)?.data;
-    if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > maxExportBytes) {
+    if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > maxSunbirdGifFolderExportBytes) {
         throw new SunbirdGifFolderImportError("invalid_export");
     }
 

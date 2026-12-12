@@ -8,7 +8,7 @@ import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
-    maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
+    maxSunbirdGifFolderExportBytes, maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
     readSunbirdGifFolderExport, SunbirdGifFolderImportError
 } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-client.mjs";
@@ -41,6 +41,7 @@ interface Host {
     }): void; };
     ui: SunbirdGifMenu & {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(text: string): void;
@@ -299,9 +300,15 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         }
     }
 
-    async function importFolder(accountId: string, valid: IsCurrent, options: Record<string, unknown>) {
+    async function importFolder(accountId: string, valid: IsCurrent, file: unknown, desiredName?: unknown, owned = false) {
         try {
-            const exported = readSunbirdGifFolderExport(options.fichier);
+            let exported;
+            try {
+                if (!valid()) return;
+                exported = readSunbirdGifFolderExport(file);
+            } finally {
+                if (owned && file instanceof Uint8Array) file.fill(0);
+            }
             const folders = exported.folders.filter(folder => folder.count > 0);
             if (!folders.length) return "Cet export ne contient aucun dossier GIF à importer.";
             const chosen = await choose({
@@ -310,7 +317,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             });
             const selectedFolder = Number.isSafeInteger(chosen) ? folders[chosen] : undefined;
             if (!selectedFolder || !valid()) return;
-            const name = folderName(options.nom ?? selectedFolder.name);
+            const name = folderName(desiredName ?? selectedFolder.name);
             if (!name) return "Renseignez l’option nom pour choisir un nom de dossier valide de 1 à 64 caractères.";
             checkNewFolder(load(accountId), name);
             const { gifs, skipped } = exported.selectFolder(selectedFolder.index);
@@ -513,7 +520,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
     command("midnightcord-dossier-importer", "Créer un dossier local à partir d’un export GifCollections", [
         { name: "fichier", description: "Export JSON GifCollections", type: "attachment", required: true },
         { ...nameOption, description: "Nouveau nom facultatif du dossier", required: false }
-    ], importFolder);
+    ], (accountId, valid, options) => importFolder(accountId, valid, options.fichier, options.nom));
 
     command("midnightcord-dossier-modifier", "Sélectionner les favoris Discord à ranger dans un dossier", [], editFolder);
     command("midnightcord-dossier-deplacer", "Déplacer des favoris GIF entre deux dossiers locaux", [], moveBetweenFolders);
@@ -550,7 +557,18 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         return "Dossier supprimé.";
     });
 
+    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
+        ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
     return {
+        importLocal: chooseLocalFile && function (accountId: string, current: IsCurrent, report: (message: string) => void) {
+            const stillSelected = () => resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId && current();
+            return runForAccount(accountId, stillSelected, async valid => {
+                let bytes;
+                try { bytes = await chooseLocalFile({ maxBytes: maxSunbirdGifFolderExportBytes }); }
+                catch { return "Impossible d’ouvrir l’export GifCollections."; }
+                if (bytes !== null) return importFolder(accountId, valid, bytes, undefined, true);
+            }, report);
+        },
         edit(accountId: string, current: IsCurrent, report: (message: string) => void) {
             return runForAccount(accountId, current, valid => editFolder(accountId, valid), report);
         },
