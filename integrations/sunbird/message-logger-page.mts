@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+export type MessageLogEntry = {
+    kind: "edit" | "delete";
+    messageId: string;
+    timestamp: number;
+    before: string;
+    after?: string;
+};
+
+type Button = { label: string; onPress(): void; };
+export type MessageLogSection = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+
+const title = "Historique des messages";
+const pageSize = 3;
+const maximumPreview = 2_000;
+
+function preview(text: string) {
+    if (!text.length) return "Aucun texte.";
+    if (text.length <= maximumPreview) return text;
+    let end = maximumPreview - 1;
+    const last = text.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    return text.slice(0, end) + "…";
+}
+
+function dateLabel(timestamp: number) {
+    const date = new Date(timestamp);
+    if (!Number.isFinite(date.getTime())) return "Date indisponible.";
+    const two = (value: number) => String(value).padStart(2, "0");
+    return `${two(date.getUTCDate())}/${two(date.getUTCMonth() + 1)}/${date.getUTCFullYear()} à `
+        + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
+}
+
+export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], page: number, navigate: (nextPage: number) => void): {
+    title: string;
+    sections: MessageLogSection[];
+} {
+    if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
+    const lastPage = Math.ceil(entries.length / pageSize) - 1;
+    const current = Math.min(lastPage, Math.max(0, Number.isFinite(page) ? Math.trunc(page) : 0));
+    const start = current * pageSize;
+    const sections: MessageLogSection[] = [];
+
+    if (lastPage > 0) sections.push({ type: "text", text: `Page ${current + 1} sur ${lastPage + 1}` });
+    for (const entry of entries.slice(start, start + pageSize)) {
+        const edit = entry.kind === "edit";
+        sections.push({ type: "text", title: edit ? "Message modifié" : "Message supprimé", text: dateLabel(entry.timestamp) });
+        sections.push({ type: "text", title: edit ? "Avant" : "Dernier texte enregistré", text: preview(entry.before) });
+        if (edit) sections.push({ type: "text", title: "Après",
+            text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
+    }
+
+    const buttons: Button[] = [];
+    if (current > 0) buttons.push({ label: "Page précédente", onPress() { navigate(current - 1); } });
+    if (current < lastPage) buttons.push({ label: "Page suivante", onPress() { navigate(current + 1); } });
+    if (buttons.length) sections.push({ type: "buttons", buttons });
+    return { title, sections };
+}

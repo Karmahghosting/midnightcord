@@ -1,0 +1,147 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { createMessageLoggerCache } from "../message-logger-cache.mts";
+
+const accountId = "123456789012345678";
+const guildId = "223456789012345678";
+const channelId = "323456789012345678";
+const messageId = "423456789012345678";
+const authorId = "523456789012345678";
+const differentId = "623456789012345678";
+const scope = { accountId, guildId, channelId };
+const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
+
+function fixture(t) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec(
+        "CREATE TABLE meta(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+        + "CREATE TABLE channels(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+        + "CREATE TABLE messages(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+    );
+    let calls = 0;
+    let lastRows;
+    const stores = {
+        async sql(query, ...args) {
+            assert.equal(this, stores);
+            calls++;
+            lastRows = db.prepare(query).all(...args);
+            return lastRows;
+        }
+    };
+    const encode = obj => Buffer.from(JSON.stringify(obj));
+    const set = Object.fromEntries(["meta", "channels", "messages"].map(name =>
+        [name, db.prepare("INSERT OR REPLACE INTO " + name + "(k,v) VALUES (?,?)")]));
+    function owner(fields = {}) {
+        set.meta.run("me", encode({ id: accountId, privateFixture: "not selected", ...fields }));
+    }
+    function channel(fields = {}, rowKey = key(guildId, channelId)) {
+        set.channels.run(rowKey, encode({ id: channelId, guild_id: guildId, type: 0, ...fields }));
+    }
+    function message(fields = {}, rowKey = key(channelId, messageId)) {
+        set.messages.run(rowKey, encode({
+            id: messageId, channel_id: channelId, guild_id: guildId, author: { id: authorId },
+            type: 0, content: "Bonjour", flags: 0, edited_timestamp: null, ...fields
+        }));
+    }
+    owner();
+    channel();
+    return {
+        db, set, owner, channel, message, read: createMessageLoggerCache(stores),
+        calls: () => calls, rows: () => lastRows?.map(row => ({ ...row }))
+    };
+}
+
+test("reads only the exact padded, account-bound text snapshot from native-shaped SQLite BLOB rows", async t => {
+    const f = fixture(t);
+    const editedTimestamp = "2026-12-11T18:21:04.504928+00:00";
+    f.message({
+        guild_id: undefined, flags: undefined, type: 19, content: "édité 🎨\ntexte",
+        edited_timestamp: editedTimestamp,
+        attachments: [{ url: "https://example.invalid/fixture-do-not-select" }],
+        embeds: [{ description: "fixture-do-not-select" }]
+    });
+    const expected = { state: "present", authorId, editedTimestamp, content: "édité 🎨\ntexte" };
+    assert.deepEqual(await f.read(scope, messageId), expected);
+    assert.deepEqual(f.rows(), [expected]);
+    assert.equal(f.calls(), 1);
+    f.message({ content: "", edited_timestamp: undefined });
+    assert.deepEqual(await f.read(scope, messageId), { state: "present", authorId, editedTimestamp: null, content: "" });
+});
+
+test("only a missing exact key after proving the cache owner and guild text channel reports absence", async t => {
+    const f = fixture(t);
+    f.message({}, key(channelId, differentId));
+    f.message({}, channelId + ":" + messageId);
+    f.message({}, key(differentId, messageId));
+    assert.deepEqual(await f.read(scope, messageId), { state: "absent" });
+    assert.equal(await f.read({ ...scope, accountId: differentId }, messageId), undefined);
+    assert.equal(await f.read({ ...scope, guildId: differentId }, messageId), undefined);
+    assert.equal(await f.read({ ...scope, channelId: differentId }, messageId), undefined);
+
+    f.message();
+    f.db.prepare("DELETE FROM messages WHERE k=?").run(key(channelId, messageId));
+    assert.deepEqual(await f.read(scope, messageId), { state: "absent" });
+    f.set.messages.run(key(channelId, messageId), Buffer.from("{invalid"));
+    assert.equal(await f.read(scope, messageId), undefined);
+
+    f.owner({ id: differentId });
+    assert.equal(await f.read(scope, messageId), undefined);
+    f.set.meta.run("me", Buffer.from("!"));
+    assert.equal(await f.read(scope, messageId), undefined);
+    f.owner();
+    f.set.channels.run(key(guildId, channelId), Buffer.from("!"));
+    assert.equal(await f.read(scope, messageId), undefined);
+});
+
+test("rejects malformed, migrated, or non-text channel rows even when the message key is absent", async t => {
+    const f = fixture(t);
+    for (const fields of [
+        { id: differentId }, { guild_id: differentId }, { type: "0" }, { type: 1 },
+        { type: 5 }, { type: 11 }, { nsfw: true }, { flags: 1 << 17 }, { flags: -1 }
+    ]) {
+        f.channel(fields);
+        assert.equal(await f.read(scope, messageId), undefined, JSON.stringify(fields));
+    }
+    // The host's padded key establishes guild identity when the document omits it.
+    f.channel({ guild_id: undefined });
+    assert.deepEqual(await f.read(scope, messageId), { state: "absent" });
+    f.channel({ guild_id: undefined }, guildId + ":" + channelId);
+    f.db.prepare("DELETE FROM channels WHERE k=?").run(key(guildId, channelId));
+    assert.equal(await f.read(scope, messageId), undefined);
+});
+
+test("disallowed content, inconsistent identities and invalid texts never become missing rows", async t => {
+    const f = fixture(t);
+    for (const fields of [
+        { id: differentId }, { channel_id: differentId }, { guild_id: differentId },
+        { author: undefined }, { author: { id: "_invalid_" } }, { type: 7 }, { type: "0" },
+        { webhook_id: differentId }, { author: { id: authorId, bot: true } }, { author: { id: authorId, system: true } },
+        { flags: 1 << 6 }, { flags: 1 << 7 }, { flags: 1 << 14 }, { flags: 1 << 15 }, { flags: 4294967296 },
+        { redacted: true }, { deleted: true }, { deleted_at: "2026-12-11T12:06:13Z" },
+        { content: ["not text"] }, { content: "some ||hidden|| text" }, { content: "truncated\u0000text" },
+        { content: "back\u202efront" }, { content: "💚".repeat(4001) },
+        { edited_timestamp: "2026-02-29T18:21:04.504928+00:00" }, { edited_timestamp: 0 },
+        { author: { id: authorId + "\u0000" } },
+        { edited_timestamp: "2026-12-11T18:21:04Z\u0000other" },
+        { edited_timestamp: "2026-12-11T18:21:04Z\n" }
+    ]) {
+        f.message(fields);
+        assert.equal(await f.read(scope, messageId), undefined, JSON.stringify(fields).slice(0, 100));
+    }
+    f.message({ content: "💚".repeat(4000), edited_timestamp: "2024-02-29T12:06:13Z" });
+    assert.equal((await f.read(scope, messageId)).content.length, 8000);
+});
+
+test("invalid arguments and unsupported SQL never produce a positive or negative witness", async t => {
+    const f = fixture(t);
+    assert.equal(await f.read(scope, "invalid"), undefined);
+    assert.equal(await f.read({ ...scope, guildId: "123' OR 1 = 1" }, messageId), undefined);
+    assert.equal(f.calls(), 0);
+    f.db.exec("DROP TABLE messages");
+    assert.equal(await f.read(scope, messageId), undefined);
+});

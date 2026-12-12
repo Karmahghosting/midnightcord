@@ -20,6 +20,7 @@ import { startMidnightcord } from "./index.mjs";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
+import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
@@ -46,7 +47,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         discord: phoenix.discord,
         gateway: phoenix.gateway,
         stores: phoenix.stores,
-        on: typeof phoenix.on === "function" ? phoenix.on.bind(phoenix) : undefined
+        on: typeof phoenix.on === "function" ? phoenix.on.bind(phoenix) : undefined,
+        hook: typeof phoenix.hook === "function" ? phoenix.hook.bind(phoenix) : undefined
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
@@ -66,6 +68,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
+        [registerMessageLogger(host), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [registerMidnightcordAI(host, preferences.MidnightcordAI), "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
