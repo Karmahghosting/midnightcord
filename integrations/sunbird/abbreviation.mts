@@ -11,9 +11,10 @@ import { inspectSecretText } from "./secret-guard-detector.mts";
 type MatchMode = "word" | "exact";
 type Entry = { abbrev: string; phrase: string; };
 type Place = { currentUserId?: string | null; channelId?: string | null; };
-type Scope = { account: string; channel: string; };
+type Scope = { account: string; channel: string | null; };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type Option = { name: string; description: string; type: "text"; maxLength: number; required: true; };
 type Context = Place & { subcommand?: string[]; options?: Record<string, unknown>; reply(text: string): void; };
@@ -31,6 +32,7 @@ interface Host {
             abbreviationMatchMode: { type: "select"; title: string; default: MatchMode; options: { value: MatchMode; label: string; }[]; };
             abbreviationCaseSensitive: { type: "switch"; title: string; default: boolean; onChange(): void; };
             abbreviationEntries: { type: "text"; title: string; description: string; default: string; multiline: true; onChange(): void; };
+            abbreviationOpen?: { type: "button"; title: string; onPress(): void; };
         }): Settings;
     };
     commands?: { register(command: {
@@ -41,6 +43,7 @@ interface Host {
     }): (() => void) | void; };
     ui?: {
         currentPlace?(): Place;
+        supportsRevocablePageInput?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
         toast?(text: string): void;
     };
@@ -49,6 +52,9 @@ interface Host {
 }
 
 const title = "Abréviations";
+const manageLabel = "Gérer les abréviations";
+const shortcutError = "Indique un raccourci de 1 à 32 lettres, chiffres, tirets ou underscores.";
+const duplicateError = "Ce raccourci est déjà enregistré.";
 const maximumEntries = 64;
 const maximumEntriesLength = 16_384;
 const maximumMessageLength = 4_000;
@@ -101,11 +107,15 @@ function containsSecret(value: string) {
     return findings === "tooLong" || findings.length > 0;
 }
 
+function canOpenEditor(host: Host) {
+    return typeof host.ui?.currentPlace === "function" && typeof host.ui.openRevocablePage === "function"
+        && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function";
+}
+
 function abbreviationEditor(host: Host, settings: Settings) {
     const { ui, commands } = host;
     if (typeof ui?.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
-        || typeof commands?.register !== "function" || typeof host.onUnload !== "function"
-        || typeof host.onAccountSwitch !== "function") return;
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const nativeUi = ui;
     const currentPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
@@ -118,7 +128,8 @@ function abbreviationEditor(host: Host, settings: Settings) {
         try {
             const here = currentPlace();
             const account = context ? resolveSunbirdCommandAccount(nativeUi, context) : here.currentUserId;
-            if (isSnowflake(account) && account === here.currentUserId && isSnowflake(here.channelId)) return { account, channel: here.channelId };
+            const channel = isSnowflake(here.channelId) ? here.channelId : null;
+            if (isSnowflake(account) && account === here.currentUserId && (!context || channel)) return { account, channel };
         } catch { }
     }
 
@@ -134,40 +145,117 @@ function abbreviationEditor(host: Host, settings: Settings) {
         try { previous?.revoke(); } catch { }
     }
 
-    function list(selected: Scope, offset = 0) {
-        close();
-        const ticket = view;
-        const current = () => view === ticket && valid(selected);
-        if (!current()) return;
-        const rows = parseRows(settings.abbreviationEntries);
-        const entries = rows && [...entryMap(rows, settings.abbreviationCaseSensitive)];
-        const position = Math.min(offset, Math.max(0, Math.ceil((entries?.length ?? 0) / pageSize) - 1) * pageSize);
-        const sections: Section[] = entries?.length
-            ? entries.slice(position, position + pageSize).map(([abbrev, phrase]) => ({ type: "text", title: abbrev,
-                text: containsSecret(phrase) ? "[valeur sensible masquée]" : phrase }))
-            : [{ type: "text", text: rows ? "Aucune abréviation enregistrée." : "La liste d’abréviations est invalide." }];
-        const buttons: Button[] = [];
-        if (position > 0) buttons.push({ label: "Page précédente", onPress() { if (current()) list(selected, position - pageSize); } });
-        if (entries && position + pageSize < entries.length) buttons.push({ label: "Page suivante", onPress() { if (current()) list(selected, position + pageSize); } });
-        if (buttons.length) sections.push({ type: "buttons", buttons });
-        try {
-            const shown = open({ title, sections });
-            if (current()) page = shown;
-            else shown.revoke();
-        } catch { if (current()) nativeUi.toast?.("Impossible d’ouvrir les abréviations."); }
+    function notice(text: string) { try { nativeUi.toast?.(text); } catch { } }
+
+    function setter() {
+        return Object.getOwnPropertyDescriptor(settings, "abbreviationEntries")?.set;
     }
 
-    function update(selected: Scope, context: Context, action: "ajouter" | "supprimer") {
-        const reply = (text: string) => { if (valid(selected)) context.reply(text); };
-        const set = Object.getOwnPropertyDescriptor(settings, "abbreviationEntries")?.set;
+    function present(selected: Scope, heading: string, render: (guard: () => boolean) => Section[]) {
+        close();
+        const ticket = view;
+        const raw = settings.abbreviationEntries;
+        const caseSensitive = settings.abbreviationCaseSensitive;
+        const current = () => view === ticket && valid(selected) && settings.abbreviationEntries === raw
+            && settings.abbreviationCaseSensitive === caseSensitive;
+        if (!current()) return;
+        try {
+            const shown = open({ title: heading, sections: render(current) });
+            if (current()) page = shown;
+            else shown.revoke();
+        } catch { if (current()) notice("Impossible d’ouvrir les abréviations."); }
+    }
+
+    function guardedButton(current: () => boolean, label: string, action: () => void): Button {
+        return { label, onPress() { if (current()) action(); } };
+    }
+
+    function safeLabel(abbrev: string) {
+        return containsSecret(abbrev) ? "Raccourci masqué" : abbrev;
+    }
+
+    function newPhrase(selected: Scope, abbrev: string, position: number) {
+        present(selected, "Ajouter une abréviation", current => [
+            { type: "text", title: "Raccourci", text: abbrev },
+            { type: "input", label: "Texte de remplacement", maxLength: maximumPhraseLength, onSubmit(phrase) {
+                if (current() && update(selected, { raccourci: abbrev, phrase }, "ajouter", notice)) list(selected, position);
+            } },
+            { type: "buttons", buttons: [guardedButton(current, "Retour aux abréviations", () => list(selected, position))] }
+        ]);
+    }
+
+    function confirmRemoval(selected: Scope, abbrev: string, position: number) {
+        present(selected, "Supprimer une abréviation", current => [
+            { type: "text", title: "Raccourci", text: safeLabel(abbrev) },
+            { type: "buttons", buttons: [
+                guardedButton(current, "Supprimer", () => {
+                    if (update(selected, { raccourci: abbrev }, "supprimer", notice)) list(selected, position);
+                }),
+                guardedButton(current, "Annuler", () => list(selected, position))
+            ] }
+        ]);
+    }
+
+    function list(selected: Scope, offset = 0) {
+        present(selected, title, current => {
+            const rows = parseRows(settings.abbreviationEntries);
+            const caseSensitive = settings.abbreviationCaseSensitive;
+            const entries = [...entryMap(rows ?? [], caseSensitive)];
+            const position = Math.min(offset, Math.max(0, Math.ceil(entries.length / pageSize) - 1) * pageSize);
+            const sections: Section[] = [];
+            const canEdit = Boolean(rows && setter() && nativeUi.supportsRevocablePageInput === true);
+            if (canEdit && rows && rows.length < maximumEntries) sections.push({
+                type: "input", label: "Ajouter une abréviation", maxLength: maximumSpellingLength,
+                onSubmit(value) {
+                    if (!current()) return;
+                    const abbrev = newShortcut(value);
+                    if (!abbrev) return notice(shortcutError);
+                    const key = keyFor(abbrev, caseSensitive);
+                    if (entries.some(([existing]) => existing === key)) return notice(duplicateError);
+                    newPhrase(selected, abbrev, position);
+                }
+            });
+            for (const [abbrev, phrase] of entries.slice(position, position + pageSize)) {
+                const label = safeLabel(abbrev);
+                sections.push({ type: "text", title: label, text: containsSecret(phrase) ? "[valeur sensible masquée]" : phrase });
+                if (canEdit) sections.push({
+                    type: "buttons", buttons: [guardedButton(current, `Supprimer « ${label} »`, () => confirmRemoval(selected, abbrev, position))]
+                });
+            }
+            if (!entries.length) sections.push({
+                type: "text", text: rows ? "Aucune abréviation enregistrée." : "La liste d’abréviations est invalide."
+            });
+            const navigation: Button[] = [];
+            if (position > 0) navigation.push(guardedButton(current, "Page précédente", () => list(selected, position - pageSize)));
+            if (position + pageSize < entries.length) navigation.push(guardedButton(current, "Page suivante", () => list(selected, position + pageSize)));
+            if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
+            return sections;
+        });
+    }
+
+    function openFromSettings() {
+        if (!active) return;
+        if (settings.abbreviationEnabled !== true) return notice("Active les abréviations dans les réglages Midnightcord.");
+        const selected = scope();
+        if (selected) list(selected);
+        else notice("Compte Discord actif indisponible.");
+    }
+
+    function newShortcut(value: unknown) {
+        const abbrev = spelling(spelling(value)?.toLowerCase());
+        if (abbrev && !containsSecret(abbrev)) return abbrev;
+    }
+
+    function update(selected: Scope, options: Record<string, unknown> | undefined, action: "ajouter" | "supprimer", report: (text: string) => void) {
+        const reply = (text: string) => { if (valid(selected)) report(text); };
+        const set = setter();
         if (!set) return reply("Cette version de Sunbird ne permet pas de modifier la liste depuis une commande.");
         const raw = settings.abbreviationEntries;
         const rows = parseRows(raw);
         if (!rows) return reply("Corrige d’abord la liste JSON dans les réglages des abréviations.");
 
-        const shortcut = spelling(context.options?.raccourci);
-        const abbrev = action === "ajouter" ? spelling(shortcut?.toLowerCase()) : shortcut;
-        if (!abbrev) return reply("Indique un raccourci de 1 à 32 lettres, chiffres, tirets ou underscores.");
+        const abbrev = action === "ajouter" ? newShortcut(options?.raccourci) : spelling(options?.raccourci);
+        if (!abbrev) return reply(shortcutError);
         const caseSensitive = settings.abbreviationCaseSensitive;
         const key = keyFor(abbrev, caseSensitive);
         const matches = (row: unknown) => {
@@ -176,9 +264,9 @@ function abbreviationEditor(host: Host, settings: Settings) {
         };
         let next: unknown[];
         if (action === "ajouter") {
-            const addition = entry({ abbrev, phrase: context.options?.phrase });
+            const addition = entry({ abbrev, phrase: options?.phrase });
             if (!addition || containsSecret(addition.phrase)) return reply("Indique une phrase valide de 512 caractères maximum, sans identifiant secret.");
-            if (rows.some(matches)) return reply("Ce raccourci est déjà enregistré.");
+            if (rows.some(matches)) return reply(duplicateError);
             if (rows.length === maximumEntries) return reply("La liste contient déjà 64 entrées.");
             next = [...rows, addition];
         } else {
@@ -194,12 +282,13 @@ function abbreviationEditor(host: Host, settings: Settings) {
             if (settings.abbreviationEntries !== value) return reply("Impossible d’enregistrer la liste des abréviations.");
             close();
             reply(action === "ajouter" ? "Abréviation ajoutée." : "Abréviation supprimée.");
+            return true;
         } catch { reply("Impossible d’enregistrer la liste des abréviations."); }
     }
 
     const option = (name: string, description: string, maxLength: number): Option => ({ name, description, type: "text", maxLength, required: true });
     const shortcut = option("raccourci", "Abréviation", maximumSpellingLength);
-    const removeCommand = commands.register({
+    const removeCommand = commands?.register?.({
         name: "midnightcord-abreviations", description: "Gérer ses abréviations locales",
         subcommands: [
             { name: "liste", description: "Afficher les abréviations" },
@@ -211,15 +300,15 @@ function abbreviationEditor(host: Host, settings: Settings) {
             if (!selected) return;
             const action = context.subcommand?.[0];
             if (action === "liste") list(selected);
-            else if (action === "ajouter" || action === "supprimer") update(selected, context, action);
+            else if (action === "ajouter" || action === "supprimer") update(selected, context.options, action, text => context.reply(text));
         }
     });
     host.onAccountSwitch(close);
     host.onUnload(() => { active = false; close(); removeCommand?.(); });
-    return { close, buttons: [{ label: "Voir les abréviations", onPress() {
-        const selected = scope();
-        if (selected) list(selected);
-    } }] };
+    return {
+        close, openFromSettings,
+        buttons: [{ label: nativeUi.supportsRevocablePageInput === true ? manageLabel : "Voir les abréviations", onPress: openFromSettings }]
+    };
 }
 
 export function registerAbbreviation(host: Host, defaults: { enabled?: boolean; matchMode?: string; caseSensitive?: boolean; } = {}) {
@@ -235,7 +324,10 @@ export function registerAbbreviation(host: Host, defaults: { enabled?: boolean; 
         abbreviationEntries: {
             type: "text", title: "Liste des abréviations", default: "[]", multiline: true,
             description: 'Un tableau JSON de 64 entrées au maximum, comme [{"abbrev":"rdv","phrase":"rendez-vous"}].', onChange: refresh
-        }
+        },
+        ...(canOpenEditor(host) && {
+            abbreviationOpen: { type: "button", title: manageLabel, onPress: () => editor?.openFromSettings() }
+        })
     });
     editor = abbreviationEditor(host, settings);
 

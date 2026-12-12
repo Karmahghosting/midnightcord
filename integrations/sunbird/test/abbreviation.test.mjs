@@ -59,7 +59,7 @@ const scope = { currentUserId: "123456789012345678", channelId: "123456789012345
 const otherId = "123456789012345680";
 const testSecret = `ghp_${"Ab3C4d5E".repeat(5)}`;
 
-function editorFixture({ writable = true, acceptsWrites = true, nativePages = true } = {}) {
+function editorFixture({ writable = true, acceptsWrites = true, nativePages = true, nativeInput = false, commands = true } = {}) {
     let place = scope;
     let command;
     let onSwitch;
@@ -70,6 +70,7 @@ function editorFixture({ writable = true, acceptsWrites = true, nativePages = tr
     const values = {};
     const writes = [];
     const replies = [];
+    const toasts = [];
     const pages = [];
     const host = {
         settings: { define(schema) {
@@ -85,23 +86,26 @@ function editorFixture({ writable = true, acceptsWrites = true, nativePages = tr
         } },
         ui: {
             currentPlace: () => place,
+            toast(text) { toasts.push(text); },
+            ...(nativeInput && { supportsRevocablePageInput: true }),
             ...(nativePages && { openRevocablePage(spec) {
                 const page = { spec, revoked: false, revoke() { this.revoked = true; } };
                 pages.push(page);
                 return page;
             } })
         },
-        commands: { register(spec) { command = spec; return () => { removed = true; }; } },
+        ...(commands && { commands: { register(spec) { command = spec; return () => { removed = true; }; } } }),
         onAccountSwitch(listener) { onSwitch = listener; },
         onUnload(listener) { onUnload = listener; }
     };
     const tool = registerAbbreviation(host, { enabled: true });
     return {
-        ...tool, values, writes, replies, pages,
+        ...tool, values, writes, replies, toasts, pages,
         get command() { return command; },
         get raw() { return raw; },
         get removed() { return removed; },
-        rawRules(text) { raw = text; definitions.abbreviationEntries.onChange(); },
+        rawRules(text, notify = true) { raw = text; if (notify) definitions.abbreviationEntries.onChange(); },
+        openSettings() { definitions.abbreviationOpen.onPress(); },
         change(key, value) { values[key] = value; definitions[key].onChange(); },
         switchTo(next) { place = next; onSwitch(); },
         unload() { onUnload(); },
@@ -246,4 +250,79 @@ test("abbreviation writes need a supported setter, verified account and channel,
     f.run("ajouter", { raccourci: "ok64", phrase: "très bien" });
     assert.match(f.replies.at(-1), /déjà 64/);
     assert.equal(f.writes.length, 0);
+});
+
+
+function currentInput(f) {
+    return f.pages.at(-1)?.spec.sections.find(section => section.type === "input");
+}
+
+function currentButton(f, label) {
+    return f.pages.at(-1)?.spec.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+}
+
+test("manages Classic shortcuts from native settings and Backpack without a command or active conversation", () => {
+    const f = editorFixture({ nativeInput: true, commands: false });
+    f.switchTo({ ...scope, channelId: null });
+    const retained = { abbrev: "prévu", phrase: "C’est prévu", untouched: true };
+    f.rawRules(JSON.stringify([retained]));
+    assert.equal(f.command, undefined);
+
+    f.openSettings();
+    assert.equal(currentInput(f).label, "Ajouter une abréviation");
+    const previous = f.pages.at(-1);
+    currentInput(f).onSubmit(" ÉQ ");
+    assert.equal(previous.revoked, true);
+    assert.equal(currentInput(f).label, "Texte de remplacement");
+    currentInput(f).onSubmit(" Toute l’équipe ");
+    assert.deepEqual(JSON.parse(f.raw), [retained, { abbrev: "éq", phrase: "Toute l’équipe" }]);
+    assert.equal(f.transform("éq"), "Toute l’équipe");
+
+    f.module.buttons[0].onPress();
+    currentButton(f, "Supprimer « éq »").onPress();
+    currentButton(f, "Annuler").onPress();
+    assert.equal(f.writes.length, 1);
+    currentButton(f, "Supprimer « éq »").onPress();
+    currentButton(f, "Supprimer").onPress();
+    assert.deepEqual(JSON.parse(f.raw), [retained]);
+    assert.equal(f.transform("éq"), "éq");
+    assert.deepEqual(f.toasts, ["Abréviation ajoutée.", "Abréviation supprimée."]);
+});
+
+test("validates native abbreviation edits and discards stale account or settings callbacks", () => {
+    const f = editorFixture({ nativeInput: true });
+    f.rawRules(JSON.stringify([{ abbrev: "rdv", phrase: "rendez-vous" }]));
+    f.openSettings();
+    currentInput(f).onSubmit("bad shortcut");
+    assert.match(f.toasts.at(-1), /1 à 32/);
+    currentInput(f).onSubmit("RDV");
+    assert.match(f.toasts.at(-1), /déjà enregistré/);
+    currentInput(f).onSubmit("ok");
+    currentInput(f).onSubmit(testSecret);
+    assert.match(f.toasts.at(-1), /sans identifiant secret/);
+    const stale = currentInput(f);
+    f.switchTo({ ...scope, currentUserId: otherId });
+    stale.onSubmit("Not for this account");
+
+    f.openSettings();
+    currentButton(f, "Supprimer « rdv »").onPress();
+    const remove = currentButton(f, "Supprimer");
+    const replacement = JSON.stringify([{ abbrev: "rdv", phrase: "version modifiée" }]);
+    f.rawRules(replacement, false);
+    remove.onPress();
+    assert.equal(f.raw, replacement);
+    assert.deepEqual(f.writes, []);
+    assert.ok(!JSON.stringify({ pages: f.pages, toasts: f.toasts }).includes(testSecret));
+});
+
+test("native settings lists existing abbreviations on read-only or older hosts", () => {
+    for (const options of [{ nativeInput: true, writable: false }, { nativeInput: false }]) {
+        const f = editorFixture(options);
+        f.rawRules(JSON.stringify([{ abbrev: "rdv", phrase: "rendez-vous" }]));
+        f.openSettings();
+        assert.equal(currentInput(f), undefined);
+        assert.equal(currentButton(f, "Supprimer « rdv »"), undefined);
+        assert.ok(f.pages.at(-1).spec.sections.some(section => section.text === "rendez-vous"));
+        f.unload();
+    }
 });
