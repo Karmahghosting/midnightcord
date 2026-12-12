@@ -21,7 +21,7 @@ const link = id => `discord://-/channels/${guild}/${channel}/${id}`;
 const userMenu = { target: "user", id: author, userId: author, currentUserId: account };
 const channelMenu = { target: "channel", id: channel, channelId: channel, currentUserId: account };
 
-function fixture(t, { enabled = true, omit } = {}) {
+function fixture(t, { enabled = true, omit, get } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels", "messages"]) {
@@ -39,6 +39,7 @@ function fixture(t, { enabled = true, omit } = {}) {
     const urls = [];
     const toasts = [];
     const requests = [];
+    const apiRequests = [];
     const results = [];
     let switchAccount, unload, schema, pending, openError;
     const host = {
@@ -56,6 +57,10 @@ function fixture(t, { enabled = true, omit } = {}) {
             openUrl(url) { if (openError) throw openError; urls.push(url); },
             toast: value => toasts.push(value)
         },
+        ...(get && { discord: { async getForForeground(...args) {
+            apiRequests.push(args);
+            return get(...args);
+        } } }),
         stores: { async sql(query, ...values) {
             requests.push(values);
             const args = Object.fromEntries(values.map((value, i) => ["?" + (i + 1), value]));
@@ -70,7 +75,7 @@ function fixture(t, { enabled = true, omit } = {}) {
     if (omit) delete host.ui[omit];
     const module = registerLastActive(host, { enabled });
     return {
-        module, host, menus, urls, toasts, requests, results, place, put,
+        module, host, menus, urls, toasts, requests, apiRequests, results, place, put,
         get schema() { return schema; },
         updateChannel(overrides) { put("channels", key(guild, channel), { ...room, ...overrides }); },
         message(id, fields = {}, roomId = channel) {
@@ -156,7 +161,7 @@ test("does not use a wrong or unsafe context, even when pressed directly", t => 
     assert.equal(room.visible(notOpen), false);
     room.onPress(notOpen);
     const tracked = { ...f.place };
-    for (const changes of [{ guildId: null }, { currentUserId: null }, { channelId: null }]) {
+    for (const changes of [{ guildId: "invalid" }, { currentUserId: null }, { channelId: null }]) {
         Object.assign(f.place, tracked, changes);
         assert.equal(user.visible(userMenu), false);
         user.onPress(userMenu);
@@ -240,4 +245,82 @@ test("requires native menu, navigation and foreground capabilities", t => {
         assert.equal(f.menus.size, 0);
         assert.equal(f.schema, undefined);
     }
+});
+
+const indexedMessage = (overrides = {}) => ({ id: newerMessage, channel_id: channel, guild_id: guild, type: 0, author: { id: author }, ...overrides });
+const indexResponse = (rows, extra = {}) => ({ status: 200, ok: true, text: () => JSON.stringify({ messages: rows, ...extra }) });
+const indexPath = (id = author) => "/guilds/" + guild + "/messages/search?channel_id=" + channel + "&author_id=" + id + "&sort_by=timestamp&sort_order=desc&limit=1";
+
+test("a native scoped host searches Discord for the exact active guild channel and author on request", async t => {
+    const f = fixture(t, { get: (_owner, path) => indexResponse([[indexedMessage({ author: { id: path.includes("author_id=" + account) ? account : author } })]]) });
+    const menu = f.menus.get("user");
+    assert.equal(menu.visible(userMenu), true);
+    assert.deepEqual(f.requests, []);
+    assert.deepEqual(f.apiRequests, []);
+    menu.onPress(userMenu);
+    await setImmediate();
+    assert.deepEqual(f.requests, [[account, key(guild, channel), channel, guild]]);
+    assert.deepEqual(f.apiRequests, [[account, indexPath()]]);
+    assert.deepEqual(f.urls, [link(newerMessage)]);
+    f.menus.get("channel").onPress(channelMenu);
+    await setImmediate();
+    assert.deepEqual(f.apiRequests.at(-1), [account, indexPath(account)]);
+    assert.deepEqual(f.urls, [link(newerMessage), link(newerMessage)]);
+});
+
+test("indexed results never open foreign, expired, multiple or nonvisible hits", async t => {
+    const failures = [
+        indexResponse([[indexedMessage({ channel_id: otherChannel })]]),
+        indexResponse([[indexedMessage({ guild_id: otherGuild })]]),
+        indexResponse([[indexedMessage({ author: { id: account } })]]),
+        indexResponse([[indexedMessage({ flags: 1 << 6 })]]),
+        indexResponse([[indexedMessage({ deleted_at: "2026-12-12" })]]),
+        indexResponse([[indexedMessage(), indexedMessage({ id: olderMessage })]]),
+        indexResponse([[indexedMessage()]], { doing_deep_historical_index: true }),
+        indexResponse([]),
+        { status: 202, ok: true, text() { assert.fail("Indexing has no result"); } },
+        { status: 403, ok: false, text() { assert.fail("Denied search cannot be decoded"); } }
+    ];
+    for (const response of failures) {
+        const f = fixture(t, { get: () => response });
+        f.message(olderMessage);
+        f.menus.get("user").onPress(userMenu);
+        await setImmediate();
+        assert.equal(f.apiRequests.length, 1);
+        assert.deepEqual(f.urls, []);
+        assert.equal(f.toasts.length, 1);
+    }
+});
+
+test("search is not sent for an unverified room and ignores its response after the foreground changes", async t => {
+    const denied = fixture(t, { get: () => assert.fail("Wrong room must not reach Discord") });
+    denied.updateChannel({ flags: 1 << 17 });
+    denied.menus.get("user").onPress(userMenu);
+    await setImmediate();
+    assert.deepEqual(denied.apiRequests, []);
+    const gate = Promise.withResolvers();
+    const f = fixture(t, { get: () => gate.promise });
+    f.menus.get("user").onPress(userMenu);
+    await setImmediate();
+    assert.equal(f.apiRequests.length, 1);
+    f.switchTo(otherAccount);
+    gate.resolve({ status: 200, ok: true, text() { assert.fail("Stale response cannot be consumed"); } });
+    await setImmediate();
+    assert.deepEqual(f.urls, []);
+});
+
+test("native DM scope with no guild field reads one bounded private cache and never searches a guild", async t => {
+    const f = fixture(t, { get: () => assert.fail("Private channel must use the exact cache") });
+    delete f.place.guildId;
+    f.message(newerMessage, { guild_id: undefined });
+    f.put("channels", key("0", channel), { id: channel, type: 1 });
+    f.menus.get("user").onPress(userMenu);
+    await setImmediate();
+    assert.deepEqual(f.urls, ["discord://-/channels/@me/" + channel + "/" + newerMessage]);
+    assert.deepEqual(f.requests, [[account, key("0", channel), channel, "", channel.padStart(20, "0"), author]]);
+    f.put("channels", key("0", channel), { id: channel, type: 1, is_message_request: true });
+    f.menus.get("user").onPress(userMenu);
+    await setImmediate();
+    assert.equal(f.urls.length, 1);
+    assert.deepEqual(f.apiRequests, []);
 });

@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { decodeGuildAuthorMessage, guildAuthorMessagePath } from "./guild-message-search.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mjs";
 
-type Place = { currentUserId: string | null; channelId: string | null; guildId: string | null; };
+type Place = { currentUserId: string | null; channelId: string | null; guildId?: string | null; };
 type MessageContext = {
     currentUserId: string | null;
     channelId: string | null;
@@ -31,7 +32,7 @@ interface Host {
     settings: { define(schema: {
         jumpToEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly jumpToEnabled: boolean; }; };
-    discord?: { get?(path: string): Promise<ReadResponse>; };
+    discord?: { get?(path: string): Promise<ReadResponse>; getForForeground?(account: string, path: string): Promise<ReadResponse>; };
     ui: {
         currentPlace?(): Place;
         addMessageAction?(options: {
@@ -67,11 +68,10 @@ function parse(response: ReadResponse): unknown {
     return JSON.parse(text);
 }
 
-function exactMessage(entry: unknown, scope: Scope, author?: string) {
+function exactMessage(entry: unknown, scope: Scope) {
     const message = object(entry);
     if (!isSnowflake(message?.id) || message.channel_id !== scope.channel
         || (message.guild_id != null && message.guild_id !== scope.guild)
-        || (author !== undefined && object(message.author)?.id !== author)
         || (message.flags !== undefined && (typeof message.flags !== "number" || !hasVisibleMessageFlags(message.flags)))) return;
     return message.id;
 }
@@ -83,6 +83,8 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const get = discord.get.bind(discord);
+    const read = typeof discord.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
+    const request = (scope: Scope, path: string) => read ? read(scope.account, path) : get(path);
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     let active = true;
@@ -112,8 +114,8 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
         try {
             const place = ui.currentPlace?.();
             if (isSnowflake(place?.currentUserId) && isSnowflake(place.channelId)
-                && (place.guildId === null || isSnowflake(place.guildId))) {
-                return { account: place.currentUserId, channel: place.channelId, guild: place.guildId };
+                && (place.guildId == null || isSnowflake(place.guildId))) {
+                return { account: place.currentUserId, channel: place.channelId, guild: place.guildId ?? null };
             }
         } catch { }
     }
@@ -173,24 +175,19 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
         };
         try {
             if ("author" in selected) {
-                const path = `/guilds/${selected.guild}/messages/search?channel_id=${selected.channel}&author_id=${selected.author}&sort_by=timestamp&sort_order=${order}&limit=1`;
-                const reply = await get(path);
+                const path = guildAuthorMessagePath(selected, selected.author, order);
+                const reply = await request(selected, path);
                 if (!current()) return;
-                if (reply.status === 202) return notify("Discord indexe encore les messages de ce salon.");
-                if (reply.status !== 200 || reply.ok !== true) return notify(unavailable);
-                const body = object(parse(reply));
-                if (body?.doing_deep_historical_index === true) return notify("Discord indexe encore les messages de ce salon.");
-                const found = body?.messages;
-                if (Array.isArray(found) && found.length === 0) return notify("Aucun message de cet auteur trouvé dans ce salon.");
-                const id = Array.isArray(found) && found.length === 1 && Array.isArray(found[0]) && found[0].length === 1
-                    ? exactMessage(found[0][0], selected, selected.author) : undefined;
-                if (!id) return notify(unavailable);
-                return present(selected, id, order === "asc" ? "Premier message de cet auteur" : "Dernier message de cet auteur", current);
+                const result = decodeGuildAuthorMessage(reply, selected, selected.author);
+                if (result.kind === "indexing") return notify("Discord indexe encore les messages de ce salon.");
+                if (result.kind === "empty") return notify("Aucun message de cet auteur trouvé dans ce salon.");
+                if (result.kind !== "found") return notify(unavailable);
+                return present(selected, result.id, order === "asc" ? "Premier message de cet auteur" : "Dernier message de cet auteur", current);
             }
 
             if (selected.guild === null) {
                 // A missing guild ID alone does not establish that the channel is a DM.
-                const response = await get(`/channels/${selected.channel}`);
+                const response = await request(selected, `/channels/${selected.channel}`);
                 if (!current()) return;
                 if (response.status !== 200 || response.ok !== true) return notify(unavailable);
                 const channel = object(parse(response));
@@ -198,7 +195,7 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
                     || (channel.type !== 1 && channel.type !== 3)) return notify(unavailable);
             }
             if (!current()) return;
-            const response = await get(`/channels/${selected.channel}/messages?limit=1`);
+            const response = await request(selected, `/channels/${selected.channel}/messages?limit=1`);
             if (!current()) return;
             if (response.status !== 200 || response.ok !== true) return notify(unavailable);
             const found = parse(response);

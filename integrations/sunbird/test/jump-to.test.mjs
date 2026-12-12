@@ -44,10 +44,16 @@ function fixture(enabled = true, capabilities = {}) {
             settings = { jumpToEnabled: schema.jumpToEnabled.default };
             return settings;
         } },
-        discord: { async get(...args) {
-            requests.push(args);
-            return responder(args[0]);
-        } },
+        discord: {
+            async get(...args) {
+                requests.push(args);
+                return responder(args[0]);
+            },
+            ...(capabilities.scoped && { async getForForeground(...args) {
+                requests.push(args);
+                return responder(args[1]);
+            } })
+        },
         ui: {
             currentPlace: () => ({ ...place }),
             addMessageAction(action) {
@@ -254,4 +260,16 @@ test("the module requires foreground snapshots and revocable result pages", () =
         assert.deepEqual(f.messageActions, []);
         assert.deepEqual(f.channelActions, []);
     }
+});
+
+test("native JumpTo uses the scoped account and accepts an omitted guild field on a proven DM", async () => {
+    const f = fixture(true, { scoped: true });
+    delete f.place.guildId;
+    f.handleRequest(async path => path === "/channels/" + channel
+        ? success({ id: channel, type: 1 }) : success([one()]));
+    assert.equal(f.channelMenu.visible(channelMenu), true);
+    f.channelMenu.onPress(channelMenu);
+    await setImmediate();
+    assert.deepEqual(f.requests, [[account, "/channels/" + channel], [account, "/channels/" + channel + "/messages?limit=1"]]);
+    assert.match(f.pages[0].sections[0].text, /\/channels\/@me\//u);
 });
