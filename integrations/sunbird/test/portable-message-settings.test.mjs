@@ -274,6 +274,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
         NoReplyMention: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         ReplyPingControl: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
+        ToastNotifications: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         Quoter: "時".repeat(32),
         AnonymiseFileNames: "時".repeat(64),
         AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),
@@ -300,6 +301,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;
+        else if (field.key === "toastNotificationsTimeout") value = 15;
+        else if (field.key === "toastNotificationsMax") value = 5;
         else if (field.key === "musicControlsLyricsDelay") value = -2500;
         else if (field.key === "imageZoomFactor") value = 49.99999999999999;
         else if (field.key === "imageZoomDiameter") value = 999.9999999999999;

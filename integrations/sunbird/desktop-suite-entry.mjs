@@ -74,6 +74,7 @@ import { registerShowConnections } from "./show-connections.mts";
 import { registerSongLink } from "./song-link.mts";
 import { registerStreaks } from "./streaks.mts";
 import { registerTimezones } from "./timezones.mts";
+import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
@@ -141,6 +142,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert), "keywordNotifyEnabled"],
+        [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications, quietHours?.allowAlert), "toastNotificationsEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
