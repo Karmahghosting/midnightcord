@@ -30,7 +30,7 @@ function fixture(t, privateKind) {
     const cachedGuild = activeGuild ?? "0";
     const gateway = {
         ready: "ready", voiceStateUpdate: "single", voiceStateUpdateBatch: "batch",
-        channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildDelete: "guildDelete",
+        channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildCreate: "guildCreate", guildDelete: "guildDelete",
         callCreate: "callCreate", callDelete: "callDelete", channelRecipientRemove: "channelRecipientRemove"
     };
     const observers = new Map(), pages = [], reads = [], prompts = [], waits = [];
@@ -182,6 +182,94 @@ test("EventLogs voice begins with silent peer baselines and treats partial or du
     assert.deepEqual(f.logs(), []);
     f.emit("voiceStateUpdateBatch", [f.state(user), f.state(user, { channel_id: elsewhere })]);
     assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("the complete guild snapshot identifies the first arrival and an immediate departure in the foreground call", async t => {
+    const f = fixture(t);
+    await f.start();
+    const own = f.state(user, { guild_id: undefined });
+    const inRoom = f.state(peer, { guild_id: undefined, member: { user: { id: peer, username: "Contact confirmé" } } });
+    const outOfRoom = f.state(otherPeer, { guild_id: undefined, channel_id: elsewhere, member: { user: { id: otherPeer, username: "Autre salon" } } });
+    f.emit("guildCreate", { id: guild, voice_states: [own, inRoom, outOfRoom] });
+    f.action("Actualiser");
+    assert.deepEqual(f.logs(), []);
+    f.single(peer, { channel_id: null });
+    f.single(otherPeer, { member: { user: { id: otherPeer, username: "Contact arrivé" } } });
+    f.single(otherPeer, { member: { user: { id: otherPeer, username: "Contact arrivé" } } });
+    f.action("Actualiser");
+    assert.deepEqual(f.logs().map(row => row.title), ["A rejoint le salon vocal", "A quitté le salon vocal"]);
+    assert.match(f.logs()[0].text, /^Contact arrivé\n/u);
+    assert.match(f.logs()[1].text, /^Contact confirmé\n/u);
+    assert.doesNotMatch(JSON.stringify(f.logs()), /Autre salon/u);
+});
+
+test("the private call snapshot tracks changes during consent without logging them", async t => {
+    const f = fixture(t, 3);
+    f.enable();
+    f.ready();
+    f.emit("callCreate", { channel_id: channel, voice_states: [f.state(user), f.state(peer)] });
+
+    const decision = Promise.withResolvers();
+    f.decide(decision.promise);
+    f.open();
+    await tick();
+    f.single(otherPeer);
+    decision.resolve(0);
+    await tick();
+
+    f.single(otherPeer);
+    f.action("Actualiser");
+    await tick();
+    assert.deepEqual(f.logs(), []);
+
+    f.single(otherPeer, { channel_id: null });
+    f.single(otherPeer, { session_id: "new-peer-session" });
+    f.action("Actualiser");
+    await tick();
+    assert.deepEqual(f.logs().map(row => row.title), ["A rejoint l’appel", "A quitté l’appel"]);
+    assert.match(f.logs()[0].text, /^Membre du groupe\n/u);
+});
+
+test("the private call snapshot records a new arrival only for a verified recipient", async t => {
+    const f = fixture(t, 3);
+    f.enable();
+    f.ready();
+    f.emit("callCreate", { channel_id: channel, voice_states: [f.state(user), f.state(peer)] });
+    f.open();
+    await tick();
+
+    f.single(elsewhere);
+    f.single(otherPeer);
+    f.action("Actualiser");
+    await tick();
+    assert.deepEqual(f.logs().map(row => row.title), ["A rejoint l’appel"]);
+    assert.match(f.logs()[0].text, /^Membre du groupe\n/u);
+    assert.doesNotMatch(JSON.stringify(f.logs()), new RegExp(elsewhere + "|Utilisateur fictif"));
+});
+
+test("duplicate or malformed relevant states revoke the proof of a first arrival", async t => {
+    for (const kind of ["incomplete snapshot", "duplicate occupants", "malformed delta", "oversized batch", "place changed"]) {
+        await t.test(kind, async t => {
+            const f = fixture(t);
+            await f.start();
+            const own = f.state(user);
+            f.emit("guildCreate", { id: guild, voice_states: [own] });
+            if (kind === "incomplete snapshot") f.emit("guildCreate", { id: guild });
+            if (kind === "duplicate occupants") f.emit("voiceStateUpdateBatch", { voice_states: [f.state(peer), f.state(peer)] });
+            if (kind === "malformed delta") f.emit("voiceStateUpdate", { channel_id: channel });
+            if (kind === "oversized batch") f.emit("voiceStateUpdateBatch", Array(129).fill(f.state(peer)));
+            if (kind === "place changed") {
+                f.selectChannel(elsewhere);
+                f.single(peer);
+                f.selectChannel(channel);
+                f.open();
+                await tick();
+            }
+            f.single(otherPeer);
+            f.action("Actualiser");
+            assert.deepEqual(f.logs(), []);
+        });
+    }
 });
 
 test("EventLogs voice suppresses hidden or changed channels and cancels pending confirmation on account change", async t => {

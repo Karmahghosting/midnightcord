@@ -14,7 +14,7 @@ type Section = { type: "text"; title?: string; text: string; }
     | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Page = { revoke(): void; };
 type Signals = Partial<Record<"ready" | "voiceStateUpdate" | "voiceStateUpdateBatch" | "channelUpdate"
-    | "channelDelete" | "channelRecipientAdd" | "channelRecipientRemove" | "callCreate" | "callDelete" | "guildDelete", unknown>>;
+    | "channelDelete" | "channelRecipientAdd" | "channelRecipientRemove" | "callCreate" | "callDelete" | "guildCreate" | "guildDelete", unknown>>;
 interface Host {
     gateway?: Signals;
     on?(signal: unknown, handler: (data: unknown, ok: boolean) => void): void;
@@ -37,7 +37,11 @@ type Voice = {
     id: string; guild: string | null; channel: string | null; session?: string;
     label?: string; flags: Partial<Record<Field, boolean>>;
 };
-type Call = { account: string; guild: string | null; channel: string; voice: Voice; };
+type Call = {
+    account: string; guild: string | null; channel: string; voice: Voice;
+    // A complete snapshot can prove absence. Until consent, retain only the IDs and sessions of actual occupants.
+    roster?: Map<string, string>;
+};
 type PrivatePeers = ReadonlyMap<string, string>;
 type VerifiedCall = { privatePeers?: PrivatePeers; };
 type Peer = { inside: boolean; session?: string; label?: string; flags: Voice["flags"]; };
@@ -49,6 +53,7 @@ const lifetime = 30 * 60_000;
 const pageSize = 6;
 const maxEntries = 48;
 const maxPeers = 64;
+const maxGuildSnapshot = 512;
 const maxPrivateRecipients = 32;
 const privateScopeCheckInterval = 5_000;
 const privateCallSql = verifiedPrivateLogChannel + `, participants AS (
@@ -159,6 +164,7 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
 
     function stop() {
         prompt = undefined;
+        if (call) call.roster = undefined;
         const previous = journal;
         journal = undefined;
         previous?.peers.clear();
@@ -283,6 +289,7 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
             const started = now();
             if (!Number.isFinite(started)) return;
             const next: Journal = { call: expected, expires: started + lifetime, privatePeers: verified.privatePeers, peers: new Map(), entries: [] };
+            seedPeers(next);
             journal = next;
             render(next);
             void watch(next);
@@ -323,7 +330,35 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
         if (!batch && journal && current(journal)) differences(journal, "Toi", before.flags, state.flags);
     }
 
-    function peer(expected: Journal, state: Voice, batch: boolean) {
+    function seedPeers(expected: Journal) {
+        for (const [id, session] of expected.call.roster ?? []) {
+            const label = expected.privatePeers?.get(id);
+            if (expected.privatePeers && !label) {
+                expected.call.roster?.delete(id);
+                continue;
+            }
+            expected.peers.set(id, { inside: true, session, label, flags: {} });
+        }
+    }
+
+    function trackRoster(scope: Call, state: Voice): boolean {
+        const { roster } = scope;
+        if (!roster || state.guild !== scope.guild) return false;
+        const previous = roster.get(state.id);
+        if (state.channel !== scope.channel) {
+            if (previous === state.session) roster.delete(state.id);
+            else if (previous !== undefined) scope.roster = undefined;
+            return false;
+        }
+        if (!state.session || (previous === undefined && roster.size >= maxPeers)) {
+            scope.roster = undefined;
+            return false;
+        }
+        roster.set(state.id, state.session);
+        return previous === undefined;
+    }
+
+    function peer(expected: Journal, state: Voice, batch: boolean, firstArrival = false) {
         if (state.guild !== expected.call.guild) return;
         const { id, channel, session, flags } = state;
         const privateName = expected.privatePeers?.get(id);
@@ -331,7 +366,11 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
         const before = expected.peers.get(id);
         const inside = channel === expected.call.channel;
         if (!before) {
-            if (inside && expected.peers.size < maxPeers) expected.peers.set(id, { inside, session, label: privateName ?? state.label, flags });
+            if (inside && expected.peers.size < maxPeers) {
+                const label = privateName ?? state.label;
+                expected.peers.set(id, { inside, session, label, flags });
+                if (!batch && firstArrival) add(expected, label ?? "Participant " + id, privateName ? "A rejoint l’appel" : "A rejoint le salon vocal");
+            }
             return;
         }
         const sameSession = session !== undefined && session === before.session;
@@ -353,8 +392,55 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
         if (self === null) { forgetCall(); return; }
         if (self) own(self, batch);
         const expected = journal;
+        if (expected && !current(expected)) return;
+        const scope = call;
+        if (!scope || (!expected && (!scope.roster || !selected(scope)))) {
+            if (scope) scope.roster = undefined;
+            return;
+        }
+        if ([...unique.values()].some(state => state === null)) scope.roster = undefined;
+        for (const state of unique.values()) {
+            if (!state || state.id === id || (expected?.privatePeers && !expected.privatePeers.has(state.id))) continue;
+            const firstArrival = trackRoster(scope, state);
+            if (expected) peer(expected, state, batch, firstArrival);
+        }
+    }
+
+    function seedRoster(states: Voice[], self: Voice) {
+        const scope = call;
+        if (!scope || self.id !== scope.account || self.guild !== scope.guild || self.channel !== scope.channel
+            || self.session !== scope.voice.session || !selected(scope)) return;
+        const expected = journal;
+        const roster = new Map<string, string>();
+        const seen = new Set<string>();
+        for (const state of states) {
+            if (seen.has(state.id) || state.guild !== scope.guild || state.channel !== scope.channel || !state.session) {
+                scope.roster = undefined;
+                return;
+            }
+            seen.add(state.id);
+            if (state.id !== scope.account && (!expected?.privatePeers || expected.privatePeers.has(state.id))) {
+                roster.set(state.id, state.session);
+            }
+        }
+        if (roster.size > maxPeers) {
+            scope.roster = undefined;
+            return;
+        }
+        scope.roster = roster;
         if (!expected || !current(expected)) return;
-        for (const state of unique.values()) if (state && state.id !== id) peer(expected, state, batch);
+        expected.peers.clear();
+        for (const state of states) if (state.id !== scope.account) peer(expected, state, true);
+    }
+
+    function invalidateRoster(raw: unknown) {
+        const scope = call;
+        if (!scope?.roster) return;
+        const row = record(raw);
+        const id = row?.user_id;
+        if (row?.channel_id === scope.channel
+            || ((row?.guild_id ?? null) === scope.guild
+                && ((isSnowflake(id) && scope.roster.has(id)) || !isSnowflake(row?.channel_id)))) scope.roster = undefined;
     }
 
     host.on(gateway.ready, (data, ok) => {
@@ -368,28 +454,69 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
         if (ok !== true) return;
         const state = voice(data);
         if (state) observe([state], false);
+        else invalidateRoster(data);
     });
     if (gateway.voiceStateUpdateBatch != null) host.on(gateway.voiceStateUpdateBatch, (data, ok) => {
         if (ok !== true) return;
         const envelope = record(data);
         const rows = Array.isArray(data) ? data : envelope?.voice_states;
-        if (Array.isArray(rows) && rows.length <= 128) {
-            observe(rows.map(voice).filter((row): row is Voice => row !== undefined && (envelope?.guild_id == null || row.guild !== null)), true);
+        if (!Array.isArray(rows) || rows.length > 128) {
+            if (call && (envelope?.guild_id == null || envelope.guild_id === call.guild)) call.roster = undefined;
+            return;
         }
+        const states: Voice[] = [];
+        for (const row of rows) {
+            const state = voice(row);
+            if (state && (envelope?.guild_id == null || state.guild === envelope.guild_id)) states.push(state);
+            else invalidateRoster(row);
+        }
+        observe(states, true);
     });
     if (gateway.callCreate != null) host.on(gateway.callCreate, (data, ok) => {
         const event = record(data);
         const channel = event?.channel_id;
         const rows = event?.voice_states;
-        if (ok !== true || !isSnowflake(channel) || event?.guild_id != null
-            || !Array.isArray(rows) || rows.length < 1 || rows.length > maxPrivateRecipients + 1) return;
+        if (ok !== true || !isSnowflake(channel) || event?.guild_id != null) return;
+        const invalidate = () => { if (call?.guild === null && call.channel === channel) call.roster = undefined; };
+        if (!Array.isArray(rows) || rows.length < 1 || rows.length > maxPrivateRecipients + 1) return invalidate();
         try {
             const current = place();
             if (current.guildId != null || current.channelId !== channel || !isSnowflake(current.currentUserId)) return;
             const states = rows.map(voice);
-            if (states.some(row => !row || row.guild !== null || row.channel !== channel || !row.session)) return;
+            if (states.some(row => !row || row.guild !== null || row.channel !== channel || !row.session)) return invalidate();
             const confirmed = states.filter(row => row !== undefined);
-            if (confirmed.some(row => row.id === current.currentUserId)) observe(confirmed, true);
+            const self = confirmed.find(row => row.id === current.currentUserId);
+            if (!self) return invalidate();
+            observe(confirmed, true);
+            seedRoster(confirmed, self);
+        } catch { }
+    });
+    if (gateway.guildCreate != null) host.on(gateway.guildCreate, (data, ok) => {
+        const event = record(data);
+        if (ok !== true || !event || !isSnowflake(event.id) || settings.eventLogsVoiceEnabled !== true) return;
+        const guild = event.id;
+        try {
+            const current = place();
+            if (current.guildId !== guild || !isSnowflake(current.channelId) || !isSnowflake(current.currentUserId)) return;
+            const rows = event.voice_states;
+            const invalidate = () => { if (call?.guild === guild && call.channel === current.channelId) call.roster = undefined; };
+            if ((event.unavailable != null && event.unavailable !== false) || !Array.isArray(rows) || rows.length > maxGuildSnapshot) return invalidate();
+            const states: Voice[] = [];
+            const seen = new Set<string>();
+            for (const raw of rows) {
+                const row = record(raw);
+                if (!row || !isSnowflake(row.user_id) || !isSnowflake(row.channel_id)
+                    || seen.has(row.user_id) || (row.guild_id != null && row.guild_id !== guild)) return invalidate();
+                seen.add(row.user_id);
+                if (row.channel_id !== current.channelId) continue;
+                const state = voice({ ...row, guild_id: guild });
+                if (!state?.session) return invalidate();
+                states.push(state);
+            }
+            const self = states.find(state => state.id === current.currentUserId);
+            if (!self) return invalidate();
+            observe(states, true);
+            seedRoster(states, self);
         } catch { }
     });
     for (const signal of new Set([gateway.channelUpdate, gateway.channelDelete, gateway.guildDelete])) {
