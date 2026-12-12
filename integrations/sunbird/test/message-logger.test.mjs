@@ -28,13 +28,15 @@ const liveEraseDisplayed = page => page.sections.flatMap(section => section.butt
 
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile) {
     const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = {}, botPolicies = [], webhookPolicies = [];
+    const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
-    let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
+    let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
     let categoryExcluded = false;
     const module = registerMessageLogger({
-        gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        gateway: {
+            messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk", channelUpdate: "channel-update"
+        },
         hook(signal, handler) { hooks.set(signal, handler.after); },
         storage: archiveRecords && {
             get: key => archiveRecords.get(key),
@@ -75,6 +77,11 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             chooseLocalFile,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
+            addMessageAccessory(spec) {
+                assert.equal(spec.placement, "content");
+                inlineAccessory = spec;
+                return Object.assign(() => { inlineAccessory = undefined; }, { update: messageId => inlineUpdates.push(messageId) });
+            },
             addMenuAction(action) { assert.equal(action.target, "user"); userActions.set(action.label, action); return () => userActions.delete(action.label); },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
             openRevocablePage(spec) {
@@ -95,7 +102,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick,
+        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -103,7 +110,11 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             };
         },
         get prompt() { return prompt; },
+        get inlineActive() { return Boolean(inlineAccessory); },
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
+        setInlineEdits(value) { settings.messageLoggerInlineEdits = value; schema.messageLoggerInlineEdits.onChange(); },
+        setDiffs(value) { settings.messageLoggerShowEditDiffs = value; schema.messageLoggerShowEditDiffs.onChange(); },
+        renderInline(context = {}) { return inlineAccessory?.render({ messageId: id, channelId: null, currentUserId: null, ...context }); },
         setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
         setIgnoreWebhooks(value) { settings.messageLoggerIgnoreWebhooks = value; schema.messageLoggerIgnoreWebhooks.onChange(); },
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
@@ -182,6 +193,107 @@ test("starts only after permission and local confirmation in the selected guild 
     f.emit("create");
     await f.tick();
     assert.deepEqual(f.reads.map(read => [read.user, read.selectedGuild, read.selectedChannel, read.messageId]), [[account, guild, channel, id]]);
+});
+
+test("the content accessory shows verified old edits only for the message in the active journal", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant la retouche");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après la retouche", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    const reads = f.reads.length;
+    assert.equal(await f.renderInline(), undefined);
+    assert.equal(f.reads.length, reads);
+    assert.equal(f.inlineActive, false);
+    f.setInlineEdits(true);
+    assert.equal(await f.renderInline({ messageId: "623456789012345678" }), undefined);
+    assert.equal(await f.renderInline({ channelId: "623456789012345678" }), undefined);
+    assert.equal(f.reads.length, reads);
+    assert.match(await f.renderInline(), /Version précédente.*\nAvant la retouche/u);
+    assert.equal(f.reads.at(-1).messageId, id);
+
+    f.setDiffs(true);
+    const diff = await f.renderInline();
+    assert.match(diff, /A\[-vant-\]\[\+près\+\] la retouche/u);
+    f.makeRecord("Autres octets pour le même horodatage", edited);
+    assert.equal(await f.renderInline(), undefined);
+    f.makeRecord("Après la retouche", edited);
+
+    const context = f.messageContext();
+    f.actions.get("Effacer l’historique de ce message").onPress(context);
+    assert.equal(f.inlineUpdates.at(-1), id);
+    assert.equal(await f.renderInline(), undefined);
+});
+
+test("an inline render clears on deletion even when the journal queue is full", { timeout: 5_000 }, async t => {
+    const f = fixture({ inlineEdits: true });
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    assert.equal(f.inlineUpdates.at(-1), id);
+    assert.match(await f.renderInline(), /Avant/u);
+
+    const held = Promise.withResolvers();
+    f.barrier(held.promise);
+    for (let i = 0n; i < 66n; i++) f.emit("create", { id: String(900000000000000000n + i) });
+    const pending = f.renderInline();
+    f.makeRecord(undefined);
+    f.emit("bulk", { ids: [id] });
+    assert.equal(f.inlineUpdates.at(-1), id);
+    assert.equal(await f.renderInline(), undefined);
+    f.switchTo("723456789012345678");
+    assert.equal(f.inlineActive, false);
+    held.resolve();
+    assert.equal(await pending, undefined);
+    assert.equal(await f.renderInline(), undefined);
+});
+
+test("partial edits revoke a pending old version until a new message version is verified", { timeout: 5_000 }, async t => {
+    const f = fixture({ inlineEdits: true });
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+
+    const held = Promise.withResolvers();
+    f.barrier(held.promise);
+    const pending = f.renderInline();
+    f.emit("edit", { author: undefined });
+    assert.equal(f.inlineUpdates.at(-1), id);
+    assert.equal(await f.renderInline(), undefined);
+    held.resolve();
+    f.barrier(undefined);
+    assert.equal(await pending, undefined);
+    f.makeRecord("Version vérifiée", later);
+    f.emit("edit", { edited_timestamp: later });
+    await f.tick();
+    assert.match(await f.renderInline(), /Version précédente.*\nAprès/u);
+});
+
+test("an active accessory closes when the channel moves into an excluded category", async t => {
+    const category = "623456789012345678";
+    const f = fixture({ inlineEdits: true, ignoreChannels: category });
+    t.after(f.unload);
+    await f.start();
+    assert.equal(f.inlineActive, true);
+    f.emit("channel-update", { id: channel, parent_id: category }, false);
+    assert.equal(f.inlineActive, true);
+    f.emit("channel-update", { id: channel, parent_id: category });
+    assert.equal(f.inlineActive, false);
+    assert.equal(f.pages.at(-1).revoked, true);
 });
 
 test("saves a separately approved snapshot and reopens without turning on collection", async t => {

@@ -19,7 +19,8 @@ export type MessageLogEntry = {
 };
 
 type Button = { label: string; danger?: boolean; onPress(): void; };
-export type MessageLogSection = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type MessageLogTextSection = { type: "text"; title?: string; text: string; };
+export type MessageLogSection = MessageLogTextSection | { type: "buttons"; buttons: Button[]; };
 export const messageLoggerHistoryOptions = [
     { name: "Tout", value: "all" },
     { name: "Modifications", value: "edit" },
@@ -45,14 +46,16 @@ export const messageLoggerRedactedText = "[texte sensible masqué]";
 
 const title = "Historique des messages";
 const maximumPreview = maximumMessageLoggerDiffText;
+const maximumInlineVersions = 4;
+const maximumInlineLength = 1_800;
 const maximumMarkers = 64;
 const existingMarkers = /\[[+-]|[+-]\]/u;
 const webLink = /(?:^|[\s([<])(?:https?:\/\/|www\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?(?=$|[/?#\s)>\]]|[.,!;:](?:$|\s))/i;
 
-function preview(text: string) {
+function preview(text: string, limit = maximumPreview) {
     if (!text.length) return "Aucun texte.";
-    if (text.length <= maximumPreview) return text;
-    let end = maximumPreview - 1;
+    if (text.length <= limit) return text;
+    let end = limit - 1;
     const last = text.charCodeAt(end - 1);
     if (last >= 0xd800 && last <= 0xdbff) end--;
     return text.slice(0, end) + "…";
@@ -66,7 +69,7 @@ function dateLabel(timestamp: number) {
         + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
 }
 
-function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogSection[] | undefined {
+function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogTextSection[] | undefined {
     if (options.showEditDiffs !== true || entry.kind !== "edit" || entry.after === undefined || entry.before === entry.after
         || entry.before === messageLoggerRedactedText || entry.after === messageLoggerRedactedText
         || existingMarkers.test(entry.before) || existingMarkers.test(entry.after)) return;
@@ -88,6 +91,18 @@ function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): M
     }
     const text = parts.map(marked).join("");
     if (text.length <= maximumPreview) return [{ type: "text", title: "Différence (− retiré, + ajouté)", text }];
+}
+
+export function messageLoggerInlineHistory(entries: readonly MessageLogEntry[], options: MessageLoggerDiffOptions) {
+    const visible = entries.slice(0, maximumInlineVersions).reverse().map(entry => {
+        const diff = diffSections(entry, options);
+        const text = diff?.map(section => section.title + "\n" + section.text).join("\n") ?? preview(entry.before, 360);
+        return "Version précédente · " + dateLabel(entry.timestamp) + "\n" + preview(text, 360);
+    });
+    const remaining = entries.length - visible.length;
+    if (remaining === 1) visible.unshift("Une autre version dans l’historique de ce message.");
+    else if (remaining > 1) visible.unshift(remaining + " autres versions dans l’historique de ce message.");
+    return visible.length ? preview(visible.join("\n\n"), maximumInlineLength) : undefined;
 }
 
 export function messageLoggerHistoryPage(

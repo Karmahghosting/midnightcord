@@ -296,6 +296,7 @@ export const portableSettingFields = [
     { plugin: "MessageLoggerEnhanced", option: "ignoreWebhooks", key: "messageLoggerIgnoreWebhooks" },
     { plugin: "MessageLogger", option: "ignoreSelf", key: "messageLoggerIgnoreSelf" },
     { plugin: "MessageLogger", option: "ignoreSelfEdits", key: "messageLoggerIgnoreSelfEdits" },
+    { plugin: "MessageLogger", option: "inlineEdits", key: "messageLoggerInlineEdits" },
     { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
     { plugin: "MessageLogger", option: "separatedDiffs", key: "messageLoggerSeparatedDiffs" },
     { plugin: "MessageLoggerEnhanced", option: "sortNewest", key: "messageLoggerSortNewest" },

@@ -33,7 +33,7 @@ const { outputFiles } = await build({
     }
 });
 
-function start(t, initialSettings, { direct = false } = {}) {
+function start(t, initialSettings, { direct = false, approveJournal = false } = {}) {
     const db = new DatabaseSync(":memory:");
     for (const table of ["meta", "guilds", "channels", "messages"]) {
         db.exec(`CREATE TABLE ${table} (k TEXT NOT NULL PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`);
@@ -78,6 +78,7 @@ function start(t, initialSettings, { direct = false } = {}) {
             registered.push(callback);
             listeners.set(signal, registered);
         },
+        hook(signal, { after }) { this.on(signal, after); },
         onAccountSwitch(change) { accountCallbacks.push(change); },
         onUnload(cleanup) { teardown.push(cleanup); },
         sleep(milliseconds) { return milliseconds <= 200 ? Promise.resolve() : new Promise(() => {}); },
@@ -106,8 +107,15 @@ function start(t, initialSettings, { direct = false } = {}) {
                 return Object.assign(() => accessories.delete(spec), { update() { redraws++; } });
             },
             openPage() { assert.fail("Drawing a message accessory must not open a page"); },
-            openRevocablePage() { assert.fail("Drawing a message accessory must not open a revocable page"); },
-            async showSheet() { assert.fail("Drawing a message accessory must not open a modal"); },
+            openRevocablePage() {
+                assert.equal(approveJournal, true, "Drawing a message accessory must not open a revocable page");
+                return { revoke() {} };
+            },
+            async showSheet(sheet) {
+                assert.equal(approveJournal, true, "Drawing a message accessory must not open a modal");
+                assert.equal(sheet.title, "Journal des messages");
+                return 0;
+            },
             copy() { assert.fail("Drawing a message accessory must not change the clipboard"); },
             toast() {}
         }
@@ -123,7 +131,7 @@ function start(t, initialSettings, { direct = false } = {}) {
         schema, place,
         get queryCount() { return queryCount; },
         get redraws() { return redraws; },
-        emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event); },
+        emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event, true); },
         setCacheOwner(value) { put("meta", "me", { id: value }); },
         message(id, content, { room = channel, ...fields } = {}) {
             const message = {
@@ -273,6 +281,27 @@ test("native UnitConverter reads only the selected message and stops hydration a
     await f.pressMessageAction("Masquer la conversion", selected);
     assert.deepEqual(await f.draw(messageId, "content"), []);
     assert.equal(f.queryCount, 1);
+});
+
+test("the built Desktop bundle displays only the verified and redacted old version under a journaled message", async t => {
+    const f = start(t, { messageLoggerEnabled: true, messageLoggerInlineEdits: true }, { approveJournal: true });
+    const secret = "ghp_" + "Ab3C4d5E".repeat(5);
+    const baseline = f.message(messageId, secret);
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    f.schema.messageLoggerOpen.onPress();
+    await flush();
+    f.emit("messageCreate", baseline);
+    await flush();
+    const edit = new Date(Date.parse(timestamp) + 60_000).toISOString();
+    f.emit("messageUpdate", f.message(messageId, "Cette version est publique.", { edited_timestamp: edit }));
+    await flush();
+    const [history] = await f.draw(messageId, "content");
+    assert.match(history.text, /Version précédente.*\n\[texte sensible masqué\]/u);
+    assert.ok(!history.text.includes(secret));
+    f.setCacheOwner(otherAccount);
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+    f.switchTo(otherAccount);
+    assert.deepEqual(await f.draw(messageId, "content"), []);
 });
 
 test("native reply headers read only a same-channel cached parent when the inline reply is absent", async t => {
