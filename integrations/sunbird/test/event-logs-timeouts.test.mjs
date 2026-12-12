@@ -399,3 +399,135 @@ test("denies exporting stale native views or unmatched rooms and ignores a picke
         assert.ok(!f.toasts.some(toast => toast.includes("exporté")));
     }
 });
+
+test("filters recorded transitions and exports exactly the same selection", async t => {
+    const f = fixture(t, { saveFiles: true, pageOnClose: true });
+    f.enable();
+    f.open();
+    await f.tick();
+    for (const until of [first, second, null]) {
+        f.member(until);
+        f.event(until);
+        await f.tick();
+    }
+    f.click("Actualiser");
+    const reads = f.queries.length;
+    const picker = f.pauseApproval();
+    f.click("Filtrer · Toutes");
+    assert.deepEqual(f.questions.at(-1).options, ["Toutes", "Exclusions appliquées", "Échéances modifiées", "Exclusions levées"]);
+    picker.resolve(2);
+    await f.tick();
+    assert.deepEqual(f.last().sections.filter(row => row.type === "text").map(row => row.title), ["Échéance de l’exclusion modifiée"]);
+    f.click("Actualiser");
+    assert.equal(f.last().sections[0].title, "Échéance de l’exclusion modifiée");
+    assert.equal(f.queries.length, reads);
+    f.click("Exporter mes exclusions temporaires");
+    await f.tick();
+    assert.equal(f.downloads.length, 1);
+    assert.match(f.questions.at(-1).text, /du filtre affiché/);
+    assert.equal(f.downloads[0].copy.toString("utf8"), "2026-12-12T10:00:00.000Z\tÉchéance de l’exclusion modifiée\tÉchéance 2026-12-12T10:15:00.000Z\r\n");
+    const reset = f.pauseApproval();
+    f.click("Filtrer · Échéances modifiées");
+    reset.resolve(0);
+    await f.tick();
+    assert.equal(f.last().sections.filter(row => row.type === "text").length, 3);
+});
+
+test("clears only the confirmed filter snapshot and keeps the existing observation and baseline", async t => {
+    const f = fixture(t, { pageOnClose: true });
+    f.enable();
+    f.open();
+    await f.tick();
+    for (const until of [first, second, null]) {
+        f.member(until);
+        f.event(until);
+        await f.tick();
+    }
+    f.click("Actualiser");
+    const filter = f.pauseApproval();
+    f.click("Filtrer · Toutes");
+    filter.resolve(1);
+    await f.tick();
+    assert.equal(f.last().sections[0].title, "Exclusion temporaire appliquée");
+    const before = f.last();
+    const erase = f.pauseApproval();
+    f.click("Effacer les événements du filtre");
+    await f.tick();
+    assert.equal(f.questions.at(-1).title, "Effacer les événements du filtre");
+    assert.match(f.questions.at(-1).text, /cet événement.*Le suivi continue/);
+    f.setTime(startAt + 1_000);
+    const newer = "2026-12-12T10:25:00Z";
+    f.member(newer);
+    f.event(newer);
+    await f.tick();
+    erase.resolve(0);
+    await f.tick();
+    assert.equal(before.revoked, true);
+    assert.equal(f.last().sections.filter(row => row.type === "text").length, 1);
+    assert.match(f.last().sections[0].text, /10:25:00 UTC/);
+    f.member(null);
+    f.event(null);
+    await f.tick();
+    const reset = f.pauseApproval();
+    f.click("Filtrer · Exclusions appliquées");
+    reset.resolve(0);
+    await f.tick();
+    assert.deepEqual(f.last().sections.filter(row => row.type === "text").map(row => row.title), [
+        "Exclusion temporaire levée", "Exclusion temporaire appliquée", "Exclusion temporaire levée", "Échéance de l’exclusion modifiée"
+    ]);
+    assert.equal(f.questions.filter(question => question.options[0] === "Démarrer pour ce salon").length, 1);
+});
+
+test("denies stale erasures after dismissal, navigation, invalid cache or cancellation", async t => {
+    for (const reason of ["closed", "changed view", "foreign cache", "account", "cancel"]) {
+        const f = fixture(t, { pageOnClose: true });
+        f.enable();
+        f.open();
+        await f.tick();
+        f.member(first);
+        f.event(first);
+        await f.tick();
+        f.click("Actualiser");
+        const shown = f.last();
+        const gate = f.pauseApproval();
+        f.click("Effacer les événements du filtre");
+        await f.tick();
+        if (reason === "closed") shown.onClose();
+        if (reason === "changed view") f.click("Actualiser");
+        if (reason === "foreign cache") f.owner(other);
+        if (reason === "account") f.switchTo(other);
+        const previous = f.last();
+        gate.resolve(reason === "cancel" ? 1 : 0);
+        await f.tick();
+        assert.equal(f.last(), previous, reason);
+        if (reason === "account") assert.equal(shown.revoked, true);
+        else {
+            f.owner();
+            f.open();
+            await f.tick();
+            assert.equal(f.last().sections[0].title, "Exclusion temporaire appliquée", reason);
+        }
+    }
+});
+
+test("a revoked filter selection cannot change a different view, and older hosts keep their stop action", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.open();
+    await f.tick();
+    f.member(first);
+    f.event(first);
+    await f.tick();
+    f.click("Actualiser");
+    const labels = f.last().sections.flatMap(row => row.buttons ?? []).map(row => row.label);
+    assert.ok(labels.includes("Arrêter et effacer"));
+    assert.ok(!labels.includes("Effacer les événements du filtre"));
+    const choice = f.pauseApproval();
+    f.click("Filtrer · Toutes");
+    f.click("Actualiser");
+    const current = f.last();
+    choice.resolve(3);
+    await f.tick();
+    assert.equal(f.last(), current);
+    assert.equal(current.sections[0].title, "Exclusion temporaire appliquée");
+});

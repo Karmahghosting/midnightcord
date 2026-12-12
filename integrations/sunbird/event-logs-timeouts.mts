@@ -44,6 +44,7 @@ interface Host {
 type Timeout = number | null;
 type Observation = { until: Timeout; at: number; };
 type Entry = Observation & { kind: "started" | "changed" | "ended"; };
+type Filter = "all" | Entry["kind"];
 type Journal = {
     scope: MessageLogScope;
     expires: number;
@@ -52,10 +53,12 @@ type Journal = {
     pending: Observation[];
     reading: boolean;
     revision: number;
+    filter: Filter;
 };
 
 const title = "Journal de mes exclusions temporaires";
 const exportTitle = "Exporter mes exclusions temporaires";
+const clearTitle = "Effacer les événements du filtre";
 const lifetime = 30 * 60_000;
 const maxEntries = 24;
 const maxPending = 8;
@@ -105,6 +108,10 @@ const labels = {
     changed: "Échéance de l’exclusion modifiée",
     ended: "Exclusion temporaire levée"
 };
+const filters = ["all", "started", "changed", "ended"] as const;
+const filterLabels = {
+    all: "Toutes", started: "Exclusions appliquées", changed: "Échéances modifiées", ended: "Exclusions levées"
+};
 
 export function registerEventLogsTimeouts(host: Host, now = Date.now) {
     const { ui, gateway, stores } = host;
@@ -126,6 +133,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
     let page: Page | undefined;
     let view: object | undefined;
     let exportInFlight = false;
+    let viewDialog: object | undefined;
 
     try { host.hook(gateway.guildMemberUpdate, { after: observe }); }
     catch { return; }
@@ -149,6 +157,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         const previous = page;
         page = undefined;
         view = undefined;
+        viewDialog = undefined;
         try { previous?.revoke(); } catch { }
     }
 
@@ -186,7 +195,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
     }
 
     async function exportTimeouts(expected: Journal, entries: readonly Entry[], stillShown: () => boolean) {
-        if (!offer || exportInFlight || !entries.length || !stillShown()) return;
+        if (!offer || exportInFlight || viewDialog || !entries.length || !stillShown()) return;
         const verified = async () => stillShown() && await verifyMessageLogScope(currentStores, expected.scope) && stillShown();
         const notify = (message: string) => { if (stillShown()) ui.toast?.(message); };
         exportInFlight = true;
@@ -195,7 +204,8 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
             if (!await verified()) return notify("Ce salon n’est plus disponible pour l’export.");
             const choice = await confirm({
                 title: exportTitle,
-                text: "Enregistrer les heures, les types et les échéances déjà consignés dans un fichier texte local ?",
+                text: expected.filter === "all" ? "Enregistrer les heures, les types et les échéances déjà consignés dans un fichier texte local ?"
+                    : "Enregistrer les heures, les types et les échéances du filtre affiché dans un fichier texte local ?",
                 options: ["Continuer vers l’enregistrement", "Annuler"]
             });
             if (choice !== 0 || !await verified()) return;
@@ -218,12 +228,52 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         }
     }
 
+    async function filterTimeouts(expected: Journal, stillShown: () => boolean) {
+        if (viewDialog || exportInFlight || !stillShown()) return;
+        const ticket = viewDialog = {};
+        try {
+            const choice = await confirm({
+                title: "Filtrer les exclusions temporaires",
+                text: "Filtre actif · " + filterLabels[expected.filter],
+                options: filters.map(filter => filterLabels[filter])
+            });
+            const selectedFilter = filters[choice];
+            if (viewDialog !== ticket || !stillShown() || !selectedFilter || selectedFilter === expected.filter) return;
+            expected.filter = selectedFilter;
+            show(expected);
+        } catch { }
+        finally { if (viewDialog === ticket) viewDialog = undefined; }
+    }
+
+    async function clearFilteredTimeouts(expected: Journal, entries: readonly Entry[], stillShown: () => boolean) {
+        if (viewDialog || exportInFlight || !stillShown()) return;
+        const snapshot = new Set(entries.filter(entry => expected.entries.includes(entry)));
+        if (!snapshot.size) return;
+        const ticket = viewDialog = {};
+        const permitted = () => viewDialog === ticket && stillShown();
+        const verified = async () => permitted() && await verifyMessageLogScope(currentStores, expected.scope) && permitted();
+        const notify = (text: string) => { if (permitted()) ui.toast?.(text); };
+        try {
+            if (!await verified()) return notify("Ce salon n’est plus disponible.");
+            const count = snapshot.size;
+            const choice = await confirm({
+                title: clearTitle,
+                text: `Effacer ${count === 1 ? "cet événement" : `ces ${count} événements`} du journal local ? Le suivi continue.`,
+                options: ["Effacer du journal", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            expected.entries = expected.entries.filter(entry => !snapshot.has(entry));
+            show(expected);
+        } catch { notify("Impossible d’effacer les événements du filtre."); }
+        finally { if (viewDialog === ticket) viewDialog = undefined; }
+    }
+
     function show(expected: Journal, requestedPage = 0) {
         if (!current(expected)) return;
         close();
         const generation = view = {};
         const stillShown = () => generation === view && current(expected);
-        const entries = expected.entries.slice();
+        const entries = expected.entries.filter(entry => expected.filter === "all" || entry.kind === expected.filter);
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(requestedPage, last);
         const offset = position * pageSize;
@@ -232,12 +282,19 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
             title: labels[entry.kind],
             text: utc(entry.at) + (entry.until !== null ? "\nÉchéance · " + utc(entry.until) : "")
         }));
-        if (sections.length === 0) sections.push({ type: "text", text: "Aucun changement confirmé depuis l’ouverture du journal." });
+        if (sections.length === 0) sections.push({
+            type: "text", text: expected.filter === "all" ? "Aucun changement confirmé depuis l’ouverture du journal."
+                : "Aucun événement ne correspond à ce filtre."
+        });
         const navigate = (next: number) => { if (stillShown()) show(expected, next); };
         const actions: Button[] = [{ label: "Actualiser", onPress() { navigate(0); } }];
+        actions.push({ label: "Filtrer · " + filterLabels[expected.filter], onPress() { void filterTimeouts(expected, stillShown); } });
         if (position > 0) actions.push({ label: "Plus récents", onPress() { navigate(position - 1); } });
         if (position < last) actions.push({ label: "Plus anciens", onPress() { navigate(position + 1); } });
         if (offer && entries.length) actions.push({ label: exportTitle, onPress() { void exportTimeouts(expected, entries, stillShown); } });
+        if (ui.supportsRevocablePageOnClose === true && entries.length) {
+            actions.push({ label: clearTitle, onPress() { void clearFilteredTimeouts(expected, entries, stillShown); } });
+        }
         actions.push({ label: "Arrêter et effacer", onPress() { if (stillShown()) stop(); } });
         sections.push({ type: "buttons", buttons: actions });
         try {
@@ -247,6 +304,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
                     if (generation === view) {
                         page = undefined;
                         view = undefined;
+                        viewDialog = undefined;
                     }
                 } })
             });
@@ -286,7 +344,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
                 ui.toast?.("Sunbird ne peut pas vérifier l’état de ton compte dans ce serveur.");
                 return;
             }
-            const next: Journal = { scope, currentTimeout, expires: now() + lifetime, entries: [], pending: [], reading: false, revision: 0 };
+            const next: Journal = { scope, currentTimeout, expires: now() + lifetime, entries: [], pending: [], reading: false, revision: 0, filter: "all" };
             journal = next;
             show(next);
             void watch(next);
