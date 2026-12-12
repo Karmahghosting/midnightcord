@@ -8,17 +8,27 @@ pub(crate) struct CallTimer {
     pending: Option<JoinRequest>,
     enabled: bool,
     local_requests: bool,
+    generation: u64,
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub(crate) struct Location {
     pub(crate) channel: u64,
     pub(crate) guild: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum VoiceUpdate {
     Joined(Location),
     Left { guild: Option<u64> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CallScope {
+    pub(crate) account: u64,
+    pub(crate) location: Location,
+    pub(crate) started: u64,
+    generation: u64,
 }
 
 struct Call {
@@ -95,6 +105,7 @@ impl CallTimer {
                 }
                 if !self.local_requests || self.pending.is_some_and(|pending| pending.channel == location.channel) {
                     self.pending = None;
+                    self.generation = self.generation.wrapping_add(1);
                     self.call = Some(Call { location, started: now, voice_session });
                 } else if current_session {
                     // A server-side move was not selected in this client.
@@ -107,6 +118,13 @@ impl CallTimer {
                 }
             }
         }
+    }
+
+    pub(crate) fn scope(&self) -> Option<CallScope> {
+        let call = self.call.as_ref()?;
+        Some(CallScope {
+            account: self.account?, location: call.location, started: call.started, generation: self.generation,
+        })
     }
 
     pub(crate) fn elapsed(&self, now: u64) -> Option<u64> {

@@ -86,6 +86,18 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-CallTimer",
+        package: "midnightcord-call-timer",
+        plugin: "CallTimer",
+        title: "Chronos de l’appel",
+        consentLabel: "les options des chronos de l’appel",
+        fields: [
+            switchSetting("showSeconds", "sunbirdCallTimerSeconds", "Afficher les secondes"),
+            switchSetting("allCallTimers", "sunbirdCallTimerParticipants", "Chronométrer les participants de mon appel serveur", false),
+            switchSetting("trackSelf", "sunbirdCallTimerTrackSelf", "Me montrer dans les chronos des participants", false)
+        ]
+    },
+    {
         id: "Midnightcord-TypingIndicator",
         package: "midnightcord-typing-indicator",
         plugin: "TypingIndicator",

@@ -72,6 +72,30 @@ test("a quiet-hours consent accepts only whole minutes inside the local day", as
     assert.deepEqual(writes, [["quietStart", 0, 1439]]);
 });
 
+test("CallTimer shares only its three approved Boolean preferences", async () => {
+    const writes = [];
+    const module = createWasmSettingsSync(id => {
+        assert.equal(id, "Midnightcord-CallTimer");
+        return {
+            approved: Promise.resolve(true),
+            read: () => ({ showSeconds: true, allCallTimers: false, trackSelf: false, enabled: true, format: "human" }),
+            async compareAndSet(key, previous, next) { writes.push([key, previous, next]); return "applied"; },
+            close() {}
+        };
+    }, () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons.find(item => item.label === "Synchroniser automatiquement · Chronos de l’appel").onPress();
+    await Promise.resolve();
+    assert.equal(module.read("sunbirdCallTimerSeconds"), true);
+    assert.equal(module.read("sunbirdCallTimerParticipants"), false);
+    assert.equal(module.read("sunbirdCallTimerTrackSelf"), false);
+    assert.equal(module.read("enabled"), undefined);
+    assert.equal(module.read("format"), undefined);
+    assert.equal(await module.compareAndSet("sunbirdCallTimerParticipants", true, false), "conflict");
+    assert.equal(await module.compareAndSet("sunbirdCallTimerParticipants", false, true), "applied");
+    assert.deepEqual(writes, [["allCallTimers", false, true]]);
+});
+
 test("a temporary native read gap during a write preserves consent", async () => {
     const native = Promise.withResolvers();
     let writing = false;

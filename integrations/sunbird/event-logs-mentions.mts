@@ -11,14 +11,14 @@ import { inspectSecretText } from "./secret-guard-detector.mts";
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
 type Incoming = { id?: unknown; ids?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; edited_timestamp?: unknown; };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; };
-type Button = { label: string; onPress(): void; };
+type Button = { label: string; danger?: boolean; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
 type MentionKind = "received" | "edited";
 type Filter = "all" | "unread" | MentionKind;
 type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deleted?: true; };
 type Preview = { entry: Entry; expiresAt?: number; };
-type Session = { scope: MessageLogScope; expiresAt: number; filter: Filter; pending: Set<string>; entries: Map<string, Entry>; };
+type Session = { scope: MessageLogScope; expiresAt: number; filter: Filter; pending: Set<string>; entries: Map<string, Entry | undefined>; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Header = { remove?(): void; };
 
@@ -53,6 +53,7 @@ interface Host {
 
 const title = "Journal des mentions";
 const exportTitle = "Exporter les mentions";
+const clearFilterTitle = "Effacer les mentions du filtre";
 const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
@@ -92,7 +93,8 @@ function previewText(value: unknown) {
 
 function sortedEntries(expected: Session) {
     return Array.from(expected.entries.values())
-        .filter(entry => expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread))
+        .filter((entry): entry is Entry => entry !== undefined
+            && (expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread)))
         .sort((left, right) => right.receivedAt - left.receivedAt
             || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
 }
@@ -181,6 +183,7 @@ export function registerEventLogsMentions(host: Host) {
     let copyInFlight: object | undefined;
     let preview: Preview | undefined;
     let exportInFlight = false;
+    let clearInFlight: object | undefined;
     let editsAvailable = false;
     let view = 0;
     let header: Header | undefined;
@@ -217,6 +220,7 @@ export function registerEventLogsMentions(host: Host) {
     function forgetView() {
         view++;
         copyInFlight = undefined;
+        clearInFlight = undefined;
         preview = undefined;
         page = undefined;
     }
@@ -483,6 +487,33 @@ export function registerEventLogsMentions(host: Host) {
         }
     }
 
+    async function clearFilteredMentions(expected: Session, entries: readonly Entry[], isVisible: () => boolean) {
+        if (clearInFlight || !isVisible() || !current(expected)) return;
+        const snapshot = entries.filter(entry => expected.entries.get(entry.id) === entry);
+        if (!snapshot.length) return;
+        const ticket = clearInFlight = {};
+        const permitted = () => clearInFlight === ticket && isVisible() && current(expected);
+        const verified = async () => permitted() && await verifyMessageLogScope(logStore, expected.scope) && permitted();
+        const notify = (text: string) => { if (permitted()) ui.toast?.(text); };
+        try {
+            if (!await verified()) return notify("Ce salon n’est plus disponible.");
+            const count = snapshot.length;
+            const choice = await confirm({
+                title: clearFilterTitle,
+                text: `Effacer ${count === 1 ? "cette mention" : `ces ${count} mentions`} du journal de ce salon ? Le suivi continue.`,
+                options: ["Effacer du journal", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            for (const entry of snapshot) {
+                if (expected.entries.get(entry.id) !== entry) continue;
+                // Keep only the ID in the existing bounded map so a replay cannot recreate the cleared row.
+                expected.entries.set(entry.id, undefined);
+            }
+            display(expected);
+        } catch { notify("Impossible d’effacer les mentions du filtre."); }
+        finally { if (clearInFlight === ticket) clearInFlight = undefined; }
+    }
+
     function display(expected: Session, index = 0) {
         if (!current(expected)) return;
         close();
@@ -512,7 +543,7 @@ export function registerEventLogsMentions(host: Host) {
         if (position > 0) navigation.push({ label: "Page précédente", onPress() { navigate(position - 1); } });
         if (position < last) navigation.push({ label: "Page suivante", onPress() { navigate(position + 1); } });
         sections.push({ type: "buttons", buttons: navigation });
-        const unread = [...expected.entries.values()].filter(entry => entry.unread).length;
+        const unread = [...expected.entries.values()].filter(entry => entry?.unread).length;
         if (unread) sections.push({ type: "text", text: `Mentions non lues dans ce salon · ${unread}` });
         if (displayed.some(entry => entry.unread)) sections.push({ type: "buttons", buttons: [{
             label: "Marquer les mentions affichées comme lues", onPress() {
@@ -530,6 +561,9 @@ export function registerEventLogsMentions(host: Host) {
                 display(expected);
             } }))
         });
+        if (entries.length) sections.push({ type: "buttons", buttons: [{
+            label: clearFilterTitle, danger: true, onPress() { void clearFilteredMentions(expected, entries, isVisible); }
+        }] });
         if (offer) sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
         try {
             const shown = open({

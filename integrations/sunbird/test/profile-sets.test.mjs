@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { maxProfileSetsFileBytes } from "../profile-sets-import.mts";
+import { maxProfileSetsFileBytes, parseProfileSetsImport } from "../profile-sets-import.mts";
 import { registerProfileSets } from "../profile-sets.mts";
 
 const A = "123456789012345678";
@@ -18,12 +18,13 @@ const profile = (account, fields = {}, status = 200) =>
     ({ status, ok: status === 200, text: () => JSON.stringify({ id: account, avatar: "a".repeat(32), banner: null, ...fields }) });
 
 function fixture(options = {}) {
-    const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [];
+    const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [], exports = [];
     const storage = options.storage ?? new Map();
     let actor = A, define, onSwitch, dispose;
     let read = account => profile(account);
     let update = (account, body) => profile(account, Object.hasOwn(body, "avatar") ? { avatar: "b".repeat(32) } : { banner: "b".repeat(32) });
     let localFile = () => exportClassic.slice();
+    let offer = () => "saved";
     const host = {
         storage: {
             get(key) { return storage.get(key); },
@@ -47,6 +48,11 @@ function fixture(options = {}) {
         ui: {
             currentPlace: () => ({ currentUserId: actor }),
             supportsRevocablePageOnClose: true,
+            ...(options.canRename && { supportsRevocablePageInput: true }),
+            ...(options.canExport && { async offerFileDownload(file) {
+                exports.push({ name: file.filename, copy: file.data.slice(), bytes: file.data });
+                return offer();
+            } }),
             openRevocablePage(options) {
                 const page = { ...options, revoked: false };
                 pages.push(page);
@@ -75,7 +81,7 @@ function fixture(options = {}) {
         return match;
     }
     return {
-        module, save: storage, pages, choices, gets, patches, writes, files, notices, button, host,
+        module, save: storage, pages, choices, gets, patches, writes, files, exports, notices, button, host,
         open() { define.profileSetsOpen.onPress(); },
         async press(label) { button(label).onPress(); await tick(); },
         async answer(choice) { choices.at(-1).resolve(choice); await tick(); },
@@ -83,7 +89,14 @@ function fixture(options = {}) {
         unload() { dispose(); },
         onGet(fn) { read = fn; },
         onPatch(fn) { update = fn; },
-        onFile(fn) { localFile = fn; }
+        onFile(fn) { localFile = fn; },
+        onOffer(fn) { offer = fn; },
+        field() {
+            const field = pages.at(-1)?.sections.find(section => section.type === "input");
+            assert.ok(field, "expected a native field for renaming the profile");
+            return field;
+        }
+
     };
 }
 
@@ -193,4 +206,130 @@ test("does not register an unsupported action without the foreground write API",
         settings: { define() { assert.fail("Unsupported native profile manager must stay absent"); } }
     };
     assert.equal(registerProfileSets(unsupported), undefined);
+});
+
+test("exports only the current account's images to a Classic JSON file that imports back unchanged", async () => {
+    const second = { name: "Été", banner: png };
+    const f = fixture({ canExport: true, storage: new Map([[prefix + A, [image, second]], [prefix + B, [{ name: "Privé", avatar: png }]]]) });
+    f.open();
+    await f.press("Exporter les profils d’images");
+    assert.equal(f.exports.length, 1);
+    const saved = f.exports[0];
+    assert.equal(saved.name, "profile-presets-midnightcord.json");
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(saved.copy)), [
+        { name: "Jour", avatarDataUrl: png, bannerDataUrl: png }, { name: "Été", bannerDataUrl: png }
+    ]);
+    assert.deepEqual(parseProfileSetsImport(saved.copy), [image, second]);
+    assert.ok(saved.bytes.every(byte => byte === 0));
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    assert.match(f.notices.at(-1), /exportés/);
+
+    const restored = fixture();
+    restored.open();
+    restored.onFile(() => saved.copy.slice());
+    await restored.press("Importer des profils Classic");
+    await restored.answer(0);
+    assert.deepEqual(restored.save.get(prefix + A), [image, second]);
+});
+
+test("serializes the native save dialog and wipes bytes after a late success or cancellation", async () => {
+    const f = fixture({ canExport: true, storage: new Map([[prefix + A, [image]], [prefix + B, [image]]]) });
+    const first = Promise.withResolvers();
+    f.onOffer(() => first.promise);
+    f.open();
+    const oldAction = f.button("Exporter les profils d’images");
+    await f.press("Exporter les profils d’images");
+    oldAction.onPress();
+    assert.equal(f.exports.length, 1);
+    f.move(B);
+    f.open();
+    await f.press("Exporter les profils d’images");
+    assert.equal(f.exports.length, 1);
+    first.resolve("saved");
+    await tick();
+    assert.ok(f.exports[0].bytes.every(byte => byte === 0));
+    assert.deepEqual(f.notices, []);
+    oldAction.onPress();
+    assert.equal(f.exports.length, 1);
+
+    f.onOffer(() => "cancelled");
+    await f.press("Exporter les profils d’images");
+    assert.equal(f.exports.length, 2);
+    assert.ok(f.exports[1].bytes.every(byte => byte === 0));
+    assert.deepEqual(f.notices, []);
+});
+
+test("rejects images damaged on disk before exporting and hides tools absent from the SDK", async () => {
+    const source = Buffer.from(png.split(",")[1], "base64");
+    const noImageData = "data:image/png;base64," + Buffer.concat([source.subarray(0, 33), source.subarray(-12)]).toString("base64");
+    const f = fixture({ canExport: true, storage: new Map([[prefix + A, [{ name: "Vide", avatar: noImageData }]]]) });
+    f.open();
+    await f.press("Exporter les profils d’images");
+    assert.deepEqual(f.exports, []);
+    assert.match(f.notices.at(-1), /ne peuvent pas être exportées/);
+    const older = fixture({ storage: new Map([[prefix + A, [image]]]) });
+    older.open();
+    assert.equal(older.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(action => action.label.includes("Exporter")), false);
+    await older.press("Jour");
+    assert.equal(older.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(action => action.label.includes("Renommer")), false);
+});
+
+test("renames a profile through a validated native field while preserving media and other accounts", async () => {
+    const night = { name: "Nuit", avatar: png };
+    const f = fixture({ canRename: true, storage: new Map([[prefix + A, [image, night]], [prefix + B, [image]]]) });
+    f.open();
+    await f.press("Jour");
+    await f.press("Renommer ce profil");
+    assert.equal(f.field().initial, "Jour");
+    assert.equal(f.field().maxLength, 64);
+    f.field().onSubmit("https://example.test");
+    await tick();
+    assert.match(f.notices.at(-1), /nom de profil valide/);
+    f.field().onSubmit("nUiT");
+    await tick();
+    assert.match(f.notices.at(-1), /porte déjà ce nom/);
+    assert.deepEqual(f.writes, []);
+    f.field().onSubmit("  E\u0301té  ");
+    await tick();
+    assert.deepEqual(f.save.get(prefix + A), [{ ...image, name: "Été" }, night]);
+    assert.deepEqual(f.save.get(prefix + B), [image]);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    assert.equal(f.pages.at(-1).title, "Été");
+});
+
+test("renames against the precise stored selection and discards stale submissions", async () => {
+    const f = fixture({ canRename: true, storage: new Map([[prefix + A, [image]], [prefix + B, [image]]]) });
+    f.open();
+    await f.press("Jour");
+    await f.press("Renommer ce profil");
+    const input = f.field();
+    f.save.set(prefix + A, [{ name: "Jour", avatar: png }]);
+    input.onSubmit("Soir");
+    await tick();
+    assert.match(f.notices.at(-1), /a changé/);
+    assert.deepEqual(f.writes, []);
+
+    const extra = { name: "Soleil", avatar: png };
+    f.save.set(prefix + A, [image, extra]);
+    input.onSubmit("Soir");
+    await tick();
+    assert.deepEqual(f.save.get(prefix + A), [{ ...image, name: "Soir" }, extra]);
+    await f.press("Renommer ce profil");
+    const stale = f.field();
+    f.move(B, false);
+    stale.onSubmit("Demain");
+    await tick();
+    assert.equal(f.writes.length, 1);
+    f.move(A);
+    f.open();
+    await f.press("Soir");
+    await f.press("Renommer ce profil");
+    const dismissed = f.field();
+    f.pages.at(-1).onClose();
+    dismissed.onSubmit("Autre");
+    await tick();
+    assert.equal(f.writes.length, 1);
 });

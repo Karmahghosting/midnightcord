@@ -112,6 +112,23 @@ function dimension(value: unknown) {
         ? Math.round(value) : 0;
 }
 
+export type SunbirdGifPreview = { type: "image"; url: string; width: number; height: number; };
+
+export function sunbirdGifPreview(gif: GifInput, maxWidth = 320, maxHeight = 240): SunbirdGifPreview | undefined {
+    const source = allowedPreview(publicMediaUrl(gif.src));
+    const direct = allowedPreview(publicMediaUrl(gif.url));
+    const image = [source, direct].find(link => link && formatFromPath(link.path) === 1);
+    if (!image) return;
+    const width = dimension(gif.width) || 320;
+    const height = dimension(gif.height) || 180;
+    if (width * height > 8_000_000) return;
+    const scale = Math.min(1, maxWidth / width, maxHeight / height);
+    return {
+        type: "image", url: image.url,
+        width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale))
+    };
+}
+
 function readGif(value: unknown): GifInput | undefined {
     const item = record(value);
     if (!item) return;

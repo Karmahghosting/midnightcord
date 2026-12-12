@@ -972,3 +972,83 @@ test("acknowledges only a rendered unread page and exports the remaining verifie
     f.click("Mentions non lues");
     assert.equal(f.last().sections[0].text, "Aucune mention non lue.");
 });
+
+test("clears the exact live EventLogs filter while retaining other categories and later mentions", async t => {
+    const f = fixture(t, { edits: true, deletes: true, saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    const received = f.event(message);
+    f.cache(received);
+    f.push(received);
+    await f.flush();
+    const targets = ["823456789012345670", "823456789012345671"].map(id => f.event(id, { edited_timestamp: editedAt }));
+    for (const entry of targets) {
+        f.cache(entry);
+        f.pushEdit(entry);
+        await f.flush();
+    }
+    f.pushDelete(targets[0]);
+    f.run("afficher");
+    f.click("Messages modifiés");
+    const page = f.last();
+    const erase = page.sections.flatMap(row => row.buttons ?? []).find(button => button.label === "Effacer les mentions du filtre");
+    assert.ok(erase.danger);
+    const gate = f.pauseConsent();
+    erase.onPress();
+    await f.flush();
+    assert.match(f.sheets.at(-1).text, /ces 2 mentions/);
+    const incoming = f.event("823456789012345672", { edited_timestamp: editedAt });
+    f.cache(incoming);
+    f.pushEdit(incoming);
+    await f.flush();
+    gate.resolve(0);
+    await f.flush();
+
+    assert.equal(page.revoked, true);
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention dans un message modifié ·")).length, 1);
+    const queryCount = f.queries.length;
+    for (const entry of targets) f.pushEdit(entry);
+    await f.flush();
+    assert.equal(f.queries.length, queryCount);
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.downloads[0].data.toString("utf8").trimEnd().split("\t")[1], `https://discord.com/channels/${guild}/${channel}/${incoming.id}`);
+
+    f.click("Nouveaux messages");
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention directe ·")).length, 1);
+    assert.ok(f.last().sections.some(row => row.text === "Mentions non lues dans ce salon · 2"));
+});
+
+test("clearing mentions requires fresh native consent and the same displayed filter, account and room witness", async t => {
+    for (const invalidated of ["cancel", "closed", "filter", "cache", "account"]) {
+        const f = fixture(t, { edits: true, pageOnClose: true });
+        f.set(true);
+        f.run("demarrer");
+        await f.flush();
+        f.cache();
+        f.push();
+        await f.flush();
+        f.run("afficher");
+        const page = f.last();
+        const gate = f.pauseConsent();
+        f.click("Effacer les mentions du filtre");
+        await f.flush();
+        assert.match(f.sheets.at(-1).text, /cette mention/);
+        if (invalidated === "closed") page.onClose();
+        if (invalidated === "filter") f.click("Nouveaux messages", page);
+        if (invalidated === "cache") f.setChannel({ nsfw: true });
+        if (invalidated === "account") f.switchTo(another);
+        const queryCount = f.queries.length;
+        gate.resolve(invalidated === "cancel" ? 1 : 0);
+        await f.flush();
+        assert.equal(f.queries.length, queryCount + (invalidated === "cache" ? 1 : 0));
+        if (invalidated === "account") {
+            assert.equal(page.revoked, true);
+        } else {
+            f.setChannel();
+            f.run("afficher");
+            assert.ok(f.last().sections.some(row => row.text?.startsWith("Mention directe ·")));
+        }
+    }
+});

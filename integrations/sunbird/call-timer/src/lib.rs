@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#[cfg(any(test, target_arch = "wasm32"))]
 mod timer;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod participants;
 
 #[cfg(all(target_arch = "wasm32", feature = "local-voice-intent"))]
 extern crate sunbird_sdk_intent as sunbird_sdk;

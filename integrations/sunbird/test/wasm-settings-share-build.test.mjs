@@ -60,6 +60,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
         ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
+        ["Midnightcord-CallTimer", ["showSeconds", "allCallTimers", "trackSelf"]],
         ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream", "ignoreBlockedUsers"]]
     ]) {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
@@ -77,7 +78,7 @@ test("shares only the named module's approved setting declarations", () => {
             { key: "quietEnd", kind: { type: "local-time" }, write: true, sync: true }
         ]
     });
-    assert.throws(() => addSettingsShare(core, stem, "Midnightcord-CallTimer"), /inconnu/);
+    assert.throws(() => addSettingsShare(core, stem, "Midnightcord-TimestampPicker"), /inconnu/);
 });
 
 test("rejects unsafe stems and missing, duplicated, oversized or malformed compiler manifests", () => {

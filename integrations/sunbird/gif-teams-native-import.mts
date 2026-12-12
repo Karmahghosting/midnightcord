@@ -7,8 +7,11 @@ import { normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 
+type AddFavoriteResult = "added" | "already-present" | "unsupported";
+
 export interface SunbirdGifFavoritesHost {
-    add(gif: GifInput): Promise<"added" | "already-present" | "unsupported">;
+    // The host checks this account at dispatch, even if its own asynchronous work changes focus.
+    addForForeground(accountId: string, gif: GifInput): Promise<AddFavoriteResult>;
 }
 
 interface Storage {
@@ -89,7 +92,7 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
             write(accountId, entries, id, "reserved");
             return id;
         },
-        confirm(accountId: string, id: string, result: Awaited<ReturnType<SunbirdGifFavoritesHost["add"]>>) {
+        confirm(accountId: string, id: string, result: AddFavoriteResult) {
             const entries = read(accountId);
             if (entries.get(id) !== "reserved") return;
             const status = result === "added" ? "added" : result === "already-present" ? "seen" : undefined;
@@ -137,8 +140,8 @@ interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
 }
 
 export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
-    if (typeof writer?.add !== "function" || !ledger || typeof sleep !== "function") return;
-    const add = writer.add.bind(writer);
+    if (typeof writer?.addForForeground !== "function" || !ledger || typeof sleep !== "function") return;
+    const add = writer.addForForeground.bind(writer);
     const delay = sleep;
     const receipts = ledger;
     const jobs = new Map<string, Job>();
@@ -241,7 +244,7 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
                     receipts.confirm(selected.accountId, receipt, "unsupported");
                     break;
                 }
-                const result = await add(gif);
+                const result = await add(selected.accountId, gif);
                 const stillCurrent = current(selected);
                 if (!stillCurrent && !maySettleReceipt(selected)) break;
                 // A malformed or ambiguous result cannot prove it is safe to retry the write.

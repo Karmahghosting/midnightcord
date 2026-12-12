@@ -199,7 +199,7 @@ test("native Favorites import is a separate consent only on a same-account Cloud
         }, delay => new Promise(resolve => timers.push({ delay, resolve })), undefined, cloudAccess, {
             get: key => values.get(key), set(key, value) { values.set(key, value); }
         }, {
-            gifFavorites: writer ? { async add(item) { writes.push(item); return "added"; } } : undefined,
+            gifFavorites: writer ? { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item); return "added"; } } : undefined,
             enableNativeGifSharing, nativeCommands: true
         });
         return {
@@ -819,7 +819,7 @@ test("incoming favorites resume only under the renewed grant of the same active 
             delete(key) { values.delete(key); }
         }, {
             enableNativeGifSharing: true, nativeCommands: true,
-            gifFavorites: { async add(item) { favoriteWrites.push(item.url); return "added"; } }
+            gifFavorites: { async addForForeground(owner, item) { assert.equal(owner, account); favoriteWrites.push(item.url); return "added"; } }
         });
 
         await f.run("midnightcord-teams-cloud", {});
@@ -1564,7 +1564,7 @@ test("a natural Cloud session end revokes suspended Teams data and pending impor
         delete(key) { records.delete(key); }
     }, {
         revocablePages: true, nativeCommands: true, enableNativeGifSharing: true,
-        gifFavorites: { async add(item) { writes.push(item.url); return "added"; } }
+        gifFavorites: { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; } }
     });
     t.after(f.unload);
 
@@ -1953,7 +1953,7 @@ function rememberedImportFixture({ values = new Map(), writes = [], rows = [], p
         delete(key) { values.delete(key); }
     }, {
         nativeCommands: true, revocablePages: true, enableNativeGifSharing: true,
-        gifFavorites: { async add(item) { writes.push(item.url); return "added"; } }
+        gifFavorites: { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; } }
     });
     return {
         ...f, prompts, values, writes,

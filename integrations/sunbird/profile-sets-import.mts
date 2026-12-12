@@ -3,7 +3,7 @@
 import { base64 } from "@scure/base";
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
-import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
+import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mts";
 import { safeProfileName } from "./save-profile-fields.mts";
 
 export type ProfileSetsImagePreset = { name: string; avatar?: string; banner?: string; };
@@ -13,7 +13,7 @@ export const maxProfileSetsPresets = 8;
 
 const { inspectBytes, checkDimensions, MAX_OUTPUT_EDGE } =
     (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
-const nameLimit = 64;
+export const maxProfileSetsNameLength = 64;
 const maxEncodedBytes = Math.ceil(maxProfileSetsImageBytes / 3) * 4;
 const prefixes = [
     { mime: "image/png", prefix: "data:image/png;base64," },
@@ -37,10 +37,14 @@ function own(value: Record<string, unknown>, key: string) {
     return Object.hasOwn(value, key) ? value[key] : undefined;
 }
 
-function presetName(value: unknown) {
-    if (typeof value !== "string" || value.length > nameLimit) return;
+export function normalizeProfileSetsName(value: unknown) {
+    if (typeof value !== "string" || value.length > maxProfileSetsNameLength) return;
     const label = value.normalize("NFC").trim();
-    if (label.length <= nameLimit && !urlLike.test(label) && !deviceCode.test(label)) return safeProfileName(label) ?? undefined;
+    if (label.length <= maxProfileSetsNameLength && !urlLike.test(label) && !deviceCode.test(label)) return safeProfileName(label) ?? undefined;
+}
+
+export function profileSetsNameKey(name: string) {
+    return name.toLowerCase().normalize("NFC");
 }
 
 function sextet(code: number) {
@@ -174,7 +178,7 @@ export function validateProfileSetsImage(value: unknown): value is string {
 // base64 and signatures without decoding each image while browsing the list.
 export function isStoredProfileSetsImagePreset(value: unknown): value is ProfileSetsImagePreset {
     const row = object(value);
-    const name = presetName(row?.name);
+    const name = normalizeProfileSetsName(row?.name);
     if (!row || !name || Object.keys(row).some(key => key !== "name" && key !== "avatar" && key !== "banner")
         || !Object.hasOwn(row, "name") || name !== row.name) return false;
     let hasImage = false;
@@ -192,7 +196,7 @@ export function validateProfileSets(value: unknown): ProfileSetsImagePreset[] | 
     const names = new Set<string>();
     for (const row of value) {
         if (!isStoredProfileSetsImagePreset(row)) return;
-        const key = row.name.toLowerCase().normalize("NFC");
+        const key = profileSetsNameKey(row.name);
         if (names.has(key)) return;
         names.add(key);
     }
@@ -215,9 +219,9 @@ export function parseProfileSetsImport(data: Uint8Array): ProfileSetsImagePreset
     for (const value of parsed) {
         const row = object(value);
         if (!row) return;
-        const name = presetName(own(row, "name"));
+        const name = normalizeProfileSetsName(own(row, "name"));
         if (!name) return;
-        const key = name.toLowerCase().normalize("NFC");
+        const key = profileSetsNameKey(name);
         if (names.has(key)) return;
         names.add(key);
         const avatar = importedImage(own(row, "avatarDataUrl"), true);
@@ -226,4 +230,15 @@ export function parseProfileSetsImport(data: Uint8Array): ProfileSetsImagePreset
         if (avatar || banner) presets.push({ name, ...(avatar && { avatar }), ...(banner && { banner }) });
     }
     return presets;
+}
+
+export function profileSetsClassicExport(value: unknown) {
+    const presets = validateProfileSets(value);
+    if (!presets) return;
+    const records = [];
+    for (const { name, avatar, banner } of presets) {
+        if ((avatar && !validateProfileSetsImage(avatar)) || (banner && !validateProfileSetsImage(banner))) return;
+        records.push({ name, ...(avatar && { avatarDataUrl: avatar }), ...(banner && { bannerDataUrl: banner }) });
+    }
+    return encodeSunbirdText(JSON.stringify(records) + "\n", maxProfileSetsFileBytes);
 }

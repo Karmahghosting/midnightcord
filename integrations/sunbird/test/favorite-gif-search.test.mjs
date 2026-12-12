@@ -52,10 +52,12 @@ function fixture(defaults, options = {}) {
         },
         ui: {
             ...(options.input && { supportsRevocablePageInput: true }),
+            ...(options.images && { supportsPageImages: true, supportsRevocablePageOnClose: true }),
             currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
             openRevocablePage(data) {
-                const page = { ...data, revoked: false, revoke() { this.revoked = true; } };
+                const page = { ...data, revoked: false, revoke() { this.revoked = true; data.onClose?.(); } };
                 calls.pages.push(page);
+                options.onOpen?.(() => { activeAccount = otherUser; switchAccount(otherUser); });
                 return page;
             },
             openUrl(url) { calls.opened.push(url); },
@@ -233,6 +235,55 @@ test("results stage the cleared favorite link and only offer a validated preview
     buttons(back)[3].onPress();
     assert.deepEqual(buttons(f.calls.pages.at(-1)).map(button => button.label), ["Copier le lien", "Retour aux résultats"]);
     assert.equal(f.calls.favorites, 1);
+});
+
+test("renders bounded thumbnails for real native favorites and hides them on request", async () => {
+    const f = fixture({ enabled: true }, { input: true, images: true });
+    const direct = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
+    const video = "https://media.tenor.com/preview/alternate.mp4";
+    const foreign = "https://unapproved-domain.com/other.gif";
+    const values = [
+        { ...row(direct, video), width: 960, height: 540 }, row(publicUrl, cdnPreview),
+        row("https://tenor.com/view/external-preview", foreign), row("https://tenor.com/view/video-preview", video),
+        row("https://giphy.com/media/later.gif"), row(signedUrl)
+    ];
+    f.read(async () => values);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    const first = f.calls.pages.at(-1);
+    const images = page => page.sections.filter(section => section.type === "image");
+    assert.equal(f.schema.favoriteGifSearchPreviewResults.default, true);
+    assert.deepEqual(images(first), [
+        { type: "image", url: direct, width: 144, height: 81 },
+        { type: "image", url: cdnPreview, width: 120, height: 68 }
+    ]);
+    assert.doesNotMatch(JSON.stringify(first), /signedUrl|hm=|unapproved-domain/);
+    action(first, "Suivante").onPress();
+    assert.deepEqual(images(f.calls.pages.at(-1)).map(image => image.url), ["https://giphy.com/media/later.gif"]);
+    f.set("favoriteGifSearchPreviewResults", false);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    const textPage = f.calls.pages.at(-1);
+    assert.deepEqual(images(textPage), []);
+    buttons(textPage)[0].onPress();
+    const detail = f.calls.pages.at(-1);
+    assert.deepEqual(images(detail), [{ type: "image", url: direct, width: 320, height: 180 }]);
+    const stale = action(detail, "Copier le lien");
+    detail.onClose();
+    stale.onPress();
+    assert.deepEqual(f.calls.copies, []);
+    assert.deepEqual(f.calls.opened, []);
+});
+
+test("revokes a thumbnail page if the SDK switches accounts while mounting it", async () => {
+    const f = fixture({ enabled: true }, { input: true, images: true, onOpen: switchAccount => switchAccount() });
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    const page = f.calls.pages.at(-1);
+    assert.equal(page.revoked, true);
+    buttons(page)[0].onPress();
+    assert.equal(f.calls.pages.length, 1);
+    assert.deepEqual(f.calls.copies, []);
 });
 
 test("pagination preserves provider order and revokes older page actions", async () => {

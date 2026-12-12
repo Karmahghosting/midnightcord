@@ -5,14 +5,21 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
-import { maxProfileSetsFileBytes, parseProfileSetsImport, validateProfileSets, validateProfileSetsImage, type ProfileSetsImagePreset as ProfileSet } from "./profile-sets-import.mts";
+import {
+    maxProfileSetsFileBytes, maxProfileSetsNameLength, normalizeProfileSetsName, parseProfileSetsImport,
+    profileSetsClassicExport, profileSetsNameKey, validateProfileSets, validateProfileSetsImage,
+    type ProfileSetsImagePreset as ProfileSet
+} from "./profile-sets-import.mts";
 
 type ImageField = "avatar" | "banner";
 type Response = { status: number; ok: boolean; text(): string; };
 type Button = { label: string; onPress(): void; danger?: boolean; };
-type Section = { type: "text"; text: string; title?: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
+type Section = { type: "text"; text: string; title?: string; }
+    | { type: "buttons"; title?: string; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type View = { account: string; presets: ProfileSet[]; handle?: { revoke(): void; }; };
 type Confirmation = { title: string; text: string; options: string[]; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
     discord?: {
@@ -23,9 +30,11 @@ interface Host {
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui: {
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
         currentPlace?(): { currentUserId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): { revoke(): void; };
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         showSheet?(options: Confirmation): Promise<number>;
         toast?(message: string): void;
     };
@@ -50,8 +59,8 @@ function imageOnProfile(response: Response, account: string, field: ImageField) 
 }
 
 function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
-    const presets = new Map(existing.map(item => [item.name.toLowerCase(), item]));
-    for (const item of incoming) presets.set(item.name.toLowerCase(), item);
+    const presets = new Map(existing.map(item => [profileSetsNameKey(item.name), item]));
+    for (const item of incoming) presets.set(profileSetsNameKey(item.name), item);
     return validateProfileSets([...presets.values()]);
 }
 
@@ -68,6 +77,8 @@ export function registerProfileSets(host: Host) {
     const save = storage.set.bind(storage);
     const place = ui.currentPlace.bind(ui);
     const chooseFile = ui.chooseLocalFile.bind(ui);
+    const offerFile = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
+    const supportsNameEdit = ui.supportsRevocablePageInput === true;
     const confirm = ui.showSheet.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     let active = true;
@@ -75,7 +86,7 @@ export function registerProfileSets(host: Host) {
     let view: View | undefined;
     let pending: object | undefined;
     let applying = false;
-    let picking = false;
+    let fileDialogOpen = false;
 
     function account() {
         if (!active) return;
@@ -104,7 +115,12 @@ export function registerProfileSets(host: Host) {
             .finally(() => { if (pending === ticket) pending = undefined; });
     }
 
-    function render(owner: string, presets: ProfileSet[], selected?: ProfileSet) {
+    function readPresets(owner: string) {
+        const raw = read(localPrefix + owner);
+        return raw === undefined ? [] : validateProfileSets(raw);
+    }
+
+    function render(owner: string, presets: ProfileSet[], selected?: ProfileSet, renaming = false) {
         clear();
         if (account() !== owner) return;
         const next: View = view = { account: owner, presets };
@@ -112,20 +128,30 @@ export function registerProfileSets(host: Host) {
             label, onPress() { if (current(next) && !pending && !applying) onPress(); }, ...(danger && { danger: true })
         });
         const sections: Section[] = [];
-        if (selected) {
+        if (selected && renaming && supportsNameEdit) {
+            sections.push({
+                type: "input", label: "Nouveau nom du profil", initial: selected.name, maxLength: maxProfileSetsNameLength,
+                onSubmit(text) { renamePreset(next, selected, text); }
+            }, {
+                type: "buttons", buttons: [button("Annuler", () => render(owner, presets, selected))]
+            });
+        } else if (selected) {
             sections.push({ type: "text", text: "Choisis l’image à appliquer à ton profil Discord global." });
             const images = (Object.keys(imageFields) as ImageField[]).flatMap(field => selected[field]
                 ? [button("Appliquer " + (field === "avatar" ? "l’avatar" : "la bannière"), () => applyImage(next, selected, field))]
                 : []);
             sections.push({ type: "buttons", buttons: [
-                ...images, button("Retirer ce profil", () => removePreset(next, selected), true),
+                ...images,
+                ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, true))] : []),
+                button("Retirer ce profil", () => removePreset(next, selected), true),
                 button("Retour", () => render(owner, presets))
             ] });
         } else {
             if (!presets.length) sections.push({ type: "text", text: "Aucun profil d’images sur cet appareil." });
             sections.push({ type: "buttons", buttons: [
                 ...presets.map(preset => button(preset.name, () => render(owner, presets, preset))),
-                button("Importer des profils Classic", () => importPresets(next))
+                button("Importer des profils Classic", () => importPresets(next)),
+                ...(offerFile && presets.length ? [button("Exporter les profils d’images", () => exportPresets(next))] : [])
             ] });
         }
         try {
@@ -138,11 +164,11 @@ export function registerProfileSets(host: Host) {
     }
 
     function importPresets(selected: View) {
-        if (picking) return;
+        if (fileDialogOpen) return;
         run(selected, async isCurrent => {
             let file: Uint8Array | null;
-            picking = true;
-            try { file = await chooseFile({ maxBytes: maxProfileSetsFileBytes }); } finally { picking = false; }
+            fileDialogOpen = true;
+            try { file = await chooseFile({ maxBytes: maxProfileSetsFileBytes }); } finally { fileDialogOpen = false; }
             if (!file) return;
             let incoming: ProfileSet[] | undefined;
             try {
@@ -162,6 +188,55 @@ export function registerProfileSets(host: Host) {
             save(localPrefix + selected.account, result);
             render(selected.account, result);
         }, "Impossible d’importer les profils d’images.");
+    }
+
+    function exportPresets(selected: View) {
+        if (!offerFile || fileDialogOpen) return;
+        run(selected, async isCurrent => {
+            const presets = readPresets(selected.account);
+            if (!isCurrent()) return;
+            if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
+            if (!presets.length) return notice("Aucun profil d’images à exporter.");
+            const bytes = profileSetsClassicExport(presets);
+            if (!bytes) return notice("Les images enregistrées ne peuvent pas être exportées.");
+            try {
+                if (!isCurrent()) return;
+                fileDialogOpen = true;
+                const result = await offerFile({ filename: "profile-presets-midnightcord.json", data: bytes });
+                if (!isCurrent() || result === "cancelled") return;
+                if (result === "saved") notice("Profils d’images exportés.");
+                else if (result === "exists") notice("Le fichier existe déjà. Choisis un autre nom.");
+                else notice("Impossible d’enregistrer l’export des profils d’images.");
+            } finally {
+                fileDialogOpen = false;
+                bytes.fill(0);
+            }
+        }, "Impossible d’exporter les profils d’images.");
+    }
+
+    function renamePreset(selected: View, previous: ProfileSet, text: string) {
+        run(selected, async isCurrent => {
+            const name = normalizeProfileSetsName(text);
+            if (!name) return notice("Entre un nom de profil valide de 64 caractères maximum.");
+            const stored = readPresets(selected.account);
+            if (!isCurrent()) return;
+            if (!stored) return notice("Impossible de relire les profils d’images de ce compte.");
+            const latest = [...stored];
+            const index = latest.findIndex(item =>
+                item.name === previous.name && item.avatar === previous.avatar && item.banner === previous.banner);
+            if (index < 0) return notice("Ce profil enregistré a changé. Rouvre la liste avant de le renommer.");
+            const key = profileSetsNameKey(name);
+            if (latest.some((item, position) => position !== index && profileSetsNameKey(item.name) === key)) {
+                return notice("Un profil porte déjà ce nom.");
+            }
+            const renamed = { ...latest[index], name };
+            if (name !== previous.name) {
+                latest.splice(index, 1, renamed);
+                save(localPrefix + selected.account, latest);
+                if (isCurrent()) notice("Profil renommé.");
+            }
+            if (isCurrent()) render(selected.account, latest, renamed);
+        }, "Impossible de renommer le profil enregistré.");
     }
 
     function removePreset(selected: View, preset: ProfileSet) {
@@ -213,8 +288,7 @@ export function registerProfileSets(host: Host) {
             const owner = account();
             if (!owner) return notice("Compte Discord actif indisponible.");
             try {
-                const raw = read(localPrefix + owner);
-                const presets = raw === undefined ? [] : validateProfileSets(raw);
+                const presets = readPresets(owner);
                 if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
                 render(owner, presets);
             } catch { notice("Impossible de relire les profils d’images de ce compte."); }

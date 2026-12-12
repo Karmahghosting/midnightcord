@@ -45,9 +45,10 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     };
     const ledger = createSunbirdNativeGifImportLedger(storage);
     const hostWriter = {
-        async add(next) {
+        async addForForeground(owner, next) {
             assert.equal(this, hostWriter);
-            calls.push(["add", activeAccount, next]);
+            assert.equal(owner, activeAccount);
+            calls.push(["add", owner, next]);
             return writer ? writer(next, activeAccount) : "added";
         }
     };
@@ -82,7 +83,8 @@ test("lacks any import automation with the read-only capability or incomplete de
     const unavailable = () => assert.fail("stock SDK must stay read-only");
     const ledger = createSunbirdNativeGifImportLedger({ get: unavailable, set: unavailable });
     assert.equal(createSunbirdNativeGifImport({ writer: {}, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
-    assert.equal(createSunbirdNativeGifImport({ writer: { add: unavailable }, currentAccount: unavailable, sleep: unavailable }), undefined);
+    assert.equal(createSunbirdNativeGifImport({ writer: { add: unavailable }, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
+    assert.equal(createSunbirdNativeGifImport({ writer: { addForForeground: unavailable }, currentAccount: unavailable, sleep: unavailable }), undefined);
 });
 
 test("only imports normalized GIFs from other verified members and confirms actual additions", async () => {
