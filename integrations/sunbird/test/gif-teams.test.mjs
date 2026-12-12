@@ -1981,6 +1981,133 @@ function receivedSearchFixture(picker, confirm) {
     };
 }
 
+function receivedFavoriteFixture({ writer = true } = {}) {
+    const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
+    const received = { ...gif, memberId: sender.id, displayName: sender.displayName, title: "Lune" };
+    const calls = [];
+    const ledger = new Map();
+    const state = { access: true, member: true, reviewed: received, confirm: () => 0, writeResult: "added" };
+    const expiresAt = new Date(Date.now() + 120_000).toISOString();
+    const f = fixture((url, init) => {
+        if (url === base + "/native-session") return response({ code, expiresAt });
+        if (url === `${base}/${teamId}`) {
+            assert.equal(init.method, "GET");
+            return response({ ...summary, memberCount: state.member ? 2 : 1,
+                ownerId: memberId, members: state.member ? [member, sender] : [member] });
+        }
+        if (url === `${base}/${teamId}/gifs?offset=0&limit=12&member=${sender.id}`) {
+            return response({ items: [received], total: 1, offset: 0, nextOffset: null });
+        }
+        if (url === `${base}/${teamId}/gifs?offset=0&limit=1&member=${sender.id}`) {
+            assert.equal(init.method, "GET");
+            return response({ items: state.reviewed ? [state.reviewed] : [], total: state.reviewed ? 1 : 0, offset: 0, nextOffset: null });
+        }
+    }, async sheet => {
+        if (sheet.title === "Ajouter ce GIF aux favoris Discord") {
+            assert.match(sheet.text, /Lune · Roxas/u);
+            assert.deepEqual(sheet.options, ["Ajouter aux favoris Discord", "Annuler"]);
+            return state.confirm();
+        }
+        return 0;
+    }, () => new Promise(() => {}), undefined, {
+        get(id) {
+            if (id === account && state.access) return { accountId: id, authorization: () => state.access ? "mc1." + "A".repeat(43) : null };
+        },
+        onSession() { return () => {}; }
+    }, { get: key => ledger.get(key), set(key, value) { ledger.set(key, structuredClone(value)); } }, {
+        nativeCommands: true, revocablePages: true, nativePageClose: true, nativePageImages: true, enableNativeGifSharing: true,
+        ...(writer && { gifFavorites: {
+            async addForForeground(owner, item) {
+                calls.push([owner, item]);
+                return state.writeResult;
+            }
+        } })
+    });
+    return {
+        ...f, writes: calls, state, sender, received, ledger,
+        async preview() {
+            await f.run("midnightcord-teams-cloud", {});
+            await f.flush();
+            await f.press(name);
+            await f.press("GIF reçus");
+            await f.press("Roxas · 1");
+            await f.press("Lune · Roxas");
+        }
+    };
+}
+
+test("adds exactly one rechecked received GIF to the native favorites with a foreground writer and no automatic imports", async t => {
+    const f = receivedFavoriteFixture();
+    t.after(f.unload);
+    await f.preview();
+    const start = f.calls.length;
+    await f.press("Ajouter aux favoris Discord");
+    assert.deepEqual(f.calls.slice(start).map(({ url }) => url), [
+        `${base}/${teamId}`, `${base}/${teamId}/gifs?offset=0&limit=1&member=${f.sender.id}`
+    ]);
+    const { url, src, width, height, format } = f.received;
+    assert.deepEqual(f.writes, [[account, { url, src, width, height, format }]]);
+    assert.match(f.toasts.at(-1), /GIF ajouté aux favoris Discord/u);
+    assert.equal(f.ledger.get("midnightcord.gifTeams.nativeImports.v1." + account).entries[0][1], "added");
+    f.state.writeResult = "already-present";
+    await f.press("Ajouter aux favoris Discord");
+    assert.equal(f.ledger.get("midnightcord.gifTeams.nativeImports.v1." + account).entries[0][1], "added");
+    assert.match(f.toasts.at(-1), /déjà dans vos favoris/u);
+    assert.deepEqual(f.copied, []);
+});
+
+test("requires a fresh confirmation, the exact received GIF and the same membership and native capability", async t => {
+    const f = receivedFavoriteFixture();
+    t.after(f.unload);
+    await f.preview();
+    const start = f.calls.length;
+    f.state.confirm = () => 1;
+    await f.press("Ajouter aux favoris Discord");
+    assert.equal(f.calls.length, start);
+
+    f.state.confirm = () => 0;
+    f.state.member = false;
+    await f.press("Ajouter aux favoris Discord");
+    assert.equal(f.calls.length, start + 1);
+    assert.match(f.toasts.at(-1), /partage a changé/u);
+
+    f.state.member = true;
+    f.state.reviewed = { ...f.received, src: "https://media.tenor.com/autre.gif" };
+    await f.press("Ajouter aux favoris Discord");
+    assert.equal(f.calls.length, start + 3);
+    assert.match(f.toasts.at(-1), /partage a changé/u);
+
+    const confirmation = Promise.withResolvers();
+    f.state.reviewed = f.received;
+    f.state.confirm = () => confirmation.promise;
+    await f.press("Ajouter aux favoris Discord");
+    f.pages.at(-1).dismiss();
+    confirmation.resolve(0);
+    await f.flush();
+    assert.equal(f.calls.length, start + 3);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.ledger.size, 0);
+
+    const switched = receivedFavoriteFixture();
+    t.after(switched.unload);
+    await switched.preview();
+    const show = Promise.withResolvers();
+    switched.state.confirm = () => show.promise;
+    await switched.press("Ajouter aux favoris Discord");
+    const beforeSwitch = switched.calls.length;
+    switched.place.currentUserId = "223456789012345678";
+    show.resolve(0);
+    await switched.flush();
+    assert.equal(switched.calls.length, beforeSwitch);
+    assert.deepEqual(switched.writes, []);
+    assert.equal(switched.ledger.size, 0);
+
+    const readOnly = receivedFavoriteFixture({ writer: false });
+    t.after(readOnly.unload);
+    await readOnly.preview();
+    assert.ok(!readOnly.pages.at(-1).spec.sections.some(section => section.buttons?.some(item => item.label === "Ajouter aux favoris Discord")));
+});
+
 test("searches the loaded GIF page by title, member and original URL without loading any other data", async () => {
     const f = receivedSearchFixture();
     await f.browse();

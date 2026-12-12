@@ -20,6 +20,7 @@ interface Storage {
 }
 
 type Receipt = "reserved" | "added" | "seen";
+type Reservation = { id: string; previous?: Exclude<Receipt, "reserved">; };
 const maxReceipts = 5_000;
 // Matches the account membership bound enforced by the Teams service.
 const maxTeams = 10;
@@ -83,19 +84,20 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
                 return status !== "reserved" && status !== "added";
             });
         },
-        reserve(accountId: string, url: string) {
+        reserve(accountId: string, url: string, manual = false): Reservation | undefined {
             const id = digest(url);
             const entries = read(accountId);
-            if (entries.has(id)) return;
-            if (entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
+            const previous = entries.get(id);
+            if (previous === "reserved" || (previous && !manual)) return;
+            if (!previous && entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
             entries.set(id, "reserved");
             write(accountId, entries, id, "reserved");
-            return id;
+            return { id, previous };
         },
-        confirm(accountId: string, id: string, result: AddFavoriteResult) {
+        confirm(accountId: string, { id, previous }: Reservation, result: AddFavoriteResult) {
             const entries = read(accountId);
             if (entries.get(id) !== "reserved") return;
-            const status = result === "added" ? "added" : result === "already-present" ? "seen" : undefined;
+            const status = result === "added" || previous === "added" ? "added" : result === "already-present" ? "seen" : previous;
             if (status) entries.set(id, status);
             else entries.delete(id);
             write(accountId, entries, id, status);
@@ -139,6 +141,8 @@ interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
     readFailures: number;
 }
 
+type WriteScope = Pick<SunbirdNativeGifImportSession, "accountId" | "valid" | "maySettleReceipt">;
+
 export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
     if (typeof writer?.addForForeground !== "function" || !ledger || typeof sleep !== "function") return;
     const add = writer.addForForeground.bind(writer);
@@ -149,16 +153,35 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
     let nextWorkerTurn = 0;
     let wake: (() => void) | undefined;
 
-    function valid(selected: SunbirdNativeGifImportSession) {
+    function valid(selected: WriteScope) {
         try { return currentAccount() === selected.accountId && selected.valid() === true; }
         catch { return false; }
     }
 
     function current(selected: Job) { return jobs.get(selected.teamId) === selected && valid(selected); }
 
-    function maySettleReceipt(selected: Job) {
+    function maySettleReceipt(selected: WriteScope) {
         try { return currentAccount() === selected.accountId && selected.maySettleReceipt?.() === true; }
         catch { return false; }
+    }
+
+    async function addFavorite(selected: WriteScope, gif: GifInput, isCurrent: () => boolean, manual = false) {
+        if (!isCurrent()) return "stale";
+        const { accountId } = selected;
+        const receipt = receipts.reserve(accountId, gif.url, manual);
+        if (!receipt) return "reserved";
+        if (!isCurrent()) {
+            // Nothing reached the native writer, so this receipt may be retried.
+            receipts.confirm(accountId, receipt, "unsupported");
+            return "stale";
+        }
+        const result = await add(accountId, gif);
+        const stillCurrent = isCurrent();
+        if (!stillCurrent && !maySettleReceipt(selected)) return "stale";
+        // A malformed or ambiguous result cannot prove it is safe to retry the write.
+        if (result !== "added" && result !== "already-present" && result !== "unsupported") throw new Error();
+        receipts.confirm(accountId, receipt, result);
+        return stillCurrent ? result : "stale";
     }
 
     function notify(message: string) {
@@ -237,20 +260,8 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
             for (const gif of gifs) {
                 if (!current(selected)) break;
                 if (!gif.src) continue;
-                const receipt = receipts.reserve(selected.accountId, gif.url);
-                if (!receipt) continue;
-                if (!current(selected)) {
-                    // Nothing reached the native writer, so this receipt may be retried.
-                    receipts.confirm(selected.accountId, receipt, "unsupported");
-                    break;
-                }
-                const result = await add(selected.accountId, gif);
-                const stillCurrent = current(selected);
-                if (!stillCurrent && !maySettleReceipt(selected)) break;
-                // A malformed or ambiguous result cannot prove it is safe to retry the write.
-                if (result !== "added" && result !== "already-present" && result !== "unsupported") throw new Error();
-                receipts.confirm(selected.accountId, receipt, result);
-                if (!stillCurrent) break;
+                const result = await addFavorite(selected, gif, () => current(selected));
+                if (result === "stale") break;
                 if (result === "unsupported") { unsupported = true; break; }
                 if (result === "added") added++;
             }
@@ -309,6 +320,12 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
     }
 
     return {
+        async addOne(selected: WriteScope, input: unknown) {
+            if (!isCloudAccountId(selected.accountId) || !valid(selected)) return "stale";
+            const [gif] = normalizeSunbirdGifRows([input]).gifs;
+            if (!gif?.src) return "unsupported";
+            return addFavorite(selected, gif, () => valid(selected), true);
+        },
         pause(): PausedSunbirdGifImport[] {
             const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total, remembered }) => ({
                 accountId, teamId, viewerId, offset, total, ...(remembered && { remembered })

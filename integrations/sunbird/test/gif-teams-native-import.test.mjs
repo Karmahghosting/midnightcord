@@ -87,6 +87,23 @@ test("lacks any import automation with the read-only capability or incomplete de
     assert.equal(createSunbirdNativeGifImport({ writer: { addForForeground: unavailable }, currentAccount: unavailable, sleep: unavailable }), undefined);
 });
 
+test("a one-GIF import reserves against simultaneous manual clicks and automatic sharing", async t => {
+    const pending = Promise.withResolvers();
+    const shared = gif("one");
+    const f = fixture({ items: [shared], writer: () => pending.promise });
+    t.after(f.stop);
+    const first = f.controller.addOne(f.session, shared);
+    assert.equal(await f.controller.addOne(f.session, shared), "reserved");
+    assert.deepEqual(f.ledger.filterAutomatic(account, [shared]), []);
+    assert.equal(f.start(), true);
+    await drain();
+    assert.equal(f.writes().length, 1);
+    pending.resolve("added");
+    assert.equal(await first, "added");
+    assert.deepEqual(f.ledger.filterAutomatic(account, [shared]), []);
+    assert.deepEqual(f.counts, []);
+});
+
 test("only imports normalized GIFs from other verified members and confirms actual additions", async () => {
     const first = gif("ok");
     const signed = { ...gif("signed"), url: "https://cdn.discordapp.com/attachments/1/2/no.gif?hm=fixture" };
