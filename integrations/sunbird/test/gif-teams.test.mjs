@@ -142,7 +142,7 @@ function temporaryCloud(getAuthorization) {
     };
 }
 
-async function classicRecoveryFixture(t, { status = 200, teams = list.teams, cloudAccount = account } = {}) {
+async function classicRecoveryFixture(t, { status = 200, teams = list.teams, cloudAccount = account, withImport = false } = {}) {
     const key = classicCrypto.createCloudKey();
     const nativeCrypto = createSunbirdCloudCrypto(key);
     const classicBearer = await classicCrypto.deriveGifTeamsAuthorization(key, account);
@@ -150,26 +150,30 @@ async function classicRecoveryFixture(t, { status = 200, teams = list.teams, clo
     const existing = { scope: "sharing", proof: "A".repeat(43) };
     const data = new Map([[consentKey, existing]]);
     const reviewed = [];
-    const state = { allow: true, review: () => 0, listing: () => response({ ...list, teams }) };
+    const state = { allow: true, review: () => 0, listing: () => response({ ...list, teams }),
+        sharingListing: () => response({ ...list, teams }), sharingBearer: sharingToken };
     const expiresAt = new Date(Date.now() + 120_000).toISOString();
     const f = fixture((url, init) => {
-        if (url === base + "/native-session") {
+        if (url === base + "/native-session" || url === base + "/native-session?scope=sharing") {
             assert.equal(init.method, "POST");
             assert.equal(init.headers.Authorization, "Bearer " + classicBearer);
-            return status === 200 ? response({ code, expiresAt }) : response({}, status);
+            return status === 200 ? response({ code: url.endsWith("sharing") ? sharingCode : code, expiresAt }) : response({}, status);
         }
         if (url === base + "/native-session/redeem") {
             assert.equal(init.method, "POST");
             assert.equal(init.headers.Authorization, undefined);
-            assert.deepEqual(JSON.parse(init.body), { code });
+            const body = JSON.parse(init.body);
+            if (body.code === sharingCode) return response({ token: state.sharingBearer, expiresAt });
+            assert.deepEqual(body, { code });
             return response({ token, expiresAt });
         }
         if (url === base) {
             assert.equal(init.method, "GET");
+            if (init.headers.Authorization === "Bearer " + sharingToken) return state.sharingListing();
             assert.equal(init.headers.Authorization, "Bearer " + token);
             return state.listing();
         }
-    }, async sheet => { reviewed.push(sheet); return state.review(); }, undefined, undefined, {
+    }, async sheet => { reviewed.push(sheet); return state.review(); }, withImport ? () => new Promise(() => {}) : undefined, undefined, {
         get(id) {
             if (id === account) return {
                 accountId: cloudAccount,
@@ -183,11 +187,100 @@ async function classicRecoveryFixture(t, { status = 200, teams = list.teams, clo
         get: key => data.get(key),
         set() { assert.fail("Classic recovery must never change stored consent"); },
         delete() { assert.fail("disconnecting a temporary recovery must keep stored consent"); }
-    }, { nativeCommands: true, revocablePages: true, nativePageClose: true });
+    }, {
+        nativeCommands: true, revocablePages: true, nativePageClose: true, nativePageInput: true, enableNativeGifSharing: withImport,
+        ...(withImport && { gifFavorites: { addForForeground() { assert.fail("the team has no received GIF to add"); } } })
+    });
     t.after(() => { f.unload(); nativeCrypto.close(); });
     return { ...f, reviewed, state, data, existing, consentKey,
         labels: () => f.pages.at(-1)?.spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []) ?? [] };
 }
+
+const enableClassicSharing = "Activer la gestion de mes partages";
+
+test("enables the chosen sharing scope from the verified Classic team list and keeps the remembered choice", async t => {
+    const otherTeam = { ...summary, id: "H".repeat(22), name: "Autre team", role: "member" };
+    const f = await classicRecoveryFixture(t, { teams: [summary, otherTeam] });
+    f.state.sharingListing = () => response({ ...list, teams: [otherTeam, summary] });
+    await f.openSettings();
+    await f.press("Retrouver mes teams Classic");
+    assert.ok(f.labels().includes(enableClassicSharing));
+    const before = f.calls.length;
+    await f.press(enableClassicSharing);
+    assert.deepEqual(f.reviewed.at(-1).options, ["Activer pour cette session", "Annuler"]);
+    assert.match(f.reviewed.at(-1).text, /modifier vos partages.*créer ou rejoindre.*gérer les invitations/u);
+    assert.deepEqual(f.calls.slice(before).map(({ url, init }) => [url, init.method, init.headers.Authorization?.slice(0, 11)]), [
+        [base, "GET", "Bearer mct1"], [base + "/native-session?scope=sharing", "POST", "Bearer mc1."],
+        [base + "/native-session/redeem", "POST", undefined], [base, "GET", "Bearer mct4"]
+    ]);
+    assert.ok(f.labels().includes(name));
+    assert.ok(f.labels().includes(otherTeam.name));
+    assert.ok(f.labels().includes("Créer une team"));
+    assert.ok(!f.labels().includes(enableClassicSharing));
+    await f.press(name);
+    assert.equal(f.calls.at(-1).init.headers.Authorization, "Bearer " + sharingToken);
+    assert.ok(f.labels().includes("Créer une invitation"));
+    await f.press("Mes teams");
+    await f.press("Dissocier cette session");
+    assert.deepEqual(f.data.get(f.consentKey), f.existing);
+});
+
+test("switching to the verified sharing scope keeps the temporary received-GIF session active", async t => {
+    const f = await classicRecoveryFixture(t, { withImport: true });
+    await f.openSettings();
+    await f.press("Retrouver mes teams Classic");
+    await f.press("Activer l’ajout aux favoris pour toutes mes teams");
+    assert.ok(f.labels().includes("Arrêter l’ajout aux favoris pour toutes mes teams"));
+    await f.press(enableClassicSharing);
+    assert.ok(f.labels().includes("Arrêter l’ajout aux favoris pour toutes mes teams"));
+    assert.ok(f.labels().includes("Créer une team"));
+    assert.ok(!f.labels().includes(enableClassicSharing));
+});
+
+test("a failed sharing upgrade preserves read access and stored consent", async t => {
+    const otherTeam = { ...summary, id: "H".repeat(22), name: "Autre team", role: "member" };
+    for (const [label, change, count] of [
+        ["cancel", state => { state.review = () => 1; }, 0],
+        ["foreign viewer", state => { state.sharingListing = () => response({ ...list, viewerId: "X".repeat(24) }); }, 4],
+        ["changed role", state => { state.sharingListing = () => response({ ...list, teams: [{ ...summary, role: "member" }, otherTeam] }); }, 4],
+        ["duplicate team", state => { state.sharingListing = () => response({ ...list, teams: [summary, summary] }); }, 4],
+        ["excessive bearer", state => { state.sharingBearer = managementToken; }, 3]
+    ]) await t.test(label, async child => {
+        const f = await classicRecoveryFixture(child, { teams: [summary, otherTeam] });
+        await f.openSettings();
+        await f.press("Retrouver mes teams Classic");
+        change(f.state);
+        const start = f.calls.length;
+        await f.press(enableClassicSharing);
+        assert.equal(f.calls.length, start + count);
+        assert.ok(f.labels().includes(enableClassicSharing));
+        assert.ok(!f.labels().includes("Créer une team"));
+        await f.press(name);
+        assert.equal(f.calls.at(-1).init.headers.Authorization, "Bearer " + token);
+        assert.ok(!f.labels().includes("Créer une invitation"));
+        assert.deepEqual(f.data.get(f.consentKey), f.existing);
+    });
+});
+
+test("an upgraded sharing grant cannot replace a recovery whose foreground account or page is stale", async t => {
+    for (const stale of ["view", "account", "Cloud"]) await t.test(stale, async child => {
+        const f = await classicRecoveryFixture(child);
+        await f.openSettings();
+        await f.press("Retrouver mes teams Classic");
+        const staged = Promise.withResolvers();
+        f.state.sharingListing = () => staged.promise;
+        await f.press(enableClassicSharing);
+        const before = f.calls.length;
+        if (stale === "view") f.pages.at(-1).dismiss();
+        if (stale === "account") f.place.currentUserId = "223456789012345678";
+        if (stale === "Cloud") f.state.allow = false;
+        staged.resolve(response(list));
+        await f.flush();
+        assert.equal(f.calls.length, before);
+        assert.ok(!f.labels().includes("Créer une team"));
+        assert.deepEqual(f.data.get(f.consentKey), f.existing);
+    });
+});
 
 test("recovers verified Classic memberships using the same account and key without changing the saved scope", async t => {
     const f = await classicRecoveryFixture(t);

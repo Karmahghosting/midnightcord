@@ -482,7 +482,7 @@ La session dure jusqu’à 30 minutes. Le bouton **Arrêter la synchro Cloud**, 
 
 ## Teams GIF natif
 
-Pour retrouver tes teams déjà utilisées dans Midnightcord Classic, ouvre une session Cloud avec la même clé et le même compte Discord dans Sunbird, puis choisis **Retrouver mes teams Classic**. L’accès temporaire vérifie les adhésions existantes et conserve tes autorisations enregistrées.
+Pour retrouver tes teams déjà utilisées dans Midnightcord Classic, ouvre une session Cloud avec la même clé et le même compte Discord dans Sunbird, puis choisis **Retrouver mes teams Classic**. L’accès temporaire vérifie les adhésions existantes et conserve tes autorisations enregistrées. Pour modifier tes partages, créer ou rejoindre une team ou gérer les invitations des teams dont tu es propriétaire, choisis **Activer la gestion de mes partages**. L’autorisation dure le temps de la session et demande de vérifier à nouveau tes adhésions et tes rôles.
 
 Avec une session Cloud directe déjà active, ouvre **Paramètres → Sunbird → Midnightcord → Teams GIF** ou Teams GIF dans Backpack, puis choisis **Associer avec le Cloud**. Tu peux aussi utiliser la commande locale `/midnightcord-teams-cloud`. Choisis le niveau d’accès souhaité. Midnightcord associe le même compte Discord au moyen d’une autorisation Teams GIF valable vingt minutes. Les pages Teams associées se ferment lorsque la session Cloud prend fin. Avec les pages révocables du SDK, cette fermeture s’applique aussi aux pages masquées par un autre dialogue.
 

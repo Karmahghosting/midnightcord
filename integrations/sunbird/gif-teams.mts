@@ -259,6 +259,11 @@ async function requestCloudSession(host: Host, cloud: SunbirdGifTeamsCloudSessio
     return next;
 }
 
+function verifyCloudTeamsList(host: Host, next: Session, current: () => boolean) {
+    return createSunbirdGifTeamsClient((url, init) => host.fetch(url, init),
+        () => current() && next.expiresAt > Date.now() ? next.token : undefined).listTeams();
+}
+
 export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudAccess, enableNativeGifSharing = false) {
     let active = true;
     let session: BoundSession | null = null;
@@ -855,9 +860,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (choice !== 0 || !current()) return;
             const next = await requestCloudSession(host, cloud, sunbirdGifTeamsScopes[0], current);
             if (!next || !current()) return;
-            const verified = createSunbirdGifTeamsClient((url, init) => host.fetch(url, init),
-                () => current() && next.expiresAt > Date.now() ? next.token : undefined);
-            const listing = await verified.listTeams();
+            const listing = await verifyCloudTeamsList(host, next, current);
             if (!current() || next.expiresAt <= Date.now()) return;
             if (!listing.teams.length) return toast(noTeams);
 
@@ -868,6 +871,57 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 : error instanceof GifTeamsPairError ? error.message : "Impossible de retrouver les teams de ce compte pour le moment.");
         } finally {
             if (pairing === attempt) pairing = null;
+        }
+    }
+
+    async function enableRecoveredSharing(linked: BoundSession, viewerId: string, selectedView: number) {
+        const { accountId, link } = linked;
+        const cloud = link.cloud;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        if (!active || !link.temporaryRecovery || !accountId || cloud?.accountId !== accountId || !showSheet
+            || currentAccount() !== accountId || !stillViewing(selectedView) || session !== linked
+            || sunbirdGifTeamsAccess(getCredential()) !== 1 || teamAction || pairing) return;
+        const authorization = cloud.authorization();
+        if (!authorization) return;
+
+        const ticket = pairing = {};
+        const current = () => active && pairing === ticket && session === linked && linked.expiresAt > Date.now()
+            && currentAccount() === accountId && stillViewing(selectedView) && !teamAction && cloud.authorization() === authorization;
+        const changed = () => toast("Les adhésions ont changé pendant la vérification. Rouvrez Teams GIF pour actualiser la liste.");
+        try {
+            const choice = await showSheet({
+                title: "Activer la gestion de mes partages",
+                text: "Cet accès temporaire permet de modifier vos partages, de créer ou rejoindre des teams, et de gérer les invitations des teams dont vous êtes propriétaire.",
+                options: ["Activer pour cette session", "Annuler"]
+            });
+            if (choice !== 0 || !current()) return;
+            const previous = await client.listTeams();
+            if (!current()) return;
+            if (previous.viewerId !== viewerId || !previous.teams.length) return changed();
+
+            const next = await requestCloudSession(host, cloud, sunbirdGifTeamsScopes[3], current);
+            if (!next || !current()) return;
+            const listing = await verifyCloudTeamsList(host, next, current);
+            if (!current() || next.expiresAt <= Date.now()) return;
+            const roles = new Map(previous.teams.map(team => [team.id, team.role]));
+            const upgradedRoles = new Map(listing.teams.map(team => [team.id, team.role]));
+            if (listing.viewerId !== viewerId || roles.size !== previous.teams.length || upgradedRoles.size !== listing.teams.length
+                || upgradedRoles.size !== roles.size || [...roles].some(([id, role]) => upgradedRoles.get(id) !== role)) return changed();
+
+            const paused = nativeImport?.pause() ?? [];
+            linked.token = next.token;
+            linked.expiresAt = next.expiresAt;
+            void watchExpiry(sessionVersion, next.expiresAt);
+            for (const selection of paused) {
+                if (selection.accountId === accountId && selection.viewerId === viewerId && roles.has(selection.teamId)) {
+                    startNativeImport(linked, selection, selection, selection.remembered);
+                }
+            }
+            showTeamList(listing);
+        } catch (error) {
+            if (current()) toast(error instanceof GifTeamsPairError ? error.message : "Impossible d’activer la gestion des partages pour cette session.");
+        } finally {
+            if (pairing === ticket) pairing = null;
         }
     }
 
@@ -1581,6 +1635,13 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
             const linked = session;
             const accountId = linked?.accountId;
+            if (linked?.link.temporaryRecovery && teams.length && accountId && currentAccount() === accountId
+                && sunbirdGifTeamsAccess(linked.token) === 1 && typeof host.ui.showSheet === "function") {
+                sections.push({ type: "buttons", buttons: [{
+                    label: "Activer la gestion de mes partages",
+                    onPress() { void enableRecoveredSharing(linked, viewerId, displayedView); }
+                }] });
+            }
             if (linked && accountId && nativeImportAccount(linked) === accountId && nativeImport) {
                 const enabled = new Set(savedImports(linked, accountId).filter(receipt => receipt.viewerId === viewerId).map(receipt => receipt.teamId));
                 const remaining = teams.filter(team => !enabled.has(team.id) && !nativeImport.isEnabled(team.id));
