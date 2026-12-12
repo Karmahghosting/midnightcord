@@ -77,6 +77,7 @@ import { registerTimezones } from "./timezones.mts";
 import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
+import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
@@ -187,6 +188,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
             preferences.Translate), "translateReceivedEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
+        [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
