@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+use std::collections::BTreeSet;
+
 use crate::journal::{Location, Room};
 use crate::room_feed::RoomFeed;
 
 const FIRST_TAG: u32 = 9;
 const MAX_NODES: usize = 256;
 const MAX_DEPTH: u8 = 3;
+const MAX_GUILD_ROSTER: usize = 512;
 
 pub(crate) type VoiceBatchFeed<Lease> = RoomFeed<Lease, FIRST_TAG>;
 
@@ -15,6 +18,7 @@ pub(crate) trait BatchValue: Sized {
     fn field(&self, key: &str) -> Option<Self>;
     fn id(&self) -> Option<u64>;
     fn is_null(&self) -> bool;
+    fn is_false(&self) -> bool;
 }
 
 pub(crate) struct Row<T> {
@@ -23,12 +27,63 @@ pub(crate) struct Row<T> {
     pub value: T,
 }
 
-pub(crate) fn read_batch<T: BatchValue>(value: T, room: Room) -> Option<Vec<Row<T>>> {
+pub(crate) struct Batch<T> {
+    pub(crate) rows: Vec<Row<T>>,
+    pub(crate) proven: bool,
+}
+
+pub(crate) enum GuildRoster<T> {
+    Outside,
+    Uncertain,
+    Complete { own: T, peers: Vec<(u64, T)> },
+}
+
+pub(crate) fn read_guild_roster<T: BatchValue>(value: T, room: Room, account: u64) -> GuildRoster<T> {
+    let Some(guild) = room.guild else { return GuildRoster::Outside };
+    if value.field("id").and_then(|id| id.id()) != Some(guild) {
+        return GuildRoster::Outside;
+    }
+
+    fn decode<T: BatchValue>(value: T, room: Room, guild: u64, account: u64) -> Option<(T, Vec<(u64, T)>)> {
+        if value.field("unavailable").is_some_and(|flag| !flag.is_null() && !flag.is_false()) {
+            return None;
+        }
+        let rows = value.field("voice_states")?.array_items()?;
+        if rows.len() > MAX_GUILD_ROSTER { return None; }
+        let mut own = None;
+        let mut peers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let user = row.field("user_id")?.id()?;
+            let channel = row.field("channel_id")?.id()?;
+            if !seen.insert(user)
+                || row.field("guild_id").is_some_and(|id| !id.is_null() && id.id() != Some(guild))
+            {
+                return None;
+            }
+            if channel == room.channel {
+                if user == account {
+                    own = Some(row);
+                } else {
+                    peers.push((user, row));
+                }
+            }
+        }
+        Some((own?, peers))
+    }
+
+    match decode(value, room, guild, account) {
+        Some((own, peers)) => GuildRoster::Complete { own, peers },
+        None => GuildRoster::Uncertain,
+    }
+}
+
+pub(crate) fn read_batch<T: BatchValue>(value: T, room: Room) -> Option<Batch<T>> {
     let guild = room.guild.filter(|&guild| guild != 0)?;
     let mut budget = MAX_NODES;
-    let mut rows = Vec::new();
-    read(value, guild, None, 0, &mut budget, &mut rows)?;
-    Some(rows)
+    let mut batch = Batch { rows: Vec::new(), proven: true };
+    read(value, guild, None, 0, &mut budget, &mut batch)?;
+    Some(batch)
 }
 
 fn read<T: BatchValue>(
@@ -37,7 +92,7 @@ fn read<T: BatchValue>(
     inherited_guild: Option<u64>,
     depth: u8,
     budget: &mut usize,
-    rows: &mut Vec<Row<T>>,
+    batch: &mut Batch<T>,
 ) -> Option<()> {
     if depth > MAX_DEPTH || *budget == 0 {
         return None;
@@ -49,41 +104,62 @@ fn read<T: BatchValue>(
             return None;
         }
         for item in items {
-            read(item, expected_guild, inherited_guild, depth + 1, budget, rows)?;
+            read(item, expected_guild, inherited_guild, depth + 1, budget, batch)?;
         }
         return Some(());
     }
 
     let declared_guild = match value.field("guild_id") {
         Some(guild) => {
-            if guild.id() != Some(expected_guild) { return Some(()); }
+            let Some(guild) = guild.id() else {
+                batch.proven = false;
+                return Some(());
+            };
+            if guild != expected_guild { return Some(()); }
             Some(expected_guild)
         }
         None => None,
     };
     let guild = declared_guild.or(inherited_guild);
     if let Some(user) = value.field("user_id") {
-        if guild != Some(expected_guild) { return Some(()); }
-        let Some(user) = user.id() else { return Some(()) };
-        let Some(channel) = value.field("channel_id") else { return Some(()) };
+        let (Some(user), Some(channel)) = (user.id(), value.field("channel_id")) else {
+            batch.proven = false;
+            return Some(());
+        };
+        if guild != Some(expected_guild) {
+            batch.proven = false;
+            return Some(());
+        }
         let location = if channel.is_null() {
             Location::Left(guild)
         } else if let Some(channel) = channel.id() {
             Location::Joined(Room { channel, guild })
         } else {
+            batch.proven = false;
             return Some(());
         };
-        rows.push(Row { user, location, value });
+        batch.rows.push(Row { user, location, value });
     } else if let Some(states) = value.field("voice_states") {
+        let reported_id = value.field("id");
+        if declared_guild.is_some() && reported_id.as_ref().is_some_and(|id| id.id() != declared_guild) {
+            batch.proven = false;
+        }
         let guild = match declared_guild {
             Some(guild) => Some(guild),
-            None => match value.field("id") {
+            None => match reported_id {
                 Some(id) if id.id() == Some(expected_guild) => Some(expected_guild),
-                Some(_) => return Some(()),
+                Some(id) => {
+                    if id.id().is_none() {
+                        batch.proven = false;
+                    }
+                    return Some(());
+                }
                 None => guild,
             },
         };
-        read(states, expected_guild, guild, depth + 1, budget, rows)?;
+        read(states, expected_guild, guild, depth + 1, budget, batch)?;
+    } else {
+        batch.proven = false;
     }
     Some(())
 }
@@ -99,6 +175,7 @@ mod tests {
     enum Value {
         Null,
         Id(u64),
+        Flag(bool),
         Array(Vec<Self>),
         Object(Vec<(&'static str, Self)>),
     }
@@ -117,12 +194,46 @@ mod tests {
             match self { Self::Id(id) if *id != 0 => Some(*id), _ => None }
         }
         fn is_null(&self) -> bool { matches!(self, Self::Null) }
+        fn is_false(&self) -> bool { matches!(self, Self::Flag(false)) }
     }
 
     fn voice(user: u64, channel: Option<u64>, guild: Option<Value>) -> Value {
         let mut fields = vec![("user_id", Value::Id(user)), ("channel_id", channel.map_or(Value::Null, Value::Id))];
         if let Some(guild) = guild { fields.push(("guild_id", guild)); }
         Value::Object(fields)
+    }
+
+    fn guild_snapshot(id: u64, unavailable: bool, rows: Vec<Value>) -> Value {
+        Value::Object(vec![("id", Value::Id(id)), ("unavailable", Value::Flag(unavailable)), ("voice_states", Value::Array(rows))])
+    }
+
+    #[test]
+    fn guild_roster_contains_only_the_exact_confirmed_room() {
+        let rows = vec![
+            voice(1, Some(ROOM.channel), None),
+            voice(2, Some(ROOM.channel), ROOM.guild.map(Value::Id)),
+            voice(3, Some(OTHER.channel), None),
+        ];
+        let GuildRoster::Complete { own, peers } = read_guild_roster(guild_snapshot(11, false, rows.clone()), ROOM, 1)
+            else { panic!("expected an exact room roster") };
+        assert_eq!(own.field("user_id").and_then(|id| id.id()), Some(1));
+        assert_eq!(peers.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [2]);
+        assert!(matches!(read_guild_roster(guild_snapshot(22, false, rows.clone()), ROOM, 1), GuildRoster::Outside));
+        assert!(matches!(read_guild_roster(guild_snapshot(11, true, rows), ROOM, 1), GuildRoster::Uncertain));
+    }
+
+    #[test]
+    fn guild_roster_rejects_missing_own_row_duplicates_and_malformed_occupants() {
+        let own = voice(1, Some(ROOM.channel), None);
+        for rows in [
+            vec![voice(1, Some(OTHER.channel), None)],
+            vec![own.clone(), voice(1, Some(OTHER.channel), None)],
+            vec![own.clone(), voice(2, None, None)],
+            vec![own.clone(), voice(2, Some(ROOM.channel), Some(Value::Id(34)))],
+            vec![own; MAX_GUILD_ROSTER + 1],
+        ] {
+            assert!(matches!(read_guild_roster(guild_snapshot(11, false, rows), ROOM, 1), GuildRoster::Uncertain));
+        }
     }
 
     #[test]
@@ -146,7 +257,8 @@ mod tests {
                 ("voice_states", Value::Array(vec![voice(8, Some(ROOM.channel), ROOM.guild.map(Value::Id))])),
             ]),
         ]);
-        let rows = read_batch(raw, ROOM).unwrap();
+        let Batch { rows, proven } = read_batch(raw, ROOM).unwrap();
+        assert!(!proven);
         assert_eq!(rows.iter().map(|row| row.user).collect::<Vec<_>>(), [1, 4, 6]);
         assert!(matches!(rows[0].location, Location::Joined(room) if room == ROOM));
         assert!(matches!(rows[1].location, Location::Left(guild) if guild == ROOM.guild));
@@ -173,7 +285,8 @@ mod tests {
             ("guild_id", Value::Id(11)),
             ("voice_states", Value::Array(vec![nested, voice(2, Some(ROOM.channel), None)])),
         ]);
-        let rows = read_batch(current, ROOM).unwrap();
+        let Batch { rows, proven } = read_batch(current, ROOM).unwrap();
+        assert!(proven);
         assert_eq!(rows.iter().map(|row| row.user).collect::<Vec<_>>(), [2]);
     }
 

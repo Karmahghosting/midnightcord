@@ -14,7 +14,7 @@ use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
 use crate::view::{CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
-use crate::voice_batch::{BatchValue, VoiceBatchFeed, read_batch};
+use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
@@ -25,7 +25,7 @@ use sunbird::plugin::{
     ui::{
         Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize,
         MenuAction, MenuTarget, Mounted, Node, Panel, PanelButton, Space, Stack, Text, TextStyle,
-        UiError, UserPanel, add_menu_action, add_user_panel, mount, open_dialog, toast,
+        UiError, UserPanel, add_menu_action, add_user_panel, current_place, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::{Event, Slot};
@@ -35,6 +35,7 @@ const VOICE: u32 = 2;
 const MENU: u32 = 3;
 const HEADER: u32 = 4;
 const RELATIONSHIP_CHANGE: u32 = 5;
+const GUILD_ROSTER: u32 = 6;
 const READ_BLOCKED: u32 = 1;
 const FIRST_PANEL_TAG: u32 = 10;
 const OPEN_KEY: &str = "openVoiceChannelLog";
@@ -222,6 +223,7 @@ impl State {
         let ignore_blocked = IGNORE_BLOCKED.load();
         if self.ignore_blocked != ignore_blocked {
             self.ignore_blocked = ignore_blocked;
+            self.journal.invalidate_roster();
             if ignore_blocked {
                 self.journal.retain_people(|user| Some(user) == account);
             }
@@ -421,6 +423,10 @@ impl BatchValue for Value {
     fn is_null(&self) -> bool {
         self.kind() == Kind::Null
     }
+
+    fn is_false(&self) -> bool {
+        self.boolean() == Some(false)
+    }
 }
 
 fn device_tag(payload: &Value) -> Option<u64> {
@@ -485,6 +491,7 @@ fn observe_peer(
     voice: &Value,
     now: u64,
     filters: Filters,
+    individual: bool,
 ) {
     if !journal.observes(user, location) {
         return;
@@ -493,7 +500,69 @@ fn observe_peer(
         Location::Joined(joined) if joined == room => (member_name(voice), read_flags(voice)),
         _ => (None, Flags::default()),
     };
-    journal.observe(user, location, flags, name, now, filters);
+    if individual && journal.roster_confirmed() {
+        if !selected(room) || device_tag(voice).is_none() {
+            journal.invalidate_roster();
+        }
+        journal.observe_individual(user, location, flags, name, now, filters);
+    } else {
+        journal.observe(user, location, flags, name, now, filters);
+    }
+}
+
+fn selected(room: Room) -> bool {
+    let place = current_place();
+    place.channel == Some(room.channel) && place.guild == room.guild
+}
+
+fn observe_guild_roster(state: &mut State, account: u64, payload: &Payload) {
+    let guild = payload.json();
+    let active_room = state.journal.room(Some(account));
+    if payload.event() == Event::GuildDelete.name() {
+        if active_room.and_then(|room| room.guild).is_some_and(|id| field_id(&guild, "id") == Some(id)) {
+            state.journal.invalidate_roster();
+        }
+        return;
+    }
+    let place = current_place();
+    let (Some(channel), Some(guild_id), Some(filters)) = (place.channel, place.guild, state.filters) else { return };
+    if field_id(&guild, "id") != Some(guild_id) {
+        return;
+    }
+    let room = Room { channel, guild: Some(guild_id) };
+    if active_room.is_some_and(|active| active != room) || !state.blocked_ready() {
+        state.journal.invalidate_roster();
+        return;
+    }
+    let (own, peers) = match read_guild_roster(guild, room, account) {
+        GuildRoster::Outside => return,
+        GuildRoster::Uncertain => {
+            state.journal.invalidate_roster();
+            return;
+        }
+        GuildRoster::Complete { own, peers } => (own, peers),
+    };
+    let Some(device) = device_tag(&own) else {
+        state.journal.invalidate_roster();
+        return;
+    };
+    if peers.iter().any(|(_, row)| device_tag(row).is_none()) {
+        state.journal.invalidate_roster();
+        return;
+    }
+    if active_room.is_none() {
+        let now = host::now();
+        state.journal.own_state(account, device, Location::Joined(room), now, filters.join_leave);
+        state.journal.observe_own_mute(account, device, room, read_self_mute(&own), now, filters);
+        if state.journal.room(Some(account)) != Some(room) {
+            return;
+        }
+    }
+    let occupants: Vec<_> = peers.into_iter()
+        .filter(|(peer, _)| state.allows_peer(account, room, *peer))
+        .map(|(peer, row)| (peer, read_flags(&row), member_name(&row)))
+        .collect();
+    state.journal.seed_roster(account, room, device, occupants.into_iter());
 }
 
 fn observe_batch(
@@ -504,9 +573,19 @@ fn observe_batch(
     now: u64,
     filters: Filters,
 ) {
-    let Some(rows) = read_batch(payload.json(), room) else {
+    let Some(batch) = read_batch(payload.json(), room) else {
+        state.journal.invalidate_roster();
         return;
     };
+    let rows = batch.rows;
+    if state.journal.roster_confirmed() {
+        let mut seen = BTreeSet::new();
+        if !batch.proven || !selected(room)
+            || rows.iter().any(|row| !seen.insert(row.user) || device_tag(&row.value).is_none())
+        {
+            state.journal.invalidate_roster();
+        }
+    }
     // Apply a verified local exit first, before accepting any peer rows in the same batch.
     for row in rows.iter().filter(|row| row.user == account) {
         if let Some(device) = device_tag(&row.value)
@@ -517,7 +596,7 @@ fn observe_batch(
     }
     for row in rows.iter().filter(|row| row.user != account) {
         if state.allows_peer(account, room, row.user) {
-            observe_peer(&mut state.journal, room, row.user, row.location, &row.value, now, filters);
+            observe_peer(&mut state.journal, room, row.user, row.location, &row.value, now, filters, false);
         }
     }
 }
@@ -576,6 +655,8 @@ impl Plugin for MidnightcordVoiceChannelLog {
         subscriptions.extend([Event::RelationshipAdd, Event::RelationshipUpdate, Event::RelationshipRemove]
             .into_iter().filter_map(|event| subscribe(RELATIONSHIP_CHANGE, event.name(), scope).ok()));
         let relationship_events = subscriptions.len() == 5;
+        subscriptions.extend([Event::GuildCreate, Event::GuildDelete]
+            .into_iter().filter_map(|event| subscribe(GUILD_ROSTER, event.name(), scope).ok()));
         let action = MenuAction {
             row: Choice { label: LOG_TITLE.to_owned(), icon: None, danger: false },
             priority: 0,
@@ -613,7 +694,10 @@ impl Plugin for MidnightcordVoiceChannelLog {
                 }
             } else if tag == VOICE {
                 let voice = payload.json();
-                let (Some(user), Some(location)) = (field_id(&voice, "user_id"), read_location(&voice)) else { return };
+                let (Some(user), Some(location)) = (field_id(&voice, "user_id"), read_location(&voice)) else {
+                    state.journal.invalidate_roster();
+                    return;
+                };
                 let now = host::now();
                 if user == account {
                     if let Some(device) = device_tag(&voice) {
@@ -626,9 +710,10 @@ impl Plugin for MidnightcordVoiceChannelLog {
                 } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
                     && state.allows_peer(account, room, user)
                 {
-                    observe_peer(&mut state.journal, room, user, location, &voice, now, filters);
+                    observe_peer(&mut state.journal, room, user, location, &voice, now, filters, true);
                 }
             } else if tag == RELATIONSHIP_CHANGE && state.ignore_blocked && state.journal.room(Some(account)).is_some() {
+                state.journal.invalidate_roster();
                 let relation = payload.json();
                 let user = field_id(&relation, "id").filter(|&user| user != account);
                 let kind = relation.get("type").and_then(|kind| kind.unsigned());
@@ -644,6 +729,8 @@ impl Plugin for MidnightcordVoiceChannelLog {
                         state.journal.retain_people(|person| person == account);
                     }
                 }
+            } else if tag == GUILD_ROSTER {
+                observe_guild_roster(state, account, payload);
             } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
                 if state.voice_batch.owns(tag, account, room) && payload.event() == Event::VoiceStateUpdateBatch.name() {
                     observe_batch(state, account, room, payload, host::now(), filters);

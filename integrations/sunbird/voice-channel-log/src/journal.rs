@@ -99,6 +99,7 @@ pub(crate) struct Journal {
     started: u64,
     own_mute: SelfMuteFlags,
     members: BTreeMap<u64, Member>,
+    roster_confirmed: bool,
     entries: VecDeque<Entry>,
     revision: u64,
 }
@@ -108,6 +109,7 @@ impl Journal {
         self.pending_move = false;
         self.own_mute = SelfMuteFlags::default();
         self.members.clear();
+        self.invalidate_roster();
         self.entries.clear();
         self.revision = self.revision.wrapping_add(1);
     }
@@ -162,6 +164,57 @@ impl Journal {
 
     pub(crate) fn room(&self, account: Option<u64>) -> Option<Room> {
         if account.is_some() && self.account == account { self.room } else { None }
+    }
+
+    pub(crate) fn invalidate_roster(&mut self) {
+        self.roster_confirmed = false;
+    }
+
+    pub(crate) fn roster_confirmed(&self) -> bool { self.roster_confirmed }
+
+    pub(crate) fn seed_roster(
+        &mut self,
+        account: u64,
+        room: Room,
+        device: u64,
+        occupants: impl Iterator<Item = (u64, Flags, Option<String>)>,
+    ) {
+        if self.room(Some(account)) != Some(room) || self.device != Some(device) {
+            self.invalidate_roster();
+            return;
+        }
+        let members: BTreeMap<_, _> = occupants
+            .filter(|(user, _, _)| *user != account)
+            .take(MAX_PARTICIPANTS + 1)
+            .map(|(user, flags, name)| (user, Member { flags, name, present: true }))
+            .collect();
+        if members.len() >= MAX_PARTICIPANTS {
+            // A full roster cannot safely track another arrival.
+            self.invalidate_roster();
+            return;
+        }
+        self.members = members;
+        self.roster_confirmed = true;
+    }
+
+    pub(crate) fn observe_individual(
+        &mut self,
+        user: u64,
+        location: Location,
+        flags: Flags,
+        name: Option<String>,
+        now: u64,
+        filters: Filters,
+    ) {
+        let arrived = self.roster_confirmed
+            && matches!(location, Location::Joined(room) if Some(room) == self.room)
+            && !self.members.contains_key(&user);
+        self.observe(user, location, flags, name, now, filters);
+        if arrived && filters.logs(Action::Joined)
+            && let Some(name) = self.members.get(&user).map(|member| member.name.clone())
+        {
+            self.append(user, name, Action::Joined, now);
+        }
     }
 
     pub(crate) fn observe_own_mute(
@@ -273,6 +326,7 @@ impl Journal {
     }
 
     pub(crate) fn retain_people(&mut self, keep: impl Fn(u64) -> bool) {
+        self.invalidate_roster();
         self.members.retain(|&user, _| keep(user));
         let before = self.entries.len();
         self.entries.retain(|entry| keep(entry.user));
@@ -308,6 +362,60 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
+    }
+
+    #[test]
+    fn a_complete_roster_seeds_occupants_and_records_only_subsequent_first_arrivals() {
+        let mut journal = joined();
+        let location = Location::Joined(ROOM);
+        journal.seed_roster(1, ROOM, 123, [(2, Flags::default(), Some("Camille".into()))].into_iter());
+        assert!(journal.roster_confirmed());
+        journal.observe_individual(2, location, Flags::default(), None, 1_100, FILTERS);
+        journal.observe(3, location, Flags::default(), None, 1_200, FILTERS);
+        journal.observe_individual(3, location, Flags::default(), None, 1_300, FILTERS);
+        journal.observe_individual(4, location, Flags::default(), Some("Morgan".into()), 1_400, FILTERS);
+        journal.observe_individual(4, location, Flags::default(), None, 1_500, FILTERS);
+        journal.observe_individual(1, location, Flags::default(), None, 1_600, FILTERS);
+        journal.observe_individual(5, Location::Joined(SECOND), Flags::default(), None, 1_700, FILTERS);
+        let entries: Vec<_> = journal.entries().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].user, entries[0].name.as_deref(), entries[0].action), (4, Some("Morgan"), Action::Joined));
+        assert_eq!(entries[0].elapsed_ms, 400);
+    }
+
+    #[test]
+    fn arrival_proof_does_not_survive_scope_changes_or_weak_snapshots() {
+        let mut journal = joined();
+        let location = Location::Joined(ROOM);
+        journal.seed_roster(1, ROOM, 123, std::iter::empty());
+        journal.seed_roster(1, ROOM, 456, std::iter::empty());
+        assert!(!journal.roster_confirmed());
+        journal.observe_individual(2, location, Flags::default(), None, 1_100, FILTERS);
+        journal.seed_roster(1, ROOM, 123, std::iter::empty());
+        journal.retain_people(|_| true);
+        assert!(!journal.roster_confirmed());
+        journal.observe_individual(3, location, Flags::default(), None, 1_200, FILTERS);
+        journal.seed_roster(1, ROOM, 123, std::iter::empty());
+        journal.own_state(1, 123, Location::Joined(SECOND), 1_250, false);
+        assert!(!journal.roster_confirmed());
+        journal.observe_individual(4, Location::Joined(SECOND), Flags::default(), None, 1_300, FILTERS);
+        assert_eq!(journal.entries().count(), 0);
+    }
+
+    #[test]
+    fn joining_respects_the_filter_and_the_roster_storage_limit() {
+        let mut journal = joined();
+        let location = Location::Joined(ROOM);
+        journal.seed_roster(1, ROOM, 123, std::iter::empty());
+        let disabled = Filters { join_leave: false, ..FILTERS };
+        journal.observe_individual(2, location, Flags::default(), None, 1_100, disabled);
+        journal.observe_individual(2, location, Flags::default(), None, 1_200, FILTERS);
+        assert_eq!(journal.entries().count(), 0);
+        let limit = MAX_PARTICIPANTS as u64 + 2;
+        journal.seed_roster(1, ROOM, 123, (2..limit).map(|id| (id, Flags::default(), None)));
+        assert!(!journal.roster_confirmed());
+        journal.observe_individual(limit, location, Flags::default(), None, 1_300, FILTERS);
+        assert_eq!(journal.entries().count(), 0);
     }
 
     #[test]
