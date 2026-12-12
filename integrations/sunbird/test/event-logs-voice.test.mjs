@@ -13,10 +13,11 @@ const guild = "323456789012345678";
 const channel = "423456789012345678";
 const elsewhere = "523456789012345678";
 const otherGuild = "623456789012345678";
+const otherPeer = "723456789012345678";
 const startTime = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t) {
+function fixture(t, privateKind) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels"]) db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
@@ -25,9 +26,12 @@ function fixture(t) {
     }
     let activeUser = user, visibleChannel = channel, clock = startTime;
     const settings = { eventLogsVoiceEnabled: false };
+    const activeGuild = privateKind ? undefined : guild;
+    const cachedGuild = activeGuild ?? "0";
     const gateway = {
         ready: "ready", voiceStateUpdate: "single", voiceStateUpdateBatch: "batch",
-        channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildDelete: "guildDelete"
+        channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildDelete: "guildDelete",
+        callCreate: "callCreate", callDelete: "callDelete", channelRecipientRemove: "channelRecipientRemove"
     };
     const observers = new Map(), pages = [], reads = [], prompts = [], waits = [];
     let schema, changeAccount, unload, decision = Promise.resolve(0);
@@ -47,7 +51,7 @@ function fixture(t) {
         onAccountSwitch(fn) { changeAccount = fn; },
         onUnload(fn) { unload = fn; },
         ui: {
-            currentPlace: () => ({ currentUserId: activeUser, guildId: guild, channelId: visibleChannel }),
+            currentPlace: () => ({ currentUserId: activeUser, guildId: activeGuild, channelId: visibleChannel }),
             supportsRevocablePageOnClose: true,
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false };
@@ -60,10 +64,14 @@ function fixture(t) {
     const module = registerEventLogsVoice(host, () => clock);
     t.after(unload);
     insert("meta", "me", { id: user });
-    const setChannel = (patch = {}) => insert("channels", logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 2, ...patch });
+    const recipients = [{ id: peer, username: "Contact privé" }];
+    if (privateKind === 3) recipients.push({ id: otherPeer, global_name: "Membre du groupe" });
+    const setChannel = (patch = {}) => insert("channels", logCacheKey(cachedGuild, channel), {
+        id: channel, guild_id: activeGuild, type: privateKind ?? 2, ...(privateKind && { recipients }), ...patch
+    });
     setChannel();
     const state = (id, patch = {}) => ({
-        user_id: id, guild_id: guild, channel_id: channel, session_id: id === user ? "voice-session" : "peer-session",
+        user_id: id, guild_id: activeGuild, channel_id: channel, session_id: id === user ? "voice-session" : "peer-session",
         self_mute: false, self_deaf: false, mute: false, deaf: false, self_stream: false,
         member: { user: { id, username: id === user ? "Mon compte" : "Utilisateur fictif" } },
         ...patch
@@ -80,6 +88,7 @@ function fixture(t) {
         module, pages, reads, prompts, waits, state, emit, ready, single, enable, open, unload, setChannel,
         async start() { ready(); single(user); enable(); open(); await tick(); },
         decide(promise) { decision = promise; },
+        setCacheAccount(id) { insert("meta", "me", { id }); },
         selectChannel(id) { visibleChannel = id; },
         switch(id) { activeUser = id; changeAccount(id); },
         advance(ms) { clock += ms; },
@@ -232,4 +241,113 @@ test("EventLogs voice expires, caps memory, and revokes old page actions", async
     f.open();
     await tick();
     assert.deepEqual(f.logs(), []);
+});
+
+test("EventLogs journals the verified participants of an active DM or group call", async t => {
+    for (const kind of [1, 3]) await t.test("channel type " + kind, async t => {
+        const f = fixture(t, kind);
+        await f.start();
+        assert.match(f.prompts[0].text, /cet appel privé/u);
+        assert.deepEqual(f.reads, Array(2).fill([user, logCacheKey("0", channel), channel, ""]));
+        f.emit("voiceStateUpdateBatch", { voice_states: [f.state(user), f.state(peer), f.state(otherPeer)] });
+        f.single(peer, { self_mute: true, mute: true, member: { user: { id: peer, username: "Non vérifié" } } });
+        f.single(peer, { channel_id: null, session_id: "autre-session" });
+        f.single(peer, { channel_id: elsewhere });
+        f.single(peer);
+        f.single(otherPeer, { self_deaf: true });
+        f.single(user, { self_stream: true });
+        f.action("Actualiser");
+        await tick();
+        assert.deepEqual(f.logs().map(row => row.title), [
+            "A lancé son partage d’écran", ...(kind === 3 ? ["A coupé son son"] : []),
+            "A rejoint l’appel", "A quitté l’appel", "A coupé son micro"
+        ]);
+        if (kind === 3) assert.match(f.logs()[1].text, /^Membre du groupe\n/u);
+        assert.match(f.logs().at(-1).text, /^Contact privé\n/u);
+        assert.doesNotMatch(JSON.stringify(f.logs()), new RegExp(elsewhere + "|Non vérifié|Utilisateur fictif|par la modération|session", "u"));
+        f.emit("callDelete", { channel_id: elsewhere });
+        assert.equal(f.pages.at(-1).revoked, false);
+        f.emit("callDelete", { channel_id: channel });
+        assert.equal(f.pages.at(-1).revoked, true);
+    });
+});
+
+test("private call consent fails closed on a malformed or changed cache witness", async t => {
+    for (const patch of [
+        { guild_id: guild }, { type: 2 }, { hidden: true }, { unavailable: true }, { recipients: [] },
+        { recipients: [{ id: user }] }, { recipients: [{ id: peer }, { id: peer }] }, { recipients: [peer] }
+    ]) await t.test(JSON.stringify(patch), async t => {
+        const f = fixture(t, 1);
+        f.setChannel(patch);
+        await f.start();
+        assert.deepEqual(f.prompts, []);
+        assert.deepEqual(f.pages, []);
+    });
+    const f = fixture(t, 3);
+    const decision = Promise.withResolvers();
+    f.decide(decision.promise);
+    await f.start();
+    assert.equal(f.prompts.length, 1);
+    f.setChannel({ recipients: [{ id: peer }] });
+    decision.resolve(0);
+    await tick();
+    assert.deepEqual(f.pages, []);
+    f.setCacheAccount(otherPeer);
+    f.open();
+    await tick();
+    assert.equal(f.prompts.length, 1);
+});
+
+test("private calls revoke visible history when the recipient or foreground conversation changes", async t => {
+    const f = fixture(t, 3);
+    await f.start();
+    f.single(peer);
+    f.single(peer, { self_mute: true });
+    const old = f.pages.at(-1);
+    f.setChannel({ recipients: [{ id: otherPeer }] });
+    f.action("Actualiser");
+    await tick();
+    assert.equal(old.revoked, true);
+    assert.equal(f.pages.length, 1);
+
+    f.open();
+    await tick();
+    assert.equal(f.pages.length, 2);
+    assert.deepEqual(f.logs(), []);
+    f.emit("channelRecipientRemove", { channel_id: channel });
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.single(user);
+    f.open();
+    await tick();
+    f.selectChannel(elsewhere);
+    f.waits.at(-1).resolve();
+    await tick();
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("the native private call snapshot must prove the foreground user's presence and exact channel", async t => {
+    const f = fixture(t, 3);
+    f.enable();
+    f.ready();
+    f.emit("callCreate", { channel_id: channel, voice_states: [f.state(peer)] });
+    f.open();
+    f.emit("callCreate", { channel_id: elsewhere, voice_states: [f.state(user)] });
+    f.open();
+    f.emit("callCreate", { channel_id: channel, voice_states: [f.state(user, { channel_id: elsewhere })] });
+    f.open();
+    f.emit("voiceStateUpdateBatch", { guild_id: guild, voice_states: [f.state(user)] });
+    f.open();
+    await tick();
+    assert.deepEqual(f.reads, []);
+    f.emit("callCreate", { channel_id: channel, voice_states: [f.state(peer), f.state(user)] });
+    f.open();
+    await tick();
+    assert.equal(f.pages.length, 1);
+    assert.deepEqual(f.logs(), []);
+
+    f.setCacheAccount(otherPeer);
+    f.advance(5_000);
+    f.waits.at(-1).resolve();
+    await tick();
+    assert.equal(f.pages.at(-1).revoked, true);
 });
