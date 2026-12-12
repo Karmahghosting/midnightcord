@@ -301,6 +301,9 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;
         else if (field.key === "musicControlsLyricsDelay") value = -2500;
+        else if (field.key === "imageZoomFactor") value = 49.99999999999999;
+        else if (field.key === "imageZoomDiameter") value = 999.9999999999999;
+        else if (field.key === "imageZoomSpeed") value = 0.10000000000000002;
         else if (field.validateNumber) value = Number.MAX_VALUE;
         else if (field.choices) value = field.choices.reduce((a, b) =>
             Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b);

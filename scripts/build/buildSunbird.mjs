@@ -36,6 +36,8 @@ const { values } = parseArgs({ options: {
     "teams-management": { type: "boolean" },
     "native-cloud-library-url": { type: "string" },
     "native-media-library-url": { type: "string" },
+    "native-cursors-library-url": { type: "string" },
+    "native-image-viewer-library-url": { type: "string" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "wasm-voice-intent": { type: "boolean" },
@@ -56,6 +58,8 @@ if (values.help) {
     console.log("Ajoute --native-cloud-library-url <https://…/Midnightcord-CloudEntropy-x64.dll> à la compilation pour produire la variante Cloud bidirectionnelle.");
     console.log("Ajoute --desktop-suite à --native-cloud-library-url pour réunir les outils de bureau dans le fichier Cloud bidirectionnel existant.");
     console.log("Ajoute --native-media-library-url <https://…/Midnightcord-Media-x64.dll> pour inclure MusicControls dans la suite de bureau.");
+    console.log("Ajoute --native-cursors-library-url <https://…/Midnightcord-Native-Cursors-x64.dll> pour le plugin séparé CursorMacOS.");
+    console.log("Ajoute --native-image-viewer-library-url <https://…/Midnightcord-Native-Image-Viewer-x64.dll> pour inclure ImageZoom dans la suite de bureau.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     console.log("Utilise --wasm-voice-intent pour inclure CallTimer avec sélection native du salon dans les SDK compatibles.");
     process.exit(0);
@@ -98,6 +102,23 @@ if (values["native-media-library-url"] !== undefined) {
         throw new Error("L’option --native-media-library-url s’utilise pendant la compilation du plugin.");
     }
 }
+function readWindowsLibraryUrl(option, filename) {
+    if (values[option] === undefined) return;
+    let url;
+    try { url = new URL(values[option]); } catch { }
+    if (url?.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash
+        || !/^[a-z0-9][a-z0-9.-]*$/.test(url.hostname) || !url.pathname.toLowerCase().endsWith("/" + filename.toLowerCase())) {
+        throw new Error("Indique l’adresse HTTPS de " + filename + ", sans paramètres.");
+    }
+    if (cloudLoopback || restoreJson || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"]) {
+        throw new Error("L’option --" + option + " s’utilise pendant la compilation du plugin.");
+    }
+    return url;
+}
+const cursorsFile = "Midnightcord-Native-Cursors-x64.dll";
+const imageViewerFile = "Midnightcord-Native-Image-Viewer-x64.dll";
+const nativeCursorsLibraryUrl = readWindowsLibraryUrl("native-cursors-library-url", cursorsFile);
+const nativeImageViewerLibraryUrl = readWindowsLibraryUrl("native-image-viewer-library-url", imageViewerFile);
 if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
     throw new Error("L’option --desktop-suite pour un profil existant requiert --native-cloud-library-url.");
 }
@@ -403,7 +424,36 @@ if (restoreJson) {
         }
         nativeMedia = { url: nativeMediaLibraryUrl.href, sha256: createHash("sha256").update(await readFile(path)).digest("hex") };
     }
-    const desktopNative = Boolean(nativeEntropy || nativeMedia);
+    async function readWindowsLibrary(url, filename, maxBytes) {
+        if (!url) return null;
+        const path = resolve(root, "dist/sunbird/native", filename);
+        const file = await stat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size < 1024 || file.size > maxBytes) {
+            throw new Error("Compile d’abord " + filename + " dans dist/sunbird/native.");
+        }
+        const image = await readFile(path);
+        const pe = image.length >= 1024 ? image.readUInt32LE(60) : 0;
+        // DOS magic, a complete PE header, AMD64, the DLL flag, and a PE32+ optional header.
+        if (image.length !== file.size || image.readUInt16LE(0) !== 0x5a4d || pe < 64 || pe > image.length - 26
+            || image.readUInt32LE(pe) !== 0x00004550 || image.readUInt16LE(pe + 4) !== 0x8664
+            || (image.readUInt16LE(pe + 22) & 0x2000) === 0 || image.readUInt16LE(pe + 24) !== 0x20b) {
+            throw new Error(filename + " doit être une bibliothèque Windows x64.");
+        }
+        const sha256 = createHash("sha256").update(image).digest("hex");
+        return { url: url.href, sha256 };
+    }
+    const [nativeCursors, nativeImageViewer] = await Promise.all([
+        readWindowsLibrary(nativeCursorsLibraryUrl, cursorsFile, 16 * 1024 * 1024),
+        readWindowsLibrary(nativeImageViewerLibraryUrl, imageViewerFile, 8 * 1024 * 1024)
+    ]);
+    if (nativeCursors) {
+        builds.push({
+            entry: "cursor-macos-entry.mjs", name: "Midnightcord-CursorMacOS.js", permissions: "native", platform: "windows-x86_64",
+            description: "Midnightcord · Curseurs macOS temporaires dans la session Windows",
+            define: { MIDNIGHTCORD_SUNBIRD_NATIVE_CURSORS: JSON.stringify(nativeCursors) }
+        });
+    }
+    const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer);
     const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
         name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
@@ -415,6 +465,7 @@ if (restoreJson) {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(preferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy ?? null),
             MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: JSON.stringify(nativeMedia),
+            MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER: JSON.stringify(nativeImageViewer),
             MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }
     };
@@ -469,5 +520,6 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-PreviewMessage.js (aperçu local via les pages révocables).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ProfileSets.js (application des images de profil depuis les réglages).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MemberCount.js (comptage dans les infobulles).");
+    if (nativeCursorsLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CursorMacOS.js (module optionnel Windows x64).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
 }

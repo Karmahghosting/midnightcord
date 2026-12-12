@@ -6,19 +6,18 @@
 
 import { base64 } from "@scure/base";
 
-import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
+import {
+    type DiscordImageCandidate as Candidate, type DiscordImageReply as Response,
+    matchesDiscordImage, parseDiscordImageReply as parse, readDiscordAttachedImages, sameDiscordImage as sameImage
+} from "./discord-attached-image.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { maxProfileSetsImageBytes, validateProfileSetsImage } from "./profile-sets-import.mts";
 import { safeProfileName } from "./save-profile-fields.mts";
-import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment, originalUrl } from "./uncompressed-images.mts";
 
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Context = Place & { messageId: string; message?: unknown; };
 type Scope = { account: string; channel: string; guild: string | null; message: string; };
-type Response = { status: number; ok: boolean; text(): string; };
-type Mime = "image/png" | "image/jpeg" | "image/gif";
 type Destination = "avatar" | "banner";
-type Candidate = { id: string; url: string; filename: string; mime: Mime; size: number; width: number; height: number; };
 type Selection = { scope: Scope; images: Candidate[]; };
 
 interface Host {
@@ -42,7 +41,6 @@ interface Host {
     onUnload?(cleanup: () => void): void;
 }
 
-const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const label = "Utiliser une image sur mon profil";
 const noSource = "Cette image du message n’est plus disponible.";
 const noImage = "Impossible de vérifier l’image PNG, JPEG ou GIF sélectionnée.";
@@ -52,80 +50,14 @@ const imageHash = /^[a-f0-9]{32}(?![\s\S])/u;
 const gifHash = /^(?:a_)?[a-f0-9]{32}(?![\s\S])/u;
 // Base64 plus the JSON envelope must fit Sunbird's 256 KiB PATCH body limit.
 const maxBytes = maxProfileSetsImageBytes;
-const maxPixels = 16_000_000;
-const maxDimension = 4096;
-
-function object(input: unknown): Record<string, unknown> | undefined {
-    if (input && typeof input === "object" && !Array.isArray(input)) return input as Record<string, unknown>;
-}
-
-function metadata(value: unknown, channel: string): Candidate | undefined {
-    const row = object(value) as (Attachment & { size?: unknown; }) | undefined;
-    if (!row || !isVisibleAttachment(row) || row.filename.length > 128
-        || /[\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(row.filename)) return;
-    const { id, filename, content_type, url, size, width, height } = row;
-    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 12 || size > maxBytes
-        || typeof width !== "number" || !Number.isInteger(width) || width < 1 || width > maxDimension
-        || typeof height !== "number" || !Number.isInteger(height) || height < 1 || height > maxDimension
-        || width * height > maxPixels) return;
-    const mime = /\.gif$/i.test(filename) ? "image/gif"
-        : /\.png$/i.test(filename) ? "image/png" : /\.jpe?g$/i.test(filename) ? "image/jpeg" : undefined;
-    if (!mime || (content_type !== undefined && content_type !== mime)) return;
-    const original = originalUrl(url, channel, row);
-    // Validate as the same original attachment. Pass the original URL unchanged so its signature
-    // and expiry keep working; a representation resized by the CDN is a different file.
-    if (!original || original !== url.replace(/^https:\/\/media\.discordapp\.net\//, "https://cdn.discordapp.com/").replace(/&$/, "")) return;
-    return { id, url, filename, mime, size, width, height };
-}
+const limits = { maxBytes, maxDimension: 4096, gifs: true } as const;
 
 function attachments(input: unknown, scope: Scope) {
-    const message = object(input);
-    if (!message || message.id !== scope.message || message.channel_id !== scope.channel
-        || (message.guild_id != null && message.guild_id !== scope.guild)
-        || (message.type !== undefined && message.type !== 0 && message.type !== 19)
-        || message.deleted === true || message.deleted_at != null || message.redacted === true
-        || (message.flags !== undefined && typeof message.flags !== "number") || !hasVisibleMessageFlags(message.flags)
-        || !Array.isArray(message.attachments) || message.attachments.length > 25) return [];
-    const ids = new Set<string>();
-    const images = [];
-    for (const attachment of message.attachments) {
-        const entry = object(attachment);
-        if (!entry || !isSnowflake(entry.id) || ids.has(entry.id)) return [];
-        ids.add(entry.id);
-        const image = metadata(attachment, scope.channel);
-        if (image) images.push(image);
-    }
-    return images;
+    return readDiscordAttachedImages(input, scope, limits);
 }
 
 function sameScope(left: Scope, right: Scope | undefined) {
     return left.account === right?.account && left.channel === right.channel && left.guild === right.guild && left.message === right.message;
-}
-
-function sameImage(left: Candidate, right: Candidate | undefined) {
-    return left.id === right?.id && left.url === right.url && left.filename === right.filename && left.mime === right.mime
-        && left.size === right.size && left.width === right.width && left.height === right.height;
-}
-
-function parse(response: Response, maxLength: number) {
-    if (!response.ok || response.status !== 200) return;
-    const text = response.text();
-    if (typeof text !== "string" || text.length > maxLength) return;
-    try { return object(JSON.parse(text)); } catch { }
-}
-
-function matchesImage(image: Candidate, bytes: Uint8Array) {
-    if (bytes.byteLength !== image.size || bytes.byteLength > maxBytes) return false;
-    if (image.mime === "image/gif") {
-        const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        return header.getUint16(6, true) === image.width && header.getUint16(8, true) === image.height;
-    }
-    try {
-        const details = inspectBytes(bytes);
-        if (details.mime !== image.mime || details.width !== image.width || details.height !== image.height) return false;
-        if (image.mime === "image/jpeg") return bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9;
-        return bytes.byteLength >= 45 && String.fromCharCode(...bytes.subarray(-8, -4)) === "IEND";
-    } catch { return false; }
 }
 
 export function registerFastPfp(host: Host) {
@@ -194,7 +126,7 @@ export function registerFastPfp(host: Host) {
             const file = await read(image.url, { maxBytes: image.size });
             if (file.body instanceof Uint8Array) bytes = file.body;
             if (!current()) return;
-            if (file.status !== 200 || !bytes || !matchesImage(image, bytes)) return notice(noImage);
+            if (file.status !== 200 || !bytes || !matchesDiscordImage(image, bytes, maxBytes)) return notice(noImage);
             const value = `data:${image.mime};base64,${base64.encode(bytes)}`;
             if (image.mime === "image/gif" && !validateProfileSetsImage(value)) return notice(noImage);
             const latest = await get(scope.account, path);

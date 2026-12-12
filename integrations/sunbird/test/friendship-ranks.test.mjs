@@ -16,7 +16,7 @@ const dayMs = 86_400_000;
 const dateAt = days => new Date(now - days * dayMs).toISOString();
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { enabled = true, readGate } = {}) {
+function fixture(t, { enabled = true, readGate, header = false, showFriends = false } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE relationships(k TEXT PRIMARY KEY, v BLOB);");
     t.after(() => db.close());
@@ -25,19 +25,46 @@ function fixture(t, { enabled = true, readGate } = {}) {
     const queries = [];
     const pages = [];
     const notices = [];
-    const settings = { friendshipRanksEnabled: enabled };
-    let schema, action, switchAccount, unload, removed;
+    const settings = {
+        friendshipRanksEnabled: enabled,
+        ...(header && { friendshipRanksShowFriendsInChat: showFriends })
+    };
+    const queriesReturned = [], badgeUpdates = [], timers = [];
+    const hooks = new Map(), gateway = { relationshipAdd: {}, relationshipUpdate: {}, relationshipRemove: {} };
+    let schema, action, switchAccount, unload, removed, headerAction, headerRemoved;
+    let clock = now;
     const module = registerFriendshipRanks({
         stores: { async sql(query, ...args) {
             queries.push(args);
+            const rows = db.prepare(query).all(...args);
+            queriesReturned.push(rows.map(row => ({ ...row })));
             await readGate?.();
-            return db.prepare(query).all(...args);
+            return rows;
         } },
         settings: { define(value) { schema = value; return settings; } },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; },
+        ...(header && {
+            gateway,
+            hook(signal, handler) { hooks.set(signal, handler.after); },
+            sleep(delay) {
+                const gate = Promise.withResolvers();
+                timers.push({ delay, ...gate });
+                return gate.promise;
+            }
+        }),
         ui: {
             supportsRevocablePageOnClose: true,
+            ...(header && {
+                addMessageHeaderDecoration(options) {
+                    headerAction = options;
+                    const remove = () => { headerRemoved = true; };
+                    remove.update = userId => {
+                        badgeUpdates.push({ userId, result: userId ? headerAction.render({ userId }) : undefined });
+                    };
+                    return remove;
+                }
+            }),
             currentPlace: () => ({ ...place }),
             addMenuAction(options) {
                 action = options;
@@ -50,13 +77,18 @@ function fixture(t, { enabled = true, readGate } = {}) {
             },
             toast: text => notices.push(text)
         }
-    }, { enabled }, () => now);
+    }, { enabled, showFriendsInChat: showFriends }, () => clock);
     const select = (patch = {}) => ({ target: "user", id: friend, userId: friend, currentUserId: place.currentUserId, ...patch });
     const owner = id => db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES ('me',?)").run(JSON.stringify({ id }));
     owner(account);
     return {
-        module, schema, settings, place, action, select, queries, pages, notices, owner, unload,
+        module, schema, settings, place, action, select, queries, queriesReturned, pages, notices, owner, unload, badgeUpdates, timers,
         get removed() { return removed; },
+        get headerRemoved() { return headerRemoved; },
+        render(userId = friend) { return headerAction?.render({ userId }); },
+        showFriends(value) { settings.friendshipRanksShowFriendsInChat = value; schema.friendshipRanksShowFriendsInChat.onChange(); },
+        event(name, payload, ok = true) { hooks.get(gateway[name])?.(payload, ok); },
+        advance(milliseconds) { clock += milliseconds; },
         move(next) { place.currentUserId = next; switchAccount(next); },
         put(since, options = {}, key = friend) {
             set.run(key, Buffer.from(JSON.stringify({ id: friend, type: 1, since, ...options })));
@@ -165,4 +197,139 @@ test("releases the earlier rank page safely and resets when its setting changes"
 
 test("omits the module without revocable native pages", () => {
     assert.equal(registerFriendshipRanks({ settings: { define() { assert.fail(); } }, ui: {} }), undefined);
+});
+
+test("draws an opt-in native friend icon only after the account’s exact relationship is confirmed", async t => {
+    const f = fixture(t, { header: true });
+    assert.equal(f.schema.friendshipRanksShowFriendsInChat.default, false);
+    f.put(null, { user: { id: friend, username: "not projected" }, privateText: "fixture-private" });
+    assert.equal(f.render(), null);
+    await flush();
+    assert.equal(f.queries.length, 0);
+    f.showFriends(true);
+    assert.equal(f.render(account), null);
+    assert.equal(f.render("invalid"), null);
+    assert.equal(f.render(), null);
+    await flush();
+
+    const badge = f.render();
+    assert.equal(badge.text, "Ami");
+    assert.equal(badge.icons.length, 1);
+    assert.match(badge.icons[0].svg, /<svg/);
+    assert.deepEqual(f.queries, [[account, JSON.stringify([friend])]]);
+    assert.deepEqual(f.queriesReturned[0], [{ owner: 1, id: null }, { owner: 0, id: friend }]);
+    assert.ok(f.badgeUpdates.some(update => update.userId === friend && update.result === badge));
+    await f.open();
+    assert.deepEqual(f.pages, []);
+    assert.match(f.notices.at(-1), /Aucun rang/);
+
+    f.showFriends(false);
+    assert.equal(f.render(), null);
+    assert.equal(f.badgeUpdates.at(-1).userId, undefined);
+    f.unload();
+    assert.equal(f.headerRemoved, true);
+});
+
+test("supports padded relationship keys and rejects duplicate, deleted, forged and foreign cache rows", async t => {
+    for (const [options, mode] of [
+        [{ type: 2 }, "not friend"], [{ type: "1" }, "malformed"],
+        [{ user: { id: other } }, "wrong nested user"], [{ id: other }, "wrong row"],
+        [{ deleted: true }, "deleted"], [{ redacted: true }, "redacted"],
+        [{}, "duplicate"], [{}, "foreign"], [{}, "padded"]
+    ]) {
+        const f = fixture(t, { header: true, showFriends: true });
+        f.put(null, options, friend.padStart(20, "0"));
+        if (mode === "duplicate") f.put(null);
+        if (mode === "foreign") f.owner(other);
+        assert.equal(f.render(), null);
+        await flush();
+        assert.equal(Boolean(f.render()), mode === "padded", mode);
+    }
+});
+
+test("revokes a positive icon on verified relationship changes and refreshes the cache after expiry", async t => {
+    const f = fixture(t, { header: true, showFriends: true });
+    f.put(null);
+    f.render();
+    await flush();
+    assert.equal(f.render().text, "Ami");
+    assert.equal(f.timers[0].delay, 30_000);
+    f.event("relationshipRemove", { id: friend }, false);
+    assert.equal(f.render().text, "Ami");
+    f.event("relationshipRemove", { id: friend, user: { id: other } });
+    assert.equal(f.render().text, "Ami");
+    f.event("relationshipRemove", { id: friend });
+    assert.equal(f.render(), null);
+    await flush();
+    assert.equal(f.render(), null);
+    assert.equal(f.queries.length, 1, "the older cache row cannot restore a revoked badge");
+
+    f.put(null);
+    f.event("relationshipAdd", { id: friend });
+    await flush();
+    assert.equal(f.render().text, "Ami");
+    f.put(null, { type: 3 });
+    f.advance(30_001);
+    f.timers[0].resolve();
+    await flush();
+    assert.equal(f.badgeUpdates.at(-1).userId, undefined);
+    assert.equal(f.render(), null);
+    await flush();
+    assert.equal(f.render(), null);
+});
+
+test("clears native memoization if another author renders before the expiration callback", async t => {
+    const f = fixture(t, { header: true, showFriends: true });
+    f.put(null);
+    f.render();
+    await flush();
+    assert.equal(f.render().text, "Ami");
+    f.advance(30_001);
+    f.put(null, { type: 2 });
+    assert.equal(f.render(other), null);
+    await flush();
+    assert.ok(f.badgeUpdates.some(update => update.userId === undefined));
+    assert.equal(f.render(), null);
+    await flush();
+    assert.equal(f.render(), null);
+});
+
+test("discards badge reads across accounts or intervening relationship changes", async t => {
+    for (const mode of ["account", "relationship", "disabled"]) {
+        const gate = Promise.withResolvers();
+        const f = fixture(t, { header: true, showFriends: true, readGate: () => gate.promise });
+        f.put(null);
+        f.render();
+        await flush();
+        assert.equal(f.queriesReturned[0][1].id, friend);
+        if (mode === "account") {
+            f.move(other);
+            f.owner(other);
+            f.put(null, { type: 2 });
+        }
+        if (mode === "relationship") {
+            f.put(null, { type: 2 });
+            f.event("relationshipUpdate", { id: friend, user: { id: friend } });
+        }
+        if (mode === "disabled") f.showFriends(false);
+        gate.resolve();
+        await flush();
+        assert.equal(f.render(), null, mode);
+        assert.ok(!f.badgeUpdates.some(update => update.result), mode);
+        await flush();
+        assert.equal(f.render(), null, mode);
+    }
+});
+
+test("limits the visible-author badge lookups to bounded batches without date data", async t => {
+    const f = fixture(t, { header: true, showFriends: true });
+    for (let index = 0n; index < 280n; index++) f.render(String(623456789012345678n + index));
+    await flush();
+    const counts = f.queries.map((args, index) => {
+        assert.equal(args[0], account);
+        assert.deepEqual(f.queriesReturned[index], [{ owner: 1, id: null }]);
+        return JSON.parse(args[1]).length;
+    });
+    assert.ok(counts.every(count => count > 0 && count <= 16));
+    assert.equal(counts.reduce((sum, count) => sum + count, 0), 256);
 });

@@ -33,6 +33,7 @@ import { registerGhosted } from "./ghosted.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerIRememberYou } from "./i-remember-you.mts";
+import { registerImageZoom } from "./image-zoom.mts";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerLastActive } from "./last-active.mts";
@@ -84,6 +85,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
+    const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     const pingNotifications = registerPingNotifications(host, preferences.PingNotifications, preferences.ReplyPingControl);
@@ -115,6 +117,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerGhosted(host, preferences.Ghosted), "ghostedEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
+        [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],

@@ -5,24 +5,36 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
-import { formatFriendshipDate, readFriendshipDate, type FriendshipDateStore } from "./friendship-date.mts";
+import { formatFriendshipDate, maxFriendBadgeBatch, readCachedFriends, readFriendshipDate, type FriendshipDateStore } from "./friendship-date.mts";
 
 type Scope = { account: string; channel: string | null; guild: string | null; };
 type Selection = Scope & { user: string; };
 type Context = { target: string; id: string; userId?: string; currentUserId?: string | null; };
 type Section = { type: "text"; title?: string; text: string; };
 type Page = { revoke(): void; };
+type Decoration = { (): void; update?(userId?: string): void; };
+type Badge = { text: string; icons: { svg: string; color: number; }[]; };
+type BadgeEntry = { user: string; friend?: boolean; };
+type BadgeScope = { account: string; expiresAt: number; entries: Map<string, BadgeEntry>; queue: BadgeEntry[]; };
+type RelationshipEvent = { id?: unknown; user?: { id?: unknown; }; };
+type Preferences = { enabled?: boolean; showFriendsInChat?: boolean; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 
 interface Host {
     settings: { define(schema: {
-        friendshipRanksEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
-    }): { readonly friendshipRanksEnabled: boolean; }; };
+        friendshipRanksEnabled: Switch;
+        friendshipRanksShowFriendsInChat?: Switch;
+    }): { readonly friendshipRanksEnabled: boolean; readonly friendshipRanksShowFriendsInChat?: boolean; }; };
     stores?: FriendshipDateStore;
+    sleep?(milliseconds: number): Promise<void>;
+    gateway?: Partial<Record<"relationshipAdd" | "relationshipUpdate" | "relationshipRemove", unknown>>;
+    hook?(signal: unknown, handlers: { after(payload: RelationshipEvent, ok: boolean): void; }): void;
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
         supportsRevocablePageOnClose?: boolean;
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
+        addMessageHeaderDecoration?(options: { render(context: { userId: string; }): Badge | null; }): Decoration;
         addMenuAction?(options: {
             target: "user"; label: string; visible(context: Context): boolean; onPress(context: Context): void;
         }): () => void;
@@ -33,6 +45,15 @@ interface Host {
 
 const title = "Rang d’amitié";
 const dayMs = 86_400_000;
+const badgeLifetime = 30_000;
+const maxBadgeEntries = 256;
+const friendBadge: Badge = {
+    text: "Ami",
+    icons: [{
+        color: 0xffa8aeb9,
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M13 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z" /><path fill="currentColor" d="M3 5v-.75C3 3.56 3.56 3 4.25 3s1.24.56 1.33 1.25C6.12 8.65 9.46 12 13 12h1a8 8 0 0 1 8 8 2 2 0 0 1-2 2 .21.21 0 0 1-.2-.15 7.65 7.65 0 0 0-1.32-2.3c-.15-.2-.42-.06-.39.17l.25 2c.02.15-.1.28-.25.28H9a2 2 0 0 1-2-2v-2.22c0-1.57-.67-3.05-1.53-4.37A15.85 15.85 0 0 1 3 5Z" /></svg>'
+    }]
+};
 // Highest first. Classic floors the number of days before applying these thresholds.
 const ranks = [
     { days: 1826.25, title: "Besties", text: "Cinq ans d’amitié." },
@@ -48,20 +69,37 @@ function sameScope(before: Scope, after: Scope | undefined) {
     return before.account === after?.account && before.channel === after.channel && before.guild === after.guild;
 }
 
-export function registerFriendshipRanks(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+export function registerFriendshipRanks(host: Host, defaults: Preferences = {}, now = Date.now) {
     const { ui, stores } = host;
     if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof stores?.sql !== "function" || typeof host.onUnload !== "function"
         || typeof host.onAccountSwitch !== "function") return;
     const where = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
+    const cache = stores;
+    const wait = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
+    const addBadge = wait && typeof ui.addMessageHeaderDecoration === "function" ? ui.addMessageHeaderDecoration.bind(ui) : undefined;
     let active = true;
     let observedAccount: string | null | undefined;
     let offered: Selection | undefined;
     let pending: Selection | undefined;
     let page: Page | undefined;
+    let badge: Decoration | undefined;
+    let badgeScope: BadgeScope | undefined;
+    let drainingBadges = false;
     const settings = host.settings.define({
-        friendshipRanksEnabled: { type: "switch", title: "Rangs d’amitié dans le menu utilisateur", default: defaults.enabled === true, onChange: invalidate }
+        friendshipRanksEnabled: {
+            type: "switch", title: "Afficher les rangs d’amitié", default: defaults.enabled === true, onChange() {
+                invalidate();
+                refreshBadge();
+            }
+        },
+        ...(addBadge && {
+            friendshipRanksShowFriendsInChat: {
+                type: "switch" as const, title: "Afficher un badge sur les messages de mes amis",
+                default: defaults.showFriendsInChat === true, onChange: refreshBadge
+            }
+        })
     });
 
     function foreground(): Scope | undefined {
@@ -91,6 +129,87 @@ export function registerFriendshipRanks(host: Host, defaults: { enabled?: boolea
     }
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
+
+    function badgeAccount() {
+        const scope = foreground();
+        if (settings.friendshipRanksShowFriendsInChat === true && scope?.channel) return scope.account;
+    }
+
+    function refreshBadge() {
+        badgeScope = undefined;
+        redrawBadge();
+    }
+
+    function redrawBadge(user?: string) {
+        try { badge?.update?.(user); } catch { }
+    }
+
+    function validBadgeScope(scope: BadgeScope) {
+        return badgeScope === scope && now() < scope.expiresAt && badgeAccount() === scope.account;
+    }
+
+    async function readBadges() {
+        try {
+            while (badgeScope?.queue.length) {
+                const state = badgeScope;
+                if (!validBadgeScope(state)) {
+                    refreshBadge();
+                    continue;
+                }
+                const entries = state.queue.splice(0, maxFriendBadgeBatch).filter(entry => state.entries.get(entry.user) === entry);
+                if (entries.length === 0) continue;
+                const friends = await readCachedFriends(cache, state.account, entries.map(entry => entry.user));
+                if (!validBadgeScope(state)) continue;
+                for (const entry of entries) {
+                    if (state.entries.get(entry.user) !== entry) continue;
+                    entry.friend = friends.has(entry.user);
+                    if (entry.friend) redrawBadge(entry.user);
+                }
+            }
+        } finally { drainingBadges = false; }
+    }
+
+    function renderFriendBadge({ userId }: { userId: string; }) {
+        const account = badgeAccount();
+        if (!account || !wait || !isSnowflake(userId) || userId === account) return null;
+        if (!badgeScope || !validBadgeScope(badgeScope)) {
+            const previous = badgeScope;
+            const expiresAt = now() + badgeLifetime;
+            if (!Number.isFinite(expiresAt)) return null;
+            const scope: BadgeScope = badgeScope = { account, expiresAt, entries: new Map(), queue: [] };
+            void Promise.resolve().then(() => {
+                if (previous && badgeScope === scope) redrawBadge();
+                return wait(badgeLifetime);
+            }).then(() => {
+                if (badgeScope === scope) refreshBadge();
+            }, () => { if (badgeScope === scope) refreshBadge(); });
+        }
+        const scope = badgeScope;
+        const entry = scope.entries.get(userId);
+        if (entry) return entry.friend ? friendBadge : null;
+        if (scope.entries.size >= maxBadgeEntries) return null;
+        const candidate = { user: userId };
+        scope.entries.set(userId, candidate);
+        scope.queue.push(candidate);
+        if (!drainingBadges) {
+            drainingBadges = true;
+            void Promise.resolve().then(readBadges).catch(() => undefined);
+        }
+        return null;
+    }
+
+    function relationshipChanged(payload: RelationshipEvent, ok: boolean, removed: boolean) {
+        const scope = badgeScope;
+        const user = payload?.id ?? payload?.user?.id;
+        if (ok !== true || !scope || !isSnowflake(user) || (payload?.user?.id != null && payload.user.id !== user)
+            || !validBadgeScope(scope) || !scope.entries.has(user)) return;
+        // A removal revokes the badge even while the old row is still in the cache.
+        if (removed) scope.entries.set(user, { user, friend: false });
+        else scope.entries.delete(user);
+        // Keep only current witnesses, even if a relationship changes while SQL is pending.
+        scope.queue = scope.queue.filter(entry => entry.user !== user);
+        redrawBadge(user);
+    }
 
     async function lookup(store: FriendshipDateStore, selection: Selection) {
         const current = () => pending === selection && sameScope(selection, foreground());
@@ -132,11 +251,28 @@ export function registerFriendshipRanks(host: Host, defaults: { enabled?: boolea
             void lookup(stores, shown);
         }
     });
-    host.onAccountSwitch(account => { observedAccount = account; invalidate(); });
+    if (addBadge) {
+        badge = addBadge({ render: renderFriendBadge });
+        for (const event of ["relationshipAdd", "relationshipUpdate", "relationshipRemove"] as const) {
+            const signal = host.gateway?.[event];
+            if (signal == null) continue;
+            try { host.hook?.(signal, { after: (payload, ok) => relationshipChanged(payload, ok, event === "relationshipRemove") }); } catch { }
+        }
+    }
+
+    host.onAccountSwitch(account => {
+        observedAccount = account;
+        invalidate();
+        refreshBadge();
+    });
     host.onUnload(() => {
         active = false;
         invalidate();
+        badgeScope = undefined;
+        const removeBadge = badge;
+        badge = undefined;
+        try { removeBadge?.(); } catch { }
         try { removeAction(); } catch { }
     });
-    return { title: "FriendshipRanks", description: "Indique le rang d’amitié établi à partir de la date enregistrée par Discord." };
+    return { title: "FriendshipRanks", description: "Indique le rang d’amitié établi à partir du cache local de Discord.", refresh: refreshBadge };
 }

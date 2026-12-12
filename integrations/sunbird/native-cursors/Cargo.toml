@@ -1,0 +1,24 @@
+[package]
+name = "midnightcord-native-cursors"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+controller = []
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "midnightcord-cursor-worker"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = "symbols"

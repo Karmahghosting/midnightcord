@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 export interface FriendshipDateStore {
     sql<Row>(query: string, ...args: string[]): Promise<Row[]>;
 }
@@ -30,6 +32,52 @@ SELECT CASE WHEN json_type(doc, '$.type') = 'integer'
     AND json_type(doc, '$.since') = 'text' AND LENGTH(json_extract(doc, '$.since')) <= 32
     THEN json_extract(doc, '$.since') END AS since
 FROM matching;`;
+
+// Header decoration learns only whether each exact requested author is a friend.
+const friendBadgesSql = `
+WITH owner AS (
+    SELECT 1 FROM meta WHERE k = 'me' AND CASE
+        WHEN LENGTH(CAST(v AS BLOB)) <= 65536 AND JSON_VALID(CAST(v AS TEXT))
+        THEN JSON_EXTRACT(CAST(v AS TEXT), '$.id') END = ?1
+), requested AS (
+    SELECT value AS id FROM JSON_EACH(?2) WHERE EXISTS (SELECT 1 FROM owner)
+), documents AS (
+    SELECT requested.id, CASE WHEN LENGTH(CAST(r.v AS BLOB)) <= 8192 AND JSON_VALID(CAST(r.v AS TEXT))
+        THEN CAST(r.v AS TEXT) END AS doc
+    FROM requested JOIN relationships r ON r.k IN (requested.id, SUBSTR('00000000000000000000' || requested.id, -20))
+), positive AS (
+    SELECT id FROM documents GROUP BY id
+    HAVING COUNT(*) = 1 AND MIN(CASE WHEN JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
+        AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 1
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+        AND (COALESCE(JSON_TYPE(doc, '$.user'), 'null') = 'null' OR (
+            JSON_TYPE(doc, '$.user') = 'object'
+            AND JSON_TYPE(doc, '$.user.id') = 'text' AND JSON_EXTRACT(doc, '$.user.id') = id
+        ))
+        THEN 1 ELSE 0 END) = 1
+)
+SELECT 1 AS owner, NULL AS id FROM owner
+UNION ALL SELECT 0, id FROM positive`;
+
+export const maxFriendBadgeBatch = 16;
+
+export async function readCachedFriends(store: FriendshipDateStore, account: string, users: readonly string[]) {
+    const friends = new Set<string>();
+    const requested = new Set(users);
+    if (!isSnowflake(account) || !users.length || users.length > maxFriendBadgeBatch || requested.size !== users.length
+        || !users.every(user => isSnowflake(user) && user !== account)) return friends;
+    try {
+        const rows = await store.sql<{ owner?: unknown; id?: unknown; }>(friendBadgesSql, account, JSON.stringify(users));
+        if (rows[0]?.owner !== 1 || rows[0].id !== null || rows.length > users.length + 1) return friends;
+        for (const { owner, id } of rows.slice(1)) {
+            if (owner !== 0 || !isSnowflake(id) || !requested.has(id) || friends.has(id)) return new Set<string>();
+            friends.add(id);
+        }
+    } catch { }
+    return friends;
+}
 
 function readDate(value: unknown, now: number) {
     if (typeof value !== "string" || value.length > 32 || !timestamp.test(value)) return;
