@@ -16,6 +16,7 @@ export interface SunbirdNativeGifReader {
 interface Share {
     accountId: string;
     teamId: string;
+    folderId?: string;
     displayName: string;
     revision: number;
     select?(favorites: readonly GifInput[]): GifInput[];
@@ -236,6 +237,14 @@ export function createSunbirdNativeGifSharing(
     return {
         has(teamId: string) { return jobs.has(teamId); },
         stop(teamId: string) { jobs.delete(teamId); },
+        folderTeams(accountId: string, folderId: string) {
+            return [...jobs.values()].filter(job => job.accountId === accountId && job.folderId === folderId).map(job => job.teamId);
+        },
+        stopFolder(accountId: string, folderId: string) {
+            for (const [teamId, job] of jobs) {
+                if (job.accountId === accountId && job.folderId === folderId) jobs.delete(teamId);
+            }
+        },
         clear() {
             jobs.clear();
             readFailed = false;

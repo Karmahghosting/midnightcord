@@ -372,15 +372,6 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             onAdded: count => toast(count === 1 ? "1 GIF ajouté à vos favoris Discord." : `${count} GIF ajoutés à vos favoris Discord.`)
         })
         : undefined;
-    const folderTools = reader && registerSunbirdGifFolders(host, reader,
-        accountId => active && (activeAccount === undefined || activeAccount === accountId));
-    const importLocalFolder = folderTools?.importLocal;
-    const importGifFolder = importLocalFolder && function (current = () => true) {
-        if (!active || !current()) return;
-        const accountId = currentAccount();
-        if (!accountId) return toast("Compte Discord actif indisponible.");
-        return importLocalFolder(accountId, current, toast);
-    };
     const autoShare = reader && typeof host.sleep === "function"
         ? createSunbirdNativeGifSharing(
             reader,
@@ -396,6 +387,27 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             client.getOwnSharing
         )
         : undefined;
+    const folderTools = reader && registerSunbirdGifFolders(host, reader,
+        accountId => active && (activeAccount === undefined || activeAccount === accountId),
+        (autoShare || publicationConsent) ? {
+            teams(accountId, folderId) {
+                const live = autoShare?.folderTeams(accountId, folderId) ?? [];
+                const remembered = publicationConsent?.folderTeams(accountId, folderId) ?? [];
+                return [...new Set([...live, ...remembered])].sort();
+            },
+            stop(accountId, folderId) {
+                if (currentAccount() !== accountId || (publicationConsent && !publicationConsent.forgetFolder(accountId, folderId))) return false;
+                autoShare?.stopFolder(accountId, folderId);
+                return true;
+            }
+        } : undefined);
+    const importLocalFolder = folderTools?.importLocal;
+    const importGifFolder = importLocalFolder && function (current = () => true) {
+        if (!active || !current()) return;
+        const accountId = currentAccount();
+        if (!accountId) return toast("Compte Discord actif indisponible.");
+        return importLocalFolder(accountId, current, toast);
+    };
 
     host.onAccountSwitch(accountId => {
         activeAccount = accountId;
@@ -662,7 +674,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         continue;
                     }
                     autoShare.restore({
-                        accountId, teamId, revision, displayName: member.displayName, select: source?.select,
+                        accountId, teamId, folderId: source?.id, revision, displayName: member.displayName, select: source?.select,
                         valid: linkIsCurrent, ...publicationCallbacks(authority, teamId, folderId, receipt)
                     }, digest, pendingDigest);
                 }
@@ -1350,7 +1362,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if ((choice !== 0 && !(choice === 1 && authority)) || !valid()) return;
             if (!forgetPublication(accountId, team.id)) return;
             const count = await autoShare.start({
-                accountId, teamId: team.id, displayName: member.displayName, revision: team.sharingRevision,
+                accountId, teamId: team.id, folderId: source?.id, displayName: member.displayName, revision: team.sharingRevision,
                 select: source?.select, valid: linked,
                 ...(authority && choice === 1 ? publicationCallbacks(authority, team.id, source?.id ?? null) : {})
             }, valid);

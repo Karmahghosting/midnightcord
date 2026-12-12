@@ -1676,6 +1676,59 @@ test("the selected live folder updates only its team and stops when the folder i
     f.unload();
 });
 
+test("the folder manager stops a remembered local follow without reconnecting the old Cloud identity", async t => {
+    for (const situation of ["confirmed", "cancelled", "new follow", "account switched", "drawer closed"]) await t.test(situation, async child => {
+        const key = createSunbirdCloudCrypto(classicCrypto.createCloudKey());
+        const publicationKey = "gifTeamsPublicationConsent.v1." + account;
+        const foldersKey = "gifTeamsFolders.v1." + account;
+        const record = (teamId, folderId) => ({ teamId, folderId, scope: "sharing", revision: 1, digest: "A".repeat(43) });
+        const entries = [[teamId, "f1"], ["Y".repeat(22), "f1"], ["X".repeat(22), null], ["W".repeat(22), "f2"]]
+            .map(([teamId, folderId]) => record(teamId, folderId))
+            .map(record => ({ record, proof: key.signGifTeamsPublication(account, record) }));
+        const newFollow = record("V".repeat(22), "f1");
+        const additional = { record: newFollow, proof: key.signGifTeamsPublication(account, newFollow) };
+        key.close();
+        const registry = { version: 1, nextId: 3, folders: [{ id: "f1", name: "Dossier du soir", selected: [] }, { id: "f2", name: "Autre", selected: [] }] };
+        const storage = new Map([[publicationKey, entries], [foldersKey, registry]]);
+        const review = Promise.withResolvers();
+        const seen = [];
+        const f = fixture(undefined, sheet => { seen.push(sheet); return review.promise; }, undefined,
+            async () => assert.fail("the folder manager uses native pages"),
+            { get: () => undefined, onSession: () => () => {} }, storage, {
+                nativeCommands: true, revocablePages: true, nativePageInput: true, nativePageClose: true, enableNativeGifSharing: true,
+                discord: { async me() { return { id: account }; }, async favoriteGifs() { assert.fail("stopping a follow does not read favorites"); } }
+            });
+        child.after(f.unload);
+        await f.openSettings();
+        await f.press("Mes dossiers GIF");
+        await f.press("Dossier du soir · 0 GIF");
+        await f.press("Arrêter le suivi local de ce dossier");
+        assert.deepEqual(seen[0].options, ["Arrêter le suivi local", "Annuler"]);
+        assert.match(seen[0].text, /Dossier du soir.*2 teams.*déjà partagés restent accessibles/u);
+        assert.deepEqual(storage.get(publicationKey), entries);
+        if (situation === "new follow") storage.set(publicationKey, [...entries, additional]);
+        if (situation === "account switched") f.place.currentUserId = "223456789012345678";
+        if (situation === "drawer closed") f.pages.at(-1).dismiss();
+        review.resolve(situation === "cancelled" ? 1 : 0);
+        await f.flush();
+        switch (situation) {
+            case "confirmed":
+                assert.deepEqual(storage.get(publicationKey), entries.slice(2));
+                assert.match(f.toasts.at(-1), /Le suivi local du dossier est arrêté/u);
+                break;
+            case "new follow":
+                assert.deepEqual(storage.get(publicationKey), [...entries, additional]);
+                assert.match(f.toasts.at(-1), /Les suivis de ce dossier ont changé/u);
+                break;
+            default:
+                assert.deepEqual(storage.get(publicationKey), entries);
+                break;
+        }
+        assert.deepEqual(storage.get(foldersKey), registry);
+        assert.deepEqual(f.calls, []);
+    });
+});
+
 test("saved publications retry membership reads without overwriting a changed or unconfirmed team", async t => {
     for (const outcome of ["list unavailable", "one team unavailable", "rate limited", "account moved", "Cloud ended", "stop choice", "team changed"]) {
         await t.test(outcome, async t => {

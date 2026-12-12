@@ -518,7 +518,7 @@ Dans une team où tu as l’accès de partage, **Partager un dossier GIF** publi
 
 Avec l’API JavaScript `ui.addGifAction` du SDK local, **Ranger dans un dossier GIF** apparaît au clic droit dans le sélecteur. L’action vérifie que le GIF fait partie de tes favoris et demande le dossier à modifier.
 
-**Synchroniser un dossier GIF** suit uniquement le dossier choisi pour cette team. Les changements apportés à sa sélection et les retraits de favoris sont répercutés dans le même partage. Renommer un dossier conserve son association à la team. Supprimer le dossier arrête les mises à jour et conserve la dernière collection publiée.
+**Synchroniser un dossier GIF** suit uniquement le dossier choisi pour cette team. Les changements apportés à sa sélection et les retraits de favoris sont répercutés dans le même partage. Renommer un dossier conserve son association à la team. Dans **Mes dossiers GIF**, **Arrêter le suivi local de ce dossier** coupe les prochaines mises à jour depuis cet appareil, même si l’ancienne clé Cloud est indisponible. Les GIF déjà publiés restent accessibles dans les teams. Supprimer le dossier arrête les mises à jour et conserve la dernière collection publiée.
 
 Le Cloud enregistre ce partage comme une sélection manuelle. Discord classique lit ce mode comme une sélection de GIF.
 

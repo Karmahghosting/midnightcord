@@ -206,6 +206,31 @@ test("updates and forgets receipts without evicting siblings or accepting a stal
     assert.deepEqual(tool.consent.readAll(secondAccount, other), [records[0]]);
 });
 
+test("detaches only the selected account's folder receipts without the Cloud key or a new proof", () => {
+    const tool = fixture();
+    const { cloud, crypto } = session();
+    const another = session(secondAccount);
+    const tracked = [receipt({ teamId: teamId(0), folderId: "f1" }), receipt({ teamId: teamId(1), folderId: "f1" })];
+    const retained = [receipt({ teamId: teamId(2), folderId: "f2" }), receipt({ teamId: teamId(3) })];
+    for (const record of [...tracked, ...retained]) assert.ok(tool.consent.remember(firstAccount, cloud, record));
+    assert.ok(tool.consent.replace(firstAccount, cloud, tracked[0], { ...tracked[0], pendingDigest: digest("pending fixture") }));
+    assert.ok(tool.consent.remember(secondAccount, another.cloud, tracked[0]));
+    const before = tool.load();
+    const siblingAccount = tool.load(secondAccount);
+    crypto.close();
+    assert.deepEqual(new Set(tool.consent.folderTeams(firstAccount, "f1")), new Set(tracked.map(record => record.teamId)));
+    assert.equal(tool.consent.forgetFolder("invalid", "f1"), false);
+    assert.equal(tool.consent.forgetFolder(firstAccount, "f0"), false);
+    assert.equal(tool.consent.forgetFolder(firstAccount, "f1"), true);
+    assert.deepEqual(tool.load(), before.filter(entry => entry.record.folderId !== "f1"));
+    assert.deepEqual(tool.load(secondAccount), siblingAccount);
+    assert.deepEqual(tool.consent.folderTeams(firstAccount, "f1"), []);
+    const originalKey = session();
+    assert.deepEqual(tool.consent.readAll(firstAccount, originalKey.cloud), retained);
+    originalKey.crypto.close();
+    another.crypto.close();
+});
+
 test("ignores conflicting duplicate receipts and does not rewrite oversized or damaged storage", () => {
     const tool = fixture();
     const { cloud } = session();

@@ -21,6 +21,10 @@ import { confirmedNativeGifSelection } from "./gif-teams-native-selection.mjs";
 type IsCurrent = () => boolean;
 interface Folder { id: string; name: string; selected: string[]; }
 interface FolderRegistry { version: 1; nextId: number; folders: Folder[]; }
+interface FolderFollow {
+    teams(accountId: string, folderId: string): string[];
+    stop(accountId: string, folderId: string): boolean;
+}
 interface Storage { get(key: string): unknown; set(key: string, value: unknown): void; }
 interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
 interface NameOption { name: string; description: string; type: "text"; required: boolean; minLength: number; maxLength: number; }
@@ -179,7 +183,7 @@ function browseSearchKey(value: string) {
     return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
-export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifReader, accountIsCurrent: (accountId: string) => boolean) {
+export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifReader, accountIsCurrent: (accountId: string) => boolean, follow?: FolderFollow) {
     if (typeof host.storage?.get !== "function" || typeof host.storage.set !== "function"
         || typeof host.ui.choose !== "function" || typeof host.ui.showSheet !== "function") return;
     const get = host.storage.get.bind(host.storage);
@@ -626,6 +630,23 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         return "Dossier supprimé.";
     }
 
+    async function detachFolder(accountId: string, folder: Folder, teams: readonly string[], valid: IsCurrent) {
+        if (!follow) return;
+        const sameTeams = () => follow.teams(accountId, folder.id).join(",") === teams.join(",");
+        const scopeChanged = "Les suivis de ce dossier ont changé. Rouvrez-le pour vérifier leur état.";
+        if (!unchangedFolder(load(accountId).folders, folder) || !sameTeams()) return scopeChanged;
+        const confirmation = await showSheet({
+            title: "Arrêter le suivi local de ce dossier",
+            text: `Les futurs changements de « ${folder.name} » ne seront plus synchronisés depuis cet appareil avec `
+                + (teams.length === 1 ? "sa team." : `ses ${teams.length} teams.`)
+                + " Les GIF déjà partagés restent accessibles dans les teams.",
+            options: ["Arrêter le suivi local", "Annuler"]
+        });
+        if (confirmation !== 0 || !valid() || (await reader.me())?.id !== accountId || !valid()) return;
+        if (!unchangedFolder(load(accountId).folders, folder) || !sameTeams()) return scopeChanged;
+        return follow.stop(accountId, folder.id) ? "Le suivi local du dossier est arrêté." : "Impossible d’arrêter le suivi local de ce dossier.";
+    }
+
     function buildFolderExport(folders: readonly Folder[], favorites: readonly GifInput[]) {
         const byFingerprint = new Map(favorites.map(gif => [favoriteFingerprint(gif), gif]));
         const parts = [];
@@ -931,6 +952,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                 const sections: FolderSection[] = [];
                 const canEnterName = host.ui.supportsRevocablePageInput === true;
                 if (folder) {
+                    const followed = host.ui.supportsRevocablePageOnClose === true ? follow?.teams(accountId, folder.id) : undefined;
                     sections.push({ type: "text", text: `${folder.selected.length} GIF dans ce dossier` });
                     if (canEnterName) sections.push({
                         type: "input", label: "Renommer le dossier", maxLength: maxName, initial: folder.name,
@@ -945,6 +967,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                         ...(offerFile && folder.selected.length ? [button("Exporter ce dossier GIF", () => {
                             void runForAccount(accountId, visible, valid => exportFolders(accountId, valid, folder), report);
                         })] : []),
+                        ...(followed?.length ? [button("Arrêter le suivi local de ce dossier", () => apply(valid => detachFolder(accountId, folder, followed, valid)))] : []),
                         button("Supprimer le dossier", () => apply(valid => deleteFolder(accountId, valid, folder))),
                         button("Tous les dossiers", () => render(undefined, offset))
                     ] });

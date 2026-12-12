@@ -119,21 +119,27 @@ function publicationSigner(accountId: string, cloud: SunbirdGifTeamsCloudSession
 
 type PublicationSigner = NonNullable<ReturnType<typeof publicationSigner>>;
 
+function readStoredPublication(value: unknown): StoredPublication | undefined {
+    if (!isRecord(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, "record")
+        || !Object.hasOwn(value, "proof") || !isProof(value.proof)) return;
+    const record = parseSunbirdGifPublicationReceipt(value.record);
+    if (record) return { record, proof: value.proof };
+}
+
 function verifiedPublications(stored: unknown, sign: PublicationSigner) {
     if (!Array.isArray(stored) || stored.length > maxPublicationReceipts) return [];
     const verified: StoredPublication[] = [];
     const duplicateTeams = new Set<string>();
     const teams = new Set<string>();
     for (const value of stored) {
-        if (!isRecord(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, "record")
-            || !Object.hasOwn(value, "proof") || !isProof(value.proof)) continue;
-        const record = parseSunbirdGifPublicationReceipt(value.record);
-        if (!record) continue;
+        const entry = readStoredPublication(value);
+        if (!entry) continue;
+        const { record, proof } = entry;
         const expected = sign(record);
-        if (!isProof(expected) || !equalProofs(expected, value.proof)) continue;
+        if (!isProof(expected) || !equalProofs(expected, proof)) continue;
         if (teams.has(record.teamId)) duplicateTeams.add(record.teamId);
         teams.add(record.teamId);
-        verified.push({ record, proof: value.proof });
+        verified.push(entry);
     }
     return verified.filter(({ record }) => !duplicateTeams.has(record.teamId));
 }
@@ -158,6 +164,31 @@ export function createSunbirdGifPublicationConsent(storage: Partial<SunbirdGifTe
     const set = storage.set.bind(storage);
     const remove = storage.delete.bind(storage);
     return {
+        folderTeams(accountId: string, folderId: string) {
+            if (!isCloudAccountId(accountId) || !isFolderId(folderId)) return [];
+            const stored = get(publicationStoragePrefix + accountId);
+            if (!Array.isArray(stored) || stored.length > maxPublicationReceipts) return [];
+            return stored.flatMap(value => {
+                const entry = readStoredPublication(value);
+                return entry?.record.folderId === folderId ? [entry.record.teamId] : [];
+            });
+        },
+        forgetFolder(accountId: string, folderId: string) {
+            if (!isCloudAccountId(accountId) || !isFolderId(folderId)) return false;
+            const key = publicationStoragePrefix + accountId;
+            const stored = get(key);
+            if (stored === undefined || stored === null) return true;
+            if (!Array.isArray(stored) || stored.length > maxPublicationReceipts) return false;
+            // Removing local consent needs no Cloud key. Kept entries keep their original proofs.
+            const matches = (value: unknown) => readStoredPublication(value)?.record.folderId === folderId;
+            const remaining = stored.filter(entry => !matches(entry));
+            if (remaining.length === stored.length) return true;
+            if (remaining.length) set(key, remaining);
+            else remove(key);
+            const persisted = get(key);
+            if (!remaining.length) return persisted == null;
+            return Array.isArray(persisted) && persisted.length === remaining.length && !persisted.some(matches);
+        },
         readAll(accountId: string, cloud: SunbirdGifTeamsCloudSession): SunbirdGifPublicationReceipt[] {
             const sign = publicationSigner(accountId, cloud);
             return sign ? verifiedPublications(get(publicationStoragePrefix + accountId), sign).map(({ record }) => record) : [];

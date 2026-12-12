@@ -120,9 +120,9 @@ function fixture(initialRows = [first], { recover = false } = {}) {
             pendingRead = { started, result };
             return { started: started.promise, finish: result.resolve };
         },
-        start(valid = () => true, select, id = teamId) {
+        start(valid = () => true, select, id = teamId, folderId) {
             return sharing.start({
-                accountId, teamId: id, displayName: publishedName, revision: baseRevision, select, valid: () => authorized,
+                accountId, teamId: id, folderId, displayName: publishedName, revision: baseRevision, select, valid: () => authorized,
                 onConfirmed: ack => confirmations.push(ack)
             }, valid);
         },
@@ -139,6 +139,25 @@ function fixture(initialRows = [first], { recover = false } = {}) {
         }
     };
 }
+
+test("detaching one folder stops only its automatic publications under that account", async t => {
+    const tool = fixture();
+    t.after(tool.close);
+    const sibling = "M".repeat(22), automatic = "A".repeat(22);
+    await tool.start(undefined, gifs => [...gifs], teamId, "f1");
+    await tool.start(undefined, gifs => [...gifs], sibling, "f2");
+    await tool.start(undefined, undefined, automatic);
+    assert.deepEqual(tool.sharing.folderTeams(accountId, "f1"), [teamId]);
+    assert.deepEqual(tool.sharing.folderTeams(otherAccountId, "f1"), []);
+    tool.sharing.stopFolder(otherAccountId, "f1");
+    assert.equal(tool.sharing.has(teamId), true);
+    tool.sharing.stopFolder(accountId, "f1");
+    assert.equal(tool.sharing.has(teamId), false);
+    assert.deepEqual(tool.sharing.folderTeams(accountId, "f1"), []);
+    tool.setRows([second]);
+    await tool.tick();
+    assert.deepEqual(tool.writes.map(write => write.id), [teamId, sibling, automatic, sibling, automatic]);
+});
 
 test("reconciles an exact committed lost ACK and advances revision without re-sending the collection", async () => {
     const tool = fixture([first], { recover: true });
