@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { createKeywordNotifyRuleEditor, type KeywordNotifyPageSection, keywordRuleEditorTitle } from "./keyword-notify-editor.mts";
 import { keywordEmbedText, matchingKeywordText, parseKeywordRules, readableKeywordText } from "./keyword-notify-rules.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mjs";
@@ -12,18 +13,20 @@ type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; };
 type Entry = { id: string; channelId: string; guildId?: string; author: string; snippet: string; };
 type Row = { authorId?: unknown; author?: unknown; bot?: unknown; content?: unknown; embeds?: unknown; flags?: unknown; };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 
 interface Host {
-    settings: { define(schema: Record<keyof Settings, SettingSpec>): Settings; };
+    settings: { define(schema: Record<keyof Settings, SettingSpec> & {
+        keywordNotifyOpen?: { type: "button"; title: string; onPress(): void; };
+    }): Settings; };
     gateway?: { messageCreate?: unknown; messageUpdate?: unknown; };
     on?(signal: unknown, handler: (message: Incoming) => void): void;
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui: {
         currentPlace?(): { currentUserId: string | null; };
+        supportsRevocablePageInput?: true;
         notify?(options: { title: string; body: string; onPress(): void; }): () => void;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): { revoke(): void; };
+        openRevocablePage?(options: { title: string; sections: KeywordNotifyPageSection[]; }): { revoke(): void; };
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         copy?(text: string): void;
         toast?(message: string): void;
@@ -105,13 +108,26 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
     let ruleSource: string | undefined;
     let ruleIgnoreBots: boolean | undefined;
     let config: ReturnType<typeof parseKeywordRules> = { rules: [], rejected: 0 };
+    let editor: ReturnType<typeof createKeywordNotifyRuleEditor> | undefined;
+    const manageRules = { type: "button" as const, title: keywordRuleEditorTitle, onPress: openRuleEditor };
+    const canEdit = ui.supportsRevocablePageInput === true;
 
     const settings = host.settings.define({
         keywordNotifyEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: invalidate },
         keywordNotifyRules: { type: "text", title: "Règles de mots-clés au format JSON", default: "[]", onChange: invalidate },
         keywordNotifyIgnoreBots: { type: "switch", title: "Ignorer les bots par défaut", default: defaults.ignoreBots !== false, onChange: invalidate },
-        keywordNotifyAmount: { type: "number", title: "Nombre maximum d’alertes conservées", default: historyLimit(defaults.amountToKeep), onChange: invalidate }
+        keywordNotifyAmount: { type: "number", title: "Nombre maximum d’alertes conservées", default: historyLimit(defaults.amountToKeep), onChange: invalidate },
+        ...(canEdit && { keywordNotifyOpen: manageRules })
     });
+    if (canEdit) editor = createKeywordNotifyRuleEditor(settings, open, foreground, status, invalidate);
+
+    function openRuleEditor() {
+        const account = foreground();
+        if (!account) return status(settings.keywordNotifyEnabled !== true
+            ? "Active les alertes par mots-clés dans les réglages Midnightcord." : "Compte Discord actif indisponible.");
+        closePage();
+        editor?.open(account);
+    }
 
     function foreground() {
         if (!active || settings.keywordNotifyEnabled !== true) return;
@@ -147,6 +163,7 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
         generation++;
         pending.clear();
         closePage();
+        editor?.close();
         for (const id of notices.keys()) dismiss(id);
     }
 
@@ -207,12 +224,13 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
 
     function showHistory(account: string, selected?: string, offset = 0) {
         if (foreground() !== account) return;
+        editor?.close();
         closePage();
         try {
             const items = history(account);
             const selectedIndex = selected ? items.findIndex(item => item.id === selected) : -1;
             const index = selectedIndex < 0 ? Math.min(offset, Math.max(0, Math.ceil(items.length / pageSize) - 1)) : Math.floor(selectedIndex / pageSize);
-            const sections: Section[] = [];
+            const sections: KeywordNotifyPageSection[] = [];
             const started = generation;
             const body = rules().rejected ? "Certaines règles sont invalides." : "Historique conservé sur cet appareil.";
             sections.push({ type: "text", text: items.length ? body : body + "\nAucun message enregistré." });
@@ -260,6 +278,9 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
     return {
         title,
         description: "Détecte les mots-clés et expressions des messages visibles dans le compte actif.",
-        buttons: [{ label: "Voir les alertes par mots-clés", onPress() { const account = foreground(); if (account) showHistory(account); } }]
+        buttons: [
+            { label: "Voir les alertes par mots-clés", onPress() { const account = foreground(); if (account) showHistory(account); } },
+            ...(canEdit ? [{ label: keywordRuleEditorTitle, onPress: openRuleEditor }] : [])
+        ]
     };
 }

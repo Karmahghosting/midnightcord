@@ -10,50 +10,62 @@ import { inspectSecretText } from "./secret-guard-detector.mjs";
 
 interface Rule {
     matcher: RE2JS;
+    regex: string;
+    ignoreCase: boolean;
     whitelist: Set<string>;
     blacklist: Set<string>;
     preferWhitelist: boolean;
     ignoreBots: boolean;
+    ignoreBotsOverride?: boolean;
 }
 interface RuleContext { authorId: string; channelId: string; guildId?: string; bot: boolean; }
 
-const maxRules = 24;
-const maxPatternLength = 160;
-const maxRuleListLength = 16_384;
-const maxListIds = 32;
+export const maxRules = 24;
+export const maxPatternLength = 160;
+export const maxRuleListLength = 16_384;
+export const maxListIds = 32;
 const maxMatchText = 4_096;
 const controls = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/gu;
 
-function readList(value: unknown) {
+export function readKeywordIdList(value: unknown) {
     if (value === undefined) return new Set<string>();
     if (!Array.isArray(value) || value.length > maxListIds) return;
     const ids = value.map(id => typeof id === "string" ? id.trim() : null);
     if (ids.every(isSnowflake)) return new Set(ids as string[]);
 }
 
-function readRule(source: unknown, ignoreBots: boolean): Rule | undefined {
+export function readKeywordRule(source: unknown, ignoreBots: boolean): Rule | undefined {
     if (!source || typeof source !== "object" || Array.isArray(source)) return;
     const rule = source as Record<string, unknown>;
     if (typeof rule.regex !== "string" || !rule.regex || rule.regex.length > maxPatternLength) return;
-    const whitelist = readList(rule.whitelist ?? (rule.listType === "Whitelist" ? rule.listIds : undefined));
-    const blacklist = readList(rule.blacklist ?? (rule.listType === "BlackList" ? rule.listIds : undefined));
+    const whitelist = readKeywordIdList(rule.whitelist ?? (rule.listType === "Whitelist" ? rule.listIds : undefined));
+    const blacklist = readKeywordIdList(rule.blacklist ?? (rule.listType === "BlackList" ? rule.listIds : undefined));
     if (!whitelist || !blacklist) return;
+    const ignoreCase = rule.ignoreCase === true;
+    const ignoreBotsOverride = typeof rule.ignoreBots === "boolean" ? rule.ignoreBots : undefined;
     try {
         return {
-            matcher: RE2JS.compile(rule.regex, rule.ignoreCase === true ? RE2JS.CASE_INSENSITIVE : 0),
+            matcher: RE2JS.compile(rule.regex, ignoreCase ? RE2JS.CASE_INSENSITIVE : 0),
+            regex: rule.regex, ignoreCase,
             whitelist, blacklist, preferWhitelist: rule.listPriority === "Whitelist",
-            ignoreBots: typeof rule.ignoreBots === "boolean" ? rule.ignoreBots : ignoreBots
+            ignoreBots: ignoreBotsOverride ?? ignoreBots, ignoreBotsOverride
         };
     } catch { }
 }
 
+export function readKeywordRuleRows(source: unknown): unknown[] | undefined {
+    if (typeof source !== "string" || source.length > maxRuleListLength) return;
+    try {
+        const entries: unknown = JSON.parse(source);
+        if (Array.isArray(entries) && entries.length <= maxRules) return entries;
+    } catch { }
+}
+
 export function parseKeywordRules(source: unknown, ignoreBots: boolean) {
-    if (typeof source !== "string" || source.length > maxRuleListLength) return { rules: [], rejected: 1 };
-    let entries;
-    try { entries = JSON.parse(source); } catch { return { rules: [], rejected: 1 }; }
-    if (!Array.isArray(entries) || entries.length > maxRules) return { rules: [], rejected: 1 };
+    const entries = readKeywordRuleRows(source);
+    if (!entries) return { rules: [], rejected: 1 };
     const rules = entries.flatMap(entry => {
-        const rule = readRule(entry, ignoreBots);
+        const rule = readKeywordRule(entry, ignoreBots);
         return rule ? [rule] : [];
     });
     return { rules, rejected: entries.length - rules.length };

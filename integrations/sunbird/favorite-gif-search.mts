@@ -16,6 +16,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 type SearchOption = "url" | "path" | "hostandpath";
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Select = { type: "select"; title: string; default: SearchOption; options: { value: SearchOption; label: string; }[]; onChange(): void; };
+type SettingsButton = { type: "button"; title: string; onPress(): void; };
 type Context = {
     currentUserId: string | null;
     channelId?: string | null;
@@ -31,6 +32,7 @@ interface Host {
     settings: { define(schema: {
         favoriteGifSearchEnabled: Switch;
         favoriteGifSearchOption: Select;
+        favoriteGifSearchOpen: SettingsButton;
     }): {
         readonly favoriteGifSearchEnabled: boolean;
         readonly favoriteGifSearchOption: unknown;
@@ -57,6 +59,7 @@ interface Host {
 const pageSize = 6;
 const maxQuery = 120;
 const title = "Rechercher dans les GIF favoris";
+const browseLabel = "Parcourir mes GIF favoris";
 const modeLabels: Record<SearchOption, string> = {
     url: "URL entière",
     path: "Chemin",
@@ -117,13 +120,16 @@ function rowLabel(gif: GifInput) {
 
 export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; } = {}) {
     const { commands, discord, ui } = host;
+    const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
+    const hasSearchInput = ui.supportsRevocablePageInput === true;
     if (typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function" || typeof ui.currentPlace !== "function"
-        || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || typeof commands?.register !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || (!hasSearchInput && !registerCommand)
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     let active = true;
+    let expectedAccount: string | undefined;
     let page: Page | undefined;
     let reading: object | undefined;
     let generation = 0;
@@ -136,7 +142,8 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
                 { value: "path", label: modeLabels.path },
                 { value: "hostandpath", label: modeLabels.hostandpath }
             ]
-        }
+        },
+        favoriteGifSearchOpen: { type: "button", title: browseLabel, onPress: browse }
     });
 
     function closePage() {
@@ -155,11 +162,19 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         if (!active || settings.favoriteGifSearchEnabled !== true) return;
         try {
             const id = ui.currentPlace?.().currentUserId;
-            if (isSnowflake(id)) return id;
+            if (isSnowflake(id) && (!expectedAccount || expectedAccount === id)) return id;
         } catch { }
     }
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
+
+    function browse() {
+        if (!active) return;
+        if (settings.favoriteGifSearchEnabled !== true) return notice("Active la recherche de GIF favoris dans les réglages Midnightcord.");
+        const id = foreground();
+        if (!id) return notice("Compte Discord actif indisponible.");
+        void search(id, "", notice);
+    }
 
     function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean) {
         let term = query;
@@ -191,7 +206,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
                         ? `${gifs.length} GIF · page ${offset / pageSize + 1}/${totalPages} · ${modeLabels[filter]}`
                         : "Aucun GIF ne correspond à cette recherche." }
                 ];
-                if (ui.supportsRevocablePageInput === true) sections.unshift({
+                if (hasSearchInput) sections.unshift({
                     type: "input", label: "Rechercher dans les favoris…", initial: term, maxLength: maxQuery,
                     onSubmit: guard(value => {
                         const next = searchQuery(value);
@@ -249,7 +264,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         }
     }
 
-    const removeCommand = commands.register({
+    const removeCommand = registerCommand?.({
         name: "midnightcord-chercher-gif",
         description: "Recherche dans tes GIF favoris Discord sans modifier ta liste.",
         options: [{ name: "recherche", description: "Texte à retrouver dans le lien du GIF", type: "text", required: false, maxLength: maxQuery }],
@@ -263,7 +278,10 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
             void search(id, query, text => context.reply(text));
         }
     });
-    host.onAccountSwitch(invalidate);
+    host.onAccountSwitch(id => {
+        expectedAccount = isSnowflake(id) ? id : undefined;
+        invalidate();
+    });
     host.onUnload(() => { active = false; invalidate(); removeCommand?.(); });
 
     return {
@@ -271,10 +289,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         description: "Cherche par URL, chemin ou hôte parmi les favoris Discord disponibles.",
         get buttons(): Button[] {
             if (!active || settings.favoriteGifSearchEnabled !== true) return [];
-            return [{ label: "Parcourir mes GIF favoris", onPress() {
-                const id = foreground();
-                if (id) void search(id, "", notice);
-            } }];
+            return [{ label: browseLabel, onPress: browse }];
         }
     };
 }

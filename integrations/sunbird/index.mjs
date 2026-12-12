@@ -126,7 +126,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         })
     };
     let storedSettings;
-    let abbreviationAccessor;
+    const writableTextSettings = new Map();
     const pluginHost = {
         ui: host.ui,
         messages: host.messages,
@@ -152,9 +152,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 const accessors = {};
                 for (const [key, spec] of Object.entries(schema)) {
                     if (Object.hasOwn(definitions, key)) throw new Error("Réglage Sunbird défini plusieurs fois : " + key);
-                    definitions[key] = spec;
-                    const writableText = key === "abbreviationEntries" && spec.type === "text";
-                    if (writableText) abbreviationAccessor = accessors;
+                    const writableText = spec.type === "text" && (key === "abbreviationEntries" || key === "keywordNotifyRules");
+                    definitions[key] = writableText ? { ...spec, writable: true } : spec;
+                    if (writableText) writableTextSettings.set(key, accessors);
                     Object.defineProperty(accessors, key, {
                         enumerable: true,
                         configurable: writableText,
@@ -389,11 +389,13 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
-    if (abbreviationAccessor && Object.getOwnPropertyDescriptor(storedSettings, "abbreviationEntries")?.set) {
-        Object.defineProperty(abbreviationAccessor, "abbreviationEntries", {
-            configurable: false,
-            set(value) { storedSettings.abbreviationEntries = value; }
-        });
+    for (const [key, accessors] of writableTextSettings) {
+        if (Object.getOwnPropertyDescriptor(storedSettings, key)?.set) {
+            Object.defineProperty(accessors, key, {
+                configurable: false,
+                set(value) { storedSettings[key] = value; }
+            });
+        }
     }
     for (const [module] of desktopTools) module?.refresh?.();
     compactMode?.refresh();

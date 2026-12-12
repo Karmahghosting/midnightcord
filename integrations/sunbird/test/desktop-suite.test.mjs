@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -101,6 +101,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
                 return { revoke() {} };
             },
             ...(chooseLocalFile && { chooseLocalFile }),
+            ...(nativePageInput && { supportsRevocablePageInput: true }),
             offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
@@ -364,6 +365,24 @@ test("the desktop bundle restores KeywordNotify preferences and keeps rules and 
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.KeywordNotify, { enabled: true, ignoreBots: false, amountToKeep: 75 });
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("the native keyword editor writes through the bundled settings page", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        storage: { get() {}, set() {} },
+        nativePageInput: true,
+        initialSettings: { keywordNotifyEnabled: true }
+    });
+    const button = label => f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .find(action => action.label === label);
+    assert.equal(f.descriptor.keywordNotifyRules.writable, true);
+    f.descriptor.keywordNotifyOpen.onPress();
+    button("Ajouter une règle").onPress();
+    button("Saisir l’expression").onPress();
+    f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit("livraison|colis");
+    assert.equal(f.values.keywordNotifyRules, "[]");
+    button("Enregistrer la règle").onPress();
+    assert.equal(JSON.parse(f.values.keywordNotifyRules)[0].regex, "livraison|colis");
 });
 
 test("the desktop bundle preserves the original AnonymiseFileNames modes in Classic backups", async () => {

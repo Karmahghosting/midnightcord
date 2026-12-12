@@ -67,6 +67,7 @@ function fixture(defaults, options = {}) {
     };
     if (options.omit === "favoriteGifs") delete host.discord.favoriteGifs;
     if (options.omit === "revoke") delete host.ui.openRevocablePage;
+    if (options.omit === "commands") delete host.commands;
     const module = registerFavoriteGifSearch(host, defaults);
     return {
         calls, settings, module,
@@ -85,6 +86,7 @@ function fixture(defaults, options = {}) {
         cache(id) { cachedAccount = id; },
         channel(id) { activeChannel = id; },
         switch(id) { activeAccount = id; switchAccount(id); },
+        signalSwitch(id) { switchAccount(id); },
         unload() { unload(); }
     };
 }
@@ -156,6 +158,56 @@ test("the optional native input filters the active account's results in place an
     result.sections[0].onSubmit("kitten");
     assert.equal(result.revoked, true);
     assert.equal(f.calls.pages.length, 2);
+});
+
+test("settings and Backpack share native GIF search on a host without commands", async () => {
+    const f = fixture({ enabled: false }, { input: true, omit: "commands" });
+    const launcher = f.schema.favoriteGifSearchOpen;
+    assert.equal(f.command, undefined);
+    assert.equal(launcher.type, "button");
+    launcher.onPress();
+    assert.equal(f.calls.me, 0);
+    assert.deepEqual(f.module.buttons, []);
+    assert.match(f.calls.toast.at(-1), /Active la recherche/);
+
+    f.set("favoriteGifSearchEnabled", true);
+    assert.equal(f.module.buttons[0].onPress, launcher.onPress);
+    launcher.onPress();
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    assert.equal(f.calls.favorites, 1);
+    const before = f.calls.pages.at(-1);
+    before.sections[0].onSubmit("kitten");
+    const result = f.calls.pages.at(-1);
+    assert.equal(before.revoked, true);
+    assert.equal(f.calls.favorites, 1);
+    assert.equal(buttons(result).length, 1);
+    assert.match(buttons(result)[0].label, /Kitten At Dusk/);
+    buttons(result)[0].onPress();
+    const detail = f.calls.pages.at(-1);
+    const copy = action(detail, "Copier le lien");
+
+    f.signalSwitch(otherUser);
+    assert.equal(detail.revoked, true);
+    copy.onPress();
+    launcher.onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.copies, []);
+    assert.equal(f.calls.favorites, 1);
+    assert.match(f.calls.toast.at(-1), /Compte Discord actif indisponible/);
+
+    f.account(otherUser);
+    launcher.onPress();
+    await setImmediate();
+    assert.equal(f.calls.favorites, 1);
+    assert.match(f.calls.toast.at(-1), /Impossible de vérifier/);
+    f.cache(otherUser);
+    launcher.onPress();
+    await setImmediate();
+    assert.equal(f.calls.favorites, 2);
+    assert.equal(f.calls.pages.at(-1).title, "GIF favoris Discord");
+    f.unload();
+    assert.equal(f.calls.pages.at(-1).revoked, true);
 });
 
 test("results stage the cleared favorite link and only offer a validated preview on a separate click", async () => {
@@ -270,7 +322,7 @@ test("reading is bound to the account, and a switch, changed filter, disable or 
 });
 
 test("no fallback reads or writes are provided without the native favorite reader and page capability", async () => {
-    for (const omit of ["favoriteGifs", "revoke"]) {
+    for (const omit of ["favoriteGifs", "revoke", "commands"]) {
         const f = fixture({ enabled: true }, { omit });
         assert.equal(f.module, undefined);
         assert.equal(f.command, undefined);
