@@ -174,6 +174,12 @@ export function validateProfileSetsImage(value: unknown): value is string {
     finally { bytes?.fill(0); }
 }
 
+export function encodeProfileSetsImage(bytes: Uint8Array, format: "png" | "gif") {
+    if (bytes.length > maxProfileSetsImageBytes || !bytes.length) return;
+    const value = "data:image/" + format + ";base64," + base64.encode(bytes);
+    if (validateProfileSetsImage(value)) return value;
+}
+
 // Stored records have already passed the full check. Recheck their shape, canonical
 // base64 and signatures without decoding each image while browsing the list.
 export function isStoredProfileSetsImagePreset(value: unknown): value is ProfileSetsImagePreset {

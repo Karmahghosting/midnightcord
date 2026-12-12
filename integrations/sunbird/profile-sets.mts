@@ -6,12 +6,14 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import {
-    maxProfileSetsFileBytes, maxProfileSetsNameLength, normalizeProfileSetsName, parseProfileSetsImport,
+    encodeProfileSetsImage, maxProfileSetsFileBytes, maxProfileSetsImageBytes, maxProfileSetsNameLength, maxProfileSetsPresets,
+    normalizeProfileSetsName, parseProfileSetsImport,
     profileSetsClassicExport, profileSetsNameKey, validateProfileSets, validateProfileSetsImage,
     type ProfileSetsImagePreset as ProfileSet
 } from "./profile-sets-import.mts";
 
 type ImageField = "avatar" | "banner";
+type CaptureImage = { field: ImageField; hash: string; format: "png" | "gif"; url: string; };
 type Response = { status: number; ok: boolean; text(): string; };
 type Button = { label: string; onPress(): void; danger?: boolean; };
 type Section = { type: "text"; text: string; title?: string; }
@@ -28,6 +30,8 @@ interface Host {
     };
     settings: { define(schema: { profileSetsOpen: { type: "button"; title: string; onPress(): void; }; }): unknown; };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
+    fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
+    supportsDiscordBannerBytes?: true;
     ui: {
         supportsRevocablePageOnClose?: true;
         supportsRevocablePageInput?: true;
@@ -48,14 +52,32 @@ const path = "/users/@me";
 const validHash = /^(?:a_)?[a-f0-9]{32}(?![\s\S])/u;
 const imageFields = { avatar: "Avatar", banner: "Bannière" } as const;
 
-function imageOnProfile(response: Response, account: string, field: ImageField) {
+function ownProfile(response: Response, account: string): Record<string, unknown> | undefined {
     if (!response.ok || response.status !== 200) return;
     const text = response.text();
     if (typeof text !== "string" || text.length > 65_536) return;
     const result = JSON.parse(text);
-    if (!result || typeof result !== "object" || Array.isArray(result) || result.id !== account || !Object.hasOwn(result, field)) return;
-    const hash = result[field];
+    if (result && typeof result === "object" && !Array.isArray(result) && result.id === account) return result;
+}
+
+function imageHash(profile: Record<string, unknown>, field: ImageField) {
+    if (!Object.hasOwn(profile, field)) return;
+    const hash = profile[field];
     if (hash === null || (typeof hash === "string" && validHash.test(hash))) return hash as string | null;
+}
+
+function imageOnProfile(response: Response, account: string, field: ImageField) {
+    const profile = ownProfile(response, account);
+    if (profile) return imageHash(profile, field);
+}
+
+function captureImage(profile: Record<string, unknown>, account: string, field: ImageField): CaptureImage | undefined {
+    const hash = imageHash(profile, field);
+    if (!hash) return;
+    const format = hash.startsWith("a_") ? "gif" : "png";
+    const segment = field === "avatar" ? "avatars" : "banners";
+    const size = field === "avatar" ? "256" : "512";
+    return { field, hash, format, url: `https://cdn.discordapp.com/${segment}/${account}/${hash}.${format}?size=${size}` };
 }
 
 function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
@@ -79,6 +101,8 @@ export function registerProfileSets(host: Host) {
     const chooseFile = ui.chooseLocalFile.bind(ui);
     const offerFile = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const supportsNameEdit = ui.supportsRevocablePageInput === true;
+    const readImage = supportsNameEdit && typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
+    const supportsBannerCapture = host.supportsDiscordBannerBytes === true;
     const confirm = ui.showSheet.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     let active = true;
@@ -120,7 +144,7 @@ export function registerProfileSets(host: Host) {
         return raw === undefined ? [] : validateProfileSets(raw);
     }
 
-    function render(owner: string, presets: ProfileSet[], selected?: ProfileSet, renaming = false) {
+    function render(owner: string, presets: ProfileSet[], selected?: ProfileSet, editor?: "rename" | "capture") {
         clear();
         if (account() !== owner) return;
         const next: View = view = { account: owner, presets };
@@ -128,7 +152,14 @@ export function registerProfileSets(host: Host) {
             label, onPress() { if (current(next) && !pending && !applying) onPress(); }, ...(danger && { danger: true })
         });
         const sections: Section[] = [];
-        if (selected && renaming && supportsNameEdit) {
+        if (editor === "capture" && readImage) {
+            sections.push({
+                type: "input", label: "Nom du profil à enregistrer", initial: "", maxLength: maxProfileSetsNameLength,
+                onSubmit(text) { capturePreset(next, text); }
+            }, {
+                type: "buttons", buttons: [button("Annuler", () => render(owner, presets))]
+            });
+        } else if (selected && editor === "rename" && supportsNameEdit) {
             sections.push({
                 type: "input", label: "Nouveau nom du profil", initial: selected.name, maxLength: maxProfileSetsNameLength,
                 onSubmit(text) { renamePreset(next, selected, text); }
@@ -142,7 +173,7 @@ export function registerProfileSets(host: Host) {
                 : []);
             sections.push({ type: "buttons", buttons: [
                 ...images,
-                ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, true))] : []),
+                ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, "rename"))] : []),
                 button("Retirer ce profil", () => removePreset(next, selected), true),
                 button("Retour", () => render(owner, presets))
             ] });
@@ -150,17 +181,87 @@ export function registerProfileSets(host: Host) {
             if (!presets.length) sections.push({ type: "text", text: "Aucun profil d’images sur cet appareil." });
             sections.push({ type: "buttons", buttons: [
                 ...presets.map(preset => button(preset.name, () => render(owner, presets, preset))),
+                ...(readImage ? [button("Enregistrer mes images actuelles", () => render(owner, presets, undefined, "capture"))] : []),
                 button("Importer des profils Classic", () => importPresets(next)),
                 ...(offerFile && presets.length ? [button("Exporter les profils d’images", () => exportPresets(next))] : [])
             ] });
         }
         try {
-            const handle = open({ title: selected?.name ?? title, sections, onClose() {
+            const handle = open({ title: editor === "capture" ? "Enregistrer mes images actuelles" : selected?.name ?? title, sections, onClose() {
                 if (view === next) { view = undefined; pending = undefined; }
             } });
             if (current(next)) next.handle = handle;
             else handle.revoke();
         } catch { if (view === next) { clear(); notice("Impossible d’afficher les profils d’images."); } }
+    }
+
+    function presetsForCapture(owner: string, name: string) {
+        const presets = readPresets(owner);
+        if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
+        const key = profileSetsNameKey(name);
+        if (presets.some(item => profileSetsNameKey(item.name) === key)) return notice("Un profil porte déjà ce nom.");
+        if (presets.length >= maxProfileSetsPresets) return notice("Retire un profil enregistré avant d’en créer un autre.");
+        return presets;
+    }
+
+    function capturePreset(selected: View, text: string) {
+        if (!readImage) return;
+        const read = readImage;
+        run(selected, async isCurrent => {
+            const name = normalizeProfileSetsName(text);
+            if (!name) return notice("Entre un nom de profil valide de 64 caractères maximum.");
+            const owner = selected.account;
+            if (!presetsForCapture(owner, name)) return;
+            const profile = ownProfile(await get(owner, path), owner);
+            if (!isCurrent()) return;
+            if (!profile) return notice("Impossible de vérifier les images de ton profil Discord.");
+            const avatar = captureImage(profile, owner, "avatar");
+            const banner = supportsBannerCapture ? captureImage(profile, owner, "banner") : undefined;
+            const options: { label: string; images: CaptureImage[]; }[] = [];
+            if (avatar && banner) options.push({ label: "Enregistrer l’avatar et la bannière", images: [avatar, banner] });
+            if (avatar) options.push({ label: "Enregistrer l’avatar", images: [avatar] });
+            if (banner) options.push({ label: "Enregistrer la bannière", images: [banner] });
+            if (!options.length) return notice("Aucune image personnalisée compatible sur ton profil.");
+            const answer = await confirm({
+                title: "Enregistrer les images de ton profil ?",
+                text: "Les images choisies seront conservées sur cet appareil dans « " + name + " ».",
+                options: [...options.map(option => option.label), "Annuler"]
+            });
+            const chosen = options[answer]?.images;
+            if (!isCurrent() || !chosen) return;
+
+            async function matchesCurrentProfile() {
+                const currentProfile = ownProfile(await get(owner, path), owner);
+                return currentProfile !== undefined && chosen.every(image => imageHash(currentProfile, image.field) === image.hash);
+            }
+            const stillMatches = await matchesCurrentProfile();
+            if (!isCurrent()) return;
+            if (!stillMatches) return notice("Tes images de profil ont changé. Relance l’enregistrement.");
+
+            const preset: ProfileSet = { name };
+            for (const image of chosen) {
+                if (!isCurrent()) return;
+                const result = await read(image.url, { maxBytes: maxProfileSetsImageBytes });
+                if (!(result.body instanceof Uint8Array)) return;
+                const imageBytes = result.body;
+                try {
+                    if (!isCurrent()) return;
+                    const value = result.status === 200 ? encodeProfileSetsImage(imageBytes, image.format) : undefined;
+                    if (!value) {
+                        return notice("L’image " + imageFields[image.field].toLowerCase() + " est indisponible ou dépasse la limite de 190 Kio.");
+                    }
+                    preset[image.field] = value;
+                } finally { imageBytes.fill(0); }
+            }
+            const matchesAfterDownload = await matchesCurrentProfile();
+            if (!isCurrent()) return;
+            if (!matchesAfterDownload) return notice("Tes images de profil ont changé. Relance l’enregistrement.");
+            const latest = presetsForCapture(owner, name);
+            if (!latest || !isCurrent()) return;
+            save(localPrefix + owner, [...latest, preset]);
+            render(owner, [...latest, preset], preset);
+            notice("Images de profil enregistrées sur cet appareil.");
+        }, "Impossible d’enregistrer les images actuelles de ton profil.");
     }
 
     function importPresets(selected: View) {

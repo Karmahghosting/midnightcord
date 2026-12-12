@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { maxProfileSetsFileBytes, parseProfileSetsImport } from "../profile-sets-import.mts";
+import { maxProfileSetsFileBytes, maxProfileSetsImageBytes, parseProfileSetsImport } from "../profile-sets-import.mts";
 import { registerProfileSets } from "../profile-sets.mts";
 
 const A = "123456789012345678";
@@ -11,6 +11,9 @@ const B = "223456789012345678";
 const prefix = "midnightcord.profile-images.v1:";
 const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
 const image = { name: "Jour", avatar: png, banner: png };
+const pngBytes = () => Uint8Array.from(Buffer.from(png.split(",")[1], "base64"));
+const gif = "data:image/gif;base64,R0lGODlhAQABAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAAIBAABBAQAIfkEAQoAAQAsAAAAAAEAAQCBAAD/AAAAAAAAAAAACAQAAQQEADs=";
+const gifBytes = () => Uint8Array.from(Buffer.from(gif.split(",")[1], "base64"));
 const file = value => new TextEncoder().encode(JSON.stringify(value));
 const exportClassic = file([{ name: "Jour", avatarDataUrl: png, bannerDataUrl: png, bio: "fixture-ignored" }]);
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -18,13 +21,14 @@ const profile = (account, fields = {}, status = 200) =>
     ({ status, ok: status === 200, text: () => JSON.stringify({ id: account, avatar: "a".repeat(32), banner: null, ...fields }) });
 
 function fixture(options = {}) {
-    const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [], exports = [];
+    const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [], exports = [], downloads = [];
     const storage = options.storage ?? new Map();
     let actor = A, define, onSwitch, dispose;
     let read = account => profile(account);
     let update = (account, body) => profile(account, Object.hasOwn(body, "avatar") ? { avatar: "b".repeat(32) } : { banner: "b".repeat(32) });
     let localFile = () => exportClassic.slice();
     let offer = () => "saved";
+    let download = () => ({ status: 200, body: pngBytes() });
     const host = {
         storage: {
             get(key) { return storage.get(key); },
@@ -44,11 +48,17 @@ function fixture(options = {}) {
                 return update(account, body);
             }
         },
+        ...(options.canCapture && { async fetchBytes(url, limits) {
+            const result = await download(url, limits);
+            downloads.push({ url, limits, bytes: result.body });
+            return result;
+        } }),
+        ...(options.canCaptureBanner && { supportsDiscordBannerBytes: true }),
         settings: { define(schema) { define = schema; } },
         ui: {
             currentPlace: () => ({ currentUserId: actor }),
             supportsRevocablePageOnClose: true,
-            ...(options.canRename && { supportsRevocablePageInput: true }),
+            ...((options.canRename || options.canCapture) && { supportsRevocablePageInput: true }),
             ...(options.canExport && { async offerFileDownload(file) {
                 exports.push({ name: file.filename, copy: file.data.slice(), bytes: file.data });
                 return offer();
@@ -81,7 +91,7 @@ function fixture(options = {}) {
         return match;
     }
     return {
-        module, save: storage, pages, choices, gets, patches, writes, files, exports, notices, button, host,
+        module, save: storage, pages, choices, gets, patches, writes, files, exports, downloads, notices, button, host,
         open() { define.profileSetsOpen.onPress(); },
         async press(label) { button(label).onPress(); await tick(); },
         async answer(choice) { choices.at(-1).resolve(choice); await tick(); },
@@ -91,6 +101,7 @@ function fixture(options = {}) {
         onPatch(fn) { update = fn; },
         onFile(fn) { localFile = fn; },
         onOffer(fn) { offer = fn; },
+        onDownload(fn) { download = fn; },
         field() {
             const field = pages.at(-1)?.sections.find(section => section.type === "input");
             assert.ok(field, "expected a native field for renaming the profile");
@@ -99,6 +110,131 @@ function fixture(options = {}) {
 
     };
 }
+
+async function startCapture(f, name = "Profil actuel") {
+    f.open();
+    await f.press("Enregistrer mes images actuelles");
+    const field = f.field();
+    assert.equal(field.label, "Nom du profil à enregistrer");
+    field.onSubmit(name);
+    await tick();
+}
+
+test("saves selected verified profile images locally after confirming the capture, with no profile mutation", async () => {
+    const f = fixture({ canCapture: true, canCaptureBanner: true });
+    const bannerHash = "a_" + "b".repeat(32);
+    f.onGet(account => profile(account, { banner: bannerHash, email: "NE DOIT PAS ÊTRE SAUVEGARDÉ" }));
+    f.onDownload(url => ({ status: 200, body: url.includes("/avatars/") ? pngBytes() : gifBytes() }));
+    await startCapture(f);
+    assert.deepEqual(f.gets, [[A, "/users/@me"]]);
+    assert.deepEqual(f.downloads, []);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.choices[0].options, ["Enregistrer l’avatar et la bannière", "Enregistrer l’avatar", "Enregistrer la bannière", "Annuler"]);
+    await f.answer(0);
+    assert.deepEqual(f.gets, Array.from({ length: 3 }, () => [A, "/users/@me"]));
+    assert.deepEqual(f.downloads.map(({ url, limits }) => [url, limits.maxBytes]), [
+        [`https://cdn.discordapp.com/avatars/${A}/${"a".repeat(32)}.png?size=256`, maxProfileSetsImageBytes],
+        [`https://cdn.discordapp.com/banners/${A}/${bannerHash}.gif?size=512`, maxProfileSetsImageBytes]
+    ]);
+    assert.ok(f.downloads.every(({ bytes }) => bytes.every(byte => byte === 0)));
+    assert.deepEqual(f.save.get(prefix + A), [{ name: "Profil actuel", avatar: png, banner: gif }]);
+    assert.deepEqual(f.patches, []);
+    assert.match(f.notices.at(-1), /enregistrées sur cet appareil/u);
+});
+
+test("keeps capture optional and rejects foreign owners, invalid hashes, duplicate names and cancellation", async () => {
+    const stable = fixture({ canRename: true });
+    stable.open();
+    assert.equal(stable.pages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .some(button => button.label === "Enregistrer mes images actuelles"), false);
+    const duplicate = fixture({ canCapture: true, storage: new Map([[prefix + A, [image]]]) });
+    await startCapture(duplicate, "jour");
+    assert.match(duplicate.notices.at(-1), /déjà ce nom/u);
+    assert.deepEqual(duplicate.gets, []);
+
+    for (const get of [
+        () => profile(B),
+        account => profile(account, { avatar: "https://example.test/other.png", banner: "b".repeat(32) })
+    ]) {
+        const f = fixture({ canCapture: true });
+        f.onGet(get);
+        await startCapture(f);
+        assert.deepEqual(f.choices, []);
+        assert.deepEqual(f.downloads, []);
+        assert.deepEqual(f.writes, []);
+    }
+
+    const supported = fixture({ canCapture: true });
+    supported.onGet(account => profile(account, { banner: "b".repeat(32) }));
+    await startCapture(supported);
+    assert.deepEqual(supported.choices[0].options, ["Enregistrer l’avatar", "Annuler"]);
+    await supported.answer(1);
+    assert.deepEqual(supported.downloads, []);
+    assert.deepEqual(supported.writes, []);
+});
+
+test("refuses a changed profile during confirmation or downloads, and wipes any stale image bytes", async () => {
+    const before = fixture({ canCapture: true });
+    await startCapture(before);
+    before.onGet(account => profile(account, { avatar: "c".repeat(32) }));
+    await before.answer(0);
+    assert.deepEqual(before.downloads, []);
+    assert.deepEqual(before.writes, []);
+
+    const after = fixture({ canCapture: true });
+    await startCapture(after);
+    after.onDownload(() => {
+        after.onGet(account => profile(account, { avatar: "c".repeat(32) }));
+        return { status: 200, body: pngBytes() };
+    });
+    await after.answer(0);
+    assert.equal(after.downloads.length, 1);
+    assert.ok(after.downloads[0].bytes.every(byte => byte === 0));
+    assert.deepEqual(after.writes, []);
+
+    const accountSwitch = fixture({ canCapture: true, canCaptureBanner: true });
+    const deferred = Promise.withResolvers();
+    accountSwitch.onGet(account => profile(account, { banner: "b".repeat(32) }));
+    accountSwitch.onDownload(() => deferred.promise);
+    await startCapture(accountSwitch);
+    await accountSwitch.answer(0);
+    accountSwitch.move(B);
+    deferred.resolve({ status: 200, body: pngBytes() });
+    await tick();
+    assert.deepEqual(accountSwitch.gets, [[A, "/users/@me"], [A, "/users/@me"]]);
+    assert.equal(accountSwitch.downloads.length, 1);
+    assert.ok(accountSwitch.downloads[0].bytes.every(byte => byte === 0));
+    assert.deepEqual(accountSwitch.writes, []);
+});
+
+test("never stores partial, redirected, unvalidated or conflicting captures", async () => {
+    for (const secondResponse of [
+        () => ({ status: 302, body: pngBytes() }),
+        () => ({ status: 200, body: gifBytes() }),
+        () => ({ status: 200, body: new Uint8Array(maxProfileSetsImageBytes + 1) })
+    ]) {
+        const f = fixture({ canCapture: true, canCaptureBanner: true });
+        f.onGet(account => profile(account, { banner: "b".repeat(32) }));
+        f.onDownload(url => url.includes("/avatars/") ? { status: 200, body: pngBytes() } : secondResponse());
+        await startCapture(f);
+        await f.answer(0);
+        assert.equal(f.downloads.length, 2);
+        assert.ok(f.downloads.every(({ bytes }) => bytes.every(byte => byte === 0)));
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.patches, []);
+    }
+
+    const conflicted = fixture({ canCapture: true });
+    await startCapture(conflicted, "Jour");
+    conflicted.onDownload(() => {
+        conflicted.save.set(prefix + A, [image]);
+        return { status: 200, body: pngBytes() };
+    });
+    await conflicted.answer(0);
+    assert.deepEqual(conflicted.writes, []);
+    assert.deepEqual(conflicted.save.get(prefix + A), [image]);
+    assert.match(conflicted.notices.at(-1), /déjà ce nom/u);
+});
 
 test("imports a Classic image preset through native settings without any request, and applies one image explicitly", async () => {
     const f = fixture();

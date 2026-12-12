@@ -380,7 +380,7 @@ if (restoreJson) {
         },
         {
             entry: "profile-sets-entry.mjs", name: "Midnightcord-ProfileSets.js",
-            permissions: "discord-read discord-write", platform: "windows-x86_64",
+            permissions: "discord-read discord-write http", platform: "windows-x86_64",
             description: "Midnightcord · Profils d’images enregistrés"
         },
         {
