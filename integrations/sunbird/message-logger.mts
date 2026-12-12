@@ -5,6 +5,7 @@
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { createMessageLogArchive, type MessageLogArchiveStorage, type MessageLogSnapshot } from "./message-logger-archive.mts";
 import { createMessageLoggerCache } from "./message-logger-cache.mts";
 import {
     filteredMessageLoggerHistoryPage, messageLoggerMaxQueryLength, messageLoggerRedactedText, normalizeMessageLoggerQuery,
@@ -48,12 +49,15 @@ type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageL
     | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits" | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
+type ArchiveSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot";
+type ArchiveAction = "save" | "open" | "erase";
 type HistoryPage = {
     title: string;
     sections: (MessageLogSection | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; })[];
 };
 interface Host {
-    settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>):
+    settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
+        & Partial<Record<ArchiveSetting, SettingButton>>):
         Readonly<Record<SettingKey, boolean>>; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
@@ -62,6 +66,7 @@ interface Host {
     gateway?: Partial<Record<"messageCreate" | "messageUpdate" | "messageDelete" | "messageDeleteBulk", unknown>>;
     hook?(signal: unknown, hooks: { after(payload: MessageEvent, ok: boolean): void; }): void;
     stores?: Parameters<typeof createMessageLoggerCache>[0];
+    storage?: MessageLogArchiveStorage;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
@@ -108,10 +113,15 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const confirm = ui.showSheet.bind(ui);
     const sleep = host.sleep.bind(host);
     const read = createMessageLoggerCache(cache);
+    const storage = host.storage;
+    const archive = typeof storage?.get === "function" && typeof storage.set === "function" && typeof storage.delete === "function"
+        && typeof storage.keys === "function" ? createMessageLogArchive(storage, safeText) : undefined;
     let account: string | null | undefined;
     let active = true;
     let journal: Journal | undefined;
     let consent: object | undefined;
+    let archiveOperation: object | undefined;
+    let savedView: MessageLogSnapshot | undefined;
     let page: { revoke(): void; } | undefined;
     let view = 0;
     const settings = host.settings.define({
@@ -134,11 +144,22 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 stop();
                 ui.toast?.("Journal des messages effacé.");
             }
-        }
+        },
+        ...(archive && {
+            messageLoggerSaveSnapshot: {
+                type: "button" as const, title: "Enregistrer l’historique de ce salon", onPress() { void manageArchive("save"); }
+            },
+            messageLoggerOpenSnapshot: {
+                type: "button" as const, title: "Ouvrir l’historique enregistré de ce salon", onPress() { void manageArchive("open"); }
+            },
+            messageLoggerDeleteSnapshot: {
+                type: "button" as const, title: "Effacer l’historique enregistré de ce salon", onPress() { void manageArchive("erase"); }
+            }
+        })
     });
 
-    function selected(): MessageLogScope | undefined {
-        if (!active || !settings.messageLoggerEnabled) return;
+    function selected(requireEnabled = true): MessageLogScope | undefined {
+        if (!active || (requireEnabled && !settings.messageLoggerEnabled)) return;
         try {
             const place = getPlace();
             const { currentUserId, channelId, guildId } = place;
@@ -156,6 +177,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function stop() {
         consent = undefined;
+        archiveOperation = undefined;
+        savedView = undefined;
         const previous = journal;
         journal = undefined;
         if (previous) {
@@ -177,44 +200,143 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function display(expected: Journal, position = 0, selection = defaultView) {
         if (!current(expected)) return;
+        savedView = undefined;
+        render(() => expected.events, () => current(expected), position, selection);
+    }
+
+    function render(
+        events: () => readonly MessageLogEntry[],
+        stillOpen: () => boolean,
+        position: number,
+        selection: HistoryView,
+        stored = false
+    ) {
+        if (!stillOpen()) return;
         close();
         const generation = view;
         try {
-            const isCurrent = () => view === generation && current(expected);
-            const navigate = (next: number) => {
-                if (isCurrent()) display(expected, next, selection);
+            const isCurrent = () => view === generation && stillOpen();
+            const refresh = (next: number, nextSelection = selection) => {
+                if (isCurrent()) render(events, stillOpen, next, nextSelection, stored);
             };
-            const entries = selection.messageId ? expected.events.filter(entry => entry.messageId === selection.messageId) : expected.events;
+            const navigate = (next: number) => {
+                refresh(next);
+            };
+            const all = events();
+            const entries = selection.messageId ? all.filter(entry => entry.messageId === selection.messageId) : all;
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs
             });
-            const spec: HistoryPage = { ...rendered };
+            const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
             spec.sections.push({
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {
                     if (!isCurrent()) return;
                     const query = normalizeMessageLoggerQuery(value);
                     if (query === undefined) { ui.toast?.("Ce filtre est indisponible."); return; }
-                    display(expected, 0, { ...selection, filter: { ...selection.filter, query } });
+                    refresh(0, { ...selection, filter: { ...selection.filter, query } });
                 }
             });
             if (!selection.messageId) {
                 spec.sections.push({ type: "buttons", buttons: eventFilters.map(({ name, value }) => ({
                     label: name, onPress() {
-                        if (isCurrent()) display(expected, 0, { filter: { ...selection.filter, kind: value } });
+                        refresh(0, { filter: { ...selection.filter, kind: value } });
                     }
                 })) });
             }
             const controls = [{ label: "Actualiser", onPress: () => navigate(0) }];
             if (selection.filter.query) controls.push({ label: "Effacer la recherche", onPress() {
-                if (isCurrent()) display(expected, 0, { ...selection, filter: { kind: selection.filter.kind } });
+                refresh(0, { ...selection, filter: { kind: selection.filter.kind } });
             } });
             spec.sections.push({ type: "buttons", buttons: controls });
             const shown = open(spec);
-            if (view === generation && current(expected)) page = shown;
+            if (view === generation && stillOpen()) page = shown;
             else shown.revoke();
         } catch { }
+    }
+
+    async function purgeExpiredArchive(scope: MessageLogScope) {
+        if (!archive || !sameLogScope(scope, selected(false))) return;
+        try {
+            if (await verifyMessageLogScope(cache, scope) && sameLogScope(scope, selected(false))) {
+                archive.pruneExpired(scope.accountId, Date.now());
+            }
+        } catch { }
+    }
+
+    function openSaved(snapshot: MessageLogSnapshot) {
+        savedView = snapshot;
+        const currentSaved = () => {
+            if (savedView !== snapshot) return false;
+            const same = sameLogScope(snapshot.scope, selected());
+            const now = Date.now();
+            const expired = now >= snapshot.expiresAt;
+            if (same && !expired && now >= snapshot.savedAt) return true;
+            savedView = undefined;
+            close();
+            if (same && expired) void purgeExpiredArchive(snapshot.scope);
+            return false;
+        };
+        render(() => snapshot.entries, currentSaved, 0, defaultView, true);
+        const monitor = async () => {
+            while (currentSaved()) {
+                try { await sleep(Math.min(1_000, Math.max(1, snapshot.expiresAt - Date.now()))); }
+                catch { if (savedView === snapshot) { savedView = undefined; close(); } return; }
+            }
+        };
+        void monitor();
+    }
+
+    async function manageArchive(action: ArchiveAction) {
+        if (!archive || archiveOperation) return;
+        const requireEnabled = action !== "erase";
+        const scope = selected(requireEnabled);
+        if (!scope) return ui.toast?.("Ouvre un salon textuel de serveur pour gérer son historique enregistré.");
+        const live = action === "save" ? journal : undefined;
+        if (action === "save" && (!live || !current(live) || !live.events.length)) {
+            return ui.toast?.("Aucune modification ni suppression à enregistrer pour ce salon.");
+        }
+        const revision = live?.revision;
+        const ticket = archiveOperation = {};
+        const stillSelected = () => archiveOperation === ticket && sameLogScope(scope, selected(requireEnabled));
+        const notify = (text: string) => { if (stillSelected()) ui.toast?.(text); };
+        const verified = async () => stillSelected() && await verifyMessageLogScope(cache, scope) && stillSelected();
+        try {
+            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
+            if (action === "open") {
+                const snapshot = archive.open(scope, Date.now());
+                if (stillSelected() && snapshot) openSaved(snapshot);
+                else notify("Aucun historique enregistré disponible pour ce salon.");
+                return;
+            }
+            if (action === "erase") {
+                const choice = await confirm({ title,
+                    text: "Effacer définitivement l’historique enregistré de ce salon ? La session en cours est conservée.",
+                    options: ["Effacer l’historique enregistré", "Annuler"] });
+                if (choice !== 0 || !await verified()) return;
+                if (savedView && sameLogScope(savedView.scope, scope)) { savedView = undefined; close(); }
+                notify(archive.erase(scope) ? "Historique enregistré effacé." : "Aucun historique enregistré pour ce salon.");
+                return;
+            }
+            if (!live || !current(live) || live.revision !== revision) return;
+            const requested = archive.prepare(scope, live.events, Date.now());
+            if (!requested) return notify("Aucun texte du journal ne peut être enregistré.");
+            const choice = await confirm({ title,
+                text: `Enregistrer ${requested.entries.length} événement${requested.entries.length === 1 ? "" : "s"} récent${requested.entries.length === 1 ? "" : "s"} de ce salon ? `
+                    + "La copie remplace celle de ce salon et reste en clair dans le stockage local de Sunbird, sur cet appareil. "
+                    + "Elle est consultable pendant 24 heures puis effacée au prochain accès vérifié à un historique.",
+                options: ["Enregistrer sur cet appareil", "Annuler"] });
+            if (choice !== 0 || !await verified() || !current(live) || live.revision !== revision) return;
+            const now = Date.now();
+            const snapshot = archive.prepare(scope, requested.entries, now);
+            if (!snapshot) return;
+            const result = archive.save(snapshot, now);
+            if (result === "saved" && savedView && sameLogScope(savedView.scope, scope)) { savedView = undefined; close(); }
+            notify(result === "saved" ? "Historique enregistré sur cet appareil."
+                : result === "limit" ? "Limite de stockage atteinte. Efface un historique enregistré avant de réessayer." : "Impossible d’enregistrer cet historique.");
+        } catch { notify("Impossible d’accéder à l’historique enregistré."); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
     function openJournal() {

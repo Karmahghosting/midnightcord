@@ -15,7 +15,7 @@ const id = "523456789012345678";
 const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
 
-function fixture(preferences) {
+function fixture(preferences, archiveRecords) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: channel, guildId: guild };
@@ -24,6 +24,12 @@ function fixture(preferences) {
     const module = registerMessageLogger({
         gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
         hook(signal, handler) { hooks.set(signal, handler.after); },
+        storage: archiveRecords && {
+            get: key => archiveRecords.get(key),
+            set: (key, value) => archiveRecords.set(key, JSON.parse(JSON.stringify(value))),
+            delete: key => archiveRecords.delete(key),
+            keys: () => [...archiveRecords.keys()]
+        },
         settings: { define(definitions) {
             schema = definitions;
             assert.equal(schema.messageLoggerEnabled.default, preferences?.enabled === true);
@@ -71,6 +77,11 @@ function fixture(preferences) {
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
+        archiveInSettings(action) {
+            const setting = schema[`messageLogger${action}Snapshot`];
+            setting?.onPress();
+            return !!setting;
+        },
         setCacheAvailable(value) { cacheAvailable = value; },
         onRetry(handler) { retry = handler; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
@@ -120,6 +131,101 @@ test("starts only after permission and local confirmation in the selected guild 
     f.emit("create");
     await f.tick();
     assert.deepEqual(f.reads.map(read => [read.user, read.selectedGuild, read.selectedChannel, read.messageId]), [[account, guild, channel, id]]);
+});
+
+test("saves a separately approved snapshot and reopens without turning on collection", async t => {
+    const disk = new Map();
+    const withoutStorage = fixture();
+    assert.equal(withoutStorage.archiveInSettings("Save"), false);
+    withoutStorage.unload();
+    const f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant la retouche");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Jeton ghp_" + "Ab3C4d5E".repeat(5), edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    assert.equal(disk.size, 0);
+
+    assert.equal(f.archiveInSettings("Save"), true);
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /en clair.*24 heures/);
+    assert.equal(disk.size, 0);
+    f.prompt.decide(1);
+    await f.tick();
+    assert.equal(disk.size, 0);
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(disk.size, 1);
+    const archived = JSON.stringify([...disk.values()][0]);
+    assert.match(archived, /Avant la retouche/);
+    assert.match(archived, /texte sensible masqué/);
+    assert.doesNotMatch(archived, /ghp_/);
+
+    const reopened = fixture({ enabled: true }, disk);
+    t.after(reopened.unload);
+    reopened.archiveInSettings("Open");
+    await reopened.tick();
+    const nativePage = reopened.pages.at(-1);
+    assert.equal(nativePage.title, "Historique enregistré de ce salon");
+    assert.match(JSON.stringify(nativePage.sections), /Avant la retouche/);
+    reopened.makeRecord("Nouveau texte non journalisé");
+    reopened.emit("create");
+    await reopened.tick();
+    assert.deepEqual(reopened.reads, []);
+    assert.equal(reopened.pages.length, 1);
+
+    reopened.switchTo("923456789012345678");
+    assert.equal(nativePage.revoked, true);
+    reopened.archiveInSettings("Open");
+    await reopened.tick();
+    assert.equal(reopened.pages.length, 1);
+});
+
+test("revalidates visibility when saving or deleting a local history snapshot", async t => {
+    const disk = new Map();
+    const f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Texte visible");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    const save = async approvedWhileVisible => {
+        f.archiveInSettings("Save");
+        await f.tick();
+        f.setCacheAvailable(approvedWhileVisible);
+        f.prompt.decide(0);
+        await f.tick();
+    };
+    await save(false);
+    assert.equal(disk.size, 0);
+    f.setCacheAvailable(true);
+    await save(true);
+    assert.equal(disk.size, 1);
+
+    f.archiveInSettings("Delete");
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /La session en cours est conservée/);
+    f.setCacheAvailable(false);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(disk.size, 1);
+    f.setCacheAvailable(true);
+    f.archiveInSettings("Delete");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(disk.size, 0);
+    f.openInSettings();
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Texte visible/);
 });
 
 test("shows witnessed edits and bulk deletes and masks recognized secret text", async t => {
