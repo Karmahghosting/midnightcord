@@ -4,6 +4,7 @@
  */
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 
 const maxCssBytes = 256 * 1024;
@@ -12,6 +13,9 @@ interface Host {
     themes?: SunbirdQuickCssHost & {
         openThemesDir?(): void;
     };
+    settings?: { define(schema: {
+        quickCssImport: { type: "button"; title: string; onPress(): void; };
+    }): unknown; };
     commands?: {
         register(command: {
             name: string;
@@ -21,6 +25,8 @@ interface Host {
         }): void;
     };
     ui: {
+        currentPlace?(): { currentUserId: string | null; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         showSheet(options: { title: string; text: string; options: string[]; }): Promise<number>;
         copy(text: string): void;
         toast?(text: string): void;
@@ -30,9 +36,13 @@ interface Host {
 }
 
 export function registerQuickCss(host: Host) {
-    const themes = host.themes;
+    const { themes, ui } = host;
     if (!themes || typeof themes.supported !== "function" || typeof themes.quickCss !== "function") return;
+    const themeApi = themes;
     const setQuickCss = typeof themes.setQuickCss === "function" ? themes.setQuickCss.bind(themes) : undefined;
+    const chooseFile = setQuickCss && typeof ui.chooseLocalFile === "function" && typeof ui.currentPlace === "function"
+        && typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function"
+        && typeof ui.toast === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
 
     let pending = false;
     let active = true;
@@ -40,65 +50,78 @@ export function registerQuickCss(host: Host) {
     host.onAccountSwitch?.(() => { generation++; });
     host.onUnload?.(() => { active = false; generation++; });
 
+    async function importCss(
+        load: () => Uint8Array | null | undefined | Promise<Uint8Array | null>,
+        report: (message: string) => void,
+        account?: string
+    ) {
+        if (!setQuickCss || !active || pending) return;
+        const expected = generation;
+        const current = () => active && expected === generation
+            && (account === undefined || resolveSunbirdCommandAccount(ui, { currentUserId: account }) === account);
+        pending = true;
+        try {
+            if (!themeApi.supported()) return report("Le rendu de cette version de Sunbird ne prend pas en charge les thèmes.");
+            const previous = themeApi.quickCss();
+            const file = await load();
+            let css: string;
+            try {
+                if (!current() || file === null) return;
+                if (!(file instanceof Uint8Array) || file.length > maxCssBytes) {
+                    return report("Sélectionne un fichier CSS UTF-8 de 256 Kio maximum.");
+                }
+                try { css = decodeSunbirdCloudText(file).replace(/^\uFEFF/, ""); }
+                catch { return report("Le fichier CSS doit être encodé en UTF-8."); }
+            } finally {
+                if (account !== undefined && file instanceof Uint8Array) file.fill(0);
+            }
+            if (css.includes("\0")) return report("Le fichier CSS contient des caractères invalides.");
+
+            const next = css.trim() ? css : "";
+            const choice = await ui.showSheet({
+                title,
+                text: next
+                    ? "Cette feuille remplacera le QuickCSS enregistré. Tu peux en garder une copie depuis Backpack."
+                    : "Ce fichier vide effacera la feuille QuickCSS enregistrée. Le thème de base restera sélectionné.",
+                options: [next ? "Appliquer" : "Effacer le QuickCSS", "Annuler"]
+            });
+            if (choice !== 0 || !current() || !themeApi.supported()) return;
+            if (!setQuickCss(next, previous)) return report("Le QuickCSS a changé pendant l’import. Relance l’opération.");
+            report(next ? "QuickCSS appliqué." : "QuickCSS effacé.");
+        } catch {
+            if (current()) report("Impossible d’appliquer la feuille QuickCSS.");
+        } finally {
+            pending = false;
+        }
+    }
+
     if (setQuickCss) host.commands?.register({
         name: "midnightcord-quickcss",
         description: "Appliquer une feuille QuickCSS locale dans Sunbird",
         options: [{ name: "fichier", type: "attachment", required: true, description: "Feuille de style CSS locale" }],
         async execute(_args, context) {
-            if (!active || pending) return;
-            if (!themes.supported()) {
-                context.reply("Le rendu de cette version de Sunbird ne prend pas en charge les thèmes.");
-                return;
-            }
-            const file = context.options?.fichier;
-            if (!file || typeof file !== "object" || !("filename" in file) || typeof file.filename !== "string"
-                || !/\.css$/i.test(file.filename) || !("data" in file) || !(file.data instanceof Uint8Array)
-                || file.data.length > maxCssBytes) {
-                context.reply("Sélectionne un fichier CSS UTF-8 de 256 Kio maximum.");
-                return;
-            }
-            let css;
-            try {
-                css = decodeSunbirdCloudText(file.data).replace(/^\uFEFF/, "");
-            } catch {
-                context.reply("Le fichier CSS doit être encodé en UTF-8.");
-                return;
-            }
-            if (css.includes("\0")) {
-                context.reply("Le fichier CSS contient des caractères invalides.");
-                return;
-            }
-
-            const expected = generation;
-            pending = true;
-            try {
-                const previous = themes.quickCss();
-                const next = css.trim() ? css : "";
-                const choice = await host.ui.showSheet({
-                    title,
-                    text: next
-                        ? "Cette feuille remplacera le QuickCSS enregistré. Tu peux en garder une copie depuis Backpack."
-                        : "Ce fichier vide effacera la feuille QuickCSS enregistrée. Le thème de base restera sélectionné.",
-                    options: [next ? "Appliquer" : "Effacer le QuickCSS", "Annuler"]
-                });
-                if (choice !== 0 || expected !== generation) return;
-                if (!setQuickCss(next, previous)) {
-                    context.reply("Le QuickCSS a changé depuis l’aperçu. Relance la commande.");
-                    return;
-                }
-                context.reply(next ? "QuickCSS appliqué." : "QuickCSS effacé.");
-            } catch {
-                if (expected === generation) context.reply("Impossible d’appliquer la feuille QuickCSS.");
-            } finally {
-                pending = false;
-            }
+            await importCss(() => {
+                const file = context.options?.fichier;
+                if (file && typeof file === "object" && "filename" in file && typeof file.filename === "string"
+                    && /\.css$/i.test(file.filename) && "data" in file && file.data instanceof Uint8Array) return file.data;
+            }, message => context.reply(message));
         }
+    });
+
+    const importLocal = chooseFile && function () {
+        const account = resolveSunbirdCommandAccount(ui, {});
+        const report = (message: string) => ui.toast?.(message);
+        if (!account) return report("Compte Discord actif indisponible.");
+        void importCss(() => chooseFile({ maxBytes: maxCssBytes }), report, account);
+    };
+    if (importLocal) host.settings?.define({
+        quickCssImport: { type: "button", title: "Importer une feuille QuickCSS", onPress: importLocal }
     });
 
     return {
         title,
-        description: setQuickCss
-            ? "Charge une feuille CSS depuis le sélecteur de fichiers avec /midnightcord-quickcss."
+        description: importLocal ? "Charge une feuille CSS depuis les paramètres Midnightcord ou Backpack."
+            : setQuickCss ? "Charge une feuille CSS locale avec /midnightcord-quickcss."
             : "Copie la feuille QuickCSS enregistrée dans Sunbird.",
         buttons: [{
             label: "Copier le QuickCSS actif",
@@ -108,7 +131,8 @@ export function registerQuickCss(host: Host) {
                 if (css) host.ui.copy(css);
                 host.ui.toast?.(css ? "QuickCSS copié." : "Aucune feuille QuickCSS active.");
             }
-        }, ...(typeof themes.openThemesDir === "function" ? [{
+        }, ...(importLocal ? [{ label: "Importer une feuille QuickCSS", onPress: importLocal }] : []),
+        ...(typeof themes.openThemesDir === "function" ? [{
             label: "Afficher le dossier des thèmes",
             onPress() { if (active) themes.openThemesDir?.(); }
         }] : [])]

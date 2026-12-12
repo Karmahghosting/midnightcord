@@ -24,12 +24,13 @@ const valid = {
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace } = {}) {
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace, nativeInput = false } = {}) {
     let clock = initialTime;
     let place = initialPlace;
     let registered;
     let command;
     let schema;
+    let settingsManager;
     let switchAccount;
     let unload;
     let actionRemovals = 0;
@@ -46,6 +47,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
         settings: {
             define(definition) {
                 schema = definition.messageRemindersEnabled;
+                settingsManager = definition.messageRemindersManage;
                 assert.equal(schema.type, "switch");
                 values.messageRemindersEnabled = persisted ?? schema.default;
                 return values;
@@ -73,6 +75,11 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
                 pages.push(state);
                 return { close() { state.closed = true; } };
             },
+            ...(nativeInput && { supportsRevocablePageInput: true, openRevocablePage(content) {
+                const state = { ...content, revoked: false };
+                pages.push(state);
+                return { revoke() { state.revoked = true; } };
+            } }),
             notify(options) {
                 const notification = { ...options, dismissed: false };
                 notices.push(notification);
@@ -112,6 +119,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
     }
     return {
         module, schema, action: registered, command, storage, reads, writes, pages, toasts, notices, links, sleeps, menu, button, press, manager, wake,
+        async openSettingsManager() { settingsManager.onPress(); await setImmediate(); return pages.at(-1); },
         switchAccount, unload, removals: () => actionRemovals,
         setPlace(value) { place = value; },
         async date(value, context = valid) {
@@ -292,6 +300,44 @@ test("native custom dates with no context account require the same live account 
     assert.deepEqual(await f.date(date, context), ["Rappel programmé."]);
     assert.equal(f.state()[0].dueAt, new Date(2026, 11, 12, 8, 15).getTime());
     assert.deepEqual(f.state(accountB), []);
+});
+
+test("the native settings manager and date input work without a command or previously observed account", async () => {
+    const place = { currentUserId: accountA, channelId };
+    const f = fixture({ enabled: true, withCommands: false, initialPlace: place,
+        initialTime: new Date(2026, 11, 11, 14).getTime(), nativeInput: true });
+    const date = "2026-12-12 08:15";
+    const context = { ...valid, channelId };
+    const manager = await f.openSettingsManager();
+    assert.equal(manager.sections[0].text, "Aucun rappel programmé.");
+    const menu = await f.menu(context);
+    await f.press(menu, "Choisir une date…");
+    const picker = f.pages.at(-1);
+    const input = picker.sections.find(section => section.type === "input");
+    assert.equal(input.initial, "2026-12-11 15:00");
+    input.onSubmit("2026-12-11 13:59");
+    assert.match(f.toasts.at(-1), /date et une heure locales valides/);
+    f.setPlace({ ...place, channelId: valid.channelId });
+    input.onSubmit(date);
+    await setImmediate();
+    assert.equal(f.writes.length, 0);
+    f.setPlace(place);
+    input.onSubmit(date);
+    input.onSubmit(date);
+    await setImmediate();
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.state().map(record => [record.channelId, record.messageId, record.dueAt]),
+        [[channelId, messageId, new Date(2026, 11, 12, 8, 15).getTime()]]);
+    assert.ok(picker.revoked);
+    assert.equal(f.toasts.at(-1), "Rappel programmé.");
+
+    await f.press(await f.menu(context), "Choisir une date…");
+    const stale = f.pages.at(-1);
+    f.switchAccount(accountB);
+    await setImmediate();
+    assert.equal(stale.revoked, true);
+    stale.sections.find(section => section.type === "input").onSubmit(date);
+    assert.equal(f.writes.length, 1);
 });
 
 test("expires custom date selections and invalidates them on account switch or disabled commands", async () => {

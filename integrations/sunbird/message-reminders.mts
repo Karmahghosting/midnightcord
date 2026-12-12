@@ -28,7 +28,8 @@ interface MessageContext extends AccountContext {
 }
 
 interface Button { label: string; onPress(): void; }
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 interface Page { title: string; sections: Section[]; }
 interface PageHandle { close(): void; }
 interface CustomDateContext extends AccountContext {
@@ -47,7 +48,7 @@ interface Host {
     settings: {
         define(schema: { messageRemindersEnabled: {
             type: "switch"; title: string; description: string; default: boolean; onChange(value: boolean): void;
-        }; }): { messageRemindersEnabled: boolean; };
+        }; messageRemindersManage: { type: "button"; title: string; onPress(): void; }; }): { messageRemindersEnabled: boolean; };
     };
     storage: {
         get(key: string): unknown;
@@ -66,6 +67,8 @@ interface Host {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): () => void;
         openPage(page: Page): PageHandle;
+        openRevocablePage?(page: Page): { revoke(): void; };
+        supportsRevocablePageInput?: true;
         notify(options: { title: string; body?: string; onPress?(): void; }): () => void;
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         openUrl?(url: string): void;
@@ -108,7 +111,10 @@ function reminderDate(value: unknown, now: number) {
 }
 
 export function registerMessageReminders(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+    const { ui } = host;
     const commands = typeof host.commands?.register === "function" ? host.commands : undefined;
+    const openDatePicker = ui.supportsRevocablePageInput === true && typeof ui.openRevocablePage === "function"
+        && typeof ui.currentPlace === "function" ? ui.openRevocablePage.bind(ui) : undefined;
     let unloaded = false;
     let account: string | null = null;
     let accountKnown = false;
@@ -128,7 +134,11 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             description: "Conserve les liens et dates de rappel dans le stockage local de Sunbird.",
             default: defaults.enabled === true,
             onChange: restart
-        }
+        },
+        messageRemindersManage: { type: "button", title: "Mes rappels de messages", onPress() {
+            observeAccount({ currentUserId: resolveSunbirdCommandAccount(ui, {}) });
+            void openManager();
+        } }
     });
     const service = new ReminderService({
         async get(key) { return host.storage.get(key); },
@@ -162,10 +172,19 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         try { previous?.close(); } catch { }
     }
 
-    function renderPage(sections: (expectedView: number) => Section[]) {
+    function renderPage(sections: (expectedView: number) => Section[], openInput?: typeof openDatePicker) {
         closePage();
-        try { page = host.ui.openPage({ title, sections: sections(view) }); }
-        catch { toast("Impossible d’afficher les rappels."); }
+        const expectedView = view;
+        try {
+            const spec = { title, sections: sections(expectedView) };
+            let shown: PageHandle;
+            if (openInput) {
+                const native = openInput(spec);
+                shown = { close() { native.revoke(); } };
+            } else shown = ui.openPage(spec);
+            if (view === expectedView) page = shown;
+            else shown.close();
+        } catch { toast("Impossible d’afficher les rappels."); }
     }
 
     function notify(reminders: readonly Reminder[], owner: string) {
@@ -319,14 +338,17 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             if (!unloaded) toast("Active les rappels dans les réglages Midnightcord.");
             return;
         }
-        if (!account) {
+        const owner = account;
+        const foreground = () => owner !== null && (typeof ui.currentPlace !== "function"
+            || resolveSunbirdCommandAccount(ui, { currentUserId: owner }) === owner);
+        if (!foreground()) {
             toast("Ouvre une conversation pour afficher les rappels du compte actif.");
             return;
         }
         if (service.loadError) restart();
         const expected = generation;
         await activation;
-        showManager(expected, 0);
+        if (foreground()) showManager(expected, 0);
     }
 
     async function openSchedule(context: MessageContext) {
@@ -342,7 +364,11 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         }
 
         customDate = undefined;
-        const { channelId } = context;
+        const commandChannel = context.channelId;
+        const owner = account;
+        const nativeScope = () => owner !== null
+            && resolveSunbirdCommandAccount(ui, { currentUserId: owner, channelId: source.channelId }) === owner;
+        const nativeDate = openDatePicker && nativeScope() ? openDatePicker : undefined;
         renderPage(expectedView => [
             { type: "text", text: "Quand veux-tu revenir à ce message ?" },
             { type: "buttons", buttons: [
@@ -358,11 +384,36 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                         toast("Rappel programmé.");
                     });
                 } },
-                ...(commands && isSnowflake(channelId) ? [{
+                ...(nativeDate || (commands && isSnowflake(commandChannel)) ? [{
                     label: "Choisir une date…",
                     onPress() {
                         if (!current(expected) || view !== expectedView) return;
-                        customDate = { source, channelId, expiresAt: now() + customDateWindow, saving: false };
+                        if (nativeDate) {
+                            if (!nativeScope()) return;
+                            const selected = customDate = {
+                                source, channelId: source.channelId, expiresAt: now() + customDateWindow, saving: false
+                            };
+                            renderPage(customView => {
+                                const inSelection = () => current(expected) && view === customView && nativeScope();
+                                return [{
+                                    type: "input", label: "Date locale (AAAA-MM-JJ HH:MM)", maxLength: 16,
+                                    initial: localDateTime(now() + hour).replace("T", " "),
+                                    onSubmit(value) {
+                                        void saveCustomDate(value, selected, inSelection, text => {
+                                            if (customDate === undefined && view === customView) closePage();
+                                            toast(text);
+                                        });
+                                    }
+                                }, { type: "buttons", buttons: [{ label: "Annuler", onPress() {
+                                    if (view !== customView) return;
+                                    if (customDate === selected) customDate = undefined;
+                                    closePage();
+                                } }] }];
+                            }, nativeDate);
+                            return;
+                        }
+                        if (!isSnowflake(commandChannel)) return;
+                        customDate = { source, channelId: commandChannel, expiresAt: now() + customDateWindow, saving: false };
                         renderPage(customView => [
                             { type: "text", text: "Dans ce salon, utilise /" + customDateCommand
                                 + " avec une date au format AAAA-MM-JJ HH:MM. La sélection reste valable cinq minutes." },
@@ -376,6 +427,32 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         ]);
     }
 
+    async function saveCustomDate(
+        value: unknown, selected: CustomDateSelection, stillCurrent: () => boolean, report: (text: string) => void
+    ) {
+        if (selected !== customDate || selected.saving || !stillCurrent()) return;
+        const currentTime = now();
+        if (selected.expiresAt <= currentTime) {
+            customDate = undefined;
+            return report("Choisis une date depuis le menu du message à rappeler.");
+        }
+        const dueAt = reminderDate(value, currentTime);
+        if (dueAt === undefined) {
+            return report("Entre une date et une heure locales valides dans les 366 prochains jours (AAAA-MM-JJ HH:MM).");
+        }
+        selected.saving = true;
+        try {
+            await service.add(selected.source, dueAt);
+            if (!stillCurrent()) return;
+            scheduleCheck();
+            if (customDate !== selected) return;
+            customDate = undefined;
+            report("Rappel programmé.");
+        } catch {
+            if (stillCurrent() && customDate === selected) report("Impossible d’enregistrer le rappel.");
+        } finally { selected.saving = false; }
+    }
+
     commands?.register({
         name: customDateCommand,
         description: "Programmer le rappel du message sélectionné",
@@ -386,8 +463,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             const stillCurrent = () => current(expected) && resolveSunbirdCommandAccount(host.ui, context) === owner;
             if (!stillCurrent()) return;
             const selected = customDate;
-            const currentTime = now();
-            if (!selected || selected.expiresAt <= currentTime) {
+            if (!selected || selected.expiresAt <= now()) {
                 customDate = undefined;
                 context.reply("Choisis une date depuis le menu du message à rappeler.");
                 return;
@@ -396,23 +472,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                 context.reply("Utilise cette commande dans le salon où tu as choisi le rappel.");
                 return;
             }
-            if (selected.saving) return;
-            const dueAt = reminderDate(context.options?.date, currentTime);
-            if (dueAt === undefined) {
-                context.reply("Entre une date et une heure locales valides dans les 366 prochains jours (AAAA-MM-JJ HH:MM).");
-                return;
-            }
-            selected.saving = true;
-            try {
-                await service.add(selected.source, dueAt);
-                if (!stillCurrent()) return;
-                scheduleCheck();
-                if (customDate !== selected) return;
-                customDate = undefined;
-                context.reply("Rappel programmé.");
-            } catch {
-                if (stillCurrent() && customDate === selected) context.reply("Impossible d’enregistrer le rappel.");
-            } finally { selected.saving = false; }
+            await saveCustomDate(context.options?.date, selected, stillCurrent, text => context.reply(text));
         }
     });
 

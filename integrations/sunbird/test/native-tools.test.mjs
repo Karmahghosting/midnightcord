@@ -107,16 +107,19 @@ test("a local QuickCSS file waits for approval and cannot apply after an account
         reply(value) { replies.push(value); }
     };
     const stale = command.execute("", context);
+    await Promise.resolve();
     assert.equal(css, ".before {}");
     switchAccount();
     choose(0);
     await stale;
     assert.equal(css, ".before {}");
     const approved = command.execute("", context);
+    await Promise.resolve();
     choose(0);
     await approved;
     assert.equal(css, ".after {}");
     const racing = command.execute("", context);
+    await Promise.resolve();
     css = ".user-edit {}";
     choose(0);
     await racing;
@@ -124,10 +127,102 @@ test("a local QuickCSS file waits for approval and cannot apply after an account
     assert.match(replies.at(-1), /QuickCSS a changé/);
     context.options.fichier.data = new Uint8Array();
     const clear = command.execute("", context);
+    await Promise.resolve();
     choose(0);
     await clear;
     assert.equal(css, "");
     assert.match(replies.at(-1), /QuickCSS effacé/);
+});
+
+test("the native QuickCSS picker stays local, wipes its bytes, and protects a competing stylesheet", async () => {
+    const owner = "123456789012345678";
+    let css = ".before {}";
+    let account = owner;
+    let button, chooser, confirmation;
+    let opened = 0;
+    const notices = [], applied = [];
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const utf8 = text => new TextEncoder().encode(text);
+    const tools = registerQuickCss({
+        themes: {
+            supported: () => true,
+            quickCss: () => css,
+            setQuickCss(value, expected) {
+                applied.push([value, expected]);
+                if (css !== expected) return false;
+                css = value;
+                return true;
+            }
+        },
+        settings: { define(schema) { button = schema.quickCssImport; } },
+        ui: {
+            currentPlace: () => ({ currentUserId: account }),
+            chooseLocalFile(options) {
+                opened++;
+                assert.deepEqual(options, { maxBytes: 256 * 1024 });
+                const pending = Promise.withResolvers();
+                chooser = pending.resolve;
+                return pending.promise;
+            },
+            showSheet(options) {
+                const pending = Promise.withResolvers();
+                confirmation = { options, resolve: pending.resolve };
+                return pending.promise;
+            },
+            copy() {},
+            toast: value => notices.push(value)
+        },
+        onAccountSwitch() {},
+        onUnload() {}
+    });
+    assert.equal(button.title, "Importer une feuille QuickCSS");
+    button.onPress();
+    tools.buttons.find(action => action.label === button.title).onPress();
+    assert.equal(opened, 1);
+    css = ".concurrent {}";
+    const original = utf8("\uFEFF.after {}");
+    chooser(original);
+    await tick();
+    assert.ok(original.every(byte => byte === 0));
+    assert.deepEqual(confirmation.options.options, ["Appliquer", "Annuler"]);
+    assert.equal(css, ".concurrent {}");
+    confirmation.resolve(0);
+    await tick();
+    assert.deepEqual(applied, [[".after {}", ".before {}"]]);
+    assert.match(notices.at(-1), /QuickCSS a changé/);
+
+    confirmation = undefined;
+    button.onPress();
+    account = "223456789012345678";
+    const stale = utf8(".hidden {}");
+    chooser(stale);
+    await tick();
+    assert.ok(stale.every(byte => byte === 0));
+    assert.equal(confirmation, undefined);
+    assert.equal(applied.length, 1);
+    account = owner;
+
+    button.onPress();
+    chooser(null);
+    await tick();
+    assert.equal(confirmation, undefined);
+
+    button.onPress();
+    const invalid = Uint8Array.of(0xff);
+    chooser(invalid);
+    await tick();
+    assert.ok(invalid.every(byte => byte === 0));
+    assert.equal(confirmation, undefined);
+    assert.match(notices.at(-1), /UTF-8/);
+
+    button.onPress();
+    chooser(utf8(""));
+    await tick();
+    assert.deepEqual(confirmation.options.options, ["Effacer le QuickCSS", "Annuler"]);
+    confirmation.resolve(0);
+    await tick();
+    assert.equal(css, "");
+    assert.match(notices.at(-1), /QuickCSS effacé/);
 });
 
 test("the public theme API without a persisted setter offers only the copy action", () => {
