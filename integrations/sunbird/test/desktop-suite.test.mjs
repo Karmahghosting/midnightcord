@@ -14,7 +14,8 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
-    onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false, guildUpdates = false, initialSettings = {}
+    onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
+    guildUpdates = false, relationshipUpdates = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -87,12 +88,13 @@ async function startFixture(entry, {
         gateway: {
             messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
-            ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" })
+            ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
+            ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" })
         },
         on(signal, listener) {
             if (signal === "voiceStateUpdate") events.set(signal, listener);
         },
-        ...(guildUpdates && { hook(signal, handlers) { if (signal === "guildMemberUpdate") events.set(signal, handlers.after); } }),
+        ...((guildUpdates || relationshipUpdates) && { hook(signal, handlers) { events.set(signal, handlers.after); } }),
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
@@ -163,7 +165,8 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     const f = await startFixture("desktop-suite-entry.mjs", {
         cacheUi: true,
         nativePageInput: true,
-        storage: { get() {}, set() {}, delete() {} },
+        relationshipUpdates: true,
+        storage: new Map(),
         readStore(query, owner) {
             assert.match(query, /FROM guilds/);
             assert.equal(owner, account);
@@ -190,6 +193,13 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message"));
     assert.equal(f.descriptor.channelTabsEnabled.type, "switch");
     assert.equal(f.descriptor.channelTabsOpen.type, "button");
+    assert.equal(f.descriptor.pinDmsEnabled.default, false);
+    assert.equal(f.descriptor.pinDmsOpen.type, "button");
+    assert.equal(f.descriptor.recentDmSwitcherEnabled.default, false);
+    assert.equal(f.descriptor.recentDmSwitcherOpen.type, "button");
+    assert.equal(f.descriptor.relationshipNotifierEnabled.default, false);
+    assert.equal(f.descriptor.relationshipNotifierFriends.default, true);
+    assert.equal(f.descriptor.messageLoggerArchiveRetention.default, "86400000");
     assert.ok(f.menuActions.some(action => action.label === "Ouvrir dans un nouvel onglet"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
     assert.equal(f.descriptor.serverSearchEnabled.type, "switch");
@@ -446,11 +456,17 @@ test("Classic encryption preferences round-trip with numeric presets and no pass
 });
 
 test("the desktop bundle restores the Classic DM plugin preferences without exporting exclusions", async () => {
-    const f = await startFixture("desktop-suite-entry.mjs", { cacheUi: true, initialSettings: { ghostedShowIndicator: false } });
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, storage: new Map(), relationshipUpdates: true, initialSettings: { ghostedShowIndicator: false }
+    });
     const ghosted = { enabled: true, showIndicator: false, ignoreGroupDms: true, ignoreBots: false, maxInactiveTimeMs: 86_400_000 };
-    const data = new TextEncoder().encode(JSON.stringify({
-        plugins: { Ghosted: { ...ghosted, exemptedChannels: "723456789012345678", showDmIcons: true }, Streaks: { enabled: true } }
-    }));
+    const pins = { enabled: true, pinOrder: 1 };
+    const recent = { enabled: true, amountOfUsers: 40 };
+    const relationships = { enabled: false, notices: true, friends: false, friendRequestCancels: false };
+    const data = new TextEncoder().encode(JSON.stringify({ plugins: {
+        Ghosted: { ...ghosted, exemptedChannels: "723456789012345678", showDmIcons: true }, Streaks: { enabled: true },
+        PinDMs: pins, RecentDMSwitcher: recent, RelationshipNotifier: relationships
+    } }));
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account, channelId: "223456789012345678",
         options: { fichier: { filename: "midnightcord.json", data } },
@@ -459,12 +475,18 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     assert.equal(f.values.ghostedMaxInactiveTimeMs, "86400000");
     assert.equal(f.values.ghostedExemptedChannels, "");
     assert.equal(f.values.streaksEnabled, true);
+    assert.equal(f.values.pinDmsPinOrder, "1");
+    assert.equal(f.values.recentDmSwitcherHistoryLimit, "40");
+    assert.equal(f.values.relationshipNotifierFriends, false);
     assert.deepEqual(f.queryCalls, []);
 
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.Ghosted, ghosted);
     assert.deepEqual(f.copies.at(-1).plugins.Streaks, { enabled: true });
+    assert.deepEqual(f.copies.at(-1).plugins.PinDMs, pins);
+    assert.deepEqual(f.copies.at(-1).plugins.RecentDMSwitcher, recent);
+    assert.deepEqual(f.copies.at(-1).plugins.RelationshipNotifier, relationships);
 });
 
 test("the native settings open the owned BetterSessions view after restoring its portable options", async () => {

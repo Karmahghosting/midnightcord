@@ -227,3 +227,42 @@ test("retains and exports only valid optional media flags while opening legacy a
     assert.deepEqual(openArchive().open(scope, now), snapshot);
     assert.deepEqual(JSON.parse(new TextDecoder().decode(archive.exportSnapshot(snapshot, now))).entries, expected);
 });
+
+test("stores bounded retention per approved archive and preserves exact expiry on export and row removal", () => {
+    const { archive, records } = fixture();
+    const hour = 60 * 60_000;
+    const standard = archive.prepare({ ...scope, channelId: "623456789012345678" }, [event], now);
+    const medium = archive.prepare({ ...scope, channelId: "723456789012345678" }, [event], now, 6 * hour);
+    const short = archive.prepare(scope, [event, { ...event, messageId: "823456789012345678" }], now, hour);
+    for (const [snapshot, duration] of [[standard, 24 * hour], [medium, 6 * hour], [short, hour]]) {
+        assert.equal(snapshot.expiresAt, now + duration);
+        assert.equal(archive.save(snapshot, now), "saved");
+        assert.deepEqual(archive.open(snapshot.scope, now + duration - 1), snapshot);
+        const exported = archive.exportSnapshot(snapshot, now);
+        assert.equal(JSON.parse(Buffer.from(exported).toString("utf8")).expiresAt, snapshot.expiresAt);
+    }
+    const result = archive.eraseMessage(short, event.messageId, now + 500);
+    assert.deepEqual(result, { status: "erased", snapshot: { ...short, entries: [short.entries[1]] } });
+    assert.equal(archive.open(scope, now + hour), undefined);
+    assert.equal(records.size, 2);
+    assert.deepEqual(archive.open(medium.scope, now + hour), medium);
+    assert.deepEqual(archive.open(standard.scope, now + 6 * hour), standard);
+    assert.equal(records.size, 1);
+});
+
+test("rejects unsupported, malformed and expired lifetimes in stored and prepared histories", () => {
+    const { archive, records } = fixture();
+    const hour = 60 * 60_000;
+    for (const duration of [null, 0, "3600000", NaN, Infinity, -hour, 2 * hour, 25 * hour]) {
+        assert.equal(archive.prepare(scope, [event], now, duration), undefined);
+    }
+    const short = archive.prepare(scope, [event], now, hour);
+    assert.equal(archive.save(short, now + hour), "invalid");
+    assert.equal(archive.save(short, now), "saved");
+    const [[key, stored]] = records;
+    for (const expiresAt of [String(now + hour), now - 1, now + 2 * hour, now + 25 * hour]) {
+        records.set(key, { ...stored, expiresAt });
+        assert.equal(archive.open(scope, now), undefined);
+        assert.equal(archive.exportSnapshot(short, now), undefined);
+    }
+});

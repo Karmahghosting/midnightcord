@@ -7,7 +7,7 @@ import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
 import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
 import { createSunbirdNativeCloud } from "../cloud-native-entropy.mts";
-import { createSunbirdRememberedCloud } from "../cloud-remembered.mts";
+import { createSunbirdRememberedCloud, maxSettingsCheckpointLength, originalCheckpointLength } from "../cloud-remembered.mts";
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { createUploadCheckpoint } from "../cloud-upload-checkpoint.mts";
 import { tagField } from "../custom-command-tags.mts";
@@ -102,12 +102,16 @@ test("remembered profiles ignore invalid checkpoint slots without hiding the pro
     const remembered = checkpointManager(storage);
     assert.deepEqual(remembered.read(owner), old);
 
-    for (const bad of ["", "abcd\n", "é", "x".repeat(32 * 1024 + 1), false, [], {}]) {
+    for (const bad of ["", "abcd\n", "é", "x".repeat(maxSettingsCheckpointLength + 1), false, [], {}]) {
         storage.set(profileKey(owner), { ...old, checkpoints: { settings: bad, quickCss: "mcp1.good" } });
         assert.deepEqual(remembered.read(owner), { ...old, checkpoints: { quickCss: "mcp1.good" } });
         assert.equal(await remembered.persistCheckpoint(owner, old, "settings", bad, () => true), false);
     }
     assert.equal(await remembered.persistCheckpoint(owner, old, "__proto__", "mcp1.bad", () => true), false);
+    const oversizedCss = "a".repeat(originalCheckpointLength + 1);
+    assert.equal(await remembered.persistCheckpoint(owner, old, "quickCss", oversizedCss, () => true), false);
+    storage.set(profileKey(owner), { ...old, checkpoints: { quickCss: oversizedCss } });
+    assert.deepEqual(remembered.read(owner), old);
     for (const mode of ["receive", "css", "write", "push"]) {
         const profile = { mode, protectedKey: blob };
         storage.set(profileKey(owner), { ...profile, checkpoints: { quickCss: "mcp1.old" } });
@@ -150,7 +154,7 @@ test("remembered checkpoints preserve independent slots and clear without rewrit
     const remembered = checkpointManager(storage, () => account.promise);
     const expected = remembered.read(owner);
     const current = () => true;
-    const maxLength = "a".repeat(32 * 1024);
+    const maxLength = "a".repeat(maxSettingsCheckpointLength);
     const settings = remembered.persistCheckpoint(owner, expected, "settings", maxLength, current);
     const css = remembered.persistCheckpoint(owner, expected, "quickCss", "mcp1.css", current);
     account.resolve({ id: owner });

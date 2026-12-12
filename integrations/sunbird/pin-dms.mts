@@ -1,0 +1,299 @@
+/*
+ * Midnightcord port of PinDMs by Ven and Aria.
+ * Copyright (c) 2024 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { readPrivateConversations } from "./private-dm-cache.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+
+type Category = { name: string | null; ids: string[]; };
+type Details = { name: string; last: string; };
+type Scope = { account: string; channel: string | undefined; guild: string | undefined; };
+type Order = "0" | "1";
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+type Page = { revoke(): void; };
+type Destination =
+    | { type: "home"; }
+    | { type: "category"; index: number; offset: number; }
+    | { type: "name"; index?: number; }
+    | { type: "remove"; index: number; }
+    | { type: "manage"; index: number; id: string; offset: number; }
+    | { type: "move"; id: string; source?: number; };
+
+interface Host {
+    storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
+    stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
+    settings: { define(schema: {
+        pinDmsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        pinDmsPinOrder: { type: "select"; title: string; default: Order; options: { label: string; value: Order; }[]; onChange(): void; };
+        pinDmsOpen: { type: "button"; title: string; onPress(): void; };
+    }): { readonly pinDmsEnabled: boolean; readonly pinDmsPinOrder: Order; }; };
+    ui: {
+        currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        supportsRevocablePageOnClose?: boolean;
+        supportsRevocablePageInput?: boolean;
+        openUrl?(url: string): void;
+        toast?(text: string): void;
+    };
+    onAccountSwitch?(handler: (account: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const title = "Conversations épinglées";
+const openLabel = "Gérer les conversations épinglées";
+const defaultCategory = "Sans catégorie";
+const prefix = "midnightcord.pin-dms.v1:";
+const unavailable = "Cette conversation n’est plus disponible dans le cache du compte actif.";
+const unsafeText = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
+const maxCategories = 8;
+const maxPins = 48;
+const maxName = 36;
+const pageSize = 6;
+const home: Destination = { type: "home" };
+
+function categoryName(input: unknown) {
+    if (typeof input !== "string" || input.length > maxName || unsafeText.test(input)) return;
+    const name = input.normalize("NFC").trim().replace(/\s+/gu, " ");
+    if (name.length && name.length <= maxName && name.toLowerCase() !== defaultCategory.toLowerCase()) return name;
+}
+
+function readCategories(data: unknown): Category[] {
+    if (data === undefined || data === null) return [{ name: null, ids: [] }];
+    if (!Array.isArray(data) || data.length < 1 || data.length > maxCategories) throw new Error();
+    const ids = new Set<string>();
+    const names = new Set<string>();
+    return data.map((category, index) => {
+        if (!category || !Array.isArray(category.ids) || category.ids.length > maxPins) throw new Error();
+        const name = index === 0 && category.name === null ? null : categoryName(category.name);
+        if (name === undefined || name !== category.name || (index === 0 && name !== null) || (name && names.has(name.toLowerCase()))) throw new Error();
+        if (name) names.add(name.toLowerCase());
+        const pins: string[] = [];
+        for (const id of category.ids) {
+            if (!isSnowflake(id) || ids.has(id) || ids.size >= maxPins) throw new Error();
+            ids.add(id);
+            pins.push(id);
+        }
+        return { name, ids: pins };
+    });
+}
+
+function tabOrder(left: Details | undefined, right: Details | undefined) {
+    const a = left?.last ?? "";
+    const b = right?.last ?? "";
+    return b.length - a.length || (a === b ? 0 : a < b ? 1 : -1);
+}
+
+export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrder?: number; } = {}) {
+    const { ui, stores, storage } = host;
+    if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
+        || typeof ui.openUrl !== "function" || typeof stores?.sql !== "function" || typeof storage?.get !== "function"
+        || typeof storage.set !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const getPlace = ui.currentPlace.bind(ui);
+    const openPage = ui.openRevocablePage.bind(ui);
+    const openUrl = ui.openUrl.bind(ui);
+    const get = storage.get.bind(storage);
+    const set = storage.set.bind(storage);
+    const cache = stores;
+    let active = true;
+    let trackedAccount: string | null | undefined;
+    let page: { handle?: Page; } | undefined;
+    let task: object | undefined;
+    const settings = host.settings.define({
+        pinDmsEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: invalidate },
+        pinDmsPinOrder: {
+            type: "select", title: "Ordre des conversations épinglées", default: defaults.pinOrder === 1 ? "1" : "0",
+            options: [{ label: "Dernier message", value: "0" }, { label: "Ordre manuel", value: "1" }], onChange: invalidate
+        },
+        pinDmsOpen: { type: "button", title: openLabel, onPress: browse }
+    });
+
+    function capture(): Scope | undefined {
+        if (!active || settings.pinDmsEnabled !== true) return;
+        try {
+            const { currentUserId, channelId, guildId } = getPlace();
+            if (isSnowflake(currentUserId) && (trackedAccount === undefined || trackedAccount === currentUserId) && (guildId == null || isSnowflake(guildId))) {
+                return { account: currentUserId, channel: isSnowflake(channelId) ? channelId : undefined, guild: guildId ?? undefined };
+            }
+        } catch { }
+    }
+
+    function sameScope(scope: Scope) {
+        const here = capture();
+        return here?.account === scope.account && here.channel === scope.channel && here.guild === scope.guild;
+    }
+
+    function revoke() {
+        const previous = page;
+        page = undefined;
+        try { previous?.handle?.revoke(); } catch { }
+    }
+
+    function invalidate() { task = undefined; revoke(); }
+    function note(text: string) { try { ui.toast?.(text); } catch { } }
+
+    function run(scope: Scope, action: (valid: () => boolean) => Promise<void>, owner = page) {
+        if (task || !sameScope(scope) || owner !== page) return;
+        const ticket = task = {};
+        const valid = () => task === ticket && owner === page && sameScope(scope);
+        void action(valid).catch(() => {
+            if (valid()) note("Impossible de vérifier ou d’enregistrer les conversations épinglées.");
+        }).finally(() => { if (task === ticket) task = undefined; });
+    }
+
+    async function load(scope: Scope, categories: Category[], destination: Destination, valid: () => boolean) {
+        let ids: string[] = [];
+        if (destination.type === "home" && !scope.guild && scope.channel) ids = [scope.channel];
+        if (destination.type === "category") ids = categories[destination.index].ids;
+        if (destination.type === "manage") ids = [destination.id];
+        const names = await readPrivateConversations(cache, scope.account, ids);
+        if (valid()) render(scope, categories, destination, names);
+    }
+
+    function browse() {
+        const scope = capture();
+        if (scope) run(scope, async valid => load(scope, readCategories(get(prefix + scope.account)), home, valid));
+    }
+
+    function render(scope: Scope, categories: Category[], destination: Destination, names: Map<string, Details>) {
+        revoke();
+        const view: NonNullable<typeof page> = page = {};
+        const here = () => {
+            if (page !== view) return false;
+            if (sameScope(scope)) return !task;
+            invalidate();
+            return false;
+        };
+        const categoryLabel = (index: number) => categories[index].name ?? defaultCategory;
+        const button = (label: string, onPress: () => void): Button => ({ label, onPress() { if (here()) onPress(); } });
+        const go = (to: Destination) => run(scope, valid => load(scope, categories, to, valid), view);
+        const back = (to: Destination = home) => button("Retour", () => go(to));
+        const categoryPage = (index: number, offset = 0): Destination => ({ type: "category", index, offset });
+        const save = async (next: Category[], to: Destination, valid: () => boolean) => {
+            if (!valid()) return;
+            set(prefix + scope.account, readCategories(next));
+            await load(scope, next, to, valid);
+        };
+        const change = (next: Category[], to: Destination) => run(scope, valid => save(next, to, valid), view);
+        const replace = (index: number, category: Category) => categories.map((item, position) => position === index ? category : item);
+        const unpin = (id: string) => categories.map(category => ({ ...category, ids: category.ids.filter(pin => pin !== id) }));
+        const verify = (id: string, action: (valid: () => boolean) => Promise<void>) => run(scope, async valid => {
+            const checked = await readPrivateConversations(cache, scope.account, [id]);
+            if (!valid()) return;
+            if (!checked.has(id)) return note(unavailable);
+            await action(valid);
+        }, view);
+        const sections: Section[] = [];
+        if (destination.type === "home") {
+            const id = scope.channel;
+            const canPin = id && names.has(id);
+            const buttons: Button[] = [];
+            if (canPin) {
+                if (categories.some(category => category.ids.includes(id))) buttons.push(button("Désépingler la conversation ouverte", () =>
+                    verify(id, valid => save(unpin(id), home, valid))));
+                else buttons.push(button("Épingler la conversation ouverte", () => {
+                    if (categories.reduce((count, category) => count + category.ids.length, 0) >= maxPins) return note("Tu as atteint la limite de 48 conversations épinglées.");
+                    if (categories.length > 1) return go({ type: "move", id });
+                    verify(id, valid => save(replace(0, { name: null, ids: [...categories[0].ids, id] }), categoryPage(0), valid));
+                }));
+            }
+            if (ui.supportsRevocablePageInput === true && categories.length < maxCategories) {
+                buttons.push(button("Créer une catégorie", () => go({ type: "name" })));
+            }
+            if (buttons.length) sections.push({ type: "buttons", buttons });
+            for (const [index, category] of categories.entries()) {
+                if (index === 0 && !category.ids.length) continue;
+                sections.push({ type: "buttons", buttons: [button(categoryLabel(index) + " · " + category.ids.length, () => go(categoryPage(index)))] });
+            }
+            if (categories.every(category => category.ids.length === 0)) sections.push({ type: "text", text: "Aucune conversation épinglée." });
+        } else if (destination.type === "category") {
+            const { index } = destination;
+            const ids = [...categories[index].ids];
+            if (settings.pinDmsPinOrder === "0") ids.sort((left, right) => tabOrder(names.get(left), names.get(right)));
+            const offset = Math.min(destination.offset, Math.max(0, Math.ceil(ids.length / pageSize) - 1) * pageSize);
+            const buttons = [back()];
+            if (index > 0) {
+                if (ui.supportsRevocablePageInput === true) buttons.push(button("Renommer", () => go({ type: "name", index })));
+                buttons.push(button("Supprimer", () => go({ type: "remove", index })));
+            }
+            sections.push({ type: "buttons", title: categoryLabel(index), buttons });
+            for (const id of ids.slice(offset, offset + pageSize)) {
+                const name = names.get(id)?.name;
+                const actions = [button("Gérer", () => go({ type: "manage", index, id, offset }))];
+                if (name) actions.unshift(button("Ouvrir", () => verify(id, async valid => {
+                    if (!valid()) return;
+                    openUrl("discord://-/channels/@me/" + id);
+                    invalidate();
+                })));
+                sections.push({ type: "buttons", title: name ?? "Conversation indisponible", buttons: actions });
+            }
+            const nav: Button[] = [];
+            if (offset > 0) nav.push(button("Précédente", () => go(categoryPage(index, offset - pageSize))));
+            if (offset + pageSize < ids.length) nav.push(button("Suivante", () => go(categoryPage(index, offset + pageSize))));
+            if (nav.length) sections.push({ type: "buttons", buttons: nav });
+        } else if (destination.type === "manage") {
+            const { id, index, offset } = destination;
+            const category = categories[index];
+            const position = category.ids.indexOf(id);
+            const buttons = [back(categoryPage(index, offset)), button("Désépingler", () => change(unpin(id), categoryPage(index, offset)))];
+            if (names.has(id) && categories.length > 1) buttons.push(button("Déplacer vers une catégorie", () => go({ type: "move", id, source: index })));
+            if (settings.pinDmsPinOrder === "1") {
+                function move(to: number) {
+                    const ids = [...category.ids];
+                    [ids[position], ids[to]] = [ids[to], ids[position]];
+                    change(replace(index, { ...category, ids }), categoryPage(index, offset));
+                }
+                if (position > 0) buttons.push(button("Déplacer avant", () => move(position - 1)));
+                if (position < category.ids.length - 1) buttons.push(button("Déplacer après", () => move(position + 1)));
+            }
+            sections.push({ type: "buttons", title: names.get(id)?.name ?? "Conversation indisponible", buttons });
+        } else if (destination.type === "move") {
+            const { id, source } = destination;
+            const buttons = [back(source === undefined ? home : categoryPage(source))];
+            for (const [index, category] of categories.entries()) {
+                if (index === source) continue;
+                buttons.push(button(categoryLabel(index), () => verify(id, valid => {
+                    const next = unpin(id);
+                    next[index] = { ...category, ids: [...next[index].ids, id] };
+                    return save(next, categoryPage(index), valid);
+                })));
+            }
+            sections.push({ type: "buttons", title: "Choisir une catégorie", buttons });
+        } else if (destination.type === "name") {
+            const { index } = destination;
+            sections.push({ type: "input", label: "Nom de la catégorie", initial: index === undefined ? "" : categoryLabel(index), maxLength: maxName,
+                onSubmit(input) {
+                    if (!here()) return;
+                    const name = categoryName(input);
+                    if (!name || categories.some((category, position) => position !== index && category.name?.toLowerCase() === name.toLowerCase())) {
+                        return note("Choisis un nom de catégorie valide et unique.");
+                    }
+                    if (index === undefined) change([...categories, { name, ids: [] }], categoryPage(categories.length));
+                    else change(replace(index, { ...categories[index], name }), categoryPage(index));
+                }
+            }, { type: "buttons", buttons: [back(index === undefined ? home : categoryPage(index))] });
+        } else {
+            const { index } = destination;
+            sections.push({ type: "text", text: "Les conversations épinglées seront déplacées vers « Sans catégorie »." },
+                { type: "buttons", title: categoryLabel(index), buttons: [back(categoryPage(index)), button("Supprimer cette catégorie", () => {
+                    const next = categories.filter((_category, position) => position !== index);
+                    next[0] = { name: null, ids: [...next[0].ids, ...categories[index].ids] };
+                    change(next, home);
+                })] });
+        }
+        try {
+            const handle = openPage({ title, sections, onClose() { if (page === view) invalidate(); } });
+            if (page === view && sameScope(scope)) view.handle = handle;
+            else handle.revoke();
+        } catch { if (page === view) { invalidate(); note("Impossible d’afficher les conversations épinglées."); } }
+    }
+
+    host.onAccountSwitch(account => { trackedAccount = account; invalidate(); });
+    host.onUnload(() => { active = false; invalidate(); });
+    return { title, description: "Épingle et classe tes conversations privées depuis Midnightcord.",
+        get buttons() { return capture() ? [{ label: openLabel, onPress: browse }] : []; }
+    };
+}

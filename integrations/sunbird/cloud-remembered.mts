@@ -4,7 +4,8 @@
  */
 
 const profilePrefix = "cloudDirectProfile.v1.";
-const maxCheckpointLength = 32 * 1024;
+export const originalCheckpointLength = 32 * 1024;
+export const maxSettingsCheckpointLength = 64 * 1024;
 
 export type SunbirdCloudMode = "receive" | "css" | "write" | "writeCss" | "push" | "pushCss";
 export type SunbirdCloudCheckpointItem = "settings" | "quickCss";
@@ -52,8 +53,9 @@ function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointIt
     return item === "settings" && (mode === "write" || mode === "push");
 }
 
-function isCheckpoint(value: unknown): value is string {
-    return typeof value === "string" && value.length > 0 && value.length <= maxCheckpointLength && !/[^!-~]/.test(value);
+function isCheckpoint(value: unknown, item: SunbirdCloudCheckpointItem): value is string {
+    const limit = item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
+    return typeof value === "string" && value.length > 0 && value.length <= limit && !/[^!-~]/.test(value);
 }
 
 export function createSunbirdRememberedCloud(
@@ -81,7 +83,7 @@ export function createSunbirdRememberedCloud(
             for (const item of ["settings", "quickCss"] as const) {
                 if (!allowsCheckpoint(mode, item) || !Object.hasOwn(checkpoints, item)) continue;
                 const checkpoint: unknown = Reflect.get(checkpoints, item);
-                if (isCheckpoint(checkpoint)) (profile.checkpoints ??= {})[item] = checkpoint;
+                if (isCheckpoint(checkpoint, item)) (profile.checkpoints ??= {})[item] = checkpoint;
             }
         }
         return profile;
@@ -122,7 +124,7 @@ export function createSunbirdRememberedCloud(
             if (!expected || !isCloudAccountId(accountId)) return false;
             const { mode, protectedKey } = expected;
             if (!allowsCheckpoint(mode, item) || !isProtectedCloudKey(protectedKey)
-                || (checkpoint !== undefined && !isCheckpoint(checkpoint)) || !isCurrent()) return false;
+                || (checkpoint !== undefined && !isCheckpoint(checkpoint, item)) || !isCurrent()) return false;
             if (await currentAccount() !== accountId || !isCurrent()) return false;
 
             // Re-read after the await. The other item may have been saved while the account was being checked.

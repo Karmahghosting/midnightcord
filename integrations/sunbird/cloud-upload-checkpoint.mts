@@ -4,7 +4,7 @@
  */
 
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
-import { isCloudAccountId, isProtectedCloudKey } from "./cloud-remembered.mjs";
+import { isCloudAccountId, isProtectedCloudKey, maxSettingsCheckpointLength, originalCheckpointLength } from "./cloud-remembered.mjs";
 import { portableSettingFields } from "./portable-settings.mjs";
 import { tagField } from "./custom-command-tags.mts";
 import { textRuleFields } from "./text-replace-rule-settings.mts";
@@ -37,7 +37,6 @@ const compactVersion = 2;
 const denseVersion = 3;
 type CheckpointVersion = typeof legacyVersion | typeof compactVersion | typeof denseVersion;
 const fingerprintLength = 43;
-const maxCheckpointLength = 32 * 1024;
 const maxValueLength = 256 * 1024;
 const settingsKeys = new Set([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => key));
 const quickCssKeys = new Set(["quickCss"]);
@@ -138,6 +137,7 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
     // DPAPI randomizes its blob, so re-pairing the same Cloud key cannot reuse this checkpoint.
     const scope = JSON.stringify([accountId, mode, protectedKey, item]);
     const allowed = item === "settings" ? settingsKeys : quickCssKeys;
+    const maxLength = item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
 
     function sign(kind: "value" | "snapshot", payload: string) {
         return cloudCrypto.signUploadCheckpoint(kind + ":" + scope + ":" + payload);
@@ -167,15 +167,15 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
             if (!normalized) throw new Error("Point de reprise Cloud invalide.");
             // Keep existing receipts compatible while the named-field format fits on disk.
             const legacy = encodeRecord(canonical(normalized, legacyVersion));
-            if (legacy.length <= maxCheckpointLength) return legacy;
+            if (legacy.length <= originalCheckpointLength) return legacy;
             const compact = encodeRecord(canonical(normalized, compactVersion));
-            if (compact.length <= maxCheckpointLength) return compact;
+            if (compact.length <= originalCheckpointLength) return compact;
             const dense = encodeRecord(canonical(normalized, denseVersion));
-            if (dense.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
+            if (dense.length > maxLength) throw new Error("Point de reprise Cloud trop volumineux.");
             return dense;
         },
         decode(stored: unknown): UploadCheckpointSnapshot | null {
-            if (typeof stored !== "string" || stored.length > maxCheckpointLength) return null;
+            if (typeof stored !== "string" || stored.length > maxLength) return null;
             try {
                 const value: unknown = JSON.parse(stored);
                 if (!isRecord(value) || !isProof(value.proof)) return null;

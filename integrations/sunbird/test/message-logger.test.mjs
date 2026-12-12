@@ -98,6 +98,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
         setPageSize(value) { settings.messageLoggerPageSize = value; schema.messageLoggerPageSize.onChange(); },
+        setArchiveRetention(value) { settings.messageLoggerArchiveRetention = value; schema.messageLoggerArchiveRetention.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
@@ -1775,4 +1776,78 @@ test("dismissal and a lost cache scope invalidate the live erase confirmation", 
         f.run("afficher");
         assert.match(JSON.stringify(f.pages.at(-1).sections), /Historique à conserver/);
     }
+});
+
+test("uses the chosen retention in consent and revokes an expired copy at its original deadline", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    let clock = Date.parse("2026-12-12T10:00:00.000Z");
+    t.mock.method(Date, "now", () => clock);
+    assert.equal(f.settings.messageLoggerArchiveRetention, "86400000");
+    f.setArchiveRetention("3600000");
+    await f.start();
+    f.makeRecord("Témoin");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /pendant 1 heure puis/);
+    f.prompt.decide(0);
+    await f.tick();
+    const [snapshot] = disk.values();
+    assert.equal(snapshot.savedAt, clock);
+    assert.equal(snapshot.expiresAt, clock + 3_600_000);
+    f.archiveInSettings("Open");
+    await f.tick();
+    const shown = f.pages.at(-1);
+    assert.equal(shown.title, "Historique enregistré de ce salon");
+    f.setArchiveRetention("21600000");
+    assert.equal(shown.revoked, false);
+    assert.equal([...disk.values()][0], snapshot);
+    clock = snapshot.expiresAt;
+    f.navigate(channel);
+    await f.tick();
+    assert.equal(shown.revoked, true);
+    assert.equal(disk.size, 0);
+});
+
+test("cancels a save when its approved retention changes, including change-and-restore", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    f.setArchiveRetention("3600000");
+    await f.start();
+    f.makeRecord("Témoin");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /pendant 1 heure puis/);
+    const pending = f.prompt;
+    f.setArchiveRetention("21600000");
+    f.setArchiveRetention("3600000");
+    pending.decide(0);
+    await f.tick();
+    assert.equal(disk.size, 0);
+
+    f.setArchiveRetention("7200000");
+    f.archiveInSettings("Save");
+    await f.tick();
+    assert.equal(f.prompt, pending);
+    assert.equal(disk.size, 0);
+
+    f.setArchiveRetention("21600000");
+    f.archiveInSettings("Save");
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /pendant 6 heures puis/);
+    f.prompt.decide(0);
+    await f.tick();
+    const [sixHours] = disk.values();
+    assert.equal(sixHours.expiresAt - sixHours.savedAt, 21_600_000);
 });

@@ -5,7 +5,9 @@
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
-import { createMessageLogArchive, type MessageLogArchiveStorage, type MessageLogSnapshot } from "./message-logger-archive.mts";
+import {
+    createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
+} from "./message-logger-archive.mts";
 import { createMessageLoggerCache, verifyMessageLoggerCapture, type ConfirmedMention } from "./message-logger-cache.mts";
 import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
@@ -82,8 +84,10 @@ type HistoryPage = {
 };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
-        & Partial<Record<LocalSetting, SettingButton>> & { messageLoggerPageSize: Select; }):
-        Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean> & { messageLoggerPageSize: string; }>
+        & Partial<Record<LocalSetting, SettingButton>> & { messageLoggerPageSize: Select; messageLoggerArchiveRetention?: Select; }):
+        Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean> & {
+            messageLoggerPageSize: string; messageLoggerArchiveRetention?: string;
+        }>
         & { messageLoggerSortNewest: boolean; }; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
@@ -153,6 +157,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let journal: Journal | undefined;
     let consent: object | undefined;
     let archiveOperation: object | undefined;
+    let archiveRetentionRevision = {};
     let savedView: MessageLogSnapshot | undefined;
     let liveEraseOperation: object | undefined;
     let authorMenuSelection: AuthorHistorySelection | undefined;
@@ -203,6 +208,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }
         },
         ...(archive && {
+            messageLoggerArchiveRetention: {
+                type: "select" as const, title: "Durée de conservation des nouvelles copies du journal",
+                default: String(messageLogArchiveLifetimeMs),
+                options: messageLogArchiveRetentions.map(({ label, milliseconds }) => ({ label, value: String(milliseconds) })),
+                onChange() { archiveRetentionRevision = {}; }
+            },
             messageLoggerSaveSnapshot: {
                 type: "button" as const, title: "Enregistrer l’historique de ce salon", onPress() { void manageArchive("save"); }
             },
@@ -581,9 +592,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (action === "save" && (!live || !current(live) || !live.events.length)) {
             return ui.toast?.("Aucune modification ni suppression à enregistrer pour ce salon.");
         }
+        const retentionValue = settings.messageLoggerArchiveRetention;
+        const retention = messageLogArchiveRetentions.find(option => String(option.milliseconds) === retentionValue);
+        if (action === "save" && !retention) return ui.toast?.("Choisis une durée de conservation disponible dans les paramètres du journal.");
+        const retentionRevision = archiveRetentionRevision;
         const revision = live?.revision;
         const ticket = archiveOperation = {};
-        const stillSelected = () => archiveOperation === ticket && sameLogScope(scope, selected(requireEnabled));
+        const stillSelected = () => archiveOperation === ticket && sameLogScope(scope, selected(requireEnabled))
+            && (action !== "save" || (retentionRevision === archiveRetentionRevision && retentionValue === settings.messageLoggerArchiveRetention));
         const notify = (text: string) => { if (stillSelected()) ui.toast?.(text); };
         const verified = async () => stillSelected() && await verifyMessageLogScope(cache, scope) && stillSelected();
         try {
@@ -603,17 +619,17 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 notify(archive.erase(scope) ? "Historique enregistré effacé." : "Aucun historique enregistré pour ce salon.");
                 return;
             }
-            if (!live || !current(live) || live.revision !== revision) return;
-            const requested = archive.prepare(scope, live.events, Date.now());
+            if (!retention || !live || !current(live) || live.revision !== revision) return;
+            const requested = archive.prepare(scope, live.events, Date.now(), retention.milliseconds);
             if (!requested) return notify("Aucun texte du journal ne peut être enregistré.");
             const choice = await confirm({ title,
                 text: `Enregistrer ${requested.entries.length} événement${requested.entries.length === 1 ? "" : "s"} récent${requested.entries.length === 1 ? "" : "s"} de ce salon ? `
                     + "La copie remplace celle de ce salon et reste en clair dans le stockage local de Sunbird, sur cet appareil. "
-                    + "Elle est consultable pendant 24 heures puis effacée au prochain accès vérifié à un historique.",
+                    + `Elle est consultable pendant ${retention.label} puis effacée au prochain accès vérifié à un historique.`,
                 options: ["Enregistrer sur cet appareil", "Annuler"] });
             if (choice !== 0 || !await verified() || !current(live) || live.revision !== revision) return;
             const now = Date.now();
-            const snapshot = archive.prepare(scope, requested.entries, now);
+            const snapshot = archive.prepare(scope, requested.entries, now, retention.milliseconds);
             if (!snapshot) return;
             const result = archive.save(snapshot, now);
             if (result === "saved" && savedView && sameLogScope(savedView.scope, scope)) { savedView = undefined; close(); }

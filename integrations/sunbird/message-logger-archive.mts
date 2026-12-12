@@ -22,7 +22,13 @@ export interface MessageLogSnapshot {
 
 type EraseMessagesResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
 
-export const messageLogArchiveLifetimeMs = 24 * 60 * 60_000;
+const hour = 60 * 60_000;
+export const messageLogArchiveLifetimeMs = 24 * hour;
+export const messageLogArchiveRetentions = [
+    { label: "1 heure", milliseconds: hour },
+    { label: "6 heures", milliseconds: 6 * hour },
+    { label: "24 heures", milliseconds: messageLogArchiveLifetimeMs }
+] as const;
 export const messageLogArchiveMaxBytes = 128 * 1024;
 const prefix = "midnightcord.message-journal.v1:";
 const maxEntries = 80;
@@ -64,8 +70,14 @@ function byteLength(text: string) {
 function header(raw: Record<string, unknown>, expected: MessageLogScope) {
     const scope = record(raw.scope);
     if (raw.version !== 1 || scope?.accountId !== expected.accountId || scope.guildId !== expected.guildId
-        || scope.channelId !== expected.channelId || !time(raw.savedAt) || raw.expiresAt !== raw.savedAt + messageLogArchiveLifetimeMs) return;
-    return { version: 1 as const, scope: { ...expected }, savedAt: raw.savedAt, expiresAt: raw.expiresAt };
+        || scope.channelId !== expected.channelId || !time(raw.savedAt) || typeof raw.expiresAt !== "number") return;
+    const { savedAt, expiresAt } = raw;
+    if (!isArchiveLifetime(expiresAt - savedAt)) return;
+    return { version: 1 as const, scope: { ...expected }, savedAt, expiresAt };
+}
+
+function isArchiveLifetime(value: number) {
+    return messageLogArchiveRetentions.some(retention => retention.milliseconds === value);
 }
 
 function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) => string): MessageLogEntry | undefined {
@@ -111,12 +123,12 @@ function exportJsonBytes(text: string) {
 }
 
 export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanitize: (value: string) => string) {
-    function prepare(scope: MessageLogScope, events: readonly unknown[], now: number): MessageLogSnapshot | undefined {
-        if (!logScopeArgs(scope) || !time(now)) return;
+    function prepare(scope: MessageLogScope, events: readonly unknown[], now: number, lifetime = messageLogArchiveLifetimeMs): MessageLogSnapshot | undefined {
+        if (!logScopeArgs(scope) || !time(now) || !isArchiveLifetime(lifetime)) return;
         const { accountId, guildId, channelId } = scope;
         const entries: MessageLogEntry[] = [];
         const snapshot: MessageLogSnapshot = { version: 1, scope: { accountId, guildId, channelId }, savedAt: now,
-            expiresAt: now + messageLogArchiveLifetimeMs, entries };
+            expiresAt: now + lifetime, entries };
         let bytes = byteLength(JSON.stringify(snapshot));
         for (const value of events.slice(0, maxEntries)) {
             const entry = projectEntry(value, now, sanitize);
@@ -140,7 +152,7 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
     }
 
     function save(candidate: MessageLogSnapshot, now: number): "saved" | "limit" | "invalid" {
-        const snapshot = prepare(candidate.scope, candidate.entries, candidate.savedAt);
+        const snapshot = prepare(candidate.scope, candidate.entries, candidate.savedAt, candidate.expiresAt - candidate.savedAt);
         if (!snapshot || snapshot.entries.length !== candidate.entries.length || candidate.version !== snapshot.version
             || candidate.expiresAt !== snapshot.expiresAt || !time(now) || now < snapshot.savedAt || now >= snapshot.expiresAt) return "invalid";
         pruneExpired(snapshot.scope.accountId, now);
@@ -159,8 +171,8 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         pruneExpired(scope.accountId, now);
         const raw = record(storage.get(keyFor(scope)));
         const info = raw && header(raw, scope);
-        if (!info || now < info.savedAt || !Array.isArray(raw?.entries) || raw.entries.length > maxEntries) return;
-        const snapshot = prepare(scope, raw.entries, info.savedAt);
+        if (!info || now < info.savedAt || now >= info.expiresAt || !Array.isArray(raw?.entries) || raw.entries.length > maxEntries) return;
+        const snapshot = prepare(scope, raw.entries, info.savedAt, info.expiresAt - info.savedAt);
         if (snapshot && snapshot.entries.length === raw.entries.length) return snapshot;
     }
 
@@ -187,7 +199,7 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
 
     function exportSnapshot(displayed: MessageLogSnapshot, now: number) {
         if (!matchesStored(displayed, now)) return;
-        const projection = prepare(displayed.scope, displayed.entries, displayed.savedAt);
+        const projection = prepare(displayed.scope, displayed.entries, displayed.savedAt, displayed.expiresAt - displayed.savedAt);
         if (!projection || projection.entries.length !== displayed.entries.length) return;
         return exportJsonBytes(JSON.stringify({ format: exportFormat, ...projection }));
     }

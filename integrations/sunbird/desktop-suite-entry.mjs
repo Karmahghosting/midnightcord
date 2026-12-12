@@ -46,10 +46,13 @@ import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
+import { registerPinDms } from "./pin-dms.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerQuickReply } from "./quick-reply.mts";
 import { registerQuoter } from "./quoter.mts";
+import { registerRecentDmSwitcher } from "./recent-dm-switcher.mts";
+import { registerRelationshipNotifier } from "./relationship-notifier.mts";
 import { registerReviewDb } from "./review-db.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
@@ -127,10 +130,13 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPermissionsViewer(host, { ...preferences.PermissionsViewer, enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
         [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
+        [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],
         [registerNoReplyMention(host, preferences.NoReplyMention), "noReplyMentionEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
+        [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],
+        [registerRelationshipNotifier(host, preferences.RelationshipNotifier), "relationshipNotifierEnabled"],
         [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],

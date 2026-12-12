@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
+import { maxSettingsCheckpointLength } from "../cloud-remembered.mts";
 import { createUploadCheckpoint } from "../cloud-upload-checkpoint.mts";
 import { tagField } from "../custom-command-tags.mts";
 import { portableSettingFields } from "../portable-settings.mjs";
@@ -140,7 +141,7 @@ test("refuses tampered or noncanonical metadata, conflicts and proofs", t => {
         return JSON.stringify(value);
     };
     for (const bad of [
-        null, {}, 1, "", "[".repeat(32 * 1024 + 1), stored + "\n",
+        null, {}, 1, "", "[".repeat(maxSettingsCheckpointLength + 1), stored + "\n",
         stored.replace('"version":1', '"version":1,"version":1'),
         withChange(value => { value.version = 2; }),
         withChange(value => { value.etag = value.etag.replace('"17-', '"18-'); }),
@@ -193,7 +194,7 @@ test("the complete known native settings catalog fits the bound without plaintex
     const kept = fields.betterRoleDotEnabled.local;
     fields.betterRoleDotEnabled = { local: kept, remote: kept, conflict: true };
     const encoded = codec.encode({ etag, fields });
-    assert.ok(encoded.length < 32 * 1024);
+    assert.ok(encoded.length <= maxSettingsCheckpointLength);
     assert.ok(!encoded.includes(unique));
     const compact = JSON.parse(encoded);
     assert.equal(compact.version, 3);
