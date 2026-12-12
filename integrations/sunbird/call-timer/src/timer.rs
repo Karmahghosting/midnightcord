@@ -127,6 +127,18 @@ impl CallTimer {
         })
     }
 
+    pub(crate) fn end_private_call(&mut self, account: u64, channel: u64) {
+        if self.account != Some(account) {
+            return;
+        }
+        if self.call.as_ref().is_some_and(|call| call.location == (Location { channel, guild: None })) {
+            self.call = None;
+        }
+        if self.pending.is_some_and(|pending| pending.channel == channel) {
+            self.pending = None;
+        }
+    }
+
     pub(crate) fn elapsed(&self, now: u64) -> Option<u64> {
         self.call.as_ref().map(|call| now.saturating_sub(call.started))
     }
@@ -184,6 +196,36 @@ mod tests {
         timer.ready(1, 21);
         timer.set_enabled(true);
         timer
+    }
+
+    #[test]
+    fn confirmed_private_call_does_not_restart_on_duplicate_presence_and_only_ends_in_scope() {
+        let mut timer = tracker();
+        timer.observe(1, 22, joined(4, None), 100);
+        assert_eq!(timer.elapsed(150), None);
+        timer.observe(1, 21, joined(4, None), 200);
+        timer.observe(1, 21, joined(4, None), 250);
+        timer.end_private_call(2, 4);
+        timer.end_private_call(1, 5);
+        assert_eq!(timer.elapsed(300), Some(100));
+        timer.end_private_call(1, 4);
+        assert_eq!(timer.elapsed(350), None);
+        timer.observe(1, 21, joined(4, Some(9)), 400);
+        timer.end_private_call(1, 4);
+        assert_eq!(timer.elapsed(450), Some(50));
+    }
+
+    #[test]
+    fn a_private_call_end_revokes_matching_local_join_intent() {
+        let mut timer = tracker();
+        timer.set_local_requests(true);
+        timer.requested_join(1, 4, 100);
+        timer.end_private_call(1, 4);
+        timer.observe(1, 55, joined(4, None), 200);
+        assert_eq!(timer.elapsed(300), None);
+        timer.requested_join(1, 4, 400);
+        timer.observe(1, 55, joined(4, None), 500);
+        assert_eq!(timer.elapsed(600), Some(100));
     }
 
     #[test]

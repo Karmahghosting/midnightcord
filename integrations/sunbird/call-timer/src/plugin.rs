@@ -17,16 +17,19 @@ use sunbird::plugin::{
     types::Place,
     ui::{
         Align, Component, Dialog, DialogSize, Mounted, Node, Panel, Scroll, Space, Stack,
-        Text, TextStyle, UiError, UserPanel, add_user_panel, open_dialog, toast,
+        Text, TextStyle, UiError, UserPanel, add_user_panel, current_place, open_dialog, toast,
     },
 };
 use sunbird_sdk::Event;
 use crate::participants::{Participants, participant_name};
+use crate::private_call::{CallValue, own_call_state, private_channel};
 use crate::timer::{CallScope, CallTimer, Location, VoiceUpdate, format_time};
 
 const READY: u32 = 0;
 const VOICE: u32 = 1;
 const TICK: u32 = 2;
+const PRIVATE_START: u32 = 4;
+const PRIVATE_END: u32 = 5;
 const OPEN_KEY: &str = "openCallTimers";
 const FORMAT_KEY: &str = "format";
 const FIRST_DIALOG_TAG: u32 = 10;
@@ -257,6 +260,13 @@ fn current_account() -> Option<u64> {
     host::current_user().filter(|&id| id != 0)
 }
 
+impl CallValue for Value {
+    fn field(&self, key: &str) -> Option<Self> { self.get(key) }
+    fn id(&self) -> Option<u64> { self.unsigned() }
+    fn states(&self) -> Option<Vec<Self>> { (self.kind() == Kind::Array).then(|| self.items()) }
+    fn is_null(&self) -> bool { self.kind() == Kind::Null }
+}
+
 // Match the own READY device to its own voice event using an in-memory tag only.
 fn device_tag(payload: &Value) -> Option<u64> {
     let device = payload.get("session_id")?.text()?;
@@ -331,10 +341,14 @@ impl Plugin for MidnightcordCallTimer {
         let local_join = sunbird::plugin::ui::hook_voice_join_requests(JOIN_REQUEST).ok();
         #[cfg(not(feature = "local-voice-intent"))]
         let local_join = None;
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             subscribe(READY, Event::Ready.name(), scope)?,
             subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?,
         ];
+        subscriptions.extend([
+            (PRIVATE_START, Event::CallCreate),
+            (PRIVATE_END, Event::CallDelete),
+        ].into_iter().filter_map(|(tag, event)| subscribe(tag, event.name(), scope).ok()));
         update_state(|state, _, _| {
             state.subscriptions = subscriptions;
             state.panel = panel;
@@ -379,6 +393,22 @@ impl Plugin for MidnightcordCallTimer {
                 let user = ready.get("user").and_then(|user| user.get("id")).and_then(|id| id.unsigned());
                 if user == Some(account) && let Some(device) = device_tag(&ready) {
                     state.timer.ready(account, device);
+                }
+            } else if tag == PRIVATE_END {
+                if let Some(channel) = private_channel(&payload.json()) {
+                    state.timer.end_private_call(account, channel);
+                }
+            } else if tag == PRIVATE_START
+                && state.options.as_ref().is_some_and(|options| options.enabled || options.all_timers)
+            {
+                let place = current_place();
+                if let Some(channel) = place.channel {
+                    let location = Location { channel, guild: place.guild };
+                    if let Some(own) = own_call_state(&payload.json(), account, location)
+                        && let Some(device) = device_tag(&own)
+                    {
+                        state.timer.observe(account, device, VoiceUpdate::Joined(location), now);
+                    }
                 }
             } else if tag == VOICE && state.options.as_ref().is_some_and(|options| options.enabled || options.all_timers) {
                 let voice = payload.json();
