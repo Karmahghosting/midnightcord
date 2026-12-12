@@ -4,20 +4,25 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { type PrivatePreviewRow as Row, readPrivateConversationPreview } from "./preview-private-conversation-cache.mts";
+import { inspectSecretText } from "./secret-guard-detector.mts";
 
-type Place = { channelId: string | null; guildId: string | null; currentUserId: string | null; };
-type MenuContext = { target: string; id: string; channelId?: string; guildId?: string; currentUserId: string | null; };
+type Place = { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
+type MenuContext = { target: string; id: string; userId?: string; channelId?: string; guildId?: string; currentUserId: string | null; };
 type Selection = { channel: string; foreground: string; guild: string; account: string; };
-type Row = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; };
+type PrivateSelection = { peer: string; foreground: string | null; account: string; };
 type Section = { type: "text"; title: string; text: string; };
 type RevocablePage = { revoke(): void; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 
 interface Host {
-    settings: { define(schema: { previewMessageEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
-        { readonly previewMessageEnabled: boolean; }; };
+    settings: { define(schema: { previewMessageEnabled: Switch; previewMessageIncludeDms: Switch; }): {
+        readonly previewMessageEnabled: boolean;
+        readonly previewMessageIncludeDms: boolean;
+    }; };
     ui: {
         addMenuAction?(options: {
-            target: "channel"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
+            target: "channel" | "user"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
         }): (() => void) | undefined;
         currentPlace?(): Place;
         openRevocablePage?(options: { title: string; sections: Section[]; }): RevocablePage;
@@ -81,19 +86,24 @@ function previewText(text: string) {
     return visible.slice(0, cut).trimEnd() + "…";
 }
 
-function makeSections(rows: Row[], selection: Selection): Section[] {
+function safePrivateText(value: string) {
+    const findings = inspectSecretText(value.normalize("NFKC").replace(/\p{Cf}/gu, ""));
+    return findings === "tooLong" || findings.length ? "[valeur masquée]" : value;
+}
+
+function makeSections(rows: Row[], channel: string, privateConversation = false): Section[] {
     const sections: Section[] = [];
     for (const row of rows.slice(0, limit).reverse()) {
-        if (!isSnowflake(row?.id) || row.channel !== selection.channel || typeof row.content !== "string") continue;
-        const text = previewText(row.content);
+        if (!isSnowflake(row?.id) || row.channel !== channel || typeof row.content !== "string") continue;
+        const text = previewText(privateConversation ? safePrivateText(row.content) : row.content);
         if (!text) continue;
         const title = typeof row.author === "string" ? stripControls(row.author.slice(0, 80)).replace(/\s+/gu, " ").trim() : "";
-        sections.push({ type: "text", title: title || "Message", text });
+        sections.push({ type: "text", title: (privateConversation ? safePrivateText(title) : title) || "Message", text });
     }
     return sections;
 }
 
-export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean; includeDms?: boolean; } = {}) {
     const { ui, stores } = host;
     if (typeof ui.addMenuAction !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof stores?.sql !== "function"
@@ -107,9 +117,12 @@ export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean
     let account: string | null | undefined;
     let request: object | undefined;
     let page: RevocablePage | undefined;
-    let remove: (() => void) | undefined;
     const settings = host.settings.define({
-        previewMessageEnabled: { type: "switch", title: "Aperçu des conversations", default: defaults.enabled === true, onChange: invalidate }
+        previewMessageEnabled: { type: "switch", title: "Aperçu des conversations", default: defaults.enabled === true, onChange: invalidate },
+        previewMessageIncludeDms: {
+            type: "switch", title: "Aperçus des conversations privées depuis le menu utilisateur",
+            default: defaults.includeDms === true, onChange: invalidate
+        }
     });
 
     function invalidate() {
@@ -140,11 +153,44 @@ export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean
             && place.guildId === selection.guild && place.channelId === selection.foreground;
     }
 
+    function selectPrivate(context: MenuContext): PrivateSelection | undefined {
+        if (!active || settings.previewMessageEnabled !== true || settings.previewMessageIncludeDms !== true || context.target !== "user"
+            || !isSnowflake(context.id) || !isSnowflake(context.currentUserId) || context.id === context.currentUserId
+            || (context.userId != null && context.userId !== context.id) || context.guildId != null
+            || (account !== undefined && account !== context.currentUserId)) return;
+        const place = getPlace();
+        if (place?.currentUserId !== context.currentUserId || place.guildId != null || (place.channelId != null && !isSnowflake(place.channelId))
+            || (context.channelId != null && context.channelId !== place.channelId)) return;
+        return { peer: context.id, account: context.currentUserId, foreground: place.channelId ?? null };
+    }
+
+    function isCurrentPrivate(selection: PrivateSelection, ticket: object) {
+        const place = getPlace();
+        return active && settings.previewMessageEnabled === true && settings.previewMessageIncludeDms === true && request === ticket
+            && (account === undefined || account === selection.account) && place?.currentUserId === selection.account
+            && place.guildId == null && (place.channelId ?? null) === selection.foreground;
+    }
+
     async function expire(opened: RevocablePage) {
         try { await sleep(pageLifetimeMs); }
         finally {
             if (page === opened) invalidate();
         }
+    }
+
+    function showSections(sections: Section[], current: () => boolean, title: string, empty: string) {
+        if (!current()) return;
+        if (!sections.length) {
+            ui.toast?.(empty);
+            return;
+        }
+        const opened = open({ title, sections });
+        if (!current()) {
+            opened.revoke();
+            return;
+        }
+        page = opened;
+        void expire(opened).catch(() => undefined);
     }
 
     async function preview(context: MenuContext) {
@@ -157,29 +203,38 @@ export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean
         if (!isCurrent(selected, ticket)) return;
         try {
             const rows = await read<Row>(recentTextSql, selected.account, guildKey + ":" + channelKey, channelKey, selected.channel, selected.guild);
-            if (!isCurrent(selected, ticket)) return;
-            const sections = makeSections(rows, selected);
-            if (!sections.length) {
-                ui.toast?.("Aucun message texte récent en cache dans ce salon.");
-                return;
-            }
-            const opened = open({ title: "Aperçu de la conversation", sections });
-            if (!isCurrent(selected, ticket)) {
-                opened.revoke();
-                return;
-            }
-            page = opened;
-            void expire(opened).catch(() => undefined);
+            showSections(makeSections(rows, selected.channel), () => isCurrent(selected, ticket),
+                "Aperçu de la conversation", "Aucun message texte récent en cache dans ce salon.");
         } catch {
             if (isCurrent(selected, ticket)) ui.toast?.("Aperçu indisponible sur cet appareil.");
         }
     }
 
-    remove = ui.addMenuAction({
+    async function previewPrivate(context: MenuContext) {
+        const selected = selectPrivate(context);
+        if (!selected) return;
+        invalidate();
+        const ticket = request = {};
+        const current = () => isCurrentPrivate(selected, ticket);
+        try {
+            const result = await readPrivateConversationPreview({ sql: read }, selected, current);
+            if (!current()) return;
+            showSections(result ? makeSections(result.rows, result.channelId, true) : [], current,
+                "Aperçu de la conversation privée", "Aucun message texte récent en cache pour ce contact.");
+        } catch { if (current()) ui.toast?.("Aperçu privé indisponible sur cet appareil."); }
+    }
+
+    const removeChannel = ui.addMenuAction({
         target: "channel",
         label: "Aperçu de la conversation",
         visible: context => Boolean(select(context)),
         onPress(context) { void preview(context); }
+    });
+    const removePrivate = ui.addMenuAction({
+        target: "user",
+        label: "Aperçu de la conversation privée",
+        visible: context => Boolean(selectPrivate(context)),
+        onPress(context) { void previewPrivate(context); }
     });
     host.onAccountSwitch(id => {
         account = isSnowflake(id) ? id : null;
@@ -188,9 +243,10 @@ export function registerPreviewMessage(host: Host, defaults: { enabled?: boolean
     host.onUnload(() => {
         active = false;
         invalidate();
-        try { remove?.(); } catch { }
-        remove = undefined;
+        for (const remove of [removeChannel, removePrivate]) {
+            try { remove?.(); } catch { }
+        }
     });
 
-    return { title: "Aperçu des conversations", description: "Ouvre les messages texte récents du cache depuis le menu d’un salon." };
+    return { title: "Aperçu des conversations", description: "Ouvre les messages texte récents du cache depuis le menu d’un salon ou d’un contact." };
 }

@@ -13,17 +13,20 @@ const otherChannel = "222222222222222224";
 const foreground = "222222222222222225";
 const guild = "222222222222222226";
 const otherGuild = "222222222222222227";
+const peer = "222222222222222228";
 const id = delta => String(222222222222222230n + BigInt(delta));
 const pad = value => value.padStart(20, "0");
 const key = (prefix, value) => pad(prefix) + ":" + pad(value);
 const context = { id: channel, channelId: channel, target: "channel", currentUserId: owner };
+const privateContext = { id: peer, userId: peer, target: "user", currentUserId: owner };
 const row = (content, number = 1) => ({ id: id(number), author: "Test", channel, content });
 
-function fixture({ responder = async () => [], stock = false, enabled = true, opened } = {}) {
-    let action, schema, switchAccount, unload;
-    let removed = false;
+function fixture({ responder = async () => [], stock = false, enabled = true, includeDms = false, opened } = {}) {
+    let schema, switchAccount, unload;
+    const actions = new Map();
+    const removed = new Set();
     const place = { channelId: foreground, guildId: guild, currentUserId: owner };
-    const states = { previewMessageEnabled: enabled };
+    const states = { previewMessageEnabled: enabled, previewMessageIncludeDms: includeDms };
     const queries = [];
     const toasts = [];
     const pages = [];
@@ -34,8 +37,8 @@ function fixture({ responder = async () => [], stock = false, enabled = true, op
             currentPlace: () => ({ ...place }),
             toast: value => toasts.push(value),
             addMenuAction(spec) {
-                action = spec;
-                return () => { removed = true; };
+                actions.set(spec.target, spec);
+                return () => { removed.add(spec.target); };
             },
             ...(!stock && { openRevocablePage(options) {
                 const page = { ...options, revoked: false, revoke() { this.revoked = true; } };
@@ -51,12 +54,15 @@ function fixture({ responder = async () => [], stock = false, enabled = true, op
         sleep: milliseconds => new Promise(resolve => timers.push({ milliseconds, resolve })),
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; }
-    }, { enabled });
+    }, { enabled, includeDms });
     return {
-        result, action, place, queries, pages, toasts, timers, switchAccount, unload,
-        get removed() { return removed; },
+        result, action: actions.get("channel"), privateAction: actions.get("user"), place, queries, pages, toasts, timers, switchAccount, unload,
+        get removed() { return removed.has("channel"); },
+        get removedPrivate() { return removed.has("user"); },
         disable() { states.previewMessageEnabled = false; schema.previewMessageEnabled.onChange(); },
-        async press(selected = context) { action.onPress(selected); await setImmediate(); }
+        toggleDms(value) { states.previewMessageIncludeDms = value; schema.previewMessageIncludeDms.onChange(); },
+        async press(selected = context) { actions.get("channel").onPress(selected); await setImmediate(); },
+        async pressPrivate(selected = privateContext) { actions.get("user").onPress(selected); await setImmediate(); }
     };
 }
 
@@ -144,6 +150,98 @@ test("revokes an existing view and discards a pending result on stale account, g
 });
 
 const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
+
+test("private previews are opt-in and available only for a scoped native contact menu", async () => {
+    const f = fixture();
+    assert.equal(f.privateAction.target, "user");
+    f.place.guildId = null;
+    f.place.channelId = null;
+    assert.equal(f.privateAction.visible(privateContext), false);
+    f.toggleDms(true);
+    assert.equal(f.privateAction.visible(privateContext), true);
+    for (const invalid of [
+        { ...privateContext, target: "channel" }, { ...privateContext, id: owner, userId: owner },
+        { ...privateContext, userId: otherAccount }, { ...privateContext, currentUserId: otherAccount },
+        { ...privateContext, channelId: channel }, { ...privateContext, guildId: guild }
+    ]) {
+        assert.equal(f.privateAction.visible(invalid), false);
+        await f.pressPrivate(invalid);
+    }
+    f.place.guildId = guild;
+    await f.pressPrivate();
+    assert.deepEqual(f.queries, []);
+    f.unload();
+    assert.equal(f.removed, true);
+    assert.equal(f.removedPrivate, true);
+});
+
+test("reads only the selected account's exact direct conversation, concealing secrets and hidden rows", { skip: !DatabaseSync }, async t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE messages(k TEXT PRIMARY KEY, v TEXT)");
+    const put = (table, id, doc) => db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(id, JSON.stringify(doc));
+    const direct = (id, contact, extra = {}) => put("channels", key("0", id), { id, type: 1, recipients: [{ id: contact }], ...extra });
+    const add = (number, content, at = channel, extra = {}) => put("messages", key(at, id(number)),
+        { id: id(number), channel_id: at, type: 0, content, author: { id: peer, username: "Cache" }, ...extra });
+    put("meta", "me", { id: owner });
+    direct(channel, peer);
+    direct(otherChannel, otherAccount);
+    direct(foreground, otherAccount, { type: 3 });
+    add(1, "Message de l’interlocuteur ||masqué||");
+    add(2, "Réponse de la personne connectée", channel, { type: 19, author: { id: owner, username: "Moi" } });
+    add(3, "ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    add(4, "Masqué par les drapeaux", channel, { flags: 1 << 6 });
+    add(5, "Masqué après suppression", channel, { deleted: true });
+    add(6, "Auteur étranger", channel, { author: { id: otherAccount } });
+    add(7, "Hors conversation", otherChannel);
+    add(8, "Caché dans un salon de serveur", channel, { guild_id: guild });
+    const f = fixture({ includeDms: true, responder: async (query, params) => db.prepare(query)
+        .all(Object.fromEntries(params.map((value, index) => [index + 1, value]))) });
+    // At Home the SDK omits guild and channel; the visible user menu supplies the contact.
+    delete f.place.channelId;
+    delete f.place.guildId;
+    await f.pressPrivate();
+    assert.deepEqual(f.pages[0].sections.map(item => item.text), [
+        "Message de l’interlocuteur [spoiler masqué]", "Réponse de la personne connectée", "[valeur masquée]"
+    ]);
+    assert.deepEqual(f.queries[0].params, [owner, peer]);
+    assert.deepEqual(f.queries[1].params.slice(0, 5), [owner, key("0", channel), channel, "", peer]);
+    assert.equal(f.pages[0].title, "Aperçu de la conversation privée");
+
+    f.place.channelId = foreground;
+    await f.pressPrivate();
+    assert.equal(f.pages.length, 2);
+    direct(foreground, otherAccount, { type: 0 });
+    await f.pressPrivate();
+    assert.equal(f.pages.length, 2, "a foreground ID must also identify a private channel in the cache");
+
+    f.place.channelId = null;
+    direct(otherChannel, peer);
+    await f.pressPrivate();
+    assert.equal(f.pages.length, 2, "an ambiguous contact must not expose either conversation");
+    direct(otherChannel, otherAccount);
+    put("meta", "me", { id: otherAccount });
+    await f.pressPrivate();
+    assert.equal(f.pages.length, 2, "a different account's cache cannot be used");
+});
+
+test("private preview reads are cancelled by an account change, navigation or disabling the private option", async () => {
+    const pending = Promise.withResolvers();
+    let queries = 0;
+    const f = fixture({ includeDms: true, responder: async () => ++queries === 1 ? [{ id: channel }] : pending.promise });
+    f.place.guildId = null;
+    f.place.channelId = null;
+    await f.pressPrivate();
+    assert.equal(queries, 2);
+    f.toggleDms(false);
+    f.toggleDms(true);
+    f.place.channelId = otherChannel;
+    f.switchAccount(otherAccount);
+    pending.resolve([row("lieu devenu obsolète")]);
+    await setImmediate();
+    assert.deepEqual(f.pages, []);
+});
+
 test("the SQLite query exposes only recent validated text in the exact selected guild, channel and account", { skip: !DatabaseSync }, async t => {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
