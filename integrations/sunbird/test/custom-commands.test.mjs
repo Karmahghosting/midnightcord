@@ -5,19 +5,25 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { registerCustomCommands } from "../custom-commands.mts";
 
 const firstAccount = "123456789012345678";
 const secondAccount = "234567890123456789";
 
-function fixture({ enabled = true, canCopy = true, stored = new Map(), migration = false, composer = false, reserved = [] } = {}) {
-    let command, switchAccount, unload, changeSetting;
+function fixture({
+    enabled = true, canCopy = true, stored = new Map(), migration = false, composer = false, reserved = [],
+    native = false, withCommands = true, chooseLocalFile
+} = {}) {
+    let command, switchAccount, unload, changeSetting, launcher;
     const commands = new Map(reserved.map(name => [name, { name, external: true }]));
     const settings = { customCommandsEnabled: false };
     const state = { reads: 0, writes: 0 };
     const copied = [];
     const opened = [];
+    const pages = [];
+    const notices = [];
     const place = { currentUserId: firstAccount, channelId: "323456789012345678" };
     const module = registerCustomCommands({
         settings: {
@@ -25,10 +31,11 @@ function fixture({ enabled = true, canCopy = true, stored = new Map(), migration
                 assert.equal(schema.customCommandsEnabled.type, "switch");
                 settings.customCommandsEnabled = schema.customCommandsEnabled.default;
                 changeSetting = schema.customCommandsEnabled.onChange;
+                launcher = schema.customCommandsOpen;
                 return settings;
             }
         },
-        commands: {
+        commands: withCommands ? {
             register(registered) {
                 if (registered.name === "midnightcord-tags") command = registered;
                 commands.set(registered.name, registered);
@@ -37,14 +44,24 @@ function fixture({ enabled = true, canCopy = true, stored = new Map(), migration
                 };
             },
             ...(composer && { list: () => [...commands.values()] })
-        },
+        } : undefined,
         storage: {
             get(key) { state.reads++; return stored.get(key); },
             set(key, data) { state.writes++; stored.set(key, data); }
         },
         ui: {
             ...(canCopy && { copy(value) { copied.push(value); } }),
-            ...((composer || migration) && { currentPlace: () => ({ ...place }) }),
+            ...((composer || migration || native) && { currentPlace: () => ({ ...place }) }),
+            ...(native && {
+                supportsRevocablePageInput: true,
+                chooseLocalFile,
+                openRevocablePage(spec) {
+                    const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
+                    pages.push(page);
+                    return page;
+                },
+                toast(text) { notices.push(text); }
+            }),
             ...(migration && {
                 showSheet(sheet) {
                     const pending = Promise.withResolvers();
@@ -57,7 +74,17 @@ function fixture({ enabled = true, canCopy = true, stored = new Map(), migration
         onUnload(listener) { unload = listener; }
     }, { enabled });
     return {
-        command, commands, module, settings, state, stored, copied, switchAccount, unload, place, opened,
+        command, commands, module, settings, state, stored, copied, switchAccount, unload, place, opened, pages, notices, launcher,
+        press(label) {
+            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+            assert.ok(button, label);
+            button.onPress();
+        },
+        field(label) {
+            const field = pages.at(-1).sections.find(section => section.type === "input" && section.label === label);
+            assert.ok(field, label);
+            return field;
+        },
         setEnabled(value) {
             settings.customCommandsEnabled = value;
             changeSetting();
@@ -303,4 +330,155 @@ test("enforces storage and preview limits while preserving valid existing models
     assert.match(run("create", { name: "another", body: "Un modèle" }), /Impossible d’accéder/);
     assert.equal(state.writes, 32);
     assert.deepEqual(stored.get(existingKey), [{ name: "../invalid", body: "données inattendues" }]);
+});
+
+test("settings and Backpack can create, rename, edit and delete models without command support", () => {
+    const f = fixture({ native: true, withCommands: false, enabled: false });
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    assert.equal(f.commands.size, 0);
+    assert.equal(f.launcher.type, "button");
+    assert.equal(f.launcher.onPress, f.module.buttons[0].onPress);
+    f.launcher.onPress();
+    assert.match(f.notices.at(-1), /Active CustomCommands/);
+    assert.deepEqual(f.state, { reads: 0, writes: 0 });
+    f.setEnabled(true);
+    f.launcher.onPress();
+    f.press("Créer un modèle");
+    const stale = f.field("Nom du modèle");
+    stale.onSubmit("Greet");
+    assert.equal(f.pages.at(-2).revoked, true);
+    stale.onSubmit("different");
+    assert.equal(f.field("Nom du modèle").initial, "Greet");
+    f.field("Début du texte").onSubmit("Bonjour {{nom de famille}}");
+    f.press("Enregistrer");
+    assert.match(f.notices.at(-1), /texte valide/);
+    assert.equal(f.state.writes, 0);
+    f.field("Début du texte").onSubmit("Bonjour {{nom=Alice}}\\n");
+    f.field("Suite du texte (facultative)").onSubmit("Bienvenue");
+    f.press("Enregistrer");
+    assert.deepEqual(f.stored.get(key), [{ name: "greet", body: "Bonjour {{nom=Alice}}\\nBienvenue" }]);
+    f.press("greet");
+    assert.equal(f.pages.at(-1).sections[0].text, "Bonjour {{nom=Alice}}\nBienvenue");
+    f.press("Modifier le modèle");
+    f.field("Nom du modèle").onSubmit("salut");
+    f.field("Début du texte").onSubmit("Bonjour {{nom=Alice}}\\nÀ bientôt");
+    f.press("Enregistrer");
+    assert.deepEqual(f.stored.get(key), [{ name: "salut", body: "Bonjour {{nom=Alice}}\\nÀ bientôt" }]);
+    f.press("salut");
+    f.press("Supprimer le modèle…");
+    assert.match(f.pages.at(-1).title, /Supprimer le modèle « salut »/);
+    assert.equal(f.state.writes, 2);
+    f.press("Annuler");
+    assert.equal(f.state.writes, 2);
+    f.press("Supprimer le modèle…");
+    f.press("Supprimer ce modèle");
+    assert.deepEqual(f.stored.get(key), []);
+    assert.equal(f.state.writes, 3);
+    assert.deepEqual(f.copied, []);
+});
+
+test("native editing preserves exact legacy multiline text and the full UTF-16 length limit", () => {
+    const original = "a".repeat(1_023) + "🌙" + "\n" + "b".repeat(574);
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    const f = fixture({ native: true, stored: new Map([[key, [{ name: "legacy", body: original }]]]) });
+    assert.equal(original.length, 1_600);
+    f.launcher.onPress();
+    f.press("legacy");
+    f.press("Modifier le modèle");
+    assert.equal(f.field("Début du texte").initial.length, 1_023);
+    assert.equal(f.field("Remplacer la suite du texte").initial, undefined);
+    f.field("Nom du modèle").onSubmit("renamed");
+    f.press("Enregistrer");
+    assert.deepEqual(f.stored.get(key), [{ name: "renamed", body: original }]);
+    f.press("renamed");
+    f.press("Modifier le modèle");
+    f.field("Remplacer la suite du texte").onSubmit("🌙" + "b".repeat(575));
+    f.press("Enregistrer");
+    assert.equal(f.stored.get(key)[0].body, "a".repeat(1_023) + "🌙" + "b".repeat(575));
+});
+
+test("native editors and deletion confirmations cannot overwrite changes or cross a foreground switch", () => {
+    const f = fixture({ native: true, composer: true });
+    f.run("create", { name: "local", body: "First" });
+    f.launcher.onPress();
+    f.press("local");
+    f.press("Modifier le modèle");
+    f.field("Début du texte").onSubmit("Draft");
+    f.run("edit", { name: "local", body: "Changed elsewhere" });
+    f.press("Enregistrer");
+    assert.match(f.notices.at(-1), /Ce modèle a changé/);
+    assert.equal(f.run("preview", { name: "local" }), "Changed elsewhere");
+
+    f.press("Annuler");
+    f.press("Supprimer le modèle…");
+    const staleConfirmation = f.pages.at(-1);
+    const confirm = staleConfirmation.sections[0].buttons[0].onPress;
+    f.run("edit", { name: "local", body: "Another change" });
+    confirm();
+    assert.match(f.notices.at(-1), /Ce modèle a changé/);
+    assert.equal(f.run("preview", { name: "local" }), "Another change");
+    f.press("local");
+    f.press("Supprimer le modèle…");
+    const foreign = f.pages.at(-1);
+    const foreignConfirm = foreign.sections[0].buttons[0].onPress;
+    f.switchAccount(secondAccount);
+    assert.equal(foreign.revoked, true);
+    foreignConfirm();
+    f.launcher.onPress();
+    assert.match(f.notices.at(-1), /actif n’a pas pu être identifié/);
+    assert.equal(f.state.writes, 3);
+    f.place.currentUserId = secondAccount;
+    f.launcher.onPress();
+    assert.match(f.pages.at(-1).sections[0].text, /Aucun modèle/);
+    f.setEnabled(false);
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.setEnabled(true);
+    f.launcher.onPress();
+    f.unload();
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("native Classic import requires an explicit replace choice and revokes confirmation on context change", async () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    const tagsList = { local: { name: "local", message: "Classic" }, hi: { name: "hi", message: "Salut" } };
+    const originals = new Map([[key, [{ name: "local", body: "Native" }]]]);
+    const selections = [];
+    const f = fixture({ native: true, withCommands: false, migration: true, stored: originals, chooseLocalFile(options) {
+        assert.deepEqual(options, { maxBytes: 8 * 1024 * 1024 });
+        const data = Buffer.from(JSON.stringify({ settings: { plugins: { CustomCommands: { tagsList } } } }));
+        selections.push(data);
+        return data;
+    } });
+    f.launcher.onPress();
+    f.press("Importer un export Classic…");
+    await setImmediate();
+    assert.equal(f.opened.length, 1);
+    assert.equal(f.state.writes, 0);
+    assert.ok(selections[0].every(byte => byte === 0));
+    assert.deepEqual(f.opened[0].sheet.options, ["Ajouter les nouveaux modèles", "Importer et remplacer les noms identiques", "Annuler"]);
+    f.opened[0].approve(0);
+    await setImmediate();
+    assert.deepEqual(f.stored.get(key), [{ name: "local", body: "Native" }, { name: "hi", body: "Salut" }]);
+    f.press("Importer un export Classic…");
+    await setImmediate();
+    f.opened[1].approve(1);
+    await setImmediate();
+    assert.equal(f.state.writes, 1);
+    assert.equal(f.stored.get(key)[0].body, "Native");
+
+    f.press("Importer un export Classic…");
+    await setImmediate();
+    f.switchAccount(secondAccount);
+    f.opened[2].approve(0);
+    await setImmediate();
+    assert.equal(f.state.writes, 1);
+    assert.equal(f.stored.get(key)[0].body, "Native");
+    f.switchAccount(firstAccount);
+    f.launcher.onPress();
+    f.press("Importer un export Classic…");
+    await setImmediate();
+    f.opened[3].approve(0);
+    await setImmediate();
+    assert.equal(f.stored.get(key)[0].body, "Classic");
+    assert.equal(f.state.writes, 2);
 });
