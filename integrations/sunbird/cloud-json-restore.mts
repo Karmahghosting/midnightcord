@@ -220,51 +220,67 @@ export function isSunbirdCloudThemeFile(value: unknown): value is string {
     return safeThemeName(value) && /\.theme\.css$/i.test(value) && readSunbirdThemeSelection([value])?.[0] === value;
 }
 
-async function readThemeAddition(
+export type SunbirdCloudThemeUpdate = { operation: "append"; file: string; } | { operation: "mirror"; file: string | null; };
+
+async function readThemeUpdate(
     cloud: Pick<Cloud, "getSettings">,
     session: DecryptSession,
     entry: CloudManifestEntry,
-    file: string,
+    update: SunbirdCloudThemeUpdate,
     isCurrent: () => boolean
 ) {
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
-    if (!isSunbirdCloudThemeFile(file)) throw new SunbirdCloudJsonError("invalid_request");
+    const { file } = update;
+    if (!isSunbirdCloudThemeFile(file) && (update.operation !== "mirror" || file !== null)) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
     const backup = await readSettingsBackup(cloud, session, entry);
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
     const { settings } = parseBackupObject(backup);
-    const selection = Object.hasOwn(settings, "enabledThemes") ? settings.enabledThemes : [];
-    if (!Array.isArray(selection) || selection.length > MAX_THEMES || !selection.every(value =>
+    const hasSelection = Object.hasOwn(settings, "enabledThemes");
+    const selection = hasSelection ? settings.enabledThemes : [];
+    if (!Array.isArray(selection) || selection.length > MAX_THEMES || !selection.every((value): value is string =>
         safeThemeName(value) || (typeof value === "string" && readSunbirdThemeSelection([value])?.[0] === value)
     )) {
         throw new SunbirdCloudJsonError("invalid_request");
     }
-    const alreadyPresent = selection.includes(file);
-    if (!alreadyPresent && selection.length >= MAX_THEMES) throw new SunbirdCloudJsonError("capacity");
-    return { backup, settings, selection, alreadyPresent };
+    if (update.operation === "append") {
+        if (selection.includes(update.file)) return { backup, settings, selection, next: undefined };
+        if (selection.length >= MAX_THEMES) throw new SunbirdCloudJsonError("capacity");
+        return { backup, settings, selection, next: [...selection, update.file] };
+    }
+
+    if (selection.some(value => /[\p{Cc}\p{Bidi_Control}\u2028\u2029\uD800-\uDFFF]/u.test(value))) {
+        throw new SunbirdCloudJsonError("invalid_request");
+    }
+    const localSelection = file === null ? [] : [file];
+    const unchanged = hasSelection && selection.length === localSelection.length && selection.every((value, i) => value === localSelection[i]);
+    return { backup, settings, selection, next: unchanged ? undefined : localSelection };
 }
 
-export async function checkSunbirdCloudJsonThemeAddition(
+export async function reviewSunbirdCloudJsonThemeUpdate(
     cloud: Pick<Cloud, "getSettings">,
     session: DecryptSession,
     entry: CloudManifestEntry,
-    file: string,
+    update: SunbirdCloudThemeUpdate,
     isCurrent: () => boolean
 ) {
-    return (await readThemeAddition(cloud, session, entry, file, isCurrent)).alreadyPresent;
+    const { selection, next } = await readThemeUpdate(cloud, session, entry, update, isCurrent);
+    return { selection, changed: next !== undefined };
 }
 
-export async function writeSunbirdCloudJsonThemeAddition(
+export async function writeSunbirdCloudJsonThemeUpdate(
     cloud: Pick<Cloud, "getSettings" | "putSettings">,
     session: WriteSession,
     entry: CloudManifestEntry,
-    file: string,
+    update: SunbirdCloudThemeUpdate,
     nonceSource: SunbirdCloudNonceSource,
     isCurrent: () => boolean
 ) {
-    const { backup, settings, selection, alreadyPresent } = await readThemeAddition(cloud, session, entry, file, isCurrent);
+    const { backup, settings, next } = await readThemeUpdate(cloud, session, entry, update, isCurrent);
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
-    if (alreadyPresent) return entry;
-    settings.enabledThemes = [...selection, file];
+    if (!next) return entry;
+    settings.enabledThemes = next;
     const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
     return putSettings(cloud, entry.etag, ciphertext, isCurrent);
 }

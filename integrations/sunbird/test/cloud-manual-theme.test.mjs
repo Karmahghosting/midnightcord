@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
-import { cloudThemeUploadTitle } from "../cloud-manual-theme.mts";
+import { cloudThemeMirrorTitle, cloudThemeUploadTitle } from "../cloud-manual-theme.mts";
 
 const { checksumBytes, createCloudKey, decryptCloudPayload, deriveCloudAuthorization, encryptCloudPayload } = cloudCrypto;
 const account = "123456789012345678";
@@ -89,7 +89,7 @@ async function fixture(t, { foreground = true, themesSupported = true } = {}) {
             toast: text => notices.push(text),
             async showSheet(sheet) {
                 if (sheet.options.includes(state.mode)) return sheet.options.indexOf(state.mode);
-                assert.equal(sheet.title, cloudThemeUploadTitle);
+                assert.ok([cloudThemeUploadTitle, cloudThemeMirrorTitle].includes(sheet.title));
                 previews.push(sheet);
                 return state.review();
             }
@@ -99,7 +99,7 @@ async function fixture(t, { foreground = true, themesSupported = true } = {}) {
     await command.execute("", { currentUserId: account, channelId: channel, options: { fichier: { data: Buffer.from(key) } } });
     assert.equal(cloud.isActive(), true);
     return {
-        action: () => cloud.manualButtons.find(({ label }) => label === cloudThemeUploadTitle)?.onPress,
+        action: (title = cloudThemeUploadTitle) => cloud.manualButtons.find(({ label }) => label === title)?.onPress,
         state, requests, previews, notices, replaceBackup,
         revision: () => remote.entry.etag,
         async plaintext() { return JSON.parse(await decryptCloudPayload(key, Buffer.from(remote.data, "base64url"))); }
@@ -217,4 +217,99 @@ test("manual Cloud theme action requires a positively identified foreground acco
     const unsupported = await fixture(t, { themesSupported: false });
     await unsupported.action()();
     assert.deepEqual(unsupported.requests, []);
+});
+
+test("mirroring the installed base theme replaces only the explicitly reviewed list in the encrypted backup", async t => {
+    const result = await fixture(t);
+    const backup = {
+        ...baseSettings, quickCss: ".legacy {}",
+        settings: { ...baseSettings.settings, enabledThemeLinks: ["https://example.invalid/ignore.theme.css"] }
+    };
+    await result.replaceBackup(backup);
+    const revision = result.revision();
+    const action = result.action(cloudThemeMirrorTitle);
+    assert.ok(action);
+    result.state.review = () => {
+        assert.deepEqual(result.requests.map(({ method }) => method), ["GET", "GET"]);
+        assert.match(result.previews[0].text, /v2[\s\S]*Première\.css[\s\S]*Aurore\.theme\.css[\s\S]*Paysage\.theme\.json[\s\S]*Après remplacement[\s\S]*Nuit\.theme\.css/u);
+        assert.deepEqual(result.previews[0].options, ["Remplacer la sélection Cloud", "Annuler"]);
+        return 0;
+    };
+    await action();
+    assert.deepEqual(result.requests.map(({ method }) => method), ["GET", "GET", "GET", "PUT"]);
+    assert.equal(result.requests.at(-1).match, revision);
+    assert.doesNotMatch(result.requests.at(-1).body, /Nuit\.theme\.css|ClassicOnly/u);
+    assert.deepEqual(await result.plaintext(), { ...backup, settings: { ...backup.settings, enabledThemes: [selectedFile] } });
+
+    result.requests.length = 0;
+    await action();
+    assert.deepEqual(result.requests.map(({ method }) => method), ["GET", "GET"]);
+    assert.equal(result.previews.length, 1);
+    assert.match(result.notices.at(-1), /déjà cette sélection/u);
+});
+
+test("an inactive local base theme writes an explicit empty file list, even if the backup had no selection", async t => {
+    const result = await fixture(t);
+    const action = result.action(cloudThemeMirrorTitle);
+    result.state.activeFiles = [{ id: selectedFile, active: false }];
+    await action();
+    assert.match(result.previews.at(-1).text, /Après remplacement\nAucun fichier de thème/u);
+    assert.deepEqual(await result.plaintext(), { ...baseSettings, settings: { ...baseSettings.settings, enabledThemes: [] } });
+
+    result.state.activeFiles = [];
+    const backup = { settings: { plugins: { ClassicOnly: { enabled: true } } } };
+    await result.replaceBackup(backup);
+    await action();
+    assert.deepEqual(await result.plaintext(), { settings: { ...backup.settings, enabledThemes: [] } });
+
+    result.requests.length = 0;
+    await action();
+    assert.deepEqual(result.requests.map(({ method }) => method), ["GET", "GET"]);
+});
+
+test("theme mirroring requires reliable local and reviewed Cloud selections through dispatch", async t => {
+    const result = await fixture(t);
+    const action = result.action(cloudThemeMirrorTitle);
+    for (const activeFiles of [
+        undefined, [{ id: selectedFile }],
+        [{ id: "local.theme.json", active: true }],
+        [{ id: selectedFile, active: true }, { id: selectedFile, active: false }]
+    ]) {
+        result.state.activeFiles = activeFiles;
+        await action();
+    }
+    assert.deepEqual(result.requests, []);
+
+    result.state.activeFiles = [{ id: selectedFile, active: false }];
+    await result.replaceBackup({ settings: { ...baseSettings.settings, enabledThemes: ["unsafe\u202edirection.css"] } });
+    await action();
+    assert.equal(result.previews.length, 0);
+
+    await result.replaceBackup(baseSettings);
+    for (const review of [
+        () => 1,
+        () => { result.state.account = otherAccount; return 0; },
+        () => { result.state.activeFiles = [{ id: selectedFile, active: true }]; return 0; }
+    ]) {
+        result.state.account = account;
+        result.state.activeFiles = [];
+        result.state.review = review;
+        await action();
+    }
+    result.state.activeFiles = [];
+    result.state.review = () => 0;
+    result.state.onNonce = () => { result.state.activeFiles = [{ id: selectedFile, active: true }]; };
+    await action();
+    assert.equal(result.previews.length, 4);
+    assert.ok(result.requests.every(({ method }) => method === "GET"));
+    assert.deepEqual(await result.plaintext(), baseSettings);
+
+    const winner = { settings: { ...baseSettings.settings, enabledThemes: ["Classic concurrent.css"] } };
+    result.state.onNonce = () => {};
+    result.state.beforeWrite = () => result.replaceBackup(winner);
+    const revision = result.revision();
+    await action();
+    assert.equal(result.requests.at(-1).match, revision);
+    assert.deepEqual(await result.plaintext(), winner);
+    assert.match(result.notices.at(-1), /sauvegarde a changé/u);
 });

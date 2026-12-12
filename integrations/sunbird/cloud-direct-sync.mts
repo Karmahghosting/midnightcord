@@ -12,7 +12,7 @@ import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-jso
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload, type SunbirdDownloadedSetting } from "./cloud-manual-download.mjs";
 import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
-import { cloudThemeUploadTitle, runManualCloudThemeUpload } from "./cloud-manual-theme.mjs";
+import { cloudThemeMirrorTitle, cloudThemeUploadTitle, runManualCloudThemeUpload } from "./cloud-manual-theme.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudCheckpointItem, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
 import { createUploadCheckpoint } from "./cloud-upload-checkpoint.mjs";
 import { createSunbirdUploadProgress, type SunbirdUploadItem, type SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
@@ -608,11 +608,11 @@ export function registerSunbirdCloudDirect<Baseline>(
             && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
     }
 
-    async function runManualTransfer(direction: "upload" | "uploadTheme" | "download" | "downloadWasm", expected?: Session) {
+    async function runManualTransfer(direction: "upload" | "uploadTheme" | "mirrorTheme" | "download" | "downloadWasm", expected?: Session) {
         const current = session;
         if (!current || (expected && expected !== current) || !isCurrent(current) || current.actionOpen) return;
         const onlyWasm = direction === "downloadWasm";
-        const onlyTheme = direction === "uploadTheme";
+        const onlyTheme = direction === "uploadTheme" || direction === "mirrorTheme";
         if (direction === "upload" && !canUploadManually(current)) return;
         if (onlyTheme && !canUploadTheme(current)) return;
         const download = direction === "download";
@@ -634,6 +634,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (onlyTheme) {
                     await runManualCloudThemeUpload({
                         cloud, crypto, nonceSource, themes, ui, active,
+                        operation: direction === "mirrorTheme" ? "mirror" : "append",
                         setDispatchGuard(check) { current.themeUploadGuard = check; }
                     });
                     return;
@@ -1218,7 +1219,10 @@ export function registerSunbirdCloudDirect<Baseline>(
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
                     ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload", current) }] : []),
-                ...(canUploadTheme(current) ? [{ label: cloudThemeUploadTitle, onPress: () => runManualTransfer("uploadTheme", current) }] : [])
+                ...(canUploadTheme(current) ? [
+                    { label: cloudThemeUploadTitle, onPress: () => runManualTransfer("uploadTheme", current) },
+                    { label: cloudThemeMirrorTitle, onPress: () => runManualTransfer("mirrorTheme", current) }
+                ] : [])
             ];
         },
         readThemeSelection() {
