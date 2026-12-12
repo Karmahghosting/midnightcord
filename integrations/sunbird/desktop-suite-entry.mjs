@@ -49,6 +49,7 @@ import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPinDms } from "./pin-dms.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
+import { registerOpenInApp } from "./open-in-app.mts";
 import { registerQuickReply } from "./quick-reply.mts";
 import { registerQuoter } from "./quoter.mts";
 import { registerRecentDmSwitcher } from "./recent-dm-switcher.mts";
@@ -138,6 +139,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],
         [registerNoReplyMention(host, preferences.NoReplyMention), "noReplyMentionEnabled"],
+        [registerOpenInApp(host, preferences.OpenInApp), "openInAppEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],
         [registerRelationshipNotifier(host, preferences.RelationshipNotifier), "relationshipNotifierEnabled"],

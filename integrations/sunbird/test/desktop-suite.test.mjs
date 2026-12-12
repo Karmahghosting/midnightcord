@@ -15,7 +15,7 @@ async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
-    guildUpdates = false, relationshipUpdates = false, initialSettings = {}
+    guildUpdates = false, relationshipUpdates = false, openSpotifyResource, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -109,6 +109,7 @@ async function startFixture(entry, {
         },
         ui: {
             ...replyDrafts,
+            ...(openSpotifyResource && { openSpotifyResource }),
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             ...(cacheUi && {
@@ -160,6 +161,33 @@ async function startFixture(entry, {
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
         menuActions, shortcuts, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
 }
+
+test("desktop OpenInApp registers a native Spotify action only with the host's Spotify handoff", async () => {
+    const opens = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        openSpotifyResource(...args) { opens.push(args); }
+    });
+    const channelId = "223456789012345678";
+    const messageId = "423456789012345678";
+    const trackId = "1A2b3C4d5E6f7G8h9I0jKl";
+    const context = {
+        currentUserId: account, channelId, messageId,
+        message: { id: messageId, channel_id: channelId, content: "https://open.spotify.com/track/" + trackId + "?si=private" }
+    };
+    const action = f.messageActions.find(entry => entry.label === "Ouvrir dans Spotify");
+    assert.equal(f.descriptor.openInAppEnabled.default, false);
+    assert.equal(action.visible(context), false);
+    f.values.openInAppEnabled = true;
+    assert.equal(action.visible(context), true);
+    assert.deepEqual(opens, []);
+    action.onPress(context);
+    assert.deepEqual(opens, [["track", trackId]]);
+
+    const older = await startFixture("desktop-suite-entry.mjs", { cacheUi: true });
+    assert.equal(older.descriptor.openInAppEnabled, undefined);
+    assert.ok(older.messageActions.every(entry => entry.label !== "Ouvrir dans Spotify"));
+});
 
 test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {

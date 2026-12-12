@@ -12,13 +12,17 @@ type Place = { currentUserId: string | null; guildId?: string | null; channelId:
 type Incoming = { id?: unknown; ids?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; edited_timestamp?: unknown; };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; };
 type Button = { label: string; danger?: boolean; onPress(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(value: string): void; };
 type Page = { revoke(): void; };
 type MentionKind = "received" | "edited";
 type Filter = "all" | "unread" | MentionKind;
+type MentionSearch = { query: string; id?: string; from?: string; message?: string; after?: number; before?: number; };
 type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deleted?: true; };
 type Preview = { entry: Entry; expiresAt?: number; };
-type Session = { scope: MessageLogScope; expiresAt: number; filter: Filter; pending: Set<string>; entries: Map<string, Entry | undefined>; };
+type Session = {
+    scope: MessageLogScope; expiresAt: number; filter: Filter; search: MentionSearch; pending: Set<string>; entries: Map<string, Entry | undefined>;
+};
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Header = { remove?(): void; };
 
@@ -41,6 +45,7 @@ interface Host {
         currentPlace?(): Place;
         addHeaderButton?(options: { label: string; icon: string; onPress(): void; }): () => void;
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
@@ -58,6 +63,7 @@ const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
 const pageSize = 3;
+const maxSearchLength = 120;
 const maxPreviewSource = 4_000;
 const maxPreviewLength = 2_000;
 const previewLifetimeMs = 30_000;
@@ -91,10 +97,45 @@ function previewText(value: unknown) {
     return text.slice(0, maxPreviewLength - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
+function parseSearch(input: unknown): MentionSearch | undefined {
+    if (typeof input !== "string" || input.length > maxSearchLength || /[^a-z0-9:\- ]/i.test(input)) return;
+    const search: MentionSearch = { query: input.trim().toLowerCase() };
+    if (!search.query) return search;
+    for (const token of search.query.split(/ +/)) {
+        if (isSnowflake(token)) {
+            if (search.id !== undefined) return;
+            search.id = token;
+            continue;
+        }
+        const operator = /^(from|message|before|after):([0-9-]+)$/.exec(token);
+        if (!operator) return;
+        const key = operator[1] as "from" | "message" | "before" | "after";
+        const value = operator[2];
+        if (search[key] !== undefined) return;
+        if (key === "from" || key === "message") {
+            if (!isSnowflake(value)) return;
+            search[key] = value;
+        } else {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return;
+            const date = new Date(value + "T00:00:00Z");
+            const midnight = date.getTime();
+            if (!Number.isFinite(midnight) || date.toISOString().slice(0, 10) !== value) return;
+            search[key] = midnight;
+        }
+    }
+    return search;
+}
+
+function matchesSearch(entry: Entry, { id, from, message, after, before }: MentionSearch) {
+    return (!id || id === entry.id || id === entry.authorId) && (!from || from === entry.authorId) && (!message || message === entry.id)
+        && (after === undefined || entry.receivedAt >= after) && (before === undefined || entry.receivedAt < before);
+}
+
 function sortedEntries(expected: Session) {
     return Array.from(expected.entries.values())
         .filter((entry): entry is Entry => entry !== undefined
-            && (expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread)))
+            && (expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread))
+            && matchesSearch(entry, expected.search))
         .sort((left, right) => right.receivedAt - left.receivedAt
             || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
 }
@@ -331,7 +372,9 @@ export function registerEventLogsMentions(host: Host) {
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
-            const next: Session = { scope, expiresAt: Date.now() + durationMs, filter: "all", entries: new Map(), pending: new Set() };
+            const next: Session = {
+                scope, expiresAt: Date.now() + durationMs, filter: "all", search: { query: "" }, entries: new Map(), pending: new Set()
+            };
             session = next;
             void watch(next);
             display(next);
@@ -523,8 +566,13 @@ export function registerEventLogsMentions(host: Host) {
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(index, last);
         const sections: Section[] = [];
-        if (!entries.length) sections.push({ type: "text", text: expected.filter === "all"
-            ? "Aucune mention directe enregistrée." : expected.filter === "unread" ? "Aucune mention non lue." : "Aucune mention dans ce filtre." });
+        if (!entries.length) {
+            let text = "Aucune mention dans ce filtre.";
+            if (expected.search.query) text = "Aucune mention ne correspond à la recherche.";
+            else if (expected.filter === "all") text = "Aucune mention directe enregistrée.";
+            else if (expected.filter === "unread") text = "Aucune mention non lue.";
+            sections.push({ type: "text", text });
+        }
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
         const displayed = entries.slice(position * pageSize, (position + 1) * pageSize);
         for (const entry of displayed) {
@@ -542,7 +590,25 @@ export function registerEventLogsMentions(host: Host) {
         const navigation: Button[] = [{ label: "Actualiser", onPress() { navigate(0); } }];
         if (position > 0) navigation.push({ label: "Page précédente", onPress() { navigate(position - 1); } });
         if (position < last) navigation.push({ label: "Page suivante", onPress() { navigate(position + 1); } });
+        if (expected.search.query) navigation.push({ label: "Effacer la recherche", onPress() {
+            if (!isVisible() || !current(expected)) return;
+            expected.search = { query: "" };
+            display(expected);
+        } });
         sections.push({ type: "buttons", buttons: navigation });
+        if (ui.supportsRevocablePageInput === true) sections.push({
+            type: "text", text: "Recherche par identifiant exact, par auteur (from:ID), par message (message:ID) "
+                + "ou par date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ)."
+        }, {
+            type: "input", label: "Rechercher dans les mentions", initial: expected.search.query, maxLength: maxSearchLength,
+            onSubmit(value) {
+                if (!isVisible() || !current(expected)) return;
+                const search = parseSearch(value);
+                if (!search) return ui.toast?.("Saisis un identifiant Discord ou un filtre de recherche valide.");
+                expected.search = search;
+                display(expected);
+            }
+        });
         const unread = [...expected.entries.values()].filter(entry => entry?.unread).length;
         if (unread) sections.push({ type: "text", text: `Mentions non lues dans ce salon · ${unread}` });
         if (displayed.some(entry => entry.unread)) sections.push({ type: "buttons", buttons: [{

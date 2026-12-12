@@ -24,7 +24,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false } = {}) {
+function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -83,6 +83,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
         ui: {
             currentPlace: () => ({ ...place }),
             ...(pageOnClose && { supportsRevocablePageOnClose: true }),
+            ...(pageInput && { supportsRevocablePageInput: true }),
             async showSheet(spec) {
                 sheets.push(spec);
                 const gate = nextSheetGate;
@@ -1051,4 +1052,82 @@ test("clearing mentions requires fresh native consent and the same displayed fil
             assert.ok(f.last().sections.some(row => row.text?.startsWith("Mention directe ·")));
         }
     }
+});
+
+test("searches only verified mention IDs and timestamps and uses the same filter for export and erasure", async t => {
+    let clock = Date.parse("2026-01-02T23:59:48.000Z");
+    t.mock.method(Date, "now", () => clock);
+    const f = fixture(t, { edits: true, saveFiles: true, pageInput: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    const previousDay = f.event(message);
+    f.cache(previousDay);
+    f.push(previousDay);
+    await f.flush();
+    clock = Date.parse("2026-01-03T00:00:02.000Z");
+    const first = f.event("823456789012345670", { edited_timestamp: editedAt });
+    const anotherAuthor = f.event("823456789012345671", { edited_timestamp: editedAt, author: { id: another } });
+    for (const event of [first, anotherAuthor]) {
+        f.cache(event);
+        f.pushEdit(event);
+        await f.flush();
+    }
+    const input = () => f.last().sections.find(row => row.type === "input");
+    const query = `from:${peer} after:2026-01-03 before:2026-01-04`;
+    const before = f.queries.length;
+    input().onSubmit(query);
+    assert.equal(input().initial, query);
+    assert.equal(input().maxLength, 120);
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention dans un message modifié ·")).length, 1);
+    f.click("Nouveaux messages");
+    assert.equal(f.last().sections[0].text, "Aucune mention ne correspond à la recherche.");
+    f.click("Messages modifiés");
+    assert.equal(input().initial, query);
+    assert.equal(f.queries.length, before);
+
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.equal(f.downloads[0].data.toString("utf8").trimEnd().split("\t")[1], `https://discord.com/channels/${guild}/${channel}/${first.id}`);
+    assert.doesNotMatch(f.downloads[0].data.toString(), new RegExp(anotherAuthor.id + "|" + previousDay.id));
+    f.click("Effacer les mentions du filtre");
+    await f.flush();
+    assert.match(f.sheets.at(-1).text, /cette mention/);
+    assert.equal(f.last().sections[0].text, "Aucune mention ne correspond à la recherche.");
+    f.click("Effacer la recherche");
+    assert.equal(input().initial, "");
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention dans un message modifié ·")).length, 1);
+    input().onSubmit(anotherAuthor.id);
+    assert.ok(f.last().sections.some(row => row.text?.startsWith("Mention dans un message modifié ·")));
+    input().onSubmit(`message:${first.id}`);
+    assert.equal(f.last().sections[0].text, "Aucune mention ne correspond à la recherche.");
+});
+
+test("rejects malformed or obsolete native search drafts and resets search after switching accounts", async t => {
+    const f = fixture(t, { pageInput: true, pageOnClose: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    const input = () => f.last().sections.find(row => row.type === "input");
+    input().onSubmit(`message:${message}`);
+    const selected = f.last();
+    const selectedInput = input();
+    for (const invalid of ["from:0", "after:2026-02-29", "from:" + peer + " from:" + another, "https://example.invalid", "from:\n" + peer, "1".repeat(121)]) {
+        selectedInput.onSubmit(invalid);
+        assert.equal(f.last(), selected);
+        assert.match(f.toasts.at(-1), /filtre de recherche valide/);
+    }
+    selected.onClose();
+    selectedInput.onSubmit("message:" + "823456789012345670");
+    assert.equal(f.last(), selected);
+    f.switchTo(another);
+    f.switchTo(account);
+    f.run("demarrer");
+    await f.flush();
+    assert.equal(input().initial, "");
+    assert.equal(f.last().sections[0].text, "Aucune mention directe enregistrée.");
 });
