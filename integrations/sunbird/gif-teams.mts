@@ -1467,7 +1467,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         displayedView = expectedView;
     }
 
-    async function open(load: () => Promise<Page>, available = () => true) {
+    function closeTeamsView() { view++; closePage(); }
+
+    async function open(load: () => Promise<Page>, available = () => true, loadingTitle?: string) {
         if (!active || !available()) return;
         nativeGifSelection?.revoke();
         folderTools?.revokeManagement();
@@ -1475,19 +1477,49 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const expectedSession = sessionVersion;
         const nextView = ++view;
         const stillBound = () => active && getCredential() === token && sessionVersion === expectedSession && available();
+        const showLoading = token ? loadingTitle : undefined;
         try {
+            if (showLoading) {
+                present({ title: showLoading, sections: [
+                    { type: "text", text: "Actualisation de Teams GIF…" },
+                    { type: "buttons", buttons: [{ label: "Annuler l’actualisation", onPress: closeTeamsView }] }
+                ], onClose: closeTeamsView }, nextView, stillBound);
+                if (!stillBound() || !stillViewing(nextView)) return;
+            }
             const page = token ? await load() : {
                 title,
                 sections: pairingSections(),
-                onClose() { view++; closePage(); }
+                onClose: closeTeamsView
             };
-            if (stillBound() && view === nextView) present(page, nextView, stillBound);
+            if (stillBound() && view === nextView) present(page, showLoading ? ++view : nextView, stillBound);
+            else if (showLoading && stillViewing(nextView)) closeTeamsView();
         } catch (error) {
             if (stillBound() && view === nextView) {
                 if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+                else if (showLoading && stillViewing(nextView)) closeTeamsView();
                 try { host.ui.toast(error instanceof SunbirdGifTeamsError ? error.message : "Impossible d’ouvrir Teams GIF."); } catch { }
-            }
+            } else if (showLoading && stillViewing(nextView)) closeTeamsView();
         }
+    }
+
+    function canReadTeamsView(linked: BoundSession | null) {
+        return !linked || (session === linked
+            && (!linked.accountId || typeof host.ui.currentPlace !== "function" || currentAccount() === linked.accountId)
+            && (!linked.link.cloud || Boolean(linked.link.cloud.authorization())));
+    }
+
+    function refreshButton(label: string, onPress: () => void): Button {
+        return { label, onPress() { if (!teamAction && !pairing) onPress(); } };
+    }
+
+    function teamsReadFailure(error: unknown, heading: string, retry: () => void, back?: () => void): Page {
+        if (!(error instanceof SunbirdGifTeamsError) || !["unavailable", "rate_limited", "invalid_response", "not_found"].includes(error.code)) throw error;
+        const buttons: Button[] = [];
+        if (error.code !== "not_found" || !back) buttons.push(refreshButton("Réessayer", retry));
+        if (back) buttons.push({ label: "Mes teams", onPress: back });
+        return { title: heading, sections: [
+            { type: "text", text: error.message }, { type: "buttons", buttons }
+        ], onClose: closeTeamsView };
     }
 
     function folderButtons(accountId: string | undefined): Button[] {
@@ -1638,13 +1670,22 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }, back] }, firstView, stillBound);
     }
 
-    function showTeamList(verified?: TeamsResponse) {
-        const recovered = verified ? session : null;
+    function showTeamList(verified?: TeamsResponse, refresh = false) {
+        const linkedSession = session;
+        const hadPage = displayedView !== 0;
+        const reload = () => showTeamList(undefined, true);
         void open(async () => {
-            const { viewerId, teams } = verified ?? await client.listTeams();
+            let listing: TeamsResponse;
+            try { listing = verified ?? await client.listTeams(); }
+            catch (error) {
+                if (refresh || !hadPage) return teamsReadFailure(error, title, reload);
+                throw error;
+            }
+            const { viewerId, teams } = listing;
             const sections: Section[] = teams.length
                 ? buttonList("Mes teams", teams.map(team => ({ label: team.name, onPress: () => showTeam(team.id, viewerId) })))
                 : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
+            sections.unshift({ type: "buttons", buttons: [refreshButton("Actualiser mes teams", reload)] });
             const linked = session;
             const accountId = linked?.accountId;
             if (linked?.link.temporaryRecovery && teams.length && accountId && currentAccount() === accountId
@@ -1684,8 +1725,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 label: session?.link.resumeScope ? "Dissocier Teams GIF" : "Dissocier cette session",
                 onPress() { disconnect(session?.link.temporaryRecovery ? undefined : session?.accountId); }
             }, ...folderButtons(session?.accountId ?? backpackAccount)] });
-            return { title, sections, onClose() { view++; closePage(); } };
-        }, () => !recovered || (session === recovered && currentAccount() === recovered.accountId && Boolean(recovered.link.cloud?.authorization())));
+            return { title, sections, onClose: closeTeamsView };
+        }, () => canReadTeamsView(linkedSession), refresh ? title : undefined);
     }
 
     async function startAllNativeImports(linked: BoundSession, accountId: string, viewerId: string, teams: readonly TeamSummary[]) {
@@ -1851,13 +1892,23 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    function showTeam(teamId: string, viewerId: string) {
+    function showTeam(teamId: string, viewerId: string, refresh?: string) {
+        const linkedSession = session;
         void open(async () => {
-            const team = await client.getTeam(teamId);
+            let team: TeamDetail;
+            try { team = await client.getTeam(teamId); }
+            catch (error) {
+                if (refresh) return teamsReadFailure(error, refresh, () => showTeam(teamId, viewerId, refresh), showTeamList);
+                throw error;
+            }
+            if (!team.members.some(member => member.id === viewerId)) {
+                return teamsReadFailure(new SunbirdGifTeamsError("not_found"), refresh ?? title, () => showTeam(teamId, viewerId), showTeamList);
+            }
             const back = () => showTeam(teamId, viewerId);
             const sections: Section[] = [
                 { type: "buttons", buttons: [
                     { label: "Mes teams", onPress: showTeams },
+                    refreshButton("Actualiser cette team", () => showTeam(teamId, viewerId, team.name)),
                     { label: "GIF reçus", onPress: () => showReceived(teamId, viewerId) },
                     { label: `Tous les GIF · ${team.gifCount}`, onPress: () => showGifs(teamId, team.name, 0, back, { team, viewerId }) }
                 ] },
@@ -1928,8 +1979,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     { label: "Supprimer la team", onPress() { void manageTeam(team, viewerId, "delete"); } }
                 ] : [{ label: "Quitter la team", onPress() { void manageTeam(team, viewerId, "leave"); } }] });
             }
-            return { title: team.name, sections };
-        });
+            return { title: team.name, sections, onClose: closeTeamsView };
+        }, () => canReadTeamsView(linkedSession), refresh);
     }
 
     function copyGifLink(url: string) {

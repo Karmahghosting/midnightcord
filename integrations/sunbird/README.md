@@ -499,7 +499,7 @@ La rubrique **GIF reçus** liste les collections des autres membres par dernièr
 
 Avec le sélecteur d’enregistrement de Sunbird, **Enregistrer les liens de cette collection** crée un fichier texte SaveFavoriteGIFs réimportable après confirmation.
 
-**Rechercher dans cette page** filtre les GIF chargés par titre, pseudo ou lien. Dans la liste générale, **Filtrer par membre** ouvre directement la collection choisie.
+**Rechercher dans cette page** filtre les GIF chargés par titre, pseudo ou lien. Dans la liste générale, **Filtrer par membre** ouvre directement la collection choisie. **Actualiser mes teams** et **Actualiser cette team** relisent la liste ou la team affichée. Après une erreur temporaire, **Réessayer** relance cette lecture.
 
 Avec `--teams-sharing`, ouvre la team depuis **Paramètres → Sunbird → Midnightcord → Teams GIF**, puis choisis **Partager un fichier de GIF** si Sunbird fournit le sélecteur de fichiers natif. Sélectionne un export texte **SaveFavoriteGIFs** ou un export JSON **GifCollections** et choisis le dossier à publier dans le cas du JSON. Après confirmation, seuls les liens publics et les métadonnées d’aperçu de la sélection sont envoyés. La commande locale `/midnightcord-team-partager` reste disponible. Le bouton **Désactiver mon partage** retire ta collection de la team après confirmation. Chaque mise à jour vérifie la révision actuelle pour préserver les modifications faites sur un autre appareil.
 

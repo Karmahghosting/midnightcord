@@ -2773,6 +2773,106 @@ test("temporary API failures use redacted notifications and leave the last page 
     assert.equal(f.pages.at(-1).spec.title, name);
 });
 
+test("refreshing the Teams list and selected team uses one read each and keeps the selected team", async t => {
+    let listing = list;
+    let details = { ...summary, ownerId: memberId, members: [member] };
+    const f = fixture((url, init) => {
+        if (url !== base && url !== `${base}/${teamId}`) return;
+        assert.equal(init.method, "GET");
+        assert.equal(init.headers.Authorization, "Bearer " + token);
+        return response(url === base ? listing : details);
+    }, undefined, undefined, undefined, undefined, undefined, { nativeCommands: true, revocablePages: true, nativePageClose: true });
+    t.after(f.unload);
+    await f.execute();
+    await f.open();
+    const start = f.calls.length;
+    const listRefresh = f.button("Actualiser mes teams");
+    listing = { ...list, teams: [{ ...summary, name: "Actualisée" }] };
+    listRefresh.onPress();
+    listRefresh.onPress();
+    await f.flush();
+    assert.deepEqual(f.calls.slice(start).map(({ url }) => url), [base]);
+    f.button("Actualisée");
+    await f.press("Actualisée");
+    const teamRefresh = f.button("Actualiser cette team");
+    const peer = { ...member, id: "H".repeat(24), role: "member", displayName: "Autre membre" };
+    details = { ...details, name: "Actualisée", gifCount: 3, memberCount: 2, members: [member, peer] };
+    const readCount = f.calls.length;
+    teamRefresh.onPress();
+    teamRefresh.onPress();
+    await f.flush();
+    assert.deepEqual(f.calls.slice(readCount).map(({ url }) => url), [`${base}/${teamId}`]);
+    assert.equal(f.pages.at(-1).spec.title, "Actualisée");
+    f.button("Tous les GIF · 3");
+    f.button("Autre membre · 2");
+});
+
+test("initial and refreshed read failures can be retried without pairing again or retrying a mutation", async t => {
+    const readErrors = [503, 429];
+    let teamReadError;
+    const f = fixture((url, init) => {
+        if (url === base) {
+            assert.equal(init.method, "GET");
+            const error = readErrors.shift();
+            return error ? response({ error: "private fixture metadata" }, error) : response(list);
+        }
+        if (url === `${base}/${teamId}` && teamReadError) return response({}, teamReadError);
+    });
+    t.after(f.unload);
+    await f.execute();
+    await f.open();
+    assert.match(f.pages.at(-1).spec.sections[0].text, /momentanément indisponible/u);
+    await f.press("Réessayer");
+    assert.match(f.pages.at(-1).spec.sections[0].text, /Patientez avant de réessayer/u);
+    assert.doesNotMatch(JSON.stringify(f.pages), /private fixture metadata/u);
+    await f.press("Réessayer");
+    f.button(name);
+    await f.press(name);
+    teamReadError = 503;
+    await f.press("Actualiser cette team");
+    assert.match(f.pages.at(-1).spec.sections[0].text, /momentanément indisponible/u);
+    teamReadError = undefined;
+    await f.press("Réessayer");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}`);
+    assert.equal(f.pages.at(-1).spec.title, name);
+    teamReadError = 404;
+    await f.press("Actualiser cette team");
+    assert.match(f.pages.at(-1).spec.sections[0].text, /plus accessible/u);
+    assert.ok(!f.pages.at(-1).spec.sections.some(section => section.buttons?.some(item => item.label === "GIF reçus" || item.label === "Réessayer")));
+    await f.press("Mes teams");
+    assert.ok(f.calls.slice(1).every(({ init }) => init.method === "GET"));
+    assert.equal(f.calls.filter(({ url }) => url.endsWith("/redeem")).length, 1);
+});
+
+test("refresh drops delayed team data on cancellation, page dismissal or a changed foreground account", async t => {
+    for (const reason of ["cancel", "dismiss", "foreground", "account change"]) await t.test(reason, async child => {
+        const delayed = Promise.withResolvers();
+        let isRefreshing = false;
+        const f = fixture(url => {
+            if (url === base && isRefreshing) return delayed.promise;
+        }, undefined, undefined, undefined, undefined, undefined, { nativeCommands: true, revocablePages: true, nativePageClose: true });
+        child.after(f.unload);
+        await f.execute();
+        await f.open();
+        isRefreshing = true;
+        const refresh = f.button("Actualiser mes teams");
+        await f.press("Actualiser mes teams");
+        const busy = f.pages.at(-1);
+        assert.match(busy.spec.sections[0].text, /Actualisation/u);
+        if (reason === "cancel") await f.press("Annuler l’actualisation");
+        if (reason === "dismiss") busy.dismiss();
+        if (reason === "foreground") f.place.currentUserId = "223456789012345678";
+        if (reason === "account change") f.switchAccount("223456789012345678");
+        const count = f.calls.length;
+        delayed.resolve(response({ ...list, teams: [{ ...summary, name: "Données devenues obsolètes" }] }));
+        await f.flush();
+        refresh.onPress();
+        assert.equal(f.calls.length, count);
+        assert.equal(busy.open, false);
+        assert.doesNotMatch(JSON.stringify(f.pages), /Données devenues obsolètes/u);
+    });
+});
+
 test("closes private pages as soon as the active session expires", async t => {
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-11T12:00:00Z") });
     const waits = [];
@@ -2886,7 +2986,7 @@ test("a read-only Teams session has no create or join settings controls", async 
     await f.execute();
     await f.open();
     const current = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []);
-    assert.deepEqual(current.map(button => button.label), [name, "Dissocier cette session"]);
+    assert.deepEqual(current.map(button => button.label), ["Actualiser mes teams", name, "Dissocier cette session"]);
 });
 
 function nativeShareFixture(chooseLocalFile, showSheet, choose = async () => assert.fail("unexpected folder chooser"), access = sharingToken) {
