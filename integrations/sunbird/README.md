@@ -81,7 +81,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 - **DeArrow** compare le titre YouTube original au titre communautaire depuis le menu d’un message. DeArrow reçoit uniquement l’identifiant sélectionné.
 - **SpotifyCrack** propose deux réglages indépendants selon les capacités Sunbird. Tu peux conserver l’activité Spotify pendant l’inactivité si elle est visible dans Discord, ou poursuivre la lecture quand tu parles pendant un appel vocal.
 - **Abbreviation** développe les abréviations par mot ou pour le message entier. **Gérer les abréviations** dans les réglages Midnightcord ou Backpack permet d’ajouter et de retirer des raccourcis quand le SDK fournit des champs de saisie natifs et des réglages texte modifiables. La commande locale `/midnightcord-abreviations` reste disponible.
-- **CommandPalette** propose sa calculatrice via la commande locale `/midnightcord-calcul`. Le résultat s’affiche pour toi et se copie à la demande.
+- **CommandPalette** propose **Ouvrir la calculatrice** dans les réglages Midnightcord et Backpack quand le SDK fournit la saisie native. Le calcul se fait sur ton appareil et le résultat se copie à la demande. La commande locale `/midnightcord-calcul` reste disponible.
 
 ### Contrôles de lecture sous Windows
 
