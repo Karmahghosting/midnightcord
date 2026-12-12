@@ -52,6 +52,8 @@ const localPrefix = "midnightcord.profile-images.v1:";
 const path = "/users/@me";
 const validHash = /^(?:a_)?[a-f0-9]{32}(?![\s\S])/u;
 const imageFields = { avatar: "Avatar", banner: "Bannière" } as const;
+// The foreground write API accepts at most 256 KiB of serialized JSON.
+const maxProfilePatchBytes = 256 * 1024;
 
 function ownProfile(response: Response, account: string): Record<string, unknown> | undefined {
     if (!response.ok || response.status !== 200) return;
@@ -65,11 +67,6 @@ function imageHash(profile: Record<string, unknown>, field: ImageField) {
     if (!Object.hasOwn(profile, field)) return;
     const hash = profile[field];
     if (hash === null || (typeof hash === "string" && validHash.test(hash))) return hash as string | null;
-}
-
-function imageOnProfile(response: Response, account: string, field: ImageField) {
-    const profile = ownProfile(response, account);
-    if (profile) return imageHash(profile, field);
 }
 
 function captureImage(profile: Record<string, unknown>, account: string, field: ImageField): CaptureImage | undefined {
@@ -168,11 +165,14 @@ export function registerProfileSets(host: Host) {
                 type: "buttons", buttons: [button("Annuler", () => render(owner, presets, selected))]
             });
         } else if (selected) {
-            sections.push({ type: "text", text: "Choisis l’image à appliquer à ton profil Discord global." });
+            sections.push({ type: "text", text: "Choisis les images à appliquer à ton profil Discord global." });
             const images = (Object.keys(imageFields) as ImageField[]).flatMap(field => selected[field]
-                ? [button("Appliquer " + (field === "avatar" ? "l’avatar" : "la bannière"), () => applyImage(next, selected, field))]
+                ? [button("Appliquer " + (field === "avatar" ? "l’avatar" : "la bannière"), () => applyImages(next, selected, [field]))]
                 : []);
             sections.push({ type: "buttons", buttons: [
+                ...(selected.avatar && selected.banner
+                    ? [button("Appliquer l’avatar et la bannière", () => applyImages(next, selected, ["avatar", "banner"]))]
+                    : []),
                 ...images,
                 ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, "rename"))] : []),
                 button("Retirer ce profil", () => removePreset(next, selected), true),
@@ -364,34 +364,63 @@ export function registerProfileSets(host: Host) {
         }, "Impossible de retirer le profil enregistré.");
     }
 
-    function applyImage(selected: View, preset: ProfileSet, field: ImageField) {
-        const value = preset[field];
-        if (!value) return;
+    function applyImages(selected: View, preset: ProfileSet, fields: readonly ImageField[]) {
+        const values = fields.map(field => [field, preset[field]] as const);
+        const both = fields.length === 2;
+        const invalid = both ? "Les images enregistrées ne peuvent pas être appliquées." : "L’image enregistrée ne peut pas être appliquée.";
+        const unchanged = (profile: Record<string, unknown> | undefined, expected: (string | null | undefined)[]) =>
+            profile && fields.every((field, index) => imageHash(profile, field) === expected[index]);
         run(selected, async isCurrent => {
+            if (values.some(([, value]) => !validateProfileSetsImage(value))) return notice(invalid);
+            const body = Object.fromEntries(values) as Partial<Record<ImageField, string>>;
+            // These payloads are ASCII data URLs, so the serialized length is also its byte length.
+            const split = JSON.stringify(body).length > maxProfilePatchBytes;
+            const requests = split ? values.map(([field, value]) => ({ [field]: value })) : [body];
             const owner = selected.account;
-            const expected = imageOnProfile(await get(owner, path), owner, field);
+            const before = ownProfile(await get(owner, path), owner);
             if (!isCurrent()) return;
-            if (expected === undefined) return notice("Impossible de vérifier l’image de ton profil Discord.");
+            const expected = fields.map(field => before && imageHash(before, field));
+            if (expected.some(hash => hash === undefined)) return notice("Impossible de vérifier les images de ton profil Discord.");
             const choice = await confirm({
-                title: "Remplacer l’image de ton profil Discord ?",
-                text: imageFields[field] + " · " + preset.name + ". Cette image sera visible sur ton profil global.",
-                options: ["Appliquer l’image", "Annuler"]
+                title: both ? "Remplacer l’avatar et la bannière Discord ?" : "Remplacer l’image de ton profil Discord ?",
+                text: fields.map(field => imageFields[field]).join(" et ") + " · " + preset.name
+                    + ". " + (both ? "Ces images seront visibles sur ton profil global." : "Cette image sera visible sur ton profil global.")
+                    + (split ? " Le volume des images demande deux mises à jour successives." : ""),
+                options: [both ? "Appliquer les images" : "Appliquer l’image", "Annuler"]
             });
             if (!isCurrent() || choice !== 0) return;
-            const latest = imageOnProfile(await get(owner, path), owner, field);
-            if (!isCurrent()) return;
-            if (latest !== expected) return notice("Ton profil a changé. Ouvre à nouveau ce profil enregistré.");
-            if (!validateProfileSetsImage(value)) return notice("L’image enregistrée ne peut pas être appliquée.");
+            let avatarConfirmed = false;
+            const report = (message: string) => notice((avatarConfirmed ? "Avatar mis à jour. " : "") + message);
             applying = true;
             try {
-                const response = await patch(owner, path, { [field]: value });
-                if (!isCurrent()) return;
-                if (response.status === 429) return notice("Discord limite les changements de profil. Réessaie dans un moment.");
-                const updated = imageOnProfile(response, owner, field);
-                if (typeof updated !== "string") return notice("Discord n’a pas confirmé le changement d’image.");
-                notice(field === "avatar" ? "Avatar mis à jour sur ton profil Discord." : "Bannière mise à jour sur ton profil Discord.");
+                for (const request of requests) {
+                    if (JSON.stringify(request).length > maxProfilePatchBytes) return report(invalid);
+                    const latest = ownProfile(await get(owner, path), owner);
+                    if (!isCurrent()) return;
+                    if (!unchanged(latest, expected)) return report("Ton profil a changé. Ouvre à nouveau ce profil enregistré.");
+                    const stored = readPresets(owner)?.find(item => item.name === preset.name);
+                    if (!stored || values.some(([field, value]) => stored[field] !== value)) {
+                        return report("Le profil enregistré a changé. Ouvre-le à nouveau avant de l’appliquer.");
+                    }
+                    const requested = fields.filter(field => Object.hasOwn(request, field));
+                    const response = await patch(owner, path, request);
+                    if (!isCurrent()) return;
+                    if (response.status === 429) return report("Discord limite les changements de profil. Réessaie dans un moment.");
+                    const updated = ownProfile(response, owner);
+                    if (!updated || requested.some(field => typeof imageHash(updated, field) !== "string")) {
+                        return report(both ? "Discord n’a pas confirmé les deux images." : "Discord n’a pas confirmé le changement d’image.");
+                    }
+                    if (split && requested[0] === "avatar") {
+                        avatarConfirmed = true;
+                        expected[0] = imageHash(updated, "avatar");
+                    }
+                }
+                notice(both ? "Avatar et bannière mis à jour sur ton profil Discord."
+                    : fields[0] === "avatar" ? "Avatar mis à jour sur ton profil Discord." : "Bannière mise à jour sur ton profil Discord.");
+            } catch {
+                if (isCurrent()) report("Impossible de confirmer la mise à jour du profil Discord.");
             } finally { applying = false; }
-        }, "Impossible d’appliquer l’image au profil Discord.");
+        }, "Impossible d’appliquer le profil d’images à Discord.");
     }
 
     host.settings.define({

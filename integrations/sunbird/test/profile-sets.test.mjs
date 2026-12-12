@@ -33,7 +33,10 @@ function fixture(options = {}) {
     const storage = options.storage ?? new Map();
     let actor = A, define, onSwitch, dispose;
     let read = account => profile(account);
-    let update = (account, body) => profile(account, Object.hasOwn(body, "avatar") ? { avatar: "b".repeat(32) } : { banner: "b".repeat(32) });
+    let update = (account, body) => profile(account, {
+        ...(Object.hasOwn(body, "avatar") && { avatar: "b".repeat(32) }),
+        ...(Object.hasOwn(body, "banner") && { banner: "c".repeat(32) })
+    });
     let localFile = () => exportClassic.slice();
     let offer = () => "saved";
     let download = () => ({ status: 200, body: pngBytes() });
@@ -317,6 +320,91 @@ test("imports a Classic image preset through native settings without any request
     assert.deepEqual(f.gets, [[A, "/users/@me"], [A, "/users/@me"]]);
     assert.deepEqual(f.patches, [[A, "/users/@me", { banner: png }]]);
     assert.match(f.notices.at(-1), /Bannière mise à jour/);
+});
+
+test("applies both profile images together after one explicit confirmation", async () => {
+    const f = fixture({ storage: new Map([[prefix + A, [image]]]) });
+    f.open();
+    await f.press("Jour");
+    await f.press("Appliquer l’avatar et la bannière");
+    assert.match(f.choices.at(-1).title, /avatar et la bannière/);
+    assert.deepEqual(f.patches, []);
+    await f.answer(0);
+    assert.deepEqual(f.gets, [[A, "/users/@me"], [A, "/users/@me"]]);
+    assert.deepEqual(f.patches, [[A, "/users/@me", { avatar: png, banner: png }]]);
+    assert.match(f.notices.at(-1), /Avatar et bannière mis à jour/);
+});
+
+function largeGif() {
+    const original = gifBytes();
+    const comment = Buffer.alloc(2 + 450 * 256 + 1);
+    comment.set([0x21, 0xfe]);
+    for (let offset = 2; offset < comment.length - 1; offset += 256) comment[offset] = 255;
+    const image = Buffer.concat([original.subarray(0, -1), comment, Buffer.from([0x3b])]);
+    return "data:image/gif;base64," + image.toString("base64");
+}
+
+test("large pairs apply in two bounded writes, and report when Discord confirms only the first", async () => {
+    const big = largeGif();
+    const preset = { name: "Jour", avatar: big, banner: big };
+    for (const [status, message] of [
+        [200, /^Avatar et bannière mis à jour/],
+        [429, /^Avatar mis à jour\. Discord limite/]
+    ]) {
+        const f = fixture({ storage: new Map([[prefix + A, [preset]]]) });
+        let avatar = "a".repeat(32);
+        f.onGet(account => profile(account, { avatar }));
+        f.onPatch((account, body) => {
+            assert.ok(JSON.stringify(body).length <= 256 * 1024);
+            if (body.avatar) {
+                avatar = "b".repeat(32);
+                return profile(account, { avatar });
+            }
+            return profile(account, { avatar, banner: "c".repeat(32) }, status);
+        });
+        f.open();
+        await f.press("Jour");
+        await f.press("Appliquer l’avatar et la bannière");
+        assert.match(f.choices.at(-1).text, /deux mises à jour successives/);
+        assert.deepEqual(f.patches, []);
+        await f.answer(0);
+        assert.deepEqual(f.patches, [[A, "/users/@me", { avatar: big }], [A, "/users/@me", { banner: big }]]);
+        assert.equal(f.gets.length, 3);
+        assert.match(f.notices.at(-1), message);
+    }
+});
+
+test("an account switch or an external profile change prevents the second large image write", async () => {
+    const big = largeGif();
+    const preset = { name: "Jour", avatar: big, banner: big };
+    for (const switchAccount of [true, false]) {
+        const f = fixture({ storage: new Map([[prefix + A, [preset]]]) });
+        let changed = false;
+        f.onGet(account => profile(account, changed ? { avatar: "b".repeat(32), banner: "d".repeat(32) } : {}));
+        f.onPatch(account => {
+            changed = true;
+            if (switchAccount) f.move(B);
+            return profile(account, { avatar: "b".repeat(32) });
+        });
+        f.open();
+        await f.press("Jour");
+        await f.press("Appliquer l’avatar et la bannière");
+        await f.answer(0);
+        assert.deepEqual(f.patches, [[A, "/users/@me", { avatar: big }]]);
+        if (switchAccount) assert.deepEqual(f.notices, []);
+        else assert.match(f.notices.at(-1), /^Avatar mis à jour\. Ton profil a changé/);
+    }
+});
+
+test("a stale local preset cannot publish its old images", async () => {
+    const f = fixture({ storage: new Map([[prefix + A, [image]]]) });
+    f.open();
+    await f.press("Jour");
+    await f.press("Appliquer l’avatar et la bannière");
+    f.save.set(prefix + A, [{ ...image, banner: gif }]);
+    await f.answer(0);
+    assert.deepEqual(f.patches, []);
+    assert.match(f.notices.at(-1), /profil enregistré a changé/u);
 });
 
 test("does not apply against a changed profile or a different account during confirmation", async () => {
