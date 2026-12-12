@@ -15,7 +15,7 @@ async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
-    guildUpdates = false, relationshipUpdates = false, openSpotifyResource, initialSettings = {}
+    guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -110,6 +110,8 @@ async function startFixture(entry, {
         ui: {
             ...replyDrafts,
             ...(openSpotifyResource && { openSpotifyResource }),
+            ...(openSteamStoreApp && { openSteamStoreApp }),
+            ...(openTelegramUsername && { openTelegramUsername }),
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             ...(cacheUi && {
@@ -162,31 +164,56 @@ async function startFixture(entry, {
         menuActions, shortcuts, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
 }
 
-test("desktop OpenInApp registers a native Spotify action only with the host's Spotify handoff", async () => {
+test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
     const opens = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
         cacheUi: true,
-        openSpotifyResource(...args) { opens.push(args); }
+        openSpotifyResource(...args) { opens.push(args); },
+        openSteamStoreApp(id) { opens.push(["Steam", id]); },
+        openTelegramUsername(username) { opens.push(["Telegram", username]); }
     });
     const channelId = "223456789012345678";
     const messageId = "423456789012345678";
     const trackId = "1A2b3C4d5E6f7G8h9I0jKl";
     const context = {
         currentUserId: account, channelId, messageId,
-        message: { id: messageId, channel_id: channelId, content: "https://open.spotify.com/track/" + trackId + "?si=private" }
+        message: {
+            id: messageId, channel_id: channelId,
+            content: "https://open.spotify.com/track/" + trackId + "?si=private https://store.steampowered.com/app/730/ https://t.me/Example_User"
+        }
     };
-    const action = f.messageActions.find(entry => entry.label === "Ouvrir dans Spotify");
+    const actions = ["Spotify", "Steam", "Telegram"].map(name => f.messageActions.find(entry => entry.label === "Ouvrir dans " + name));
     assert.equal(f.descriptor.openInAppEnabled.default, false);
-    assert.equal(action.visible(context), false);
+    for (const action of actions) assert.equal(action.visible(context), false);
     f.values.openInAppEnabled = true;
-    assert.equal(action.visible(context), true);
+    for (const action of actions) assert.equal(action.visible(context), true);
     assert.deepEqual(opens, []);
-    action.onPress(context);
-    assert.deepEqual(opens, [["track", trackId]]);
+    for (const action of actions) action.onPress(context);
+    assert.deepEqual(opens, [["track", trackId], ["Steam", "730"], ["Telegram", "Example_User"]]);
 
     const older = await startFixture("desktop-suite-entry.mjs", { cacheUi: true });
     assert.equal(older.descriptor.openInAppEnabled, undefined);
-    assert.ok(older.messageActions.every(entry => entry.label !== "Ouvrir dans Spotify"));
+    assert.ok(older.messageActions.every(entry => !/^Ouvrir dans (Spotify|Steam|Telegram)$/.test(entry.label)));
+});
+
+test("the desktop bundle exposes the journal exclusion from the active channel's native context menu", async () => {
+    const storage = new Map();
+    const f = await startFixture("desktop-suite-entry.mjs", { cacheUi: true, guildUpdates: true, storage });
+    const channelId = "223456789012345678";
+    const context = { target: "channel", id: channelId, channelId, currentUserId: account };
+    const add = f.menuActions.find(entry => entry.label === "Exclure ce salon du journal");
+    const remove = f.menuActions.find(entry => entry.label === "Retirer ce salon des exclusions du journal");
+    const key = "midnightcord.message-journal-exclusions.v1:" + account + ":ignoreChannels";
+    assert.equal(add.visible(context), false);
+    f.values.messageLoggerEnabled = true;
+    assert.equal(add.visible(context), true);
+    add.onPress(context);
+    assert.equal(storage.get(key), channelId);
+    assert.equal(add.visible(context), false);
+    assert.equal(remove.visible(context), true);
+    remove.onPress(context);
+    assert.equal(storage.get(key), "");
+    assert.deepEqual(f.queryCalls, []);
 });
 
 test("Vencord migration is reachable in native settings and in Backpack", async () => {

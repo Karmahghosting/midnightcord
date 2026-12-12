@@ -66,7 +66,9 @@ type Journal = {
     revision: number;
 };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; options?: Record<string, unknown>; };
-type UserMenuContext = { target: "user"; id: string; userId?: string; currentUserId: string | null; };
+type MenuContext = {
+    target: "user" | "channel" | "guild"; id: string; userId?: string; channelId?: string; guildId?: string; currentUserId: string | null;
+};
 type MessageContext = Place & { messageId: string; message?: MessageEvent & {
     type?: number; flags?: number; deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
 }; };
@@ -125,7 +127,7 @@ interface Host {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: HistoryPage): { revoke(): void; };
         addMenuAction?(options: {
-            target: "user"; label: string; visible(context: UserMenuContext): boolean; onPress(context: UserMenuContext): void;
+            target: MenuContext["target"]; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
         }): void | (() => void);
         addMessageAction?(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
@@ -148,6 +150,11 @@ const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
 const exclusionsTitle = "Exclusions du journal";
+const exclusionMenuTargets = [
+    { target: "user", identity: "userId", key: "ignoreUsers", label: "cet auteur" },
+    { target: "channel", identity: "channelId", key: "ignoreChannels", label: "ce salon" },
+    { target: "guild", identity: "guildId", key: "ignoreGuilds", label: "ce serveur" }
+] as const;
 const archiveExportTitle = "Exporter la copie en JSON";
 const importAction = "Ouvrir un fichier d’historique";
 const importedTitle = "Copie issue d’un fichier local";
@@ -204,6 +211,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let page: { revoke(): void; } | undefined;
     let exclusionPage: { revoke(): void; } | undefined;
     let exclusionView = 0;
+    let exclusionMenuRevision = {};
     let view = 0;
     let inlineAccessory: InlineAccessory | undefined;
     let inlineScopeCheck: object | undefined;
@@ -316,6 +324,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
+    function saveExclusions(accountId: string, key: MessageLoggerExclusionKey, value: string) {
+        if (!canStoreExclusions) return false;
+        try { storage.set(exclusionStorageKey(accountId, key), value); }
+        catch { ui.toast?.("Impossible d’enregistrer la liste d’exclusions."); return false; }
+        stop();
+        return true;
+    }
+
     function closeExclusions() {
         exclusionView++;
         const previous = exclusionPage;
@@ -347,10 +363,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     const next = parseMessageLoggerExclusions(input);
                     if (!next) return ui.toast?.("Saisis une liste d’identifiants Discord valides, séparés par des virgules.");
                     if (next.value === readExclusions(id, key)?.value) return;
-                    try { storage.set(exclusionStorageKey(id, key), next.value); }
-                    catch { return ui.toast?.("Impossible d’enregistrer la liste d’exclusions."); }
-                    stop();
-                    if (currentEditor()) openExclusions();
+                    if (saveExclusions(id, key, next.value) && currentEditor()) openExclusions();
                 }
             });
         }
@@ -379,6 +392,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function stop() {
         consent = undefined;
+        exclusionMenuRevision = {};
         archiveOperation = undefined;
         savedView = undefined;
         const previous = journal;
@@ -1201,7 +1215,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         discardCaptures(expected, ids);
     }
 
-    function authorMenuTarget(context: UserMenuContext, scope: MessageLogScope) {
+    function authorMenuTarget(context: MenuContext, scope: MessageLogScope) {
         return context?.target === "user" && isSnowflake(context.id) && context.userId === context.id
             && context.currentUserId === scope.accountId ? context.id : undefined;
     }
@@ -1216,7 +1230,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             && hasAuthorHistory(snapshot.entries, author);
     }
 
-    function selectAuthorHistory(context: UserMenuContext): AuthorHistorySelection | undefined {
+    function selectAuthorHistory(context: MenuContext): AuthorHistorySelection | undefined {
         const scope = selected();
         const author = scope && authorMenuTarget(context, scope);
         if (!scope || !author) return;
@@ -1226,7 +1240,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (live && current(live) && hasAuthorHistory(live.events, author)) return { scope, author, live };
     }
 
-    async function openAuthorHistory(context: UserMenuContext) {
+    async function openAuthorHistory(context: MenuContext) {
         const choice = authorMenuSelection;
         authorMenuSelection = undefined;
         if (!choice || choice.author !== authorMenuTarget(context, choice.scope) || !sameLogScope(choice.scope, selected())) return;
@@ -1250,7 +1264,47 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         finally { if (authorMenuRequest === ticket) authorMenuRequest = undefined; }
     }
 
+    function exclusionMenuAction({ target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean) {
+        function identify(context: MenuContext) {
+            const scope = selected();
+            if (!scope || context?.target !== target || context.currentUserId !== scope.accountId
+                || !isSnowflake(context.id) || context[identity] !== context.id) return;
+            const id = context.id;
+            if ((target === "channel" && id !== scope.channelId) || (target === "guild" && id !== scope.guildId)) return;
+            const list = readExclusions(scope.accountId, key);
+            if (list && list.ids.has(id) === remove) return { scope, id, list, revision: exclusionMenuRevision };
+        }
+
+        let offered: ReturnType<typeof identify>;
+        return ui.addMenuAction?.({
+            target,
+            label: remove ? "Retirer " + label + " des exclusions du journal" : "Exclure " + label + " du journal",
+            visible(context) {
+                offered = identify(context);
+                return offered !== undefined;
+            },
+            onPress(context) {
+                const expected = offered;
+                offered = undefined;
+                if (!expected || expected.revision !== exclusionMenuRevision) return;
+                const current = identify(context);
+                if (!current || current.id !== expected.id || !sameLogScope(expected.scope, current.scope)
+                    || expected.list.value !== current.list.value) return;
+                const { id, list, scope } = current;
+                if (remove) list.ids.delete(id);
+                else list.ids.add(id);
+                const next = parseMessageLoggerExclusions([...list.ids].join(", "));
+                if (!next) return ui.toast?.(`Cette liste est limitée à ${messageLoggerMaxExcludedIds} exclusions.`);
+                if (!saveExclusions(scope.accountId, key, next.value)) return;
+                closeExclusions();
+                ui.toast?.(remove ? "Exclusion retirée." : "Exclusion enregistrée.");
+            }
+        });
+    }
+
     const menuActions = [
+        ...(canStoreExclusions && typeof ui.addMenuAction === "function"
+            ? exclusionMenuTargets.flatMap(target => [exclusionMenuAction(target, false), exclusionMenuAction(target, true)]) : []),
         ui.addMenuAction?.({
             target: "user", label: "Historique de cet auteur dans ce salon",
             visible(context) {

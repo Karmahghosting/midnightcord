@@ -9,9 +9,12 @@ type Library = { url: string; sha256: string; };
 type Name = { username: string; display: string; nickname: string; };
 type Voice = {
     user: string; guild?: string; channel: string | null; session?: string;
-    mute?: boolean; deaf?: boolean; name?: Name;
+    mute?: boolean; deaf?: boolean; effectiveMute?: boolean; effectiveDeaf?: boolean; stream?: boolean;
+    name?: Name;
 };
 type PhraseKind = "join" | "leave" | "move" | "mute" | "unmute" | "deafen" | "undeafen";
+type StateField = "effectiveMute" | "effectiveDeaf" | "stream";
+type StateNotice = { user: string; session: string; field: StateField; value: boolean; time: number; };
 type SettingsValue = boolean | number | string | undefined;
 type Setting = {
     title: string; description?: string; onChange?(): void;
@@ -22,8 +25,9 @@ type Setting = {
 type Room = {
     account: string; guild: string; channel: string; verified: boolean; title?: string;
     self: Voice; peers: Map<string, Voice>; arrival: "join" | "move"; speechError?: true;
+    lastStateNotices: Map<string, Partial<Record<StateField, StateNotice>>>;
 };
-type Job = { account: string; room?: Room; text: string; };
+type Job = { account: string; room?: Room; stateNotice?: StateNotice; text: string; };
 type VoiceOption = { key: string; label: string; };
 
 interface Host {
@@ -81,6 +85,12 @@ const examples = {
     deafen: ["Couper mon son", "Son coupé dans {{CHANNEL}}"],
     undeafen: ["Rétablir mon son", "Son rétabli dans {{CHANNEL}}"]
 } satisfies Record<PhraseKind, [string, string]>;
+const peerStatePhrases = {
+    effectiveMute: ["a réactivé son micro", "a le micro coupé"],
+    effectiveDeaf: ["entend de nouveau l’appel", "n’entend plus l’appel"],
+    stream: ["a arrêté son partage d’écran", "a lancé un partage d’écran"]
+} satisfies Record<StateField, [string, string]>;
+const defaultStateCooldown = 1500;
 const voiceKey = /^(?:default|[a-f0-9]{16})(?![\s\S])/;
 const urlLike = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b[^\s.]+\.(?:com|net|org|fr|gg|app)\b)/iu;
 const maxPeers = 64;
@@ -109,15 +119,31 @@ function nameFor(id: string, userValue: unknown, memberValue?: unknown): Name | 
     return { username, display, nickname: words(member?.nick, 40) || display };
 }
 
+function boolean(value: unknown): boolean | undefined {
+    if (typeof value === "boolean") return value;
+}
+
+function effectiveVoiceState(local: boolean | undefined, server: unknown): boolean | undefined {
+    const forced = boolean(server);
+    if (local === true || forced === true) return true;
+    if (local === false && forced === false) return false;
+}
+
 function eventVoice(data: unknown): Voice | undefined {
     const row = object(data);
     if (!row || !validId(row.user_id) || (row.channel_id !== null && !validId(row.channel_id))
         || (row.guild_id != null && !validId(row.guild_id))) return;
+    const session = typeof row.session_id === "string" && row.session_id.length <= 128 ? row.session_id : undefined;
+    const mute = boolean(row.self_mute);
+    const deaf = boolean(row.self_deaf);
+    // Go Live is optionally present in a full Voice State. A partial event cannot establish a stop.
+    const stream = !("self_stream" in row) && session && mute !== undefined && deaf !== undefined
+        && typeof row.mute === "boolean" && typeof row.deaf === "boolean" ? false : boolean(row.self_stream);
     return {
         user: row.user_id, channel: row.channel_id, guild: row.guild_id ?? undefined,
-        session: typeof row.session_id === "string" && row.session_id.length <= 128 ? row.session_id : undefined,
-        mute: typeof row.self_mute === "boolean" ? row.self_mute : undefined,
-        deaf: typeof row.self_deaf === "boolean" ? row.self_deaf : undefined,
+        session, mute, deaf, stream,
+        effectiveMute: effectiveVoiceState(mute, row.mute),
+        effectiveDeaf: effectiveVoiceState(deaf, row.deaf),
         name: nameFor(row.user_id, object(row.member)?.user, row.member)
     };
 }
@@ -173,7 +199,16 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         vcNarratorSayOwnName: { type: "switch", default: false, title: "Prononcer mon nom", onChange: cancelSpeech },
         vcNarratorLatinOnly: { type: "switch", default: false, title: "Garder les lettres latines dans les noms", onChange: cancelSpeech },
         vcNarratorVoice: { type: "button", title: "Choisir une voix Windows", onPress: () => { void pickVoice(); } },
-        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample }
+        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample },
+        announceOthersMute: { type: "switch", default: false, title: "Annoncer les changements de micro des participants", onChange: cancelSpeech },
+        announceOthersDeafen: { type: "switch", default: false, title: "Annoncer les changements de son des participants", onChange: cancelSpeech },
+        announceOthersStream: { type: "switch", default: false, title: "Annoncer les partages d’écran des participants", onChange: cancelSpeech },
+        announceSelfStream: { type: "switch", default: false, title: "Annoncer mes partages d’écran", onChange: cancelSpeech },
+        stateChangeCooldownMs: {
+            type: "number", default: defaultStateCooldown, title: "Délai entre annonces du même type (ms)",
+            description: "De 0 à 10 000 ms, par participant et type de changement.",
+            onChange: cancelSpeech
+        }
     };
     for (const [kind, [label, defaults]] of Object.entries(examples)) {
         fields[kind + "Message"] = { type: "text", default: defaults, title: label + " · texte à annoncer", onChange: cancelSpeech };
@@ -211,8 +246,14 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
     }
 
     function current(job: Job) {
-        return account() === job.account && (!job.room
-            || (room === job.room && room.verified && settings.vcNarratorEnabled === true));
+        if (account() !== job.account) return false;
+        if (!job.room) return true;
+        if (room !== job.room || !room.verified || settings.vcNarratorEnabled !== true) return false;
+        const notice = job.stateNotice;
+        if (!notice) return true;
+        const state = notice.user === room.account ? room.self : room.peers.get(notice.user);
+        return room.lastStateNotices.get(notice.user)?.[notice.field] === notice
+            && state?.session === notice.session && state[notice.field] === notice.value;
     }
 
     function voiceFor(owner: string) {
@@ -286,6 +327,34 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (sentence) enqueue({ account: scope.account, room: scope, text: sentence });
     }
 
+    function stateChanged(before: Voice, next: Voice, field: StateField) {
+        return typeof before[field] === "boolean" && typeof next[field] === "boolean" && before[field] !== next[field];
+    }
+
+    function announceState(scope: Room, before: Voice, next: Voice, field: StateField, self: boolean) {
+        const { session, user } = next;
+        const value = next[field];
+        if (room !== scope || !scope.verified || !session || before.session !== session
+            || typeof value !== "boolean" || !stateChanged(before, next, field)) return;
+        const name = self ? ready?.name : next.name;
+        const includeName = !self || settings.vcNarratorSayOwnName === true;
+        const speaker = words(name?.nickname, 40, settings.vcNarratorLatinOnly === true);
+        if (includeName && !speaker) return;
+        const text = includeName ? speaker + " " + peerStatePhrases[field][value ? 1 : 0]
+            : value ? "Tu as lancé un partage d’écran" : "Tu as arrêté ton partage d’écran";
+        const valueMs = settings.stateChangeCooldownMs;
+        const cooldown = typeof valueMs === "number" && Number.isFinite(valueMs)
+            ? Math.min(10_000, Math.max(0, valueMs)) : defaultStateCooldown;
+        const now = Date.now();
+        const history = scope.lastStateNotices.get(user) ?? {};
+        const last = history[field]?.time;
+        if (cooldown > 0 && last !== undefined && now >= last && now - last < cooldown) return;
+        const notice: StateNotice = { user, session, field, value, time: now };
+        history[field] = notice;
+        scope.lastStateNotices.set(user, history);
+        enqueue({ account: scope.account, room: scope, stateNotice: notice, text });
+    }
+
     function soundForSelf(scope: Room, before: Voice, next: Voice) {
         if (typeof before.deaf === "boolean" && typeof next.deaf === "boolean" && before.deaf !== next.deaf) {
             announce(scope, next.deaf ? "deafen" : "undeafen", ready?.name, true);
@@ -315,8 +384,10 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (ready?.account !== owner || row.session !== ready.session) return;
         const same = room?.account === owner && room.channel === row.channel && room.guild === row.guild;
         if (same && room) {
-            soundForSelf(room, room.self, row);
+            const before = room.self;
             room.self = row;
+            soundForSelf(room, before, row);
+            if (settings.announceSelfStream === true) announceState(room, before, row, "stream", true);
             return;
         }
         const arrival = room?.verified ? "move" : "join";
@@ -324,7 +395,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (!row.guild || !row.channel) return;
         const scope: Room = room = {
             account: owner, guild: row.guild, channel: row.channel,
-            verified: false, self: row, peers: new Map(), arrival
+            verified: false, self: row, peers: new Map(), arrival, lastStateNotices: new Map()
         };
         void verifyRoom(scope);
     }
@@ -335,10 +406,21 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         const inside = row.channel === scope.channel;
         if (inside) {
             if (!before && scope.peers.size >= maxPeers) return;
-            scope.peers.set(row.user, { ...row, name: row.name ?? before?.name });
+            const sameSession = row.session && before?.session === row.session;
+            const next = { ...row, name: row.name ?? (sameSession ? before?.name : undefined) };
+            scope.peers.set(row.user, next);
             if (!initial && !before) announce(scope, "join", row.name);
+            if (before && sameSession && !initial) {
+                if (settings.announceOthersStream === true) announceState(scope, before, next, "stream", false);
+                if (settings.announceOthersDeafen === true && stateChanged(before, next, "effectiveDeaf")) {
+                    announceState(scope, before, next, "effectiveDeaf", false);
+                } else if (settings.announceOthersMute === true) {
+                    announceState(scope, before, next, "effectiveMute", false);
+                }
+            }
         } else if (before) {
             scope.peers.delete(row.user);
+            scope.lastStateNotices.delete(row.user);
             announce(scope, row.channel ? "move" : "leave", row.name ?? before.name);
         }
     }

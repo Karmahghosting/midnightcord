@@ -13,11 +13,15 @@ import {
     type SunbirdGifImportReceipt, type SunbirdGifPublicationReceipt, type SunbirdGifTeamsCloudAccess, type SunbirdGifTeamsCloudSession,
     type SunbirdGifTeamsConsentStorage, type SunbirdGifTeamsScope
 } from "./gif-teams-cloud.mjs";
-import { createSunbirdNativeGifSharing, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
+import {
+    createSunbirdNativeGifSharing, maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, SunbirdNativeGifError,
+    type SunbirdNativeGifReader
+} from "./gif-teams-native-favorites.mjs";
 import { registerSunbirdGifFolders, type SunbirdGifMenu } from "./gif-teams-native-folders.mjs";
 import {
     createSunbirdNativeGifImport, createSunbirdNativeGifImportLedger, type PausedSunbirdGifImport, type SunbirdGifFavoritesHost, type SunbirdNativeGifImportSelection
 } from "./gif-teams-native-import.mjs";
+import { confirmedNativeGifSelection, createNativeGifSelection } from "./gif-teams-native-selection.mts";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 import { copySunbirdReceivedGifLinks, SunbirdReceivedGifExportError } from "./gif-teams-received-export.mts";
 
@@ -33,7 +37,7 @@ interface Button {
 
 type InputSection = { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; } | InputSection | SunbirdGifPreview;
-interface Page { title: string; sections: Section[]; }
+interface Page { title: string; sections: Section[]; onClose?(): void; }
 interface PageHandle { close(): void; revoke?(): void; }
 interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
 interface Host {
@@ -65,6 +69,7 @@ interface Host {
         openPage(page: Page): PageHandle;
         openRevocablePage?(page: Page): PageHandle & { revoke(): void; };
         supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
         supportsPageImages?: true;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
@@ -100,6 +105,13 @@ interface ShareSelection {
     name?: string;
     skipped?: number;
 }
+
+interface NativeShareVerification {
+    teamIsUnchanged(team: TeamDetail): boolean;
+    favoritesAreUnchanged(): Promise<boolean | undefined>;
+}
+
+const staleSelection = "Le partage ou la team a changé. Rouvrez la sélection pour vérifier les nouveautés.";
 
 function validPairingCode(code: unknown): code is string {
     return typeof code === "string" && code.length === 31 && /^mct-(?:link|team|host|gifs|mgmt)\.[A-Za-z0-9_-]{22}$/.test(code);
@@ -222,6 +234,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function closePage() {
+        nativeGifSelection?.revoke();
         folderTools?.revokeManagement();
         const page = currentPage;
         currentPage = null;
@@ -277,6 +290,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const reader = typeof discord?.favoriteGifs === "function" && typeof discord.me === "function"
         ? { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) }
         : undefined;
+    const nativeGifSelection = reader && createNativeGifSelection(host.ui, toast);
     const importLedger = enableNativeGifSharing ? createSunbirdNativeGifImportLedger(host.storage) : undefined;
     const nativeImport = typeof host.ui.currentPlace === "function" && typeof host.ui.showSheet === "function"
         ? createSunbirdNativeGifImport({
@@ -823,15 +837,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    async function applySharing(teamId: string, viewerId: string, selection: ShareSelection | null, valid: () => boolean, report: (message: string) => void) {
+    async function applySharing(teamId: string, viewerId: string, selection: ShareSelection | null, valid: () => boolean,
+        report: (message: string) => void, nativeVerification?: NativeShareVerification) {
         const team = await client.getTeam(teamId);
         if (!valid()) return;
+        if (nativeVerification && !nativeVerification.teamIsUnchanged(team)) return report(staleSelection);
         const member = team.members.find(item => item.id === viewerId);
         if (!member) return report("Cette team n’est plus accessible avec cette session.");
         if (selection === null && member.mode === "off") return report("Ce partage est déjà désactivé.");
         let prompt = "Les GIF que vous partagez actuellement seront retirés de cette team.";
         if (selection) {
-            const source = selection.name ? `La sélection du dossier « ${selection.name} » (${selection.gifs.length} GIF)` : `La liste de ${selection.gifs.length} GIF du fichier`;
+            const source = nativeVerification ? `Cette sélection de ${selection.gifs.length} GIF favori${selection.gifs.length === 1 ? "" : "s"} de Discord`
+                : selection.name ? `La sélection du dossier « ${selection.name} » (${selection.gifs.length} GIF)` : `La liste de ${selection.gifs.length} GIF du fichier`;
             prompt = `${source} remplacera votre collection partagée actuelle (${member.gifCount} GIF).`;
             if (selection.skipped) prompt += `\n\n${selection.skipped} GIF indisponible(s) ou non partageable(s) seront ignorés.`;
         }
@@ -839,10 +856,21 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             title: team.name, text: prompt, options: [selection ? "Publier" : "Désactiver le partage", "Annuler"]
         });
         if (choice !== 0 || !valid()) return;
-        autoShare?.stop(teamId);
-        forgetPublication(session?.accountId, teamId);
+        const stopAutomaticSharing = () => {
+            autoShare?.stop(teamId);
+            forgetPublication(session?.accountId, teamId);
+        };
+        if (nativeVerification) {
+            const latestTeam = await client.getTeam(teamId);
+            if (!valid()) return;
+            if (!nativeVerification.teamIsUnchanged(latestTeam)) return report(staleSelection);
+            const confirmed = await nativeVerification.favoritesAreUnchanged();
+            if (!valid()) return;
+            if (!confirmed) return report("Vos favoris Discord ont changé. Vérifiez à nouveau les GIF à partager.");
+        } else stopAutomaticSharing();
         const updated = await client.replaceSharing(teamId, selection?.gifs ?? null, team.sharingRevision, member.displayName);
         if (!valid()) return;
+        if (nativeVerification) stopAutomaticSharing();
         report(selection ? `${updated.count} GIF publié(s) dans cette team.` : "Partage désactivé.");
         return true;
     }
@@ -972,6 +1000,48 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         } finally {
             if (teamAction === ticket) teamAction = null;
         }
+    }
+
+    async function shareSelectedFavorites(team: TeamDetail, viewerId: string) {
+        const credential = getCredential();
+        const linked = session;
+        const selectedView = displayedView;
+        const member = team.members.find(item => item.id === viewerId);
+        if (!active || !nativeGifSelection || !reader || !linked?.accountId || !member
+            || sunbirdGifTeamsAccess(credential) < 4 || currentAccount() !== linked.accountId
+            || !selectedView || selectedView !== view || teamAction) return;
+        const accountId = linked.accountId;
+        const ticket = teamAction = {};
+        const valid = () => active && session === linked && getCredential() === credential && activeLink(linked.link, accountId)
+            && currentAccount() === accountId && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        let updated = false;
+        try {
+            const ownSharing = await client.getOwnSharing(team.id);
+            if (!valid()) return;
+            const unchanged = (candidate: TeamDetail) => {
+                const nextMember = candidate.members.find(item => item.id === viewerId);
+                return candidate.id === team.id && candidate.name === team.name && candidate.role === team.role
+                    && candidate.sharingRevision === ownSharing.revision && candidate.mode === ownSharing.mode
+                    && nextMember?.displayName === member.displayName && nextMember.role === member.role;
+            };
+            if (!unchanged(team)) return toast(staleSelection);
+            const favorites = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+            if (!favorites || !valid()) return;
+            const gifs = await nativeGifSelection.choose(favorites.gifs, ownSharing.mode === "manual" ? ownSharing.gifs : [], valid);
+            if (!gifs || !valid()) return;
+            updated = await applySharing(team.id, viewerId, { gifs }, valid, toast, {
+                teamIsUnchanged: unchanged,
+                async favoritesAreUnchanged() {
+                    const latest = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                    return latest && confirmedNativeGifSelection(gifs, latest.gifs);
+                }
+            }) === true;
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
+        if (updated && session === linked && view === selectedView && displayedView === selectedView) showTeam(team.id, viewerId);
     }
 
     async function recoverPublishedFolder(team: TeamDetail, viewerId: string) {
@@ -1137,6 +1207,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function open(load: () => Promise<Page>) {
         if (!active) return;
+        nativeGifSelection?.revoke();
         folderTools?.revokeManagement();
         const token = getCredential();
         const expectedSession = sessionVersion;
@@ -1434,6 +1505,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             }
             if (access >= 4 && typeof host.ui.showSheet === "function") {
                 const buttons: Button[] = [];
+                if (nativeGifSelection && session?.accountId && session.accountId === currentAccount()
+                    && team.members.some(member => member.id === viewerId)) buttons.push({
+                    label: "Choisir mes favoris à partager",
+                    onPress() { void shareSelectedFavorites(team, viewerId); }
+                });
                 if (session?.accountId && session.accountId === currentAccount() && typeof host.ui.chooseLocalFile === "function"
                     && typeof host.ui.choose === "function" && team.members.some(member => member.id === viewerId)) buttons.push({
                     label: "Partager un fichier de GIF",

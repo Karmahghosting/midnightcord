@@ -15,6 +15,7 @@ const author = "423456789012345678";
 const id = "523456789012345678";
 const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
+const exclusionKey = (name, id = account) => "midnightcord.message-journal-exclusions.v1:" + id + ":" + name;
 const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer ce message de la copie");
 const archiveEraseDisplayedButton = page => page.sections.flatMap(section => section.buttons ?? [])
@@ -27,12 +28,14 @@ const liveEraseDisplayed = page => page.sections.flatMap(section => section.butt
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile) {
-    const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
+    const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
+    const pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
     let categoryExcluded = false;
+    let writingFails = false;
     const module = registerMessageLogger({
         gateway: {
             messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk", channelUpdate: "channel-update"
@@ -40,7 +43,10 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         hook(signal, handler) { hooks.set(signal, handler.after); },
         storage: archiveRecords && {
             get: key => archiveRecords.get(key),
-            set: (key, value) => archiveRecords.set(key, JSON.parse(JSON.stringify(value))),
+            set(key, value) {
+                if (writingFails) throw new Error("local write failed");
+                archiveRecords.set(key, JSON.parse(JSON.stringify(value)));
+            },
             delete: key => archiveRecords.delete(key),
             keys: () => [...archiveRecords.keys()]
         },
@@ -82,7 +88,14 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
                 inlineAccessory = spec;
                 return Object.assign(() => { inlineAccessory = undefined; }, { update: messageId => inlineUpdates.push(messageId) });
             },
-            addMenuAction(action) { assert.equal(action.target, "user"); userActions.set(action.label, action); return () => userActions.delete(action.label); },
+            addMenuAction(action) {
+                menuActions.set(action.label, action);
+                if (action.target === "user") userActions.set(action.label, action);
+                return () => {
+                    menuActions.delete(action.label);
+                    if (action.target === "user") userActions.delete(action.label);
+                };
+            },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false, revoke() { this.revoked = true; } };
@@ -102,7 +115,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates,
+        module, actions, menuActions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -133,6 +146,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         },
         setCacheAvailable(value) { cacheAvailable = value; },
         setCategoryExcluded(value) { categoryExcluded = value; },
+        failStorageWrites(value) { writingFails = value; },
         onRetry(handler) { retry = handler; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next, nextGuild = place.guildId) { place.channelId = next; place.guildId = nextGuild; wake?.(); },
@@ -914,6 +928,135 @@ test("edits canonical per-account capture exclusions in the native Settings page
     assert.equal(field(reopened, "Auteurs").initial, author + ", " + other);
     field(reopened, "Auteurs").onSubmit("");
     assert.deepEqual([...records.values()], ["", account]);
+});
+
+test("native user, channel and guild menus update only their scoped exclusion list and stop current capture", async t => {
+    for (const [target, selected, named, field, label] of [
+        ["user", author, "userId", "ignoreUsers", "cet auteur"],
+        ["channel", channel, "channelId", "ignoreChannels", "ce salon"],
+        ["guild", guild, "guildId", "ignoreGuilds", "ce serveur"]
+    ]) {
+        const records = new Map(), otherAccount = "623456789012345678";
+        const f = fixture({ inlineEdits: true }, records);
+        t.after(f.unload);
+        await f.start();
+        const history = f.pages.at(-1);
+        f.editExclusionsInSettings();
+        const editor = f.pages.at(-1);
+        const context = { target, id: selected, [named]: selected, currentUserId: account };
+        const exclude = f.menuActions.get("Exclure " + label + " du journal");
+        const include = f.menuActions.get("Retirer " + label + " des exclusions du journal");
+        assert.equal(exclude.target, target);
+        assert.equal(include.visible(context), false);
+        assert.equal(exclude.visible(context), true);
+        exclude.onPress(context);
+        assert.deepEqual([...records], [[exclusionKey(field), selected]]);
+        assert.equal(f.inlineActive, false);
+        assert.equal(history.revoked, true);
+        assert.equal(editor.revoked, true);
+        assert.equal(f.notices.at(-1), "Exclusion enregistrée.");
+        const original = editor.sections.find(section => section.type === "input");
+        original.onSubmit(otherAccount);
+        assert.deepEqual([...records], [[exclusionKey(field), selected]]);
+        assert.equal(exclude.visible(context), false);
+        assert.equal(include.visible(context), true);
+        include.onPress(context);
+        assert.deepEqual([...records], [[exclusionKey(field), ""]]);
+        assert.equal(f.notices.at(-1), "Exclusion retirée.");
+        f.makeRecord("Avant un nouveau consentement");
+        f.emit("create");
+        await f.tick();
+        assert.deepEqual(f.reads, []);
+        f.switchTo(otherAccount);
+        assert.equal(exclude.visible({ ...context, currentUserId: otherAccount }), true);
+        exclude.onPress({ ...context, currentUserId: otherAccount });
+        assert.deepEqual([...records], [[exclusionKey(field), ""], [exclusionKey(field, otherAccount), selected]]);
+    }
+});
+
+test("native exclusion actions reject stale or mismatched menu targets and changed local settings", () => {
+    const records = new Map();
+    const f = fixture({ enabled: true }, records);
+    const other = "623456789012345678";
+    const user = { target: "user", id: author, userId: author, currentUserId: account };
+    const room = { target: "channel", id: channel, channelId: channel, currentUserId: account };
+    const server = { target: "guild", id: guild, guildId: guild, currentUserId: account };
+    const excludeUser = f.menuActions.get("Exclure cet auteur du journal");
+    const excludeRoom = f.menuActions.get("Exclure ce salon du journal");
+    const excludeServer = f.menuActions.get("Exclure ce serveur du journal");
+    assert.equal(excludeUser.visible({ ...user, currentUserId: null }), false);
+    assert.equal(excludeUser.visible({ ...user, userId: other }), false);
+    assert.equal(excludeRoom.visible({ ...room, id: other, channelId: other }), false);
+    assert.equal(excludeServer.visible({ ...server, id: other, guildId: other }), false);
+
+    assert.equal(excludeUser.visible(user), true);
+    excludeUser.onPress({ ...user, id: other, userId: other });
+    excludeUser.onPress(user);
+    assert.equal(records.size, 0);
+
+    assert.equal(excludeRoom.visible(room), true);
+    f.navigate(other);
+    excludeRoom.onPress(room);
+    assert.equal(records.size, 0);
+    f.navigate(channel);
+    assert.equal(excludeServer.visible(server), true);
+    f.switchTo(other);
+    f.switchTo(account);
+    excludeServer.onPress(server);
+    assert.equal(records.size, 0);
+
+    assert.equal(excludeUser.visible(user), true);
+    records.set(exclusionKey("ignoreUsers"), other);
+    excludeUser.onPress(user);
+    assert.deepEqual([...records.values()], [other]);
+    f.unload();
+    assert.equal(f.menuActions.size, 0);
+});
+
+test("a failed native exclusion write preserves current capture and oversized lists stay intact", async t => {
+    const disk = new Map();
+    const f = fixture({ inlineEdits: true }, disk);
+    t.after(f.unload);
+    const menu = f.menuActions.get("Exclure cet auteur du journal");
+    const context = { target: "user", id: author, userId: author, currentUserId: account };
+    await f.start();
+    const history = f.pages.at(-1);
+    f.failStorageWrites(true);
+    assert.equal(menu.visible(context), true);
+    menu.onPress(context);
+    assert.equal(disk.size, 0);
+    assert.equal(history.revoked, false);
+    assert.equal(f.inlineActive, true);
+    assert.match(f.notices.at(-1), /Impossible d’enregistrer/);
+    f.makeRecord("Le suivi actif est conservé");
+    f.emit("create");
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.failStorageWrites(false);
+
+    const full = Array.from({ length: 40 }, (_, index) => String(923456789012345670n + BigInt(index))).join(", ");
+    disk.set(exclusionKey("ignoreUsers"), full);
+    assert.equal(menu.visible(context), true);
+    menu.onPress(context);
+    assert.equal(disk.get(exclusionKey("ignoreUsers")), full);
+    assert.equal(history.revoked, false);
+    assert.match(f.notices.at(-1), /40 exclusions/);
+});
+
+test("native exclusion registration requires local storage and does not expose a DM context", () => {
+    const noStorage = fixture({ enabled: true });
+    assert.equal(noStorage.menuActions.size, 1);
+    noStorage.unload();
+    const records = new Map();
+    const f = fixture({ enabled: true }, records);
+    const room = { target: "channel", id: channel, channelId: channel, currentUserId: account };
+    const exclude = f.menuActions.get("Exclure ce salon du journal");
+    assert.equal(exclude.visible(room), true);
+    f.navigate(channel, null);
+    exclude.onPress(room);
+    assert.equal(exclude.visible(room), false);
+    assert.equal(records.size, 0);
+    f.unload();
 });
 
 test("rejects excluded or malformed channel and guild lists before journal consent without removing previous choices", async t => {

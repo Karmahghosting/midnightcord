@@ -45,7 +45,8 @@ function response(data, status = 200) {
 }
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
-    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, nativePageInput = false, nativePageImages = false
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile,
+    nativePageInput = false, nativePageImages = false, nativePageClose = false
 } = {}) {
     const calls = [];
     const pages = [];
@@ -58,7 +59,11 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     const place = { currentUserId: account, channelId: channel };
 
     function openNativePage(spec, revocable) {
-        const page = { spec, open: true, revocable, suspended: false, revoked: false };
+        const page = { spec, open: true, revocable, suspended: false, revoked: false, dismiss() {
+            if (!page.open) return;
+            page.open = false;
+            spec.onClose?.();
+        } };
         pages.push(page);
         afterNativeOpen?.(page);
         return {
@@ -82,6 +87,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             chooseLocalFile,
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             ...(nativePageImages && { supportsPageImages: true }),
+            ...(nativePageClose && { supportsRevocablePageOnClose: true }),
             openPage: spec => openNativePage(spec, false),
             ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
@@ -657,6 +663,174 @@ test("the native favorites control is opt-in and only publishes to the confirmed
     assert.equal(reads, 1);
     assert.equal(writes.length, 1);
     assert.ok(getLabels(f).includes(start));
+    f.unload();
+});
+
+const manualSelection = "Choisir mes favoris à partager";
+const verifiedImage = { url: "https://tenor.com/view/caf%C3%A9-souriant", src: "https://media.tenor.com/cafe.webp", width: 120, height: 100, format: 1 };
+const favoriteVideo = { url: "https://cdn.discordapp.com/exports/bonjour.mp4", src: "https://cdn.discordapp.com/exports/bonjour.mp4", width: 400, height: 200, format: 2 };
+
+function nativeSelectionFixture({ confirmation, waitForFavorites, options = {}, expectedRevision = 0, sharingMode = "manual", previous = [] } = {}) {
+    let rows = [verifiedImage, favoriteVideo, { url: "https://localhost/unsafe.gif" }];
+    let revision = expectedRevision;
+    let memberAvailable = true;
+    let nativeAccount = account;
+    let reads = 0;
+    const writes = [];
+    const confirmations = [];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url === `${base}/${teamId}`) {
+            if (!memberAvailable) return response({ error: "not_found" }, 404);
+            return response({ ...summary, mode: sharingMode, sharingRevision: revision, ownerId: memberId,
+                members: [{ ...member, mode: sharingMode }] });
+        }
+        if (url === `${base}/${teamId}/sharing`) {
+            assert.equal(init.headers.Authorization, "Bearer " + sharingToken);
+            if (init.method === "GET") return response({ mode: sharingMode, revision, gifs: previous });
+            assert.equal(init.method, "PUT");
+            const body = JSON.parse(init.body);
+            assert.equal(body.revision, revision);
+            writes.push(body);
+            revision++;
+            return response({ mode: body.mode, gifs: body.gifs, revision });
+        }
+    }, async sheet => {
+        assert.deepEqual(sheet.options, ["Publier", "Annuler"]);
+        confirmations.push(sheet);
+        return confirmation ? await confirmation() : 0;
+    }, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, enableNativeGifSharing: true, revocablePages: true, nativePageInput: true,
+        nativePageClose: true, nativePageImages: true,
+        discord: {
+            async me() { return { id: nativeAccount }; },
+            async favoriteGifs() { reads++; await waitForFavorites?.(); return rows; }
+        },
+        ...options
+    });
+    return {
+        ...f, writes, confirmations, reads: () => reads,
+        setRows(value) { rows = value; }, invalidateRevision() { revision++; },
+        leaveTeam() { memberAvailable = false; }, changeNativeAccount() { nativeAccount = "234567890123456789"; },
+        async openSelection() {
+            await f.execute(sharingCode);
+            await f.open();
+            await f.press(name);
+            await f.press(manualSelection);
+        },
+        labels() { return f.pages.at(-1)?.spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []); },
+        search(term) { f.pages.at(-1)?.spec.sections.find(section => section.type === "input").onSubmit(term); }
+    };
+}
+
+test("chooses native favorites individually, shows only an image preview, and publishes the confirmed manual selection", async () => {
+    const f = nativeSelectionFixture({ expectedRevision: 7, previous: [verifiedImage] });
+    await f.openSelection();
+    assert.equal(f.reads(), 1);
+    assert.ok(f.labels().includes("Retirer 1. café souriant · tenor.com"), "existing manual sharing is preselected");
+    assert.ok(f.labels().includes("Sélectionner 2. bonjour · cdn.discordapp.com"));
+    assert.ok(!f.labels().some(label => label.includes("localhost") || label.includes("Aperçu 2")));
+    assert.equal(f.writes.length, 0);
+    await f.press("Aperçu 1. café souriant · tenor.com");
+    assert.deepEqual(f.pages.at(-1).spec.sections.find(section => section.type === "image"), {
+        type: "image", url: verifiedImage.src, width: 120, height: 100
+    });
+    await f.press("Retirer de la sélection");
+    const stale = f.button("Sélectionner 1. café souriant · tenor.com");
+    f.search("bonjour");
+    stale.onPress();
+    assert.ok(!f.labels().some(label => label.includes("café")));
+    await f.press("Sélectionner 2. bonjour · cdn.discordapp.com");
+    await f.press("Afficher seulement ma sélection");
+    assert.ok(f.labels().includes("Retirer 2. bonjour · cdn.discordapp.com"));
+    assert.equal(f.writes.length, 0);
+
+    await f.press("Vérifier et publier la sélection");
+    assert.equal(f.confirmations.length, 1);
+    assert.match(f.confirmations[0].text, /Cette sélection de 1 GIF favori de Discord/);
+    assert.equal(f.reads(), 2);
+    assert.deepEqual(f.writes, [{ mode: "manual", gifs: [favoriteVideo], revision: 7, displayName }]);
+    f.unload();
+});
+
+test("native selection rejects a changed favorite, account, team or revision after consent", async t => {
+    for (const [label, change] of [
+        ["a GIF was unfavorited", f => f.setRows([favoriteVideo])],
+        ["GIF media metadata changed", f => f.setRows([{ ...verifiedImage, width: 121 }])],
+        ["Discord's native reader changed account", f => f.changeNativeAccount()],
+        ["the account visibly switched", f => f.switchAccount("234567890123456789")],
+        ["the team is gone", f => f.leaveTeam()],
+        ["sharing was edited on another device", f => f.invalidateRevision()]
+    ]) await t.test(label, async () => {
+        const decision = Promise.withResolvers();
+        const f = nativeSelectionFixture({ previous: [verifiedImage], confirmation: () => decision.promise });
+        await f.openSelection();
+        await f.press("Vérifier et publier la sélection");
+        assert.equal(f.confirmations.length, 1);
+        change(f);
+        decision.resolve(0);
+        await f.flush();
+        assert.deepEqual(f.writes, []);
+        f.unload();
+    });
+});
+
+test("does not enable selection without native close or the opted-in native favorites reader", async () => {
+    for (const options of [{ nativePageClose: false }, { enableNativeGifSharing: false }]) {
+        const f = nativeSelectionFixture({ options });
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        assert.ok(!f.labels().includes(manualSelection));
+        assert.equal(f.reads(), 0);
+        f.unload();
+    }
+});
+
+test("closing the native selector clears the draft and releases the team without a write", async () => {
+    const f = nativeSelectionFixture({ sharingMode: "auto", previous: [verifiedImage], confirmation: () => 1 });
+    await f.openSelection();
+    await f.press("Sélectionner 1. café souriant · tenor.com");
+    f.pages.at(-1).dismiss();
+    await f.flush();
+    assert.equal(f.confirmations.length, 0);
+    assert.deepEqual(f.writes, []);
+    await f.open();
+    await f.press(name);
+    await f.press(manualSelection);
+    assert.ok(f.labels().includes("Sélectionner 1. café souriant · tenor.com"));
+    await f.press("Sélectionner 1. café souriant · tenor.com");
+    await f.press("Vérifier et publier la sélection");
+    assert.equal(f.confirmations.length, 1);
+    assert.equal(f.reads(), 2);
+    assert.deepEqual(f.writes, []);
+    f.unload();
+});
+
+test("rejects a stale team revision before reading the native favorites", async () => {
+    const f = nativeSelectionFixture();
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    f.invalidateRevision();
+    await f.press(manualSelection);
+    assert.equal(f.reads(), 0);
+    assert.equal(f.pages.at(-1).spec.title, name);
+    assert.match(f.toasts.at(-1), /Le partage ou la team a changé/);
+    assert.deepEqual(f.writes, []);
+    f.unload();
+});
+
+test("a delayed favorites read cannot open its native picker after an account switch", async () => {
+    const pending = Promise.withResolvers();
+    const f = nativeSelectionFixture({ waitForFavorites: () => pending.promise });
+    await f.openSelection();
+    assert.equal(f.reads(), 1);
+    f.switchAccount("234567890123456789");
+    pending.resolve();
+    await f.flush();
+    assert.ok(!f.pages.some(page => page.spec.title === manualSelection));
+    assert.deepEqual(f.writes, []);
     f.unload();
 });
 

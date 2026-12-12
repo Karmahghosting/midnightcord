@@ -31,6 +31,8 @@ function voice(user, where = channel, extra = {}) {
         session_id: user === acct ? session : "peer-session",
         channel_id: where,
         guild_id: guild,
+        mute: false,
+        deaf: false,
         self_mute: false,
         self_deaf: false,
         ...(user === peer && { member: { user: { id: peer, username: "Chloé" } } }),
@@ -322,5 +324,157 @@ test("voice choice and test playback are explicit native settings actions", asyn
     f.schema.vcNarratorSample.onPress();
     await flush();
     assert.equal(f.speaks().at(-1).voice, "abcdef0123456789");
+    f.stop();
+});
+
+test("keeps all extra announcements off, including at the first state snapshot", async () => {
+    const f = fixture();
+    for (const setting of ["announceSelfStream", "announceOthersStream", "announceOthersMute", "announceOthersDeafen"]) {
+        assert.equal(f.schema[setting].default, false);
+    }
+    f.set("vcNarratorEnabled", true);
+    f.set("announceOthersStream", true);
+    f.ready();
+    f.batch([voice(acct, channel, { self_stream: true }), voice(peer, channel, { self_stream: true })]);
+    await flush();
+    assert.deepEqual(f.speaks().map(phrase => phrase.text), ["Tu as rejoint l’appel"]);
+
+    f.set("announceOthersStream", false);
+    f.batch([voice(acct), voice(peer, channel, { self_deaf: true, self_mute: true })]);
+    await flush();
+    assert.equal(f.speaks().length, 1);
+    f.stop();
+});
+
+test("announces the current call's verified Go Live transitions and independent audio controls", async () => {
+    const f = fixture();
+    f.set("vcNarratorEnabled", true);
+    f.set("announceSelfStream", true);
+    f.set("announceOthersStream", true);
+    f.set("announceOthersMute", true);
+    f.set("announceOthersDeafen", true);
+    f.set("stateChangeCooldownMs", 0);
+    f.ready();
+    f.batch([voice(acct), voice(peer)]);
+    await flush();
+
+    f.voice(voice(acct, channel, { self_stream: true }));
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true }));
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true, mute: true, self_video: true }));
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true, self_mute: true })); // effectively still muted
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true, self_mute: true, deaf: true }));
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true, deaf: true }));
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: false }));
+    await flush();
+    f.voice(voice(acct)); // Discord may omit self_stream after Go Live stops.
+    await flush();
+    assert.deepEqual(f.speaks().slice(1).map(phrase => phrase.text), [
+        "Tu as lancé un partage d’écran", "Chloé a lancé un partage d’écran",
+        "Chloé a le micro coupé", "Chloé n’entend plus l’appel", "Chloé a réactivé son micro",
+        "Chloé a arrêté son partage d’écran", "Chloé entend de nouveau l’appel",
+        "Tu as arrêté ton partage d’écran"
+    ]);
+    f.stop();
+});
+
+test("skips malformed, foreign, failed and first-device updates without inventing state transitions", async () => {
+    const f = fixture();
+    f.set("vcNarratorEnabled", true);
+    f.set("announceOthersStream", true);
+    f.set("announceSelfStream", true);
+    f.ready();
+    f.batch([voice(acct), voice(peer, channel, { self_stream: true })]);
+    await flush();
+
+    f.voice(voice(acct, channel, { self_stream: true, session_id: "background-session" }));
+    f.voice(voice(peer, channel, { guild_id: other, self_stream: false }));
+    f.voice(voice(peer, channel, { self_stream: false }), false);
+    f.voice(voice(other, anotherRoom, { self_stream: true }));
+    f.voice({ user_id: peer, channel_id: channel, guild_id: guild, session_id: "peer-session" });
+    f.voice(voice(peer, channel, { session_id: "replacement-session" }));
+    await flush();
+    assert.equal(f.speaks().length, 1);
+
+    f.voice(voice(peer, channel, { session_id: "replacement-session", self_stream: true, member: undefined }));
+    await flush();
+    assert.match(f.speaks().at(-1).text, /Chloé a lancé/u);
+    f.stop();
+});
+
+test("throttles repeated changes by participant and field using the Classic delay", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
+    const f = fixture();
+    assert.equal(f.schema.stateChangeCooldownMs.default, 1500);
+    f.set("vcNarratorEnabled", true);
+    f.set("announceOthersMute", true);
+    f.set("announceOthersStream", true);
+    f.ready();
+    const otherMember = { member: { user: { id: other, username: "Alex" } } };
+    f.batch([voice(acct), voice(peer), voice(other, channel, otherMember)]);
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true, self_mute: true }));
+    await flush();
+    t.mock.timers.tick(1000);
+    f.voice(voice(peer));
+    f.voice(voice(other, channel, { ...otherMember, self_stream: true }));
+    await flush();
+    t.mock.timers.tick(500);
+    f.voice(voice(peer, channel, { self_stream: true }));
+    await flush();
+    assert.deepEqual(f.speaks().slice(1).map(phrase => phrase.text), [
+        "Chloé a lancé un partage d’écran", "Chloé a le micro coupé",
+        "Alex a lancé un partage d’écran", "Chloé a lancé un partage d’écran"
+    ]);
+    f.stop();
+});
+
+test("drops queued state speech after a participant leaves or the account changes", async () => {
+    for (const rotateAccount of [false, true]) {
+        const f = fixture({ busy: true });
+        f.set("vcNarratorEnabled", true);
+        f.set("announceOthersStream", true);
+        f.set("leaveMessage", "");
+        f.ready();
+        f.batch([voice(acct), voice(peer)]);
+        await flush();
+        f.voice(voice(peer, channel, { self_stream: true }));
+        if (rotateAccount) {
+            f.switchTo(other);
+        } else {
+            f.voice(voice(peer, null));
+        }
+        for (let i = 0; i < 21 && f.waiting[i]; i++) {
+            f.waiting[i].finish();
+            await flush();
+        }
+        assert.ok(f.speaks().length > 0);
+        assert.ok(f.speaks().every(phrase => phrase.text === "Tu as rejoint l’appel"));
+        f.stop();
+    }
+});
+
+test("speaks only the latest accepted state when a participant changes it while SAPI loads", async () => {
+    const loading = deferred();
+    const f = fixture({ nativeLoad: loading });
+    f.set("vcNarratorEnabled", true);
+    f.set("announceOthersStream", true);
+    f.set("stateChangeCooldownMs", 0);
+    f.ready();
+    f.batch([voice(acct), voice(peer)]);
+    await flush();
+    f.voice(voice(peer, channel, { self_stream: true }));
+    f.voice(voice(peer));
+    f.voice(voice(peer, channel, { self_stream: true }));
+    loading.finish(7);
+    await flush();
+    assert.deepEqual(f.speaks().map(phrase => phrase.text), [
+        "Tu as rejoint l’appel", "Chloé a lancé un partage d’écran"
+    ]);
     f.stop();
 });

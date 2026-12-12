@@ -241,6 +241,8 @@ export const portableSettingFields = [
     { plugin: "UnitConverter", option: "myUnits", key: "unitConverterUnits", choices: portableChoices.UnitConverter.myUnits },
     ...Object.entries(booleanSettingKeys).map(([plugin, key]) => ({ plugin, option: "enabled", key })),
     { plugin: "OpenInApp", option: "spotify", key: "openInAppSpotify" },
+    { plugin: "OpenInApp", option: "steam", key: "openInAppSteam" },
+    { plugin: "OpenInApp", option: "telegram", key: "openInAppTelegram" },
     { plugin: "ServerInfo", option: "sorting", key: "serverInfoFriendsSorting", choices: portableChoices.ServerInfo.sorting },
     { plugin: "FriendshipRanks", option: "showFriendsInChat", key: "friendshipRanksShowFriendsInChat" },
     { plugin: "ImageZoom", option: "saveZoomValues", key: "imageZoomSaveValues" },
