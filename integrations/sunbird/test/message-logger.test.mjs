@@ -16,12 +16,14 @@ const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
 const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer ce message de la copie");
+const archiveExportButton = page => page.sections.flatMap(section => section.buttons ?? [])
+    .find(button => button.label === "Exporter la copie en JSON");
 
-function fixture(preferences, archiveRecords, supportsInput = true) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: channel, guildId: guild };
-    let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, retry;
+    let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
     let cacheAvailable = true;
     const module = registerMessageLogger({
         gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
@@ -40,7 +42,10 @@ function fixture(preferences, archiveRecords, supportsInput = true) {
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
         stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId) {
-            if (messageId === undefined) return cacheAvailable ? [{ result: "verified" }] : [];
+            if (messageId === undefined) {
+                if (scopeReadBarrier) await scopeReadBarrier;
+                return cacheAvailable ? [{ result: "verified" }] : [];
+            }
             reads.push({ cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId });
             const snapshot = records.get(messageId) ?? { state: "absent" };
             if (readBarrier) await readBarrier;
@@ -48,6 +53,7 @@ function fixture(preferences, archiveRecords, supportsInput = true) {
         } },
         ui: {
             ...(supportsInput && { supportsRevocablePageInput: true }),
+            offerFileDownload,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
@@ -91,6 +97,7 @@ function fixture(preferences, archiveRecords, supportsInput = true) {
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next) { place.channelId = next; wake?.(); },
         barrier(next) { readBarrier = next; },
+        scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
         makeRecord(content, stamp = null, messageId = id, authorId = author) {
             if (content === undefined) records.delete(messageId);
@@ -242,6 +249,124 @@ test("revalidates visibility when saving or deleting a local history snapshot", 
     assert.match(JSON.stringify(f.pages.at(-1).sections), /Texte visible/);
 });
 
+test("offers the whole sanitized JSON copy only after approval and wipes the native payload afterwards", async t => {
+    const disk = new Map(), downloads = [];
+    const result = Promise.withResolvers();
+    const f = fixture(undefined, disk, true, file => {
+        downloads.push({ ...file, text: Buffer.from(file.data).toString("utf8") });
+        return result.promise;
+    });
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant édition 🪩");
+    f.emit("create");
+    await f.tick();
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+    f.makeRecord(secret, edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    assert.equal(archiveExportButton(f.pages.at(-1)), undefined);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [[key, stored]] = disk;
+    assert.equal(stored.entries.length, 2);
+    f.archiveInSettings("Open");
+    await f.tick();
+    const history = f.pages.at(-1);
+    history.sections.find(section => section.type === "input").onSubmit("Avant édition");
+    const filtered = f.pages.at(-1);
+    assert.match(JSON.stringify(filtered.sections), /Message modifié/);
+    assert.doesNotMatch(JSON.stringify(filtered.sections), /Message supprimé/);
+
+    const action = archiveExportButton(filtered);
+    action.onPress();
+    await f.tick();
+    const first = f.prompt;
+    action.onPress();
+    await f.tick();
+    assert.equal(f.prompt, first);
+    assert.match(first.sheet.text, /tous les événements.*en clair/);
+    assert.deepEqual(downloads, []);
+    first.decide(1);
+    await f.tick();
+    assert.deepEqual(downloads, []);
+
+    action.onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(downloads.length, 1);
+    const [download] = downloads;
+    assert.match(download.filename, /^midnightcord-journal_\d{4}-\d{2}-\d{2}\.json$/);
+    assert.deepEqual(JSON.parse(download.text), { format: "midnightcord.sunbird.message-journal", ...stored });
+    assert.match(download.text, /Avant édition 🪩/);
+    assert.doesNotMatch(download.text, new RegExp(secret));
+    assert.ok(download.data.every(value => value === 0));
+    result.resolve("saved");
+    await f.tick();
+    assert.equal(disk.get(key), stored);
+    assert.equal(f.notices.at(-1), "Copie du journal exportée.");
+});
+
+test("denies export after cache loss, physical changes, or revocation before native handoff", async t => {
+    const disk = new Map(), downloads = [];
+    const f = fixture(undefined, disk, true, async file => { downloads.push(file); return "saved"; });
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Historique du salon");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [[key, stored]] = disk;
+    f.archiveInSettings("Open");
+    await f.tick();
+    const history = f.pages.at(-1);
+    const action = archiveExportButton(history);
+
+    action.onPress();
+    await f.tick();
+    f.setCacheAvailable(false);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(downloads, []);
+    assert.match(f.notices.at(-1), /Impossible de vérifier/);
+    f.setCacheAvailable(true);
+
+    action.onPress();
+    await f.tick();
+    disk.set(key, { ...stored, entries: [{ ...stored.entries[0], before: "Version plus récente" }] });
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(downloads, []);
+    assert.match(f.notices.at(-1), /La copie enregistrée a changé/);
+    disk.set(key, stored);
+
+    action.onPress();
+    await f.tick();
+    const read = Promise.withResolvers();
+    f.scopeBarrier(read.promise);
+    f.prompt.decide(0);
+    await f.tick();
+    f.navigate("723456789012345678");
+    read.resolve();
+    await f.tick();
+    assert.ok(history.revoked);
+    assert.deepEqual(downloads, []);
+});
+
 test("erases the chosen archived message only, revokes the old page, and preserves live history", async t => {
     const disk = new Map(), f = fixture(undefined, disk);
     t.after(f.unload);
@@ -273,6 +398,7 @@ test("erases the chosen archived message only, revokes the old page, and preserv
     f.archiveInSettings("Open");
     await f.tick();
     const archivePage = f.pages.at(-1);
+    assert.equal(archiveExportButton(archivePage), undefined, "requires the native file export capability");
     const [erase] = archiveEraseButtons(archivePage);
     assert.equal(archiveEraseButtons(archivePage).length, 2);
     erase.onPress();

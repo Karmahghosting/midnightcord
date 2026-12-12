@@ -87,6 +87,9 @@ test("bounds retained rows and UTF-8 bytes and allows replacing a scope at the l
     assert.ok(snapshot.entries.length < 20 && snapshot.entries.length > 1);
     assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) <= messageLogArchiveMaxBytes);
     assert.equal(archive.save(snapshot, now), "saved");
+    const bytes = archive.exportSnapshot(snapshot, now);
+    assert.ok(bytes.length <= messageLogArchiveMaxBytes + 64);
+    assert.deepEqual(JSON.parse(Buffer.from(bytes).toString("utf8")).entries, snapshot.entries);
     const many = Array.from({ length: 81 }, () => event);
     assert.equal(archive.prepare(scope, many, now).entries.length, 80);
 
@@ -96,6 +99,46 @@ test("bounds retained rows and UTF-8 bytes and allows replacing a scope at the l
     }
     assert.equal(archive.save(archive.prepare(scope, [event], now), now), "saved");
     assert.deepEqual(archive.open(scope, now).entries, [event]);
+});
+
+test("exports a bounded, versioned UTF-8 snapshot without rewriting its storage or expiry", () => {
+    const { archive, records } = fixture();
+    const before = "Déjà vu 🪩\nSECRET";
+    const source = [{ ...event, before }, { ...event, kind: "delete", before: "deuxième événement" }];
+    const snapshot = archive.prepare(scope, source, now);
+    assert.equal(archive.save(snapshot, now), "saved");
+    const [[key, stored]] = records;
+    const bytes = archive.exportSnapshot(snapshot, now + 500);
+    assert.deepEqual(JSON.parse(Buffer.from(bytes).toString("utf8")), { format: "midnightcord.sunbird.message-journal", ...snapshot });
+    assert.doesNotMatch(Buffer.from(bytes).toString("utf8"), /SECRET/);
+    const original = Object.getOwnPropertyDescriptor(globalThis, "TextEncoder");
+    try {
+        Reflect.deleteProperty(globalThis, "TextEncoder");
+        assert.deepEqual(archive.exportSnapshot(snapshot, now + 500), bytes);
+    } finally {
+        if (original) Object.defineProperty(globalThis, "TextEncoder", original);
+    }
+    assert.equal(archive.exportSnapshot(snapshot, snapshot.expiresAt), undefined);
+    assert.equal(records.get(key), stored);
+});
+
+test("export rejects physical changes including newly added fields and equivalent redactions", () => {
+    const { archive, records } = fixture();
+    const snapshot = archive.prepare(scope, [{ ...event, before: "SECRET" }], now);
+    assert.equal(archive.save(snapshot, now), "saved");
+    const [[key, stored]] = records;
+    for (const changed of [
+        { ...stored, debug: "hidden payload" },
+        { ...stored, scope: { ...scope, nickname: "hidden payload" } },
+        { ...stored, entries: [{ ...stored.entries[0], attachment: "hidden payload" }] },
+        { ...stored, entries: [{ ...stored.entries[0], before: "SECRET" }] },
+        { ...stored, entries: [] }
+    ]) {
+        records.set(key, changed);
+        assert.equal(archive.exportSnapshot(snapshot, now), undefined);
+    }
+    records.delete(key);
+    assert.equal(archive.exportSnapshot(snapshot, now), undefined);
 });
 
 test("erases only the requested message's events without extending expiry, then removes the empty copy", () => {

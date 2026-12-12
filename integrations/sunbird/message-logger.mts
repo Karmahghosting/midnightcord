@@ -56,6 +56,7 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange?(): vo
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
 type ArchiveAction = "save" | "open" | "erase";
+type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
     title: string;
     sections: (MessageLogSection | { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; })[];
@@ -81,6 +82,7 @@ interface Host {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): void | (() => void);
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileDownloadResult>;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (accountId: string) => void): void;
@@ -94,6 +96,7 @@ const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
 const exclusionsTitle = "Exclusions du journal";
+const archiveExportTitle = "Exporter la copie en JSON";
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
 const eventFilters = [
     { name: "Tout", value: "all" },
@@ -119,6 +122,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
+    const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const read = createMessageLoggerCache(cache);
     const storage = host.storage;
@@ -331,6 +335,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 refresh(0, { ...selection, filter: { kind: selection.filter.kind } });
             } });
             spec.sections.push({ type: "buttons", buttons: controls });
+            if (stored && offer) spec.sections.push({ type: "buttons", buttons: [{
+                label: archiveExportTitle, onPress() { void exportSavedSnapshot(stored, isCurrent); }
+            }] });
             const shown = open(spec);
             if (view === generation && stillOpen()) page = shown;
             else shown.revoke();
@@ -402,6 +409,45 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 : "La copie enregistrée a changé. Rouvre-la pour vérifier son contenu.");
         } catch { notify("Impossible d’effacer l’historique de ce message."); }
         finally { if (archiveOperation === ticket) archiveOperation = undefined; }
+    }
+
+    async function exportSavedSnapshot(snapshot: MessageLogSnapshot, isDisplayed: () => boolean) {
+        if (!archive || !offer || archiveOperation || !isDisplayed()) return;
+        const { scope } = snapshot;
+        const ticket = archiveOperation = {};
+        const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
+        const verified = async () => current() && await verifyMessageLogScope(cache, scope) && current();
+        const notify = (text: string) => { if (current()) ui.toast?.(text); };
+        const accessError = "Impossible de vérifier l’accès à ce salon.";
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await verified()) return notify(accessError);
+            const choice = await confirm({
+                title: archiveExportTitle,
+                text: "Enregistrer tous les événements de cette copie et leurs identifiants Discord dans un fichier JSON local en clair ? "
+                    + "Le fichier restera sur l’appareil jusqu’à ce que tu l’effaces.",
+                options: ["Choisir où enregistrer", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return notify(accessError);
+            bytes = archive.exportSnapshot(snapshot, Date.now());
+            if (!bytes) return notify("La copie enregistrée a changé. Rouvre-la avant de l’exporter.");
+            if (!current()) return;
+            const date = new Date(snapshot.savedAt).toISOString().slice(0, 10);
+            const pending = offer({ filename: `midnightcord-journal_${date}.json`, data: bytes });
+            // The native API copies the snapshot before opening its save dialog.
+            bytes.fill(0);
+            bytes = undefined;
+            const result = await pending;
+            if (result === "cancelled" || !await verified()) return;
+            if (result === "saved") notify("Copie du journal exportée.");
+            else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
+            else notify("Impossible d’enregistrer la copie avec le sélecteur Sunbird.");
+        } catch { notify("Impossible d’exporter la copie du journal."); }
+        finally {
+            bytes?.fill(0);
+            if (archiveOperation === ticket) archiveOperation = undefined;
+        }
     }
 
     async function manageArchive(action: ArchiveAction) {

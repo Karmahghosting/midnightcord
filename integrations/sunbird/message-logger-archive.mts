@@ -28,6 +28,8 @@ const maxEntries = 80;
 const maxScopesPerAccount = 4;
 const maxArchives = 12;
 const maxText = 4_000;
+const exportFormat = "midnightcord.sunbird.message-journal";
+const exportMetadataBytes = byteLength(JSON.stringify({ format: exportFormat })) - 1;
 
 function record(value: unknown): Record<string, unknown> | undefined {
     if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -75,10 +77,31 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
     if (typeof value.after === "string" && value.after.length <= maxText) return { ...entry, after: sanitize(value.after) };
 }
 
-function sameEntry(raw: unknown, displayed: MessageLogEntry) {
+function sameFields(raw: unknown, expected: object) {
     const value = record(raw);
-    return value?.kind === displayed.kind && value.messageId === displayed.messageId && value.timestamp === displayed.timestamp
-        && value.authorId === displayed.authorId && value.before === displayed.before && value.after === displayed.after;
+    const fields = Object.entries(expected);
+    return value && Object.keys(value).length === fields.length
+        && fields.every(([key, field]) => Object.hasOwn(value, key) && value[key] === field);
+}
+
+function exportJsonBytes(text: string) {
+    const length = byteLength(text);
+    if (length > messageLogArchiveMaxBytes + exportMetadataBytes) return;
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(text);
+
+    // QuickJS may not provide the Web text encoding APIs.
+    const encoded = encodeURIComponent(text);
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (let index = 0; index < encoded.length; index++) {
+        if (encoded[index] === "%") {
+            bytes[offset++] = Number.parseInt(encoded.slice(index + 1, index + 3), 16);
+            index += 2;
+        } else {
+            bytes[offset++] = encoded.charCodeAt(index);
+        }
+    }
+    return bytes;
 }
 
 export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanitize: (value: string) => string) {
@@ -143,19 +166,29 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return true;
     }
 
-    function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number): EraseMessageResult {
+    function matchesStored(displayed: MessageLogSnapshot, now: number) {
         const { scope } = displayed;
-        if (!logScopeArgs(scope) || !isSnowflake(messageId) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) {
-            return { status: "changed" };
-        }
-        const key = keyFor(scope);
-        const raw = record(storage.get(key));
-        const stored = raw && header(raw, scope);
-        const entries: unknown[] | undefined = Array.isArray(raw?.entries) ? raw.entries : undefined;
+        if (!logScopeArgs(scope) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) return false;
+        const raw = record(storage.get(keyFor(scope)));
+        if (!raw || Object.keys(raw).length !== 5 || !sameFields(raw.scope, scope)) return false;
+        const stored = header(raw, scope);
+        const entries: unknown[] | undefined = Array.isArray(raw.entries) ? raw.entries : undefined;
         // Compare the physical record before sanitizing it: two different texts can share a redacted preview.
-        if (!stored || stored.version !== displayed.version || stored.savedAt !== displayed.savedAt
-            || stored.expiresAt !== displayed.expiresAt || entries?.length !== displayed.entries.length
-            || !displayed.entries.every((entry, index) => sameEntry(entries[index], entry))) return { status: "changed" };
+        return !!stored && stored.version === displayed.version && stored.savedAt === displayed.savedAt
+            && stored.expiresAt === displayed.expiresAt && entries?.length === displayed.entries.length
+            && displayed.entries.every((entry, index) => sameFields(entries[index], entry));
+    }
+
+    function exportSnapshot(displayed: MessageLogSnapshot, now: number) {
+        if (!matchesStored(displayed, now)) return;
+        const projection = prepare(displayed.scope, displayed.entries, displayed.savedAt);
+        if (!projection || projection.entries.length !== displayed.entries.length) return;
+        return exportJsonBytes(JSON.stringify({ format: exportFormat, ...projection }));
+    }
+
+    function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number): EraseMessageResult {
+        if (!isSnowflake(messageId) || !matchesStored(displayed, now)) return { status: "changed" };
+        const key = keyFor(displayed.scope);
         const remaining = displayed.entries.filter(entry => entry.messageId !== messageId);
         if (remaining.length === displayed.entries.length) return { status: "changed" };
         if (!remaining.length) {
@@ -167,5 +200,5 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return { status: "erased", snapshot };
     }
 
-    return { prepare, save, open, erase, eraseMessage, pruneExpired };
+    return { prepare, save, open, erase, eraseMessage, pruneExpired, exportSnapshot };
 }

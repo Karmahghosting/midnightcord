@@ -21,7 +21,7 @@ const crypto = {
     deriveKey: (secret, salt, iterations) => pbkdf2Sync(secret, salt, iterations, 32, "sha256")
 };
 
-function fixture(prepareCrypto = async () => crypto) {
+function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true } = {}) {
     let place = { channelId: channel, currentUserId: account };
     let command, action, changeAccount, unload, schema;
     const prefs = {};
@@ -38,9 +38,10 @@ function fixture(prepareCrypto = async () => crypto) {
             prefs.encryptedMessageEnabled = true;
             return prefs;
         } },
-        commands: { register(value) { command = value; registrations++; return () => { registrations--; }; } },
+        commands: commands ? { register(value) { command = value; registrations++; return () => { registrations--; }; } } : undefined,
         ui: {
             currentPlace: () => place,
+            chooseLocalFile,
             addMessageAction(value) { action = value; registrations++; return () => { registrations--; }; },
             openRevocablePage(options) {
                 const page = { options, revoked: false, revoke() { this.revoked = true; } };
@@ -68,6 +69,10 @@ function fixture(prepareCrypto = async () => crypto) {
         switchAccount(next) { place = { ...place, currentUserId: next }; changeAccount(next); },
         toggle(value) { prefs.encryptedMessageEnabled = value; schema.encryptedMessageEnabled.onChange(); },
         set(key, value) { prefs[key] = value; schema[key].onChange?.(); },
+        setting(name) {
+            schema[`encryptedMessage${name}`]?.onPress?.();
+            return new Promise(resolve => setImmediate(resolve));
+        },
         get registrations() { return registrations; },
         async command(operation, attachment, scope = {}) {
             const result = await command.execute("", {
@@ -103,6 +108,117 @@ test("native commands handle the desktop null account and only copy the encrypte
     options.sections[1].buttons[0].onPress();
     assert.equal(f.copied.length, 1);
     assert.equal(f.pages[0].revoked, true);
+});
+
+test("native settings can open, encrypt, copy, decrypt and close without a command API", async () => {
+    const limits = [];
+    const key = encoder.encode("\uFEFF" + password + "\r\n");
+    const text = encoder.encode("\uFEFF" + plaintext);
+    const files = [key, text];
+    const f = fixture(undefined, { commands: false, async chooseLocalFile({ maxBytes }) { limits.push(maxBytes); return files.shift(); } });
+    await f.setting("EncryptFile");
+    assert.match(f.toasts.at(-1), /Ouvre d’abord/);
+    assert.deepEqual(limits, []);
+
+    await f.setting("OpenSession");
+    assert.match(f.toasts.at(-1), /Session ouverte.*dans les paramètres/);
+    assert.ok(key.every(byte => byte === 0));
+    await f.setting("EncryptFile");
+    assert.deepEqual(limits, [1029, 1403]);
+    assert.ok(text.every(byte => byte === 0));
+    assert.deepEqual(f.copied, []);
+
+    const page = f.pages[0];
+    const copy = page.options.sections[1].buttons[0].onPress;
+    copy();
+    const message = sourceMessage(f.copied[0]);
+    assert.ok(f.action.visible(message));
+    f.action.onPress(message);
+    assert.equal(page.revoked, true);
+    assert.equal(f.pages[1].options.sections[0].text, plaintext);
+    f.setting("CloseSession");
+    assert.match(f.toasts.at(-1), /Session.*fermée/);
+    assert.equal(f.pages[1].revoked, true);
+    assert.equal(f.action.visible(message), false);
+    copy();
+    assert.equal(f.copied.length, 1);
+});
+
+test("rejects stale native file picks and clears their bytes across account and session changes", async t => {
+    const selections = [];
+    let opened = 0;
+    const f = fixture(async () => { opened++; return crypto; }, {
+        chooseLocalFile() {
+            const next = Promise.withResolvers();
+            selections.push(next);
+            return next.promise;
+        }
+    });
+    let pending = f.setting("OpenSession");
+    f.setting("OpenSession");
+    assert.equal(selections.length, 1);
+    f.switchAccount(otherAccount);
+    f.switchAccount(account);
+    const staleKey = encoder.encode(password);
+    selections[0].resolve(staleKey);
+    await pending;
+    assert.equal(opened, 0);
+    assert.ok(staleKey.every(byte => byte === 0));
+
+    pending = f.setting("OpenSession");
+    f.setting("CloseSession");
+    const closedKey = encoder.encode(password);
+    selections[1].resolve(closedKey);
+    await pending;
+    assert.equal(opened, 0);
+    assert.ok(closedKey.every(byte => byte === 0));
+
+    let now = 100_000;
+    t.mock.method(Date, "now", () => now);
+    await f.command("ouvrir", f.file(password));
+    pending = f.setting("EncryptFile");
+    now += 10 * 60_000;
+    const expiredText = encoder.encode(plaintext);
+    selections[2].resolve(expiredText);
+    await pending;
+    assert.ok(expiredText.every(byte => byte === 0));
+    assert.deepEqual(f.pages, []);
+
+    await f.command("ouvrir", f.file(password));
+    pending = f.setting("EncryptFile");
+    await f.command("ouvrir", f.file("autre mot de passe"));
+    const replacedText = encoder.encode(plaintext);
+    selections[3].resolve(replacedText);
+    await pending;
+    assert.ok(replacedText.every(byte => byte === 0));
+    assert.deepEqual(f.pages, []);
+    assert.deepEqual(f.copied, []);
+});
+
+test("cancellation, unsupported foreground and failed pending encryption never retain selected file data", async () => {
+    const loading = Promise.withResolvers();
+    const picked = [null, encoder.encode(password)];
+    const f = fixture(() => loading.promise, { async chooseLocalFile() { return picked.shift(); } });
+    f.setPlace({ channelId: null });
+    await f.setting("OpenSession");
+    assert.match(f.toasts.at(-1), /Ouvre le salon/);
+    assert.equal(picked.length, 2);
+
+    f.setPlace({ channelId: channel });
+    const notices = f.toasts.length;
+    await f.setting("OpenSession");
+    assert.equal(f.toasts.length, notices);
+
+    const data = picked[0];
+    const pending = f.setting("OpenSession");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(data.every(byte => byte === 0));
+    f.toggle(false);
+    loading.reject(new Error("synthetic host failure"));
+    await pending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.toasts.length, notices);
+    assert.deepEqual(f.pages, []);
 });
 
 test("decryption uses a matching cached message and a short-lived literal native page", async () => {

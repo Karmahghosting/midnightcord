@@ -23,7 +23,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false } = {}) {
+function fixture(t, { saveFiles = false, deletes = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -43,17 +43,18 @@ function fixture(t, { saveFiles = false } = {}) {
     const sheets = [];
     const downloads = [];
     const sleeps = [];
-    const gateway = { messageCreate: {} };
-    let schema, command, afterCreate, switched, unloaded;
+    const gateway = { messageCreate: {}, ...(deletes && { messageDelete: {}, messageDeleteBulk: {} }) };
+    const hooks = new Map();
+    let schema, command, switched, unloaded;
     let removed = 0;
     let nextSqlGate, nextSheetGate, nextDownloadGate;
     const settings = {};
     const host = {
         gateway,
         hook(point, listeners) {
-            assert.equal(point, gateway.messageCreate);
+            assert.ok(Object.values(gateway).includes(point));
             assert.deepEqual(Object.keys(listeners), ["after"]);
-            afterCreate = listeners.after;
+            hooks.set(point, listeners.after);
         },
         settings: { define(spec) {
             schema = spec.eventLogsMentionsEnabled;
@@ -125,12 +126,20 @@ function fixture(t, { saveFiles = false } = {}) {
         settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, descriptor, run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
-        push(eventOptions = event(), ok = true) { afterCreate(eventOptions, ok); },
+        push(eventOptions = event(), ok = true) { hooks.get(gateway.messageCreate)(eventOptions, ok); },
+        pushDelete(eventOptions = event(), ok = true) {
+            hooks.get(Array.isArray(eventOptions.ids) ? gateway.messageDeleteBulk : gateway.messageDelete)(eventOptions, ok);
+        },
         set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.onChange(); },
         switchTo(id) { place.currentUserId = id; switched(id); },
         unload() { unloaded(); },
         removed: () => removed,
         last: () => pages.at(-1),
+        cover(page) {
+            page.covered = true;
+            return () => { page.covered = false; };
+        },
+        visible: page => !page.covered && !page.revoked,
         click(label, page = pages.at(-1)) {
             const button = page.sections.flatMap(section => section.buttons ?? []).find(item => item.label === label);
             assert.ok(button, "Missing " + label);
@@ -178,6 +187,219 @@ test("logs only a positively matched and explicitly approved direct mention and 
     await f.flush();
     assert.deepEqual(f.copies, ["https://discord.com/channels/" + guild + "/" + channel + "/" + message]);
     assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }]);
+});
+
+test("previews only explicitly selected and freshly proven mention text", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    const list = f.last();
+    assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }]);
+    assert.doesNotMatch(JSON.stringify(list.sections), new RegExp(privateFixture));
+
+    const edited = "Un texte **littéral** et 👩‍💻\nbonne suite";
+    f.cache(f.event(), { content: edited, attachments: [{ filename: "image-secrète.png", url: "https://example.test/secret" }] });
+    f.click("Voir l’aperçu", list);
+    f.click("Voir l’aperçu", list);
+    await f.flush();
+    const shown = f.last();
+    assert.equal(shown.title, "Aperçu de la mention");
+    assert.equal(list.revoked, true);
+    assert.deepEqual(f.queries.at(-1).args, [account, key(guild, channel), channel, guild, key(channel, message), message, peer]);
+    assert.equal(shown.sections[0].text, edited);
+    assert.doesNotMatch(JSON.stringify(shown.sections), /image-secrète|example\.test/);
+    assert.deepEqual(f.copies, []);
+
+    f.click("Retour aux mentions", shown);
+    assert.equal(shown.revoked, true);
+    assert.doesNotMatch(JSON.stringify(f.last().sections), /Un texte/);
+    const queryCount = f.queries.length;
+    f.click("Voir l’aperçu", list);
+    f.click("Retour aux mentions", shown);
+    assert.equal(f.queries.length, queryCount);
+});
+
+test("masks spoilers, SecretGuard findings and raw URL forms, then bounds literal Unicode previews", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+
+    for (const [content, masked] of [
+        ["Texte ||un spoiler sur\nplusieurs lignes||", "spoiler masqué"],
+        ["Un ||spoiler inachevé", "spoiler masqué"],
+        ["client_secret=ArtifactG7R95v9Q_zTk", "donnée sensible masquée"],
+        ["[lien](https://exemple.fr/a?token=abcdef)", "lien masqué"],
+        ["<ftp://exemple.fr/a>", "lien masqué"],
+        ["//exemple.fr/a", "lien masqué"],
+        ["exemple.fr/a", "lien masqué"],
+        ["127.0.0.1:8123/a", "lien masqué"],
+        ["voir h\u200Bttps://exemple.fr/a", "lien masqué"]
+    ]) {
+        f.cache(f.event(), { content });
+        f.click("Voir l’aperçu");
+        await f.flush();
+        assert.match(f.last().sections[0].text, new RegExp(masked));
+        assert.ok(!JSON.stringify(f.last().sections).includes(content));
+        f.click("Retour aux mentions");
+    }
+
+    const prefix = "A".repeat(1_998);
+    f.cache(f.event(), { content: "\u202E" + prefix + "🧪 texte" });
+    f.click("Voir l’aperçu");
+    await f.flush();
+    assert.equal(f.last().sections[0].text, prefix + "…");
+});
+
+test("does not open a preview after the row, account, channel or original author ceases to be proven", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    const list = f.last();
+    for (const fields of [
+        { author: { id: another } }, { deleted: true }, { redacted: true }, { flags: 1 << 6 }, { id: otherChannel },
+        { mentions: [] }, { guild_id: another }, { channel_id: otherChannel }, { content: ["pas du texte"] },
+        { content: "x".repeat(4_001) }, { content: "nul\0ici" }
+    ]) {
+        f.cache(f.event(), fields);
+        f.click("Voir l’aperçu");
+        await f.flush();
+        assert.deepEqual(f.queries.at(-1).rows, []);
+        assert.equal(f.last(), list);
+    }
+    f.cacheMalformed();
+    f.click("Voir l’aperçu");
+    await f.flush();
+    assert.equal(f.last(), list);
+    f.cache();
+    f.setChannel({ nsfw: true });
+    f.click("Voir l’aperçu");
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    f.setChannel();
+    f.owner(another);
+    f.click("Voir l’aperçu");
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    f.owner();
+    f.removeCached();
+    f.click("Voir l’aperçu");
+    await f.flush();
+    assert.ok(!list.revoked);
+    assert.equal(f.last(), list);
+    assert.match(f.toasts.at(-1), /Aucun aperçu/);
+});
+
+test("discarded preview results and callbacks cannot reopen a replaced, stopped or covered mention", async t => {
+    const f = fixture(t, { deletes: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+
+    const inFlight = f.pauseNextRead();
+    f.click("Voir l’aperçu");
+    f.click("Actualiser");
+    const newList = f.last();
+    inFlight.resolve();
+    await f.flush();
+    assert.equal(f.last(), newList);
+    f.click("Voir l’aperçu");
+    await f.flush();
+    const preview = f.last();
+    assert.equal(preview.title, "Aperçu de la mention");
+    const uncover = f.cover(preview);
+    f.pushDelete(f.event(message, { channel_id: otherChannel }));
+    assert.equal(preview.revoked, false);
+    f.pushDelete({ channel_id: channel, guild_id: guild, ids: [message] });
+    uncover();
+    assert.equal(f.visible(preview), false);
+    f.click("Retour aux mentions", preview);
+    assert.equal(f.last(), preview);
+    f.run("afficher");
+    assert.ok(!f.last().sections.flatMap(row => row.buttons ?? []).some(button => button.label === "Voir l’aperçu"));
+
+    const second = f.event("823456789012345678");
+    f.cache(second);
+    f.push(second);
+    await f.flush();
+    f.run("afficher");
+    const deletedFlight = f.pauseNextRead();
+    const beforeDelete = f.last();
+    f.click("Voir l’aperçu");
+    f.pushDelete(second);
+    deletedFlight.resolve();
+    await f.flush();
+    assert.equal(f.last(), beforeDelete);
+    const count = f.queries.length;
+    f.click("Voir l’aperçu");
+    assert.equal(f.queries.length, count);
+
+    const third = f.event("923456789012345678");
+    f.cache(third);
+    f.push(third);
+    await f.flush();
+    f.run("afficher");
+    const pending = f.pauseNextRead();
+    f.click("Voir l’aperçu");
+    const leaving = f.last();
+    f.switchTo(another);
+    f.switchTo(account);
+    pending.resolve();
+    await f.flush();
+    assert.equal(leaving.revoked, true);
+    assert.equal(f.last(), leaving);
+});
+
+test("revokes private text at its preview deadline, on channel navigation, and on unload", async t => {
+    let now = Date.parse("2026-01-02T03:04:05.000Z");
+    t.mock.method(Date, "now", () => now);
+    const f = fixture(t);
+    f.set(true);
+    async function openPreview() {
+        f.run("demarrer");
+        await f.flush();
+        f.cache();
+        f.push();
+        await f.flush();
+        f.run("afficher");
+        f.click("Voir l’aperçu");
+        await f.flush();
+        return f.last();
+    }
+    const expired = await openPreview();
+    now += 30_000;
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.equal(expired.revoked, true);
+
+    const departed = await openPreview();
+    f.place.channelId = otherChannel;
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.equal(departed.revoked, true);
+
+    f.place.channelId = channel;
+    const unloaded = await openPreview();
+    f.unload();
+    assert.equal(unloaded.revoked, true);
 });
 
 test("rejects unsuccessful events, inactive channels and claims that don't match the foreground cache", async t => {

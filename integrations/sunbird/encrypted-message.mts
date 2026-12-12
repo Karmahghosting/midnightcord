@@ -3,7 +3,7 @@
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import { decryptMessageBytes, encryptMessageBytes, type EncryptedMessageCrypto, parseEncryptedMessage } from "./encrypted-message-codec.mts";
 import { defaultEncryptedMessageIterations, encryptedMessageIterations, isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
-import { takeLocalPassphrase } from "./local-passphrase.mts";
+import { maxLocalPassphraseFileBytes, takeLocalPassphrase, takeLocalPassphraseBytes } from "./local-passphrase.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 interface Context { currentUserId?: string | null; channelId?: string | null; }
@@ -18,6 +18,8 @@ interface CommandContext extends Context {
 }
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type IterationSelect = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; };
+type SettingButton = { type: "button"; title: string; onPress(): void; };
+type FileAction = "ouvrir" | "chiffrer";
 type Page = { revoke(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Unregister = (() => void) | void;
@@ -28,6 +30,9 @@ interface Host {
             encryptedMessageIterations: IterationSelect;
             encryptedMessageUrlSafeBase64: Switch;
             encryptedMessageAcceptLegacy: Switch;
+            encryptedMessageOpenSession?: SettingButton;
+            encryptedMessageEncryptFile?: SettingButton;
+            encryptedMessageCloseSession: SettingButton;
         }): {
             readonly encryptedMessageEnabled: boolean;
             readonly encryptedMessageIterations: string;
@@ -45,6 +50,7 @@ interface Host {
     };
     ui: {
         currentPlace?(): Context;
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         addMessageAction(options: { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; }): Unregister;
         openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
         copy?(text: string): void;
@@ -68,6 +74,7 @@ const sessionMs = 10 * 60_000;
 const pageMs = 30_000;
 const maxArmedChannels = 8;
 const maxMessageBytes = 1400;
+const maxMessageFileBytes = maxMessageBytes + 3;
 const ephemeral = 1 << 6;
 
 function scopeFrom(context?: Context): Scope | undefined {
@@ -80,11 +87,10 @@ function scopeMatches(place: Context | undefined, { channel, account }: Scope) {
     return place?.channelId === channel && place.currentUserId === account;
 }
 
-function takeLocalMessage(file: unknown) {
-    if (!file || typeof file !== "object" || !("data" in file) || !(file.data instanceof Uint8Array)) return;
-    const data = file.data;
+function takeLocalMessageBytes(data: unknown) {
+    if (!(data instanceof Uint8Array)) return;
     try {
-        if (data.length > maxMessageBytes + 3 || !("filename" in file) || typeof file.filename !== "string" || !/\.txt$/i.test(file.filename)) return;
+        if (data.length > maxMessageFileBytes) return;
         const start = data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0;
         const body = data.subarray(start);
         if (!body.length || body.length > maxMessageBytes || body.includes(0)) return;
@@ -93,9 +99,20 @@ function takeLocalMessage(file: unknown) {
     } finally { data.fill(0); }
 }
 
+function takeLocalMessage(file: unknown) {
+    if (!file || typeof file !== "object" || !("data" in file) || !(file.data instanceof Uint8Array)) return;
+    if (!("filename" in file) || typeof file.filename !== "string" || !/\.txt$/i.test(file.filename)) {
+        file.data.fill(0);
+        return;
+    }
+    return takeLocalMessageBytes(file.data);
+}
+
 export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promise<EncryptedMessageCrypto>, defaults: Preferences = {}) {
     const { ui, commands, sleep } = host;
-    if (typeof commands?.register !== "function" || typeof ui.currentPlace !== "function"
+    const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
+    const chooseFile = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    if ((!registerCommand && !chooseFile) || typeof ui.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function" || typeof ui.copy !== "function"
         || typeof sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const currentPlace = ui.currentPlace.bind(ui);
@@ -107,6 +124,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     let active = true;
     let account: string | null | undefined;
     let view: { guard: ChannelGuard; page: Page; } | undefined;
+    let picker: { scope: Scope; } | undefined;
     const settings = host.settings.define({
         encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange: reset },
         encryptedMessageIterations: {
@@ -119,6 +137,21 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         },
         encryptedMessageAcceptLegacy: {
             type: "switch", title: "Accepter les messages chiffrés en version 1", default: defaults.acceptLegacyPayloads !== false, onChange: clearPage
+        },
+        ...(chooseFile && {
+            encryptedMessageOpenSession: {
+                type: "button" as const, title: "Ouvrir une session de chiffrement dans le salon actif", onPress() { void selectFile("ouvrir"); }
+            },
+            encryptedMessageEncryptFile: {
+                type: "button" as const, title: "Chiffrer un fichier texte pour le salon actif", onPress() { void selectFile("chiffrer"); }
+            }
+        }),
+        encryptedMessageCloseSession: {
+            type: "button", title: "Fermer la session de chiffrement dans le salon actif",
+            onPress() {
+                const scope = scopeFrom(getPlace());
+                if (scope && isHere(scope)) closeSession(scope, notify);
+            }
         }
     });
 
@@ -146,6 +179,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     }
 
     function reset() {
+        picker = undefined;
         for (const guard of [...guards]) lock(guard);
     }
 
@@ -219,7 +253,96 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         }
     });
 
-    const removeCommand = commands.register({
+    function cancelPicker(scope: Scope) {
+        if (picker?.scope.account === scope.account && picker.scope.channel === scope.channel) picker = undefined;
+    }
+
+    function closeSession(scope: Scope, report: (message: string) => void) {
+        cancelPicker(scope);
+        const guard = getGuard(scope);
+        if (guard) lock(guard);
+        report("Session de chiffrement fermée pour ce salon.");
+    }
+
+    async function openSession(scope: Scope, password: Uint8Array | undefined, report: (message: string) => void, instructions: string) {
+        if (!password) { report("Choisis un fichier .txt contenant le mot de passe sur une seule ligne."); return; }
+        let retained = false;
+        try {
+            if (!isHere(scope)) return;
+            cancelPicker(scope);
+            const previous = getGuard(scope);
+            if (previous) lock(previous);
+            if (guards.length >= maxArmedChannels) {
+                report("Ferme le chiffrement dans un autre salon avant d’en ouvrir un de plus.");
+                return;
+            }
+            const pending = { password };
+            const channel: ChannelGuard = { ...scope, pending };
+            guards.push(channel);
+            try {
+                const crypto = await prepareCrypto();
+                if (channel.pending !== pending || !isHere(channel)) return;
+                const probe = crypto.randomBytes(32);
+                probe.fill(0);
+                if (probe.length !== 32) throw new Error("Aléa natif indisponible.");
+                if (channel.pending !== pending || !isHere(channel)) return;
+                const lease = { password, crypto, openedAt: Date.now() };
+                const expire = () => { if (channel.lease === lease) lock(channel); };
+                void wait(sessionMs).then(expire, expire);
+                channel.lease = lease;
+                channel.pending = undefined;
+                retained = true;
+                report("Session ouverte pour dix minutes. " + instructions);
+            } catch {
+                if (channel.pending === pending && isHere(channel)) report("Le chiffrement natif est indisponible.");
+            } finally {
+                if (channel.pending === pending) lock(channel);
+            }
+        } finally {
+            if (!retained) password.fill(0);
+        }
+    }
+
+    function encryptFile(scope: Scope, plaintext: Uint8Array | undefined, report: (message: string) => void, expectedLease?: Lease) {
+        try {
+            if (!isHere(scope)) return;
+            if (!plaintext) { report("Choisis un fichier .txt UTF-8 contenant jusqu’à 1 400 octets de texte."); return; }
+            const guard = getGuard(scope);
+            const lease = guard && currentLease(guard);
+            if (expectedLease && lease !== expectedLease) return;
+            if (!guard || !lease) { report("Ouvre d’abord une session de chiffrement dans ce salon."); return; }
+            try { prepareMessage(guard, lease, plaintext); }
+            catch { if (isHere(scope)) report("Impossible de chiffrer le texte."); }
+        } finally { plaintext?.fill(0); }
+    }
+
+    async function selectFile(operation: FileAction) {
+        if (!chooseFile || picker || !enabled()) return;
+        const scope = scopeFrom(getPlace());
+        if (!scope || !isHere(scope)) { notify("Ouvre le salon à utiliser avant de choisir un fichier."); return; }
+        const guard = operation === "chiffrer" ? getGuard(scope) : undefined;
+        const lease = guard && currentLease(guard);
+        if (operation === "chiffrer" && !lease) { notify("Ouvre d’abord une session de chiffrement dans ce salon."); return; }
+        const ticket = picker = { scope };
+        const stillSelected = () => picker === ticket && isHere(scope) && (!guard || currentLease(guard) === lease);
+        let data: Uint8Array | null = null;
+        try {
+            data = await chooseFile({ maxBytes: operation === "ouvrir" ? maxLocalPassphraseFileBytes : maxMessageFileBytes });
+            if (data === null || !stillSelected()) return;
+            if (operation === "ouvrir") {
+                await openSession(scope, takeLocalPassphraseBytes(data), notify, "Utilise « Chiffrer un fichier texte pour le salon actif » dans les paramètres.");
+            } else {
+                encryptFile(scope, takeLocalMessageBytes(data), notify, lease);
+            }
+        } catch {
+            if (stillSelected()) notify("Impossible de lire le fichier local.");
+        } finally {
+            if (data instanceof Uint8Array) data.fill(0);
+            if (picker === ticket) picker = undefined;
+        }
+    }
+
+    const removeCommand = registerCommand?.({
         name: commandName,
         description: "Ouvrir une session locale ou préparer un message chiffré",
         subcommands: [
@@ -233,66 +356,23 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         ],
         async execute(_args, context) {
             const operation = context.subcommand?.length === 1 ? context.subcommand[0] : undefined;
-            const plaintext = operation === "chiffrer" ? takeLocalMessage(context.options?.fichier) : undefined;
-            const password = operation === "chiffrer" ? undefined : takeLocalPassphrase(context.options?.fichier);
-            let transferred = false;
-            try {
-                const place = getPlace();
-                // Desktop command contexts can omit the cached account, but must still identify the open channel.
-                const scope = scopeFrom(place);
-                if (!scope || context.channelId !== scope.channel
-                    || (context.currentUserId != null && context.currentUserId !== scope.account) || !isHere(scope)) return;
-                let guard = getGuard(scope);
-                if (operation === "fermer") {
-                    if (guard) lock(guard);
-                    context.reply("Session de chiffrement fermée pour ce salon.");
-                    return;
-                }
-                if (operation === "chiffrer") {
-                    if (!plaintext) { context.reply("Choisis un fichier .txt UTF-8 contenant jusqu’à 1 400 octets de texte."); return; }
-                    const lease = guard && currentLease(guard);
-                    if (!guard || !lease) { context.reply("Ouvre d’abord une session de chiffrement dans ce salon."); return; }
-                    try { prepareMessage(guard, lease, plaintext); }
-                    catch { if (isHere(scope)) context.reply("Impossible de chiffrer le texte."); }
-                    return;
-                }
-                if (operation !== "ouvrir") return;
-                if (!password) { context.reply("Choisis un fichier .txt contenant le mot de passe sur une seule ligne."); return; }
-                if (!guard) {
-                    if (guards.length >= maxArmedChannels) {
-                        context.reply("Ferme le chiffrement dans un autre salon avant d’en ouvrir un de plus.");
-                        return;
-                    }
-                    guard = { ...scope };
-                    guards.push(guard);
-                }
-                if (guard.lease || guard.pending) {
-                    lock(guard);
-                    guard = { ...scope };
-                    guards.push(guard);
-                }
-                const channel = guard;
-                const pending = channel.pending = { password };
-                try {
-                    const crypto = await prepareCrypto();
-                    if (channel.pending !== pending || !isHere(channel)) return;
-                    const probe = crypto.randomBytes(32);
-                    probe.fill(0);
-                    if (probe.length !== 32) throw new Error("Aléa natif indisponible.");
-                    const lease = channel.lease = { password, crypto, openedAt: Date.now() };
-                    channel.pending = undefined;
-                    transferred = true;
-                    const expire = () => { if (channel.lease === lease) lock(channel); };
-                    void wait(sessionMs).then(expire, expire);
-                    context.reply("Session ouverte pour dix minutes. Utilise /midnightcord-message-secret chiffrer pour préparer un message à partir d’un fichier texte local.");
-                } catch {
-                    if (channel.pending === pending && isHere(channel)) context.reply("Le chiffrement natif est indisponible.");
-                } finally {
-                    if (channel.pending === pending) lock(channel);
-                }
-            } finally {
-                if (!transferred) password?.fill(0);
-                plaintext?.fill(0);
+            const file = context.options?.fichier;
+            const data = operation === "chiffrer" ? takeLocalMessage(file) : takeLocalPassphrase(file);
+            const scope = scopeFrom(getPlace());
+            // Desktop command contexts can omit the cached account, but must still identify the open channel.
+            if (!scope || context.channelId !== scope.channel
+                || (context.currentUserId != null && context.currentUserId !== scope.account) || !isHere(scope)) {
+                data?.fill(0);
+                return;
+            }
+            const reply = (message: string) => context.reply(message);
+            if (operation === "ouvrir") {
+                await openSession(scope, data, reply, "Utilise /midnightcord-message-secret chiffrer pour préparer un message à partir d’un fichier texte local.");
+            } else if (operation === "chiffrer") {
+                encryptFile(scope, data, reply);
+            } else {
+                data?.fill(0);
+                if (operation === "fermer") closeSession(scope, reply);
             }
         }
     });

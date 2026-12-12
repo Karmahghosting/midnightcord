@@ -7,13 +7,15 @@ import {
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { inspectSecretText } from "./secret-guard-detector.mts";
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
-type Incoming = { id?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; };
+type Incoming = { id?: unknown; ids?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; };
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
-type Entry = { id: string; receivedAt: number; };
+type Entry = { id: string; authorId: string; receivedAt: number; deleted?: true; };
+type Preview = { entry: Entry; expiresAt?: number; };
 type Session = { scope: MessageLogScope; expiresAt: number; pending: Set<string>; entries: Map<string, Entry>; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
@@ -27,7 +29,7 @@ interface Host {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
     }): void | (() => void); };
-    gateway?: { messageCreate?: unknown; };
+    gateway?: { messageCreate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     hook?(signal: unknown, hooks: { after(payload: Incoming, ok: boolean): void; }): void;
     stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
@@ -49,6 +51,25 @@ const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
 const pageSize = 3;
+const maxPreviewSource = 4_000;
+const maxPreviewLength = 2_000;
+const previewLifetimeMs = 30_000;
+const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b|\[[a-f\d]*:[a-f\d:.]+\]/iu;
+
+function previewText(value: unknown) {
+    if (typeof value !== "string" || value.length > maxPreviewSource * 2) return;
+    const text = value.replace(/\r\n?/gu, "\n")
+        .replace(/[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/gu, char => char === "\n" || char === "\t" ? char : "")
+        .trim();
+    if (!text) return;
+    const inspection = text.normalize("NFKC").replace(/\p{Cf}/gu, "");
+    if (inspection.includes("||")) return "[message contenant un spoiler masqué]";
+    const secrets = inspectSecretText(inspection);
+    if (secrets === "tooLong" || secrets.length) return "[message contenant une donnée sensible masquée]";
+    if (urlLike.test(inspection)) return "[message contenant un lien masqué]";
+    if (text.length <= maxPreviewLength) return text;
+    return text.slice(0, maxPreviewLength - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+}
 
 function sortedEntries(expected: Session) {
     return Array.from(expected.entries.values()).sort((left, right) => right.receivedAt - left.receivedAt
@@ -78,17 +99,26 @@ const stillMentioned = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
         WHERE CAST(JSON_EXTRACT(CASE WHEN recipient.type = 'object' THEN recipient.value END, '$.id') AS TEXT) = ?1
     )`;
 
-// The cache reports an absent exact row only after independently proving the scope.
-const verifiedMention = verifiedLogChannel + `, message AS (
+const exactMention = verifiedLogChannel + `, message AS (
     SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
 ), eligible AS (
-    SELECT k FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
+    SELECT k, doc FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
         AND (?7 = '' OR CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) = ?7)
         AND ${stillMentioned}
-)
+)`;
+
+// The cache reports an absent exact row only after independently proving the scope.
+const verifiedMention = exactMention + `
 SELECT CASE WHEN message.k IS NULL THEN 'absent' ELSE 'verified' END AS result
 FROM scope LEFT JOIN message ON 1 = 1 LEFT JOIN eligible ON eligible.k = message.k
 WHERE message.k IS NULL OR eligible.k IS NOT NULL LIMIT 1`;
+const verifiedMentionPreview = exactMention + `
+SELECT JSON_EXTRACT(doc, '$.content') AS content FROM eligible
+WHERE JSON_TYPE(doc, '$.content') = 'text'
+    AND LENGTH(JSON_EXTRACT(doc, '$.content')) BETWEEN 1 AND ${maxPreviewSource}
+    AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= ${maxPreviewSource * 4}
+    AND INSTR(JSON_EXTRACT(doc, '$.content'), CHAR(0)) = 0
+LIMIT 1`;
 
 export function registerEventLogsMentions(host: Host) {
     const { gateway, ui, commands, stores } = host;
@@ -111,6 +141,7 @@ export function registerEventLogsMentions(host: Host) {
     let consent: object | undefined;
     let page: Page | undefined;
     let copyInFlight: object | undefined;
+    let preview: Preview | undefined;
     let exportInFlight = false;
     let view = 0;
     const settings = host.settings.define({
@@ -136,6 +167,7 @@ export function registerEventLogsMentions(host: Host) {
     function close() {
         view++;
         copyInFlight = undefined;
+        preview = undefined;
         const previous = page;
         page = undefined;
         try { previous?.revoke(); } catch { }
@@ -190,7 +222,12 @@ export function registerEventLogsMentions(host: Host) {
 
     async function watch(expected: Session) {
         try {
-            while (current(expected)) await sleep(Math.min(1_000, Math.max(1, expected.expiresAt - Date.now())));
+            while (current(expected)) {
+                const now = Date.now();
+                if (preview?.expiresAt !== undefined && (now >= preview.expiresAt || expected.entries.get(preview.entry.id) !== preview.entry)) close();
+                const deadline = Math.min(expected.expiresAt, preview?.expiresAt ?? expected.expiresAt);
+                await sleep(Math.min(1_000, Math.max(1, deadline - now)));
+            }
         } catch {
             if (session === expected) stop();
         }
@@ -236,7 +273,7 @@ export function registerEventLogsMentions(host: Host) {
                 witness = await readMentionWitness(expected.scope, id, authorId);
             }
             if (witness !== "verified" || !current(expected)) return;
-            expected.entries.set(id, { id, receivedAt });
+            expected.entries.set(id, { id, authorId, receivedAt });
             if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
         } catch { }
         finally { expected.pending.delete(id); }
@@ -256,6 +293,60 @@ export function registerEventLogsMentions(host: Host) {
             copy(sourceLink(expected.scope, entry.id));
         } catch { }
         finally { if (copyInFlight === ticket) copyInFlight = undefined; }
+    }
+
+    async function showPreview(expected: Session, entry: Entry, position: number, isVisible: () => boolean) {
+        const eligible = () => current(expected) && !entry.deleted && expected.entries.get(entry.id) === entry;
+        if (preview || !isVisible() || !eligible()) return;
+        const args = logScopeArgs(expected.scope);
+        if (!args) return;
+        const request: Preview = preview = { entry };
+        let displayed = false;
+        try {
+            const rows = await sql<{ content?: unknown; }>(verifiedMentionPreview, ...args,
+                logCacheKey(expected.scope.channelId, entry.id), entry.id, entry.authorId);
+            if (preview !== request || !isVisible() || !eligible()) return;
+            const text = rows.length === 1 ? previewText(rows[0].content) : undefined;
+            if (!text) {
+                ui.toast?.("Aucun aperçu de texte disponible pour cette mention.");
+                return;
+            }
+            close();
+            request.expiresAt = Date.now() + previewLifetimeMs;
+            preview = request;
+            const isCurrentPreview = () => preview === request && eligible();
+            const shown = open({
+                title: "Aperçu de la mention",
+                sections: [
+                    { type: "text", text },
+                    { type: "buttons", buttons: [{ label: "Retour aux mentions", onPress() {
+                        if (isCurrentPreview()) display(expected, position);
+                    } }] }
+                ]
+            });
+            if (isCurrentPreview()) {
+                page = shown;
+                displayed = true;
+            } else shown.revoke();
+        } catch { }
+        finally { if (!displayed && preview === request) preview = undefined; }
+    }
+
+    function revokeDeletedPreview(message: Incoming, ok: boolean) {
+        const expected = session;
+        if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId
+            || (message.guild_id != null && message.guild_id !== expected.scope.guildId)) return;
+        const ids = Array.isArray(message.ids) ? message.ids : [message.id];
+        if (ids.length > 100) return;
+        for (const id of ids) {
+            if (!isSnowflake(id)) continue;
+            const entry = expected.entries.get(id);
+            if (!entry) continue;
+            entry.deleted = true;
+            if (preview?.entry !== entry) continue;
+            if (preview.expiresAt === undefined) preview = undefined;
+            else close();
+        }
     }
 
     async function exportMentions(expected: Session, isVisible: () => boolean) {
@@ -324,7 +415,9 @@ export function registerEventLogsMentions(host: Host) {
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
         for (const entry of entries.slice(position * pageSize, (position + 1) * pageSize)) {
             sections.push({ type: "text", text: `Mention directe · ${timestampUtc(entry.receivedAt)}` });
-            sections.push({ type: "buttons", buttons: [{ label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }] });
+            const buttons: Button[] = [{ label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }];
+            if (!entry.deleted) buttons.unshift({ label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } });
+            sections.push({ type: "buttons", buttons });
         }
         const navigate = (next: number) => { if (isVisible() && current(expected)) display(expected, next); };
         const navigation: Button[] = [{ label: "Actualiser", onPress() { navigate(0); } }];
@@ -353,6 +446,11 @@ export function registerEventLogsMentions(host: Host) {
             void record(expected, id, authorId);
         } });
     } catch { return; }
+    for (const signal of [gateway.messageDelete, gateway.messageDeleteBulk]) {
+        if (signal) {
+            try { host.hook(signal, { after: revokeDeletedPreview }); } catch { }
+        }
+    }
 
     const removeCommand = commands.register({
         name: "midnightcord-mentions", description: "Gérer le journal des mentions directes du salon actif",
