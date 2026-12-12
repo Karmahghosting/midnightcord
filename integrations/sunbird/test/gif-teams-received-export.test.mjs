@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection } from "../gif-teams-client.mts";
-import { copySunbirdReceivedGifLinks } from "../gif-teams-received-export.mts";
+import { exportSunbirdReceivedGifLinks } from "../gif-teams-received-export.mts";
 
 const endpoint = "https://api.midnightcord.fr/v1/cloud/gif-teams";
 const teamId = "T".repeat(22), viewerId = "V".repeat(24), memberId = "M".repeat(24), secondMemberId = "O".repeat(24);
@@ -56,10 +56,10 @@ function fixture(gifs) {
         async showSheet(sheet) { reviews.push(sheet); return state.review(); },
         copy(text) { copies.push(text); }
     };
-    const run = overrides => copySunbirdReceivedGifLinks({
+    const run = overrides => exportSunbirdReceivedGifLinks({
         client, teamId, viewerId, memberId, isCurrent: () => state.active, ui, ...overrides
     });
-    return { state, calls, reviews, copies, run };
+    return { state, calls, reviews, copies, run, save: save => run({ ui: { showSheet: ui.showSheet, save } }) };
 }
 
 test("copies one confirmed member’s bounded pages in the existing SaveFavoriteGIFs import format", async () => {
@@ -129,4 +129,43 @@ test("respect the existing file import size without truncating, and reject self 
     const self = fixture([row(0)]);
     await assert.rejects(self.run({ memberId: viewerId }), /collection reçue/);
     assert.deepEqual(self.calls, []);
+});
+
+test("previews and saves only public links in a bounded, reimportable native text file", async () => {
+    const accepted = [row(0), row(1)];
+    const result = fixture([...accepted, row(2, { url: accepted[0].url }),
+        row(3, { url: "https://cdn.discordapp.com/attachments/123/456/private.gif?ex=0&is=1&hm=hidden-fixture" })]);
+    let data;
+    assert.deepEqual(await result.save(async file => {
+        assert.deepEqual(result.reviews[0].options, ["Choisir où enregistrer", "Annuler"]);
+        assert.match(result.reviews[0].text, /2 liens publics.*seront enregistrés/u);
+        assert.equal(result.calls.at(-1), "/" + teamId);
+        assert.equal(file.filename, "teams-gif.txt");
+        data = file.data;
+        assert.deepEqual(readSunbirdGifSelection(file), accepted.map(gif => gif.url));
+        return "saved";
+    }), { count: 2, skipped: 2 });
+    assert.ok(data.every(byte => byte === 0));
+    assert.deepEqual(result.copies, []);
+});
+
+test("the native save respects cancellation, stale shares, existing files and foreground change", async () => {
+    const save = () => assert.fail("the stale collection must never reach the native save dialog");
+    const cancelled = fixture([row(0)]);
+    cancelled.state.review = () => 1;
+    assert.equal(await cancelled.save(save), undefined);
+
+    const changed = fixture([row(0)]);
+    changed.state.review = () => { changed.state.member.mode = "off"; return 0; };
+    await assert.rejects(changed.save(save), /collection a changé/u);
+
+    const existing = fixture([row(0)]);
+    let data;
+    await assert.rejects(existing.save(async file => { data = file.data; return "exists"; }), /fichier existe déjà/u);
+    assert.ok(data.every(byte => byte === 0));
+    assert.equal(await existing.save(async () => "cancelled"), undefined);
+
+    const switched = fixture([row(0)]);
+    assert.equal(await switched.save(async () => { switched.state.active = false; return "saved"; }), undefined);
+    assert.deepEqual(switched.copies, []);
 });

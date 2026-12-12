@@ -45,7 +45,7 @@ function response(data, status = 200) {
 }
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
-    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile,
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, offerFileDownload,
     nativePageInput = false, nativePageImages = false, nativePageClose = false, insertComposer
 } = {}) {
     const calls = [];
@@ -85,6 +85,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             showSheet,
             choose,
             chooseLocalFile,
+            offerFileDownload,
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             ...(nativePageImages && { supportsPageImages: true }),
             ...(nativePageClose && { supportsRevocablePageOnClose: true }),
@@ -1950,7 +1951,7 @@ test("browses teams, filters a member, pages the list and only copies on explici
     assert.ok(f.calls.every(call => call.url.startsWith(base)));
 });
 
-function receivedSearchFixture(picker, confirm) {
+function receivedSearchFixture(picker, confirm, offerFileDownload) {
     const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
     const moon = { ...gif, memberId: sender.id, displayName: sender.displayName,
         title: "Lune", url: "https://tenor.com/view/moon-rising" };
@@ -1969,7 +1970,7 @@ function receivedSearchFixture(picker, confirm) {
         return offset === 0 ? response({ items: [cream, moon], total: 3, offset: 0, nextOffset: 2 })
             : response({ items: [followup], total: 3, offset: 2, nextOffset: null });
     }, confirm, undefined, picker, undefined, undefined, {
-        nativeCommands: true, revocablePages: true, nativePageInput: true, nativePageClose: true, nativePageImages: true
+        nativeCommands: true, revocablePages: true, nativePageInput: true, nativePageClose: true, nativePageImages: true, offerFileDownload
     });
     const search = () => f.pages.at(-1).spec.sections.find(section => section.type === "input");
     const labels = () => f.pages.at(-1).spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []);
@@ -1980,6 +1981,52 @@ function receivedSearchFixture(picker, confirm) {
         async browse() { await this.team(); await f.press("Tous les GIF · 2"); }
     };
 }
+
+test("the received member can save a confirmed collection using the native file chooser", async t => {
+    const saved = [];
+    const confirmed = Promise.withResolvers();
+    const f = receivedSearchFixture(undefined, async sheet => {
+        assert.deepEqual(sheet.options, ["Choisir où enregistrer", "Annuler"]);
+        return confirmed.promise;
+    }, async file => { saved.push([file.filename, Buffer.from(file.data).toString("utf8")]); return "saved"; });
+    t.after(f.unload);
+    await f.team();
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    assert.ok(f.labels().includes("Copier les liens de cette collection"));
+    await f.press("Enregistrer les liens de cette collection");
+    assert.deepEqual(saved, []);
+    confirmed.resolve(0);
+    await f.flush();
+    assert.deepEqual(saved, [["teams-gif.txt", "https://tenor.com/view/moon-rising"]]);
+    assert.deepEqual(f.copied, []);
+    assert.match(f.toasts.at(-1), /Lien GIF enregistré/u);
+
+    const withoutSave = receivedSearchFixture(undefined, async () => 1);
+    t.after(withoutSave.unload);
+    await withoutSave.team();
+    await withoutSave.press("GIF reçus");
+    await withoutSave.press("Roxas · 1");
+    assert.ok(withoutSave.labels().includes("Copier les liens de cette collection"));
+    assert.ok(!withoutSave.labels().includes("Enregistrer les liens de cette collection"));
+});
+
+test("revoking a native collection view while the save review is open prevents file dispatch", async t => {
+    const confirmed = Promise.withResolvers();
+    const f = receivedSearchFixture(undefined, () => confirmed.promise, () => assert.fail("save dialog was dispatched"));
+    t.after(f.unload);
+    await f.team();
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    await f.press("Enregistrer les liens de cette collection");
+    const requests = f.calls.length;
+    f.pages.at(-1).dismiss();
+    confirmed.resolve(0);
+    await f.flush();
+    assert.equal(f.calls.length, requests);
+    assert.deepEqual(f.copied, []);
+    assert.deepEqual(f.toasts, []);
+});
 
 function receivedFavoriteFixture({ writer = true } = {}) {
     const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
