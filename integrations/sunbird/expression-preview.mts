@@ -1,18 +1,21 @@
 /* Expression preview from the Midnightcord ExpressionCloner workflow. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
+import { customEmojiMarkdown, visibleCustomEmojis } from "./visible-expression-markup.mts";
 
-type Place = { currentUserId: string | null; channelId: string | null; guildId: string | null; };
+type Place = { currentUserId: string | null; channelId: string | null; guildId?: string | null; };
 type Message = {
     id?: unknown; channel_id?: unknown; guild_id?: unknown; flags?: number; type?: unknown;
     content?: unknown; reactions?: unknown; sticker_items?: unknown; stickers?: unknown;
-    deleted?: unknown; redacted?: unknown;
+    deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
 };
 type Context = { messageId: string; channelId: string | null; currentUserId: string | null; message?: Message; };
-type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; url: string; };
-type Selection = { place: Place; items: readonly Expression[]; expiresAt: number; };
+type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; url: string; markdown?: string; };
+type Selection = { messageId: string; place: Place; items: readonly Expression[]; expiresAt: number; };
+type MessageChange = { id?: unknown; ids?: unknown; channel_id?: unknown; };
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
@@ -30,6 +33,8 @@ interface Host {
         toast?(text: string): void;
     };
     sleep?(milliseconds: number): Promise<void>;
+    gateway?: Partial<Record<"messageUpdate" | "messageDelete" | "messageDeleteBulk", unknown>>;
+    on?(signal: unknown, handler: (change: MessageChange, accepted?: boolean) => void): void;
     onAccountSwitch?(handler: (accountId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
@@ -49,6 +54,7 @@ function emoji(id: unknown, name: unknown, animated: unknown): Expression | unde
         || (animated !== undefined && typeof animated !== "boolean")) return;
     return {
         id, name, kind: "emoji", format: animated ? "WebP animé" : "WebP",
+        markdown: customEmojiMarkdown({ id, name, animated: animated === true }),
         url: `https://cdn.discordapp.com/emojis/${id}.webp${animated ? "?animated=true" : ""}`
     };
 }
@@ -75,12 +81,9 @@ function itemsFrom(message: Message) {
     }
 
     const { content, reactions, sticker_items: compactStickers, stickers } = message;
-    // The SDK exposes source text, so leave markup with hidden code or link destinations to Discord.
-    if (typeof content === "string" && content.length <= maximumContent && !content.includes("\x60") && !/\]\s*\(/u.test(content)) {
-        let spoiler = false;
-        for (const match of content.matchAll(/\\[\s\S]|\|\||<(a?):([A-Za-z0-9_]{2,32})(?:~\d{1,8})?:([1-9]\d{16,19})>/gu)) {
-            if (match[0] === "||") spoiler = !spoiler;
-            else if (!spoiler && match[3]) add(emoji(match[3], match[2], match[1] === "a"));
+    if (typeof content === "string" && content.length <= maximumContent) {
+        for (const item of visibleCustomEmojis(content)) {
+            add(emoji(item.id, item.name, item.animated));
             if (items.size >= maximumItems) break;
         }
     }
@@ -126,8 +129,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         try {
             const place = getPlace();
             if (isSnowflake(place?.currentUserId) && isSnowflake(place.channelId)
-                && (place.guildId === null || isSnowflake(place.guildId))
-                && (account === undefined || account === place.currentUserId)) return { ...place };
+                && (place.guildId == null || isSnowflake(place.guildId))
+                && (account === undefined || account === place.currentUserId)) return { ...place, guildId: place.guildId ?? null };
         } catch { }
     }
 
@@ -136,12 +139,12 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         const place = selectedPlace();
         if (!place || !isSnowflake(messageId) || message?.id !== messageId || channelId !== place.channelId
             || currentUserId !== place.currentUserId || message.channel_id !== place.channelId
-            || (message.guild_id !== undefined && message.guild_id !== place.guildId)
-            || !hasVisibleMessageFlags(message.flags) || ((message.flags ?? 0) & ((1 << 7) | (1 << 14)))
+            || (message.guild_id != null && message.guild_id !== place.guildId)
+            || !hasVisibleMessageFlags(message.flags) || ((message.flags ?? 0) & nonVisibleLogMessageFlags)
             || (message.type !== undefined && message.type !== 0 && message.type !== 19)
-            || message.deleted || message.redacted) return;
+            || message.deleted || message.deleted_at != null || message.redacted) return;
         const items = itemsFrom(message);
-        if (items.length) return { place, items, expiresAt: Date.now() + lifetimeMs };
+        if (items.length) return { messageId, place, items, expiresAt: Date.now() + lifetimeMs };
     }
 
     function closePage() {
@@ -188,6 +191,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         if (picked) {
             sections.push({ type: "text", title: label(picked), text: `${picked.kind === "emoji" ? "Émoji" : "Sticker"} · ${picked.format}\nIdentifiant ${picked.id}` });
             const actions = [button("Copier le lien", () => copy(picked.url))];
+            const markdown = picked.markdown;
+            if (markdown) actions.push(button("Copier le code Markdown", () => copy(markdown)));
             if (openUrl) actions.push(button("Aperçu dans le navigateur", () => openUrl(picked.url)));
             if (selection.items.length > 1) actions.push(button("Autres expressions", () => display(selection, page)));
             sections.push({ type: "buttons", buttons: actions });
@@ -224,6 +229,15 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
             void watch(selection);
         }
     });
+    for (const signal of [host.gateway?.messageUpdate, host.gateway?.messageDelete, host.gateway?.messageDeleteBulk]) {
+        if (signal == null) continue;
+        try {
+            host.on?.(signal, (change, accepted) => {
+                if (accepted === false || !current || change?.channel_id !== current.place.channelId) return;
+                if (change.id === current.messageId || (Array.isArray(change.ids) && change.ids.includes(current.messageId))) invalidate();
+            });
+        } catch { }
+    }
     host.onAccountSwitch(id => {
         account = isSnowflake(id) ? id : null;
         invalidate();

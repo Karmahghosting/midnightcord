@@ -30,9 +30,13 @@ function fixture({ previewUrl = true } = {}) {
     const copied = [];
     const opened = [];
     const waits = [];
+    const signals = new Map();
+    const gateway = { messageUpdate: "messageUpdate", messageDelete: "messageDelete", messageDeleteBulk: "messageDeleteBulk" };
     const settings = { expressionPreviewEnabled: true };
     let schema, action, switchAccount, unload, removed = 0;
     const host = {
+        gateway,
+        on(signal, callback) { signals.set(signal, callback); },
         settings: { define(spec) {
             schema = spec.expressionPreviewEnabled;
             settings.expressionPreviewEnabled = schema.default;
@@ -61,6 +65,7 @@ function fixture({ previewUrl = true } = {}) {
         get action() { return action; },
         set(enabled) { settings.expressionPreviewEnabled = enabled; schema.onChange(); },
         switchTo(id) { place.currentUserId = id; switchAccount(id); },
+        change(signal, payload, accepted = true) { signals.get(signal)?.(payload, accepted); },
         unload() { unload(); },
         removed: () => removed,
         last: () => pages.at(-1),
@@ -91,8 +96,10 @@ test("requires native settings context and explicit selected-message and preview
     assert.deepEqual(f.opened, []);
     f.click("Copier le lien");
     f.click("Aperçu dans le navigateur");
-    assert.deepEqual(f.copied, ["https://cdn.discordapp.com/emojis/" + emoji + ".webp"]);
-    assert.deepEqual(f.opened, f.copied);
+    f.click("Copier le code Markdown");
+    const url = "https://cdn.discordapp.com/emojis/" + emoji + ".webp";
+    assert.deepEqual(f.copied, [url, "<:visible:" + emoji + ">"]);
+    assert.deepEqual(f.opened, [url]);
 });
 
 test("keeps expression order, deduplicates typed sources and uses only canonical Discord CDN urls", () => {
@@ -148,7 +155,44 @@ test("hides other scopes and invisible or unproven expressions", () => {
     }
     assert.deepEqual(f.pages, []);
     f.action.onPress(context());
-    assert.deepEqual(f.labels(f.last()), ["Copier le lien"]);
+    assert.deepEqual(f.labels(f.last()), ["Copier le lien", "Copier le code Markdown"]);
+});
+
+test("copies the selected visible reaction or inline emoji in a private conversation", () => {
+    const f = fixture();
+    registerExpressionPreview(f.host, { enabled: true });
+    delete f.place.guildId;
+    f.action.onPress(context({
+        guild_id: undefined, content: "<a:first~22:" + emoji + "> \x60<:private:" + hidden + ">\x60",
+        reactions: [{ emoji: { id: emoji2, name: "reaction", animated: false } }]
+    }));
+    assert.deepEqual(f.labels(f.last()), [":first: · WebP animé", ":reaction: · WebP"]);
+    f.click(":first: · WebP animé");
+    f.click("Copier le code Markdown");
+    f.click("Autres expressions");
+    f.click(":reaction: · WebP");
+    f.click("Copier le code Markdown");
+    assert.deepEqual(f.copied, ["<a:first:" + emoji + ">", "<:reaction:" + emoji2 + ">"]);
+});
+
+test("revokes selected expression actions when an accepted edit or deletion reaches the same message", () => {
+    const f = fixture();
+    registerExpressionPreview(f.host, { enabled: true });
+    f.action.onPress(context());
+    const first = f.last();
+    f.change("messageUpdate", { id: message, channel_id: channel }, false);
+    f.change("messageUpdate", { id: message, channel_id: other });
+    assert.equal(first.revoked, false);
+    f.change("messageUpdate", { id: message, channel_id: channel });
+    f.click("Copier le code Markdown", first);
+    assert.equal(first.revoked, true);
+
+    f.action.onPress(context());
+    const second = f.last();
+    f.change("messageDeleteBulk", { ids: [other, message], channel_id: channel });
+    f.click("Copier le lien", second);
+    assert.equal(second.revoked, true);
+    assert.deepEqual(f.copied, []);
 });
 
 test("revokes choices and actions after navigation, account lifecycle, replacing the view or disabling", async () => {

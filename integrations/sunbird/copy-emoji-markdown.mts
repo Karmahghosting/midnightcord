@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
+import { customEmojiMarkdown, visibleCustomEmojis, visibleExpressionSegments } from "./visible-expression-markup.mts";
 
 interface MessageContext {
     messageId: string;
@@ -45,7 +47,7 @@ interface Host {
 const maxMessageLength = 32_000;
 const maxUnicodeMessageLength = 8_000;
 const maxUnicodeEmoji = 64;
-const customEmoji = /<(a?):([A-Za-z0-9_]{2,32})(?:~[0-9]+)?:([0-9]{17,20})>/;
+const maxCustomEmoji = 64;
 
 // Emoji presentation, explicit emoji variation, and modifier sequences. Keep text symbols such as © unchanged.
 const emojiBase = String.raw`(?:\p{Emoji_Modifier_Base}\uFE0F?\p{Emoji_Modifier}|\p{Extended_Pictographic}\uFE0F|(?!(?:\p{Emoji_Modifier}|\p{Regional_Indicator}))\p{Emoji_Presentation}\uFE0F?)`;
@@ -55,34 +57,22 @@ const unicodeEmoji = new RegExp(
     + String.raw`{0,8})(?![\uFE0E\uFE0F\u200D\u{E0020}-\u{E007F}]|\p{Emoji_Modifier})`,
     "gu"
 );
-const markup = /\\[\s\S]|\|\||(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>]+/giu;
-
 function visibleUnicode(content: string): string[] {
-    if (content.length > maxUnicodeMessageLength || content.includes("\x60") || /\]\s*\(/u.test(content)) return [];
+    if (content.length > maxUnicodeMessageLength) return [];
     const result: string[] = [];
-    let cursor = 0;
-    let spoiler = false;
-    function append(end: number) {
-        const part = content.slice(cursor, end);
+    for (const part of visibleExpressionSegments(content)) {
         for (const match of part.matchAll(unicodeEmoji)) {
             if (part[match.index - 1] === "\u200D") continue;
-            if (result.length === maxUnicodeEmoji) return;
             result.push(match[0]);
+            if (result.length === maxUnicodeEmoji) return result;
         }
     }
-    for (const match of content.matchAll(markup)) {
-        if (!spoiler) append(match.index);
-        if (match[0] === "||") spoiler = !spoiler;
-        cursor = match.index + match[0].length;
-        if (result.length === maxUnicodeEmoji) return result;
-    }
-    if (!spoiler) append(content.length);
     return result;
 }
 
 export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: boolean; copyUnicode?: boolean; } = {}) {
     const { ui } = host;
-    const scopedUnicode = typeof ui.currentPlace === "function" && typeof host.onUnload === "function"
+    const scoped = typeof ui.currentPlace === "function" && typeof host.onUnload === "function"
         && typeof host.onAccountSwitch === "function";
     const settings = host.settings.define({
         copyEmojiMarkdownEnabled: {
@@ -90,7 +80,7 @@ export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: bool
             title: "Ajouter « Copier les émojis en Markdown » au menu des messages",
             default: defaults.enabled === true
         },
-        ...(scopedUnicode && {
+        ...(scoped && {
             copyEmojiMarkdownUnicode: {
                 type: "switch" as const,
                 title: "Copier les émojis Unicode depuis les messages",
@@ -100,52 +90,51 @@ export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: bool
     });
 
     let active = true;
-    let currentUserId: string | undefined;
-    host.onAccountSwitch?.(id => { currentUserId = id; });
+    let currentUserId: string | null | undefined;
+    host.onAccountSwitch?.(id => { currentUserId = isSnowflake(id) ? id : null; });
 
     function selectedContent(context: MessageContext) {
         if (!active || !settings.copyEmojiMarkdownEnabled || (currentUserId !== undefined && context.currentUserId !== currentUserId)) return;
         const { message, messageId } = context;
-        if (typeof messageId !== "string" || !messageId || message?.id !== messageId
-            || typeof message.content !== "string" || message.content.length > maxMessageLength) return;
-        return message.content;
-    }
-
-    function scopedContent(context: MessageContext) {
-        if (settings.copyEmojiMarkdownUnicode !== true) return;
-        const text = selectedContent(context);
-        const { message } = context;
-        if (!text || !message || !isSnowflake(context.messageId) || !isSnowflake(context.currentUserId) || !isSnowflake(context.channelId)
-            || message.channel_id !== context.channelId || !hasVisibleMessageFlags(message.flags)
+        if (!isSnowflake(messageId) || message?.id !== messageId || typeof message.content !== "string"
+            || message.content.length > maxMessageLength || !hasVisibleMessageFlags(message.flags)
+            || ((message.flags ?? 0) & nonVisibleLogMessageFlags)
             || (message.type !== undefined && message.type !== 0 && message.type !== 19)
             || message.deleted || message.redacted || message.deleted_at != null) return;
+        if (!scoped) return message.content;
+        if (!isSnowflake(context.currentUserId) || !isSnowflake(context.channelId) || message.channel_id !== context.channelId) return;
         try {
             const place = ui.currentPlace?.();
             if (place?.currentUserId === context.currentUserId && place.channelId === context.channelId
                 && (place.guildId == null || isSnowflake(place.guildId))
                 && (context.guildId == null || context.guildId === place.guildId)
-                && (message.guild_id == null || message.guild_id === place.guildId)) return text;
+                && (message.guild_id == null || message.guild_id === place.guildId)) return message.content;
         } catch { }
     }
 
     const removeCustom = ui.addMessageAction({
         label: "Copier les émojis en Markdown",
-        visible: context => customEmoji.test(selectedContent(context) ?? ""),
+        visible: context => !visibleCustomEmojis(selectedContent(context) ?? "").next().done,
         onPress(context) {
             const content = selectedContent(context);
             if (!content) return;
-            const emojis = Array.from(content.matchAll(new RegExp(customEmoji.source, "g")), ([, animated, name, id]) => "<" + animated + ":" + name + ":" + id + ">");
+            const emojis: string[] = [];
+            for (const emoji of visibleCustomEmojis(content)) {
+                emojis.push(customEmojiMarkdown(emoji));
+                if (emojis.length === maxCustomEmoji) break;
+            }
             if (!emojis.length) return;
             ui.copy(emojis.join(" "));
             ui.toast?.(emojis.length === 1 ? "Émoji copié en Markdown." : "Émojis copiés en Markdown.");
         }
     });
 
-    const removeUnicode = scopedUnicode && ui.addMessageAction({
+    const unicodeContent = (context: MessageContext) => settings.copyEmojiMarkdownUnicode === true ? selectedContent(context) ?? "" : "";
+    const removeUnicode = scoped && ui.addMessageAction({
         label: "Copier les émojis Unicode",
-        visible: context => visibleUnicode(scopedContent(context) ?? "").length > 0,
+        visible: context => visibleUnicode(unicodeContent(context)).length > 0,
         onPress(context) {
-            const emojis = visibleUnicode(scopedContent(context) ?? "");
+            const emojis = visibleUnicode(unicodeContent(context));
             if (!emojis.length) return;
             ui.copy(emojis.join(" "));
             ui.toast?.(emojis.length === 1 ? "Émoji Unicode copié." : "Émojis Unicode copiés.");
@@ -160,7 +149,7 @@ export function registerCopyEmojiMarkdown(host: Host, defaults: { enabled?: bool
 
     return {
         title: "Markdown des émojis",
-        description: scopedUnicode ? "Copie les codes des émojis personnalisés et les émojis Unicode depuis le menu des messages."
+        description: scoped ? "Copie les codes des émojis personnalisés et les émojis Unicode depuis le menu des messages."
             : "Copie les émojis personnalisés d’un message depuis son menu."
     };
 }

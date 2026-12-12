@@ -141,6 +141,34 @@ test("copies complete Unicode clusters in order, preserving modifiers, flags, ke
     assert.deepEqual(f.copied, [all.join(" ") + " ©️"]);
 });
 
+test("both copy actions skip code, escaped tokens, opaque URLs and spoilers while retaining visible neighbors", () => {
+    const f = fixture({ enabled: true }, true);
+    const hidden = "<:hidden:678901234567890123>";
+    const ctx = scopedContext(
+        `${staticEmoji} 😀 \x60${hidden} 😶\x60 ||${hidden} 🤫 \x60|| ${hidden}\x60|| \\${hidden} https://example.invalid/${hidden} ${animated} 🌈`
+    );
+    assert.equal(f.action.visible(ctx), true);
+    f.action.onPress(ctx);
+    f.unicode.onPress(ctx);
+    assert.deepEqual(f.copied, [`${staticEmoji} ${animated}`, "😀 🌈"]);
+});
+
+test("custom Markdown copy checks the visible message and current native account", () => {
+    const f = fixture({ enabled: true }, true);
+    const rejected = [
+        scopedContext(staticEmoji, { currentUserId: nextUser }),
+        scopedContext(staticEmoji, {}, { channel_id: nextUser }),
+        scopedContext(staticEmoji, {}, { flags: 1 << 14 }),
+        scopedContext(staticEmoji, {}, { deleted_at: "2026-12-13" }),
+        scopedContext("<:invalid:18446744073709551616>")
+    ];
+    for (const ctx of rejected) {
+        assert.equal(f.action.visible(ctx), false);
+        f.action.onPress(ctx);
+    }
+    assert.deepEqual(f.copied, []);
+});
+
 test("omits spoilers, escaped text, URL contents, code, shortcodes and text-style symbols", () => {
     const f = fixture({ enabled: true }, true);
     f.unicode.onPress(scopedContext("😀 ||🤫|| \\😂 https://example.invalid/🤭 :wave: © ☀ 👋\uFE0E"));
