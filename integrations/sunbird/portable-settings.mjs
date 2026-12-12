@@ -35,6 +35,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     PingNotifications: "pingNotificationsEnabled",
     MutualGroupDMs: "mutualGroupDmsEnabled",
     FriendTags: "friendTagsEnabled",
+    FriendshipRanks: "friendshipRanksEnabled",
     FriendsSince: "friendsSinceEnabled",
     Ghosted: "ghostedEnabled",
     MidnightcordAI: "midnightcordAIEnabled",

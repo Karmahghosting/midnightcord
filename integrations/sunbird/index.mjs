@@ -12,6 +12,7 @@ import { registerClientDiagnostics } from "./client-diagnostics.mts";
 import { createSunbirdNativeCloud } from "./cloud-native-entropy.mts";
 import { registerCloudSettingsImport } from "./cloud-settings-import.mts";
 import { registerCommandPaletteCalculator } from "./command-palette-calculator.mts";
+import { commandPaletteActions, registerCommandPalette } from "./command-palette.mts";
 import { registerCompactMode } from "./compact-mode.mts";
 import { registerCopyEmojiMarkdown } from "./copy-emoji-markdown.mts";
 import { registerCopyFileContents } from "./copy-file-contents.mts";
@@ -103,6 +104,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let openCloudSettings;
     let importExport;
     let openGifTeams;
+    let commandPalette;
     const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
         && typeof host.onUnload === "function";
     const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
@@ -243,6 +245,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (stealthMode) {
         addModule(stealthMode.module, "stealthModeVisibility", "hidden");
         stealthMode.onVisibilityChange(hidden => {
+            commandPalette?.refresh();
             if (hidden) compactMode?.invalidateContext();
         });
     }
@@ -309,8 +312,21 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(avatarViewer, "viewIconsNativeViewerEnabled");
     const moreCommands = registerMoreCommands(pluginHost, preferences.MoreCommands);
     addModule(moreCommands, "moreCommandsEnabled");
-    const calculator = registerCommandPaletteCalculator(pluginHost, preferences.CommandPalette);
-    addModule(calculator, "commandPaletteCalculatorEnabled");
+    const calculator = registerCommandPaletteCalculator(pluginHost, preferences.CommandPalette, () => commandPalette?.refresh());
+    if (calculator) {
+        commandPalette = registerCommandPalette(pluginHost, calculator.isEnabled, () => commandPaletteActions(definitions),
+            () => !stealthMode?.isHidden());
+        if (commandPalette) definitions.commandPaletteCalculatorEnabled.title = "Activer la palette de commandes";
+        addModule(commandPalette ? {
+            ...calculator,
+            title: "Palette de commandes",
+            description: "Recherche et ouvre les outils Midnightcord depuis une vue native.",
+            get buttons() {
+                if (calculator.isEnabled()) return [commandPalette, ...(calculator.buttons ?? [])];
+                return [];
+            }
+        } : calculator, "commandPaletteCalculatorEnabled");
+    }
     const googleThat = registerGoogleThat(pluginHost, preferences.GoogleThat);
     addModule(googleThat, "googleThatEnabled");
     addModule(registerImageOptimizer(pluginHost, preferences.ImageOptimizer), "imageOptimizerEnabled");

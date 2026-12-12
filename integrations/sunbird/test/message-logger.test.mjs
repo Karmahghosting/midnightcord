@@ -89,6 +89,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         get prompt() { return prompt; },
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
         setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
+        setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
@@ -105,9 +106,9 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp });
+            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -1168,4 +1169,113 @@ test("rejects unwitnessed edits and revokes existing history on navigation or ac
     assert.equal(otherPage.revoked, true);
     f.run("afficher");
     assert.match(f.replies.at(-1), /Démarre le journal/);
+});
+
+test("shows opted-in ghost pings only after a verified local mention and handled deletion", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setDetectGhostPings(true);
+    await f.start();
+    assert.match(f.prompt.sheet.text, /mention directe/);
+    f.makeRecord("mention", null, id, author, 0, "direct");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete", {}, false);
+    await f.tick();
+    f.run("afficher");
+    assert.ok(!f.pages.at(-1).sections.some(row => row.title === "Mention directe supprimée"));
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.ok(f.pages.at(-1).sections.some(row => row.title === "Mention directe supprimée"));
+});
+
+test("clears a stale ghost-ping witness on an accepted partial edit during a cache read", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setDetectGhostPings(true);
+    await f.start();
+    const gate = Promise.withResolvers();
+    f.makeRecord("ancienne mention", null, id, author, 0, "direct");
+    f.barrier(gate.promise);
+    f.emit("create");
+    f.emit("edit", { author: undefined, guild_id: undefined, edited_timestamp: undefined });
+    f.barrier(undefined);
+    gate.resolve();
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.ok(f.pages.at(-1).sections.some(row => row.title === "Message supprimé"));
+    assert.ok(!f.pages.at(-1).sections.some(row => row.title === "Mention directe supprimée"));
+});
+
+test("uses the last verified edited witness and disables classification by default", async t => {
+    for (const [enabled, afterEdit, label] of [
+        [false, "direct", "Message supprimé"],
+        [true, undefined, "Message supprimé"],
+        [true, "direct", "Mention directe supprimée"],
+        [true, "general", "Mention générale supprimée"]
+    ]) {
+        const f = fixture();
+        t.after(f.unload);
+        assert.equal(f.settings.messageLoggerDetectGhostPings, false);
+        f.setDetectGhostPings(enabled);
+        await f.start();
+        f.makeRecord("mention initiale", null, id, author, 0, "direct");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("édition", edited, id, author, 0, afterEdit);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.makeRecord(undefined);
+        f.emit("delete");
+        await f.tick();
+        f.run("afficher");
+        assert.ok(f.pages.at(-1).sections.some(row => row.title === label));
+    }
+});
+
+test("ignores unrelated edits when retaining ghost-ping witnesses", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setDetectGhostPings(true);
+    await f.start();
+    f.makeRecord("mention vérifiée", null, id, author, 0, "direct");
+    f.emit("create");
+    await f.tick();
+    const reads = f.reads.length;
+    for (let index = 0n; index < 220n; index++) {
+        f.emit("edit", { id: String(623456789012345678n + index), author: undefined });
+    }
+    assert.equal(f.reads.length, reads);
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.ok(f.pages.at(-1).sections.some(row => row.title === "Mention directe supprimée"));
+});
+
+test("prunes revision tokens when old messages leave the bounded live journal", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setDetectGhostPings(true);
+    await f.start();
+    for (let index = 0n; index < 220n; index++) {
+        const messageId = String(623456789012345678n + index);
+        f.makeRecord("ancien message", null, messageId, author, 0, "direct");
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.emit("edit", { id: messageId, author: undefined });
+    }
+    f.makeRecord("nouvelle mention", null, id, author, 0, "general");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.ok(f.pages.at(-1).sections.some(row => row.title === "Mention générale supprimée"));
 });

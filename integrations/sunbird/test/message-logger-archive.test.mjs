@@ -201,3 +201,17 @@ test("requires the exact physical snapshot even when changed text redacts to the
     assert.deepEqual(archive.eraseMessage(displayed, event.messageId, displayed.expiresAt), { status: "changed" });
     assert.equal(records.get(key), stored);
 });
+
+test("persists and exports the optional ghost ping marker on deletion records", () => {
+    const { archive, openArchive } = fixture();
+    const marked = { kind: "delete", messageId: event.messageId, timestamp: now - 1, before: "a", ghostPing: "direct" };
+    const legacy = { ...marked, messageId: "623456789012345678" };
+    delete legacy.ghostPing;
+    const general = { ...marked, messageId: "723456789012345678", ghostPing: "general" };
+    const snapshot = archive.prepare(scope, [marked, general, { ...legacy, ghostPing: true }, { ...event, ghostPing: "general" }], now);
+    assert.deepEqual(snapshot.entries, [marked, general, legacy, event]);
+    assert.equal(archive.save(snapshot, now), "saved");
+    assert.deepEqual(openArchive().open(scope, now), snapshot);
+    const exportBytes = archive.exportSnapshot(snapshot, now);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(exportBytes)).entries, [marked, general, legacy, event]);
+});

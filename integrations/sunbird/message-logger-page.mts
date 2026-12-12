@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -8,6 +9,7 @@ export type MessageLogEntry = {
     messageId: string;
     authorId?: string;
     timestamp: number;
+    ghostPing?: ConfirmedMention;
     before: string;
     after?: string;
 };
@@ -86,7 +88,10 @@ export function messageLoggerHistoryPage(
     if (lastPage > 0) sections.push({ type: "text", text: `Page ${current + 1} sur ${lastPage + 1}` });
     for (const entry of entries.slice(start, start + pageSize)) {
         const edit = entry.kind === "edit";
-        sections.push({ type: "text", title: edit ? "Message modifié" : "Message supprimé", text: dateLabel(entry.timestamp) });
+        let label = edit ? "Message modifié" : "Message supprimé";
+        if (!edit && entry.ghostPing === "direct") label = "Mention directe supprimée";
+        if (!edit && entry.ghostPing === "general") label = "Mention générale supprimée";
+        sections.push({ type: "text", title: label, text: dateLabel(entry.timestamp) });
         const differences = diffSections(entry, diffOptions);
         if (differences) {
             sections.push(...differences);

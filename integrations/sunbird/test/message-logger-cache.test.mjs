@@ -204,3 +204,37 @@ test("invalid arguments and unsupported SQL never produce a positive or negative
     f.db.exec("DROP TABLE messages");
     assert.equal(await f.read(scope, messageId), undefined);
 });
+
+test("projects verified direct mentions and only strict Boolean general mentions when requested", async t => {
+    const f = fixture(t);
+    const readWithMentions = () => f.read(scope, messageId, [], false, true);
+    for (const mention of [accountId, { id: accountId, username: "not projected" }]) {
+        f.message({ mentions: [mention] });
+        assert.equal((await readWithMentions()).mention, "direct");
+        assert.equal((await f.read(scope, messageId)).mention, undefined);
+        assert.equal(Object.hasOwn(f.rows()[0], "mentionKind"), false);
+    }
+    for (const fields of [
+        { mentions: [{ id: differentId }], mention_roles: [accountId] },
+        { mentions: [{ id: Number(accountId) }] },
+        { mentions: accountId },
+        { mentions: Array(101).fill(accountId) },
+        { mentions: [accountId], author: { id: accountId } }
+    ]) {
+        f.message(fields);
+        assert.equal((await readWithMentions()).mention, undefined);
+    }
+    for (const mention_everyone of [undefined, null, false, 1, "true", "1", {}]) {
+        f.message({ mention_everyone });
+        assert.equal((await readWithMentions()).mention, undefined);
+    }
+    f.message({ mention_everyone: true });
+    assert.equal((await readWithMentions()).mention, "general");
+    f.message({ mention_everyone: true, mentions: [accountId] });
+    assert.equal((await readWithMentions()).mention, "direct");
+    f.message({ mention_everyone: true, author: { id: accountId } });
+    assert.equal((await readWithMentions()).mention, undefined);
+    f.message({ mention_everyone: true, mentions: [accountId] });
+    f.owner({ id: differentId });
+    assert.equal(await readWithMentions(), undefined);
+});

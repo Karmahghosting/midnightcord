@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput,
-    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, initialSettings = {}
+    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, nativeShortcuts = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -41,6 +41,7 @@ async function startFixture(entry, {
     const messageAccessories = [];
     const serverListButtons = [];
     const menuActions = [];
+    const shortcuts = [];
     const events = new Map();
     const profileTabs = [];
     const clipboard = [];
@@ -118,6 +119,12 @@ async function startFixture(entry, {
                 }
             }),
             addMenuAction(options) { menuActions.push(options); return () => {}; },
+            ...(nativeShortcuts && {
+                addShortcut(options) {
+                    shortcuts.push(options);
+                    return () => { shortcuts.splice(shortcuts.indexOf(options), 1); };
+                }
+            }),
             addProfileTab(options) { profileTabs.push(options); return () => {}; },
             addUserPanel() { assert.fail("Restoring a music option must not attach a player"); },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
@@ -145,7 +152,7 @@ async function startFixture(entry, {
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
-        menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
+        menuActions, shortcuts, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
 }
 
 test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {
@@ -164,9 +171,11 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.betterInvitesEnabled.type, "switch");
     assert.equal(f.descriptor.whoReactedEnabled.type, "switch");
     assert.equal(f.descriptor.friendsSinceEnabled.type, "switch");
+    assert.equal(f.descriptor.friendshipRanksEnabled.type, "switch");
     assert.equal(f.descriptor.showConnectionsEnabled.type, "switch");
     assert.equal(f.descriptor.betterSessionsEnabled.type, "switch");
     assert.ok(f.menuActions.some(action => action.label === "Date d’amitié"));
+    assert.ok(f.menuActions.some(action => action.label === "Rang d’amitié"));
     assert.ok(f.menuActions.some(action => action.label === "Afficher les comptes liés"));
     assert.equal(f.descriptor.songLinkEnabled.type, "switch");
     assert.equal(f.descriptor.streaksEnabled.type, "switch");
@@ -484,6 +493,36 @@ test("the native settings open the owned BetterSessions view after restoring its
     assert.deepEqual(f.copies.at(-1).plugins.BetterSessions, options);
     assert.deepEqual(f.copies.at(-1).plugins.FriendsSince, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
+});
+
+test("CommandPalette opens real native actions from the shortcut and Backpack after enabling it in settings", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { cacheUi: true, nativePageInput: true, nativeShortcuts: true });
+    const shortcut = () => f.shortcuts.find(option => option.key === "p");
+    const launch = () => f.privatePages.at(-1);
+    assert.equal(shortcut(), undefined);
+    assert.equal(f.descriptor.commandPaletteCalculatorEnabled.title, "Activer la palette de commandes");
+    f.values.commandPaletteCalculatorEnabled = true;
+    f.descriptor.commandPaletteCalculatorEnabled.onChange(true);
+    shortcut().run();
+    const search = launch();
+    assert.equal(search.title, "Palette de commandes");
+    search.sections[0].onSubmit("réglages");
+    const results = launch().sections[1].buttons;
+    assert.equal(results.length, 1);
+    assert.equal(results[0].label, "Plugins Midnightcord");
+    results[0].onPress();
+    assert.equal(launch().title, "Modules de Midnightcord");
+
+    const backpack = f.composer.find(button => button.label === "Backpack");
+    backpack.onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .find(button => button.label === "Ouvrir la palette de commandes").onPress();
+    assert.equal(launch().title, "Palette de commandes");
+    f.values.commandPaletteShortcut = false;
+    f.descriptor.commandPaletteShortcut.onChange(false);
+    assert.equal(shortcut(), undefined);
+    f.descriptor.commandPaletteOpen.onPress();
+    assert.equal(launch().title, "Palette de commandes");
 });
 
 test("the native role and stream actions use the account-bound reader after activating the restored modules", async () => {

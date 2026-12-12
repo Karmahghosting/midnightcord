@@ -6,7 +6,7 @@
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
 import { createMessageLogArchive, type MessageLogArchiveStorage, type MessageLogSnapshot } from "./message-logger-archive.mts";
-import { createMessageLoggerCache, verifyMessageLoggerCapture } from "./message-logger-cache.mts";
+import { createMessageLoggerCache, verifyMessageLoggerCapture, type ConfirmedMention } from "./message-logger-cache.mts";
 import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
@@ -29,20 +29,23 @@ type MessageEvent = {
     edited_timestamp?: unknown;
 };
 type GatewayEventKind = "create" | "edit" | "delete";
-type JournalEvent = { kind: "create" | "edit"; id: string; author: string; bot?: boolean; edited: string | null; }
+type JournalEvent = { kind: "create" | "edit"; id: string; author: string; bot?: boolean; edited: string | null; ghostRevision?: object; }
     | { kind: "watch"; id: string; author: string; bot?: boolean; }
     | { kind: "delete"; id: string; };
-type Tracked = { author: string; bot: boolean; text: string; edited: string | null; };
+type Tracked = { author: string; bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; ghostRevision?: object; };
 type Journal = {
     scope: MessageLogScope;
     excludedAuthors: ReadonlySet<string>;
     excludedChannels: readonly string[];
     ignoreBots: boolean;
+    detectGhostPings: boolean;
+    ghostUpdates: Map<string, object>;
     until: number;
     tracked: Map<string, Tracked>;
     events: MessageLogEntry[];
     pending: JournalEvent[];
     processing: boolean;
+    readingId?: string;
     revision: number;
 };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; options?: Record<string, unknown>; };
@@ -56,7 +59,7 @@ type LoggerPreferences = Partial<Record<
 >> & Partial<Record<MessageLoggerExclusionKey, string>>;
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
-    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs";
+    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
@@ -150,6 +153,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         messageLoggerLogEdits: { type: "switch", title: "Consigner les modifications", default: preferences.logEdits !== false },
         messageLoggerLogDeletes: { type: "switch", title: "Consigner les suppressions", default: preferences.logDeletes !== false },
+        messageLoggerDetectGhostPings: {
+            type: "switch", title: "Repérer les mentions supprimées", default: false, onChange: stop
+        },
         messageLoggerIgnoreBots: {
             type: "switch", title: "Ignorer les messages des bots", default: preferences.ignoreBots !== false, onChange: stop
         },
@@ -274,6 +280,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         journal = undefined;
         if (previous) {
             previous.tracked.clear();
+            previous.ghostUpdates.clear();
             previous.pending.length = 0;
             previous.events.length = 0;
         }
@@ -543,8 +550,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
         const excludedChannels = [...channels.ids];
         const ignoreBots = ignoresBots();
+        const detectGhostPings = settings.messageLoggerDetectGhostPings === true;
         const ticket = consent = {};
-        const stillSelected = () => consent === ticket && ignoreBots === ignoresBots() && sameLogScope(scope, selected());
+        const stillSelected = () => consent === ticket && ignoreBots === ignoresBots()
+            && detectGhostPings === (settings.messageLoggerDetectGhostPings === true) && sameLogScope(scope, selected());
         const allowed = async () => {
             const result = await verifyMessageLoggerCapture(cache, scope, excludedChannels);
             if (!stillSelected()) return false;
@@ -557,6 +566,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (!await allowed()) return;
             const choice = await confirm({
                 title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
+                    + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
@@ -564,6 +574,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (excludedChannels.length > 0 && (!await allowed() || !stillSelected())) return;
             const next: Journal = {
                 scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, until: Date.now() + lifetime,
+                detectGhostPings, ghostUpdates: new Map(),
                 tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
             journal = next;
@@ -597,7 +608,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const revision = expected.revision;
         const activeRead = () => current(expected) && expected.revision === revision;
         const readForCapture = async () => {
-            const snapshot = await read(expected.scope, event.id, expected.excludedChannels, !expected.ignoreBots);
+            const snapshot = await read(expected.scope, event.id, expected.excludedChannels, !expected.ignoreBots,
+                expected.detectGhostPings && event.kind !== "delete");
             if (activeRead() && snapshot?.state === "excluded") {
                 stop();
                 ui.toast?.("Journal arrêté : la catégorie de ce salon est exclue ou indisponible.");
@@ -624,7 +636,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (witness?.state !== "absent" || !previous) return;
             expected.tracked.delete(event.id);
             if (settings.messageLoggerLogDeletes) {
-                append(expected, { kind: "delete", messageId: event.id, authorId: previous.author, timestamp: Date.now(), before: previous.text });
+                const ghostPing = expected.detectGhostPings && expected.ghostUpdates.get(event.id) === previous.ghostRevision
+                    ? previous.mention : undefined;
+                append(expected, {
+                    kind: "delete", messageId: event.id, authorId: previous.author, timestamp: Date.now(), before: previous.text,
+                    ...(ghostPing && { ghostPing })
+                });
             }
             return;
         }
@@ -636,8 +653,17 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
         const text = safeText(witness.content);
         expected.tracked.delete(event.id);
-        expected.tracked.set(event.id, { author: event.author, bot: witness.bot, text, edited: witness.editedTimestamp });
-        if (expected.tracked.size > maxTracked) expected.tracked.delete(expected.tracked.keys().next().value!);
+        expected.tracked.set(event.id, {
+            author: event.author, bot: witness.bot, text, edited: witness.editedTimestamp,
+            ...(witness.mention && {
+                mention: witness.mention, ghostRevision: event.kind === "edit" ? event.ghostRevision : undefined
+            })
+        });
+        if (expected.tracked.size > maxTracked) {
+            const evicted = expected.tracked.keys().next().value!;
+            expected.tracked.delete(evicted);
+            pruneMentionRevision(expected, evicted);
+        }
         if (event.kind === "watch") ui.toast?.("Ce message est suivi pendant la session du journal.");
         if (event.kind === "edit" && previous && text !== previous.text && settings.messageLoggerLogEdits
             && (!settings.messageLoggerIgnoreSelfEdits || event.author !== expected.scope.accountId)) {
@@ -657,15 +683,44 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             while (current(expected)) {
                 const event = expected.pending.shift();
                 if (!event) return;
+                expected.readingId = event.id;
                 try { await consume(expected, event); } catch { }
+                finally {
+                    expected.readingId = undefined;
+                    pruneMentionRevision(expected, event.id);
+                }
             }
         } finally { expected.processing = false; }
     }
 
+    function hasMentionSource(expected: Journal, id: string) {
+        return expected.tracked.has(id) || expected.readingId === id || expected.pending.some(event => event.id === id);
+    }
+
+    function pruneMentionRevision(expected: Journal, id: string) {
+        if (expected.ghostUpdates.has(id) && !hasMentionSource(expected, id)) expected.ghostUpdates.delete(id);
+    }
+
+    function trackMentionRevision(expected: Journal, id: string) {
+        if (!hasMentionSource(expected, id)) return;
+        if (expected.ghostUpdates.size >= maxTracked + maxPending + 1 && !expected.ghostUpdates.has(id)) {
+            expected.detectGhostPings = false;
+            expected.ghostUpdates.clear();
+            return;
+        }
+        const revision = {};
+        expected.ghostUpdates.set(id, revision);
+        return revision;
+    }
+
     function observe(kind: GatewayEventKind, message: MessageEvent, ok: boolean) {
         const expected = journal;
-        if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId
-            || message.guild_id !== expected.scope.guildId) return;
+        if (ok !== true || !expected || !current(expected) || message?.channel_id !== expected.scope.channelId) return;
+        const matchingGuild = message.guild_id === expected.scope.guildId;
+        // An accepted partial update invalidates an earlier mention witness even without an author or version.
+        const ghostRevision = expected.detectGhostPings && kind === "edit" && isSnowflake(message.id)
+            && (matchingGuild || message.guild_id == null) ? trackMentionRevision(expected, message.id) : undefined;
+        if (!matchingGuild) return;
         if (kind === "delete") {
             const ids = Array.isArray(message.ids) ? message.ids : [message.id];
             if (ids.length > maxBatch) return;
@@ -683,7 +738,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 || (message.author?.system !== undefined && message.author.system !== false)
                 || (kind === "edit" && (typeof edited !== "string" || edited.length > 40 || !Number.isFinite(Date.parse(edited))))
                 || (kind === "create" && edited !== null)) return;
-            expected.pending.push({ kind, id, author, bot, edited: kind === "edit" ? edited as string : null });
+            expected.pending.push({ kind, id, author, bot, edited: kind === "edit" ? edited as string : null, ghostRevision });
         }
         void drain(expected);
     }
@@ -760,6 +815,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 expected.events = expected.events.filter(entry => entry.messageId !== messageId);
                 expected.pending = expected.pending.filter(event => event.id !== messageId);
                 expected.tracked.delete(messageId);
+                pruneMentionRevision(expected, messageId);
                 close();
                 ui.toast?.("Historique de ce message effacé.");
             }

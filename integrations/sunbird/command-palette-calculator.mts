@@ -67,7 +67,7 @@ function calculate(expression: unknown) {
     return isUnambiguousExpression(expression) ? evaluateExpression(expression) : null;
 }
 
-export function registerCommandPaletteCalculator(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerCommandPaletteCalculator(host: Host, defaults: { enabled?: boolean; } = {}, onChange?: () => void) {
     const { commands, ui } = host;
     if (typeof ui.copy !== "function" || typeof host.onUnload !== "function") return;
     const register = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
@@ -169,6 +169,7 @@ export function registerCommandPaletteCalculator(host: Host, defaults: { enabled
     }
 
     function refresh() {
+        onChange?.();
         if (!enabled()) {
             closeView();
             removeCommand();
@@ -219,6 +220,7 @@ export function registerCommandPaletteCalculator(host: Host, defaults: { enabled
     return {
         title,
         description: "Évalue des expressions mathématiques sur cet appareil.",
+        isEnabled: enabled,
         get buttons(): Button[] | undefined {
             if (open) return enabled() ? [{ label: openLabel, onPress: openCalculator }] : [];
         },

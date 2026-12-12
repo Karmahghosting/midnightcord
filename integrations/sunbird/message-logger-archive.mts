@@ -73,7 +73,10 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
         || !time(value.timestamp) || value.timestamp > savedAt || typeof value.before !== "string" || value.before.length > maxText) return;
     const entry: MessageLogEntry = { kind: value.kind, messageId: value.messageId, timestamp: value.timestamp, before: sanitize(value.before) };
     if (isSnowflake(value.authorId)) entry.authorId = value.authorId;
-    if (value.kind === "delete") return entry;
+    if (value.kind === "delete") {
+        if (value.ghostPing === "direct" || value.ghostPing === "general") entry.ghostPing = value.ghostPing;
+        return entry;
+    }
     if (typeof value.after === "string" && value.after.length <= maxText) return { ...entry, after: sanitize(value.after) };
 }
 

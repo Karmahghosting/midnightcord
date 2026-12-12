@@ -22,6 +22,7 @@ import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
 import { registerForceOwnerCrown } from "./force-owner-crown.mts";
 import { registerFriendTags } from "./friend-tags.mts";
+import { registerFriendshipRanks } from "./friendship-ranks.mts";
 import { registerFriendsSince } from "./friends-since.mts";
 import { registerGhosted } from "./ghosted.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
@@ -91,6 +92,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
+        [registerFriendshipRanks(host, preferences.FriendshipRanks), "friendshipRanksEnabled"],
         [registerFriendsSince(host, preferences.FriendsSince), "friendsSinceEnabled"],
         [registerGhosted(host, preferences.Ghosted), "ghostedEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],

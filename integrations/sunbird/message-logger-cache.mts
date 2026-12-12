@@ -6,9 +6,10 @@ import {
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; };
+export type ConfirmedMention = "direct" | "general";
+type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; mention?: ConfirmedMention; };
 type Snapshot = { state: "absent" | "excluded"; } | Present;
-type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; };
+type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; };
 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
@@ -28,12 +29,23 @@ function permittedLogChannel(exclusionsParam: "?5" | "?7") {
 }
 
 // A missing message is a deletion witness only while the current channel remains permitted.
-const snapshotSql = permittedLogChannel("?7") + `, message AS (
+function snapshotQuery(checkMentions: boolean) {
+    const mentionColumn = checkMentions ? ", e.mentionKind" : "";
+    const mentionKind = checkMentions ?
+        ", CASE WHEN EXISTS ("
+        + " SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'"
+        + " AND JSON_ARRAY_LENGTH(doc, '$.mentions') BETWEEN 1 AND 100 THEN JSON_EXTRACT(doc, '$.mentions') END) AS recipient"
+        + " WHERE CASE recipient.type WHEN 'text' THEN recipient.value"
+        + " WHEN 'object' THEN JSON_EXTRACT(recipient.value, '$.id') END = ?1"
+        + " ) THEN 'direct'"
+        + " WHEN JSON_TYPE(doc, '$.mention_everyone') = 'true' THEN 'general'"
+        + " END AS mentionKind" : "";
+    return permittedLogChannel("?7") + `, message AS (
   SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM capture_scope)
 ), eligible AS (
   SELECT k, CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) AS authorId,
     CASE JSON_TYPE(doc, '$.author.bot') WHEN 'true' THEN 1 ELSE 0 END AS bot,
-    JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp
+    JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp${mentionKind}
   FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
@@ -62,9 +74,13 @@ const snapshotSql = permittedLogChannel("?7") + `, message AS (
 )
 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM capture_scope) THEN 'excluded'
   WHEN m.k IS NULL THEN 'absent' WHEN e.k IS NOT NULL THEN 'present' ELSE 'unproven' END AS state,
-  e.authorId, e.bot, e.content, e.editedTimestamp
+  e.authorId, e.bot, e.content, e.editedTimestamp${mentionColumn}
 FROM scope LEFT JOIN message m ON 1 = 1 LEFT JOIN eligible e ON e.k = m.k LIMIT 1
 `;
+}
+
+const snapshotSql = snapshotQuery(false);
+const snapshotMentionSql = snapshotQuery(true);
 
 function knownTimestamp(value: unknown): value is string {
     if (typeof value !== "string" || value.length > 35) return false;
@@ -91,12 +107,13 @@ export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope
 
 export function createMessageLoggerCache(stores: MessageLogStores) {
     return async function readMessage(
-        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false
+        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false, checkMentions = false
     ): Promise<Snapshot | undefined> {
         const args = logScopeArgs(scope);
         if (!args || !isSnowflake(id)) return;
         try {
-            const rows = await stores.sql<Row>(snapshotSql, ...args, logCacheKey(scope.channelId, id), id,
+            const query = checkMentions ? snapshotMentionSql : snapshotSql;
+            const rows = await stores.sql<Row>(query, ...args, logCacheKey(scope.channelId, id), id,
                 JSON.stringify(excludedChannels), allowBots === true ? "1" : "0");
             if (rows.length !== 1) return;
             const row = rows[0];
@@ -106,7 +123,12 @@ export function createMessageLoggerCache(stores: MessageLogStores) {
                 || row.content.length > maxContentUnits || row.content.includes("||")
                 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u.test(row.content)
                 || (row.editedTimestamp !== null && !knownTimestamp(row.editedTimestamp))) return;
-            return { state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp };
+            const mention = checkMentions && row.authorId !== scope.accountId
+                && (row.mentionKind === "direct" || row.mentionKind === "general") ? row.mentionKind : undefined;
+            return {
+                state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp,
+                ...(mention && { mention })
+            };
         } catch { }
     };
 }
