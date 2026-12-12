@@ -22,7 +22,7 @@ export interface SyncConsent {
 }
 
 interface Scope { accountId: string; active(): boolean; }
-interface Grant { scope: Scope; lease: SyncConsent; approved: boolean; token: object; }
+interface Grant { scope: Scope; lease: SyncConsent; approved: boolean; token: object; writing: boolean; }
 
 export function createWasmSettingsSync(
     request: (id: string) => SyncConsent | null,
@@ -67,6 +67,7 @@ export function createWasmSettingsSync(
         try {
             const values = grant.lease.read();
             if (values && readyGrant(provider) === grant) return values;
+            if (grant.writing && readyGrant(provider) === grant) return;
         } catch { }
         if (grants.get(provider.id) === grant) close(provider.id);
     }
@@ -88,15 +89,21 @@ export function createWasmSettingsSync(
         if (!isSharedSettingValue(field.kind, expected) || !isSharedSettingValue(field.kind, next)) return "unavailable";
         const grant = readyGrant(provider);
         if (!grant) return "unavailable";
+        if (grant.writing) return "busy";
         const local = read(key);
         if (readyGrant(provider) !== grant || local === undefined) return "unavailable";
         if (local !== expected) return "conflict";
+        grant.writing = true;
         try {
             const status = await grant.lease.compareAndSet(field.option, expected, next);
-            return readyGrant(provider) === grant ? status : status === "applied" ? "applied-stale" : "unavailable";
+            if (readyGrant(provider) === grant) return status;
+            return status === "applied" || status === "applied-stale" || status === "callback-failed"
+                ? "applied-stale" : "unavailable";
         } catch {
             if (grants.get(provider.id) === grant) close(provider.id);
             return "unavailable";
+        } finally {
+            grant.writing = false;
         }
     }
 
@@ -109,7 +116,7 @@ export function createWasmSettingsSync(
             const lease = request(provider.id);
             if (!lease) { notify(provider.title + " · synchronisation automatique indisponible."); return; }
             if (currentScope() !== activeScope) { lease.close(); return; }
-            grant = pending = { lease, scope: activeScope, approved: false, token: {} };
+            grant = pending = { lease, scope: activeScope, approved: false, token: {}, writing: false };
             grants.set(provider.id, grant);
             const approved = await lease.approved;
             if (grants.get(provider.id) !== grant) return;

@@ -50,6 +50,40 @@ test("automatic settings require a current Cloud scope and distinct native appro
     assert.equal(calls.at(-1), "close");
 });
 
+test("a temporary native read gap during a write preserves consent", async () => {
+    const native = Promise.withResolvers();
+    let writing = false;
+    let value = 42;
+    let closes = 0;
+    const module = createWasmSettingsSync(() => ({
+        approved: Promise.resolve(true),
+        read: () => writing ? null : { notificationVolume: value },
+        async compareAndSet(_key, _old, next) {
+            writing = true;
+            const status = await native.promise;
+            if (status === "applied") value = next;
+            writing = false;
+            return status;
+        },
+        close() { closes++; }
+    }), () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons.find(item => item.label.startsWith("Synchroniser automatiquement")).onPress();
+    await Promise.resolve();
+
+    const pending = module.compareAndSet("sunbirdNotificationVolume", 42, 0);
+    assert.equal(writing, true);
+    assert.equal(module.read("sunbirdNotificationVolume"), undefined);
+    assert.equal(module.canReceive("sunbirdNotificationVolume"), true);
+    assert.equal(await module.compareAndSet("sunbirdNotificationVolume", 42, 15), "busy");
+    assert.equal(closes, 0);
+
+    native.resolve("applied");
+    assert.equal(await pending, "applied");
+    assert.equal(module.read("sunbirdNotificationVolume"), 0);
+    assert.equal(closes, 0);
+});
+
 test("replacing or stopping the Cloud session revokes outstanding native leases", async () => {
     const approvals = [];
     const writes = [];
@@ -75,7 +109,7 @@ test("replacing or stopping the Cloud session revokes outstanding native leases"
     const writing = module.compareAndSet("sunbirdNotificationVolume", 42, 0);
     assert.equal(writes.length, 1);
     module.setScope();
-    writes[0].resolve("applied");
+    writes[0].resolve("callback-failed");
     assert.equal(await writing, "applied-stale");
     assert.equal(closes, 2);
     assert.equal(module.read("sunbirdNotificationVolume"), undefined);
