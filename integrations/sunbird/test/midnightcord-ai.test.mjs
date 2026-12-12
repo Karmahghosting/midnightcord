@@ -201,6 +201,30 @@ test("the translation bridge owns one validated Ollama job and cancels only its 
     assert.equal(f.storage.size, 0);
 });
 
+test("the correction bridge borrows one scoped job from Groq and leaves translation local", async () => {
+    const f = fixture();
+    const reply = f.response.bind(f);
+    f.response = path => path === route
+        ? encoded(200, { provider: "groq", model: "fixture-model", origin: "https://api.groq.com" })
+        : reply(path);
+    const { getTranslationCompanion, getCorrectionCompanion } = f.mount();
+    const scope = { account: alice, channel };
+    assert.equal(getCorrectionCompanion(scope), undefined);
+    await f.command("connecter", { code });
+    assert.equal(getTranslationCompanion(scope), undefined);
+    assert.equal(getCorrectionCompanion({ ...scope, account: bob }), undefined);
+    const bridge = getCorrectionCompanion(scope);
+    assert.equal(bridge.provider.provider, "groq");
+    const input = { temperature: 0, turns: [{ role: "user", content: "Corrige cette phrase de test." }] };
+    assert.equal((await bridge.start(input)).status, 202);
+    assert.equal((await bridge.start(input)).status, 409);
+    f.switchTo(bob);
+    assert.equal((await bridge.read(id)).status, 409);
+    await bridge.cancel(id);
+    assert.deepEqual(f.requests.map(({ path }) => path), [route, post, cancel]);
+    assert.equal(f.storage.size, 0);
+});
+
 test("a selected message stays local until the user sends its preview, with explicit refresh after completion", async () => {
     const f = fixture();
     f.mount();

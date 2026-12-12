@@ -1,0 +1,280 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { registerEventLogsRelationships } from "../event-logs-relationships.mts";
+
+const owner = "123456789012345678";
+const secondOwner = "223456789012345678";
+const firstContact = "323456789012345678";
+const secondContact = "423456789012345678";
+const blocked = "523456789012345678";
+const delayCache = 125;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const readSettings = /eventLogsRelationships/;
+
+function fixture(t, options = {}) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB); CREATE TABLE relationships (k TEXT PRIMARY KEY, v BLOB);");
+    const meta = db.prepare("INSERT OR REPLACE INTO meta VALUES ('me', ?);");
+    const add = db.prepare("INSERT OR REPLACE INTO relationships VALUES (?, ?);");
+    const del = db.prepare("DELETE FROM relationships WHERE k = ?;");
+    const key = id => id.padStart(20, "0");
+    const setCacheOwner = id => meta.run(Buffer.from(JSON.stringify({ id })));
+    setCacheOwner(owner);
+    const change = (id, type, field, rowKey = key(id)) => add.run(rowKey, Buffer.from(JSON.stringify({
+        id, type, user: { id, global_name: field }
+    })));
+    const erase = (id, rowKey = key(id)) => del.run(rowKey);
+    const states = {}, hooks = new Map(), pages = [], confirmations = [], sleeps = [], issues = [], queries = [];
+    let account = owner;
+    let clock = Date.parse("2026-12-12T12:00:00Z");
+    let installed, onSwitch, onUnload;
+    let choose = async () => 0;
+    let beforeQuery;
+    const gateway = options.gateway ?? { relationshipAdd: "add", relationshipUpdate: "update", relationshipRemove: "remove" };
+    const host = {
+        gateway,
+        hook(signal, handler) { hooks.set(signal, handler); },
+        settings: { define(schema) {
+            installed = schema;
+            for (const [field, value] of Object.entries(schema)) states[field] = value.default;
+            return states;
+        } },
+        ui: {
+            ...(options.revocable !== false && { supportsRevocablePageOnClose: true }),
+            currentPlace() { return { currentUserId: account }; },
+            openRevocablePage(spec) {
+                const page = { ...spec, revoked: false };
+                pages.push(page);
+                return { revoke() {
+                    if (page.revoked) return;
+                    page.revoked = true;
+                    page.onClose();
+                } };
+            },
+            async showSheet(spec) { confirmations.push(spec); return choose(spec); },
+            toast(text) { issues.push(text); }
+        },
+        stores: { async sql(query, ...args) {
+            queries.push({ query, args });
+            await beforeQuery?.(query, args);
+            return db.prepare(query).all(Object.fromEntries(args.map((val, i) => [String(i + 1), val])));
+        } },
+        sleep(ms) {
+            const deferred = Promise.withResolvers();
+            sleeps.push({ ms, ...deferred });
+            return deferred.promise;
+        },
+        onAccountSwitch(handler) { onSwitch = handler; },
+        onUnload(handler) { onUnload = handler; }
+    };
+    const plugin = registerEventLogsRelationships(host, () => clock);
+    return {
+        plugin, confirmations, pages, hooks, sleeps, issues, queries, change, erase, setCacheOwner,
+        get schema() { return installed; },
+        current() { return pages.at(-1); },
+        show() { installed?.eventLogsRelationshipsOpen.onPress(); },
+        enable(enabled = true) {
+            states.eventLogsRelationshipsEnabled = enabled;
+            installed.eventLogsRelationshipsEnabled.onChange();
+        },
+        decide(next) { choose = next; },
+        delayQuery(next) { beforeQuery = next; },
+        fire(name, payload, ok = true) { hooks.get(name)?.after(payload, ok); },
+        switch(id, signal = true) { account = id; if (signal) onSwitch?.(account); },
+        advance(ms) { clock += ms; },
+        unload() { onUnload?.(); }
+    };
+}
+
+function act(page, label) {
+    const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+    assert.ok(button, "Missing action " + label);
+    button.onPress();
+}
+
+function statuses(page) {
+    return page.sections.flatMap(section => section.type === "text" && section.title
+        ? [{ status: section.title, text: section.text }] : []);
+}
+
+test("EventLogs offers the native relationship journal only with required SDK capabilities", t => {
+    const unavailable = fixture(t, { gateway: {} });
+    const unrevocable = fixture(t, { revocable: false });
+    assert.equal(unavailable.plugin, undefined);
+    assert.equal(unrevocable.plugin, undefined);
+    const f = fixture(t, { gateway: { relationshipAdd: "add" } });
+    assert.deepEqual(Object.keys(f.schema).filter(name => readSettings.test(name)), [
+        "eventLogsRelationshipsEnabled", "eventLogsRelationshipsOpen"
+    ]);
+    assert.equal(f.schema.eventLogsRelationshipsEnabled.default, false);
+    assert.equal(f.plugin.buttons[0].label, f.schema.eventLogsRelationshipsOpen.title);
+    f.fire("add", { id: firstContact, type: 1 });
+    f.show();
+    assert.equal(f.confirmations.length, 0);
+    assert.equal(f.queries.length, 0);
+});
+
+test("the relationship journal uses both native entry points and requires affirmative consent", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.decide(async () => 1);
+    f.plugin.buttons[0].onPress();
+    await tick();
+    assert.equal(f.confirmations[0].options[0], "Démarrer le journal");
+    assert.equal(f.pages.length, 0);
+    f.fire("add", { id: firstContact, type: 1 });
+    assert.equal(f.queries.length, 1, "no relationship reads without consent");
+    f.decide(async () => 0);
+    f.show();
+    await tick();
+    assert.equal(f.current().title, "Journal de mes relations Discord");
+    assert.deepEqual(statuses(f.current()), []);
+    assert.equal(f.queries.length, 3);
+});
+
+test("the journal records verified Classic relationship types, including friend removal and unblock", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.change(firstContact, 1, "Mina");
+    f.show();
+    await tick();
+    f.change(secondContact, 3, "Lucas");
+    f.fire("add", { id: secondContact, type: 3 });
+    await tick();
+    f.advance(1_000);
+    f.change(firstContact, 4, "Mina");
+    f.fire("update", { id: firstContact, type: 4 });
+    await tick();
+    f.advance(1_000);
+    f.change(firstContact, 1, "Mina");
+    f.fire("update", { id: firstContact, type: 1 });
+    await tick();
+    f.advance(1_000);
+    f.change(blocked, 2, "Sacha");
+    f.fire("add", { id: blocked, type: 2 });
+    await tick();
+    f.advance(1_000);
+    f.erase(blocked);
+    f.fire("remove", { id: blocked, type: 2 });
+    await tick();
+    f.advance(1_000);
+    f.erase(firstContact);
+    f.fire("remove", { id: firstContact });
+    await tick();
+    act(f.current(), "Actualiser");
+    await tick();
+    assert.deepEqual(statuses(f.current()).map(x => x.status), [
+        "Ami retiré", "Compte débloqué", "Compte bloqué", "Ami ajouté", "Demande d’ami envoyée", "Demande d’ami reçue"
+    ]);
+    assert.match(statuses(f.current())[0].text, /^Mina · 2026-12-12 12:00:05 UTC$/);
+    act(f.current(), "Blocages");
+    await tick();
+    assert.deepEqual(statuses(f.current()).map(x => x.status), ["Compte débloqué", "Compte bloqué"]);
+    assert.equal(f.confirmations.length, 1);
+    assert.ok(f.queries.filter(q => q.args.length > 1).every(q => q.args[0] === owner));
+});
+
+test("only changes witnessed in the active account’s cache can enter the journal", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.change(firstContact, 1, "Mina");
+    f.show();
+    await tick();
+    f.setCacheOwner(secondOwner);
+    f.change(secondContact, 3, "Lucas");
+    f.fire("add", { id: secondContact, type: 3 });
+    await tick();
+    const wrongOwner = f.sleeps.find(timer => timer.ms === delayCache);
+    assert.ok(wrongOwner);
+    wrongOwner.resolve();
+    await tick();
+    f.setCacheOwner(owner);
+    f.fire("add", { id: owner, type: 1 });
+    f.fire("add", { id: secondContact, type: 3, user: { id: firstContact } });
+    f.fire("add", { id: secondContact, type: 3 }, false);
+    f.change(secondContact, 3, "Lucas", secondContact);
+    f.fire("add", { id: secondContact, type: 3 });
+    await tick();
+    f.sleeps.filter(timer => timer.ms === delayCache).at(-1).resolve();
+    await tick();
+    f.fire("remove", { id: firstContact, type: 1 });
+    await tick();
+    f.sleeps.filter(timer => timer.ms === delayCache).at(-1).resolve();
+    await tick();
+    act(f.current(), "Actualiser");
+    await tick();
+    assert.deepEqual(statuses(f.current()), []);
+});
+
+test("a delayed cache write is retried once and unchanged relationship types are not logged again", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    f.fire("add", { id: secondContact, type: 4 });
+    await tick();
+    f.change(secondContact, 4, "contact@example.com");
+    f.sleeps.find(timer => timer.ms === delayCache).resolve();
+    await tick();
+    f.fire("update", { id: secondContact, type: 4 });
+    await tick();
+    act(f.current(), "Actualiser");
+    await tick();
+    assert.deepEqual(statuses(f.current()), [{
+        status: "Demande d’ami envoyée", text: secondContact + " · 2026-12-12 12:00:00 UTC"
+    }]);
+});
+
+test("closing an account clears private history, revokes the page and prevents late writes", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    const firstPage = f.current();
+    const gate = Promise.withResolvers();
+    f.delayQuery((_query, args) => args.length > 1 ? gate.promise : undefined);
+    f.change(secondContact, 4, "Lucas");
+    f.fire("add", { id: secondContact, type: 4 });
+    await tick();
+    f.switch(secondOwner);
+    assert.equal(firstPage.revoked, true);
+    f.setCacheOwner(secondOwner);
+    gate.resolve();
+    await tick();
+    act(firstPage, "Actualiser");
+    await tick();
+    assert.equal(f.pages.length, 1);
+    f.show();
+    await tick();
+    assert.deepEqual(statuses(f.current()), []);
+    f.unload();
+    assert.equal(f.current().revoked, true);
+});
+
+test("expiry and the settings switch stop and erase the journal", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    const firstPage = f.current();
+    f.advance(30 * 60_000);
+    f.sleeps.find(timer => timer.ms === 1_000).resolve();
+    await tick();
+    assert.equal(firstPage.revoked, true);
+    f.show();
+    await tick();
+    const secondPage = f.current();
+    assert.ok(secondPage !== firstPage);
+    f.enable(false);
+    assert.equal(secondPage.revoked, true);
+    f.enable();
+    f.show();
+    await tick();
+    act(f.current(), "Arrêter et effacer");
+    assert.equal(f.current().revoked, true);
+});

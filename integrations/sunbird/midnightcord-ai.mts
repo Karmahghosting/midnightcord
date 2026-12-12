@@ -121,9 +121,9 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         if (link?.account === selected.account && link.expires > now()) return link;
     }
 
-    function getTranslationCompanion(selected: Scope) {
+    function getSingleTurnCompanion(selected: Scope, providers: readonly AiDescriptor["provider"][]) {
         const current = connection(selected);
-        if (!current || current.provider.provider !== "ollama" || !valid(selected)) return;
+        if (!current || !providers.includes(current.provider.provider) || !valid(selected)) return;
         const isCurrent = () => valid(selected) && connection(selected) === current;
         let started = false;
         let nativeJobId: string | undefined;
@@ -422,6 +422,7 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
     return {
         title, description: "Consulte le fournisseur IA connecté depuis un panneau privé.",
         buttons: [{ label: "Ouvrir Midnightcord AI", onPress: openPanel }],
-        getTranslationCompanion
+        getTranslationCompanion: (scope: Scope) => getSingleTurnCompanion(scope, ["ollama"]),
+        getCorrectionCompanion: (scope: Scope) => getSingleTurnCompanion(scope, ["groq", "ollama"])
     };
 }

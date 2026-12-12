@@ -1,0 +1,310 @@
+/* Midnightcord port of the EventLogs relationship journal. */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import { logCacheDocument, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+import { safeProfileName } from "./save-profile-fields.mts";
+
+type RelationshipType = 1 | 2 | 3 | 4;
+type Relationship = { type: RelationshipType; name?: string; };
+type Event = { id?: unknown; type?: unknown; user?: { id?: unknown; }; };
+type Row = { owner: unknown; count: unknown; id: unknown; type: unknown; name: unknown; };
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Page = { revoke(): void; };
+type JournalEntry = Relationship & { id: string; at: number; removed: boolean; };
+type Filter = "all" | "friends" | "requests" | "blocks";
+type Journal = {
+    account: string;
+    expires: number;
+    baseline: Map<string, Relationship>;
+    pending: Map<string, object>;
+    entries: JournalEntry[];
+    filter: Filter;
+};
+
+interface Host {
+    settings: { define(schema: {
+        eventLogsRelationshipsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        eventLogsRelationshipsOpen: { type: "button"; title: string; onPress(): void; };
+    }): { readonly eventLogsRelationshipsEnabled: boolean; }; };
+    gateway?: { relationshipAdd?: unknown; relationshipUpdate?: unknown; relationshipRemove?: unknown; };
+    hook?(signal: unknown, hooks: { after(payload: Event, ok: boolean): void; }): void;
+    stores?: MessageLogStores;
+    sleep?(milliseconds: number): Promise<void>;
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; };
+        showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        toast?(text: string): void;
+    };
+    onAccountSwitch?(handler: (accountId: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const title = "Journal de mes relations Discord";
+const lifetime = 30 * 60_000;
+const maxRelationships = 1_500;
+const maxPending = 24;
+const maxEntries = 48;
+const pageSize = 6;
+
+const ownerSql = `owner AS (
+    SELECT ?1 AS account FROM meta WHERE k = 'me' AND JSON_EXTRACT(${logCacheDocument}, '$.id') = ?1
+)`;
+
+function relationshipQuery(exact: boolean) {
+    const keys = exact ? "k IN (?2, ?3)" : `LENGTH(k) BETWEEN 17 AND 20 LIMIT ${maxRelationships + 1}`;
+    return `WITH ${ownerSql}, documents AS (
+    SELECT LTRIM(k, '0') AS key_id, ${logCacheDocument} AS doc FROM relationships
+    WHERE EXISTS (SELECT 1 FROM owner) AND ${keys}
+), identities AS (
+    SELECT key_id, JSON_EXTRACT(doc, '$.id') AS id, doc, COUNT(*) OVER (PARTITION BY key_id) AS instances
+    FROM documents
+), valid AS (
+    SELECT id, JSON_EXTRACT(doc, '$.type') AS type,
+        SUBSTR(COALESCE(JSON_EXTRACT(doc, '$.user.global_name'), JSON_EXTRACT(doc, '$.user.username')), 1, 129) AS name
+    FROM identities
+    WHERE id = key_id AND id <> ?1 AND instances = 1
+        AND JSON_TYPE(doc, '$.type') = 'integer'
+        AND JSON_EXTRACT(doc, '$.type') IN (1, 2, 3, 4)
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND (COALESCE(JSON_TYPE(doc, '$.user'), 'null') = 'null' OR JSON_EXTRACT(doc, '$.user.id') = id)
+)
+SELECT account AS owner, (SELECT COUNT(*) FROM documents) AS count, NULL AS id, NULL AS type, NULL AS name FROM owner
+UNION ALL SELECT NULL, NULL, id, type, name FROM valid`;
+}
+
+const baselineSql = relationshipQuery(false);
+const exactSql = relationshipQuery(true);
+const localOwnerSql = `WITH ${ownerSql} SELECT account AS owner FROM owner`;
+
+const lifecycleLabels = {
+    1: { added: "Ami ajouté", removed: "Ami retiré", category: "friends" },
+    2: { added: "Compte bloqué", removed: "Compte débloqué", category: "blocks" },
+    3: { added: "Demande d’ami reçue", removed: "Demande reçue retirée", category: "requests" },
+    4: { added: "Demande d’ami envoyée", removed: "Demande envoyée retirée", category: "requests" }
+} as const;
+const filterLabels = { all: "Toutes", friends: "Amis", requests: "Demandes d’ami", blocks: "Blocages" };
+const filters = Object.keys(filterLabels) as Filter[];
+
+function isRelationshipType(value: unknown): value is RelationshipType {
+    return value === 1 || value === 2 || value === 3 || value === 4;
+}
+
+function decode(account: string, rows: Row[], exact?: string) {
+    const first = rows[0];
+    if (first?.owner !== account || first.id !== null || typeof first.count !== "number"
+        || !Number.isInteger(first.count) || first.count < 0 || first.count > (exact ? 1 : maxRelationships)
+        || rows.length > first.count + 1) return;
+    const relations = new Map<string, Relationship>();
+    for (const { id, type, name } of rows.slice(1)) {
+        if (!isSnowflake(id) || id === account || (exact && id !== exact) || relations.has(id) || !isRelationshipType(type)) return;
+        relations.set(id, { type, name: safeProfileName(name) ?? undefined });
+    }
+    return { relations, count: first.count };
+}
+
+export function registerEventLogsRelationships(host: Host, now = Date.now) {
+    const { ui, gateway, stores } = host;
+    if (!gateway || typeof host.hook !== "function" || typeof stores?.sql !== "function" || typeof host.sleep !== "function"
+        || typeof ui.currentPlace !== "function" || typeof ui.showSheet !== "function"
+        || ui.supportsRevocablePageOnClose !== true || typeof ui.openRevocablePage !== "function"
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const signals = new Map<unknown, boolean>();
+    for (const signal of [gateway.relationshipAdd, gateway.relationshipUpdate]) {
+        if (signal != null) signals.set(signal, false);
+    }
+    if (gateway.relationshipRemove != null && !signals.has(gateway.relationshipRemove)) signals.set(gateway.relationshipRemove, true);
+    if (!signals.size) return;
+
+    const getPlace = ui.currentPlace.bind(ui);
+    const showSheet = ui.showSheet.bind(ui);
+    const open = ui.openRevocablePage.bind(ui);
+    const sql = stores.sql.bind(stores);
+    const wait = host.sleep.bind(host);
+    let active = true;
+    let knownAccount: string | null | undefined;
+    let journal: Journal | undefined;
+    let page: Page | undefined;
+    let view: object | undefined;
+    let dialog: object | undefined;
+
+    let acceptsEvents = false;
+    try {
+        for (const [signal, removed] of signals) {
+            host.hook(signal, { after(payload, ok) { if (acceptsEvents && ok) void observe(payload, removed); } });
+        }
+    } catch { return; }
+    const settings = host.settings.define({
+        eventLogsRelationshipsEnabled: { type: "switch", title: "Autoriser un journal local de mes relations Discord", default: false, onChange: stop },
+        eventLogsRelationshipsOpen: { type: "button", title, onPress: browse }
+    });
+    acceptsEvents = true;
+
+    function foreground() {
+        if (!active || settings.eventLogsRelationshipsEnabled !== true) return;
+        try {
+            const id = getPlace().currentUserId;
+            if (isSnowflake(id) && (knownAccount === undefined || knownAccount === id)) return id;
+        } catch { }
+    }
+
+    function close() {
+        const previous = page;
+        page = undefined;
+        view = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    function stop() {
+        const previous = journal;
+        journal = undefined;
+        if (previous) {
+            previous.baseline.clear();
+            previous.pending.clear();
+            previous.entries.length = 0;
+        }
+        dialog = undefined;
+        close();
+    }
+
+    function current(expected: Journal) {
+        if (journal !== expected) return false;
+        if (foreground() === expected.account && now() < expected.expires) return true;
+        stop();
+        return false;
+    }
+
+    async function ownsCache(account: string) {
+        try {
+            const rows = await sql<{ owner: unknown; }>(localOwnerSql, account);
+            return rows.length === 1 && rows[0].owner === account;
+        } catch { return false; }
+    }
+
+    function browse() {
+        const account = foreground();
+        if (!account) return ui.toast?.("Active le journal et ouvre les réglages depuis ton compte Discord.");
+        void start(account);
+    }
+
+    async function start(account: string) {
+        if (journal) current(journal);
+        if (dialog) return;
+        const ticket = dialog = {};
+        const stillSelected = () => dialog === ticket && foreground() === account;
+        try {
+            if (!await ownsCache(account) || !stillSelected()) return;
+            if (journal && current(journal)) return display(journal);
+            if (!stillSelected()) return;
+            const choice = await showSheet({
+                title, text: "Suivre pendant 30 minutes les changements de tes amis, demandes et blocages ? Le journal reste en mémoire.",
+                options: ["Démarrer le journal", "Annuler"]
+            });
+            if (choice !== 0 || !stillSelected()) return;
+            const baseline = decode(account, await sql<Row>(baselineSql, account));
+            if (!stillSelected()) return;
+            if (!baseline) return ui.toast?.("Sunbird ne peut pas vérifier les relations de ce compte.");
+            const expected = journal = {
+                account, expires: now() + lifetime, baseline: baseline.relations, pending: new Map(), entries: [], filter: "all"
+            };
+            display(expected);
+            void watch(expected);
+        } catch { if (stillSelected()) ui.toast?.("Impossible d’ouvrir le journal des relations."); }
+        finally { if (dialog === ticket) dialog = undefined; }
+    }
+
+    async function watch(expected: Journal) {
+        try {
+            while (current(expected)) await wait(Math.min(1_000, Math.max(1, expected.expires - now())));
+        } catch { if (journal === expected) stop(); }
+    }
+
+    function display(expected: Journal, requestedPage = 0) {
+        if (!current(expected)) return;
+        close();
+        const generation = view = {};
+        const visible = () => view === generation && current(expected);
+        const entries = expected.entries
+            .filter(entry => expected.filter === "all" || lifecycleLabels[entry.type].category === expected.filter)
+            .sort((left, right) => right.at - left.at);
+        const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
+        const position = Math.min(requestedPage, last);
+        const offset = position * pageSize;
+        const sections: Section[] = entries.slice(offset, offset + pageSize).map(entry => ({
+            type: "text", title: lifecycleLabels[entry.type][entry.removed ? "removed" : "added"],
+            text: (entry.name ?? entry.id) + " · " + new Date(entry.at).toISOString().replace("T", " ").slice(0, 19) + " UTC"
+        }));
+        if (!sections.length) sections.push({ type: "text",
+            text: expected.filter === "all" ? "Aucun changement confirmé depuis l’ouverture du journal." : "Aucun événement pour ce filtre." });
+        const goto = async (target: number, filter = expected.filter) => {
+            if (!visible() || !await ownsCache(expected.account) || !visible()) return;
+            expected.filter = filter;
+            display(expected, target);
+        };
+        const actions: Button[] = [{ label: "Actualiser", onPress() { void goto(0); } }];
+        if (position > 0) actions.push({ label: "Plus récents", onPress() { void goto(position - 1); } });
+        if (position < last) actions.push({ label: "Plus anciens", onPress() { void goto(position + 1); } });
+        actions.push({ label: "Arrêter et effacer", onPress() { if (visible()) stop(); } });
+        sections.push({ type: "buttons", buttons: filters.filter(filter => filter !== expected.filter)
+            .map(filter => ({ label: filterLabels[filter], onPress() { void goto(0, filter); } })) });
+        sections.push({ type: "buttons", buttons: actions });
+        try {
+            const opened = open({ title, sections, onClose() {
+                if (view === generation) {
+                    page = undefined;
+                    view = undefined;
+                }
+            } });
+            if (visible()) page = opened;
+            else opened.revoke();
+        } catch { }
+    }
+
+    async function observe(payload: Event, removed: boolean) {
+        const expected = journal;
+        const id = payload?.id;
+        const type = payload?.type;
+        if (!expected || !current(expected) || !isSnowflake(id) || id === expected.account
+            || (payload?.user != null && payload.user.id !== id) || (type != null && !isRelationshipType(type))) return;
+        const previous = expected.baseline.get(id);
+        if (removed ? (!previous || (type != null && previous.type !== type)) : !isRelationshipType(type)) return;
+        if (expected.pending.size >= maxPending && !expected.pending.has(id)) return;
+        const ticket = {};
+        expected.pending.set(id, ticket);
+        const stillCurrent = () => current(expected) && expected.pending.get(id) === ticket;
+        const read = async () => decode(expected.account, await sql<Row>(exactSql, expected.account, id.padStart(20, "0"), id), id);
+        const confirms = (witness: Awaited<ReturnType<typeof read>>) => !!witness
+            && (removed ? witness.count === 0 : witness.relations.get(id)?.type === type);
+        const at = now();
+        try {
+            let witness = await read();
+            if (!stillCurrent()) return;
+            if (!confirms(witness)) {
+                await wait(messageLogCacheRetryMs);
+                if (!stillCurrent()) return;
+                witness = await read();
+            }
+            if (!stillCurrent() || !confirms(witness)) return;
+            const verified = removed ? previous : witness?.relations.get(id);
+            if (!verified) return;
+            if (removed) expected.baseline.delete(id);
+            else {
+                if (!previous && expected.baseline.size >= maxRelationships) return;
+                expected.baseline.set(id, verified);
+                if (previous?.type === verified.type) return;
+            }
+            expected.entries.unshift({ ...verified, id, at, removed });
+            if (expected.entries.length > maxEntries) expected.entries.pop();
+        } catch { }
+        finally { if (expected.pending.get(id) === ticket) expected.pending.delete(id); }
+    }
+
+    host.onAccountSwitch(account => { knownAccount = account; stop(); });
+    const dispose = () => { active = false; stop(); };
+    host.onUnload(dispose);
+    return { title, dispose, buttons: [{ label: title, onPress: browse }] };
+}

@@ -16,7 +16,7 @@ async function startFixture(entry, {
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
-    supportsFileDownloads = true, initialSettings = {}
+    supportsFileDownloads = true, profileSections = false, logEvents = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -46,6 +46,7 @@ async function startFixture(entry, {
     const shortcuts = [];
     const events = new Map();
     const profileTabs = [];
+    const profileBlocks = [];
     const clipboard = [];
     const copies = [];
     const queryCalls = [];
@@ -90,12 +91,16 @@ async function startFixture(entry, {
             messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
             ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
-            ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" })
+            ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
+            ...(logEvents && {
+                guildMemberAdd: "guildMemberAdd", guildMemberRemove: "guildMemberRemove",
+                relationshipAdd: "relationshipAdd", relationshipRemove: "relationshipRemove", relationshipUpdate: "relationshipUpdate"
+            })
         },
         on(signal, listener) {
             if (signal === "voiceStateUpdate") events.set(signal, listener);
         },
-        ...((guildUpdates || relationshipUpdates) && { hook(signal, handlers) { events.set(signal, handlers.after); } }),
+        ...((guildUpdates || relationshipUpdates || logEvents) && { hook(signal, handlers) { events.set(signal, handlers.after); } }),
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
@@ -129,6 +134,12 @@ async function startFixture(entry, {
                 }
             }),
             addMenuAction(options) { menuActions.push(options); return () => {}; },
+            ...(profileSections && {
+                addProfileSection(options) {
+                    profileBlocks.push(options);
+                    return () => { profileBlocks.splice(profileBlocks.indexOf(options), 1); };
+                }
+            }),
             ...(nativeShortcuts && {
                 addShortcut(options) {
                     shortcuts.push(options);
@@ -162,8 +173,34 @@ async function startFixture(entry, {
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
-        menuActions, shortcuts, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
+        menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events };
 }
+
+test("the built desktop bundle exposes the native event journals and restores LastSeen without collecting anything", async () => {
+    const stock = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(stock.descriptor.eventLogsMembersEnabled, undefined);
+    assert.equal(stock.descriptor.eventLogsRelationshipsEnabled, undefined);
+    assert.equal(stock.descriptor.lastSeenEnabled, undefined);
+    const storage = new Map();
+    const f = await startFixture("desktop-suite-entry.mjs", { storage, cacheUi: true, profileSections: true, logEvents: true });
+    assert.equal(f.descriptor.eventLogsMembersEnabled.default, false);
+    assert.equal(f.descriptor.eventLogsRelationshipsEnabled.default, false);
+    assert.ok(f.descriptor.eventLogsMembersOpen.title.includes("arrivées"));
+    assert.ok(f.descriptor.eventLogsRelationshipsOpen.title.includes("relations"));
+    assert.equal(f.descriptor.lastSeenEnabled.default, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
+            plugins: { LastSeen: { enabled: true, language: "fr" } }
+        })) } }, reply() {}
+    });
+    assert.equal(f.values.lastSeenEnabled, true);
+    assert.equal(f.values.lastSeenLanguage, "fr");
+    assert.equal(f.profileBlocks.find(section => section.title === "Dernière activité visible")
+        ?.render({ currentUserId: account, userId: "523456789012345678" }), null);
+    assert.deepEqual(f.queryCalls, []);
+    assert.equal(storage.size, 0);
+});
 
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
     const opens = [];

@@ -6,6 +6,7 @@
 import moment from "moment-timezone";
 
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
+import { registerAutoCorrect } from "./auto-correct.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterBlockedUsers } from "./better-blocked-users.mts";
 import { registerBetterInvites } from "./better-invites.mts";
@@ -19,6 +20,8 @@ import { registerChannelTabs } from "./channel-tabs.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
+import { registerEventLogsMembers } from "./event-logs-members.mts";
+import { registerEventLogsRelationships } from "./event-logs-relationships.mts";
 import { registerEventLogsTimeouts } from "./event-logs-timeouts.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerExpressionPreview } from "./expression-preview.mts";
@@ -37,6 +40,7 @@ import { registerImageZoom } from "./image-zoom.mts";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerLastActive } from "./last-active.mts";
+import { registerLastSeen } from "./last-seen.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
@@ -93,6 +97,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const pingNotifications = registerPingNotifications(host, preferences.PingNotifications, preferences.ReplyPingControl);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
+        [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerBetterBlockedUsers(host, preferences.BetterBlockedUsers), "betterBlockedUsersEnabled"],
         [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
@@ -105,7 +110,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
+        [registerEventLogsMembers(host), "eventLogsMembersEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
+        [registerEventLogsRelationships(host), "eventLogsRelationshipsEnabled"],
         [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host), "expressionPreviewEnabled"],
@@ -123,6 +130,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
+        [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [registerMessageLogger(host, {
