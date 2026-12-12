@@ -101,6 +101,10 @@ function isUploadOnly(mode: DirectMode) {
     return mode === "push" || mode === "pushCss";
 }
 
+function sameRememberedAssociation(expected: SunbirdCloudProfile, profile: SunbirdCloudProfile | undefined): profile is SunbirdCloudProfile {
+    return profile?.mode === expected.mode && profile.protectedKey === expected.protectedKey;
+}
+
 export function registerSunbirdCloudDirect<Baseline>(
     host: Host,
     canPair: (userId: string | null) => boolean,
@@ -136,6 +140,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         cssCheckpoint?: SunbirdUploadItem;
     }
     interface Pairing { accountId: string; crypto?: CloudSession; isForeground?(): boolean; }
+    interface ResumeSelection { profile: SunbirdCloudProfile; isForeground(): boolean; }
     let pairing: Pairing | undefined;
     let session: Session | undefined;
     let knownAccount: string | undefined;
@@ -179,8 +184,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     function ownsRememberedProfile(current: Session) {
         const profile = current.rememberedProfile;
         if (!remembered || !profile || !isCurrent(current) || !canPair(current.accountId)) return false;
-        const latest = remembered.read(current.accountId);
-        return latest?.mode === profile.mode && latest.protectedKey === profile.protectedKey;
+        return sameRememberedAssociation(profile, remembered.read(current.accountId));
     }
 
     async function checkRememberedOwner(current: Session) {
@@ -317,15 +321,20 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
-    async function resume(accountId: string) {
-        if (!remembered || !isCloudAccountId(accountId) || !canPair(accountId)) return;
+    async function resume(accountId: string, selection?: ResumeSelection) {
+        if (!remembered || !isCloudAccountId(accountId) || !canPair(accountId) || selection?.isForeground() === false) return;
         knownAccount = accountId;
         if (isActive() || !canBegin()) return;
+        if (selection) startup = undefined;
 
-        const current: Pairing = { accountId };
+        const current: Pairing = { accountId, isForeground: selection?.isForeground };
         pairing = current;
         try {
             const profile = remembered.read(accountId);
+            if (selection && !sameRememberedAssociation(selection.profile, profile)) {
+                if (canContinue(current)) status("L’association Cloud a changé. Rouvre les réglages Cloud.");
+                return;
+            }
             if (!profile) return;
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
             // A host can lose QuickCSS support after a client upgrade. Resume the
@@ -334,12 +343,13 @@ export function registerSunbirdCloudDirect<Baseline>(
             const settings = capture(isUploadOnly(mode), accountId);
             const options = await prepareMode(mode, css);
             if (!canContinue(current)) return;
-            if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
-            const cloudKey = await remembered.unlock(accountId, profile, () => canContinue(current));
+            const canUnlock = () => canContinue(current) && sameRememberedAssociation(profile, remembered.read(accountId));
+            if (await remembered.currentAccount() !== accountId || !canUnlock()) return;
+            const cloudKey = await remembered.unlock(accountId, profile, canUnlock);
             if (!canContinue(current)) return;
             if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
             const latest = remembered.read(accountId);
-            if (latest?.mode !== profile.mode || latest.protectedKey !== profile.protectedKey) return;
+            if (!sameRememberedAssociation(profile, latest)) return;
             current.crypto = createSunbirdCloudCrypto(cloudKey);
             const started = startSession(current, settings, options, true, latest, false);
             if (started && isCurrent(started) && mode !== profile.mode) {
@@ -1003,26 +1013,33 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
         setup = ticket;
-        const canChoose = () => setup === ticket && !isActive() && canBegin()
-            && (foregroundAccount === undefined
-                || (canPair(foregroundAccount) && resolveSunbirdCommandAccount(host.ui, { currentUserId: foregroundAccount }) === foregroundAccount));
+        const accountId = foregroundAccount ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
+        const isForeground = () => setup === ticket && accountId !== null && canPair(accountId)
+            && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
+        const canChoose = () => setup === ticket && !isActive() && canBegin() && (accountId === null || isForeground());
         try {
             if (!canChoose()) return;
-            const canCreate = Boolean(remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
-            const options = canCreate ? ["Créer une clé", "Associer une clé existante", "Fermer"] : ["Associer une clé existante", "Fermer"];
+            const profile = accountId ? remembered?.read(accountId) : undefined;
+            const canCreate = Boolean(!profile && remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
+            const primary = profile ? "Reprendre la synchronisation" : canCreate ? "Créer une clé" : undefined;
+            const options = [...(primary ? [primary] : []), profile ? "Associer une autre clé" : "Associer une clé existante", "Fermer"];
             const selection = await host.ui.showSheet({
                 title: "Configurer le Cloud",
-                text: "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.",
+                text: profile
+                    ? "Une clé Cloud est enregistrée pour ce compte Discord. Tu peux reprendre la synchronisation sur cet appareil."
+                    : "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.",
                 options
             });
             if (!canChoose()) return;
-            if (canCreate && selection === 0) {
-                await generateAndConfigure(ticket, foregroundAccount);
-            } else if (selection === (canCreate ? 1 : 0)) {
-                const accountId = foregroundAccount ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
+            if (profile && accountId && selection === 0) {
+                await resume(accountId, { profile, isForeground });
+            } else if (canCreate && selection === 0) {
+                await generateAndConfigure(ticket, accountId ?? undefined);
+            } else if (selection === (primary ? 1 : 0)) {
+                const selectedAccount = accountId ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
                 const choose = host.ui.chooseLocalFile;
-                if (accountId && typeof choose === "function") {
-                    await chooseExistingKey(ticket, accountId, choose.bind(host.ui));
+                if (selectedAccount && typeof choose === "function") {
+                    await chooseExistingKey(ticket, selectedAccount, choose.bind(host.ui));
                     return;
                 }
                 const copyCommand = await host.ui.showSheet({

@@ -33,7 +33,7 @@ function exportFile(...folders) {
     };
 }
 
-function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile } = {}) {
+function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile, nativeManager } = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
     const dialogs = [];
@@ -44,6 +44,7 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
     const accountReads = [];
     const toasts = [];
     const menuActions = [];
+    const pages = [];
     let activeAccount = firstAccount;
     let nativeAccount = firstAccount;
     let activeChannel = commandChannel;
@@ -65,11 +66,19 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
         },
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
-            ...(nativeCommands && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
+            ...((nativeCommands || nativeManager) && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
             chooseLocalFile,
             choose: sheet => enqueue("choice", sheet),
             showSheet: sheet => enqueue("confirmation", sheet),
             toast: message => toasts.push(message),
+            ...(nativeManager && {
+                ...(nativeManager === "input" && { supportsRevocablePageInput: true }),
+                openRevocablePage(spec) {
+                    const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
+                    pages.push(page);
+                    return page;
+                }
+            }),
             ...(nativeMenu && {
                 addGifAction(action) {
                     menuActions.push(action);
@@ -109,7 +118,7 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
     }
 
     return {
-        commands, controller, writes, replies, favoriteReads, accountReads, dialogs, takeDialog, select, unload, toasts, menuActions,
+        commands, controller, writes, replies, favoriteReads, accountReads, dialogs, takeDialog, select, unload, toasts, menuActions, pages,
         registry,
         folders(account) {
             const value = registry(account);
@@ -135,6 +144,116 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
         }
     };
 }
+
+function managerInput(page, label) {
+    const input = page.sections.find(section => section.type === "input" && section.label === label);
+    assert.ok(input, `missing input ${label}`);
+    return input;
+}
+
+function managerButton(page, label) {
+    const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+    assert.ok(button, `missing button ${label}`);
+    return button;
+}
+
+test("native settings create, select, rename, move and delete folders without dispatching commands", async () => {
+    const favorite = gif(1);
+    const tool = fixture({ [firstAccount]: [{ name: "Destination", selected: [] }] }, { nativeManager: "input" });
+    tool.setFavorites(firstAccount, [favorite]);
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    const original = tool.pages.at(-1);
+    const creation = managerInput(original, "Créer un dossier GIF");
+    creation.onSubmit(" ".repeat(3));
+    assert.equal(tool.writes.length, 0);
+    creation.onSubmit(" E\u0301quipe ");
+    await setImmediate();
+    assert.equal(original.revoked, true);
+    assert.equal(tool.folders(firstAccount)[1].name, "Équipe");
+    const originalId = tool.registry(firstAccount).folders[1].id;
+    creation.onSubmit("Ancien formulaire");
+    await setImmediate();
+    assert.equal(tool.writes.length, 1);
+
+    managerButton(tool.pages.at(-1), "Équipe · 0 GIF").onPress();
+    const details = tool.pages.at(-1);
+    const rename = managerInput(details, "Renommer le dossier");
+    assert.equal(rename.initial, "Équipe");
+    rename.onSubmit("Soirée");
+    await setImmediate();
+    assert.equal(tool.pages.at(-1).title, "Soirée");
+    assert.equal(tool.registry(firstAccount).folders[1].id, originalId);
+
+    managerButton(tool.pages.at(-1), "Modifier la sélection").onPress();
+    await tool.choose(/^Soirée .* Page 1$/, "tenor.com/view/gif-1");
+    await tool.choose(/1 GIF sélectionnés/, "Enregistrer");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount)[1].selected, [fingerprint(favorite)]);
+    managerButton(tool.pages.at(-1), "Tous les dossiers").onPress();
+    managerButton(tool.pages.at(-1), "Déplacer des GIF").onPress();
+    await tool.choose(/^Dossier de départ$/, "Soirée · 1 GIF");
+    await tool.choose(/^Dossier de destination$/, "Destination · 0 GIF");
+    await tool.choose(/^Soirée .* Page 1$/, "tenor.com/view/gif-1");
+    await tool.choose(/1 GIF sélectionnés/, "Vérifier le déplacement");
+    const move = await tool.takeDialog("confirmation", /^Déplacer les GIF sélectionnés$/);
+    assert.deepEqual(tool.folders(firstAccount)[1].selected, [fingerprint(favorite)]);
+    tool.select(move, "Déplacer les GIF");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount).map(folder => folder.selected), [[fingerprint(favorite)], []]);
+
+    managerButton(tool.pages.at(-1), "Soirée · 0 GIF").onPress();
+    managerButton(tool.pages.at(-1), "Supprimer le dossier").onPress();
+    const deletion = await tool.takeDialog("confirmation", /^Soirée$/);
+    tool.select(deletion, "Supprimer le dossier");
+    await setImmediate();
+    assert.deepEqual(tool.folders(firstAccount), [{ name: "Destination", selected: [fingerprint(favorite)] }]);
+    assert.equal(tool.pages.at(-1).title, "Mes dossiers GIF");
+    assert.deepEqual(tool.replies, []);
+    assert.equal(tool.pages.slice(0, -1).every(page => page.revoked), true);
+});
+
+test("folder manager loses its callbacks on parent revocation and account switch", async () => {
+    const folders = [{ name: "Dossier privé", selected: [] }];
+    const tool = fixture({ [firstAccount]: folders }, { nativeManager: "input" });
+    const open = () => tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    await open();
+    const original = tool.pages.at(-1);
+    managerButton(original, "Dossier privé · 0 GIF").onPress();
+    const old = tool.pages.at(-1);
+    managerButton(old, "Supprimer le dossier").onPress();
+    const deletion = await tool.takeDialog("confirmation", /^Dossier privé$/);
+    tool.controller.revokeManagement();
+    assert.equal(old.revoked, true);
+    tool.select(deletion, "Supprimer le dossier");
+    managerInput(old, "Renommer le dossier").onSubmit("Ancien formulaire");
+    await setImmediate();
+    assert.deepEqual(tool.writes, []);
+    assert.deepEqual(tool.folders(firstAccount), folders);
+
+    await open();
+    const first = tool.pages.at(-1);
+    tool.switchTo(secondAccount);
+    assert.equal(first.revoked, true);
+    managerInput(first, "Créer un dossier GIF").onSubmit("Autre compte");
+    await open();
+    assert.equal(tool.pages.at(-1), first);
+    assert.deepEqual(tool.writes, []);
+    assert.equal(tool.registry(secondAccount), undefined);
+});
+
+test("native folder pages without inline input still offer selection and deletion", async () => {
+    const tool = fixture({ [firstAccount]: [{ name: "Dossier", selected: [] }] }, { nativeManager: "buttons" });
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    const list = tool.pages.at(-1);
+    assert.equal(list.sections.some(section => section.type === "input"), false);
+    managerButton(list, "Dossier · 0 GIF").onPress();
+    const details = tool.pages.at(-1);
+    assert.equal(details.sections.some(section => section.type === "input"), false);
+    assert.ok(managerButton(details, "Modifier la sélection"));
+    assert.ok(managerButton(details, "Supprimer le dossier"));
+    tool.unload();
+    assert.equal(details.revoked, true);
+});
 
 const recoveryTeamId = "H".repeat(22);
 

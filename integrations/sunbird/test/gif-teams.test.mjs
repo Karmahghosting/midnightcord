@@ -45,7 +45,7 @@ function response(data, status = 200) {
 }
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
-    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, nativePageInput = false
 } = {}) {
     const calls = [];
     const pages = [];
@@ -80,6 +80,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             showSheet,
             choose,
             chooseLocalFile,
+            ...(nativePageInput && { supportsRevocablePageInput: true }),
             openPage: spec => openNativePage(spec, false),
             ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
@@ -1712,4 +1713,87 @@ test("closes private pages on a revoked session and allows pairing again", async
     await f.open();
     assert.equal(f.calls.length, 3);
     assert.match(f.pages.at(-1).spec.sections[0].text, /commande locale/);
+});
+
+function membershipPages(showSheet, redeem = membershipToken) {
+    return fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: redeem, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base && init.method === "POST") return response({ ...summary, ownerId: memberId, members: [member] }, 201);
+        if (url === base + "/join") return response({ ...summary, ownerId: memberId, members: [member] });
+    }, showSheet, undefined, undefined, undefined, undefined, { nativeCommands: true, revocablePages: true, nativePageInput: true });
+}
+
+function pageInput(f, label) {
+    const input = f.pages.at(-1)?.spec.sections.find(section => section.type === "input");
+    assert.equal(input?.label, label);
+    return input;
+}
+
+test("Teams settings can associate, create and join using scoped native inputs", async () => {
+    const confirmations = [];
+    const f = membershipPages(sheet => { confirmations.push(sheet); return 0; });
+    await f.open();
+    await f.press("Associer avec un code");
+    const pairing = pageInput(f, "Code d’association Teams GIF");
+    assert.equal(pairing.initial, undefined);
+    pairing.onSubmit("invalid");
+    assert.deepEqual(f.calls, []);
+    pairing.onSubmit(membershipCode);
+    await f.flush();
+    assert.equal(f.calls[0].url, base + "/native-session/redeem");
+
+    await f.press("Créer une team");
+    const oldInput = pageInput(f, "Votre pseudo dans la team");
+    oldInput.onSubmit("  Léon  ");
+    const nameInput = pageInput(f, "Nom de la team");
+    oldInput.onSubmit("Autre pseudo");
+    assert.equal(pageInput(f, "Nom de la team"), nameInput);
+    nameInput.onSubmit("  Mes amis  ");
+    await f.flush();
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.url === base && call.init.method === "POST").init.body), {
+        name: "Mes amis", displayName: "Léon"
+    });
+    assert.ok(f.toasts.includes("Team créée."));
+
+    await f.press("Rejoindre une team");
+    pageInput(f, "Votre pseudo dans la team").onSubmit("Moi");
+    const invitation = pageInput(f, "Code d’invitation");
+    assert.equal(invitation.initial, undefined);
+    invitation.onSubmit("invalide");
+    assert.equal(confirmations.length, 1);
+    invitation.onSubmit(inviteCode);
+    await f.flush();
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.url === base + "/join").init.body), { code: inviteCode, displayName: "Moi" });
+    assert.ok(f.toasts.includes("Team rejointe."));
+    assert.ok(!JSON.stringify({ pages: f.pages, confirmations, toasts: f.toasts }).includes(inviteCode));
+});
+
+test("cancelled or stale membership confirmations do not write", async () => {
+    let finish;
+    const f = membershipPages(() => new Promise(resolve => { finish = resolve; }));
+    await f.execute(membershipCode);
+    await f.open();
+    await f.press("Créer une team");
+    pageInput(f, "Votre pseudo dans la team").onSubmit("Moi");
+    const input = pageInput(f, "Nom de la team");
+    input.onSubmit("Nouvelle team");
+    const cancel = finish;
+    input.onSubmit("Double clic");
+    assert.equal(finish, cancel);
+    cancel(1);
+    await f.flush();
+    input.onSubmit("Nouvelle team");
+    await f.press("Retour aux teams");
+    finish(0);
+    await f.flush();
+    assert.equal(f.calls.filter(call => call.url === base && call.init.method === "POST").length, 0);
+    assert.ok(f.pages.some(page => page.revoked));
+});
+
+test("a read-only Teams session has no create or join settings controls", async () => {
+    const f = membershipPages(() => 0, token);
+    await f.execute();
+    await f.open();
+    const current = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []);
+    assert.deepEqual(current.map(button => button.label), [name, "Dissocier cette session"]);
 });

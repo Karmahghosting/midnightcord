@@ -57,6 +57,18 @@ const errorMessages = {
     invalid_response: "Le service Teams GIF a renvoyé une réponse invalide."
 };
 
+export function readSunbirdGifTeamsText(value: unknown, maxLength: number) {
+    const cleaned = typeof value === "string" ? value.trim().normalize("NFC") : "";
+    if (!cleaned || cleaned.length > maxLength || /[\u0000-\u001f\u007f]/.test(cleaned)) throw new SunbirdGifTeamsError("invalid_request");
+    return cleaned;
+}
+
+export function readSunbirdGifTeamInvitation(code: unknown) {
+    const match = typeof code === "string" && /^mgt1\.([A-Za-z0-9_-]{22})\.[A-Za-z0-9_-]{43}$/.exec(code);
+    if (!match || match[0] !== code) throw new SunbirdGifTeamsError("invalid_request");
+    return { code: match[0], teamId: match[1] };
+}
+
 export class SunbirdGifTeamsError extends Error {
     constructor(public readonly code: keyof typeof errorMessages) {
         super(errorMessages[code]);
@@ -294,12 +306,6 @@ export function createSunbirdGifTeamsClient(hostFetch: HostFetch, getCredential:
         }
     }
 
-    function inputText(value: unknown, maxLength: number) {
-        const cleaned = typeof value === "string" ? value.trim().normalize("NFC") : "";
-        if (!cleaned || cleaned.length > maxLength || /[\u0000-\u001f\u007f]/.test(cleaned)) throw new SunbirdGifTeamsError("invalid_request");
-        return cleaned;
-    }
-
     function readSharing(teamId: string) {
         if (!isId(teamId, 22)) throw new SunbirdGifTeamsError("invalid_request");
         return request("/" + teamId + "/sharing", { scope: "sharing", method: "GET", status: 200 });
@@ -320,16 +326,15 @@ export function createSunbirdGifTeamsClient(hostFetch: HostFetch, getCredential:
             return parsePage(await request("/" + teamId + "/gifs?offset=" + offset + "&limit=" + limit + filter), offset, limit, memberId);
         },
         async createTeam(name: unknown, displayName: unknown) {
-            const body = { name: inputText(name, 64), displayName: inputText(displayName, 80) };
+            const body = { name: readSunbirdGifTeamsText(name, 64), displayName: readSunbirdGifTeamsText(displayName, 80) };
             const team = parseTeamDetail(await request("", { body, status: 201 }));
             requireResponse(team.role === "owner");
             return team;
         },
         async joinTeam(code: unknown, displayName: unknown) {
-            const match = typeof code === "string" && /^mgt1\.([A-Za-z0-9_-]{22})\.[A-Za-z0-9_-]{43}$/.exec(code);
-            if (!match || match[0] !== code) throw new SunbirdGifTeamsError("invalid_request");
-            const body = { code, displayName: inputText(displayName, 80) };
-            return parseTeamDetail(await request("/join", { body, status: 200 }), match[1]);
+            const invitation = readSunbirdGifTeamInvitation(code);
+            const body = { code: invitation.code, displayName: readSunbirdGifTeamsText(displayName, 80) };
+            return parseTeamDetail(await request("/join", { body, status: 200 }), invitation.teamId);
         },
         async createInvite(teamId: string) {
             if (!isId(teamId, 22)) throw new SunbirdGifTeamsError("invalid_request");
@@ -352,7 +357,7 @@ export function createSunbirdGifTeamsClient(hostFetch: HostFetch, getCredential:
             if (sharingMode !== "manual" && sharingMode !== "auto") throw new SunbirdGifTeamsError("invalid_request");
             const mode = selection === null ? "off" : sharingMode;
             const gifs = selection === null || (mode === "auto" && selection.length === 0) ? [] : sharingGifs(selection);
-            const body = { mode, gifs, revision, displayName: inputText(displayName, 80) };
+            const body = { mode, gifs, revision, displayName: readSunbirdGifTeamsText(displayName, 80) };
             const result = sharingSummary(await request("/" + teamId + "/sharing", { scope: "sharing", method: "PUT", body, status: 200 }));
             requireResponse(result.revision === revision + 1 && result.mode === mode && result.count <= gifs.length);
             return result;

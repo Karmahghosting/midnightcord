@@ -7,7 +7,7 @@ import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugin
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import { readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
-import { createSunbirdGifTeamsClient, readSunbirdGifSelection, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
+import { createSunbirdGifTeamsClient, readSunbirdGifSelection, readSunbirdGifTeamInvitation, readSunbirdGifTeamsText, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import {
     createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sameSunbirdGifPublication, sunbirdGifTeamsScopes,
     type SunbirdGifPublicationReceipt, type SunbirdGifTeamsCloudAccess, type SunbirdGifTeamsCloudSession,
@@ -31,7 +31,8 @@ interface Button {
     onPress(): void;
 }
 
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
+type InputSection = { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; } | InputSection;
 interface Page { title: string; sections: Section[]; }
 interface PageHandle { close(): void; revoke?(): void; }
 interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
@@ -63,6 +64,7 @@ interface Host {
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         openPage(page: Page): PageHandle;
         openRevocablePage?(page: Page): PageHandle & { revoke(): void; };
+        supportsRevocablePageInput?: true;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
         copy(text: string): void;
@@ -81,6 +83,17 @@ interface PublicationAuthority {
     cloud: SunbirdGifTeamsCloudSession;
     scope: SunbirdGifPublicationReceipt["scope"];
 }
+interface MembershipRequest {
+    action: "create" | "join";
+    value: unknown;
+    pseudo: unknown;
+    account(): string | undefined;
+    report(message: string): void;
+    current?(): boolean;
+    confirm?(): Promise<boolean>;
+    refresh?(): void;
+}
+
 interface ShareSelection {
     gifs: readonly (string | GifInput)[];
     name?: string;
@@ -181,6 +194,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function closePage() {
+        folderTools?.revokeManagement();
         const page = currentPage;
         currentPage = null;
         displayedView = 0;
@@ -577,6 +591,26 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         });
     }
 
+    async function pairWithCode(code: string, accountId: string | undefined, current: () => boolean, report: (message: string) => void,
+        onPaired: () => void, failureMessage: string) {
+        if (pairing) return report("Une association Teams GIF est déjà en cours.");
+        if (!active || !current()) return;
+        const attempt = {};
+        pairing = attempt;
+        const valid = () => active && pairing === attempt && current();
+        try {
+            const next = await redeem(host, code);
+            if (!valid()) return;
+            if (!next) return report("Le code n’a pas pu être utilisé. Générez-en un nouveau depuis Teams GIF.");
+            bindSession(next, accountId);
+            onPaired();
+        } catch {
+            if (valid()) report(failureMessage);
+        } finally {
+            if (pairing === attempt) pairing = null;
+        }
+    }
+
     host.commands.register({
         name: "midnightcord-teams",
         description: "Associer Teams GIF à cette session Phoenix",
@@ -591,69 +625,69 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const accountId = currentAccount(context);
             const legacyReadOnly = code.startsWith("mct-link.") && typeof host.ui.currentPlace !== "function" && context.currentUserId == null;
             if (!accountId && !legacyReadOnly) return reply(context, "Compte Discord actif indisponible.");
-            const attempt = {};
-            pairing = attempt;
-            const current = () => active && pairing === attempt && currentAccount(context) === accountId;
-            try {
-                const next = await redeem(host, code);
-                if (!current()) return;
-                if (!next) return reply(context, "Le code n’a pas pu être utilisé. Générez-en un nouveau depuis Teams GIF.");
-                bindSession(next, accountId);
-                reply(context, "Teams GIF associé. Ouvrez Teams GIF dans Midnightcord Backpack.");
-            } catch {
-                if (current()) reply(context, "L’association Teams GIF a échoué. Réessayez depuis la commande locale.");
-            } finally {
-                if (pairing === attempt) pairing = null;
-            }
+            await pairWithCode(code, accountId, () => currentAccount(context) === accountId, message => reply(context, message),
+                () => reply(context, "Teams GIF associé. Ouvrez Teams GIF dans Midnightcord Backpack."),
+                "L’association Teams GIF a échoué. Réessayez depuis la commande locale.");
         }
     });
 
     const displayOption = {
         name: "pseudo", description: "Nom affiché dans la team", type: "text", required: true, minLength: 1, maxLength: 80
     } as const;
-    async function manageMembership(context: CommandContext, action: "create" | "join") {
-        if (!active) return;
+    async function manageMembership({ action, value, pseudo, account, report, current = () => true, confirm, refresh }: MembershipRequest) {
+        if (!active || !current()) return;
         const credential = getCredential();
         if (sunbirdGifTeamsAccess(credential) < 2) {
-            return reply(context, "Associez un code Teams GIF autorisant la création et l’ajout aux teams.");
+            return report("Associez un code Teams GIF autorisant la création et l’ajout aux teams.");
         }
-        const accountId = currentAccount(context);
-        if (!accountId || session?.accountId !== accountId) return reply(context, "Compte Discord actif indisponible.");
-        if (teamAction) return reply(context, "Une action Teams GIF est déjà en cours.");
+        const accountId = account();
+        if (!accountId || session?.accountId !== accountId) return report("Compte Discord actif indisponible.");
+        if (teamAction) return report("Une action Teams GIF est déjà en cours.");
         const ticket = {};
         teamAction = ticket;
-        const valid = () => active && getCredential() === credential && teamAction === ticket && currentAccount(context) === accountId;
+        const valid = () => active && getCredential() === credential && teamAction === ticket && account() === accountId && current();
         try {
-            const { nom, invitation, pseudo } = context.options ?? {};
-            if (action === "create") await client.createTeam(nom, pseudo);
-            else await client.joinTeam(invitation, pseudo);
-            if (valid()) reply(context, action === "create" ? "Team créée. Actualisez la liste de vos teams." : "Team rejointe. Actualisez la liste de vos teams.");
+            if (confirm && !(await confirm())) return;
+            if (!valid()) return;
+            if (action === "create") await client.createTeam(value, pseudo);
+            else await client.joinTeam(value, pseudo);
+            if (!valid()) return;
+            const result = action === "create" ? "Team créée." : "Team rejointe.";
+            report(refresh ? result : result + " Actualisez la liste de vos teams.");
+            refresh?.();
         } catch (error) {
             if (!valid()) return;
             if (error instanceof SunbirdGifTeamsError) {
                 if (error.code === "unauthorized") expireSession();
-                if (error.code === "invalid_request") return reply(context, "Vérifiez les options saisies pour cette team.");
-                if (error.code === "not_found") return reply(context, "Invitation introuvable, expirée ou déjà utilisée.");
-                if (error.code !== "unavailable" && error.code !== "invalid_response") return reply(context, error.message);
+                if (error.code === "invalid_request") return report("Vérifiez les options saisies pour cette team.");
+                if (error.code === "not_found") return report("Invitation introuvable, expirée ou déjà utilisée.");
+                if (error.code !== "unavailable" && error.code !== "invalid_response") return report(error.message);
             }
-            reply(context, "Impossible de confirmer l’action. Vérifiez la liste de vos teams avant de réessayer.");
+            report("Impossible de confirmer l’action. Vérifiez la liste de vos teams avant de réessayer.");
         } finally {
             if (teamAction === ticket) teamAction = null;
         }
+    }
+
+    function membershipCommand(context: CommandContext, action: MembershipRequest["action"], option: "nom" | "invitation") {
+        return manageMembership({
+            action, value: context.options?.[option], pseudo: context.options?.pseudo,
+            account: () => currentAccount(context), report: message => reply(context, message)
+        });
     }
 
     host.commands.register({
         name: "midnightcord-team-creer",
         description: "Créer une team GIF",
         options: [{ name: "nom", description: "Nom de la team", type: "text", required: true, minLength: 1, maxLength: 64 }, displayOption],
-        execute(_args, context) { return manageMembership(context, "create"); }
+        execute(_args, context) { return membershipCommand(context, "create", "nom"); }
     });
 
     host.commands.register({
         name: "midnightcord-team-rejoindre",
         description: "Rejoindre une team GIF avec son invitation",
         options: [{ name: "invitation", description: "Code d’invitation à la team", type: "text", required: true, minLength: 71, maxLength: 71 }, displayOption],
-        execute(_args, context) { return manageMembership(context, "join"); }
+        execute(_args, context) { return membershipCommand(context, "join", "invitation"); }
     });
 
     function toast(message: string) {
@@ -955,14 +989,22 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const isCurrent = () => stillBound() && view === expectedView;
         closePage();
         if (!isCurrent()) return;
+        const canInteract = () => displayedView === expectedView && isCurrent();
         const spec: Page = {
             title: page.title,
-            sections: page.sections.map(section => section.type === "text" ? section : {
-                ...section,
-                buttons: section.buttons.map(button => ({
-                    ...button,
-                    onPress() { if (displayedView === expectedView && stillBound()) button.onPress(); }
-                }))
+            sections: page.sections.map(section => {
+                if (section.type === "text") return section;
+                if (section.type === "input") return {
+                    ...section,
+                    onSubmit(text) { if (canInteract()) section.onSubmit(text); }
+                };
+                return {
+                    ...section,
+                    buttons: section.buttons.map(button => ({
+                        ...button,
+                        onPress() { if (displayedView === expectedView && stillBound()) button.onPress(); }
+                    }))
+                };
             })
         };
         const shown = typeof host.ui.openRevocablePage === "function" ? host.ui.openRevocablePage(spec) : host.ui.openPage(spec);
@@ -976,6 +1018,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function open(load: () => Promise<Page>) {
         if (!active) return;
+        folderTools?.revokeManagement();
         const token = getCredential();
         const expectedSession = sessionVersion;
         const nextView = ++view;
@@ -1000,7 +1043,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             label: "Mes dossiers GIF",
             onPress() {
                 const selectedView = displayedView;
-                void folderTools.edit(accountId, () => active && selectedView === view && selectedView === displayedView, toast);
+                void folderTools.manageFolders(accountId, () => active && selectedView === view && selectedView === displayedView, toast);
             }
         }];
         if (importGifFolder) buttons.push({
@@ -1013,9 +1056,33 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         return buttons;
     }
 
+    function supportsNativeForms() {
+        return host.ui.supportsRevocablePageInput === true && typeof host.ui.openRevocablePage === "function";
+    }
+
+    function showPairingForm(accountId: string) {
+        const version = sessionVersion;
+        const stillBound = () => active && sessionVersion === version && currentAccount() === accountId && !getCredential();
+        if (!stillBound()) return;
+        const formView = ++view;
+        present({ title: "Associer Teams GIF", sections: [{
+            type: "input", label: "Code d’association Teams GIF", maxLength: 31,
+            onSubmit(text) {
+                const code = text.trim();
+                if (!validPairingCode(code)) return toast("Vérifiez le code d’association Teams GIF.");
+                void pairWithCode(code, accountId, () => displayedView === formView && view === formView && stillBound(), toast,
+                    () => { toast("Teams GIF associé."); showTeams(); },
+                    "Impossible d’associer Teams GIF. Vérifiez le code avant de réessayer.");
+            }
+        }, { type: "buttons", buttons: [{ label: "Retour aux teams", onPress: showTeamList }] }] }, formView, stillBound);
+    }
+
     function pairingSections(): Section[] {
         const accountId = backpackAccount;
         const folders = folderButtons(accountId);
+        const pairingAccount = currentAccount();
+        const codeButton: Button[] = supportsNativeForms() && pairingAccount
+            ? [{ label: "Associer avec un code", onPress: () => showPairingForm(pairingAccount) }] : [];
         const cloud = accountId && cloudAccess?.get(accountId);
         if (accountId && cloud && typeof host.ui.showSheet === "function") {
             const buttons: Button[] = [{
@@ -1028,8 +1095,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     onPress: () => disconnect(accountId)
                 });
             } catch { }
-            return [{ type: "buttons", buttons: [...buttons, ...folders] }];
+            return [{ type: "buttons", buttons: [...buttons, ...codeButton, ...folders] }];
         }
+        if (codeButton.length) return [{ type: "buttons", buttons: [...codeButton, ...folders] }];
         const text = cloudAccess && typeof host.ui.showSheet === "function"
             ? "Utilisez la commande locale /midnightcord-teams-cloud avec une session Cloud directe, ou /midnightcord-teams avec un code d’association."
             : "Utilisez la commande locale /midnightcord-teams dans le composeur avec un code d’association.";
@@ -1054,12 +1122,66 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         showTeamList();
     }
 
+    function showMembershipForm(action: MembershipRequest["action"], accountId: string) {
+        const bound = session;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        const stillBound = () => active && session === bound && sunbirdGifTeamsAccess(getCredential()) >= 2 && currentAccount() === accountId;
+        if (!bound || bound.accountId !== accountId || !showSheet || !stillBound()) return;
+
+        const creating = action === "create";
+        const heading = creating ? "Créer une team GIF" : "Rejoindre une team GIF";
+        const back: Section = { type: "buttons", buttons: [{ label: "Retour aux teams", onPress: showTeamList }] };
+        const firstView = ++view;
+        present({ title: heading, sections: [{
+            type: "input", label: "Votre pseudo dans la team", maxLength: 80,
+            onSubmit(text) {
+                let pseudo: string;
+                try { pseudo = readSunbirdGifTeamsText(text, 80); }
+                catch { return toast("Saisissez un pseudo de 1 à 80 caractères."); }
+
+                const formView = ++view;
+                present({ title: heading, sections: [{
+                    type: "input", label: creating ? "Nom de la team" : "Code d’invitation", maxLength: creating ? 64 : 71,
+                    onSubmit(text) {
+                        let value: string;
+                        try {
+                            value = creating ? readSunbirdGifTeamsText(text, 64) : readSunbirdGifTeamInvitation(text.trim()).code;
+                        } catch {
+                            return toast(creating ? "Saisissez un nom de 1 à 64 caractères." : "Vérifiez le code d’invitation.");
+                        }
+                        void manageMembership({
+                            action, value, pseudo, account: currentAccount, report: toast, refresh: showTeamList,
+                            current: () => stillBound() && displayedView === formView && view === formView,
+                            async confirm() {
+                                const choice = await showSheet({
+                                    title: heading,
+                                    text: creating ? "Créer « " + value + " » avec le pseudo « " + pseudo + " » ?"
+                                        : "Utiliser cette invitation avec le pseudo « " + pseudo + " » ?",
+                                    options: [creating ? "Créer la team" : "Rejoindre la team", "Annuler"]
+                                });
+                                return choice === 0;
+                            }
+                        });
+                    }
+                }, back] }, formView, stillBound);
+            }
+        }, back] }, firstView, stillBound);
+    }
+
     function showTeamList() {
         void open(async () => {
             const { viewerId, teams } = await client.listTeams();
             const sections: Section[] = teams.length
                 ? buttonList("Mes teams", teams.map(team => ({ label: team.name, onPress: () => showTeam(team.id, viewerId) })))
                 : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
+            const accountId = session?.accountId;
+            if (accountId && supportsNativeForms() && typeof host.ui.showSheet === "function"
+                && currentAccount() === accountId && sunbirdGifTeamsAccess(getCredential()) >= 2) {
+                sections.push({ type: "buttons", buttons: [
+                    { label: "Créer une team", onPress: () => showMembershipForm("create", accountId) },
+                    { label: "Rejoindre une team", onPress: () => showMembershipForm("join", accountId) }
+                ] });
+            }
             sections.push({ type: "buttons", buttons: [{
                 label: session?.link.resumeScope ? "Dissocier Teams GIF" : "Dissocier cette session",
                 onPress() { disconnect(session?.accountId); }

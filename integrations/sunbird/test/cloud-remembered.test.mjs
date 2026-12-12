@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
+import { registerSunbirdCloudDirect } from "../cloud-direct-sync.mts";
 import { createSunbirdNativeCloud } from "../cloud-native-entropy.mts";
 import { createSunbirdRememberedCloud } from "../cloud-remembered.mts";
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
@@ -397,6 +398,121 @@ test("a locally edited profile mode does not turn a remembered read into a write
     assert.equal(f.settings.unitConverterUnits, "imperial");
     assert.match(f.toasts.at(-1), /n’a pas pu reprendre/);
     f.unload();
+});
+
+function nativeRecovery(t, waitForNonceSource = async () => {}) {
+    const crypto = createSunbirdCloudCrypto(cloudKey);
+    const mode = "write";
+    const codec = createUploadCheckpoint(crypto, { accountId: owner, mode, protectedKey: blob });
+    const stored = { mode, protectedKey: blob, checkpoints: { settings: codec.encode({ etag: entry.etag, fields: {} }) } };
+    const storage = memory([[profileKey(owner), stored]]);
+    const prompts = [], toasts = [], accesses = [], requests = [];
+    let activeAccount = owner;
+    let canUnlock = false;
+    const remembered = createSunbirdRememberedCloud(storage, {
+        protect: () => assert.fail("Retrying Cloud must not replace the protected record"),
+        async unprotect(accountId, currentMode, protectedKey) {
+            accesses.push({ accountId, currentMode, protectedKey });
+            if (!canUnlock) throw new Error("Unlock unavailable");
+            return cloudKey;
+        }
+    }, async () => ({ id: activeAccount }));
+    const direct = registerSunbirdCloudDirect({
+        remembered,
+        createKey: () => assert.fail("Retrying Cloud must not generate a key"),
+        async prepareNonceSource() {
+            await waitForNonceSource();
+            return () => assert.fail("No nonce is needed for an unchanged backup");
+        },
+        commands: { register() {} },
+        async fetch(url, init) {
+            const route = new URL(url);
+            requests.push({ path: route.pathname, method: init.method, authorization: init.headers.Authorization });
+            return { status: 200, ok: true, text: () => JSON.stringify(route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload) };
+        },
+        sleep: () => new Promise(() => {}),
+        ui: {
+            currentPlace: () => ({ currentUserId: activeAccount }),
+            chooseLocalFile: () => assert.fail("Retrying Cloud must not select a replacement key"),
+            showSheet(sheet) {
+                const pending = Promise.withResolvers();
+                prompts.push({ sheet, choose: pending.resolve });
+                return pending.promise;
+            },
+            toast: value => toasts.push(value),
+            copy: () => assert.fail("Retrying Cloud must not expose the recovery key")
+        }
+    }, id => id === activeAccount, () => true, () => ({}), () => undefined);
+    t.after(() => { direct.stop(); crypto.close(); });
+    return {
+        direct, crypto, stored, storage, prompts, toasts, accesses, requests,
+        allowUnlock: () => { canUnlock = true; },
+        setAccount: id => { activeAccount = id; }
+    };
+}
+
+test("native Cloud settings can retry an unlock without replacing the identity or its settings receipt", async t => {
+    const f = nativeRecovery(t);
+    await f.direct.resumeOnStartup();
+    assert.equal(f.direct.isActive(), false);
+    assert.equal(f.accesses.length, 1);
+    assert.match(f.toasts.at(-1), /n’a pas pu reprendre/);
+    assert.deepEqual(f.requests, []);
+
+    const setup = f.direct.openNativeSettings();
+    const { sheet, choose } = f.prompts.at(-1);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", "Fermer"]);
+    await f.direct.openNativeSettings();
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.accesses.length, 1);
+    const signedTeams = [];
+    const unsubscribe = f.direct.gifTeamsCloudAccess.onSession(id => signedTeams.push(id));
+    t.after(unsubscribe);
+
+    f.allowUnlock();
+    choose(0);
+    await setup;
+    await pause();
+    assert.equal(f.direct.isActive(), true);
+    assert.deepEqual(f.accesses, Array(2).fill({ accountId: owner, currentMode: "write", protectedKey: blob }));
+    assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+    assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+    assert.deepEqual(signedTeams, [owner]);
+    const access = f.direct.gifTeamsCloudAccess.get(owner);
+    assert.equal(access?.persistent, true);
+    assert.equal(access.authorization(), f.crypto.getGifTeamsAuthorization(owner));
+    assert.equal(access.signConsent("read"), f.crypto.signGifTeamsConsent(owner, "read"));
+    assert.equal(f.direct.gifTeamsCloudAccess.get(other), undefined);
+    assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
+});
+
+test("a stale recovery action cannot use a different account or a replaced protected record", async t => {
+    for (const change of ["account", "reopened", "replaced", "pending"]) {
+        const preparing = Promise.withResolvers();
+        const f = nativeRecovery(t, () => preparing.promise);
+        const setup = f.direct.openNativeSettings();
+        const replacement = { ...f.stored, protectedKey: "ab" };
+        if (change === "account" || change === "reopened") f.setAccount(other);
+        if (change === "reopened") {
+            f.direct.stop();
+            f.setAccount(owner);
+        }
+        if (change === "replaced") f.storage.set(profileKey(owner), replacement);
+        f.allowUnlock();
+        f.prompts.at(-1).choose(0);
+        if (change === "pending") {
+            await pause();
+            assert.equal(f.direct.isActive(), true);
+            f.storage.set(profileKey(owner), replacement);
+        }
+        preparing.resolve();
+        await setup;
+        assert.deepEqual(f.accesses, [], change);
+        assert.deepEqual(f.requests, [], change);
+        assert.equal(f.direct.isActive(), false);
+        assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+        assert.deepEqual(f.storage.get(profileKey(owner)), ["replaced", "pending"].includes(change) ? replacement : f.stored);
+    }
 });
 
 test("invalid or stale protected records are ignored without persisting plaintext", async () => {
