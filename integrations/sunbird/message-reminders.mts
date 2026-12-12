@@ -7,6 +7,8 @@ import * as stateModule from "../../src/midnightcordplugins/messageReminders/sta
 import type { Reminder, ReminderSource } from "../../src/midnightcordplugins/messageReminders/state.js";
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 const fallback: Pick<typeof stateModule, "localDateTime" | "MAX_DELAY" | "ReminderService" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
 const { localDateTime, MAX_DELAY, ReminderService, tomorrowMorning } = fallback ?? stateModule;
@@ -24,7 +26,16 @@ interface AccountContext {
 interface MessageContext extends AccountContext {
     channelId?: string | null;
     messageId: string;
-    message?: { id: string; channel_id: string; guild_id?: string; channel_type?: number; };
+    message?: {
+        id: string;
+        channel_id: string;
+        guild_id?: string | null;
+        channel_type?: number;
+        flags?: number;
+        deleted?: boolean;
+        deleted_at?: string | null;
+        redacted?: boolean;
+    };
 }
 
 interface Button { label: string; onPress(): void; }
@@ -50,6 +61,7 @@ interface Host {
             type: "switch"; title: string; description: string; default: boolean; onChange(value: boolean): void;
         }; messageRemindersManage: { type: "button"; title: string; onPress(): void; }; }): { messageRemindersEnabled: boolean; };
     };
+    stores?: MessageLogStores;
     storage: {
         get(key: string): unknown;
         set(key: string, value: unknown): void;
@@ -70,7 +82,7 @@ interface Host {
         openRevocablePage?(page: Page): { revoke(): void; };
         supportsRevocablePageInput?: true;
         notify(options: { title: string; body?: string; onPress?(): void; }): () => void;
-        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; guildId?: string | null; };
         openUrl?(url: string): void;
         toast?(text: string): void;
     };
@@ -79,22 +91,38 @@ interface Host {
     onUnload(cleanup: () => void): void;
 }
 
-function isSnowflake(value: unknown): value is string {
-    return typeof value === "string" && value.length >= 5 && value.length <= 22 && !/\D/.test(value);
-}
+const verifiedPrivateMessage = `
+WITH owner AS (SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'),
+conversation AS (SELECT ${logCacheDocument} AS doc FROM channels WHERE k = ?2),
+selected AS (SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?3)
+SELECT 1 AS verified FROM owner CROSS JOIN conversation CROSS JOIN selected
+WHERE JSON_EXTRACT(owner.doc, '$.id') = ?1
+  AND JSON_EXTRACT(conversation.doc, '$.id') = ?4
+  AND JSON_EXTRACT(conversation.doc, '$.guild_id') IS NULL
+  AND JSON_TYPE(conversation.doc, '$.type') = 'integer'
+  AND JSON_EXTRACT(conversation.doc, '$.type') IN (1, 3)
+  AND COALESCE(JSON_TYPE(conversation.doc, '$.deleted'), 'null') IN ('null', 'false')
+  AND COALESCE(JSON_TYPE(conversation.doc, '$.deleted_at'), 'null') = 'null'
+  AND (JSON_TYPE(conversation.doc, '$.flags') IS NULL OR (JSON_TYPE(conversation.doc, '$.flags') = 'integer'
+       AND JSON_EXTRACT(conversation.doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(conversation.doc, '$.flags') & 131072) = 0))
+  AND JSON_EXTRACT(selected.doc, '$.id') = ?5
+  AND JSON_EXTRACT(selected.doc, '$.channel_id') = ?4
+  AND JSON_EXTRACT(selected.doc, '$.guild_id') IS NULL
+  AND COALESCE(JSON_TYPE(selected.doc, '$.deleted'), 'null') IN ('null', 'false')
+  AND COALESCE(JSON_TYPE(selected.doc, '$.deleted_at'), 'null') = 'null'
+  AND COALESCE(JSON_TYPE(selected.doc, '$.redacted'), 'null') IN ('null', 'false')
+  AND (JSON_TYPE(selected.doc, '$.flags') IS NULL OR (JSON_TYPE(selected.doc, '$.flags') = 'integer'
+       AND JSON_EXTRACT(selected.doc, '$.flags') BETWEEN 0 AND 4294967295
+       AND (JSON_EXTRACT(selected.doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
+LIMIT 1`;
 
-function reminderSource({ message, messageId }: MessageContext): ReminderSource | undefined {
-    if (!message || message.id !== messageId || !isSnowflake(messageId) || !isSnowflake(message.channel_id)) return;
-    const guildId = isSnowflake(message.guild_id) ? message.guild_id : null;
-    const privateChannel = message.guild_id === undefined && (message.channel_type === 1 || message.channel_type === 3);
-    if (!guildId && !privateChannel) return;
-    return {
-        channelId: message.channel_id,
-        messageId,
-        guildId,
-        preview: "",
-        author: ""
-    };
+function visibleMessageContext({ message, messageId }: MessageContext) {
+    if (!message || message.id !== messageId || !isSnowflake(messageId) || !isSnowflake(message.channel_id)
+        || (message.guild_id != null && !isSnowflake(message.guild_id))
+        || message.deleted || message.redacted || message.deleted_at != null) return;
+    const { flags } = message;
+    if (flags !== undefined && (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff || (flags & nonVisibleLogMessageFlags))) return;
+    return message;
 }
 
 function messageUrl(source: ReminderSource) {
@@ -124,6 +152,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     let activation = Promise.resolve();
     let waiting = false;
     let sequence = 0;
+    let scheduleRequest = 0;
     let customDate: CustomDateSelection | undefined;
     const dismissNotices: (() => void)[] = [];
 
@@ -271,9 +300,42 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         if (!accountKnown && isSnowflake(context?.currentUserId)) setAccount(context.currentUserId);
     }
 
-    function eligible(context: MessageContext) {
-        return enabled() && isSnowflake(context.currentUserId)
-            && (!accountKnown || account === context.currentUserId) && Boolean(reminderSource(context));
+    function foregroundPrivate(owner: string, channelId: string) {
+        try {
+            const place = ui.currentPlace?.();
+            return place?.currentUserId === owner && place.channelId === channelId && place.guildId == null;
+        } catch { return false; }
+    }
+
+    function selection(context: MessageContext) {
+        if (!enabled()) return;
+        const message = visibleMessageContext(context);
+        if (!message) return;
+        const channelId = message.channel_id;
+        const guildId = message.guild_id ?? null;
+        const owner = context.channelId === channelId
+            ? resolveSunbirdCommandAccount(ui, context)
+            : typeof ui.currentPlace !== "function" && isSnowflake(context.currentUserId) ? context.currentUserId : null;
+        if (!owner || (accountKnown && account !== owner)) return;
+
+        let verifyPrivate = false;
+        if (guildId === null) {
+            if (typeof ui.currentPlace === "function" && typeof host.stores?.sql === "function") {
+                if (!foregroundPrivate(owner, channelId)) return;
+                verifyPrivate = true;
+            } else if (message.channel_type !== 1 && message.channel_type !== 3) return;
+        }
+        const source = { channelId, guildId, messageId: message.id, preview: "", author: "" };
+        return { source, owner, verifyPrivate };
+    }
+
+    async function verifyPrivateSource(owner: string, source: ReminderSource) {
+        const { channelId, messageId } = source;
+        try {
+            const rows = await host.stores?.sql<{ verified: unknown; }>(verifiedPrivateMessage,
+                owner, logCacheKey("", channelId), logCacheKey(channelId, messageId), channelId, messageId);
+            return rows?.length === 1 && rows[0].verified === 1;
+        } catch { return false; }
     }
 
     async function change(expected: number, expectedView: number, update: () => Promise<void>, after: () => void) {
@@ -352,33 +414,48 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     }
 
     async function openSchedule(context: MessageContext) {
-        const source = reminderSource(context);
-        if (!source || !eligible(context)) return;
-        observeAccount(context);
+        const selected = selection(context);
+        if (!selected) return;
+        const { source, owner, verifyPrivate } = selected;
+        const request = ++scheduleRequest;
+        observeAccount({ currentUserId: owner });
+        customDate = undefined;
         const expected = generation;
+        const previousView = view;
+        const sameSource = () => enabled() && request === scheduleRequest
+            && (!verifyPrivate || foregroundPrivate(owner, source.channelId));
+        const canOpen = () => current(expected) && view === previousView && sameSource();
         await activation;
-        if (!current(expected) || !eligible(context)) return;
+        if (!canOpen()) return;
+        if (verifyPrivate) {
+            const verified = await verifyPrivateSource(owner, source);
+            if (!canOpen()) return;
+            if (!verified) {
+                toast("Impossible de confirmer ce message privé dans le cache du compte actif.");
+                return;
+            }
+        }
         if (!service.ready) {
             toast(service.loadError ?? "Rappels indisponibles pour ce compte.");
             return;
         }
 
-        customDate = undefined;
         const commandChannel = context.channelId;
-        const owner = account;
-        const nativeScope = () => owner !== null
-            && resolveSunbirdCommandAccount(ui, { currentUserId: owner, channelId: source.channelId }) === owner;
+        const nativeScope = () =>
+            resolveSunbirdCommandAccount(ui, { currentUserId: owner, channelId: source.channelId }) === owner && sameSource();
         const nativeDate = openDatePicker && nativeScope() ? openDatePicker : undefined;
         renderPage(expectedView => [
             { type: "text", text: "Quand veux-tu revenir à ce message ?" },
             { type: "buttons", buttons: [
                 { label: "Dans une heure", onPress() {
+                    if (!sameSource()) return;
                     void change(expected, expectedView, () => service.add(source, now() + hour), () => {
                         closePage();
                         toast("Rappel programmé.");
                     });
                 } },
                 { label: "Demain à 9 h", onPress() {
+                    if (!sameSource()) return;
                     void change(expected, expectedView, () => service.add(source, tomorrowMorning(now())), () => {
                         closePage();
                         toast("Rappel programmé.");
@@ -387,7 +464,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                 ...(nativeDate || (commands && isSnowflake(commandChannel)) ? [{
                     label: "Choisir une date…",
                     onPress() {
-                        if (!current(expected) || view !== expectedView) return;
+                        if (!current(expected) || view !== expectedView || !sameSource()) return;
                         if (nativeDate) {
                             if (!nativeScope()) return;
                             const selected = customDate = {
@@ -478,7 +555,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
 
     const removeAction = host.ui.addMessageAction({
         label: "Me rappeler ce message",
-        visible: eligible,
+        visible: context => selection(context) !== undefined,
         onPress(context) { void openSchedule(context); }
     });
     host.onAccountSwitch(userId => setAccount(isSnowflake(userId) ? userId : null));

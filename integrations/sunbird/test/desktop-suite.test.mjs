@@ -294,7 +294,7 @@ test("the desktop bundle restores and exports the optional modules through one C
             PreviewMessage: { enabled: true },
             ViewRawVariant: { enabled: true },
             CopyProfileColors: { enabled: true },
-            PermissionsViewer: { enabled: true },
+            PermissionsViewer: { enabled: true, permissionsSortOrder: 1 },
             SaveProfile: { enabled: true },
             FindReply: { enabled: true, includePings: true },
             JumpTo: { enabled: true },
@@ -333,6 +333,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
     assert.equal(f.values.exportDmEnabled, true);
     assert.equal(f.values.saveProfileEnabled, true);
+    assert.equal(f.values.permissionsViewerSortOrder, "1");
     assert.equal(f.values.saveFavoriteGifsEnabled, true);
     assert.equal(f.values.saveFavoriteGifsShowToolboxButton, false);
     assert.equal(f.values.favoriteGifSearchEnabled, true);
@@ -351,7 +352,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     const exported = f.copies.at(-1).plugins;
     assert.deepEqual(exported.PreviewMessage, { enabled: true });
-    assert.deepEqual(exported.PermissionsViewer, { enabled: true });
+    assert.deepEqual(exported.PermissionsViewer, { enabled: true, permissionsSortOrder: 1 });
     assert.deepEqual(exported.ExportDM, { enabled: true });
     assert.deepEqual(exported.SaveProfile, { enabled: true });
     assert.deepEqual(exported.MemberCount, { enabled: true, toolTip: true });

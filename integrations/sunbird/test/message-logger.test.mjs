@@ -22,7 +22,7 @@ const archiveExportButton = page => page.sections.flatMap(section => section.but
     .find(button => button.label === "Exporter la copie en JSON");
 
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload) {
-    const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
+    const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
@@ -60,6 +60,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             offerFileDownload,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
+            addMenuAction(action) { assert.equal(action.target, "user"); userActions.set(action.label, action); return () => userActions.delete(action.label); },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false, revoke() { this.revoked = true; } };
@@ -79,7 +80,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, pages, replies, reads, notices, settings, botPolicies, tick,
+        module, actions, userActions, pages, replies, reads, notices, settings, botPolicies, tick,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -1533,4 +1534,118 @@ test("invalid imported and native page sizes fall back to the existing bound", a
     }
     f.run("afficher");
     assert.equal(f.pages.at(-1).sections[0].text, "Page 1 sur 2");
+});
+
+test("opens only the selected in-room author's verified live history from the native user menu", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    const another = "623456789012345678";
+    for (const [messageId, authorId, text] of [[id, author, "Historique ciblé"], ["723456789012345678", another, "Autre historique"]]) {
+        f.makeRecord(text, null, messageId, authorId);
+        f.emit("create", { id: messageId, author: { id: authorId } });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    const action = f.userActions.get("Historique de cet auteur dans ce salon");
+    const context = { target: "user", id: author, userId: author, currentUserId: account };
+    const previous = f.pages.length;
+    assert.equal(action.visible({ ...context, currentUserId: null }), false);
+    assert.equal(action.visible({ ...context, userId: another }), false);
+    assert.equal(action.visible({ ...context, id: account, userId: account }), false);
+    assert.equal(action.visible(context), true);
+    action.onPress({ ...context, id: another, userId: another });
+    action.onPress(context);
+    await f.tick();
+    assert.equal(f.pages.length, previous);
+
+    assert.equal(action.visible(context), true);
+    action.onPress(context);
+    await f.tick();
+    const shown = f.pages.at(-1);
+    assert.equal(f.pages.length, previous + 1);
+    assert.match(JSON.stringify(shown.sections), /Historique ciblé/);
+    assert.doesNotMatch(JSON.stringify(shown.sections), /Autre historique/);
+    assert.equal(f.userActions.size, 1);
+    f.unload();
+    assert.equal(f.userActions.size, 0);
+});
+
+test("rechecks the user's click against captured account, channel access and generation", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Témoin unique");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    const action = f.userActions.get("Historique de cet auteur dans ce salon");
+    const context = { target: "user", id: author, userId: author, currentUserId: account };
+    const before = f.pages.length;
+    assert.equal(action.visible(context), true);
+    f.setCacheAvailable(false);
+    action.onPress(context);
+    await f.tick();
+    assert.equal(f.pages.length, before);
+
+    f.setCacheAvailable(true);
+    assert.equal(action.visible(context), true);
+    const gate = Promise.withResolvers();
+    f.scopeBarrier(gate.promise);
+    action.onPress(context);
+    f.switchTo("923456789012345678");
+    f.scopeBarrier(undefined);
+    gate.resolve();
+    await f.tick();
+    assert.equal(f.pages.length, before);
+    assert.equal(action.visible(context), false);
+});
+
+test("restricts the user menu in a saved view to the exact previously opened snapshot", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    const otherAuthor = "623456789012345678", otherMessage = "723456789012345678";
+    for (const [messageId, authorId, text] of [[id, author, "Message filtré"], [otherMessage, otherAuthor, "Message voisin"]]) {
+        f.makeRecord(text, null, messageId, authorId);
+        f.emit("create", { id: messageId, author: { id: authorId } });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.run("effacer");
+    f.archiveInSettings("Open");
+    await f.tick();
+
+    const action = f.userActions.get("Historique de cet auteur dans ce salon");
+    const context = { target: "user", id: author, userId: author, currentUserId: account };
+    const [[key, stored]] = disk;
+    const before = f.pages.length;
+    assert.equal(action.visible(context), true);
+    disk.set(key, { ...stored, entries: stored.entries.map(row => ({ ...row, before: "copie modifiée" })) });
+    action.onPress(context);
+    await f.tick();
+    assert.equal(f.pages.length, before);
+
+    disk.set(key, stored);
+    assert.equal(action.visible(context), true);
+    action.onPress(context);
+    await f.tick();
+    const page = f.pages.at(-1);
+    assert.equal(page.title, "Historique enregistré de ce salon");
+    assert.match(JSON.stringify(page.sections), /Message filtré/);
+    assert.doesNotMatch(JSON.stringify(page.sections), /Message voisin/);
+    f.navigate("923456789012345678");
+    await f.tick();
+    assert.equal(page.revoked, true);
+    assert.equal(action.visible(context), false);
 });

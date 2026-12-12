@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
@@ -15,16 +16,17 @@ const guildId = "345678901234567890";
 const channelId = "456789012345678901";
 const messageId = "567890123456789012";
 const otherMessageId = "678901234567890123";
+const otherChannelId = "789012345678901234";
 const start = Date.parse("2026-12-11T00:00:00Z");
 const hour = 60 * 60_000;
 const valid = {
     currentUserId: accountA,
-    channelId: "789012345678901234",
+    channelId,
     messageId,
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace, nativeInput = false } = {}) {
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace, nativeInput = false, stores } = {}) {
     let clock = initialTime;
     let place = initialPlace;
     let registered;
@@ -53,6 +55,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
                 return values;
             }
         },
+        stores,
         storage: {
             get(key) {
                 reads.push(key);
@@ -265,7 +268,7 @@ test("schedules the selected message at the submitted local date without sending
     for (const invalid of ["2026-02-29 12:00", "2026-12-11 13:59", "2026-12-13 25:00", "2028-01-03 12:00"]) {
         assert.match((await f.date(invalid))[0], /date et une heure locales valides/);
     }
-    assert.match((await f.date("2026-12-12 08:15", { ...valid, channelId }))[0], /dans le salon où tu as choisi le rappel/);
+    assert.match((await f.date("2026-12-12 08:15", { ...valid, channelId: otherChannelId }))[0], /dans le salon où tu as choisi le rappel/);
     assert.deepEqual(await f.date("2026-12-12 08:15", { ...valid, currentUserId: accountB }), []);
     assert.deepEqual(f.writes, []);
 
@@ -284,7 +287,7 @@ test("native custom dates with no context account require the same live account 
     const context = { currentUserId: null, channelId: place.channelId };
     const date = "2026-12-12 08:15";
 
-    f.setPlace({ ...place, channelId });
+    f.setPlace({ ...place, channelId: otherChannelId });
     assert.deepEqual(await f.date(date, context), []);
     f.setPlace({ ...place, currentUserId: null });
     assert.deepEqual(await f.date(date, context), []);
@@ -317,7 +320,7 @@ test("the native settings manager and date input work without a command or previ
     assert.equal(input.initial, "2026-12-11 15:00");
     input.onSubmit("2026-12-11 13:59");
     assert.match(f.toasts.at(-1), /date et une heure locales valides/);
-    f.setPlace({ ...place, channelId: valid.channelId });
+    f.setPlace({ ...place, channelId: otherChannelId });
     input.onSubmit(date);
     await setImmediate();
     assert.equal(f.writes.length, 0);
@@ -397,4 +400,109 @@ test("switching accounts, disabling and unloading invalidate pages, actions and 
     assert.equal(f.removals(), 1);
     assert.equal(f.state(accountB)[0].notifiedAt, null);
     assert.equal(f.action.visible(activeMessage), false);
+});
+
+function messageCache(t, { owner = accountA, kind = 1, cached = {} } = {}) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    for (const table of ["meta", "channels", "messages"]) {
+        db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+    }
+    function write(table, key, value) {
+        db.prepare("INSERT INTO " + table + " VALUES (?, ?)").run(key, Buffer.from(JSON.stringify(value)));
+    }
+    write("meta", "me", { id: owner });
+    write("channels", "0".repeat(20) + ":" + channelId.padStart(20, "0"), { id: channelId, type: kind });
+    write("messages", channelId.padStart(20, "0") + ":" + messageId.padStart(20, "0"),
+        { id: messageId, channel_id: channelId, ...cached });
+    let requests = 0;
+    return {
+        requests: () => requests,
+        async sql(query, ...args) {
+            requests++;
+            return db.prepare(query).all(Object.fromEntries(args.map((value, index) => [index + 1, value])));
+        }
+    };
+}
+
+const nativeDm = {
+    channelId, messageId, currentUserId: null,
+    message: { id: messageId, channel_id: channelId, content: "private-message-text" }
+};
+
+test("uses the actual native DM row without channel_type to program and open a private reminder", async t => {
+    for (const kind of [1, 3]) {
+        const cache = messageCache(t, { kind });
+        const f = fixture({
+            enabled: true, withCommands: false, initialPlace: { currentUserId: accountA, channelId }, stores: cache
+        });
+        assert.equal(f.action.visible(nativeDm), true);
+        assert.equal(cache.requests(), 0, "opening a context menu must not read the cache");
+        await f.press(await f.menu(nativeDm), "Dans une heure");
+        assert.equal(cache.requests(), 1);
+        assert.deepEqual(f.state().map(record => [record.channelId, record.guildId, record.messageId, record.preview]),
+            [[channelId, null, messageId, ""]]);
+        const page = await f.manager();
+        await f.press(page, "Ouvrir le message");
+        assert.deepEqual(f.links, ["https://discord.com/channels/@me/" + channelId + "/" + messageId]);
+    }
+});
+
+test("rejects cross-account, public, deleted, hidden and mismatched native cache records", async t => {
+    for (const scenario of [
+        { owner: accountB },
+        { kind: 0 },
+        { cached: { deleted: true } },
+        { cached: { flags: 1 << 6 } },
+        { cached: { id: otherMessageId } },
+        { cached: { channel_id: otherChannelId } },
+        { cached: { guild_id: guildId } }
+    ]) {
+        const cache = messageCache(t, scenario);
+        const f = fixture({ enabled: true, initialPlace: { currentUserId: accountA, channelId }, stores: cache });
+        await f.menu(nativeDm);
+        assert.deepEqual(f.pages, []);
+        assert.deepEqual(f.writes, []);
+        assert.match(f.toasts.at(-1), /Impossible de confirmer/);
+        assert.equal(cache.requests(), 1);
+    }
+    const legacy = fixture({ enabled: true, initialPlace: { currentUserId: accountA, channelId } });
+    assert.equal(legacy.action.visible(nativeDm), false);
+    await legacy.press(await legacy.menu({ ...nativeDm, currentUserId: accountA,
+        message: { ...nativeDm.message, channel_type: 1 } }), "Dans une heure");
+    assert.equal(legacy.state().length, 1);
+});
+
+test("drops stale private schedules during verification and after leaving the conversation", async t => {
+    let finish;
+    const cache = messageCache(t);
+    const place = { currentUserId: accountA, channelId };
+    const f = fixture({
+        enabled: true, initialPlace: place,
+        stores: { async sql(...args) {
+            await new Promise(resolve => { finish = resolve; });
+            return cache.sql(...args);
+        } }
+    });
+    const first = f.menu(nativeDm);
+    await setImmediate();
+    assert.equal(typeof finish, "function");
+    f.setPlace({ ...place, currentUserId: accountB });
+    finish();
+    await first;
+    assert.deepEqual(f.pages, []);
+
+    f.setPlace(place);
+    const delayed = f.menu(nativeDm);
+    await setImmediate();
+    const manager = await f.manager();
+    finish();
+    await delayed;
+    assert.deepEqual(f.pages, [manager], "a pending reminder cannot displace a newer manager page");
+
+    const ready = fixture({ enabled: true, initialPlace: place, stores: cache });
+    const page = await ready.menu(nativeDm);
+    ready.setPlace({ ...place, channelId: otherChannelId });
+    await ready.press(page, "Dans une heure");
+    assert.deepEqual(ready.writes, []);
 });

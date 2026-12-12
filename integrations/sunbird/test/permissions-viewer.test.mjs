@@ -22,22 +22,27 @@ const namedButton = (page, label) => buttons(page).find(button => button.label =
 const channel = (permission_overwrites = []) => ({ id: foregroundChannel, guild_id: foregroundGuild, type: 0, permission_overwrites });
 const overwrite = (id, type, allow = "0", deny = "0") => ({ id, type, allow, deny });
 
-function fixture({ responder = async () => ok([everyone]), enabled, revocable = true, onOpen, unsupportedChannel = false } = {}) {
-    let schema, switchAccount, unload;
+function fixture({
+    responder = async () => ok([everyone]), scopedResponder, enabled, permissionsSortOrder, revocable = true, onOpen, unsupportedChannel = false
+} = {}) {
+    let schema, sort, switchAccount, unload;
     const actions = new Map(), removed = new Set();
     const place = { channelId: foregroundChannel, guildId: foregroundGuild, currentUserId: owner };
     const settings = { permissionsViewerEnabled: false };
-    const requests = [];
+    const requests = [], scopedRequests = [];
     const pages = [];
     const toasts = [];
     const registered = registerPermissionsViewer({
         settings: { define(spec) {
             schema = spec.permissionsViewerEnabled;
+            sort = spec.permissionsViewerSortOrder;
             settings.permissionsViewerEnabled = schema.default;
+            settings.permissionsViewerSortOrder = sort.default;
             return settings;
         } },
         ui: {
             currentPlace: () => ({ ...place }),
+            ...(scopedResponder && { supportsRevocablePageOnClose: true }),
             addMenuAction(spec) {
                 if (spec.target === "channel" && unsupportedChannel) throw new Error("Unsupported menu");
                 actions.set(spec.target, spec);
@@ -51,18 +56,24 @@ function fixture({ responder = async () => ok([everyone]), enabled, revocable = 
             } }),
             toast: value => toasts.push(value)
         },
-        discord: { async get(path) { requests.push(path); return responder(path); } },
+        discord: {
+            async get(path) { requests.push(path); return responder(path); },
+            ...(scopedResponder && { async getForForeground(account, path) { scopedRequests.push([account, path]); return scopedResponder(account, path); } })
+        },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; }
-    }, { enabled });
-    const action = actions.get("guild"), channelAction = actions.get("channel");
+    }, { enabled, permissionsSortOrder });
+    const action = actions.get("guild"), channelAction = actions.get("channel"), userAction = actions.get("user");
     return {
-        registered, action, channelAction, settings, place, requests, pages, toasts, switchAccount, unload,
+        registered, action, channelAction, userAction, settings, place, requests, scopedRequests, pages, toasts, switchAccount, unload,
         get removed() { return removed.has("guild"); },
         get channelRemoved() { return removed.has("channel"); },
+        get userRemoved() { return removed.has("user"); },
         disable() { settings.permissionsViewerEnabled = false; schema.onChange(); },
+        sort(value) { settings.permissionsViewerSortOrder = value; sort.onChange(); },
         async press(selected = context) { action?.onPress(selected); await setImmediate(); },
-        async pressChannel(selected = channelContext) { channelAction?.onPress(selected); await setImmediate(); }
+        async pressChannel(selected = channelContext) { channelAction?.onPress(selected); await setImmediate(); },
+        async pressUser(selected) { userAction?.onPress(selected); await setImmediate(); }
     };
 }
 
@@ -297,4 +308,92 @@ test("throws away delayed channel data after navigation or a switch and revokes 
     old.onPress();
     assert.equal(f.pages.length, 1);
     assert.equal(f.pages[0].revoked, true);
+});
+
+const selectedUser = id(20);
+const memberContext = { id: selectedUser, userId: selectedUser, currentUserId: owner, channelId: foregroundChannel, target: "user", guildId: foregroundGuild };
+const memberPath = "/guilds/" + foregroundGuild + "/members/" + selectedUser;
+const guildPath = "/guilds/" + foregroundGuild;
+const guildEveryone = { ...everyone, id: foregroundGuild, permissions: "1024" };
+const member = { user: { id: selectedUser, username: "test" }, nick: " Membre\u202e visible ", roles: [id(1), id(2)] };
+const guild = {
+    id: foregroundGuild, owner_id: owner,
+    roles: [guildEveryone, role(1, "2048"), role(2, "3072"), role(3, "8")]
+};
+
+test("the member menu reads exactly the selected account's member and guild, with a choice of attribution order", async () => {
+    const f = fixture({ scopedResponder: (_account, path) => path === memberPath ? ok(member) : ok(guild) });
+    assert.equal(f.userAction.visible(memberContext), true);
+    assert.deepEqual(f.scopedRequests, []);
+    await f.pressUser(memberContext);
+    assert.deepEqual(f.scopedRequests, [[owner, memberPath], [owner, guildPath]]);
+    assert.deepEqual(f.requests, []);
+    const summary = f.pages[0];
+    assert.equal(summary.title, "Permissions du membre");
+    assert.match(summary.sections[0].title, /^Membre +visible$/u);
+    namedButton(summary, "Origine des permissions").onPress();
+    const high = f.pages[1];
+    assert.match(high.sections[0].text, /Envoyer des messages · Rôle 2/u);
+    assert.match(high.sections[0].text, /Voir les salons · Rôle 2/u);
+    assert.doesNotMatch(high.sections[0].text, /Administrateur|Rôle 3/u);
+    f.sort("1");
+    assert.equal(high.revoked, true);
+    await f.pressUser(memberContext);
+    namedButton(f.pages.at(-1), "Origine des permissions").onPress();
+    const low = f.pages.at(-1);
+    assert.match(low.sections[0].text, /Envoyer des messages · Rôle 1/u);
+    assert.match(low.sections[0].text, /Voir les salons · @everyone/u);
+    namedButton(low, "Retour au membre").onPress();
+    namedButton(f.pages.at(-1), "Rôles attribués").onPress();
+    const roles = f.pages.at(-1);
+    assert.deepEqual(buttons(roles).map(button => button.label), ["Rôle 2", "Rôle 1", "@everyone", "Retour au membre"]);
+    roles.onClose();
+    assert.equal(roles.revoked, true);
+    f.unload();
+    assert.equal(f.userRemoved, true);
+});
+
+test("member details recognize proprietor and administrator and refuse unknown roles or a wrong member", async () => {
+    const proprietor = fixture({ scopedResponder: (_account, path) =>
+        path === memberPath ? ok(member) : ok({ ...guild, owner_id: selectedUser }) });
+    await proprietor.pressUser(memberContext);
+    assert.match(proprietor.pages[0].sections[0].text, /Propriétaire/u);
+    const admin = fixture({ permissionsSortOrder: 1, scopedResponder: (_account, path) =>
+        path === memberPath ? ok({ ...member, roles: [id(3)] }) : ok(guild) });
+    assert.equal(admin.settings.permissionsViewerSortOrder, "1");
+    await admin.pressUser(memberContext);
+    assert.match(admin.pages[0].sections[0].text, /Administrateur/u);
+    for (const invalid of [
+        { ...member, user: { id: owner } }, { ...member, guild_id: visibleGuild },
+        { ...member, roles: [id(4), id(4)] }, { ...member, roles: [id(4)] }, { ...member, roles: [foregroundGuild] }
+    ]) {
+        const f = fixture({ scopedResponder: (_account, path) => path === memberPath ? ok(invalid) : ok(guild) });
+        await f.pressUser(memberContext);
+        assert.equal(f.pages.length, 0);
+        assert.match(f.toasts[0], /Impossible de vérifier/u);
+    }
+});
+
+test("member workflow stays hidden outside the active guild and discards a pending response after an account switch", async () => {
+    assert.equal(fixture().userAction, undefined);
+    const waiting = Promise.withResolvers();
+    let consumed = false;
+    const f = fixture({ scopedResponder: () => waiting.promise });
+    for (const invalid of [
+        { ...memberContext, id: selectedUser + "?query=1" }, { ...memberContext, currentUserId: otherAccount },
+        { ...memberContext, userId: owner }, { ...memberContext, guildId: visibleGuild }, { ...memberContext, channelId: id(1) }
+    ]) {
+        assert.equal(f.userAction.visible(invalid), false);
+        await f.pressUser(invalid);
+    }
+    assert.deepEqual(f.scopedRequests, []);
+    f.userAction.onPress(memberContext);
+    f.userAction.onPress(memberContext);
+    assert.deepEqual(f.scopedRequests, [[owner, memberPath]]);
+    f.switchAccount(otherAccount);
+    f.place.currentUserId = otherAccount;
+    waiting.resolve({ status: 200, ok: true, text() { consumed = true; return JSON.stringify(member); } });
+    await setImmediate();
+    assert.equal(consumed, false);
+    assert.equal(f.pages.length, 0);
 });

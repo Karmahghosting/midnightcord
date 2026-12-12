@@ -10,6 +10,7 @@ import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterBlockedUsers } from "./better-blocked-users.mts";
 import { registerBetterInvites } from "./better-invites.mts";
 import { registerBetterRoleDot } from "./better-role-dot.mts";
+import { registerClickableRoles } from "./clickable-roles.mts";
 import { registerBetterRoleContext } from "./better-role-context.mts";
 import { registerBetterSessions } from "./better-sessions.mts";
 import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
@@ -89,6 +90,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
         [registerBiggerStreamPreview(host, preferences.BiggerStreamPreview), "biggerStreamPreviewEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
@@ -119,7 +121,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai, "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
-        [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
+        [registerPermissionsViewer(host, { ...preferences.PermissionsViewer, enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
         [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],

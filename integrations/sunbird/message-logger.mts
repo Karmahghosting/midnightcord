@@ -52,9 +52,13 @@ type Journal = {
     revision: number;
 };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; options?: Record<string, unknown>; };
+type UserMenuContext = { target: "user"; id: string; userId?: string; currentUserId: string | null; };
 type MessageContext = Place & { messageId: string; message?: MessageEvent & {
     type?: number; flags?: number; webhook_id?: string | null; deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
 }; };
+type AuthorHistorySelection = { author: string; scope: MessageLogScope; } & (
+    { live: Journal; saved?: never; } | { live?: never; saved: MessageLogSnapshot; }
+);
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
@@ -91,6 +95,9 @@ interface Host {
         currentPlace?(): Place;
         supportsRevocablePageInput?: true;
         openRevocablePage?(options: HistoryPage): { revoke(): void; };
+        addMenuAction?(options: {
+            target: "user"; label: string; visible(context: UserMenuContext): boolean; onPress(context: UserMenuContext): void;
+        }): void | (() => void);
         addMessageAction?(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): void | (() => void);
@@ -143,6 +150,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let consent: object | undefined;
     let archiveOperation: object | undefined;
     let savedView: MessageLogSnapshot | undefined;
+    let authorMenuSelection: AuthorHistorySelection | undefined;
+    let authorMenuRequest: object | undefined;
     let page: { revoke(): void; } | undefined;
     let exclusionPage: { revoke(): void; } | undefined;
     let exclusionView = 0;
@@ -278,6 +287,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function close() {
         view++;
+        authorMenuSelection = undefined;
+        authorMenuRequest = undefined;
         const previous = page;
         page = undefined;
         try { previous?.revoke(); } catch { }
@@ -400,6 +411,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function openSaved(snapshot: MessageLogSnapshot, position = 0, selection = defaultView) {
+        const alreadyOpen = savedView === snapshot;
         savedView = snapshot;
         const currentSaved = () => {
             if (savedView !== snapshot) return false;
@@ -419,7 +431,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 catch { if (savedView === snapshot) { savedView = undefined; close(); } return; }
             }
         };
-        void monitor();
+        if (!alreadyOpen) void monitor();
     }
 
     async function eraseSavedMessages(
@@ -806,7 +818,64 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return expected.events.some(entry => entry.messageId === id);
     }
 
-    const messageActions = [
+    function authorMenuTarget(context: UserMenuContext, scope: MessageLogScope) {
+        return context?.target === "user" && isSnowflake(context.id) && context.userId === context.id
+            && context.currentUserId === scope.accountId ? context.id : undefined;
+    }
+
+    function hasAuthorHistory(entries: readonly MessageLogEntry[], author: string) {
+        return entries.some(entry => entry.authorId === author);
+    }
+
+    function eligibleSavedAuthor(snapshot: MessageLogSnapshot, scope: MessageLogScope, author: string) {
+        const now = Date.now();
+        return snapshot === savedView && sameLogScope(snapshot.scope, scope) && now >= snapshot.savedAt && now < snapshot.expiresAt
+            && hasAuthorHistory(snapshot.entries, author);
+    }
+
+    function selectAuthorHistory(context: UserMenuContext): AuthorHistorySelection | undefined {
+        const scope = selected();
+        const author = scope && authorMenuTarget(context, scope);
+        if (!scope || !author) return;
+        const saved = savedView;
+        if (archive && saved && eligibleSavedAuthor(saved, scope, author)) return { scope, author, saved };
+        const live = journal;
+        if (live && current(live) && hasAuthorHistory(live.events, author)) return { scope, author, live };
+    }
+
+    async function openAuthorHistory(context: UserMenuContext) {
+        const choice = authorMenuSelection;
+        authorMenuSelection = undefined;
+        if (!choice || choice.author !== authorMenuTarget(context, choice.scope) || !sameLogScope(choice.scope, selected())) return;
+        const { scope, author } = choice;
+        const ticket = authorMenuRequest = {};
+        const stillSelected = () => authorMenuRequest === ticket && sameLogScope(scope, selected());
+        const selection: HistoryView = { filter: { kind: "all", query: `from:${author}` } };
+        try {
+            if (choice.live) {
+                if (!current(choice.live) || !hasAuthorHistory(choice.live.events, author)) return;
+                const verified = await verifyMessageLoggerCapture(cache, scope, choice.live.excludedChannels);
+                if (verified === "verified" && stillSelected() && current(choice.live) && hasAuthorHistory(choice.live.events, author)) {
+                    display(choice.live, 0, selection);
+                }
+            } else if (archive && !archiveOperation && eligibleSavedAuthor(choice.saved, scope, author)
+                && await verifyMessageLogScope(cache, scope) && stillSelected() && !archiveOperation
+                && eligibleSavedAuthor(choice.saved, scope, author) && archive.matchesStored(choice.saved, Date.now())) {
+                openSaved(choice.saved, 0, selection);
+            }
+        } catch { }
+        finally { if (authorMenuRequest === ticket) authorMenuRequest = undefined; }
+    }
+
+    const menuActions = [
+        ui.addMenuAction?.({
+            target: "user", label: "Historique de cet auteur dans ce salon",
+            visible(context) {
+                authorMenuSelection = selectAuthorHistory(context);
+                return authorMenuSelection !== undefined;
+            },
+            onPress(context) { void openAuthorHistory(context); }
+        }),
         ui.addMessageAction?.({
             label: "Suivre ce message dans le journal",
             visible(context) {
@@ -898,7 +967,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         active = false;
         closeExclusions();
         stop();
-        for (const remove of messageActions) remove?.();
+        for (const remove of menuActions) remove?.();
         removeCommand?.();
     });
 

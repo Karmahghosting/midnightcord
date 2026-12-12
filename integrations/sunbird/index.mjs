@@ -417,7 +417,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (typeof host.ui.notify === "function"
         && typeof host.storage?.get === "function" && typeof host.storage.set === "function"
         && pluginHost.sleep && pluginHost.onAccountSwitch && pluginHost.onUnload) {
-        addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
+        const reminderHost = typeof registerDesktopTools === "function" ? { ...pluginHost, stores: host.stores } : pluginHost;
+        addModule(registerMessageReminders(reminderHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
     for (const [key, accessors] of writableSettings) {
