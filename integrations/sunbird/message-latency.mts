@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-type Refresh = { update?: () => void; };
+import { isSnowflake } from "./portable-settings.mjs";
+
+type Remover = (() => void) & { update?(messageId?: string): void; };
 type SettingSpec = {
     title: string;
     onChange(): void;
@@ -16,22 +18,20 @@ interface Message {
 interface Host {
     settings: { define(schema: Record<string, SettingSpec>): Record<string, number | boolean>; };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
-            render(context: { message?: Message; currentUserId?: string | null; }): string | undefined;
-        }): Refresh;
+            render(context: { messageId?: string; message?: Message | null; currentUserId?: string | null; }): string | undefined;
+        }): Remover;
     };
+    onUnload?(cleanup: () => void): void;
 }
 
 const legacyAndroidOffset = 1_471_228_928;
 const oneDay = 86_400_000;
-const maxSnowflake = (1n << 64n) - 1n;
-
 function timeFromSnowflake(value: unknown) {
-    if (typeof value !== "string" || !/^\d{17,20}$/.test(value)) return;
-    const id = BigInt(value);
-    if (id > maxSnowflake) return;
-    return Number(id >> 22n);
+    if (isSnowflake(value)) return Number(BigInt(value) >> 22n);
 }
 
 function formatDelay(milliseconds: number, precision: boolean) {
@@ -51,8 +51,10 @@ interface Preferences {
 }
 
 export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
-    if (typeof host.ui.addMessageAccessory !== "function") return;
-    let accessory: Refresh | undefined;
+    const nativeDesktop = host.ui.isNativeDesktopMessageAccessory === true;
+    if (typeof host.ui.addMessageAccessory !== "function" || (nativeDesktop && host.ui.supportsMessageAccessoryHeader !== true)) return;
+    let active = true;
+    let accessory: Remover | undefined;
     const redraw = () => { accessory?.update?.(); };
     const settings = host.settings.define({
         messageLatencyEnabled: { type: "switch", title: "Afficher le délai des messages", default: defaults.enabled === true, onChange: redraw },
@@ -64,9 +66,13 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
 
     accessory = host.ui.addMessageAccessory({
         placement: "header",
-        render({ message, currentUserId }) {
-            if (!settings.messageLatencyEnabled || !message?.author || message.author.bot) return;
-            if (settings.messageLatencyIgnoreSelf && currentUserId && message.author.id === currentUserId) return;
+        render({ messageId, message, currentUserId }) {
+            if (!active || settings.messageLatencyEnabled !== true || !isSnowflake(message?.id)
+                || !isSnowflake(message.author?.id) || message.author.bot) return;
+            const desktop = host.ui.isNativeDesktopMessageAccessory === true;
+            if (messageId == null ? desktop : messageId !== message.id) return;
+            if (settings.messageLatencyIgnoreSelf && (message.author.id === currentUserId
+                || (desktop && !isSnowflake(currentUserId)))) return;
             const sent = timeFromSnowflake(message.nonce);
             const received = timeFromSnowflake(message.id);
             if (sent === undefined || received === undefined) return;
@@ -84,6 +90,11 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
             return (corrected < 0 ? "Horloge en avance de " : "Délai d’envoi estimé de ")
                 + formatted + (legacy ? " · ancien client Android probable" : "");
         }
+    });
+    host.onUnload?.(() => {
+        active = false;
+        accessory?.();
+        accessory = undefined;
     });
 
     return {

@@ -16,7 +16,7 @@ function context(fields = {}) {
     return { messageId, message: { id: messageId, type: 0, author: { id: webhookId }, webhook_id: webhookId, ...fields } };
 }
 
-function fixture(preferences) {
+function fixture(preferences, nativeHeader) {
     let schema, accessory, unload;
     let removed = 0;
     let updated = 0;
@@ -30,6 +30,7 @@ function fixture(preferences) {
             }
         },
         ui: {
+            ...(nativeHeader !== undefined && { isNativeDesktopMessageAccessory: true, supportsMessageAccessoryHeader: nativeHeader }),
             addMessageAccessory(options) {
                 accessory = options;
                 const remove = () => { removed++; };
@@ -77,6 +78,7 @@ test("preserves the original chat visibility, custom label and followed-announce
 
 test("labels only the matching documented webhook author and ignores other users and applications", () => {
     const view = fixture({ enabled: true });
+    assert.deepEqual(view.accessory.render(context({ application_id: null, interaction_metadata: null })), { text: "Webhook" });
     for (const row of [
         context({ author: { id: otherId }, webhook_id: undefined }),
         context({ author: { id: otherId } }),
@@ -87,6 +89,15 @@ test("labels only the matching documented webhook author and ignores other users
         { messageId },
         { ...context(), messageId: otherId }
     ]) assert.equal(view.accessory.render(row), null);
+});
+
+test("respects the native header capability while retaining the rich accessory path", () => {
+    const unavailable = fixture({ enabled: true }, false);
+    assert.equal(unavailable.module, undefined);
+    assert.equal(unavailable.accessory, undefined);
+    const native = fixture({ enabled: true }, true);
+    assert.equal(native.accessory.placement, "header");
+    assert.deepEqual(native.accessory.render(context()), { text: "Webhook" });
 });
 
 test("removes its own accessory exactly once and ignores stale rendering or updates", () => {

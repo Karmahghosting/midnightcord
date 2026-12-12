@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 interface MessageContext {
     messageId: string;
     message?: {
@@ -11,7 +13,7 @@ interface MessageContext {
         flags?: number;
         author?: { id: string; };
         webhook_id?: string;
-        application_id?: string;
+        application_id?: string | null;
         interaction_metadata?: unknown;
         message_reference?: object | null;
     };
@@ -38,6 +40,8 @@ interface Host {
         };
     };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
             render(context: MessageContext): { text: string; } | null;
@@ -54,11 +58,6 @@ interface Preferences {
 const defaultLabel = "Webhook";
 const isCrosspost = 1 << 1;
 
-function isSnowflake(value: unknown): value is string {
-    return typeof value === "string" && /^[1-9]\d{16,19}$/.test(value)
-        && (value.length < 20 || value <= "18446744073709551615");
-}
-
 function webhookLabel(value: unknown) {
     if (typeof value !== "string" || value.length > 32 || /[\p{C}]/u.test(value)) return defaultLabel;
     return value.trim() || defaultLabel;
@@ -66,14 +65,15 @@ function webhookLabel(value: unknown) {
 
 function isWebhookMessage({ message, messageId }: MessageContext, includeFollowed: boolean) {
     if (!isSnowflake(messageId) || message?.id !== messageId || !isSnowflake(message.webhook_id)
-        || message.author?.id !== message.webhook_id || message.application_id !== undefined || message.interaction_metadata !== undefined) return false;
+        || message.author?.id !== message.webhook_id || message.application_id != null || message.interaction_metadata != null) return false;
     const followed = (typeof message.flags === "number" && (message.flags & isCrosspost) !== 0)
         || (message.type === 0 && Boolean(message.message_reference));
     return includeFollowed || !followed;
 }
 
 export function registerMoreUserTags(host: Host, preferences: Preferences = {}) {
-    if (typeof host.ui.addMessageAccessory !== "function") return;
+    if (typeof host.ui.addMessageAccessory !== "function"
+        || (host.ui.isNativeDesktopMessageAccessory === true && host.ui.supportsMessageAccessoryHeader !== true)) return;
     let active = true;
     let accessory: Remover | undefined;
     function redraw() {

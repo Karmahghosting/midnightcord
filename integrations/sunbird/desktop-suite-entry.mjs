@@ -52,7 +52,7 @@ import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
 
-function registerDesktopTools(pluginHost, readViewIconOptions) {
+function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const host = {
         ...pluginHost,
         native: phoenix.native,
@@ -90,7 +90,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
-        [registerMessageLinkEmbeds(host, preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
+        [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [registerMessageLogger(host, preferences.MessageLogger), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
@@ -108,7 +108,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
-        [registerTimezones(host, moment.tz, preferences.Timezones), "timezonesEnabled"],
+        [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],

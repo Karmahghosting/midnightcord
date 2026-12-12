@@ -37,6 +37,9 @@ function fixture(preferences, capabilities = { inline: true, menu: true }) {
             }
         },
         ui: {
+            ...(capabilities.nativeHeader !== undefined && {
+                isNativeDesktopMessageAccessory: true, supportsMessageAccessoryHeader: capabilities.nativeHeader
+            }),
             ...(capabilities.inline && {
                 addMessageAccessory(options) {
                     accessory = options;
@@ -115,4 +118,25 @@ test("offers only supported placements and gracefully adapts the migrated prefer
     assert.deepEqual(menuOnly.schema.showTimeoutDurationDisplayStyle.options.map(({ value }) => value), ["tooltip"]);
     assert.equal(menuOnly.accessory, undefined);
     assert.equal(menuOnly.action.visible(context()), true);
+});
+
+test("desktop headers use plain text and leave the message action intact if native headers are missing", () => {
+    const native = fixture({ enabled: true }, { inline: true, menu: true, nativeHeader: true });
+    const rendered = native.accessory.render(context());
+    assert.match(rendered.text, /^Fin du timeout · \d{2}\/\d{2}\/2026 à \d{2}:\d{2}:\d{2}$/);
+    assert.equal(rendered.markup, undefined);
+    assert.equal(native.action.visible(context()), true);
+    native.action.onPress(context());
+    assert.match(native.sheets[0].text, /^Temps restant estimé · 1 j 1 h 2 min 10 s/);
+    native.setTime(Date.parse(deadline));
+    assert.equal(native.accessory.render(context()), undefined);
+    assert.equal(native.action.visible(context()), false);
+    native.unload();
+    native.unload();
+    assert.equal(native.removals, 2);
+
+    const noHeader = fixture({ enabled: true }, { inline: true, menu: true, nativeHeader: false });
+    assert.equal(noHeader.accessory, undefined);
+    assert.deepEqual(noHeader.schema.showTimeoutDurationDisplayStyle.options.map(({ value }) => value), ["tooltip"]);
+    assert.equal(noHeader.action.visible(context()), true);
 });

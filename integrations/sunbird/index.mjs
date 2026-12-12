@@ -38,6 +38,7 @@ import { registerMessageLinkTooltip } from "./message-link-tooltip.mts";
 import { registerMessageReminders } from "./message-reminders.mts";
 import { registerMoreCommands } from "./more-commands.mts";
 import { registerMoreUserTags } from "./more-user-tags.mts";
+import { createNativeMessageAccessoryCache, withNativeMessageAccessory } from "./native-message-accessory-cache.mts";
 import { registerNoBulletPoints } from "./no-bullet-points.mts";
 import { registerNoPendingCount } from "./no-pending-count.mts";
 import { registerNormalizeMessageLinks } from "./normalize-message-links.mts";
@@ -222,10 +223,13 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         moduleStates.set(module, { setting, enabledValue });
     }
 
+    const nativeMessageCache = registerDesktopTools && createNativeMessageAccessoryCache(host);
+    const withMessage = (target, key, projection) => registerDesktopTools
+        ? withNativeMessageAccessory(target, nativeMessageCache, () => storedSettings?.[key] === true, projection) : target;
     const desktopTools = registerDesktopTools?.(pluginHost, () => {
         if (storedSettings?.viewIconsEnabled !== true) return;
         return { format: storedSettings.viewIconsFormat, imgSize: storedSettings.viewIconsImgSize };
-    }) ?? [];
+    }, withMessage) ?? [];
     for (const [module, setting] of desktopTools) addModule(module, setting);
 
     addModule(registerUnitConverter(pluginHost, preferences.UnitConverter), "unitConverterEnabled");
@@ -242,23 +246,23 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             if (hidden) compactMode?.invalidateContext();
         });
     }
-    const latency = registerMessageLatency(pluginHost, preferences.MessageLatency);
+    const latency = registerMessageLatency(withMessage(pluginHost, "messageLatencyEnabled", "header"), preferences.MessageLatency);
     addModule(latency, "messageLatencyEnabled");
-    const replyTimestamp = registerReplyTimestamp(pluginHost, preferences.ReplyTimestamp);
+    const replyTimestamp = registerReplyTimestamp(withMessage(pluginHost, "replyTimestampEnabled", "reply"), preferences.ReplyTimestamp);
     addModule(replyTimestamp, "replyTimestampEnabled");
-    const realtimeTimestamps = registerRealtimeTimestamps(pluginHost, preferences.RealtimeTimestamps);
+    const realtimeTimestamps = registerRealtimeTimestamps(withMessage(pluginHost, "realtimeTimestampsEnabled", "header"), preferences.RealtimeTimestamps);
     addModule(realtimeTimestamps, "realtimeTimestampsEnabled");
-    const customTimestamps = registerCustomTimestamps(pluginHost, preferences.CustomTimestamps);
+    const customTimestamps = registerCustomTimestamps(withMessage(pluginHost, "customTimestampsEnabled", "header"), preferences.CustomTimestamps);
     addModule(customTimestamps, "customTimestampsEnabled");
-    const showBadgesInChat = registerShowBadgesInChat(pluginHost, preferences.ShowBadgesInChat);
+    const showBadgesInChat = registerShowBadgesInChat(withMessage(pluginHost, "showBadgesInChatEnabled", "header"), preferences.ShowBadgesInChat);
     addModule(showBadgesInChat, "showBadgesInChatEnabled");
     const showMeYourName = registerShowMeYourName(pluginHost, preferences.ShowMeYourName);
     addModule(showMeYourName, "showMeYourNameEnabled");
-    const showTimeoutDuration = registerShowTimeoutDuration(pluginHost, preferences.ShowTimeoutDuration);
+    const showTimeoutDuration = registerShowTimeoutDuration(withMessage(pluginHost, "showTimeoutDurationEnabled", "header"), preferences.ShowTimeoutDuration);
     addModule(showTimeoutDuration, "showTimeoutDurationEnabled");
     const dearrow = registerDearrow(pluginHost, preferences.Dearrow);
     addModule(dearrow, "dearrowEnabled");
-    const messageColors = registerMessageColors(pluginHost, preferences.MessageColors);
+    const messageColors = registerMessageColors(withMessage(pluginHost, "messageColorsEnabled", "body"), preferences.MessageColors);
     addModule(messageColors, "messageColorsEnabled");
     const markdownTables = registerMarkdownTables(pluginHost, preferences.MarkdownTables);
     addModule(markdownTables, "markdownTablesEnabled");
@@ -272,15 +276,15 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(copyFileContents, "copyFileContentsEnabled");
     const voiceDownload = registerVoiceDownload(pluginHost, preferences.VoiceDownload);
     addModule(voiceDownload, "voiceDownloadEnabled");
-    const richMagnetLinks = registerRichMagnetLinks(pluginHost, preferences.RichMagnetLinks);
+    const richMagnetLinks = registerRichMagnetLinks(withMessage(pluginHost, "richMagnetLinksEnabled", "body"), preferences.RichMagnetLinks);
     addModule(richMagnetLinks, "richMagnetLinksEnabled");
     const reverseImageSearch = registerReverseImageSearch(pluginHost, preferences.ReverseImageSearch);
     addModule(reverseImageSearch, "reverseImageSearchEnabled");
     const revealAllSpoilers = registerRevealAllSpoilers(pluginHost, preferences.RevealAllSpoilers);
     addModule(revealAllSpoilers, "revealAllSpoilersEnabled");
-    const moreUserTags = registerMoreUserTags(pluginHost, preferences.MoreUserTags);
+    const moreUserTags = registerMoreUserTags(withMessage(pluginHost, "moreUserTagsEnabled", "header"), preferences.MoreUserTags);
     addModule(moreUserTags, "moreUserTagsEnabled");
-    const pinIcon = registerPinIcon(pluginHost, preferences.PinIcon);
+    const pinIcon = registerPinIcon(withMessage(pluginHost, "pinIconEnabled", "header"), preferences.PinIcon);
     addModule(pinIcon, "pinIconEnabled");
     const quickCss = registerQuickCss(pluginHost);
     addModule(quickCss);
@@ -291,15 +295,15 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(spotifyIdleActivity, "spotifyActivityWhenIdleEnabled");
     const spotifyVoicePlayback = registerSpotifyVoicePlayback(pluginHost, preferences.SpotifyCrack);
     addModule(spotifyVoicePlayback, "spotifyVoicePlaybackEnabled");
-    const toneIndicators = registerToneIndicators(pluginHost, preferences.ToneIndicators);
+    const toneIndicators = registerToneIndicators(withMessage(pluginHost, "toneIndicatorsEnabled", "body"), preferences.ToneIndicators);
     addModule(toneIndicators, "toneIndicatorsEnabled");
     const viewIcons = registerViewIcons(pluginHost, preferences.ViewIcons);
     addModule(viewIcons, "viewIconsEnabled");
-    const imageLink = registerImageLink(pluginHost, preferences.ImageLink);
+    const imageLink = registerImageLink(withMessage(pluginHost, "imageLinkEnabled", "media"), preferences.ImageLink);
     addModule(imageLink, "imageLinkEnabled");
     const uncompressedImages = registerUncompressedImages(pluginHost, preferences.UncompressedImages);
     addModule(uncompressedImages, "uncompressedImagesEnabled");
-    const betterGifAltText = registerBetterGifAltText(pluginHost, preferences.BetterGifAltText);
+    const betterGifAltText = registerBetterGifAltText(withMessage(pluginHost, "betterGifAltTextEnabled", "media"), preferences.BetterGifAltText);
     addModule(betterGifAltText, "betterGifAltTextEnabled");
     const avatarViewer = registerAvatarViewer(pluginHost, preferences.ViewIcons);
     addModule(avatarViewer, "viewIconsNativeViewerEnabled");

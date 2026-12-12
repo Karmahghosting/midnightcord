@@ -37,7 +37,10 @@ type ZoneMap = Map<string, string>;
 
 interface Host {
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
         currentPlace?(): CurrentPlace;
         addMenuAction?(options: {
             target: "user"; label: string; visible(context: MenuContext): boolean; onPress(context: MenuContext): void;
@@ -45,7 +48,7 @@ interface Host {
         addMessageAccessory?(options: {
             placement: "header"; render(context: MessageContext): { text: string; } | null;
         }): Decoration;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         toast?(text: string): void;
     };
     settings: { define(schema: Record<SettingKey, Switch>): Readonly<Record<SettingKey, boolean>>; };
@@ -60,11 +63,18 @@ const maxNames = 1024;
 const maxQuery = 72;
 const maxResults = 6;
 const zoneName = /^[A-Za-z][A-Za-z0-9_+/-]{0,71}$/;
-const zonedIso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const zonedIso = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
 const formatTime = (number: number) => String(number).padStart(2, "0");
 
 function normalQuery(input: string) {
     return input.normalize("NFD").replace(/\p{M}/gu, "").replace(/[ _-]+/g, " ").trim().toLowerCase();
+}
+
+function messageTime(timestamp: unknown) {
+    if (typeof timestamp !== "string" || !zonedIso.test(timestamp)) return;
+    const calendar = timestamp.slice(0, 10);
+    const day = new Date(calendar + "T00:00:00.000Z");
+    if (Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === calendar) return Date.parse(timestamp);
 }
 
 function readZones(storage: NonNullable<Host["storage"]>, knownNames: ReadonlySet<string>, account: string) {
@@ -106,10 +116,12 @@ export function registerTimezones(host: Host, data: TimezoneData, defaults: {
 } = {}, now = Date.now) {
     const { ui, storage } = host;
     if (ui.supportsRevocablePageInput !== true || typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function"
-        || typeof ui.addMessageAccessory !== "function" || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function"
         || typeof storage?.get !== "function" || typeof storage.set !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof data.names !== "function" || typeof data.zone !== "function") return;
+    const canDrawHeader = typeof ui.addMessageAccessory === "function"
+        && (ui.isNativeDesktopMessageAccessory !== true || ui.supportsMessageAccessoryHeader === true);
 
     const currentPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
@@ -261,7 +273,16 @@ export function registerTimezones(host: Host, data: TimezoneData, defaults: {
         }] });
 
         closePage();
-        shown = { ticket, page: open({ title: "Fuseau horaire local", sections: headings }) };
+        shown = {
+            ticket,
+            page: open({
+                title: "Fuseau horaire local",
+                sections: headings,
+                ...(ui.supportsRevocablePageOnClose === true && { onClose() {
+                    if (shown?.ticket === ticket) shown = undefined;
+                } })
+            })
+        };
     }
 
     function selected(context: MenuContext) {
@@ -280,7 +301,7 @@ export function registerTimezones(host: Host, data: TimezoneData, defaults: {
             catch { toast("Impossible d’ouvrir les fuseaux horaires."); }
         }
     });
-    accessory = ui.addMessageAccessory({
+    accessory = canDrawHeader ? ui.addMessageAccessory!({
         placement: "header",
         render(context) {
             const state = place();
@@ -289,18 +310,19 @@ export function registerTimezones(host: Host, data: TimezoneData, defaults: {
                 || !isSnowflake(context.messageId) || message?.id !== context.messageId || message.channel_id !== state.channelId
                 || (context.channelId != null && context.channelId !== state.channelId)
                 || (context.currentUserId != null && context.currentUserId !== state.currentUserId)
-                || !isSnowflake(message.author?.id) || (message.author.id === state.currentUserId && !settings.timezonesShowOwnTimezone)
-                || typeof message.timestamp !== "string" || !zonedIso.test(message.timestamp)) return null;
+                || !isSnowflake(message.author?.id) || (message.author.id === state.currentUserId && !settings.timezonesShowOwnTimezone)) return null;
+            const timestamp = messageTime(message.timestamp);
+            if (timestamp === undefined) return null;
             const name = zones(state.currentUserId)?.get(message.author.id);
             if (!name) return null;
             try {
                 const zone = lookupZone(name);
                 if (!zone) return null;
-                const text = displayAt(zone, Date.parse(message.timestamp), settings.timezonesTwentyFourHourFormat, settings.timezonesShowTimezoneInfo);
+                const text = displayAt(zone, timestamp, settings.timezonesTwentyFourHourFormat, settings.timezonesShowTimezoneInfo);
                 return text ? { text: "(" + text + ")" } : null;
             } catch { return null; }
         }
-    });
+    }) : undefined;
 
     host.onAccountSwitch(id => {
         trackedAccount = isSnowflake(id) ? id : null;
@@ -309,11 +331,16 @@ export function registerTimezones(host: Host, data: TimezoneData, defaults: {
         refresh();
     });
     host.onUnload(() => {
+        if (!active) return;
         active = false;
         local = undefined;
         closePage();
         try { removeMenu(); } finally { accessory?.(); }
         accessory = undefined;
     });
-    return { title: "Timezones", description: "Affiche l’heure locale des auteurs selon les fuseaux attribués sur cet appareil." };
+    return {
+        title: "Timezones",
+        description: canDrawHeader ? "Affiche l’heure locale des auteurs selon les fuseaux attribués sur cet appareil."
+            : "Gère les fuseaux horaires attribués aux utilisateurs sur cet appareil."
+    };
 }

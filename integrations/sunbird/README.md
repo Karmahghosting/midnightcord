@@ -14,6 +14,8 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 
 ## Profils, messages et apparence
 
+Sur Discord pour Windows, la suite complète les accessoires avec les champs nécessaires du message dans le cache du compte actif. Elle se limite au salon affiché et écarte les messages masqués ou supprimés. Les modules qui se placent dans l’en-tête exigent que le SDK fournisse cet emplacement.
+
 - **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. ShowID affiche aussi l’identifiant dans l’onglet principal du profil quand le SDK le fournit.
 - **ForceOwnerCrown** identifie le propriétaire du serveur par une couronne sur ses messages, à partir du cache local du compte actif. Son emplacement dépend du rendu natif de l’hôte.
 - **MutualGroupDMs** ajoute l’onglet **Groupes en commun** au profil. Son bouton ouvre les groupes de DM partagés visibles dans le cache du compte actif. La copie du lien vérifie à nouveau le groupe.

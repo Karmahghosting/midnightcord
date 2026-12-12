@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 interface MessageContext {
     messageId: string;
-    message?: { id: string; channel_id: string; timestamp: string; };
+    channelId?: string | null;
+    message?: { id: string; channel_id: string; timestamp: string; } | null;
 }
 interface Remover { (): void; update?(messageId?: string): void; }
 interface Host {
@@ -18,6 +21,8 @@ interface Host {
         }): { readonly realtimeTimestampsEnabled: boolean; readonly realtimeTimestampsFormat: string; };
     };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
             render(context: MessageContext): { text: string; } | null;
@@ -34,11 +39,6 @@ const formats = [
 ];
 const discordEpoch = 1_420_070_400_000;
 const timestampPattern = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
-
-function isSnowflake(value: unknown): value is string {
-    return typeof value === "string" && /^[1-9]\d{16,19}$/.test(value)
-        && (value.length < 20 || value <= "18446744073709551615");
-}
 
 function supportedFormat(value: unknown) {
     return formats.find(format => format.value === value)?.value ?? formats[0].value;
@@ -68,7 +68,8 @@ function clockText(date: Date, format: string) {
 }
 
 export function registerRealtimeTimestamps(host: Host, preferences: { enabled?: boolean; format?: string; } = {}) {
-    if (typeof host.ui.addMessageAccessory !== "function") return;
+    const nativeDesktop = host.ui.isNativeDesktopMessageAccessory === true;
+    if (typeof host.ui.addMessageAccessory !== "function" || (nativeDesktop && host.ui.supportsMessageAccessoryHeader !== true)) return;
     let active = true;
     let accessory: Remover | undefined;
     function redraw() {
@@ -86,9 +87,10 @@ export function registerRealtimeTimestamps(host: Host, preferences: { enabled?: 
 
     accessory = host.ui.addMessageAccessory({
         placement: "header",
-        render({ message, messageId }) {
+        render({ message, messageId, channelId }) {
             if (!active || settings.realtimeTimestampsEnabled !== true || !isSnowflake(messageId)
-                || message?.id !== messageId || !isSnowflake(message.channel_id)) return null;
+                || message?.id !== messageId || !isSnowflake(message.channel_id)
+                || (channelId != null && channelId !== message.channel_id)) return null;
             const timestamp = parseTimestamp(message.timestamp);
             return timestamp ? { text: clockText(timestamp, supportedFormat(settings.realtimeTimestampsFormat)) } : null;
         }

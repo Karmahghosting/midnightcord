@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 interface MessageContext {
     messageId: string;
     message?: {
@@ -29,9 +31,11 @@ interface Host {
         }): { readonly showTimeoutDurationEnabled: boolean; readonly showTimeoutDurationDisplayStyle: string; };
     };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
-            render(context: MessageContext): { text: string; markup: true; } | undefined;
+            render(context: MessageContext): { text: string; markup?: true; } | undefined;
         }): Remover;
         addMessageAction?(options: {
             label: string;
@@ -50,7 +54,7 @@ const menu = "tooltip";
 const isoTimestamp = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
 
 function cachedDeadline({ message, messageId }: MessageContext, now: number) {
-    if (!message || message.id !== messageId || !/^[1-9]\d{16,19}$/.test(messageId)
+    if (!message || message.id !== messageId || !isSnowflake(messageId)
         || message.author?.bot || message.webhook_id || !Number.isFinite(now)) return;
     const raw = message.member?.communication_disabled_until;
     const match = typeof raw === "string" && isoTimestamp.exec(raw);
@@ -85,8 +89,10 @@ export function registerShowTimeoutDuration(
     now = Date.now
 ) {
     const { ui } = host;
+    const native = ui.isNativeDesktopMessageAccessory === true;
+    const canDrawHeader = typeof ui.addMessageAccessory === "function" && (!native || ui.supportsMessageAccessoryHeader === true);
     const styles: { value: string; label: string; }[] = [];
-    if (typeof ui.addMessageAccessory === "function") styles.push({ value: inline, label: "Dans l’en-tête du message" });
+    if (canDrawHeader) styles.push({ value: inline, label: "Dans l’en-tête du message" });
     if (typeof ui.addMessageAction === "function" && typeof ui.showSheet === "function") {
         styles.push({ value: menu, label: "Dans le menu du message" });
     }
@@ -109,23 +115,27 @@ export function registerShowTimeoutDuration(
     });
 
     function enabled(style: string) {
-        return active && settings.showTimeoutDurationEnabled && style === displayStyle(settings.showTimeoutDurationDisplayStyle);
+        return active && settings.showTimeoutDurationEnabled === true && style === displayStyle(settings.showTimeoutDurationDisplayStyle);
     }
-    accessory = ui.addMessageAccessory?.({
+    // Classic also exposes remaining time from its tooltip in the inline mode.
+    const showDurationAction = () => enabled(menu) || (native && enabled(inline));
+    accessory = canDrawHeader ? ui.addMessageAccessory!({
         placement: "header",
         render(context) {
             if (!enabled(inline)) return;
             const deadline = cachedDeadline(context, now());
             if (deadline) {
+                // Native header pieces draw plain text, including for grouped rows.
+                if (native) return { text: "Fin du timeout · " + formatDeadline(deadline) };
                 return { text: `Fin du timeout enregistrée · <t:${Math.ceil(deadline.getTime() / 1_000)}:R>`, markup: true };
             }
         }
-    });
+    }) : undefined;
     const action = typeof ui.showSheet === "function" ? ui.addMessageAction?.({
         label: "Afficher la durée du timeout",
-        visible: context => enabled(menu) && !!cachedDeadline(context, now()),
+        visible: context => showDurationAction() && !!cachedDeadline(context, now()),
         onPress(context) {
-            if (!enabled(menu)) return;
+            if (!showDurationAction()) return;
             const openedAt = now();
             const deadline = cachedDeadline(context, openedAt);
             if (!deadline) return;
@@ -139,6 +149,7 @@ export function registerShowTimeoutDuration(
     }) : undefined;
     host.onAccountSwitch?.(redraw);
     host.onUnload?.(() => {
+        if (!active) return;
         active = false;
         accessory?.();
         action?.();

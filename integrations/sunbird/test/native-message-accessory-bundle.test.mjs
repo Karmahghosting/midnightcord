@@ -1,0 +1,296 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+
+import { build } from "esbuild";
+
+const account = "123456789012345678";
+const otherAccount = "223456789012345678";
+const guild = "323456789012345678";
+const channel = "423456789012345678";
+const otherChannel = "523456789012345678";
+const author = "623456789012345678";
+const messageId = "723456789012345678";
+const foreignMessage = "823456789012345678";
+const hiddenMessage = "923456789012345678";
+const forgedMessage = "923456789012345679";
+const timestamp = new Date(2026, 11, 12, 12, 34, 56, 789).toISOString();
+const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
+
+const { outputFiles } = await build({
+    entryPoints: ["integrations/sunbird/desktop-suite-entry.mjs"], bundle: true, write: false,
+    format: "iife", platform: "neutral", target: "es2020", mainFields: ["main"],
+    define: {
+        MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
+        MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
+        MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
+        MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: "null",
+        MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: "false",
+        MIDNIGHTCORD_SUNBIRD_VERSION: "null"
+    }
+});
+
+function start(t, initialSettings, { direct = false } = {}) {
+    const db = new DatabaseSync(":memory:");
+    for (const table of ["meta", "guilds", "channels", "messages"]) {
+        db.exec(`CREATE TABLE ${table} (k TEXT NOT NULL PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`);
+    }
+    function put(table, k, row) {
+        db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?, ?)`).run(k, Buffer.from(JSON.stringify(row)));
+    }
+
+    const activeGuild = direct ? null : guild;
+    put("meta", "me", { id: account });
+    put("guilds", guild.padStart(20, "0"), { id: guild, properties: { id: guild } });
+    for (const id of [channel, otherChannel]) {
+        put("channels", key(activeGuild ?? "0", id), {
+            id, guild_id: activeGuild, type: direct ? 1 : 0, nsfw: false, ...(direct && { recipients: [{ id: author }] })
+        });
+    }
+
+    const place = { currentUserId: account, channelId: channel, ...(!direct && { guildId: guild }) };
+    const accessories = new Set();
+    const accountCallbacks = [];
+    const teardown = [];
+    const gateway = {
+        ready: "ready", messageCreate: "messageCreate", messageUpdate: "messageUpdate",
+        messageDelete: "messageDelete", messageDeleteBulk: "messageDeleteBulk"
+    };
+    let schema, pauseRead;
+    let queryCount = 0, redraws = 0;
+    const listeners = new Map();
+    const noop = () => () => {};
+    const phoenix = {
+        platform: "windows",
+        settings: { define(spec) {
+            assert.equal(schema, undefined, "the native bundle registers one Settings page");
+            schema = spec;
+            return Object.fromEntries(Object.entries(spec).map(([field, setting]) => [field, initialSettings[field] ?? setting.default]));
+        } },
+        commands: { register: noop },
+        gateway,
+        on(signal, callback) {
+            const registered = listeners.get(signal) ?? [];
+            registered.push(callback);
+            listeners.set(signal, registered);
+        },
+        onAccountSwitch(change) { accountCallbacks.push(change); },
+        onUnload(cleanup) { teardown.push(cleanup); },
+        sleep(milliseconds) { return milliseconds <= 200 ? Promise.resolve() : new Promise(() => {}); },
+        stores: { async sql(query, ...values) {
+            queryCount++;
+            const statement = db.prepare(query);
+            const named = Object.fromEntries(values.map((value, i) => ["?" + (i + 1), String(value)]));
+            const rows = /\?[1-9]\d*/.test(query) ? statement.all(named) : statement.all(...values.map(String));
+            if (pauseRead) {
+                const hold = pauseRead;
+                hold.entered();
+                await hold.ready;
+            }
+            return rows;
+        } },
+        ui: {
+            supportsMessageAccessoryHeader: true,
+            currentPlace: () => ({ ...place }),
+            addComposerButton: noop,
+            addMessageAction: noop,
+            addMessageAccessory(spec) {
+                accessories.add(spec);
+                return Object.assign(() => accessories.delete(spec), { update() { redraws++; } });
+            },
+            openPage() { assert.fail("Drawing a message accessory must not open a page"); },
+            openRevocablePage() { assert.fail("Drawing a message accessory must not open a revocable page"); },
+            async showSheet() { assert.fail("Drawing a message accessory must not open a modal"); },
+            copy() { assert.fail("Drawing a message accessory must not change the clipboard"); },
+            toast() {}
+        }
+    };
+    t.after(() => {
+        pauseRead?.release();
+        for (const cleanup of teardown) cleanup();
+        db.close();
+    });
+    runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
+
+    return {
+        schema, place,
+        get queryCount() { return queryCount; },
+        get redraws() { return redraws; },
+        emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event); },
+        setCacheOwner(value) { put("meta", "me", { id: value }); },
+        message(id, content, { room = channel, ...fields } = {}) {
+            put("messages", key(room, id), {
+                id, timestamp, channel_id: room, guild_id: activeGuild, content, type: 0, author: { id: author }, ...fields
+            });
+        },
+        pause() {
+            let entered, release;
+            const enteredRead = new Promise(resolve => { entered = resolve; });
+            const ready = new Promise(resolve => { release = resolve; });
+            pauseRead = { entered, ready, release };
+            return { enteredRead, release };
+        },
+        switchTo(value) {
+            place.currentUserId = value;
+            for (const change of accountCallbacks) change(value);
+        },
+        async draw(id, placement) {
+            const callbacks = [...accessories].filter(accessory => accessory.placement === placement);
+            const results = await Promise.all(callbacks.map(accessory => accessory.render({
+                messageId: id, channelId: null, currentUserId: null
+            })));
+            return results.filter(Boolean).map(value => typeof value === "string" ? { text: value } : { ...value });
+        }
+    };
+}
+
+test("the built Desktop bundle renders both timestamp formats from the minimal native header callback", async t => {
+    const f = start(t, {
+        customTimestampsEnabled: true,
+        customTimestampsCozyFormat: "[Horloge] DD/MM/YYYY HH:mm:ss.SSS",
+        realtimeTimestampsEnabled: true,
+        realtimeTimestampsFormat: "HH:mm:ss.SSS"
+    });
+    f.message(messageId, "Message de vérification");
+    assert.equal(f.schema.customTimestampsEnabled.type, "switch");
+    assert.equal(f.schema.realtimeTimestampsEnabled.type, "switch");
+    const headers = await f.draw(messageId, "header");
+    assert.deepEqual(headers.map(item => item.text).sort(), ["12:34:56.789", "Horloge 12/12/2026 12:34:56.789"]);
+    assert.equal(f.queryCount, 1, "the two timestamp renderers share the same scoped header read");
+});
+
+const colors = { messageColorsEnabled: true };
+const blue = { text: "◼ #112233", color: 0xff112233 };
+
+test("the built Desktop bundle hydrates visible color previews using exact SQLite keys", async t => {
+    const f = start(t, colors);
+    f.message(messageId, "Palette #112233");
+    f.message(foreignMessage, "Autre salon #112233", { room: otherChannel });
+    f.message(hiddenMessage, "Éphémère #112233", { flags: 1 << 6 });
+    f.message(forgedMessage, "Mauvaise provenance #112233", { channel_id: otherChannel });
+    assert.equal(f.schema.messageColorsEnabled.type, "switch");
+    assert.deepEqual(await f.draw(messageId, "content"), [blue]);
+    assert.deepEqual(await f.draw(foreignMessage, "content"), []);
+    assert.deepEqual(await f.draw(hiddenMessage, "content"), []);
+    assert.deepEqual(await f.draw(forgedMessage, "content"), []);
+});
+
+test("the built Desktop bundle reads private color previews from the zero-guild cache key", async t => {
+    const f = start(t, colors, { direct: true });
+    f.message(messageId, "Palette privée #112233");
+    assert.deepEqual(await f.draw(messageId, "content"), [blue]);
+});
+
+test("the built Desktop bundle ignores exact-looking message keys from the wrong account cache", async t => {
+    const f = start(t, colors);
+    f.setCacheOwner(otherAccount);
+    f.message(messageId, "Palette #112233");
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+});
+
+test("an account switch invalidates an in-flight native accessory read even if the original account returns", { timeout: 5_000 }, async t => {
+    const f = start(t, colors);
+    f.message(messageId, "Palette #112233");
+    const read = f.pause();
+    const pending = f.draw(messageId, "content");
+    assert.equal(await Promise.race([read.enteredRead.then(() => "reading"), pending.then(() => "returned")]), "reading");
+    f.switchTo(otherAccount);
+    f.switchTo(account);
+    read.release();
+    assert.deepEqual(await pending, []);
+    assert.deepEqual(await f.draw(messageId, "content"), [blue]);
+});
+
+test("the media projection omits malformed nested values and preserves visible ImageLink and GIF results", async t => {
+    const f = start(t, { imageLinkEnabled: true, betterGifAltTextEnabled: true });
+    const asset = "https://cdn.discordapp.com/attachments/423456789012345678/923456789012345678/fleur-qui-tourne.gif";
+    const source = asset + "?ex=123&hm=signature";
+    f.message(messageId, source, {
+        embeds: [
+            "plain text that is not JSON",
+            null,
+            [{ type: "image", url: source }],
+            { type: "image", image: "https://cdn.discordapp.com/invalide.gif", video: true, thumbnail: { url: [source] } },
+            { type: "image", thumbnail: { url: source, content_type: "image/gif" } }
+        ],
+        attachments: [
+            true,
+            "another non-JSON string",
+            [{ filename: "enfant-cache.gif" }],
+            { filename: ["fichier-invalide.gif"], url: { address: source }, content_type: 17 },
+            { filename: "chien-qui-joue.gif", content_type: "image/gif" },
+            { filename: "SPOILER_jeu-cache.gif", content_type: "image/gif", is_spoiler: true }
+        ]
+    });
+    const content = await f.draw(messageId, "content");
+    assert.deepEqual(content.map(({ text }) => text).sort(), [
+        "GIF · chien qui joue · fleur qui tourne",
+        asset
+    ].sort());
+});
+
+test("disabled native accessory modules do not request SQLite rows", async t => {
+    const f = start(t, {
+        customTimestampsEnabled: false, realtimeTimestampsEnabled: false,
+        imageLinkEnabled: false, betterGifAltTextEnabled: false, messageColorsEnabled: false
+    });
+    f.message(messageId, "Palette #112233");
+    assert.deepEqual(await f.draw(messageId, "header"), []);
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+    assert.equal(f.queryCount, 0);
+});
+
+
+test("native reply headers read only a same-channel cached parent when the inline reply is absent", async t => {
+    const f = start(t, { replyTimestampEnabled: true });
+    const parent = "923456789012345680";
+    const hiddenParent = "923456789012345681";
+    const parentTime = new Date(2026, 11, 12, 11, 9).toISOString();
+    f.message(parent, "Message cité visible", { timestamp: parentTime });
+    f.message(hiddenParent, "Message cité éphémère", { timestamp: parentTime, flags: 1 << 6 });
+    f.message(messageId, "Réponse avec référence seule", {
+        type: 19, message_reference: { message_id: parent, channel_id: channel }
+    });
+    f.message(foreignMessage, "Réponse avec citation explicitement indisponible", {
+        type: 19, message_reference: { message_id: parent, channel_id: channel }, referenced_message: null
+    });
+    f.message(hiddenMessage, "Réponse au message masqué", {
+        type: 19, message_reference: { message_id: hiddenParent, channel_id: channel }
+    });
+
+    assert.deepEqual(await f.draw(messageId, "header"), [{ text: "Message cité · 11:09" }]);
+    assert.deepEqual(await f.draw(foreignMessage, "header"), []);
+    assert.deepEqual(await f.draw(hiddenMessage, "header"), []);
+    f.emit("messageDelete", { id: parent, channel_id: channel });
+    assert.deepEqual(await f.draw(messageId, "header"), []);
+});
+
+test("a deletion evicts already drawn native rows even after moving to another channel", async t => {
+    const f = start(t, { messageColorsEnabled: true });
+    f.message(messageId, "Couleur #112233");
+    f.message(foreignMessage, "Autre couleur #445566", { room: otherChannel });
+    assert.equal((await f.draw(messageId, "content")).length, 1);
+    f.place.channelId = otherChannel;
+    assert.equal((await f.draw(foreignMessage, "content")).length, 1);
+    const before = f.redraws;
+    f.emit("messageDelete", { id: messageId, channel_id: channel });
+    assert.equal(f.redraws, before + 1);
+    f.place.channelId = channel;
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+});
+
+test("an edit notice prevents the old cached accessory from rendering before SQLite catches up", async t => {
+    const f = start(t, { messageColorsEnabled: true });
+    const edited = "2026-12-12T13:00:00.000Z";
+    f.message(messageId, "Ancienne couleur #112233");
+    assert.equal((await f.draw(messageId, "content")).length, 1);
+    f.emit("messageUpdate", { id: messageId, channel_id: channel, edited_timestamp: edited });
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+    f.message(messageId, "Nouvelle couleur #445566", { edited_timestamp: edited });
+    const current = await f.draw(messageId, "content");
+    assert.equal(current.length, 1);
+    assert.match(current[0].text, /#445566/);
+});

@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { isPortableTimestampFormat } from "./portable-settings.mjs";
+import { isPortableTimestampFormat, isSnowflake } from "./portable-settings.mjs";
 
 interface MessageContext {
     messageId: string;
-    message?: { id: string; timestamp: string; };
+    channelId?: string | null;
+    message?: { id: string; channel_id?: string; timestamp: string; } | null;
 }
 
 interface Remover { (): void; update?(messageId?: string): void; }
@@ -31,11 +32,14 @@ type Settings = Readonly<Record<FormatSetting, string> & { customTimestampsEnabl
 interface Host {
     settings: { define(schema: SettingSpecs): Settings; };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
             render(context: MessageContext): { text: string; markup?: true; } | undefined;
         }): Remover;
     };
+    sleep?(milliseconds: number): Promise<void>;
     onUnload?(cleanup: () => void): void;
     onAccountSwitch?(handler: (userId: string) => void): void;
 }
@@ -45,8 +49,15 @@ const tokens = /\[([^\[\]\r\n]*)\]|YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|DD|D|HH|H|hh|h
 const weekdays = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
 const months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
 const shortMonths = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-const validId = /^[1-9]\d{16,19}(?![\s\S])/;
 const dayMs = 86_400_000;
+const minuteMs = 60_000;
+const relativeUnits = [
+    { milliseconds: 365 * dayMs, singular: "an", plural: "ans" },
+    { milliseconds: 30 * dayMs, singular: "mois", plural: "mois" },
+    { milliseconds: dayMs, singular: "jour", plural: "jours" },
+    { milliseconds: 60 * minuteMs, singular: "heure", plural: "heures" },
+    { milliseconds: minuteMs, singular: "minute", plural: "minutes" }
+];
 
 function validFormat(value: unknown, fallback: string) {
     return isPortableTimestampFormat(value) ? value : fallback;
@@ -96,9 +107,16 @@ function formatTokens(date: Date) {
     };
 }
 
-function formatHeader(date: Date, current: Date, settings: Settings): { text: string; markup?: true; } {
-    const format = validFormat(settings.customTimestampsCozyFormat, originalFormats.cozyFormat);
-    if (format === "[relative]") return { text: `<t:${Math.floor(date.getTime() / 1_000)}:R>`, markup: true };
+function relativeText(date: Date, current: Date) {
+    const difference = date.getTime() - current.getTime();
+    const absolute = Math.abs(difference);
+    const unit = relativeUnits.find(candidate => absolute >= candidate.milliseconds);
+    if (!unit) return difference > 0 ? "Dans moins d’une minute" : "À l’instant";
+    const amount = Math.floor(absolute / unit.milliseconds);
+    return `${difference > 0 ? "Dans" : "Il y a"} ${amount} ${amount === 1 ? unit.singular : unit.plural}`;
+}
+
+function formatHeader(format: string, date: Date, current: Date, settings: Settings): { text: string; } {
     const fields = formatTokens(date);
     function render(pattern: string, calendar?: string): string {
         return pattern.replace(tokens, (token, literal: string | undefined) => {
@@ -122,9 +140,11 @@ export function registerCustomTimestamps(
     preferences: { enabled?: boolean; formats?: Partial<Formats>; } = {},
     now = Date.now
 ) {
-    if (typeof host.ui.addMessageAccessory !== "function") return;
+    const nativeDesktop = host.ui.isNativeDesktopMessageAccessory === true;
+    if (typeof host.ui.addMessageAccessory !== "function" || (nativeDesktop && host.ui.supportsMessageAccessoryHeader !== true)) return;
     let active = true;
     let accessory: Remover | undefined;
+    let relativeRedrawPending = false;
     function redraw() {
         if (active) accessory?.update?.();
     }
@@ -143,15 +163,33 @@ export function registerCustomTimestamps(
         customTimestampsSameElseFormat: formatSetting("sameElseFormat", "Format [calendar] pour les dates plus anciennes")
     });
 
+    function scheduleRelativeRedraw() {
+        if (relativeRedrawPending || typeof host.sleep !== "function") return;
+        relativeRedrawPending = true;
+        // A redraw starts a new timer only if a relative timestamp is actually rendered again.
+        void host.sleep(minuteMs).then(() => {
+            relativeRedrawPending = false;
+            if (settings.customTimestampsEnabled === true && settings.customTimestampsCozyFormat === "[relative]") redraw();
+        }, () => { relativeRedrawPending = false; });
+    }
+
     accessory = host.ui.addMessageAccessory({
         placement: "header",
-        render({ message, messageId }) {
-            if (!active || settings.customTimestampsEnabled !== true || message?.id !== messageId || !validId.test(messageId)) return;
+        render({ message, messageId, channelId }) {
+            if (!active || settings.customTimestampsEnabled !== true || message?.id !== messageId || !isSnowflake(messageId)
+                || (channelId != null && (!isSnowflake(channelId) || channelId !== message.channel_id))) return;
             const date = parseDate(message.timestamp);
-            if (date) {
-                const rendered = formatHeader(date, new Date(now()), settings);
-                if (rendered.text.trim()) return rendered;
+            if (!date) return;
+            const format = validFormat(settings.customTimestampsCozyFormat, originalFormats.cozyFormat);
+            const current = new Date(now());
+            if (!Number.isFinite(current.getTime())) return;
+            if (format === "[relative]") {
+                if (!nativeDesktop) return { text: `<t:${Math.floor(date.getTime() / 1_000)}:R>`, markup: true };
+                scheduleRelativeRedraw();
+                return { text: relativeText(date, current) };
             }
+            const rendered = formatHeader(format, date, current, settings);
+            if (rendered.text.trim()) return rendered;
         }
     });
     host.onAccountSwitch?.(redraw);

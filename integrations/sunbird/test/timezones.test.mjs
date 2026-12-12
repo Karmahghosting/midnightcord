@@ -41,6 +41,11 @@ function fixture(options = {}) {
     const host = {
         ui: {
             supportsRevocablePageInput: true,
+            ...(options.nativeHeader !== undefined && {
+                isNativeDesktopMessageAccessory: true,
+                supportsMessageAccessoryHeader: options.nativeHeader,
+                supportsRevocablePageOnClose: true
+            }),
             currentPlace() { return { ...place }; },
             addMenuAction(action) {
                 menu = action;
@@ -179,7 +184,10 @@ test("refuses stale pages and message context after switching accounts, disablin
 
 test("ignores malformed message times and search input, and keeps previous values after a storage failure", () => {
     const f = fixture({ entries: [[prefix + home, [[user, "Europe/Paris"]]]] });
-    for (const invalid of ["2026-04-01", "2026-04-01T10:00:00", "yesterday", "2026-99-99T10:00:00Z"]) {
+    for (const invalid of [
+        "2026-04-01", "2026-04-01T10:00:00", "yesterday", "2026-99-99T10:00:00Z",
+        "2026-02-29T10:00:00Z", "2026-04-01T24:00:00Z", "2026-04-01T10:00:00Z\n"
+    ]) {
         assert.equal(f.message(invalid), null);
     }
     f.menu.onPress(context);
@@ -194,6 +202,28 @@ test("ignores malformed message times and search input, and keeps previous value
     assert.match(f.toasts.at(-1), /Impossible/);
     assert.deepEqual(f.data.get(prefix + home), [[user, "Europe/Paris"]]);
     assert.deepEqual(f.message("2026-04-04T10:00:00Z"), { text: "(12:00 CEST)" });
+});
+
+test("native editor is independent from header placement and ignores actions on a dismissed page", () => {
+    const f = fixture({ nativeHeader: false });
+    assert.equal(f.plugin.title, "Timezones");
+    assert.equal(f.decorator, undefined);
+    f.menu.onPress(context);
+    f.field().onSubmit("paris");
+    const dismissed = f.page();
+    const stale = f.actions()[0];
+    dismissed.options.onClose();
+    stale.onPress();
+    assert.equal(f.saves.length, 0);
+    f.menu.onPress(context);
+    f.field().onSubmit("paris");
+    dismissed.options.onClose();
+    f.actions()[0].onPress();
+    assert.deepEqual(f.saves, [[prefix + home, [[user, "Europe/Paris"]]]]);
+    assert.equal(f.updates, 0);
+
+    const native = fixture({ nativeHeader: true, entries: [[prefix + home, [[user, "Europe/Paris"]]]] });
+    assert.deepEqual(native.message("2026-04-04T10:00:00Z"), { text: "(12:00 CEST)" });
 });
 
 test("protects bounded and invalid stored maps without replacing them", () => {

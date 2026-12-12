@@ -331,6 +331,7 @@ export const portableSettingFields = [
     { plugin: "MessageFetchTimer", option: "iconColor", key: "messageFetchTimerIconColor", validateText: isMessageFetchTimerColor },
     { plugin: "MessageLinkTooltip", option: "onReply", key: "messageLinkTooltipOnReply" },
     { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" },
+    { plugin: "ShowBadgesInChat", option: "showDiscordProfile", key: "showBadgesInChatShowDiscordProfile" },
     { plugin: "WhoReacted", option: "avatarClick", key: "whoReactedAvatarClick" }
 ];
 

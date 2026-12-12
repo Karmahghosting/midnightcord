@@ -16,7 +16,7 @@ function context(timestamp = localTimestamp(15, 34, 21, 123)) {
     return { messageId, message: { id: messageId, channel_id: channelId, timestamp } };
 }
 
-function fixture(preferences) {
+function fixture(preferences, ui = {}) {
     let schema, accessory, unload;
     let removed = 0;
     let updated = 0;
@@ -30,6 +30,7 @@ function fixture(preferences) {
             }
         },
         ui: {
+            ...ui,
             addMessageAccessory(options) {
                 accessory = options;
                 const remove = () => { removed++; };
@@ -90,6 +91,7 @@ test("skips missing or malformed cache rows and removes its accessory when unloa
     const invalid = [
         { messageId },
         { ...context(), messageId: channelId },
+        { ...context(), channelId: messageId },
         { ...context(), message: { ...context().message, channel_id: "bad" } },
         context("2026-02-31T12:00:00Z"),
         context("2026-11-11T12:00:00"),
@@ -102,4 +104,13 @@ test("skips missing or malformed cache rows and removes its accessory when unloa
     view.set("realtimeTimestampsFormat", "HH:mm:ss.SSS");
     assert.equal(view.accessory.render(context()), null);
     assert.deepEqual(view.counts(), { removed: 1, updated: 0 });
+});
+
+test("omits the native desktop module when the SDK would place the accessory in the body", () => {
+    const native = { isNativeDesktopMessageAccessory: true };
+    assert.equal(fixture({ enabled: true }, native).module, undefined);
+    const view = fixture({ enabled: true }, { ...native, supportsMessageAccessoryHeader: true });
+    assert.deepEqual(view.accessory.render({ ...context(), channelId }), { text: "15:34:21" });
+    const invalid = `${channelId}\n`;
+    assert.equal(view.accessory.render({ ...context(), message: { ...context().message, channel_id: invalid } }), null);
 });

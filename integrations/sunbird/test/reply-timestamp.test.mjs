@@ -21,17 +21,19 @@ const reply = {
     referenced_message: { id: originalId, channel_id: channelId, timestamp: timestamp(6) }
 };
 
-function fixture(defaults) {
+function fixture(defaults, ui = {}) {
     let setting;
     let accessory;
     let unload;
     let updates = 0;
+    let removes = 0;
     const settings = { replyTimestampEnabled: false };
     const module = registerReplyTimestamp({
         ui: {
+            ...ui,
             addMessageAccessory(options) {
                 accessory = options;
-                return { update() { updates++; } };
+                return Object.assign(() => { removes++; }, { update() { updates++; } });
             }
         },
         settings: {
@@ -43,11 +45,11 @@ function fixture(defaults) {
         },
         onUnload: cleanup => { unload = cleanup; }
     }, defaults);
-    return { module, setting, settings, accessory, getUpdates: () => updates, unload };
+    return { module, setting, settings, accessory, getUpdates: () => updates, getRemoves: () => removes, unload };
 }
 
 test("renders a native timestamp in the reply header and redraws when enabled", () => {
-    const { module, setting, settings, accessory, getUpdates, unload } = fixture();
+    const { module, setting, settings, accessory, getUpdates, getRemoves, unload } = fixture();
     assert.match(module.description, /en-tête de la réponse/);
     assert.equal(accessory.placement, "header");
     assert.equal(accessory.render({ messageId, message: reply }), undefined);
@@ -69,6 +71,7 @@ test("renders a native timestamp in the reply header and redraws when enabled", 
 
     unload();
     assert.equal(accessory.render({ messageId, message: reply }), undefined);
+    assert.equal(getRemoves(), 1);
 });
 
 test("ignores cache misses, forwards, invalid references, and inconsistent times", () => {
@@ -90,8 +93,24 @@ test("ignores cache misses, forwards, invalid references, and inconsistent times
         { ...reply, timestamp: "yesterday" }
     ];
     for (const message of unavailable) assert.equal(accessory.render({ messageId, message }), undefined);
+    assert.equal(accessory.render({ messageId, channelId: originalId, message: reply }), undefined);
 });
 
 test("omits the module on hosts without public message accessories", () => {
     assert.equal(registerReplyTimestamp({ ui: {}, settings: { define: assert.fail } }), undefined);
+});
+
+test("provides plain time for native desktop headers and never falls back to the message body", () => {
+    const native = { isNativeDesktopMessageAccessory: true };
+    assert.equal(fixture({ enabled: true }, native).module, undefined);
+    const { accessory } = fixture({ enabled: true }, { ...native, supportsMessageAccessoryHeader: true });
+    assert.equal(accessory.placement, "header");
+    assert.deepEqual(accessory.render({ messageId, channelId, message: reply }), { text: "Message cité · 09:30" });
+    const original = {
+        ...reply.referenced_message,
+        timestamp: new Date(2026, 5, 3, 13, 57, 0, 123).toISOString().replace(".123Z", ".123456Z")
+    };
+    assert.deepEqual(accessory.render({
+        messageId, channelId, message: { ...reply, referenced_message: original }
+    }), { text: "Message cité · 03/06/2026 à 13:57" });
 });

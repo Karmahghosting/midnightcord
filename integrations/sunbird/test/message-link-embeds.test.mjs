@@ -19,7 +19,7 @@ const third = "923456789012345679";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 const link = (id, location = guild, room = channel) => `https://discord.com/channels/${location}/${room}/${id}`;
 
-function fixture(t, { enabled = true } = {}) {
+function fixture(t, { enabled = true, nativeDesktop = false, nativeDeleted } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels", "messages"]) {
@@ -43,6 +43,8 @@ function fixture(t, { enabled = true } = {}) {
             return settings;
         } },
         ui: {
+            ...(nativeDesktop && { isNativeDesktopMessageAccessory: true }),
+            ...(nativeDeleted && { wasNativeMessageDeleted(account, id) { return account === user && nativeDeleted.has(id); } }),
             currentPlace() { return { ...place }; },
             addMessageAccessory(spec) {
                 accessory = spec;
@@ -101,6 +103,72 @@ test("adds an opt-in plain accessible accessory and deduplicates same-channel li
     f.unload();
     assert.equal(f.draws.at(-1), "removed");
     assert.equal(await f.render(message), undefined);
+});
+
+test("coalesces repeated native renders and refreshes the preview after a linked message changes", async t => {
+    const f = fixture(t, { nativeDesktop: true });
+    const message = f.message(source, link(first));
+    f.message(first, "Message original");
+    const initial = f.render(message);
+    assert.equal(f.render(message), initial);
+    assert.deepEqual(await initial, { text: "Message lié · Message original" });
+    assert.deepEqual(f.render(message), { text: "Message lié · Message original" });
+    assert.equal(f.queries.length, 1);
+
+    f.message(first, "Message révisé");
+    f.handlers.messageUpdate({ id: first, channel_id: channel }, true);
+    assert.equal(f.draws.at(-1), source);
+    assert.deepEqual(await f.render(message), { text: "Message lié · Message révisé" });
+    assert.equal(f.queries.length, 2);
+});
+
+test("hides a deleted source or linked message before SQLite commits its deletion", async t => {
+    const f = fixture(t, { nativeDesktop: true });
+    const message = f.message(source, `${link(first)} ${link(second)}`);
+    f.message(first, "Ancien contenu");
+    f.message(second, "Autre message");
+    assert.deepEqual(await f.render(message), { text: "Message lié · Ancien contenu\nMessage lié · Autre message" });
+
+    f.handlers.messageDelete({ id: first, channel_id: channel, guild_id: guild });
+    const repaint = f.render(message);
+    f.message(first, "Ancien contenu", { deleted: true });
+    assert.deepEqual(await repaint, { text: "Message lié · Autre message" });
+    assert.deepEqual(JSON.parse(f.queries.at(-1)[4]).map(([id]) => id), [source, second]);
+
+    f.handlers.messageDeleteBulk({ ids: [source, second], channel_id: channel });
+    assert.equal(await f.render(message), undefined);
+    assert.equal(f.queries.length, 2);
+});
+
+test("native tombstones override the short repaint memo and a response already in flight", async t => {
+    const nativeDeleted = new Set();
+    const f = fixture(t, { nativeDesktop: true, nativeDeleted });
+    const message = f.message(source, `${link(first)} ${link(second)}`);
+    f.message(first, "Ancien contenu");
+    f.message(second, "Autre message");
+    assert.deepEqual(await f.render(message), { text: "Message lié · Ancien contenu\nMessage lié · Autre message" });
+
+    const barrier = Promise.withResolvers();
+    f.defer(barrier.promise);
+    nativeDeleted.add(first);
+    const repaint = f.render(message);
+    nativeDeleted.add(second);
+    barrier.resolve();
+    assert.equal(await repaint, undefined);
+    assert.equal(await f.render(message), undefined);
+    assert.deepEqual(JSON.parse(f.queries.at(-1)[4]).map(([id]) => id), [source, second]);
+});
+
+test("remembers a deletion in the previously viewed channel until its stale cache row disappears", async t => {
+    const f = fixture(t);
+    const message = f.message(source, link(first));
+    f.message(first, "Ancien contenu");
+    assert.ok(await f.render(message));
+    f.place.channelId = otherChannel;
+    f.handlers.messageDelete({ id: first, channel_id: channel, guild_id: guild });
+    f.place.channelId = channel;
+    assert.equal(await f.render(message), undefined);
+    assert.equal(f.queries.length, 1);
 });
 
 test("does not read links hidden in spoilers, code or suppressed embeds, or links outside the open channel", async t => {

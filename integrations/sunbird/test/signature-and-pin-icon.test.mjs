@@ -36,6 +36,41 @@ test("the native pin indicator uses only the matching cached message", () => {
     assert.equal(accessory.render({ messageId: id, message: { ...pinned, id: "another" } }), undefined);
 });
 
+test("true desktop headers receive an SVG pin and revoke it on unload", () => {
+    let accessory;
+    let unload;
+    let removals = 0;
+    let updates = 0;
+    const host = {
+        settings: { define(schema) { return { pinIconEnabled: schema.pinIconEnabled.default }; } },
+        ui: {
+            isNativeDesktopMessageAccessory: true,
+            addMessageAccessory(options) {
+                accessory = options;
+                return Object.assign(() => { removals++; }, { update() { updates++; } });
+            }
+        },
+        onUnload(handler) { unload = handler; }
+    };
+    assert.equal(registerPinIcon(host, { enabled: true }), undefined);
+    assert.equal(accessory, undefined);
+    host.ui.supportsMessageAccessoryHeader = true;
+    const pin = registerPinIcon(host, { enabled: true });
+    const id = "123456789012345678";
+    const selected = { messageId: id, message: { id, pinned: true } };
+    const rendered = accessory.render(selected);
+    assert.equal(rendered.text, "📌");
+    assert.equal(rendered.icons.length, 1);
+    assert.match(rendered.icons[0].svg, /<svg[\s\S]+<path/);
+    const invalid = "99999999999999999999";
+    assert.equal(accessory.render({ messageId: invalid, message: { id: invalid, pinned: true } }), undefined);
+    unload();
+    unload();
+    pin.refresh();
+    assert.equal(accessory.render(selected), undefined);
+    assert.deepEqual({ removals, updates }, { removals: 1, updates: 0 });
+});
+
 test("Signature only appends configured text and keeps its pause tied to the active account", () => {
     const values = {};
     const updates = [];

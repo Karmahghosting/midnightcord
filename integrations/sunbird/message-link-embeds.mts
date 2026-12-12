@@ -16,6 +16,7 @@ type MessageContext = Place & {
 type Change = { id?: unknown; ids?: unknown; channel_id?: unknown; guild_id?: unknown; };
 type Remover = (() => void) & { update?(id?: string): void; };
 type Preview = { text: string; };
+type Watched = { links: string[]; source: string; pending?: Promise<Preview | undefined>; preview?: Preview; expires: number; };
 
 interface Host {
     settings: { define(schema: { messageLinkEmbedsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
@@ -27,7 +28,9 @@ interface Host {
     onUnload?(cleanup: () => void): void;
     ui?: {
         currentPlace?(): Place;
-        addMessageAccessory?(spec: { placement: "content"; render(context: MessageContext): Promise<Preview | undefined>; }): Remover;
+        isNativeDesktopMessageAccessory?: true;
+        wasNativeMessageDeleted?(accountId: string, messageId: string): boolean;
+        addMessageAccessory?(spec: { placement: "content"; render(context: MessageContext): Preview | Promise<Preview | undefined> | undefined; }): Remover;
     };
 }
 
@@ -35,6 +38,8 @@ const maxContent = 4_000;
 const maxExcerpt = 280;
 const maxLinks = 2;
 const maxWatched = 128;
+const maxRecentDeletes = 2_048;
+const desktopRepaintWindowMs = 2_000;
 const blockedFlags = nonVisibleLogMessageFlags | (1 << 2) | (1 << 13);
 const unsafeText = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u;
 const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b/iu;
@@ -97,12 +102,14 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
         || gateway?.messageUpdate == null || gateway.messageDelete == null || gateway.messageDeleteBulk == null) return;
 
     const currentPlace = ui.currentPlace.bind(ui);
+    const nativeDeleted = ui.wasNativeMessageDeleted?.bind(ui);
     const sql = stores.sql.bind(stores);
     let active = true;
     let account: string | null | undefined;
     let view: MessageLogScope | undefined;
     let accessory: Remover | undefined;
-    const watched = new Map<string, { links: string[]; }>();
+    const watched = new Map<string, Watched>();
+    const deletedMessages = new Set<string>();
     const settings = host.settings.define({
         messageLinkEmbedsEnabled: {
             type: "switch", title: "Aperçus des liens de messages", default: defaults.enabled === true, onChange: invalidate
@@ -124,11 +131,32 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
         try { accessory?.update?.(); } catch { }
     }
 
-    function changed(event: Change) {
+    function deleteKey(accountId: string, channelId: string, id: string) {
+        return accountId + ":" + channelId + ":" + id;
+    }
+
+    function wasDeleted(scope: MessageLogScope, id: string) {
+        return deletedMessages.has(deleteKey(scope.accountId, scope.channelId, id))
+            || nativeDeleted?.(scope.accountId, id) === true;
+    }
+
+    function changed(event: Change, deletion = false) {
         const scope = foreground();
-        if (!scope || !sameLogScope(scope, view) || event?.channel_id !== scope.channelId
-            || (event.guild_id != null && event.guild_id !== scope.guildId)) return;
-        const ids = Array.isArray(event.ids) && event.ids.length <= 100 ? new Set(event.ids.filter(isSnowflake)) : new Set([event.id]);
+        if (!scope || !isSnowflake(event?.channel_id) || (event.guild_id != null && !isSnowflake(event.guild_id))
+            || (event.channel_id === scope.channelId && event.guild_id != null && event.guild_id !== scope.guildId)) return;
+        const bulk = Array.isArray(event.ids) && event.ids.length <= 100 && event.ids.every(isSnowflake) ? event.ids : undefined;
+        const ids = new Set<string>(bulk ?? (isSnowflake(event.id) ? [event.id] : []));
+        if (deletion) {
+            // The delete notification can arrive before the application's SQLite write.
+            for (const id of ids) {
+                const key = deleteKey(scope.accountId, event.channel_id, id);
+                deletedMessages.delete(key);
+                deletedMessages.add(key);
+                if (deletedMessages.size > maxRecentDeletes) deletedMessages.delete(deletedMessages.keys().next().value!);
+            }
+        }
+        if (!sameLogScope(scope, view) || event.channel_id !== scope.channelId) return;
+        if (!ids.size) { invalidate(); return; }
         for (const [source, entry] of [...watched]) {
             if (!ids.has(source) && !entry.links.some(id => ids.has(id))) continue;
             watched.delete(source);
@@ -136,9 +164,41 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
         }
     }
 
+    async function readPreview(scope: MessageLogScope, args: string[], messageId: string, entry: Watched) {
+        try {
+            const ids = [messageId, ...entry.links];
+            const requested = JSON.stringify(ids.map(id => [id, logCacheKey(scope.channelId, id)]));
+            const rows = await sql<{ id: unknown; content: unknown; }>(previewSql, ...args, requested);
+            if (watched.get(messageId) !== entry || !sameLogScope(scope, foreground())
+                || wasDeleted(scope, messageId) || rows.length > ids.length) return;
+
+            const cache = new Map<string, string>();
+            for (const row of rows) {
+                if (!isSnowflake(row.id) || !ids.includes(row.id) || !acceptedContent(row.content) || cache.has(row.id)) return;
+                cache.set(row.id, row.content);
+            }
+            if (cache.get(messageId) !== entry.source) return;
+            const previews = entry.links.flatMap(id => {
+                if (wasDeleted(scope, id)) return [];
+                const target = cache.get(id);
+                const preview = target && excerpt(target);
+                return preview ? ["Message lié · " + preview] : [];
+            });
+            if (previews.length) {
+                entry.preview = { text: previews.join("\n") };
+                entry.expires = Date.now() + desktopRepaintWindowMs;
+                return entry.preview;
+            }
+        } catch { }
+        finally {
+            entry.pending = undefined;
+            if (!entry.preview && watched.get(messageId) === entry) watched.delete(messageId);
+        }
+    }
+
     accessory = ui.addMessageAccessory({
         placement: "content",
-        async render(context) {
+        render(context) {
             const scope = foreground();
             if (!scope) return;
             if (!sameLogScope(scope, view)) { view = scope; watched.clear(); }
@@ -147,51 +207,38 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
                 || (context.currentUserId != null && context.currentUserId !== scope.accountId)
                 || (context.channelId != null && context.channelId !== scope.channelId)
                 || (context.guildId != null && context.guildId !== scope.guildId)) return;
-            watched.delete(messageId);
-            if (!message || message.id !== messageId || message.channel_id !== scope.channelId
+            if (wasDeleted(scope, messageId) || !message || message.id !== messageId || message.channel_id !== scope.channelId
                 || (message.guild_id != null && message.guild_id !== scope.guildId)
                 || (message.flags !== undefined && (!Number.isInteger(message.flags) || message.flags < 0
                     || message.flags > 0xffffffff || (message.flags & blockedFlags)))
-                || !acceptedContent(message.content) || watched.size >= maxWatched) return;
+                || !acceptedContent(message.content)) {
+                watched.delete(messageId);
+                return;
+            }
 
             const source = message.content;
-            const links = targets(source, scope, messageId);
+            const existing = watched.get(messageId);
+            if (existing?.source === source && existing.links.every(id => !wasDeleted(scope, id))) {
+                if (existing.pending) return existing.pending;
+                if (ui.isNativeDesktopMessageAccessory === true && existing.expires > Date.now()) return existing.preview;
+            }
+            watched.delete(messageId);
+            if (watched.size >= maxWatched) return;
+            const links = targets(source, scope, messageId).filter(id => !wasDeleted(scope, id));
             if (!links.length) return;
             const args = logScopeArgs(scope);
             if (!args) return;
-            const entry = { links };
+            const entry: Watched = { source, links, expires: 0 };
             watched.set(messageId, entry);
-            let rendered = false;
-            try {
-                const ids = [messageId, ...links];
-                const requested = JSON.stringify(ids.map(id => [id, logCacheKey(scope.channelId, id)]));
-                const rows = await sql<{ id: unknown; content: unknown; }>(previewSql, ...args, requested);
-                if (watched.get(messageId) !== entry || !sameLogScope(scope, foreground()) || rows.length > ids.length) return;
-
-                const cache = new Map<string, string>();
-                for (const row of rows) {
-                    if (!isSnowflake(row.id) || !ids.includes(row.id) || !acceptedContent(row.content) || cache.has(row.id)) return;
-                    cache.set(row.id, row.content);
-                }
-                if (cache.get(messageId) !== source) return;
-                const previews = links.flatMap(id => {
-                    const target = cache.get(id);
-                    const preview = target && excerpt(target);
-                    return preview ? ["Message lié · " + preview] : [];
-                });
-                if (previews.length) {
-                    rendered = true;
-                    return { text: previews.join("\n") };
-                }
-            } catch { }
-            finally { if (!rendered && watched.get(messageId) === entry) watched.delete(messageId); }
+            entry.pending = readPreview(scope, args, messageId, entry);
+            return entry.pending;
         }
     });
 
     if (typeof accessory.update !== "function") { accessory(); return; }
-    host.on(gateway.messageUpdate, changed);
-    host.on(gateway.messageDelete, changed);
-    host.on(gateway.messageDeleteBulk, changed);
+    host.on(gateway.messageUpdate, event => changed(event));
+    host.on(gateway.messageDelete, event => changed(event, true));
+    host.on(gateway.messageDeleteBulk, event => changed(event, true));
     host.onAccountSwitch(id => {
         account = isSnowflake(id) ? id : null;
         invalidate();
@@ -199,6 +246,7 @@ export function registerMessageLinkEmbeds(host: Host, defaults: { enabled?: bool
     host.onUnload(() => {
         active = false;
         watched.clear();
+        deletedMessages.clear();
         accessory?.();
     });
     return {

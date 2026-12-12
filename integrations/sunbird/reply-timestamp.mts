@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { isSnowflake } from "./portable-settings.mjs";
+
 interface CachedMessage {
     id: string;
     channel_id: string;
@@ -11,12 +13,15 @@ interface CachedMessage {
 
 interface MessageContext {
     messageId: string;
-    message?: CachedMessage & {
+    channelId?: string | null;
+    message?: (CachedMessage & {
         type: number;
         message_reference?: { type?: number; message_id?: string; channel_id: string; };
         referenced_message?: CachedMessage | null;
-    };
+    }) | null;
 }
+
+type Remover = (() => void) & { update?(messageId?: string): void; };
 
 interface Host {
     settings: {
@@ -25,37 +30,42 @@ interface Host {
         }): { replyTimestampEnabled: boolean; };
     };
     ui: {
+        isNativeDesktopMessageAccessory?: true;
+        supportsMessageAccessoryHeader?: boolean;
         addMessageAccessory?(options: {
             placement: "header";
-            render(context: MessageContext): { text: string; markup: true; } | undefined;
-        }): { update?(): void; };
+            render(context: MessageContext): { text: string; markup?: true; } | undefined;
+        }): Remover;
     };
     onUnload?(cleanup: () => void): void;
 }
 
 const replyType = 19;
 const discordEpoch = 1_420_070_400_000;
-const isoTimestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
-
-function isSnowflake(value: unknown): value is string {
-    return typeof value === "string" && value.length >= 17 && value.length <= 20
-        && value[0] !== "0" && !/\D/.test(value) && (value.length < 20 || value <= "18446744073709551615");
-}
+const isoTimestamp = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
 
 function parseTimestamp(value: unknown) {
-    if (typeof value !== "string" || !isoTimestamp.test(value)) return;
-    const time = new Date(value);
-    const datePart = value.slice(0, 10);
-    const date = new Date(`${datePart}T00:00:00Z`);
-    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== datePart || !(time.getTime() >= discordEpoch)) return;
-    return time;
+    const parts = typeof value === "string" && isoTimestamp.exec(value);
+    if (!parts) return;
+    const [, calendar, clock, fraction = "", zone] = parts;
+    const day = new Date(`${calendar}T00:00:00.000Z`);
+    if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== calendar) return;
+    const time = new Date(`${calendar}T${clock}.${fraction.slice(0, 3).padEnd(3, "0")}${zone}`);
+    if (time.getTime() >= discordEpoch) return time;
+}
+
+function headerTime(date: Date, sameDay: boolean) {
+    const pad = (part: number) => String(part).padStart(2, "0");
+    const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    if (sameDay) return time;
+    return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()} à ${time}`;
 }
 
 export function registerReplyTimestamp(host: Host, defaults: { enabled?: boolean; } = {}) {
-    if (typeof host.ui.addMessageAccessory !== "function") return;
+    const nativeDesktop = host.ui.isNativeDesktopMessageAccessory === true;
+    if (typeof host.ui.addMessageAccessory !== "function" || (nativeDesktop && host.ui.supportsMessageAccessoryHeader !== true)) return;
     let active = true;
-    let accessory: { update?(): void; } | undefined;
-    host.onUnload?.(() => { active = false; });
+    let accessory: Remover | undefined;
     const settings = host.settings.define({
         replyTimestampEnabled: {
             type: "switch",
@@ -67,9 +77,10 @@ export function registerReplyTimestamp(host: Host, defaults: { enabled?: boolean
 
     accessory = host.ui.addMessageAccessory({
         placement: "header",
-        render({ message, messageId }) {
+        render({ message, messageId, channelId }) {
             if (!active || settings.replyTimestampEnabled !== true || message?.type !== replyType
-                || !isSnowflake(messageId) || message.id !== messageId || !isSnowflake(message.channel_id)) return;
+                || !isSnowflake(messageId) || message.id !== messageId || !isSnowflake(message.channel_id)
+                || (channelId != null && channelId !== message.channel_id)) return;
             const { message_reference: reference, referenced_message: original } = message;
             if (!reference || !original || (reference.type !== undefined && reference.type !== 0)
                 || !isSnowflake(reference.message_id) || reference.message_id === messageId
@@ -79,9 +90,16 @@ export function registerReplyTimestamp(host: Host, defaults: { enabled?: boolean
             const replyTime = parseTimestamp(message.timestamp);
             const originalTime = parseTimestamp(original.timestamp);
             if (!replyTime || !originalTime || originalTime > replyTime) return;
-            const style = originalTime.toDateString() === replyTime.toDateString() ? "t" : "f";
+            const sameDay = originalTime.toDateString() === replyTime.toDateString();
+            if (nativeDesktop) return { text: "Message cité · " + headerTime(originalTime, sameDay) };
+            const style = sameDay ? "t" : "f";
             return { text: `Message cité · <t:${Math.floor(originalTime.getTime() / 1000)}:${style}>`, markup: true };
         }
+    });
+    host.onUnload?.(() => {
+        active = false;
+        accessory?.();
+        accessory = undefined;
     });
 
     return {
