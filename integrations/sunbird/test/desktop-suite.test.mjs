@@ -129,7 +129,7 @@ test("the desktop bundle restores and exports the optional modules through one C
             SaveProfile: { enabled: true },
             FindReply: { enabled: true, includePings: true },
             JumpTo: { enabled: true },
-            ChannelBadges: { enabled: true, showTextBadge: false },
+            ChannelBadges: { enabled: true, showTextBadge: false, showRulesBadge: false },
             ExportDM: { enabled: true },
             MemberCount: { enabled: true, toolTip: true },
             SaveFavoriteGIFs: { enabled: true, showToolboxButton: false },
@@ -160,6 +160,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(f.values.jumpToEnabled, true);
     assert.ok(f.messageActions.some(action => action.label === "Liens des messages de cet auteur"));
     assert.equal(f.values.channelBadgesShowText, false);
+    assert.equal(f.values.channelBadgesShowRules, false);
     assert.equal(f.values.messageNotifierUsers, "423456789012345678");
     assert.equal(f.values.exportDmEnabled, true);
     assert.equal(f.values.saveProfileEnabled, true);
@@ -194,6 +195,7 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.equal(exported.FindReply.includePings, true);
     assert.deepEqual(exported.JumpTo, { enabled: true });
     assert.equal(exported.ChannelBadges.showTextBadge, false);
+    assert.equal(exported.ChannelBadges.showRulesBadge, false);
     assert.deepEqual(f.queryCalls, []);
 });
 

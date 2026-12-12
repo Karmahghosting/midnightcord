@@ -12,10 +12,14 @@ type Settings = Readonly<Record<TypeBadge["setting"], boolean>> & {
     readonly channelBadgesOneBadgePerChannel: boolean;
     readonly channelBadgesShowNsfw: boolean;
     readonly channelBadgesShowLocked: boolean;
+    readonly channelBadgesShowRules: boolean;
 };
 type Remover = { (): void; update?(channelId?: string): void; };
-type CacheRow = { id?: unknown; kind?: unknown; nsfw?: unknown; locked?: unknown; archived?: unknown; };
-type ChannelMetadata = { kind: keyof typeof typeBadges; nsfw: boolean; locked: boolean; };
+type CacheRow = {
+    id?: unknown; kind?: unknown; nsfw?: unknown; locked?: unknown; archived?: unknown;
+    docId?: unknown; guildId?: unknown; guildType?: unknown; keyGuild?: unknown;
+};
+type ChannelMetadata = { kind: keyof typeof typeBadges; nsfw: boolean; locked: boolean; rules: boolean; };
 type CacheEntry = { metadata: ChannelMetadata | null; revision: number; accountId?: string; };
 interface Host {
     platform?: string;
@@ -46,10 +50,13 @@ const typeBadges = {
 type TypeBadge = typeof typeBadges[keyof typeof typeBadges];
 type Defaults = Partial<Record<TypeBadge["option"], boolean>> & {
     enabled?: boolean; oneBadgePerChannel?: boolean; showNSFWBadge?: boolean; showLockedBadge?: boolean;
+    showRulesBadge?: boolean;
 };
 const batchSize = 24;
 const cacheSize = 512;
 const refreshInterval = 60_000;
+const accountMatch = `EXISTS (SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN json_valid(CAST(v AS TEXT))
+    THEN CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) END = ?)`;
 
 function parseMetadata(row: CacheRow): ChannelMetadata | null {
     const { kind } = row;
@@ -57,8 +64,22 @@ function parseMetadata(row: CacheRow): ChannelMetadata | null {
     return {
         kind: kind as keyof typeof typeBadges,
         nsfw: row.nsfw === 1,
-        locked: (kind === 10 || kind === 11 || kind === 12) && (row.locked === 1 || row.archived === 1)
+        locked: (kind === 10 || kind === 11 || kind === 12) && (row.locked === 1 || row.archived === 1),
+        rules: false
     };
+}
+
+function verifiedGuild(row: CacheRow, channelId: string) {
+    if (row.docId !== channelId) return;
+    let keyGuild: string | undefined;
+    if (row.keyGuild != null) {
+        if (typeof row.keyGuild !== "string" || !/^[0-9]{20}(?![\s\S])/.test(row.keyGuild)) return;
+        keyGuild = row.keyGuild.replace(/^0+/, "");
+    }
+    if (row.guildType == null) return isSnowflake(keyGuild) ? keyGuild : undefined;
+    if (row.guildType !== "text" || !isSnowflake(row.guildId)
+        || (keyGuild !== undefined && keyGuild !== row.guildId)) return;
+    return row.guildId;
 }
 
 export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
@@ -91,6 +112,9 @@ export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
         channelBadgesShowNsfw: { type: "switch", title: "Badge NSFW", default: defaults.showNSFWBadge !== false, onChange: refresh },
         channelBadgesShowLocked: {
             type: "switch", title: "Badge pour les fils verrouillés ou archivés", default: defaults.showLockedBadge !== false, onChange: refresh
+        },
+        channelBadgesShowRules: {
+            type: "switch", title: "Badge Règlement", default: defaults.showRulesBadge !== false, onChange: refresh
         }
     });
 
@@ -132,14 +156,41 @@ export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
             }
         }
         if (!entry?.metadata) return null;
-        const { kind, nsfw, locked } = entry.metadata;
+        const { kind, nsfw, locked, rules } = entry.metadata;
         const type = typeBadges[kind];
         if (!settings[type.setting]) return null;
         const badges: string[] = [];
         if (locked && settings.channelBadgesShowLocked) badges.push("Verrouillé / archivé");
         if (nsfw && settings.channelBadgesShowNsfw) badges.push("NSFW");
+        if (rules && settings.channelBadgesShowRules) badges.push("Règlement");
         badges.push(type.label);
         return settings.channelBadgesOneBadgePerChannel ? badges[0] : badges.join(" · ");
+    }
+
+    async function readRules(candidates: Map<string, string>, selectedAccount: string, metadata: Map<string, ChannelMetadata | null>) {
+        const requested = Array.from(candidates, () => "(?,?,?)").join(",");
+        const params = Array.from(candidates, ([id, guild]) => [id, guild, guild.padStart(20, "0")]).flat();
+        const rows = await queryRows<{ id?: unknown; guild?: unknown; }>(
+            `WITH requested(id, guild, key) AS (VALUES ${requested}), verified AS (
+                SELECT r.id, r.guild, CASE WHEN json_valid(CAST(g.v AS TEXT)) THEN CAST(g.v AS TEXT) END AS doc
+                FROM requested r JOIN guilds g ON g.k = r.key WHERE ${accountMatch}
+            )
+            SELECT id, guild FROM verified WHERE
+                COALESCE(json_extract(doc, '$.properties.id'), json_extract(doc, '$.id')) = guild
+                AND (json_type(doc, '$.id') IS NULL OR (json_type(doc, '$.id') = 'text' AND json_extract(doc, '$.id') = guild))
+                AND (json_type(doc, '$.properties.id') IS NULL OR (json_type(doc, '$.properties.id') = 'text' AND json_extract(doc, '$.properties.id') = guild))
+                AND CASE WHEN json_type(doc, '$.properties.rules_channel_id') IS NULL
+                    THEN json_type(doc, '$.rules_channel_id') = 'text' AND json_extract(doc, '$.rules_channel_id') = id
+                    ELSE json_type(doc, '$.properties.rules_channel_id') = 'text' AND json_extract(doc, '$.properties.rules_channel_id') = id
+                        AND (json_type(doc, '$.rules_channel_id') IS NULL OR (json_type(doc, '$.rules_channel_id') = 'text' AND json_extract(doc, '$.rules_channel_id') = id))
+                END`,
+            ...params, selectedAccount
+        );
+        for (const row of rows.slice(0, candidates.size)) {
+            if (typeof row?.id !== "string" || typeof row.guild !== "string" || candidates.get(row.id) !== row.guild) continue;
+            const channel = metadata.get(row.id);
+            if (channel) channel.rules = true;
+        }
     }
 
     async function readPending() {
@@ -157,14 +208,15 @@ export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
             const current = generation;
             const expected = new Set(ids);
             const metadata = new Map<string, ChannelMetadata | null>();
+            const candidates = new Map<string, string>();
             try {
                 // Sunbird stores channels under padded guild and channel IDs. Older
                 // caches may also have a row keyed directly by the channel ID.
                 const requested = ids.map(() => "(?)").join(",");
-                const accountGuard = selectedAccount ? " AND EXISTS (SELECT 1 FROM meta WHERE k = 'me' AND CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) = ?)" : "";
+                const accountGuard = selectedAccount ? " AND " + accountMatch : "";
                 const rows = await queryRows<CacheRow>(
                     `WITH requested(id) AS (VALUES ${requested}), visible AS (
-                        SELECT r.id, CASE WHEN json_valid(CAST(c.v AS TEXT)) THEN CAST(c.v AS TEXT) END AS doc
+                        SELECT r.id, c.k, CASE WHEN json_valid(CAST(c.v AS TEXT)) THEN CAST(c.v AS TEXT) END AS doc
                         FROM requested r JOIN channels c ON c.k = COALESCE((
                             SELECT k FROM channels
                             WHERE LENGTH(k) = 41 AND SUBSTR(k, 21, 1) = ':'
@@ -176,13 +228,23 @@ export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
                     )
                     SELECT id, json_extract(doc, '$.type') AS kind, json_extract(doc, '$.nsfw') AS nsfw,
                         json_extract(doc, '$.thread_metadata.locked') AS locked,
-                        json_extract(doc, '$.thread_metadata.archived') AS archived FROM visible`,
+                        json_extract(doc, '$.thread_metadata.archived') AS archived,
+                        json_extract(doc, '$.id') AS docId, json_extract(doc, '$.guild_id') AS guildId,
+                        json_type(doc, '$.guild_id') AS guildType,
+                        CASE WHEN LENGTH(k) = 41 THEN SUBSTR(k, 1, 20) END AS keyGuild FROM visible`,
                     ...ids, ...(selectedAccount ? [selectedAccount] : [])
                 );
                 for (const row of rows.slice(0, batchSize)) {
-                    if (typeof row?.id === "string" && expected.has(row.id)) metadata.set(row.id, parseMetadata(row));
+                    if (typeof row?.id !== "string" || !expected.has(row.id)) continue;
+                    const channel = parseMetadata(row);
+                    metadata.set(row.id, channel);
+                    const guild = selectedAccount && channel && verifiedGuild(row, row.id);
+                    if (guild) candidates.set(row.id, guild);
                 }
             } catch { }
+            if (candidates.size && selectedAccount && current === generation && enabled() && selectedAccount === foregroundAccount()) {
+                try { await readRules(candidates, selectedAccount, metadata); } catch { }
+            }
             for (const id of ids) inFlight.delete(id);
             if (current !== generation || !enabled() || (selectedAccount && selectedAccount !== foregroundAccount())) continue;
             for (const id of ids) {
@@ -226,7 +288,7 @@ export function registerChannelBadges(host: Host, defaults: Defaults = {}) {
 
     return {
         title: "ChannelBadges",
-        description: "Affiche le type des salons et signale les fils verrouillés ou archivés et les salons NSFW dans la liste native.",
+        description: "Affiche le type des salons et signale le règlement, les salons NSFW et les fils verrouillés ou archivés dans la liste native.",
         refresh
     };
 }

@@ -208,7 +208,7 @@ Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’�
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
 
-Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons ainsi que les badges NSFW et de fils verrouillés. Les réglages permettent de choisir chaque type de badge et peuvent reprendre les interrupteurs d’une sauvegarde Classic à la compilation. L’autorisation `gateway` donne accès au cache local des salons visibles. Le badge Règlement nécessite une propriété supplémentaire du cache.
+Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons et les badges NSFW, Règlement et fils verrouillés. Le badge Règlement apparaît quand le cache local associe le salon visible au règlement du serveur. Les réglages permettent de choisir chaque badge et reprennent les interrupteurs d’une sauvegarde Classic.
 
 Le fichier optionnel *dist/sunbird/Midnightcord-MessageNotifier.js* affiche une notification native quand un contact choisi écrit dans un autre salon et que le cache du compte actif contient le message. Renseigne ses identifiants Discord dans les paramètres du plugin. Les identifiants d’une sauvegarde Classic peuvent servir de valeurs initiales à la compilation. Cette variante utilise l’autorisation Sunbird `gateway` et nécessite `ui.currentPlace().currentUserId` dans le SDK local.
 
@@ -225,6 +225,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajout
 Le composant optionnel *dist/sunbird/Midnightcord-QuietHoursSounds.wasm* coupe les sons et les sonneries de Discord sur la plage horaire choisie. Le volume habituel revient à la fin de la plage. [Compilation et réglages](./quiet-hours/README.md)
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
+
+Le composant optionnel *dist/sunbird/Midnightcord-SilentMessagePrefix.wasm* ajoute un bouton au composeur. Active-le dans les réglages natifs et place le curseur au début du brouillon pour insérer `@silent ` avant d’envoyer ton message. Le mode persistant et la réinitialisation de SilentMessageToggle après un envoi restent à porter.
 
 Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton indicateur de saisie. Active-le dans la liste des plugins de Sunbird, puis choisis le comportement par défaut et les exceptions par identifiant de salon ou de DM dans ses paramètres natifs.
 

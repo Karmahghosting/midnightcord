@@ -107,7 +107,7 @@ test("clears cached state across accounts, drops old work and limits subsequent 
     await setImmediate();
     assert.equal(f.render(thread), null);
     assert.deepEqual(f.requests[1].ids, [thread, account]);
-    assert.match(f.requests[1].sql, /FROM meta WHERE k = 'me'.* = \?\)/u);
+    assert.match(f.requests[1].sql, /FROM meta WHERE k = 'me' AND CASE WHEN json_valid[\s\S]*END = \?\)/u);
 
     f.requests[1].resolve([{ id: thread, kind: 15 }]);
     await setImmediate();
@@ -137,12 +137,13 @@ test("the Classic channel type switches gate badges and redraw live without quer
     const { ChannelBadges } = readSunbirdPreferencesFromObject({ plugins: {
         ChannelBadges: { enabled: true, showVoiceBadge: false, showPublicThreadBadge: false, showNSFWBadge: true, showRulesBadge: false }
     } }, { preserveMissing: true });
-    assert.deepEqual(ChannelBadges, { enabled: true, showVoiceBadge: false, showPublicThreadBadge: false, showNSFWBadge: true });
+    assert.deepEqual(ChannelBadges, { enabled: true, showVoiceBadge: false, showPublicThreadBadge: false, showNSFWBadge: true, showRulesBadge: false });
     const f = fixture(ChannelBadges);
     f.module.refresh();
     assert.equal(f.values.channelBadgesShowVoice, false);
     assert.equal(f.values.channelBadgesShowPublicThread, false);
     assert.equal(f.values.channelBadgesShowPrivateThread, true);
+    assert.equal(f.values.channelBadgesShowRules, false);
     f.render(voice);
     f.render(thread);
     await setImmediate();
@@ -194,7 +195,7 @@ test("SQLite resolves the native padded keys alongside legacy rows and handles b
     const padded = id => guild.padStart(20, "0") + ":" + id.padStart(20, "0");
     const insert = db.prepare("INSERT INTO channels VALUES (?,?)");
     insert.run(voice, JSON.stringify({ type: 0 }));
-    insert.run(padded(voice), JSON.stringify({ type: 2 }));
+    insert.run(padded(voice), JSON.stringify({ id: voice, guild_id: guild, type: 2 }));
     insert.run(thread, JSON.stringify({ type: 11, nsfw: true, thread_metadata: { archived: true } }));
     insert.run(padded(absent), "{");
     const f = fixture({ enabled: true }, host => {
@@ -213,4 +214,125 @@ test("SQLite resolves the native padded keys alongside legacy rows and handles b
     f.render(voice);
     await setImmediate();
     assert.equal(f.render(voice), null);
+});
+
+test("SQLite adds Rules only with exact channel and guild identities in the active cache", { skip: !DatabaseSync }, async t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE guilds(k TEXT PRIMARY KEY, v TEXT)");
+    db.prepare("INSERT INTO meta VALUES (?,?)").run("me", JSON.stringify({ id: account }));
+    const putChannel = db.prepare("INSERT INTO channels VALUES (?,?)");
+    const putGuild = db.prepare("INSERT INTO guilds VALUES (?,?)");
+    const pad = id => id.padStart(20, "0");
+    const linkedGuild = "411111111111111111";
+    const legacyGuild = "422222222222222222";
+    const wrongGuildId = "433333333333333333";
+    const numericGuild = "444444444444444444";
+    const clearedGuild = "455555555555555555";
+    const missingIdentityGuild = "466666666666666666";
+    const malformedGuild = "477777777777777777";
+    const selected = "211111111111111111";
+    const legacy = "222222222222222222";
+    const conflict = "233333333333333333";
+    const mismatchedChannel = "244444444444444444";
+    const wrongGuild = "255555555555555555";
+    const numeric = "266666666666666666";
+    const cleared = "277777777777777777";
+    const noIdentity = "288888888888888888";
+    const malformed = "299999999999999999";
+    const privateId = "301111111111111111";
+    const paddedChannel = (guild, id, fields) => putChannel.run(`${pad(guild)}:${pad(id)}`, JSON.stringify(fields));
+    const addGuild = (guild, fields) => putGuild.run(pad(guild), JSON.stringify(fields));
+
+    addGuild(linkedGuild, { properties: { id: linkedGuild, rules_channel_id: selected } });
+    addGuild(legacyGuild, { id: legacyGuild, rules_channel_id: legacy });
+    addGuild(wrongGuildId, { properties: { id: linkedGuild, rules_channel_id: wrongGuild } });
+    addGuild(numericGuild, { properties: { id: numericGuild, rules_channel_id: Number(numeric) } });
+    addGuild(clearedGuild, { properties: { id: clearedGuild, rules_channel_id: null }, rules_channel_id: cleared });
+    addGuild(missingIdentityGuild, { properties: { rules_channel_id: noIdentity } });
+    putGuild.run(pad(malformedGuild), "{");
+
+    paddedChannel(linkedGuild, selected, { id: selected, type: 0, nsfw: true });
+    putChannel.run(legacy, JSON.stringify({ id: legacy, guild_id: legacyGuild, type: 0 }));
+    paddedChannel(legacyGuild, conflict, { id: conflict, guild_id: linkedGuild, type: 0 });
+    paddedChannel(linkedGuild, mismatchedChannel, { id: selected, type: 0 });
+    paddedChannel(wrongGuildId, wrongGuild, { id: wrongGuild, type: 0 });
+    paddedChannel(numericGuild, numeric, { id: numeric, type: 0 });
+    paddedChannel(clearedGuild, cleared, { id: cleared, type: 0 });
+    paddedChannel(missingIdentityGuild, noIdentity, { id: noIdentity, type: 0 });
+    paddedChannel(malformedGuild, malformed, { id: malformed, type: 0 });
+    paddedChannel("0", privateId, { id: privateId, guild_id: linkedGuild, type: 0 });
+
+    const queries = [];
+    const f = fixture({ enabled: true }, host => {
+        host.ui.currentPlace = () => ({ currentUserId: account });
+        host.stores.sql = async (sql, ...args) => {
+            queries.push({ sql, args });
+            return db.prepare(sql).all(...args);
+        };
+    });
+    f.module.refresh();
+    for (const id of [selected, legacy, conflict, mismatchedChannel, wrongGuild, numeric, cleared, noIdentity, malformed, privateId]) {
+        assert.equal(f.render(id), null);
+    }
+    await setImmediate();
+
+    assert.equal(f.values.channelBadgesShowRules, true);
+    assert.equal(f.render(selected), "NSFW · Règlement · Texte");
+    assert.equal(f.render(legacy), "Règlement · Texte");
+    for (const id of [conflict, mismatchedChannel, wrongGuild, numeric, cleared, noIdentity, malformed, privateId]) {
+        assert.equal(f.render(id), "Texte");
+    }
+    assert.equal(queries.length, 2);
+    assert.match(queries[1].sql, /JOIN guilds g ON g.k = r.key/u);
+    assert.equal(queries[1].args.at(-1), account);
+    for (const id of [conflict, mismatchedChannel, privateId]) {
+        assert.equal(queries[1].args.includes(id), false);
+    }
+    f.change("channelBadgesShowRules", false);
+    assert.equal(f.render(selected), "NSFW · Texte");
+    f.change("channelBadgesShowRules", true);
+    assert.equal(f.render(selected), "NSFW · Règlement · Texte");
+    assert.equal(queries.length, 2);
+    f.unload();
+});
+
+test("Rules keeps Classic priority and discards a late guild read after switching accounts", async () => {
+    const guild = "411111111111111111";
+    const f = fixture({ enabled: true, oneBadgePerChannel: true });
+    f.switchAccount(account);
+    f.module.refresh();
+    f.render(thread);
+    await setImmediate();
+    f.requests[0].resolve([{
+        id: thread, docId: thread, keyGuild: guild.padStart(20, "0"), kind: 11, nsfw: 1, locked: 1
+    }]);
+    await setImmediate();
+    assert.deepEqual(f.requests[1].ids, [thread, guild, guild.padStart(20, "0"), account]);
+    f.requests[1].resolve([{ id: thread, guild }]);
+    await setImmediate();
+    assert.equal(f.render(thread), "Verrouillé / archivé");
+    f.change("channelBadgesShowLocked", false);
+    assert.equal(f.render(thread), "NSFW");
+    f.change("channelBadgesShowNsfw", false);
+    assert.equal(f.render(thread), "Règlement");
+    f.change("channelBadgesShowRules", false);
+    assert.equal(f.render(thread), "Fil");
+    f.change("channelBadgesShowRules", true);
+
+    f.render(voice);
+    await setImmediate();
+    f.requests[2].resolve([{ id: voice, docId: voice, guildId: guild, guildType: "text", kind: 2 }]);
+    await setImmediate();
+    const otherAccount = "777888999111222334";
+    f.switchAccount(otherAccount);
+    assert.equal(f.render(voice), null);
+    f.requests[3].resolve([{ id: voice, guild }]);
+    await setImmediate();
+    assert.equal(f.render(voice), null);
+    assert.deepEqual(f.requests[4].ids, [voice, otherAccount]);
+    f.requests[4].resolve([{ id: voice, kind: 2 }]);
+    await setImmediate();
+    assert.equal(f.render(voice), "Vocal");
+    f.unload();
 });

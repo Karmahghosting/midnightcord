@@ -1,0 +1,13 @@
+[package]
+name = "midnightcord-silent-message-prefix"
+description = "Midnightcord silent-message draft button for Sunbird"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "771cf46b92cd22ccdd1e31ce1d4a046fb4559639" }

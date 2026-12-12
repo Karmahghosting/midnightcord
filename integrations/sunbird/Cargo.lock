@@ -204,6 +204,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-silent-message-prefix"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639)",
+]
+
+[[package]]
 name = "midnightcord-silent-typing"
 version = "0.1.0"
 dependencies = [
