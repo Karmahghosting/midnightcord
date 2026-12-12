@@ -9,7 +9,7 @@ import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
-import { runManualCloudDownload } from "./cloud-manual-download.mjs";
+import { runManualCloudDownload, type SunbirdDownloadedSetting } from "./cloud-manual-download.mjs";
 import { prepareManualCloudUpload } from "./cloud-manual-sync.mjs";
 import { cloudThemeUploadTitle, runManualCloudThemeUpload, type SunbirdCloudThemeHost } from "./cloud-manual-theme.mjs";
 import { type createSunbirdRememberedCloud, isCloudAccountId, type SunbirdCloudCheckpointItem, type SunbirdCloudMode, type SunbirdCloudProfile } from "./cloud-remembered.mjs";
@@ -117,7 +117,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void, unsupportedSettings?: readonly string[],
         restoreHistory?: boolean
     ) => PendingWrite | undefined,
-    recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void
+    recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void,
+    recordSettingsDownload?: (changes: readonly SunbirdDownloadedSetting[], baseline: Baseline, progress?: SunbirdUploadProgress) => void
 ) {
     interface Session {
         accountId: string;
@@ -590,6 +591,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         return !current.manual && !current.uploadOnly && typeof host.prepareWasmRestore === "function" && isSessionForeground(current);
     }
 
+    function canDownloadManually(current: Session) {
+        const foreground = typeof host.ui.currentPlace === "function" ? isSessionForeground(current) : current.manual;
+        return !current.uploadOnly && foreground && (!current.rememberedProfile || ownsRememberedProfile(current));
+    }
+
     function canUploadTheme(current: Session) {
         return canUploadManually(current) && typeof host.prepareNonceSource === "function"
             && typeof host.themes?.supported === "function" && typeof host.themes.list === "function"
@@ -603,10 +609,12 @@ export function registerSunbirdCloudDirect<Baseline>(
         const onlyTheme = direction === "uploadTheme";
         if (direction === "upload" && !canUploadManually(current)) return;
         if (onlyTheme && !canUploadTheme(current)) return;
-        if (direction === "download" && !current.manual) return;
+        const download = direction === "download";
+        if (download && !canDownloadManually(current)) return;
         if (onlyWasm && !canDownloadWasm(current)) return;
         current.actionOpen = true;
         const active = () => isCurrent(current) && canPair(current.accountId) && (!onlyWasm || isSessionForeground(current))
+            && (!download || canDownloadManually(current))
             && (!onlyTheme || canUploadTheme(current));
         try {
             await current.receiving;
@@ -639,13 +647,26 @@ export function registerSunbirdCloudDirect<Baseline>(
                 else checkpoint.progress.record("quickCss", result.css);
                 await checkpoint.save(result.revision);
             } else {
-                await runManualCloudDownload({
-                    cloud, crypto, themes, prepareWasmRestore, onlyWasm,
+                const result = await runManualCloudDownload({
+                    cloud, crypto, themes: current.manual || current.css ? themes : undefined, prepareWasmRestore, onlyWasm,
                     prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, current.accountId),
                     isWasmActive: () => isSessionForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },
                     ui, active
                 });
+                if (!result || !active() || current.manual) return;
+                const checkpoint = result.item === "settings" ? current.settingsCheckpoint : current.cssCheckpoint;
+                checkpoint?.progress.begin(result.revision);
+                if (result.item === "settings") {
+                    current.unacknowledged = undefined;
+                    recordSettingsDownload?.(result.settings, current.settings, checkpoint?.progress);
+                } else {
+                    current.css?.acknowledgeDownload?.(result.revision, result.css);
+                    checkpoint?.progress.record("quickCss", result.css);
+                }
+                if (checkpoint && !await checkpoint.save(result.revision) && active()) {
+                    status("La réception locale a réussi. Le point de reprise Cloud n’a pas pu être enregistré.");
+                }
             }
         } catch (error) {
             if (!active()) return;
@@ -1186,7 +1207,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const current = session;
             if (!current || !isCurrent(current) || !canPair(current.accountId)) return [];
             return [
-                ...(current.manual ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download", current) }] : []),
+                ...(canDownloadManually(current) ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download", current) }] : []),
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
                     ? [{ label: "Envoyer vers le Cloud", onPress: () => runManualTransfer("upload", current) }] : []),

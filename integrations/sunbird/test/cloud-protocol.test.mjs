@@ -1264,6 +1264,147 @@ test("manual direct mode transfers only from Backpack and keeps Classic settings
     assert.ok(messages.every(value => !value.includes(key) && !value.includes(authorization)));
 });
 
+test("native manual receive resolves a bidirectional conflict and records the reviewed revision before automatic sync resumes", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const account = "123456789012345678";
+    const second = "223456789012345678";
+    const key = createCloudKey();
+    const profileKey = "cloudDirectProfile.v1." + account;
+    const storage = new Map(), commands = new Map(), requests = [], dialogs = [], cleanups = [], sleepers = [];
+    const waiting = new Map();
+    const backup = engine => JSON.stringify({ settings: { plugins: { GoogleThat: { defaultEngine: engine }, ClassicOnly: { enabled: true } } } });
+    const headers = { Authorization: "Bearer " + await deriveCloudAuthorization(key), "Content-Type": "application/octet-stream" };
+    async function put(path, text, match = "*") {
+        const body = await encryptCloudPayload(key, text);
+        const response = await request(path, { method: "PUT", headers: {
+            ...headers, "If-Match": match, "X-Midnightcord-Checksum": await checksumBytes(body)
+        }, body });
+        assert.equal(response.status, match === "*" ? 201 : 200);
+        return response.json();
+    }
+
+    let remoteSettings = await put(settingsPath, backup("Google"));
+    let remoteCss = await put(quickCssPath, ".base {}");
+    let foreground = account, localEngine = "Google", localCss = ".base {}", choice = "Réglages";
+    let review = () => Promise.resolve(0);
+    const cycle = index => sleepers[index] ? Promise.resolve() : new Promise(resolve => waiting.set(index, resolve));
+    t.after(() => {
+        cleanups.forEach(cleanup => cleanup());
+        sleepers.forEach(wake => wake());
+    });
+    const module = registerCloudSettingsImport({
+        commands: { register(command) { commands.set(command.name, command); } },
+        onAccountSwitch() {},
+        onUnload(close) { cleanups.push(close); },
+        discord: { async me() { return { id: foreground }; } },
+        storage: {
+            get: storage.get.bind(storage), set: (name, value) => storage.set(name, structuredClone(value)),
+            delete: storage.delete.bind(storage), keys: () => [...storage.keys()]
+        },
+        sleep() {
+            return new Promise(resolve => {
+                const index = sleepers.push(resolve) - 1;
+                waiting.get(index)?.();
+                waiting.delete(index);
+            });
+        },
+        async fetch(url, init) {
+            requests.push({ path: new URL(url).pathname, method: init.method, match: init.headers["If-Match"] });
+            const response = await transport(url, init);
+            const body = await response.text();
+            return { status: response.status, ok: response.ok, text: () => body };
+        },
+        themes: {
+            supported: () => true,
+            quickCss: () => localCss,
+            setQuickCss(value, expected) {
+                assert.equal(expected, localCss);
+                localCss = value;
+                return true;
+            }
+        },
+        ui: {
+            currentPlace: () => ({ currentUserId: foreground }),
+            toast() {},
+            copy() {},
+            async showSheet(sheet) {
+                dialogs.push(sheet);
+                for (const label of ["Envoyer et recevoir avec QuickCSS", "Reprendre sur ce PC", "Télécharger du Cloud", choice]) {
+                    if (sheet.options.includes(label)) return sheet.options.indexOf(label);
+                }
+                assert.equal(sheet.options[0], "Appliquer sur cet appareil");
+                return review(sheet);
+            }
+        }
+    }, { googleThatEngine: { title: "Moteur de recherche" } }, {
+        get googleThatEngine() { return localEngine; },
+        set googleThatEngine(value) { localEngine = value; }
+    }, {
+        prepareNonceSource: async () => () => randomBytes(12),
+        async protect() { return "a9".repeat(32); },
+        async unprotect() { return key; }
+    });
+    await commands.get("midnightcord-cloud-direct").execute("", {
+        currentUserId: account, options: { fichier: { data: Buffer.from(key) } }
+    });
+    await cycle(0);
+    assert.equal(storage.get(profileKey).mode, "writeCss");
+    assert.ok(module.buttons.some(button => button.label === "Télécharger du Cloud"));
+
+    localEngine = "Bing";
+    localCss = ".local {}";
+    remoteSettings = await put(settingsPath, backup("Yahoo"), remoteSettings.etag);
+    remoteCss = await put(quickCssPath, ".remote {}", remoteCss.etag);
+    sleepers[0]();
+    await cycle(1);
+    assert.deepEqual([localEngine, localCss], ["Bing", ".local {}"]);
+    assert.equal(requests.some(entry => entry.method === "PUT"), false);
+
+    const selectedButton = module.buttons.find(button => button.label === "Télécharger du Cloud");
+    foreground = second;
+    const sent = requests.length;
+    await selectedButton.onPress();
+    assert.equal(requests.length, sent);
+    foreground = account;
+    review = async sheet => {
+        assert.equal(sheet.title, "Réglages Cloud · v2");
+        assert.match(sheet.text, /Bing → Yahoo/);
+        foreground = second;
+        return 0;
+    };
+    await module.openCloudSettings();
+    assert.deepEqual([localEngine, localCss], ["Bing", ".local {}"]);
+    foreground = account;
+    review = async () => 0;
+    await module.openCloudSettings();
+    assert.deepEqual([localEngine, localCss], ["Yahoo", ".local {}"]);
+    assert.match(dialogs.at(-1).title, /Réglages Cloud · v2/);
+
+    // The conflict is resolved now, even when another device saves before the next background cycle.
+    remoteSettings = await put(settingsPath, backup("Ecosia"), remoteSettings.etag);
+    sleepers[1]();
+    await cycle(2);
+    assert.deepEqual([localEngine, localCss], ["Ecosia", ".local {}"]);
+    choice = "QuickCSS";
+    await selectedButton.onPress();
+    assert.equal(localCss, ".remote {}");
+    assert.equal(requests.some(entry => entry.method === "PUT"), false);
+
+    remoteCss = await put(quickCssPath, ".updated {}", remoteCss.etag);
+    sleepers[2]();
+    await cycle(3);
+    assert.equal(localCss, ".updated {}");
+    assert.equal(requests.some(entry => entry.method === "PUT"), false);
+
+    localEngine = "Bing";
+    sleepers[3]();
+    await cycle(4);
+    assert.deepEqual(requests.filter(entry => entry.method === "PUT"),
+        [{ path: settingsPath, method: "PUT", match: remoteSettings.etag }]);
+    const response = await request(settingsPath, { headers });
+    assert.equal(await cloudCrypto.decryptCloudPayload(key, new Uint8Array(await response.arrayBuffer())), backup("Bing"));
+});
+
 test("send-only Cloud publishes later getter-only changes and preserves local and remote settings", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const account = "123456789012345678";

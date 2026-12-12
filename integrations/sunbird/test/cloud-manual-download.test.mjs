@@ -122,7 +122,7 @@ test("receiving QuickCSS previews the remote sheet and writes it against the ori
     const original = "\n .local { }\n";
     const sheet = "/* A */\n" + " ".repeat(1_250) + ".tail { }";
     const f = fixture({ revisions: [[settings, css]], answers: [1, 0], localCss: original, quickCss: sheet });
-    await f.run();
+    assert.deepEqual(await f.run(), { item: "quickCss", revision: css.etag, css: sheet });
     assert.equal(f.sheets[1].title, "QuickCSS Cloud · v2");
     assert.match(f.sheets[1].text, /Début du QuickCSS Cloud.*\/\* A \*\//su);
     assert.doesNotMatch(f.sheets[1].text, /\.tail/u);
@@ -149,6 +149,11 @@ test("never overwrites local QuickCSS edits, including a change at the native co
     await cas.run();
     assert.equal(cas.readCss(), ".concurrent {}");
     assert.match(cas.toasts[0], /Impossible d’appliquer/u);
+
+    const silentWrite = fixture({ revisions: [[css]] });
+    silentWrite.options.themes.setQuickCss = () => true;
+    assert.equal(await silentWrite.run(), undefined);
+    assert.match(silentWrite.toasts[0], /Impossible d’appliquer/u);
 });
 
 test("an account switch prevents local apply and stops late data before decryption", async () => {

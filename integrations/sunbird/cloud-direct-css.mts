@@ -20,7 +20,7 @@ interface Snapshot {
     css: string | null;
 }
 
-type SyncQuickCss = (
+type SyncQuickCss = ((
     cloud: Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getQuickCss" | "putQuickCss">,
     crypto: Pick<ReturnType<typeof createSunbirdCloudCrypto>, "encrypt" | "decrypt">,
     entry: CloudManifestEntry | null,
@@ -28,7 +28,7 @@ type SyncQuickCss = (
     isCurrent: () => boolean,
     restoredCss?: string,
     checkpoint?: SunbirdUploadItem
-) => Promise<void>;
+) => Promise<void>) & { acknowledgeDownload?(revision: string, css: string): void; };
 
 function normalize(css: string) {
     return css.trim() ? css : "";
@@ -142,7 +142,7 @@ export function prepareSunbirdQuickCss(
         }
     }
 
-    return async function syncQuickCss(cloud, crypto, entry, nonceSource, isCurrent, restoredCss, checkpoint) {
+    const syncQuickCss: SyncQuickCss = async (cloud, crypto, entry, nonceSource, isCurrent, restoredCss, checkpoint) => {
         if (detached || !isCurrent() || !supported()) return;
         if (checkpoint && !entry) {
             // A missing item is not an empty sheet. Leave the local copy intact and
@@ -222,4 +222,12 @@ export function prepareSunbirdQuickCss(
         }
         unacknowledged = undefined;
     };
+    syncQuickCss.acknowledgeDownload = (revision, css) => {
+        baseline = css;
+        last = { revision, css };
+        unacknowledged = undefined;
+        conflict = false;
+        detached = false;
+    };
+    return syncQuickCss;
 }

@@ -15,11 +15,16 @@ import { clockMinutes, isSharedSettingValue, wasmSettingsProviders } from "./was
 type Cloud = Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getManifest" | "getSettings" | "getQuickCss">;
 type Crypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt">;
 
+export interface SunbirdDownloadedSetting { key: string; value: boolean | number | string; }
+
 export interface SunbirdManualSettingsDownload {
     preview: string;
     isUnchanged(): boolean;
-    apply(): { applied: boolean; needsRestart: boolean; };
+    apply(): { applied: boolean; needsRestart: boolean; settings?: readonly SunbirdDownloadedSetting[]; };
 }
+
+type DownloadReceipt = { item: "settings"; revision: string; settings: readonly SunbirdDownloadedSetting[]; }
+    | { item: "quickCss"; revision: string; css: string; };
 
 interface DownloadOptions {
     cloud: Cloud;
@@ -62,7 +67,7 @@ function prepareQuickCssDownload(host: NonNullable<ReturnType<typeof getQuickCss
     return {
         preview,
         isUnchanged: () => host.supported() && host.read() === original,
-        apply: () => ({ applied: host.write(css, original), needsRestart: false })
+        apply: () => ({ applied: host.write(css, original) && host.read() === css, needsRestart: false })
     };
 }
 
@@ -88,7 +93,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
 
 export async function runManualCloudDownload({
     cloud, crypto, themes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, isWasmActive, setWasmCleanup, ui, active
-}: DownloadOptions) {
+}: DownloadOptions): Promise<DownloadReceipt | void> {
     let restoringWasm = onlyWasm;
     const activeForSelection = () => active() && (!restoringWasm || isWasmActive?.() !== false);
     if (onlyWasm && (!prepareWasmRestore || !isWasmActive)) return;
@@ -128,13 +133,14 @@ export async function runManualCloudDownload({
         const { entry, label, wasm } = selected;
         let plan: SunbirdManualSettingsDownload | undefined;
         let wasmPlans: SunbirdWasmRestore[] = [];
+        let css: string | undefined;
         if (entry.key === "settings") {
             const { preferences } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
             if (!activeForSelection()) return;
             if (wasm) wasmPlans = prepareWasmRestore?.(writableWasmPreferences(preferences)) ?? [];
             else plan = prepareSettingsDownload?.(preferences);
         } else if (quickCss) {
-            const css = await readSunbirdCloudJsonQuickCss(cloud, session, entry);
+            css = await readSunbirdCloudJsonQuickCss(cloud, session, entry);
             if (!active()) return;
             plan = prepareQuickCssDownload(quickCss, css);
         }
@@ -161,11 +167,13 @@ export async function runManualCloudDownload({
         const unchanged = plan.isUnchanged();
         if (!activeForSelection()) return;
         if (!unchanged) return ui.toast("Les valeurs locales ont changé pendant l’aperçu. Relance la réception.");
-        const { applied, needsRestart } = plan.apply();
+        const { applied, needsRestart, settings } = plan.apply();
         if (!active()) return;
         if (!applied) return ui.toast("Impossible d’appliquer la sauvegarde. Relance la réception si les valeurs locales ont changé.");
         const result = entry.key === "settings" ? "Réglages reçus" : "QuickCSS reçu";
         ui.toast(result + " sur cet appareil · " + version + (needsRestart ? ". Redémarre Sunbird pour terminer." : "."));
+        if (css !== undefined) return { item: "quickCss", revision: entry.etag, css };
+        if (settings?.length) return { item: "settings", revision: entry.etag, settings };
     } catch (error) {
         if (!activeForSelection()) return;
         if (error instanceof SunbirdCloudJsonError) {

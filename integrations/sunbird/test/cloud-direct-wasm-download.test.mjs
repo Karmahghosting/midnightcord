@@ -19,7 +19,7 @@ const receive = "Recevoir les réglages";
 const withCss = "Envoyer et recevoir avec QuickCSS";
 const volume = "Volume des notifications";
 
-async function fixture(t, { capable = true, foreground = true, deferFirst = false } = {}) {
+async function fixture(t, { capable = true, ordinarySettings = false, foreground = true, deferFirst = false } = {}) {
     const key = createCloudKey();
     const authorization = await deriveCloudAuthorization(key);
     async function encrypt(item, text) {
@@ -100,9 +100,12 @@ async function fixture(t, { capable = true, foreground = true, deferFirst = fals
                 return true;
             }
         },
-        prepareSettingsDownload() {
+        prepareSettingsDownload(preferences) {
             receivedWrites++;
-            assert.fail("manual WASM must not prepare ordinary settings");
+            assert.ok(ordinarySettings, "manual WASM must not prepare ordinary settings");
+            assert.equal(preferences.UnitConverter.myUnits, "metric");
+            return { preview: "Unités · impérial → métrique", isUnchanged: () => true,
+                apply: () => ({ applied: true, needsRestart: false, settings: [{ key: "unitConverterUnits", value: "metric" }] }) };
         },
         ...(capable && { prepareWasmRestore(preferences) {
             projected.push(preferences);
@@ -129,6 +132,11 @@ async function fixture(t, { capable = true, foreground = true, deferFirst = fals
             async showSheet(sheet) {
                 sheets.push(sheet);
                 if (sheet.options.includes(syncMode)) return sheet.options.indexOf(syncMode);
+                if (ordinarySettings) {
+                    assert.equal(sheet.title, "Réglages Cloud · v1");
+                    assert.deepEqual(sheet.options, ["Appliquer sur cet appareil", "Annuler"]);
+                    return 0;
+                }
                 assert.equal(sheet.title, "Réglages Rust Cloud · v1");
                 assert.deepEqual(sheet.options, [volume, "Annuler"]);
                 return review ? await review() : 0;
@@ -198,7 +206,7 @@ test("continuous receive waits for in-flight sync and pauses new polls through s
     wake();
     await f.waitForSleep(2);
     assert.deepEqual(f.calls, [manifest, settings, manifest, settings, manifest, manifest]);
-    assert.deepEqual(f.cloud.manualButtons.map(button => button.label), [action]);
+    assert.deepEqual(f.cloud.manualButtons.map(button => button.label), ["Télécharger du Cloud", action]);
 });
 
 test("in bidirectional QuickCSS mode a changed remote revision prevents native consent and no manual JS/CSS changes occur", { timeout: 5000 }, async t => {
@@ -259,4 +267,17 @@ test("manual and upload-only sessions keep their original actions, and unsupport
         await f.start();
         assert.equal(f.getButton(), undefined);
     }
+});
+
+test("manual receive during settings-only sync uses the existing local preview without opening the QuickCSS backup", async t => {
+    const f = await fixture(t, { capable: false, ordinarySettings: true });
+    await f.start();
+    await f.waitForSleep(0);
+    const [download] = f.cloud.manualButtons;
+    assert.equal(download.label, "Télécharger du Cloud");
+    await download.onPress();
+    assert.deepEqual(f.calls, [manifest, settings, manifest, settings, manifest]);
+    assert.equal(f.receivedWrites, 1);
+    assert.equal(f.cssWrites, 0);
+    assert.match(f.notices.at(-1), /Réglages reçus/);
 });

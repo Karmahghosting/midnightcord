@@ -285,7 +285,11 @@ export function registerCloudSettingsImport(
         return {
             preview: previewPlan(proposed),
             isUnchanged,
-            apply: () => isUnchanged() ? apply(changes) : { applied: false, needsRestart: false }
+            apply() {
+                if (!isUnchanged()) return { applied: false, needsRestart: false };
+                const result = apply(changes);
+                return { ...result, ...(result.applied && { settings: changes.map(({ key, value }) => ({ key, value })) }) };
+            }
         };
     }
 
@@ -579,7 +583,17 @@ export function registerCloudSettingsImport(
                 onConfigured: () => firstRun?.markHandled()
             },
             isActiveAccount, () => !sync?.isActive() && !pending,
-            (uploadOnly, accountId) => capture(uploadOnly, directSettingFields, accountId), reconcile, recordSettingsUpload
+            (uploadOnly, accountId) => capture(uploadOnly, directSettingFields, accountId), reconcile, recordSettingsUpload,
+            (changes, state, progress) => {
+                const syncedKeys = new Set(state.fields.map(({ key }) => key));
+                for (const { key, value } of changes) {
+                    if (!syncedKeys.has(key)) continue;
+                    state.baseline.set(key, value);
+                    state.remote?.set(key, value);
+                    state.conflicts.delete(key);
+                    progress?.record(key, value);
+                }
+            }
         );
         if (canPresentOnboarding) {
             firstRun = registerSunbirdCloudFirstRun({ storage: host.storage, sleep: cloudHost.sleep, showSheet: cloudHost.ui.showSheet }, {
