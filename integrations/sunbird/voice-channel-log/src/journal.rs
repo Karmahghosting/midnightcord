@@ -18,11 +18,27 @@ pub(crate) enum Location {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(crate) struct SelfMuteFlags {
+    pub(crate) muted: Option<bool>,
+    pub(crate) deafened: Option<bool>,
+}
+
+impl SelfMuteFlags {
+    fn changes(&mut self, next: Self) -> [Option<Action>; 2] {
+        [
+            observed_change(&mut self.muted, next.muted, Action::SelfMuted),
+            observed_change(&mut self.deafened, next.deafened, Action::SelfDeafened),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Flags {
     pub(crate) muted: Option<bool>,
     pub(crate) deafened: Option<bool>,
     pub(crate) video: Option<bool>,
     pub(crate) stream: Option<bool>,
+    pub(crate) self_mute: SelfMuteFlags,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +48,8 @@ pub(crate) enum Action {
     MovedOut,
     Muted(bool),
     Deafened(bool),
+    SelfMuted(bool),
+    SelfDeafened(bool),
     Video(bool),
     Stream(bool),
     Soundboard,
@@ -50,7 +68,7 @@ impl Filters {
     fn logs(self, action: Action) -> bool {
         match action {
             Action::Joined | Action::Left | Action::MovedOut => self.join_leave,
-            Action::Muted(_) | Action::Deafened(_) => self.mute_deafen,
+            Action::Muted(_) | Action::Deafened(_) | Action::SelfMuted(_) | Action::SelfDeafened(_) => self.mute_deafen,
             Action::Video(_) => self.video,
             Action::Stream(_) => self.stream,
             Action::Soundboard => self.soundboard,
@@ -79,6 +97,7 @@ pub(crate) struct Journal {
     room: Option<Room>,
     pending_move: bool,
     started: u64,
+    own_mute: SelfMuteFlags,
     members: BTreeMap<u64, Member>,
     entries: VecDeque<Entry>,
     revision: u64,
@@ -87,6 +106,7 @@ pub(crate) struct Journal {
 impl Journal {
     fn clear(&mut self) {
         self.pending_move = false;
+        self.own_mute = SelfMuteFlags::default();
         self.members.clear();
         self.entries.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -144,6 +164,23 @@ impl Journal {
         if account.is_some() && self.account == account { self.room } else { None }
     }
 
+    pub(crate) fn observe_own_mute(
+        &mut self,
+        account: u64,
+        device: u64,
+        room: Room,
+        flags: SelfMuteFlags,
+        now: u64,
+        filters: Filters,
+    ) {
+        if self.room(Some(account)) != Some(room) || self.device != Some(device) {
+            return;
+        }
+        for action in self.own_mute.changes(flags).into_iter().flatten().filter(|action| filters.logs(*action)) {
+            self.append(account, Some("Toi".to_owned()), action, now);
+        }
+    }
+
     pub(crate) fn end_on_batch_transition(&mut self, account: u64, device: u64, location: Location, now: u64) -> bool {
         let Some(room) = self.room(Some(account)) else { return false };
         let changed = match location {
@@ -192,17 +229,20 @@ impl Journal {
         };
 
         if present && name.is_some() { member.name = name; }
-        let mut actions = [None; 4];
+        let mut actions = [None; 6];
         if present != member.present {
             actions[0] = Some(transition);
             member.present = present;
             member.flags = flags;
         } else if present {
+            let [self_muted, self_deafened] = member.flags.self_mute.changes(flags.self_mute);
             actions = [
                 observed_change(&mut member.flags.muted, flags.muted, Action::Muted),
                 observed_change(&mut member.flags.deafened, flags.deafened, Action::Deafened),
                 observed_change(&mut member.flags.video, flags.video, Action::Video),
                 observed_change(&mut member.flags.stream, flags.stream, Action::Stream),
+                self_muted,
+                self_deafened,
             ];
         }
         let name = member.name.clone();
@@ -380,6 +420,81 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_participant_mute_controls_from_server_changes() {
+        let mut journal = joined();
+        let room = Location::Joined(ROOM);
+        let open = SelfMuteFlags { muted: Some(false), deafened: Some(false) };
+        let baseline = Flags { muted: Some(false), deafened: Some(false), self_mute: open, ..Flags::default() };
+        journal.observe(2, room, baseline, None, 1_100, FILTERS);
+        journal.observe(2, room, Flags::default(), None, 1_110, FILTERS);
+        journal.observe(2, Location::Joined(Room { channel: 900, guild: Some(12) }), baseline, None, 1_115, FILTERS);
+        let muted = Flags {
+            muted: Some(true),
+            deafened: Some(true),
+            self_mute: SelfMuteFlags { muted: Some(true), deafened: Some(true) },
+            ..Flags::default()
+        };
+        journal.observe(2, room, muted, None, 1_125, FILTERS);
+        journal.observe(2, room, muted, None, 1_130, FILTERS);
+        journal.observe(2, room, baseline, None, 1_135, FILTERS);
+        assert_eq!(actions(&journal), [
+            Action::Muted(true), Action::Deafened(true), Action::SelfMuted(true), Action::SelfDeafened(true),
+            Action::Muted(false), Action::Deafened(false), Action::SelfMuted(false), Action::SelfDeafened(false),
+        ]);
+    }
+
+    #[test]
+    fn self_mute_requires_the_exact_local_room_account_and_device() {
+        let mut journal = joined();
+        let open = SelfMuteFlags { muted: Some(false), deafened: Some(false) };
+        let muted = SelfMuteFlags { muted: Some(true), deafened: Some(true) };
+        journal.observe_own_mute(1, 123, ROOM, open, 1_100, FILTERS);
+        journal.observe_own_mute(2, 123, ROOM, muted, 1_110, FILTERS);
+        journal.observe_own_mute(1, 123, SECOND, muted, 1_120, FILTERS);
+        journal.observe_own_mute(1, 456, ROOM, muted, 1_130, FILTERS);
+        // The peer observation path is also used for guild batches and must reject local rows.
+        journal.observe(1, Location::Joined(ROOM), Flags { self_mute: muted, ..Flags::default() }, None, 1_140, FILTERS);
+        assert!(actions(&journal).is_empty());
+
+        journal.observe_own_mute(1, 123, ROOM, SelfMuteFlags::default(), 1_150, FILTERS);
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_200, FILTERS);
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_300, FILTERS);
+        let entries = journal.entries().map(|entry| (entry.elapsed_ms, entry.user, entry.name.as_deref(), entry.action)).collect::<Vec<_>>();
+        assert_eq!(entries, [(200, 1, Some("Toi"), Action::SelfMuted(true)), (200, 1, Some("Toi"), Action::SelfDeafened(true))]);
+    }
+
+    #[test]
+    fn self_mute_has_a_new_baseline_after_room_device_and_account_transitions() {
+        let mut journal = joined();
+        let open = SelfMuteFlags { muted: Some(false), deafened: Some(false) };
+        let muted = SelfMuteFlags { muted: Some(true), deafened: Some(true) };
+        journal.observe_own_mute(1, 123, ROOM, open, 1_110, FILTERS);
+
+        journal.end_on_batch_transition(1, 123, Location::Joined(SECOND), 2_000);
+        journal.observe_own_mute(1, 123, SECOND, muted, 2_010, FILTERS);
+        journal.own_state(1, 123, Location::Joined(SECOND), 2_020, false);
+        journal.observe_own_mute(1, 123, SECOND, muted, 2_020, FILTERS);
+        assert!(actions(&journal).is_empty());
+        journal.observe_own_mute(1, 123, SECOND, open, 2_030, FILTERS);
+        assert_eq!(actions(&journal), [Action::SelfMuted(false), Action::SelfDeafened(false)]);
+
+        journal.ready(1, 456);
+        journal.own_state(1, 456, Location::Joined(SECOND), 3_000, false);
+        journal.observe_own_mute(1, 456, SECOND, muted, 3_000, FILTERS);
+        assert!(actions(&journal).is_empty());
+        journal.own_state(1, 456, Location::Left(SECOND.guild), 3_100, false);
+        journal.own_state(1, 456, Location::Joined(SECOND), 3_200, false);
+        journal.observe_own_mute(1, 456, SECOND, open, 3_200, FILTERS);
+        assert!(actions(&journal).is_empty());
+
+        journal.set_account(Some(2));
+        journal.ready(2, 789);
+        journal.own_state(2, 789, Location::Joined(SECOND), 4_000, false);
+        journal.observe_own_mute(2, 789, SECOND, muted, 4_000, FILTERS);
+        assert!(actions(&journal).is_empty());
+    }
+
+    #[test]
     fn ignores_outside_events_and_absent_flags() {
         let mut journal = joined();
         let other_guild = Room { channel: 300, guild: Some(12) };
@@ -512,6 +627,23 @@ mod tests {
         journal.observe(2, Location::Joined(ROOM), Flags { video: Some(false), ..Flags::default() }, None, 1_001, disabled);
         journal.observe(2, Location::Joined(ROOM), Flags { video: Some(true), ..Flags::default() }, None, 1_002, disabled);
         journal.observe(2, Location::Joined(ROOM), Flags { video: Some(true), ..Flags::default() }, None, 1_003, FILTERS);
+        assert!(actions(&journal).is_empty());
+    }
+
+    #[test]
+    fn the_common_mute_filter_tracks_state_without_recording_while_disabled() {
+        let mut journal = joined();
+        let disabled = Filters { mute_deafen: false, ..FILTERS };
+        let open = SelfMuteFlags { muted: Some(false), deafened: Some(false) };
+        let muted = SelfMuteFlags { muted: Some(true), deafened: Some(true) };
+        let room = Location::Joined(ROOM);
+        journal.observe_own_mute(1, 123, ROOM, open, 1_010, disabled);
+        journal.observe(2, room, Flags { self_mute: open, muted: Some(false), ..Flags::default() }, None, 1_010, disabled);
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_020, disabled);
+        let changed = Flags { self_mute: muted, muted: Some(true), ..Flags::default() };
+        journal.observe(2, room, changed, None, 1_020, disabled);
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_030, FILTERS);
+        journal.observe(2, room, changed, None, 1_030, FILTERS);
         assert!(actions(&journal).is_empty());
     }
 }

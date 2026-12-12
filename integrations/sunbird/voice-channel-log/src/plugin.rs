@@ -10,7 +10,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
-use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room};
+use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
 use crate::voice_batch::{BatchValue, VoiceBatchFeed, read_batch};
 use sunbird::plugin::{
@@ -48,7 +48,7 @@ struct Options {
         default = true
     )]
     log_soundboard: bool,
-    #[setting(key = "logMuteDeafen", title = "Micro et son coupés côté serveur", default = true)]
+    #[setting(key = "logMuteDeafen", title = "Micro et son coupés (client et serveur)", default = true)]
     log_mute_deafen: bool,
     #[setting(key = "logVideo", title = "Caméras", default = true)]
     log_video: bool,
@@ -190,10 +190,14 @@ fn write_entry(text: &mut String, entry: &Entry) {
         Action::Joined => "Arrivée",
         Action::Left => "Départ",
         Action::MovedOut => "Changement de salon",
-        Action::Muted(true) => "Micro coupé",
-        Action::Muted(false) => "Micro rétabli",
-        Action::Deafened(true) => "Son coupé",
-        Action::Deafened(false) => "Son rétabli",
+        Action::Muted(true) => "Micro coupé côté serveur",
+        Action::Muted(false) => "Micro rétabli côté serveur",
+        Action::Deafened(true) => "Son coupé côté serveur",
+        Action::Deafened(false) => "Son rétabli côté serveur",
+        Action::SelfMuted(true) => "Micro coupé côté client",
+        Action::SelfMuted(false) => "Micro rétabli côté client",
+        Action::SelfDeafened(true) => "Son coupé côté client",
+        Action::SelfDeafened(false) => "Son rétabli côté client",
         Action::Video(true) => "Caméra lancée",
         Action::Video(false) => "Caméra arrêtée",
         Action::Stream(true) => "Partage lancé",
@@ -271,9 +275,22 @@ fn read_location(payload: &Value) -> Option<Location> {
     Some(Location::Joined(Room { channel: channel.unsigned().filter(|&id| id != 0)?, guild }))
 }
 
+fn flag(payload: &Value, name: &str) -> Option<bool> {
+    payload.get(name).and_then(|value| value.boolean())
+}
+
+fn read_self_mute(payload: &Value) -> SelfMuteFlags {
+    SelfMuteFlags { muted: flag(payload, "self_mute"), deafened: flag(payload, "self_deaf") }
+}
+
 fn read_flags(payload: &Value) -> Flags {
-    let flag = |name| payload.get(name).and_then(|value| value.boolean());
-    Flags { muted: flag("mute"), deafened: flag("deaf"), video: flag("self_video"), stream: flag("self_stream") }
+    Flags {
+        muted: flag(payload, "mute"),
+        deafened: flag(payload, "deaf"),
+        video: flag(payload, "self_video"),
+        stream: flag(payload, "self_stream"),
+        self_mute: read_self_mute(payload),
+    }
 }
 
 fn member_name(payload: &Value) -> Option<String> {
@@ -409,6 +426,9 @@ impl Plugin for MidnightcordVoiceChannelLog {
                     if let Some(device) = device_tag(&voice) {
                         let record_arrival = state.filters.is_some_and(|filters| filters.join_leave);
                         state.journal.own_state(account, device, location, now, record_arrival);
+                        if let (Location::Joined(room), Some(filters)) = (location, state.filters) {
+                            state.journal.observe_own_mute(account, device, room, read_self_mute(&voice), now, filters);
+                        }
                     }
                 } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
                     observe_peer(&mut state.journal, room, user, location, &voice, now, filters);
