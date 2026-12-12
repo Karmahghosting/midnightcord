@@ -109,6 +109,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
 
     async function flush() { await new Promise(resolve => setImmediate(resolve)); }
     async function open() { module.buttons[0].onPress(); await flush(); }
+    async function openSettings() { module.openFromSettings(); await flush(); }
     function button(label) {
         const found = pages.at(-1)?.spec.sections.flatMap(section => section.buttons ?? []).find(item => item.label === label);
         assert.ok(found, `missing button ${label}`);
@@ -123,7 +124,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     const unload = () => cleanup.splice(0).forEach(listener => listener());
     return {
         calls, pages, replies, copied, toasts, commands, command: commands.get("midnightcord-teams"),
-        place, open, button, press, execute, run, flush, switchAccount, unload, observeAccount: module.observeAccount
+        place, open, openSettings, button, press, execute, run, flush, switchAccount, unload, observeAccount: module.observeAccount
     };
 }
 
@@ -991,6 +992,45 @@ test("adds the displayed GIF URL to the verified native draft only on an explici
     assert.deepEqual(f.inserted, [{ accountId: account, channelId: channel, text: gif.url + " " }]);
     assert.deepEqual(f.copied, []);
     assert.deepEqual(f.calls.filter(call => call.init.method !== "GET").map(call => call.url), [base + "/native-session/redeem"]);
+    f.unload();
+});
+
+test("inserts a native folder favorite after closing both pages without linking Teams", async () => {
+    const inserted = [];
+    const nativeFavorite = { url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: gif.format };
+    const fingerprint = createHash("sha256").update(gif.url, "ascii").digest("base64url");
+    const stored = [{ name: "Mon dossier", selected: [fingerprint] }];
+    const f = fixture(() => assert.fail("local favorite browsing never calls the Teams API"), async () => 0,
+        undefined, async () => assert.fail("native folder browsing does not need a fallback chooser"), undefined, {
+            get: key => key === "gifTeamsFolders.v1." + account ? stored : undefined,
+            set() { assert.fail("inserting an existing favorite must not alter any local folder"); }
+        }, {
+            discord: { async me() { return { id: account }; }, async favoriteGifs() { return [nativeFavorite]; } },
+            enableNativeGifSharing: true, nativeCommands: true, revocablePages: true, nativePageClose: true, nativePageImages: true,
+            async insertComposer(draft) {
+                assert.equal(f.pages.some(page => page.open), false, "show the composer by closing the folder and Teams pages");
+                inserted.push(draft);
+                return true;
+            }
+        });
+    await f.openSettings();
+    const parentPage = f.pages.at(-1);
+    await f.press("Mes dossiers GIF");
+    await f.press("Mon dossier · 1 GIF");
+    await f.press("Parcourir les GIF de ce dossier");
+    await f.press("1. tenor.com/view/exemple-123");
+    const preview = f.pages.at(-1);
+    assert.deepEqual(preview.spec.sections[0], { type: "image", url: gif.src, width: 120, height: 100 });
+    assert.equal(parentPage.open && preview.open, true);
+    const insert = f.button("Ajouter au brouillon");
+    insert.onPress();
+    await f.flush();
+    assert.deepEqual(inserted, [{ accountId: account, channelId: channel, text: gif.url + " " }]);
+    assert.equal(parentPage.revoked && preview.revoked, true);
+    insert.onPress();
+    await f.flush();
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(f.calls, []);
     f.unload();
 });
 

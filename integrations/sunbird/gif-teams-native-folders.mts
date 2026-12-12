@@ -10,11 +10,13 @@ import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
     classicGifCollectionPrefix, classicGifItemPrefix,
     maxSunbirdGifFolderExportBytes, maxSunbirdGifSelectionLength, maxSunbirdGifShareItems, normalizeSunbirdGifRows,
-    readSunbirdGifFolderExport, SunbirdGifFolderImportError, type SunbirdGifFolderSelection
+    readSunbirdGifFolderExport, sunbirdGifPreview, SunbirdGifFolderImportError, type SunbirdGifFolderSelection,
+    type SunbirdGifPreview
 } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-client.mjs";
 import { chooseSunbirdGifFolderMove } from "./gif-teams-native-folder-move.mjs";
 import { maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, SunbirdNativeGifError, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
+import { confirmedNativeGifSelection } from "./gif-teams-native-selection.mjs";
 
 type IsCurrent = () => boolean;
 interface Folder { id: string; name: string; selected: string[]; }
@@ -30,10 +32,17 @@ interface PublishedFolderSource {
 }
 interface PickedGif { url: string; src?: string; width: number; height: number; }
 interface FolderButton { label: string; onPress(): void; }
+interface FolderActions {
+    visible: IsCurrent;
+    guard<T>(action: (value: T) => void): (value: T) => void;
+    button(label: string, action: () => void): FolderButton;
+}
+interface DraftPlace { accountId: string; channelId: string; }
 type FolderSection =
     | { type: "text"; text: string; }
     | { type: "buttons"; title?: string; buttons: FolderButton[]; }
-    | { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; };
+    | { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; }
+    | SunbirdGifPreview;
 interface FolderPage { revoke(): void; }
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 export interface SunbirdGifMenu {
@@ -53,7 +62,10 @@ interface Host {
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         supportsRevocablePageInput?: true;
         supportsRevocablePageOnClose?: true;
+        supportsPageImages?: boolean;
         openRevocablePage?(page: { title: string; sections: FolderSection[]; onClose?(): void; }): FolderPage;
+        insertComposerForForeground?(draft: DraftPlace & { text: string; }): Promise<boolean>;
+        copy?(text: string): void;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(text: string): void;
@@ -66,6 +78,9 @@ const maxName = 64;
 const maxStoredSelections = 6_000;
 const pageSize = 24;
 const foldersPerPage = 8;
+const gifsPerBrowsePage = 6;
+const maxBrowseSearchLength = 128;
+const unsafeBrowseText = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
 const invalidFolderName = "Choisissez un nom de dossier valide de 1 à 64 caractères.";
 const fingerprintPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const classicEmptyCollectionImage = "https://c.tenor.com/YEG33HsLEaIAAAAC/parksandrec-oops.gif";
@@ -155,8 +170,13 @@ function readRegistry(value: unknown): FolderRegistry {
 function label(gif: GifInput) {
     // Omit query parameters from local labels, including media proxy parameters.
     const path = gif.url.split("?", 1)[0].replace(/^https:\/\//, "");
-    try { return decodeURIComponent(path).replace(/[\u007f-\u009f\u2028\u2029]/gu, " ").slice(0, 130); }
-    catch { return path.slice(0, 130); }
+    let decoded = path;
+    try { decoded = decodeURIComponent(path); } catch { }
+    return Array.from(decoded).map(char => unsafeBrowseText.test(char) ? " " : char).slice(0, 130).join("");
+}
+
+function browseSearchKey(value: string) {
+    return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
 export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifReader, accountIsCurrent: (accountId: string) => boolean) {
@@ -169,6 +189,17 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
     const offerFile = typeof host.ui.offerFileDownload === "function" ? host.ui.offerFileDownload.bind(host.ui) : undefined;
     const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
         ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
+    const insertComposer = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.insertComposerForForeground === "function"
+        ? host.ui.insertComposerForForeground.bind(host.ui) : undefined;
+    const copy = typeof host.ui.copy === "function" ? host.ui.copy.bind(host.ui) : undefined;
+
+    function foregroundDraft(accountId: string): DraftPlace | undefined {
+        try {
+            const place = host.ui.currentPlace?.();
+            if (place?.currentUserId === accountId && isCloudAccountId(place.channelId)) return { accountId, channelId: place.channelId };
+        } catch { }
+    }
+
     // Each polling pass shares its normalized GIF objects between active folders.
     const fingerprints = new WeakMap<GifInput, string>();
     function favoriteFingerprint(gif: GifInput) {
@@ -669,7 +700,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         }
     }
 
-    function manageFolders(accountId: string, current: IsCurrent, report: (message: string) => void) {
+    function manageFolders(accountId: string, current: IsCurrent, report: (message: string) => void, closeForDraft?: () => IsCurrent | undefined) {
         if (!openManagementPage) return runForAccount(accountId, current, valid => editFolder(accountId, valid), report);
         if (!isCloudAccountId(accountId)) return;
         const generation = accountGeneration;
@@ -681,9 +712,8 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         const opening = managementView;
         const showPage = openManagementPage;
 
-        function render(folderId?: string, offset = 0) {
+        function present(title: string, build: (actions: FolderActions) => FolderSection[]) {
             if (!bound()) return;
-            const { folders } = load(accountId);
             revokeManagement();
             const displayed = managementView;
             const visible = () => displayed === managementView && bound();
@@ -696,67 +726,9 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                 const press = guard(action);
                 return { label, onPress() { press(undefined); } };
             };
-            type Operation = (valid: IsCurrent) => string | undefined | Promise<string | undefined>;
-            function apply(operation: Operation, openedFolder = folderId) {
-                let refresh = false;
-                void runForAccount(accountId, visible, async valid => {
-                    const message = await operation(valid);
-                    refresh = Boolean(message);
-                    return message;
-                }, report).then(() => {
-                    if (refresh && visible()) guard(() => render(openedFolder, offset))(undefined);
-                });
-            }
-
-            const folder = folders.find(item => item.id === folderId);
-            const sections: FolderSection[] = [];
-            const canEnterName = host.ui.supportsRevocablePageInput === true;
-            if (folder) {
-                sections.push({ type: "text", text: `${folder.selected.length} GIF dans ce dossier` });
-                if (canEnterName) sections.push({
-                    type: "input", label: "Renommer le dossier", maxLength: maxName, initial: folder.name,
-                    onSubmit: guard(name => apply(() => renameFolder(accountId, folder, name)))
-                });
-                sections.push({ type: "buttons", buttons: [
-                    button("Modifier la sélection", () => apply(valid => editFolder(accountId, valid, folder))),
-                    ...(offerFile && folder.selected.length ? [button("Exporter ce dossier GIF", () => {
-                        void runForAccount(accountId, visible, valid => exportFolders(accountId, valid, folder), report);
-                    })] : []),
-                    button("Supprimer le dossier", () => apply(valid => deleteFolder(accountId, valid, folder))),
-                    button("Tous les dossiers", () => render(undefined, offset))
-                ] });
-            } else {
-                const start = Math.min(offset, Math.max(0, Math.ceil(folders.length / foldersPerPage) - 1) * foldersPerPage);
-                if (canEnterName && folders.length < maxFolders) sections.push({
-                    type: "input", label: "Créer un dossier GIF", maxLength: maxName,
-                    onSubmit: guard(input => {
-                        const name = folderName(input);
-                        if (!name) return report(invalidFolderName);
-                        apply(() => {
-                            createFolder(accountId, name);
-                            return "Dossier créé.";
-                        });
-                    })
-                });
-                if (!folders.length) sections.push({ type: "text", text: "Aucun dossier GIF sur cet appareil." });
-                for (const item of folders.slice(start, start + foldersPerPage)) sections.push({
-                    type: "buttons", buttons: [button(`${item.name} · ${item.selected.length} GIF`, () => render(item.id, start))]
-                });
-                const actions: FolderButton[] = [];
-                if (offerFile && folders.length) actions.push(button(exportAllTitle, () => {
-                    void runForAccount(accountId, visible, valid => exportFolders(accountId, valid), report);
-                }));
-                if (chooseLocalFile) actions.push(button(restoreAllTitle, () => apply(valid => restoreFolders(accountId, valid))));
-                if (folders.length > 1 && folders.some(item => item.selected.length)) {
-                    actions.push(button("Déplacer des GIF", () => apply(valid => moveBetweenFolders(accountId, valid))));
-                }
-                if (start) actions.push(button("Précédente", () => render(undefined, start - foldersPerPage)));
-                if (start + foldersPerPage < folders.length) actions.push(button("Suivante", () => render(undefined, start + foldersPerPage)));
-                if (actions.length) sections.push({ type: "buttons", buttons: actions });
-            }
             try {
                 const page = showPage({
-                    title: folder?.name ?? "Mes dossiers GIF", sections,
+                    title, sections: build({ visible, guard, button }),
                     ...(host.ui.supportsRevocablePageOnClose === true && { onClose() {
                         if (displayed === managementView) revokeManagement();
                     } })
@@ -766,6 +738,143 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             } catch {
                 if (visible()) report("Impossible d’afficher les dossiers GIF.");
             }
+        }
+
+        function browse(folder: Folder, visible: IsCurrent, back: () => void) {
+            const draft = foregroundDraft(accountId);
+            void runForAccount(accountId, visible, async valid => {
+                const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                if (!snapshot || !valid()) return;
+                if (!unchangedFolder(load(accountId).folders, folder)) return "Le dossier a changé. Rouvrez-le pour consulter ses GIF.";
+                renderGifs(folder, favoritesInFolder(folder, snapshot.gifs), draft, back);
+            }, report);
+        }
+
+        function renderGifs(folder: Folder, gifs: GifInput[], draft: DraftPlace | undefined, back: () => void, offset = 0, query = "") {
+            present(folder.name, ({ button, guard }) => {
+                const needle = browseSearchKey(query);
+                const filtered = needle ? gifs.filter(gif => browseSearchKey(label(gif)).includes(needle)) : gifs;
+                const sections: FolderSection[] = [{ type: "text", text: filtered.length
+                    ? `${filtered.length} GIF ${needle ? filtered.length === 1 ? "trouvé" : "trouvés" : "dans vos favoris"}`
+                    : needle ? "Aucun GIF ne correspond à cette recherche." : "Aucun GIF de ce dossier ne figure encore dans vos favoris Discord." }];
+                const show = (next: number, search = query) => renderGifs(folder, gifs, draft, back, next, search);
+                if (host.ui.supportsRevocablePageInput === true && gifs.length) sections.push({
+                    type: "input", label: "Rechercher dans ce dossier", maxLength: maxBrowseSearchLength, initial: query,
+                    onSubmit: guard(value => {
+                        if (typeof value === "string" && value.length <= maxBrowseSearchLength && !unsafeBrowseText.test(value)) show(0, value.trim());
+                    })
+                });
+                for (const [index, gif] of filtered.slice(offset, offset + gifsPerBrowsePage).entries()) sections.push({
+                    type: "buttons", buttons: [button(`${offset + index + 1}. ${label(gif)}`, () => showGif(folder, gif, draft, () => show(offset)))]
+                });
+                sections.push({ type: "buttons", buttons: [
+                    ...(offset ? [button("Page précédente", () => show(offset - gifsPerBrowsePage))] : []),
+                    ...(offset + gifsPerBrowsePage < filtered.length ? [button("Page suivante", () => show(offset + gifsPerBrowsePage))] : []),
+                    button("Retour au dossier", back)
+                ] });
+                return sections;
+            });
+        }
+
+        function showGif(folder: Folder, gif: GifInput, draft: DraftPlace | undefined, back: () => void) {
+            present(label(gif), ({ visible, button }) => {
+                const image = host.ui.supportsPageImages === true ? sunbirdGifPreview(gif) : undefined;
+                const sameDraft = () => draft !== undefined && foregroundDraft(accountId)?.channelId === draft.channelId;
+                const buttons: FolderButton[] = [];
+                function useGif(action: (gif: GifInput) => void | Promise<void>) {
+                    void runForAccount(accountId, visible, async valid => {
+                        const latest = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                        if (!latest || !valid()) return;
+                        if (!unchangedFolder(load(accountId).folders, folder) || !confirmedNativeGifSelection([gif], latest.gifs)) {
+                            return "Le dossier ou le favori a changé. Rouvrez ce dossier pour consulter ses GIF.";
+                        }
+                        await action(gif);
+                    }, report);
+                }
+                if (insertComposer && draft && sameDraft()) buttons.push(button("Ajouter au brouillon", () => useGif(async item => {
+                    if (!sameDraft()) return report("Le salon actif a changé. Rouvrez ce dossier depuis la conversation voulue.");
+                    const parentStillClosed = closeForDraft ? closeForDraft() : current;
+                    if (!parentStillClosed) return;
+                    revokeManagement();
+                    const insertion = managementView;
+                    const stillInDraft = () => accountAvailable(accountId, generation) && sameDraft()
+                        && managementView === insertion && parentStillClosed();
+                    if (!stillInDraft()) return;
+                    let inserted = false;
+                    try { inserted = await insertComposer({ ...draft, text: item.url + " " }); } catch { }
+                    if (!inserted && stillInDraft()) report("Impossible d’ajouter ce GIF au brouillon.");
+                })));
+                if (copy) buttons.push(button("Copier le lien", () => useGif(item => { copy(item.url); report("Lien du GIF copié."); })));
+                buttons.push(button("Revenir aux GIF du dossier", back));
+                return [image ?? { type: "text", text: "Aperçu indisponible pour ce GIF." }, { type: "buttons", buttons }];
+            });
+        }
+
+        function render(folderId?: string, offset = 0) {
+            if (!bound()) return;
+            const { folders } = load(accountId);
+            const folder = folders.find(item => item.id === folderId);
+            present(folder?.name ?? "Mes dossiers GIF", ({ visible, guard, button }) => {
+                type Operation = (valid: IsCurrent) => string | undefined | Promise<string | undefined>;
+                function apply(operation: Operation, openedFolder = folderId) {
+                    let refresh = false;
+                    void runForAccount(accountId, visible, async valid => {
+                        const message = await operation(valid);
+                        refresh = Boolean(message);
+                        return message;
+                    }, report).then(() => {
+                        if (refresh && visible()) guard(() => render(openedFolder, offset))(undefined);
+                    });
+                }
+
+                const sections: FolderSection[] = [];
+                const canEnterName = host.ui.supportsRevocablePageInput === true;
+                if (folder) {
+                    sections.push({ type: "text", text: `${folder.selected.length} GIF dans ce dossier` });
+                    if (canEnterName) sections.push({
+                        type: "input", label: "Renommer le dossier", maxLength: maxName, initial: folder.name,
+                        onSubmit: guard(name => apply(() => renameFolder(accountId, folder, name)))
+                    });
+                    sections.push({ type: "buttons", buttons: [
+                        ...(folder.selected.length ? [button("Parcourir les GIF de ce dossier", () => browse(folder, visible, () => render(folder.id, offset)))] : []),
+                        button("Modifier la sélection", () => apply(valid => editFolder(accountId, valid, folder))),
+                        ...(offerFile && folder.selected.length ? [button("Exporter ce dossier GIF", () => {
+                            void runForAccount(accountId, visible, valid => exportFolders(accountId, valid, folder), report);
+                        })] : []),
+                        button("Supprimer le dossier", () => apply(valid => deleteFolder(accountId, valid, folder))),
+                        button("Tous les dossiers", () => render(undefined, offset))
+                    ] });
+                } else {
+                    const start = Math.min(offset, Math.max(0, Math.ceil(folders.length / foldersPerPage) - 1) * foldersPerPage);
+                    if (canEnterName && folders.length < maxFolders) sections.push({
+                        type: "input", label: "Créer un dossier GIF", maxLength: maxName,
+                        onSubmit: guard(input => {
+                            const name = folderName(input);
+                            if (!name) return report(invalidFolderName);
+                            apply(() => {
+                                createFolder(accountId, name);
+                                return "Dossier créé.";
+                            });
+                        })
+                    });
+                    if (!folders.length) sections.push({ type: "text", text: "Aucun dossier GIF sur cet appareil." });
+                    for (const item of folders.slice(start, start + foldersPerPage)) sections.push({
+                        type: "buttons", buttons: [button(`${item.name} · ${item.selected.length} GIF`, () => render(item.id, start))]
+                    });
+                    const actions: FolderButton[] = [];
+                    if (offerFile && folders.length) actions.push(button(exportAllTitle, () => {
+                        void runForAccount(accountId, visible, valid => exportFolders(accountId, valid), report);
+                    }));
+                    if (chooseLocalFile) actions.push(button(restoreAllTitle, () => apply(valid => restoreFolders(accountId, valid))));
+                    if (folders.length > 1 && folders.some(item => item.selected.length)) {
+                        actions.push(button("Déplacer des GIF", () => apply(valid => moveBetweenFolders(accountId, valid))));
+                    }
+                    if (start) actions.push(button("Précédente", () => render(undefined, start - foldersPerPage)));
+                    if (start + foldersPerPage < folders.length) actions.push(button("Suivante", () => render(undefined, start + foldersPerPage)));
+                    if (actions.length) sections.push({ type: "buttons", buttons: actions });
+                }
+                return sections;
+            });
         }
 
         return runForAccount(accountId, () => bound() && opening === managementView, () => {

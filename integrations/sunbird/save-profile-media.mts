@@ -4,10 +4,12 @@ import { Zip, ZipPassThrough } from "fflate";
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { encodeProfileSetsImage, maxProfileSetsImageBytes } from "./profile-sets-import.mts";
 import { profileExportBytes, type ProfileFields } from "./save-profile-fields.mts";
 
 const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const imageSize = 1024;
+const restorableImageSize = 128;
 const imageBudget = 7 * 1024 * 1024;
 const maxArchiveBytes = 8 * 1024 * 1024;
 const maxChunk = 128 * 1024;
@@ -20,15 +22,16 @@ type Sleep = (milliseconds: number) => Promise<void>;
 export type ProfileByteReader = (url: string, options: { maxBytes: number; }) => Promise<{ status: number; body: Uint8Array; }>;
 type ProfileImage = { filename: string; url: string; format: "gif" | "png"; };
 
-export function profileImages(account: string, profile: ProfileFields, supportsBanner: boolean) {
+export function profileImages(account: string, profile: ProfileFields, supportsBanner: boolean, restorable = false) {
     if (!isSnowflake(account)) return [];
     const images: ProfileImage[] = [];
+    const size = restorable ? restorableImageSize : imageSize;
     function add(hash: string | null | undefined, segment: "avatars" | "banners", basename: string) {
         if (typeof hash !== "string" || !avatarHash.test(hash)) return;
         const format = hash.startsWith("a_") ? "gif" : "png";
         images.push({
             format, filename: basename + "." + format,
-            url: "https://cdn.discordapp.com/" + segment + "/" + account + "/" + hash + "." + format + "?size=" + imageSize
+            url: "https://cdn.discordapp.com/" + segment + "/" + account + "/" + hash + "." + format + "?size=" + size
         });
     }
     add(profile.avatarHash, "avatars", "avatar");
@@ -36,13 +39,13 @@ export function profileImages(account: string, profile: ProfileFields, supportsB
     return images;
 }
 
-function isGif(bytes: Uint8Array) {
+function isGif(bytes: Uint8Array, maxEdge: number) {
     if (bytes.byteLength < 14 || !["GIF87a", "GIF89a"].includes(String.fromCharCode(...bytes.subarray(0, 6)))) return false;
     const value = (at: number) => bytes[at] | bytes[at + 1] << 8;
     const table = (flags: number) => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;
     const width = value(6);
     const height = value(8);
-    if (!width || !height || width > imageSize || height > imageSize) return false;
+    if (!width || !height || width > maxEdge || height > maxEdge) return false;
     let offset = 13 + table(bytes[10]);
     let remainingBlocks = maxGifSubBlocks;
     let hasImage = false;
@@ -75,12 +78,12 @@ function isGif(bytes: Uint8Array) {
     return false;
 }
 
-function consistentImage(expected: ProfileImage["format"], bytes: Uint8Array) {
+function consistentImage(expected: ProfileImage["format"], bytes: Uint8Array, maxEdge: number) {
     if (bytes.byteLength === 0 || bytes.byteLength > imageBudget) return false;
-    if (expected === "gif") return isGif(bytes);
+    if (expected === "gif") return isGif(bytes, maxEdge);
     try {
         const result = inspectBytes(bytes);
-        return result.mime === "image/png" && result.width <= imageSize && result.height <= imageSize;
+        return result.mime === "image/png" && result.width <= maxEdge && result.height <= maxEdge;
     } catch { return false; }
 }
 
@@ -122,9 +125,10 @@ async function buildZip(files: { filename: string; data: Uint8Array; }[], curren
 }
 
 export async function profileMediaArchive(
-    account: string, profile: ProfileFields, exportedAt: string, supportsBanner: boolean, read: ProfileByteReader, current: Current, sleep: Sleep
+    account: string, profile: ProfileFields, exportedAt: string, supportsBanner: boolean, read: ProfileByteReader, current: Current,
+    sleep: Sleep, restorable = false
 ) {
-    const images = profileImages(account, profile, supportsBanner);
+    const images = profileImages(account, profile, supportsBanner, restorable);
     if (!images.length || !current()) return;
     const files: { filename: string; data: Uint8Array; }[] = [];
     let remaining = imageBudget;
@@ -134,11 +138,14 @@ export async function profileMediaArchive(
         }) });
         for (const image of images) {
             if (!current() || remaining <= 0) return;
-            const response = await read(image.url, { maxBytes: remaining });
+            const allowed = restorable ? Math.min(remaining, maxProfileSetsImageBytes) : remaining;
+            const response = await read(image.url, { maxBytes: allowed });
             if (!(response.body instanceof Uint8Array)) return;
             const data = response.body;
             files.push({ filename: image.filename, data });
-            if (!current() || response.status !== 200 || data.byteLength > remaining || !consistentImage(image.format, data)) return;
+            if (!current() || response.status !== 200 || data.byteLength > allowed
+                || !consistentImage(image.format, data, restorable ? restorableImageSize : imageSize)
+                || (restorable && !encodeProfileSetsImage(data, image.format))) return;
             remaining -= data.byteLength;
         }
         return await buildZip(files, current, sleep);

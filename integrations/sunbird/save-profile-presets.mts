@@ -258,10 +258,16 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
             }));
             if (buttons.length) sections.push({ type: "buttons", buttons });
             const navigation: Button[] = [];
-            if (readImage && offer) navigation.push({
-                label: supportsBanner ? "Exporter mon profil avec ses images" : "Exporter mon profil et mon avatar",
-                onPress() { void run(expected, valid, current => exportMedia(expected, current, readImage, offer)); }
-            });
+            if (readImage && offer) navigation.push(
+                {
+                    label: supportsBanner ? "Exporter mon profil avec ses images" : "Exporter mon profil et mon avatar",
+                    onPress() { void run(expected, valid, current => exportMedia(expected, current, readImage, offer)); }
+                },
+                {
+                    label: "Exporter des images réutilisables dans ProfileSets",
+                    onPress() { void run(expected, valid, current => exportMedia(expected, current, readImage, offer, true)); }
+                }
+            );
             if (choose) navigation.push({ label: "Importer un profil", onPress() {
                 void run(expected, valid, async current => {
                     if (fileDialogOpen) return;
@@ -289,11 +295,12 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
         });
     }
 
-    async function exportMedia(expected: Session, current: IsCurrent, readImage: ProfileByteReader, save: NonNullable<Dependencies["offer"]>) {
+    async function exportMedia(expected: Session, current: IsCurrent, readImage: ProfileByteReader,
+        save: NonNullable<Dependencies["offer"]>, restorable = false) {
         if (fileDialogOpen) return;
         const before = await verified(expected, current);
         if (!before || !current()) return;
-        const images = profileImages(expected.accountId, before, supportsBanner);
+        const images = profileImages(expected.accountId, before, supportsBanner, restorable);
         if (!images.length) {
             notify(supportsBanner ? "Le profil actif ne contient aucune image à exporter." : "Le profil actif ne contient aucun avatar personnalisé à exporter.");
             return;
@@ -301,7 +308,8 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
         const names = images.map(image => image.filename.startsWith("avatar.") ? "avatar" : "bannière").join(" et ");
         const decision = await confirm({
             title, text: "L’archive contient les réglages publics de ton profil actif et ses images (" + names
-                + "). Les images sont lues depuis le CDN public de Discord.",
+                + "). Les images sont lues depuis le CDN public de Discord."
+                + (restorable ? " ProfileSets accepte cette archive avec des images de 190 Kio maximum chacune." : ""),
             options: ["Télécharger les images et choisir le fichier", "Annuler"]
         });
         if (decision !== 0 || !current()) return;
@@ -318,13 +326,14 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
             const time = now();
             if (!timestamp(time)) return;
             const exportedAt = new Date(time).toISOString();
-            archive = await profileMediaArchive(expected.accountId, before, exportedAt, supportsBanner, readImage, current, sleep);
+            archive = await profileMediaArchive(expected.accountId, before, exportedAt, supportsBanner, readImage, current, sleep, restorable);
             if (!current()) return;
             if (!archive) return notify("Impossible de sauvegarder les images du profil. Vérifie leur disponibilité et leur taille.");
             if (!await unchanged() || !current()) return;
             fileDialogOpen = true;
             try {
-                const result = await save({ filename: "midnightcord-profil-" + exportedAt.slice(0, 10) + ".zip", data: archive });
+                const filename = (restorable ? "midnightcord-images-profil-" : "midnightcord-profil-") + exportedAt.slice(0, 10) + ".zip";
+                const result = await save({ filename, data: archive });
                 if (!current() || result === "cancelled") return;
                 if (result === "saved") notify("Archive du profil enregistrée.");
                 else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");

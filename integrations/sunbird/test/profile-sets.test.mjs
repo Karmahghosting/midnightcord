@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { parseProfileSetsArchive } from "../profile-sets-archive.mts";
 import { maxProfileSetsFileBytes, maxProfileSetsImageBytes, parseProfileSetsImport } from "../profile-sets-import.mts";
 import { registerProfileSets } from "../profile-sets.mts";
+import { profileMediaArchive } from "../save-profile-media.mts";
 
 const A = "123456789012345678";
 const B = "223456789012345678";
@@ -14,6 +16,12 @@ const image = { name: "Jour", avatar: png, banner: png };
 const pngBytes = () => Uint8Array.from(Buffer.from(png.split(",")[1], "base64"));
 const gif = "data:image/gif;base64,R0lGODlhAQABAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAAIBAABBAQAIfkEAQoAAQAsAAAAAAEAAQCBAAD/AAAAAAAAAAAACAQAAQQEADs=";
 const gifBytes = () => Uint8Array.from(Buffer.from(gif.split(",")[1], "base64"));
+const mediaName = "Images du 11 déc. 2026 à 10h30m00s UTC";
+const mediaArchive = (account = A) => profileMediaArchive(account, {
+    avatarHash: "a".repeat(32), bannerHash: "a_" + "b".repeat(32)
+}, "2026-12-11T10:30:00.000Z", true, async url => ({
+    status: 200, body: url.includes("/avatars/") ? pngBytes() : gifBytes()
+}), () => true, async () => {});
 const file = value => new TextEncoder().encode(JSON.stringify(value));
 const exportClassic = file([{ name: "Jour", avatarDataUrl: png, bannerDataUrl: png, bio: "fixture-ignored" }]);
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -110,6 +118,59 @@ function fixture(options = {}) {
 
     };
 }
+
+test("imports a SaveProfile media archive into the native image presets before a separate explicit apply", async () => {
+    const f = fixture({ storage: new Map([[prefix + A, [image]]]) });
+    const archive = await mediaArchive();
+    assert.ok(archive instanceof Uint8Array);
+    f.onFile(() => archive);
+    f.open();
+    await f.press("Importer une archive SaveProfile");
+    assert.match(f.choices[0].text, /Images du 11 déc\. 2026/u);
+    assert.deepEqual(f.choices[0].options, ["Importer", "Annuler"]);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    assert.deepEqual(f.writes, []);
+    assert.ok(archive.every(byte => byte === 0));
+    await f.answer(0);
+    assert.deepEqual(f.save.get(prefix + A), [image, { name: mediaName, avatar: png, banner: gif }]);
+    await f.press(mediaName);
+    await f.press("Appliquer la bannière");
+    await f.answer(0);
+    assert.deepEqual(f.patches, [[A, "/users/@me", { banner: gif }]]);
+});
+
+test("rejects foreign, truncated and corrupted SaveProfile archives", async () => {
+    const archive = await mediaArchive();
+    assert.deepEqual(parseProfileSetsArchive(archive, A), { name: mediaName, avatar: png, banner: gif });
+    assert.equal(parseProfileSetsArchive(archive, B), undefined);
+    assert.equal(parseProfileSetsArchive(archive.subarray(0, -1), A), undefined);
+    const damaged = archive.slice();
+    damaged[45] ^= 1;
+    assert.equal(parseProfileSetsArchive(damaged, A), undefined);
+    const f = fixture();
+    const foreign = await mediaArchive(B);
+    f.onFile(() => foreign);
+    f.open();
+    await f.press("Importer une archive SaveProfile");
+    assert.deepEqual(f.choices, []);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.writes, []);
+    assert.ok(foreign.every(byte => byte === 0));
+});
+
+test("requires explicit replacement when an archive uses an existing name and invalidates import on account change", async () => {
+    const stored = [{ ...image, name: mediaName }];
+    const f = fixture({ storage: new Map([[prefix + A, stored]]) });
+    f.onFile(() => mediaArchive());
+    f.open();
+    await f.press("Importer une archive SaveProfile");
+    assert.deepEqual(f.choices[0].options, ["Remplacer ce profil", "Annuler"]);
+    f.move(B);
+    await f.answer(0);
+    assert.deepEqual(f.save.get(prefix + A), stored);
+    assert.deepEqual(f.writes, []);
+});
 
 async function startCapture(f, name = "Profil actuel") {
     f.open();

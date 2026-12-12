@@ -5,6 +5,7 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { parseProfileSetsArchive } from "./profile-sets-archive.mts";
 import {
     encodeProfileSetsImage, maxProfileSetsFileBytes, maxProfileSetsImageBytes, maxProfileSetsNameLength, maxProfileSetsPresets,
     normalizeProfileSetsName, parseProfileSetsImport,
@@ -183,6 +184,7 @@ export function registerProfileSets(host: Host) {
                 ...presets.map(preset => button(preset.name, () => render(owner, presets, preset))),
                 ...(readImage ? [button("Enregistrer mes images actuelles", () => render(owner, presets, undefined, "capture"))] : []),
                 button("Importer des profils Classic", () => importPresets(next)),
+                button("Importer une archive SaveProfile", () => importPresets(next, true)),
                 ...(offerFile && presets.length ? [button("Exporter les profils d’images", () => exportPresets(next))] : [])
             ] });
         }
@@ -264,7 +266,7 @@ export function registerProfileSets(host: Host) {
         }, "Impossible d’enregistrer les images actuelles de ton profil.");
     }
 
-    function importPresets(selected: View) {
+    function importPresets(selected: View, mediaArchive = false) {
         if (fileDialogOpen) return;
         run(selected, async isCurrent => {
             let file: Uint8Array | null;
@@ -274,16 +276,25 @@ export function registerProfileSets(host: Host) {
             let incoming: ProfileSet[] | undefined;
             try {
                 if (!isCurrent()) return;
-                incoming = parseProfileSetsImport(file);
+                if (mediaArchive) {
+                    const preset = parseProfileSetsArchive(file, selected.account);
+                    if (preset) incoming = [preset];
+                } else incoming = parseProfileSetsImport(file);
             } finally { file.fill(0); }
-            if (!incoming?.length) return notice("L’export ne contient pas de profils avec une image compatible.");
+            if (!incoming?.length) return notice(mediaArchive
+                ? "Choisis une archive SaveProfile du compte actif avec des images de 190 Kio maximum chacune."
+                : "L’export ne contient pas de profils avec une image compatible.");
             const existing = selected.presets;
+            const replacesCollection = !mediaArchive && existing.length > 0;
+            const duplicate = mediaArchive && existing.some(preset => profileSetsNameKey(preset.name) === profileSetsNameKey(incoming[0].name));
             const choice = await confirm({
                 title: "Importer les profils d’images ?",
-                text: "Les avatars et bannières restent sur cet appareil. La fusion remplace les profils de même nom. Choisis ensuite les images à appliquer.",
-                options: existing.length ? ["Fusionner", "Remplacer la collection", "Annuler"] : ["Importer", "Annuler"]
+                text: mediaArchive
+                    ? "Les images seront ajoutées sur cet appareil sous « " + incoming[0].name + " ». Choisis ensuite les images à appliquer."
+                    : "Les avatars et bannières restent sur cet appareil. La fusion remplace les profils de même nom. Choisis ensuite les images à appliquer.",
+                options: replacesCollection ? ["Fusionner", "Remplacer la collection", "Annuler"] : [duplicate ? "Remplacer ce profil" : "Importer", "Annuler"]
             });
-            if (!isCurrent() || (choice !== 0 && !(choice === 1 && existing.length))) return;
+            if (!isCurrent() || (choice !== 0 && !(choice === 1 && replacesCollection))) return;
             const result = choice === 1 ? incoming : mergePresets(existing, incoming);
             if (!result) return notice("La collection est trop volumineuse. Retire quelques profils ou remplace la collection.");
             save(localPrefix + selected.account, result);

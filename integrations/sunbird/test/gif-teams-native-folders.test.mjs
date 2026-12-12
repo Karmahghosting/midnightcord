@@ -33,7 +33,10 @@ function exportFile(...folders) {
     };
 }
 
-function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, chooseLocalFile, offerFileDownload, nativeManager, nativeClose = false } = {}) {
+function fixture(initial = {}, {
+    nativeMenu = false, nativeCommands = false, chooseLocalFile, offerFileDownload, nativeManager, nativeClose = false, nativeImages = false,
+    insertComposerForForeground, copy
+} = {}) {
     const stored = new Map(Object.entries(initial).map(([account, folders]) => [storagePrefix + account, structuredClone(folders)]));
     const commands = new Map();
     const dialogs = [];
@@ -69,12 +72,15 @@ function fixture(initial = {}, { nativeMenu = false, nativeCommands = false, cho
             ...((nativeCommands || nativeManager) && { currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }) }),
             chooseLocalFile,
             offerFileDownload,
+            insertComposerForForeground,
+            copy,
             choose: sheet => enqueue("choice", sheet),
             showSheet: sheet => enqueue("confirmation", sheet),
             toast: message => toasts.push(message),
             ...(nativeManager && {
                 ...(nativeManager === "input" && { supportsRevocablePageInput: true }),
                 ...(nativeClose && { supportsRevocablePageOnClose: true }),
+                ...(nativeImages && { supportsPageImages: true }),
                 openRevocablePage(spec) {
                     const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
                     pages.push(page);
@@ -212,6 +218,102 @@ test("native settings create, select, rename, move and delete folders without di
     assert.equal(tool.pages.at(-1).title, "Mes dossiers GIF");
     assert.deepEqual(tool.replies, []);
     assert.equal(tool.pages.slice(0, -1).every(page => page.revoked), true);
+});
+
+test("native folder browsing filters current favorites before inserting a GIF once in the original draft", async () => {
+    const first = { ...gif(1), url: "https://tenor.com/view/f%C3%AAte-dossier?param=opaque", src: "https://media.tenor.com/fete.gif", format: 1 };
+    const favorites = [first, ...Array.from({ length: 6 }, (_value, index) => gif(index + 2))];
+    const missing = gif(99);
+    const outside = gif(88);
+    const invalid = { ...gif(77), url: "https://cdn.discordapp.com/attachments/5/6/private.gif?ex=a&hm=secret" };
+    const drafts = [];
+    const tool = fixture({
+        [firstAccount]: [{ name: "À partager", selected: [...favorites, missing, invalid].map(fingerprint) }]
+    }, {
+        nativeManager: "input", nativeClose: true, nativeImages: true,
+        async insertComposerForForeground(options) {
+            assert.equal(tool.pages.at(-1).revoked, true);
+            drafts.push(options);
+            return true;
+        }
+    });
+    tool.setFavorites(firstAccount, [outside, ...favorites, invalid]);
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "À partager · 9 GIF").onPress();
+    assert.deepEqual(tool.favoriteReads, []);
+    managerButton(tool.pages.at(-1), "Parcourir les GIF de ce dossier").onPress();
+    await setImmediate();
+    const firstPage = tool.pages.at(-1);
+    const buttons = page => page.sections.flatMap(section => (section.buttons ?? []).map(button => button.label));
+    assert.equal(firstPage.sections[0].text, "7 GIF dans vos favoris");
+    assert.equal(buttons(firstPage).filter(label => /^\d+\. /u.test(label)).length, 6);
+    assert.doesNotMatch(JSON.stringify(firstPage), /opaque|gif-88|gif-99|private\.gif|hm=secret/u);
+    managerButton(firstPage, "Page suivante").onPress();
+    assert.ok(buttons(tool.pages.at(-1)).includes("7. tenor.com/view/gif-7"));
+    managerButton(tool.pages.at(-1), "Page précédente").onPress();
+    managerInput(tool.pages.at(-1), "Rechercher dans ce dossier").onSubmit("fete");
+    assert.equal(tool.pages.at(-1).sections[0].text, "1 GIF trouvé");
+    managerButton(tool.pages.at(-1), "1. tenor.com/view/fête-dossier").onPress();
+    const preview = tool.pages.at(-1);
+    assert.deepEqual(preview.sections[0], { type: "image", url: first.src, width: 120, height: 80 });
+    assert.deepEqual(drafts, []);
+    const insert = managerButton(preview, "Ajouter au brouillon");
+    insert.onPress();
+    insert.onPress();
+    await setImmediate();
+    insert.onPress();
+    await setImmediate();
+    assert.deepEqual(drafts, [{ accountId: firstAccount, channelId: commandChannel, text: first.url + " " }]);
+    assert.deepEqual(tool.writes, []);
+    assert.deepEqual(tool.replies, []);
+});
+
+test("folder link and draft actions recheck the selected GIF, folder and conversation", async () => {
+    const favorite = gif(1);
+    const drafts = [], copied = [];
+    const original = [{ name: "Favori", selected: [fingerprint(favorite)] }];
+    const tool = fixture({ [firstAccount]: original }, {
+        nativeManager: "input", nativeClose: true,
+        async insertComposerForForeground(options) { drafts.push(options); return true; },
+        copy(text) { copied.push(text); }
+    });
+    tool.setFavorites(firstAccount, [favorite]);
+    async function openGif() {
+        await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+        managerButton(tool.pages.at(-1), "Favori · 1 GIF").onPress();
+        managerButton(tool.pages.at(-1), "Parcourir les GIF de ce dossier").onPress();
+        await setImmediate();
+        managerButton(tool.pages.at(-1), "1. tenor.com/view/gif-1").onPress();
+        return tool.pages.at(-1);
+    }
+
+    const page = await openGif();
+    assert.equal(page.sections[0].text, "Aperçu indisponible pour ce GIF.");
+    tool.setFavorites(firstAccount, [{ ...favorite, width: 150 }]);
+    managerButton(page, "Copier le lien").onPress();
+    await setImmediate();
+    assert.match(tool.toasts.at(-1), /Le dossier ou le favori a changé/u);
+    assert.deepEqual(copied, []);
+    tool.setFavorites(firstAccount, [favorite]);
+    tool.replaceFolders(firstAccount, [{ name: "Favori", selected: [] }]);
+    managerButton(page, "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.deepEqual(drafts, []);
+    tool.replaceFolders(firstAccount, original);
+    tool.setActiveChannel("1290070000000000004");
+    managerButton(page, "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.match(tool.toasts.at(-1), /Le salon actif a changé/u);
+    managerButton(page, "Copier le lien").onPress();
+    await setImmediate();
+    assert.deepEqual(copied, [favorite.url]);
+    tool.switchTo(secondAccount);
+    assert.equal(page.revoked, true);
+    managerButton(page, "Copier le lien").onPress();
+    await setImmediate();
+    assert.deepEqual(drafts, []);
+    assert.deepEqual(copied, [favorite.url]);
+    assert.deepEqual(tool.writes, []);
 });
 
 test("exports one named folder in the Classic GifCollections format and round-trips its shareable favorites", async () => {

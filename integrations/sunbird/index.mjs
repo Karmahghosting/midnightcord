@@ -47,6 +47,7 @@ import { registerOutgoingTextTools } from "./outgoing-text.mts";
 import { registerPinIcon } from "./pin-icon.mts";
 import { registerPolishWording } from "./polish-wording.mts";
 import { registerQuickCss } from "./quick-css.mts";
+import { registerQuickCssEditor } from "./quick-css-editor.mts";
 import { registerRealtimeTimestamps } from "./realtime-timestamps.mts";
 import { registerRevealAllSpoilers } from "./reveal-all-spoilers.mts";
 import { registerReplyTimestamp } from "./reply-timestamp.mts";
@@ -312,6 +313,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     const pinIcon = registerPinIcon(withMessage(pluginHost, "pinIconEnabled", "header"), preferences.PinIcon);
     addModule(pinIcon, "pinIconEnabled");
     const quickCss = registerQuickCss(pluginHost);
+    const quickCssEditor = registerQuickCssEditor(pluginHost);
+    if (quickCss && quickCssEditor) quickCss.buttons.unshift(quickCssEditor);
     addModule(quickCss);
     let readCloudThemeSelection;
     const themeLibrary = registerThemeLibrary(pluginHost, preferences.ThemeLibrary, () => readCloudThemeSelection?.());

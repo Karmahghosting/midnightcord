@@ -1270,7 +1270,13 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             label: "Mes dossiers GIF",
             onPress() {
                 const selectedView = displayedView;
-                void folderTools.manageFolders(accountId, () => active && selectedView === view && selectedView === displayedView, toast);
+                const stillViewing = () => active && selectedView === view && selectedView === displayedView;
+                void folderTools.manageFolders(accountId, stillViewing, toast, () => {
+                    if (!stillViewing() || currentAccount() !== accountId) return;
+                    const insertionView = ++view;
+                    closePage();
+                    return () => active && view === insertionView && displayedView === 0 && currentAccount() === accountId;
+                });
             }
         }];
         if (importGifFolder) buttons.push({

@@ -13,7 +13,7 @@ const account = "123456789012345678";
 
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
-    requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
+    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, initialSettings = {}
@@ -61,6 +61,7 @@ async function startFixture(entry, {
         ...(supportsDiscordBannerBytes && { supportsDiscordBannerBytes: true }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
+        ...(themes && { themes }),
         ...(onSend && { messages: { onSend } }),
         ...((native || nativeMedia) && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
@@ -249,6 +250,34 @@ test("the built desktop bundle restores the incoming translation settings withou
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Restauration Cloud"]);
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("the built desktop bundle opens the native QuickCSS editor and applies an explicitly confirmed draft", async () => {
+    let activeCss = ".example { color: red; }";
+    const calls = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativePageInput: true,
+        themes: {
+            supported() { return true; },
+            quickCss() { return activeCss; },
+            setQuickCss(css, expected) {
+                calls.push({ css, expected });
+                if (activeCss !== expected) return false;
+                activeCss = css;
+                return true;
+            }
+        }
+    });
+    const press = label => f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label).onPress();
+    assert.equal(f.descriptor.quickCssEditor.title, "Modifier le QuickCSS");
+    f.descriptor.quickCssEditor.onPress();
+    press("Ligne 1");
+    press("Modifier cette ligne");
+    f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit(".example { color: blue; }");
+    assert.deepEqual(calls, []);
+    press("Appliquer le QuickCSS");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [{ css: ".example { color: blue; }", expected: ".example { color: red; }" }]);
 });
 
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {

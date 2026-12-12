@@ -5,6 +5,8 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { unzipSync } from "fflate";
 
+import { parseProfileSetsArchive } from "../profile-sets-archive.mts";
+import { maxProfileSetsImageBytes } from "../profile-sets-import.mts";
 import { registerSaveProfile } from "../save-profile.mts";
 
 const account = "123456789012345679";
@@ -18,6 +20,7 @@ const storeKey = "midnightcord.profile-presets.v1:" + account;
 const importLabel = "Enregistrer l’importation sous ce nom";
 const avatarLabel = "Exporter mon profil et mon avatar";
 const imagesLabel = "Exporter mon profil avec ses images";
+const restorableLabel = "Exporter des images réutilisables dans ProfileSets";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9W8Fo1sAAAAASUVORK5CYII=", "base64");
 const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 const exportedProfile = {
@@ -506,6 +509,40 @@ test("exports verified avatar and banner bytes only after native confirmation on
     assert.deepEqual(f.writes, []);
 });
 
+test("exports an explicitly approved archive that can be imported by ProfileSets", async () => {
+    const f = fixture({ imageReads: true, bannerBytes: true });
+    f.manage();
+    await setImmediate();
+    f.click(restorableLabel);
+    await setImmediate();
+    assert.match(f.confirmations[0].text, /190 Kio/u);
+    assert.deepEqual(f.fetches, []);
+    f.confirmations[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.fetches.map(({ url, options }) => [url, options.maxBytes]), [
+        ["https://cdn.discordapp.com/avatars/" + account + "/" + avatar + ".png?size=128", maxProfileSetsImageBytes],
+        ["https://cdn.discordapp.com/banners/" + account + "/" + banner + ".gif?size=128", maxProfileSetsImageBytes]
+    ]);
+    assert.equal(f.offers[0].filename, "midnightcord-images-profil-2026-12-11.zip");
+    const preset = parseProfileSetsArchive(f.offers[0].bytes, account);
+    assert.equal(preset?.avatar, "data:image/png;base64," + png.toString("base64"));
+    assert.equal(preset?.banner, "data:image/gif;base64," + gif.toString("base64"));
+    assert.ok(f.bodies.every(body => body.every(byte => byte === 0)));
+});
+
+test("does not export an archive for ProfileSets if an image exceeds the scoped restore budget", async () => {
+    const body = new Uint8Array(maxProfileSetsImageBytes + 1).fill(7);
+    const f = fixture({ imageReads: true, imageReply: () => ({ status: 200, body }) });
+    f.manage();
+    await setImmediate();
+    f.click(restorableLabel);
+    await setImmediate();
+    f.confirmations[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.offers, []);
+    assert.ok(body.every(byte => byte === 0));
+});
+
 test("older byte hosts export only avatar data, and hosts without revocable close hide media export", async () => {
     const f = fixture({ imageReads: true });
     f.manage();
@@ -522,7 +559,7 @@ test("older byte hosts export only avatar data, and hosts without revocable clos
         unsupported.manage();
         await setImmediate();
         const actions = unsupported.last().sections.flatMap(section => section.buttons ?? []);
-        assert.ok(actions.every(action => ![avatarLabel, imagesLabel].includes(action.label)));
+        assert.ok(actions.every(action => ![avatarLabel, imagesLabel, restorableLabel].includes(action.label)));
     }
 });
 
