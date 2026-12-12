@@ -48,6 +48,12 @@ const nativeLabels = {
     enabledFirst: { fr: "Activés d’abord", en: "Enabled first", ar: "المفعّلة أولًا", es: "Activados primero", ru: "Сначала включённые", zh: "已启用优先" },
     backpackOrder: { fr: "Ordre du Backpack", en: "Backpack order", ar: "ترتيب Backpack", es: "Orden de Backpack", ru: "Порядок Backpack", zh: "Backpack 顺序" },
     packed: { fr: "Boutons rangés", en: "Packed buttons", ar: "الأزرار المحفوظة", es: "Botones guardados", ru: "Сохранённые кнопки", zh: "已收纳的按钮" },
+    searchModules: { fr: "Rechercher un module", en: "Search plugins", ar: "البحث عن إضافة", es: "Buscar complementos", ru: "Поиск плагинов", zh: "搜索插件" },
+    clearSearch: { fr: "Effacer la recherche", en: "Clear search", ar: "مسح البحث", es: "Borrar búsqueda", ru: "Очистить поиск", zh: "清除搜索" },
+    previousPage: { fr: "Page précédente", en: "Previous page", ar: "الصفحة السابقة", es: "Página anterior", ru: "Предыдущая страница", zh: "上一页" },
+    nextPage: { fr: "Page suivante", en: "Next page", ar: "الصفحة التالية", es: "Página siguiente", ru: "Следующая страница", zh: "下一页" },
+    page: { fr: "Page", en: "Page", ar: "الصفحة", es: "Página", ru: "Страница", zh: "页码" },
+    emptySearch: { fr: "Aucun module ne correspond à la recherche et aux filtres.", en: "No plugins match the search and filters.", ar: "لا توجد إضافات تطابق البحث والمرشحات.", es: "Ningún complemento coincide con la búsqueda y los filtros.", ru: "Нет плагинов, соответствующих поиску и фильтрам.", zh: "没有符合搜索和筛选条件的插件。" },
     emptyFilter: { fr: "Aucun module pour ce filtre.", en: "No plugins match this filter.", ar: "لا توجد إضافات تطابق هذا الفلتر.", es: "Ningún complemento coincide con este filtro.", ru: "Нет плагинов, соответствующих этому фильтру.", zh: "没有符合筛选条件的插件。" },
     emptyBackpack: { fr: "Aucun outil Midnightcord disponible.", en: "No Midnightcord tools available.", ar: "لا تتوفر أدوات Midnightcord.", es: "No hay herramientas de Midnightcord disponibles.", ru: "Инструменты Midnightcord недоступны.", zh: "没有可用的 Midnightcord 工具。" },
     languageDescription: {

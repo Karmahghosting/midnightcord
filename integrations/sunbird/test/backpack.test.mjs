@@ -196,6 +196,84 @@ test("the native catalog sorts modules, refreshes live filters, and invalidates 
     assert.equal(calls.sheets.length, 0);
 });
 
+test("native module search narrows and paginates the same sorted catalogue without leaking stale controls", () => {
+    const { host, calls } = createHost();
+    const panels = [];
+    const modules = Array.from({ length: 28 }, (_, index) => ({
+        title: "Module " + String(index + 1).padStart(2, "0"),
+        description: index === 4 || index === 27 ? "Téléchargement rapide des GIF" : "Outils généraux"
+    }));
+    const states = new Map([[modules[4], true], [modules[27], false]]);
+    let openSettings, switchAccount;
+    host.onAccountSwitch = callback => { switchAccount = callback; };
+    host.ui.supportsRevocablePageOnClose = host.ui.supportsRevocablePageInput = true;
+    host.ui.openRevocablePage = spec => {
+        const panel = { spec, revoked: false };
+        panels.push(panel);
+        return { revoke() { panel.revoked = true; spec.onClose(); } };
+    };
+    registerBackpack(host, modules, undefined, item => states.get(item), {
+        connect(open) { openSettings = open; },
+        toggleFor: item => value => { states.set(item, value); return true; }
+    });
+    const page = () => panels.at(-1).spec;
+    const input = () => page().sections.find(section => section.type === "input");
+    const names = () => moduleNames(page());
+    const click = label => press(page(), label);
+    openSettings();
+    assert.equal(names().length, 12);
+    assert.deepEqual(names().slice(0, 2), ["Module 01", "Module 02"]);
+    assert.equal(input().label, "Rechercher un module");
+    click("Page suivante");
+    assert.equal(names()[0], "Module 13");
+    click("Page suivante");
+    assert.deepEqual(names(), ["Module 25", "Module 26", "Module 27", "Module 28"]);
+    click("Page précédente");
+    const superseded = input();
+    input().onSubmit("  TELECHARGEMENT gif   ");
+    assert.deepEqual(names(), ["Module 05", "Module 28"]);
+    assert.equal(input().initial, "TELECHARGEMENT gif");
+    superseded.onSubmit("Outils");
+    assert.deepEqual(names(), ["Module 05", "Module 28"]);
+    input().onSubmit("x".repeat(97));
+    input().onSubmit("abc\ndef");
+    assert.deepEqual(names(), ["Module 05", "Module 28"]);
+
+    click("Trier");
+    click("Nom Z–A");
+    assert.deepEqual(names(), ["Module 28", "Module 05"]);
+    click("Désactivés");
+    assert.deepEqual(names(), ["Module 28"]);
+    click("Activer Module 28");
+    assert.deepEqual(names(), []);
+    assert.match(page().sections.at(-1).text, /recherche et aux filtres/);
+    click("Activés");
+    assert.deepEqual(names(), ["Module 28", "Module 05"]);
+    click("Effacer la recherche");
+    assert.equal(input().initial, "");
+    click("Tous");
+    input().onSubmit("module 28");
+    assert.deepEqual(names(), ["Module 28"]);
+
+    const prior = panels.at(-1);
+    const outdatedInput = input();
+    switchAccount("223456789012345678");
+    assert.equal(prior.revoked, true);
+    outdatedInput.onSubmit("Module 05");
+    assert.equal(panels.at(-1), prior);
+    openSettings();
+    assert.equal(input().initial, "");
+    assert.equal(names().length, 12);
+
+    calls.composer[0].onPress();
+    click("Modules de Midnightcord");
+    input().onSubmit("rapide");
+    assert.deepEqual(names(), ["Module 05", "Module 28"]);
+    click("Retour au Backpack");
+    assert.equal(page().title, "Midnightcord Backpack");
+    assert.equal(input(), undefined);
+});
+
 test("the settings catalog reuses filtering and sorting without observing accounts or executing Backpack tools", () => {
     const { host, calls } = createHost();
     let openSettings;

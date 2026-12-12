@@ -23,6 +23,13 @@ const orders = [
     { key: "enabled", label: "enabledFirst" },
     { key: "original", label: "backpackOrder" }
 ];
+const cataloguePageSize = 12;
+const maxSearchLength = 96;
+const unsafeSearch = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
+
+function searchKey(value) {
+    return value.normalize("NFKD").replace(/\p{M}/gu, "").trim().toLowerCase();
+}
 
 export function registerBackpack(host, modules, stealth, readModuleState, management) {
     const readLocale = management?.locale ?? frenchLocale;
@@ -35,6 +42,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
     let removeComposer;
     let unsubscribePackedCount;
     const composerOnClose = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function";
+    const catalogueSearch = composerOnClose && host.ui.supportsRevocablePageInput === true;
 
     function updateComposer() {
         try {
@@ -103,22 +111,32 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
                     { type: "buttons", buttons: [{ label: label("backToModules"), onPress: () => go(catalog) }] },
                     { type: "buttons", buttons: orders.map(({ key, label: order }) => ({
                         label: label(order) + (key === view.order ? " ✓" : ""),
-                        onPress: () => go({ ...catalog, order: key })
+                        onPress: () => go({ ...catalog, order: key, page: 0 })
                     })) }
                 ]
             });
             return;
         }
+        const query = catalogueSearch && view ? view.query ?? "" : "";
+        const search = query ? searchKey(query).split(/\s+/u) : [];
         const entries = modules.map(module => ({ module, enabled: view ? readModuleState?.(module) : undefined }));
-        const shown = view ? entries.filter(({ enabled }) =>
-            view.filter === "all" || enabled === (view.filter === "enabled")) : entries;
+        const matches = view ? entries.filter(({ module, enabled }) => {
+            if (view.filter !== "all" && enabled !== (view.filter === "enabled")) return false;
+            if (!search.length) return true;
+            const text = searchKey([module.title, module.description, management?.classicNameFor?.(module)].filter(Boolean).join(" "));
+            return search.every(word => text.includes(word));
+        }) : entries;
         if (view && view.order !== "original") {
-            shown.sort((a, b) => {
+            matches.sort((a, b) => {
                 if (view.order === "enabled" && (a.enabled === true) !== (b.enabled === true)) return a.enabled === true ? -1 : 1;
                 const byName = a.module.title.localeCompare(b.module.title, language);
                 return view.order === "reverse" ? -byName : byName;
             });
         }
+        const lastPage = catalogueSearch && view ? Math.max(0, Math.ceil(matches.length / cataloguePageSize) - 1) : 0;
+        const currentPage = Math.min(view?.page ?? 0, lastPage);
+        const shown = catalogueSearch && view
+            ? matches.slice(currentPage * cataloguePageSize, (currentPage + 1) * cataloguePageSize) : matches;
         const packedButtons = [];
         const sections = shown.flatMap(({ module, enabled }) => {
             const { title, description } = module;
@@ -154,19 +172,36 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
             ] },
             { type: "buttons", title: label("status"), buttons: filters.map(({ key, label: filter }) => ({
                 label: label(filter) + (key === view.filter ? " ✓" : ""),
-                onPress: () => go({ ...view, filter: key })
-            })) }
+                onPress: () => go({ ...view, filter: key, page: 0 })
+            })) },
+            ...(catalogueSearch ? [{
+                type: "input", label: label("searchModules"), initial: query, maxLength: maxSearchLength,
+                onSubmit(text) {
+                    if (!current() || typeof text !== "string" || text.length > maxSearchLength || unsafeSearch.test(text)) return;
+                    go({ ...view, query: searchKey(text) ? text.trim() : "", page: 0 });
+                }
+            }] : []),
+            ...(query ? [{ type: "buttons", buttons: [{
+                label: label("clearSearch"), onPress: () => go({ ...view, query: "", page: 0 })
+            }] }] : [])
         ] : readModuleState ? [{
             type: "buttons",
             buttons: [{ label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" }) }]
         }] : [];
+        const pages = lastPage > 0 ? [
+            { type: "text", text: `${label("page")} ${currentPage + 1} / ${lastPage + 1}` },
+            { type: "buttons", buttons: [
+                ...(currentPage > 0 ? [{ label: label("previousPage"), onPress: () => go({ ...view, page: currentPage - 1 }) }] : []),
+                ...(currentPage < lastPage ? [{ label: label("nextPage"), onPress: () => go({ ...view, page: currentPage + 1 }) }] : [])
+            ] }
+        ] : [];
         mount({
             title: view ? label("catalogue") : "Midnightcord Backpack",
             sections: [
                 ...(packedButtons.length ? [{ type: "buttons", title: label("packed"), buttons: packedButtons }] : []),
                 ...navigation, ...(sections.length || packedButtons.length ? sections : [{
-                    type: "text", text: label(view ? "emptyFilter" : "emptyBackpack")
-                }])
+                    type: "text", text: label(view ? (query ? "emptySearch" : "emptyFilter") : "emptyBackpack")
+                }]), ...pages
             ]
         });
     }

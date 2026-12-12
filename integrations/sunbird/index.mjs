@@ -47,6 +47,7 @@ import { registerNormalizeMessageLinks } from "./normalize-message-links.mts";
 import { registerOutgoingTextTools } from "./outgoing-text.mts";
 import { registerPinIcon } from "./pin-icon.mts";
 import { registerPolishWording } from "./polish-wording.mts";
+import { portableSettingFields } from "./portable-settings.mjs";
 import { registerQuickCss } from "./quick-css.mts";
 import { registerQuickCssEditor } from "./quick-css-editor.mts";
 import { registerRealtimeTimestamps } from "./realtime-timestamps.mts";
@@ -90,6 +91,8 @@ const programmaticallyWritableText = new Set([
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
+const classicPluginNames = new Map(portableSettingFields.filter(field => field.option === "enabled")
+    .map(({ key, plugin }) => [key, plugin]));
 
 export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion) {
     if (typeof host?.ui?.addComposerButton !== "function"
@@ -525,6 +528,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
     registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {
         connect(open) { openModuleSettings = open; },
+        classicNameFor(module) { return classicPluginNames.get(moduleStates.get(module)?.setting); },
         locale,
         toggleFor: moduleToggle,
         subscribePackedCount: compactMode?.subscribePackedCount

@@ -198,7 +198,7 @@ async function startFixture(entry, {
 
 test("the desktop bundle reads the native interface language when Backpack opens", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
-        redefineSettings: true, initialSettings: { copyUserMentionEnabled: true }
+        redefineSettings: true, cacheUi: true, nativePageInput: true, initialSettings: { copyUserMentionEnabled: true }
     });
     const catalogue = f.descriptor.midnightcordPlugins;
     assert.equal(f.descriptor.midnightcordLanguage.type, "select");
@@ -216,6 +216,11 @@ test("the desktop bundle reads the native interface language when Backpack opens
     const translated = f.privatePages.at(-1);
     assert.equal(translated.title, "Complementos de Midnightcord");
     assert.equal(translated.sections[0].buttons[0].label, "Ordenar");
+    const search = translated.sections.find(section => section.type === "input");
+    assert.equal(search.label, "Buscar complementos");
+    search.onSubmit("CopyUserMention");
+    const results = f.privatePages.at(-1).sections.filter(section => section.type === "text" && section.title);
+    assert.deepEqual(Array.from(results, section => section.title), ["Mentions"]);
 });
 
 test("the saved language takes precedence over a local Classic build default", async () => {
