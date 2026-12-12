@@ -413,6 +413,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent);
             };
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
+                scope: live?.scope ?? stored?.scope,
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs,
                 pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
@@ -426,8 +427,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 })
             };
             if (ui.supportsRevocablePageInput === true) spec.sections.push({
-                type: "text", text: "Filtre par auteur (from:ID), message (message:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) "
-                    + "ou contenu (has:attachment, has:image, has:video, has:embed, has:link)."
+                type: "text", text: "Filtre par auteur (from:ID), message (message:ID), salon (in:ID), serveur (guild:ID), "
+                    + "date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) ou contenu (has:attachment, has:image, has:video, has:embed, has:link). "
+                    + "Ajoute ! devant un filtre pour exclure les correspondances vérifiables."
             }, {
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {
@@ -792,7 +794,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 const media = expected.indexMedia && verifiedMetadata ? previous.media : undefined;
                 append(expected, {
                     kind: "delete", messageId: event.id, timestamp: Date.now(), before: previous.text,
-                    ...(!previous.webhookId && { authorId: previous.author }), ...(ghostPing && { ghostPing }), ...(media && { media })
+                    ...(!previous.webhookId && { authorId: previous.author }), ...(ghostPing && { ghostPing }), ...(media !== undefined && { media })
                 });
             }
             return;
@@ -807,7 +809,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         expected.tracked.delete(event.id);
         expected.tracked.set(event.id, {
             author: event.author, webhookId: event.webhookId, bot: witness.bot, text, edited: witness.editedTimestamp,
-            ...(witness.mention && { mention: witness.mention }), ...(witness.media && { media: witness.media }),
+            ...(witness.mention && { mention: witness.mention }), ...(witness.media !== undefined && { media: witness.media }),
             metadataRevision: event.kind === "edit" ? event.metadataRevision : undefined
         });
         if (expected.tracked.size > expected.cacheLimit) {
@@ -821,7 +823,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const media = expected.indexMedia && expected.metadataUpdates.get(event.id) === event.metadataRevision ? witness.media : undefined;
             append(expected, {
                 kind: "edit", messageId: event.id, timestamp: Date.now(), before: previous.text, after: text,
-                ...(!webhook && { authorId: witness.authorId }), ...(media && { media })
+                ...(!webhook && { authorId: witness.authorId }), ...(media !== undefined && { media })
             });
         }
     }

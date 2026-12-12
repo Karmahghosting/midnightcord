@@ -140,7 +140,7 @@ export function createMessageLoggerCache(stores: MessageLogStores) {
             const media = checkMedia ? messageLogMediaMask(row.mediaMask) : undefined;
             return {
                 state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp,
-                ...(mention && { mention }), ...(media && { media })
+                ...(mention && { mention }), ...(media !== undefined && { media })
             };
         } catch { }
     };

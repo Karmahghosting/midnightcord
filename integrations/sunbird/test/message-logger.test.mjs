@@ -2064,3 +2064,45 @@ test("requires renewed consent after changing the native cache limit and keeps a
     assert.equal(f.reads.length, before + 1);
     assert.equal([...disk.values()][0], archive);
 });
+
+test("keeps owned scope and verified absence through negative filtering of live and saved history", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    f.setIndexMedia(true);
+    await f.start();
+    const another = "623456789012345678", sibling = "723456789012345678";
+    for (const [messageId, from, note, media] of [
+        [id, author, "Sans média attesté", 0],
+        [another, author, "Contenu non indexé", undefined],
+        [sibling, another, "Média inclus", 3]
+    ]) {
+        f.makeRecord(note, null, messageId, from, 0, undefined, media);
+        f.emit("create", { id: messageId, author: { id: from } });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    const query = `!has:image in:${channel} guild:${guild}`;
+    f.run("afficher", { options: { recherche: query } });
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Sans média attesté/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Contenu non indexé|Média inclus/);
+    f.run("afficher", { options: { recherche: `!from:${author} in:${channel}` } });
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Média inclus/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Sans média attesté|Contenu non indexé/);
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal([...disk.values()][0].entries.find(row => row.messageId === id).media, 0);
+
+    f.archiveInSettings("Open");
+    await f.tick();
+    const page = f.pages.at(-1);
+    const search = page.sections.find(row => row.type === "input");
+    search.onSubmit(query);
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Sans média attesté/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Contenu non indexé|Média inclus/);
+    f.pages.at(-1).sections.find(row => row.type === "input").onSubmit(`!server:${guild}`);
+    assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
+});

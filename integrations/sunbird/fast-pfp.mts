@@ -8,6 +8,7 @@ import { base64 } from "@scure/base";
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { maxProfileSetsImageBytes, validateProfileSetsImage } from "./profile-sets-import.mts";
 import { safeProfileName } from "./save-profile-fields.mts";
 import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment, originalUrl } from "./uncompressed-images.mts";
 
@@ -15,7 +16,7 @@ type Place = { currentUserId?: string | null; channelId?: string | null; guildId
 type Context = Place & { messageId: string; message?: unknown; };
 type Scope = { account: string; channel: string; guild: string | null; message: string; };
 type Response = { status: number; ok: boolean; text(): string; };
-type Mime = "image/png" | "image/jpeg";
+type Mime = "image/png" | "image/jpeg" | "image/gif";
 type Destination = "avatar" | "banner";
 type Candidate = { id: string; url: string; filename: string; mime: Mime; size: number; width: number; height: number; };
 type Selection = { scope: Scope; images: Candidate[]; };
@@ -44,12 +45,13 @@ interface Host {
 const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const label = "Utiliser une image sur mon profil";
 const noSource = "Cette image du message n’est plus disponible.";
-const noImage = "Impossible de vérifier l’image PNG ou JPEG sélectionnée.";
+const noImage = "Impossible de vérifier l’image PNG, JPEG ou GIF sélectionnée.";
 const noUpdate = "Discord n’a pas confirmé le changement d’image du profil.";
 const profilePath = "/users/@me";
 const imageHash = /^[a-f0-9]{32}(?![\s\S])/u;
+const gifHash = /^(?:a_)?[a-f0-9]{32}(?![\s\S])/u;
 // Base64 plus the JSON envelope must fit Sunbird's 256 KiB PATCH body limit.
-const maxBytes = 190 * 1024;
+const maxBytes = maxProfileSetsImageBytes;
 const maxPixels = 16_000_000;
 const maxDimension = 4096;
 
@@ -66,7 +68,8 @@ function metadata(value: unknown, channel: string): Candidate | undefined {
         || typeof width !== "number" || !Number.isInteger(width) || width < 1 || width > maxDimension
         || typeof height !== "number" || !Number.isInteger(height) || height < 1 || height > maxDimension
         || width * height > maxPixels) return;
-    const mime = /\.png$/i.test(filename) ? "image/png" : /\.jpe?g$/i.test(filename) ? "image/jpeg" : undefined;
+    const mime = /\.gif$/i.test(filename) ? "image/gif"
+        : /\.png$/i.test(filename) ? "image/png" : /\.jpe?g$/i.test(filename) ? "image/jpeg" : undefined;
     if (!mime || (content_type !== undefined && content_type !== mime)) return;
     const original = originalUrl(url, channel, row);
     // Validate as the same original attachment. Pass the original URL unchanged so its signature
@@ -111,8 +114,12 @@ function parse(response: Response, maxLength: number) {
     try { return object(JSON.parse(text)); } catch { }
 }
 
-function validatedImage(image: Candidate, bytes: Uint8Array) {
+function matchesImage(image: Candidate, bytes: Uint8Array) {
     if (bytes.byteLength !== image.size || bytes.byteLength > maxBytes) return false;
+    if (image.mime === "image/gif") {
+        const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        return header.getUint16(6, true) === image.width && header.getUint16(8, true) === image.height;
+    }
     try {
         const details = inspectBytes(bytes);
         if (details.mime !== image.mime || details.width !== image.width || details.height !== image.height) return false;
@@ -187,11 +194,12 @@ export function registerFastPfp(host: Host) {
             const file = await read(image.url, { maxBytes: image.size });
             if (file.body instanceof Uint8Array) bytes = file.body;
             if (!current()) return;
-            if (file.status !== 200 || !bytes || !validatedImage(image, bytes)) return notice(noImage);
+            if (file.status !== 200 || !bytes || !matchesImage(image, bytes)) return notice(noImage);
+            const value = `data:${image.mime};base64,${base64.encode(bytes)}`;
+            if (image.mime === "image/gif" && !validateProfileSetsImage(value)) return notice(noImage);
             const latest = await get(scope.account, path);
             if (!current()) return;
             if (!attachments(parse(latest, 524_288), scope).some(file => sameImage(image, file))) return notice(noSource);
-            const value = `data:${image.mime};base64,${base64.encode(bytes)}`;
             bytes.fill(0);
             updating = scope;
             const updated = await patch(scope.account, profilePath, { [field]: value });
@@ -199,7 +207,8 @@ export function registerFastPfp(host: Host) {
             if (updated.status === 429) return notice("Discord limite les changements de profil. Réessaie dans un moment.");
             const profile = parse(updated, 65_536);
             const hash = profile?.[field];
-            if (profile?.id !== scope.account || typeof hash !== "string" || !imageHash.test(hash)) return notice(noUpdate);
+            const expectedHash = image.mime === "image/gif" ? gifHash : imageHash;
+            if (profile?.id !== scope.account || typeof hash !== "string" || !expectedHash.test(hash)) return notice(noUpdate);
             notice(field === "avatar" ? "Avatar mis à jour." : "Bannière mise à jour.");
         } catch {
             if (current()) notice(updating === scope ? noUpdate : noImage);

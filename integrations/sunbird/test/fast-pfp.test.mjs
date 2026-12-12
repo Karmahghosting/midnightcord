@@ -18,6 +18,7 @@ const signed = "?ex=60a6de55&is=60a6dd55&hm=" + "d".repeat(64);
 const path = `/channels/${channel}/messages/${messageId}`;
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=", "base64");
 const jpeg = Buffer.from("/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==", "base64");
+const animatedGif = Buffer.from("R0lGODlhAQABAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAAIBAABBAQAIfkEAQoAAQAsAAAAAAEAAQCBAAD/AAAAAAAAAAAACAQAAQQEADs=", "base64");
 const avatarHash = "a".repeat(32);
 const response = (body, status = 200) => ({ status, ok: status === 200, text: () => JSON.stringify(body) });
 
@@ -26,6 +27,10 @@ function file(overrides = {}, id = imageId, filename = "photo.png", host = "cdn.
         id, filename, content_type: "image/png", url: `https://${host}/attachments/${channel}/${id}/${filename}${signed}`,
         size: png.length, width: 1, height: 1, ...overrides
     };
+}
+
+function gifAttachment(overrides = {}) {
+    return file({ content_type: "image/gif", size: animatedGif.length, ...overrides }, imageId, "animation.GIF");
 }
 
 function message(attachments = [file()], overrides = {}) {
@@ -128,7 +133,7 @@ test("requires the native foreground capabilities and excludes spoofed, private 
         file({ url: file().url.replace(`/attachments/${channel}`, `/attachments/${otherChannel}`) }),
         file({ is_spoiler: true }), file({ ephemeral: true }), file({ flags: 4, size: 195_000 }),
         file({ size: 1_000_000 }), file({ width: 8192 }), file({ content_type: "text/plain" }),
-        file({ filename: "SPOILER_photo.png" }), file({ content_type: "image/gif" }, imageId, "photo.gif")
+        file({ filename: "SPOILER_photo.png" }), file({}, imageId, "photo.gif"), gifAttachment({ size: 190 * 1024 + 1 })
     ]) f.press(message([bad]));
     f.press(message([file(), file()]));
     f.press(message([file()], { flags: 1 << 6 }));
@@ -226,6 +231,67 @@ test("uploads a real static JPEG to the chosen field", async () => {
     f.press(cached);
     await setImmediate();
     assert.deepEqual(f.writes, [[account, "/users/@me", { avatar: "data:image/jpeg;base64," + jpeg.toString("base64") }]]);
+});
+
+test("publishes a validated two-frame GIF at the upload bound after confirming the selected field", async () => {
+    const f = fixture();
+    const size = 190 * 1024;
+    const comment = Buffer.alloc(size - animatedGif.length);
+    comment.set([0x21, 0xfe]);
+    for (let offset = 2; offset < comment.length - 1;) {
+        const block = Math.min(255, comment.length - offset - 2);
+        comment[offset] = block;
+        comment.fill(0x41, offset + 1, offset + 1 + block);
+        offset += 1 + block;
+    }
+    const gif = Buffer.concat([animatedGif.subarray(0, -1), comment, animatedGif.subarray(-1)]);
+    assert.equal(gif.length, size);
+
+    const attachment = gifAttachment({ size });
+    const cached = message([attachment]);
+    const confirm = later();
+    const body = Uint8Array.from(gif);
+    f.controls.choose = () => confirm.promise;
+    f.controls.read = () => response(cached);
+    f.controls.download = () => ({ status: 200, body });
+    f.controls.write = () => response({ id: account, banner: "a_" + avatarHash });
+    f.press(cached);
+    assert.equal(f.views[0].options[1].danger, true);
+    assert.deepEqual(f.requests, []);
+    assert.deepEqual(f.downloads, []);
+    assert.deepEqual(f.writes, []);
+
+    confirm.resolve(1);
+    await setImmediate();
+    const payload = { banner: "data:image/gif;base64," + gif.toString("base64") };
+    assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 256 * 1024);
+    assert.deepEqual(f.requests, [[account, path], [account, path]]);
+    assert.deepEqual(f.downloads, [[attachment.url, { maxBytes: size }]]);
+    assert.deepEqual(f.writes, [[account, "/users/@me", payload]]);
+    assert.deepEqual(f.notices, ["Bannière mise à jour."]);
+    assert.ok(body.every(byte => byte === 0));
+});
+
+test("refuses GIFs with an invalid frame, trailer, signature or selected dimensions", async () => {
+    for (const [alter, fields] of [
+        [bytes => { bytes[bytes.indexOf(0x2c) + 5] = 2; }, {}],
+        [bytes => { bytes[bytes.length - 1] = 0; }, {}],
+        [bytes => { bytes[0] = 0x89; }, {}],
+        [() => { }, { width: 2 }]
+    ]) {
+        const f = fixture();
+        const body = Uint8Array.from(animatedGif);
+        const cached = message([gifAttachment(fields)]);
+        alter(body);
+        f.controls.read = () => response(cached);
+        f.controls.download = () => ({ status: 200, body });
+        f.press(cached);
+        await setImmediate();
+        assert.deepEqual(f.requests, [[account, path]]);
+        assert.deepEqual(f.writes, []);
+        assert.match(f.notices[0], /Impossible de vérifier l’image/);
+        assert.ok(body.every(byte => byte === 0));
+    }
 });
 
 test("an invalidated confirmation cannot clear the write lock for a newer profile update", async () => {

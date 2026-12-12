@@ -3,17 +3,19 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(crate) type MountedIcons<Lease> = BTreeMap<u64, (String, Lease)>;
-type Icons = BTreeMap<u64, String>;
+pub(crate) type Icons = BTreeMap<u64, String>;
+pub(crate) const MAX_ICONS: usize = 32;
+pub(crate) const MAX_ICON_URL: usize = 2048;
 
-fn numeric_id(value: &str) -> Option<u64> {
+pub(crate) fn numeric_id(value: &str) -> Option<u64> {
     if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     value.parse().ok().filter(|id| *id != 0)
 }
 
-fn png_on_discord(url: &str) -> bool {
-    if url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains(['\\', '#', '@']) {
+pub(crate) fn png_on_discord(url: &str) -> bool {
+    if url.len() > MAX_ICON_URL || !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains(['\\', '#', '@']) {
         return false;
     }
     let Some(suffix) = url
@@ -73,7 +75,7 @@ pub(crate) fn parse_icons(input: &str) -> Result<Icons, Option<usize>> {
             Entry::Vacant(slot) => { slot.insert(url.to_owned()); }
             Entry::Occupied(_) => return Err(Some(index + 1)),
         }
-        if icons.len() > 32 {
+        if icons.len() > MAX_ICONS {
             return Err(None);
         }
     }
@@ -84,6 +86,7 @@ pub(crate) fn update_icons<Lease, Error>(
     current: &mut MountedIcons<Lease>,
     requested: Icons,
     mut mount: impl FnMut(u64, &str) -> Result<Lease, Error>,
+    persist: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut replacements = BTreeMap::new();
     for (&id, url) in &requested {
@@ -91,6 +94,8 @@ pub(crate) fn update_icons<Lease, Error>(
             replacements.insert(id, (url.clone(), mount(id, url)?));
         }
     }
+    // A failed write drops only the staged leases. The previous icons still own their handles.
+    persist()?;
     current.retain(|id, _| requested.contains_key(id) && !replacements.contains_key(id));
     current.append(&mut replacements);
     Ok(())
@@ -132,15 +137,23 @@ mod tests {
     fn keeps_unchanged_handles_and_retains_previous_icons_if_a_replacement_fails() {
         let mut current = BTreeMap::from([(1, (ICON.to_owned(), 7))]);
         let desired = BTreeMap::from([(1, ICON.to_owned()), (2, OTHER_ICON.to_owned())]);
-        assert_eq!(update_icons(&mut current, desired.clone(), |_, _| Err(())), Err(()));
+        assert_eq!(update_icons(&mut current, desired.clone(), |_, _| Err(()), || Ok(())), Err(()));
         assert_eq!(current, BTreeMap::from([(1, (ICON.to_owned(), 7))]));
         update_icons(&mut current, desired, |id, _| {
             assert_eq!(id, 2);
             Ok::<_, ()>(9)
-        }).unwrap();
+        }, || Ok(())).unwrap();
         assert_eq!(current[&1].1, 7);
         assert_eq!(current[&2].1, 9);
-        update_icons(&mut current, BTreeMap::new(), |_, _| -> Result<i32, ()> { unreachable!() }).unwrap();
+        update_icons(&mut current, BTreeMap::new(), |_, _| -> Result<i32, ()> { unreachable!() }, || Ok(())).unwrap();
         assert!(current.is_empty());
+    }
+
+    #[test]
+    fn keeps_the_existing_leases_if_persistence_fails_after_mounting() {
+        let mut current = BTreeMap::from([(1, (ICON.to_owned(), 7))]);
+        let desired = BTreeMap::from([(2, OTHER_ICON.to_owned())]);
+        assert_eq!(update_icons(&mut current, desired, |_, _| Ok(8), || Err(())), Err(()));
+        assert_eq!(current, BTreeMap::from([(1, (ICON.to_owned(), 7))]));
     }
 }

@@ -3,6 +3,7 @@
 export const messageLogMediaKinds = { attachment: 1, image: 2, video: 4, embed: 8 } as const;
 
 export function messageLogMediaMask(value: unknown): number | undefined {
+    if (value === 0) return 0;
     if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 15
         && (value & (messageLogMediaKinds.attachment | messageLogMediaKinds.embed)) !== 0) return value;
 }
@@ -55,4 +56,7 @@ const embedMask = `CASE WHEN (COALESCE(JSON_EXTRACT(doc, '$.flags'), 0) & ${supp
     AND COALESCE(JSON_TYPE(item, '$.spoiler'), 'null') IN ('null', 'false')
 ), 0) ELSE 0 END`;
 
-export const messageLogMediaProjection = `, (${attachmentMask} | ${embedMask}) AS mediaMask`;
+// Zero is a witnessed empty inventory. A missing, hidden or malformed inventory is unknown.
+export const messageLogMediaProjection = `, CASE WHEN JSON_TYPE(doc, '$.attachments') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.attachments') = 0
+    AND JSON_TYPE(doc, '$.embeds') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.embeds') = 0 THEN 0
+    ELSE NULLIF(${attachmentMask} | ${embedMask}, 0) END AS mediaMask`;

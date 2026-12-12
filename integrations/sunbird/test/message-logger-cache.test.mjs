@@ -336,3 +336,27 @@ test("rejects malformed or stripped webhook identity before or inside the exact 
     f.message({ webhook_id: differentId, author: { id: Number(authorId) } });
     assert.equal(await read(), undefined);
 });
+
+test("records zero media only for an opted-in snapshot with both explicitly empty lists", async t => {
+    const f = fixture(t);
+    const indexed = () => f.read(scope, messageId, [], false, false, true);
+    for (const fields of [
+        {},
+        { attachments: [] },
+        { embeds: [] },
+        { attachments: [], embeds: null },
+        { attachments: ["invalid"], embeds: [] },
+        { attachments: [], embeds: [{ type: "image", image: { url: "https://example.invalid/fixture" } }], flags: 1 << 2 }
+    ]) {
+        f.message(fields);
+        const snapshot = await indexed();
+        assert.equal(snapshot.state, "present");
+        assert.equal(snapshot.media, undefined);
+        assert.equal(f.rows()[0].mediaMask, null);
+    }
+    f.message({ attachments: [], embeds: [] });
+    assert.equal((await indexed()).media, 0);
+    assert.equal(f.rows()[0].mediaMask, 0);
+    assert.equal((await f.read(scope, messageId)).media, undefined);
+    assert.equal(Object.hasOwn(f.rows()[0], "mediaMask"), false);
+});

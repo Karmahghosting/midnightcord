@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import type { MessageLogScope } from "./message-log-cache-scope.mts";
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
 import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
@@ -33,7 +34,9 @@ export function isMessageLoggerHistoryKind(value: unknown): value is MessageLogg
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
 type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
-type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; eraseFrom?: "live"; };
+type SearchScope = Pick<MessageLogScope, "channelId" | "guildId">;
+type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
+type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; eraseFrom?: "live"; scope?: SearchScope; };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
 export const messageLoggerMaxQueryLength = 120;
@@ -153,40 +156,69 @@ function parseSearch(input: unknown) {
         || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(input)) return;
     const query = foldText(input.trim());
     if (query.length > messageLoggerMaxQueryLength) return;
-    const filters: ((entry: MessageLogEntry) => boolean)[] = [];
+    const filters: SearchPredicate[] = [];
     const words: string[] = [];
     for (const word of query.split(/\s+/u)) {
-        const operator = /^(from|user|message|before|after|around|near|during|has):(.*)$/u.exec(word);
+        const operator = /^(!*)(from|user|message|in|channel|guild|server|before|after|around|near|during|has):(.*)$/u.exec(word);
         if (!operator) { words.push(word); continue; }
-        const [, field, value] = operator;
-        if (field === "has") {
-            if (value === "link") {
-                filters.push(entry => retainedLink(entry.before) || (entry.kind === "edit" && retainedLink(entry.after)));
-                continue;
-            }
-            if (!Object.hasOwn(messageLogMediaKinds, value)) return;
-            const bit = messageLogMediaKinds[value as keyof typeof messageLogMediaKinds];
-            filters.push(entry => ((messageLogMediaMask(entry.media) ?? 0) & bit) !== 0);
-            continue;
-        }
-        if (field === "from" || field === "user" || field === "message") {
-            if (!isSnowflake(value)) return;
-            filters.push(field === "message" ? entry => entry.messageId === value : entry => entry.authorId === value);
-            continue;
-        }
-        if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return;
-        const date = new Date(value + "T00:00:00Z");
-        const timestamp = date.getTime();
-        if (!Number.isFinite(timestamp) || date.toISOString().slice(0, 10) !== value) return;
-        if (field === "before") filters.push(entry => entry.timestamp < timestamp);
-        else if (field === "after") filters.push(entry => entry.timestamp >= timestamp);
-        else filters.push(entry => Math.abs(entry.timestamp - timestamp) < 86_400_000);
+        const [, prefix, field, value] = operator;
+        if (prefix.length > 1) return;
+        const predicate = searchPredicate(field, value);
+        if (!predicate) return;
+        const desired = prefix !== "!";
+        // An unknown value matches neither the positive nor the negative operator.
+        filters.push((entry, scope) => predicate(entry, scope) === desired);
     }
     return { query, text: filters.length ? words.join(" ") : query, filters };
 }
 
+function searchPredicate(field: string, value: string): SearchPredicate | undefined {
+    if (field === "has") {
+        if (value === "link") return hasRetainedLink;
+        if (!Object.hasOwn(messageLogMediaKinds, value)) return;
+        const bit = messageLogMediaKinds[value as keyof typeof messageLogMediaKinds];
+        return entry => {
+            const mask = messageLogMediaMask(entry.media);
+            if (mask === 0) return false;
+            if (mask !== undefined && (mask & bit) !== 0) return true;
+        };
+    }
+    const sameId = (id: unknown) => isSnowflake(id) ? id === value : undefined;
+    switch (field) {
+        case "from":
+        case "user":
+            return isSnowflake(value) ? entry => sameId(entry.authorId) : undefined;
+        case "message":
+            return isSnowflake(value) ? entry => sameId(entry.messageId) : undefined;
+        case "in":
+        case "channel":
+            return isSnowflake(value) ? (_entry, scope) => sameId(scope?.channelId) : undefined;
+        case "guild":
+        case "server":
+            return isSnowflake(value) ? (_entry, scope) => sameId(scope?.guildId) : undefined;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return;
+    const date = new Date(value + "T00:00:00Z");
+    const timestamp = date.getTime();
+    if (!Number.isFinite(timestamp) || date.toISOString().slice(0, 10) !== value) return;
+    return entry => {
+        if (!Number.isFinite(entry.timestamp)) return;
+        if (field === "before") return entry.timestamp < timestamp;
+        if (field === "after") return entry.timestamp >= timestamp;
+        return Math.abs(entry.timestamp - timestamp) < 86_400_000;
+    };
+}
+
 function retainedLink(text: string | undefined) {
-    return text !== undefined && text !== messageLoggerRedactedText && webLink.test(text);
+    if (text !== undefined && text !== messageLoggerRedactedText) return webLink.test(text);
+}
+
+function hasRetainedLink(entry: MessageLogEntry) {
+    const before = retainedLink(entry.before);
+    if (entry.kind === "delete") return before;
+    const after = retainedLink(entry.after);
+    if (before === true || after === true) return true;
+    if (before === false && after === false) return false;
 }
 
 function matchesRetainedText(text: string | undefined, query: string) {
@@ -211,7 +243,7 @@ export function filteredMessageLoggerHistoryPage(
     const { filters, text } = search;
     const matches = entries.filter(entry => (kind === "all" || entry.kind === kind
         || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
-        && filters.every(matchesFilter => matchesFilter(entry))
+        && filters.every(matchesFilter => matchesFilter(entry, options.scope))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
     return messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);

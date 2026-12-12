@@ -87,7 +87,7 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
     const entry: MessageLogEntry = { kind: value.kind, messageId: value.messageId, timestamp: value.timestamp, before: sanitize(value.before) };
     if (isSnowflake(value.authorId)) entry.authorId = value.authorId;
     const media = messageLogMediaMask(value.media);
-    if (media) entry.media = media;
+    if (media !== undefined) entry.media = media;
     if (value.kind === "delete") {
         if (value.ghostPing === "direct" || value.ghostPing === "general") entry.ghostPing = value.ghostPing;
         return entry;

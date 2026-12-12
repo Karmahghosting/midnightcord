@@ -341,3 +341,48 @@ test("has:link checks retained visible HTTP and web text without reading hidden 
     assert.equal(search("has:link", "delete")[0].text, "Aucun message ne correspond au filtre.");
     assert.equal(search("has:embed has:link")[0].text, "Aucun message ne correspond au filtre.");
 });
+
+test("negative exact filters do not treat an unproven author, message ID, date or room as absent", () => {
+    const authorA = "423456789012345678", authorB = "523456789012345678";
+    const channelId = "623456789012345678", guildId = "723456789012345678";
+    const siblingId = "823456789012345678", older = Date.UTC(2026, 11, 11);
+    const rows = [
+        { ...edit, before: "texte premier", authorId: authorA },
+        { ...edit, before: "texte autre auteur", authorId: authorB, messageId: siblingId, timestamp: older },
+        { ...edit, before: "texte sans auteur", messageId: siblingId, timestamp: Number.NaN },
+        { ...edit, before: "texte sans identifiant", messageId: "unknown", authorId: authorA }
+    ];
+    const search = (query, scope = { channelId, guildId }) => filteredMessageLoggerHistoryPage(rows, { kind: "edit", query }, 0, assert.fail, { scope }).sections;
+    const versions = (query, scope) => search(query, scope).filter(section => section.title === "Avant").map(section => section.text);
+    assert.deepEqual(versions(`!from:${authorA} in:${channelId} server:${guildId} texte`), ["texte autre auteur"]);
+    assert.deepEqual(versions(`!user:${authorA} channel:${channelId} !guild:${authorA}`), ["texte autre auteur"]);
+    assert.deepEqual(versions(`!message:${messageId}`), ["texte autre auteur", "texte sans auteur"]);
+    assert.deepEqual(versions("!after:2026-12-12"), ["texte autre auteur"]);
+    assert.deepEqual(versions(`guild:${authorA}`), []);
+    assert.deepEqual(versions(`!in:${channelId}`), []);
+    assert.deepEqual(versions(`!channel:${authorA}`, null), []);
+    assert.deepEqual(versions(`!server:${guildId}`, null), []);
+    for (const invalid of ["!!from:123456789012345678", "!in:#discussion", "!after:2026-02-29", "!has:", "!has:__proto__"]) {
+        assert.equal(normalizeMessageLoggerQuery(invalid), undefined);
+        assert.equal(search(invalid)[0].text, "Le filtre du journal est invalide.");
+    }
+});
+
+test("negative media searches require witnessed empty lists and link exclusion requires retained versions", () => {
+    const rows = [
+        { ...edit, before: "Message sans média confirmé", media: 0 },
+        { ...edit, before: "Texte non indexé" },
+        { ...edit, before: "Document incomplet", media: 1 },
+        { ...edit, before: "Image vérifiée", media: 3 },
+        { ...edit, before: "Texte redigé", after: messageLoggerRedactedText },
+        { ...edit, before: "Version non retrouvée", after: undefined },
+        { ...edit, before: messageLoggerRedactedText, after: "Guide https://example.invalid/a" }
+    ];
+    const versions = query => filteredMessageLoggerHistoryPage(rows, { kind: "edit", query }, 0, assert.fail, { pageSize: 10 })
+        .sections.filter(section => section.title === "Avant").map(section => section.text);
+    assert.deepEqual(versions("!has:image !has:attachment"), ["Message sans média confirmé"]);
+    assert.deepEqual(versions("!has:video !has:embed"), ["Message sans média confirmé"]);
+    assert.deepEqual(versions("has:image !has:image"), []);
+    assert.deepEqual(versions("!has:link"), ["Message sans média confirmé", "Texte non indexé", "Document incomplet", "Image vérifiée"]);
+    assert.deepEqual(versions("has:link"), [messageLoggerRedactedText]);
+});
