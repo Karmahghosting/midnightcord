@@ -5,6 +5,7 @@
  */
 
 mod activity;
+mod foreground;
 
 #[cfg(target_arch = "wasm32")]
 include!("plugin.rs");

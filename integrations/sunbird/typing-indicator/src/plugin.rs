@@ -3,10 +3,12 @@
 use std::cell::RefCell;
 
 use crate::activity::{Activity, Scope};
+use crate::foreground::{Foreground, Place, exact_guild};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
     log::{Level, write},
+    stores::{Cell, sql},
     ui::{Decorator, Frames, Glyph, GlyphArt, Piece, Rendered, current_place, decorate},
 };
 use sunbird_sdk::{Decoration, Event};
@@ -14,6 +16,7 @@ use sunbird_sdk::{Decoration, Event};
 const CHANNEL_ROW: u32 = 0;
 const TICK: u32 = 1;
 const TICK_MS: u32 = 1_000;
+const FOREGROUND_SQL: &str = include_str!("foreground.sql");
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -30,6 +33,7 @@ struct View {
 #[derive(Default)]
 struct State {
     activity: Activity,
+    foreground: Foreground,
     decorator: Option<Decorator>,
     subscriptions: Option<(Subscription, Option<Subscription>)>,
     tag: u32,
@@ -38,6 +42,12 @@ struct State {
 }
 
 impl State {
+    fn current_view(&self, place: Option<Place>, now: u64) -> Option<View> {
+        let place = place?;
+        let scope = self.foreground.scope(place, now)?;
+        Some(View { scope, selected: place.channel })
+    }
+
     fn update_view(&mut self, view: Option<View>) {
         let prior_selection = self.selected;
         self.selected = view.and_then(|view| view.selected);
@@ -79,14 +89,31 @@ thread_local! {
     static DOT_FRAMES: Vec<String> = dot_frames();
 }
 
-fn current_view() -> Option<View> {
+fn foreground_place() -> Option<Place> {
     let account = host::current_user().filter(|&id| id != 0)?;
     let place = current_place();
-    let guild = place.guild.filter(|&id| id != 0)?;
-    (host::current_user() == Some(account)).then_some(View {
-        scope: Scope { account, guild },
-        selected: place.channel,
+    (host::current_user() == Some(account)).then_some(Place {
+        account,
+        channel: place.channel.filter(|&id| id != 0),
+        guild: place.guild.filter(|&id| id != 0),
     })
+}
+
+async fn resolve_foreground() {
+    let place = foreground_place();
+    let lookup = STATE.with_borrow(|state| place.and_then(|place| state.foreground.lookup(place, host::now())));
+    if let Some(lookup) = lookup && let Some(channel) = lookup.place.channel {
+        let args = vec![lookup.place.account.to_string(), channel.to_string()];
+        let guild = sql(FOREGROUND_SQL.to_owned(), args).await.ok().and_then(|result| {
+            let rows: Vec<_> = result.rows.iter().map(|row| match row.as_slice() {
+                [Cell::Text(id)] => Some(id.as_str()),
+                _ => None,
+            }).collect();
+            exact_guild(&rows)
+        });
+        let current = foreground_place();
+        STATE.with_borrow_mut(|state| state.foreground.confirm(lookup, current, guild, host::now()));
+    }
 }
 
 fn dot_frames() -> Vec<String> {
@@ -116,7 +143,10 @@ impl Plugin for MidnightcordTypingIndicator {
         STATE.with_borrow_mut(|state| {
             state.decorator = Some(decorator);
             state.include_current_channel = options.include_current_channel;
-            state.update_view(current_view());
+        });
+        resolve_foreground().await;
+        STATE.with_borrow_mut(|state| {
+            state.update_view(state.current_view(foreground_place(), host::now()));
         });
         host::defer(TICK, 1);
         Ok(())
@@ -125,20 +155,24 @@ impl Plugin for MidnightcordTypingIndicator {
     async fn setting_changed(_key: OptionsKey, options: Options) {
         STATE.with_borrow_mut(|state| {
             state.include_current_channel = options.include_current_channel;
-            state.redraw(current_view().and_then(|view| view.selected));
+            state.redraw(state.current_view(foreground_place(), host::now()).and_then(|view| view.selected));
         });
     }
 
     async fn account_switched(_user: u64) {
-        STATE.with_borrow_mut(|state| state.update_view(None));
+        STATE.with_borrow_mut(|state| {
+            state.foreground.invalidate();
+            state.update_view(None);
+        });
     }
 
     async fn deferred(tag: u32, _id: u64) {
         if tag != TICK { return; }
         // The WIT has no place-change event. One timer handles cached rows and expirations.
         host::sleep(TICK_MS).await;
+        resolve_foreground().await;
         STATE.with_borrow_mut(|state| {
-            state.update_view(current_view());
+            state.update_view(state.current_view(foreground_place(), host::now()));
             for channel in state.activity.expire(host::now()) {
                 state.redraw(Some(channel));
             }
@@ -148,8 +182,8 @@ impl Plugin for MidnightcordTypingIndicator {
 
     fn render(tag: u32, channel: u64) -> Option<Rendered> {
         if tag != CHANNEL_ROW { return None; }
-        let view = current_view()?;
         let visible = STATE.with_borrow_mut(|state| {
+            let Some(view) = state.current_view(foreground_place(), host::now()) else { return false };
             state.activity.register_row(view.scope, channel);
             (state.include_current_channel || view.selected != Some(channel))
                 && state.activity.is_active(view.scope, channel, host::now())
@@ -169,8 +203,8 @@ impl Plugin for MidnightcordTypingIndicator {
     }
 
     async fn gateway_event(tag: u32, payload: &Payload) {
-        let view = current_view();
         STATE.with_borrow_mut(|state| {
+            let view = state.current_view(foreground_place(), host::now());
             state.update_view(view);
             if state.subscriptions.is_none() || tag != state.tag { return; }
             let Some(view) = view else { return };
