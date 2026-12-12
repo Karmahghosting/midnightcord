@@ -60,7 +60,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
         ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
-        ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream"]]
+        ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream", "ignoreBlockedUsers"]]
     ]) {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
         assert.deepEqual(JSON.parse(enriched)["settings-share"], {

@@ -74,7 +74,7 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     click("Inclure les réglages de l’état vocal dans mes sauvegardes");
     assert.deepEqual([...calls.keys()], [journalId], "only one native prompt can be pending");
     const journal = calls.get(journalId);
-    journal.settings = { logJoinLeave: false, logMuteDeafen: true, logVideo: true, logStream: false, logSoundboard: false };
+    journal.settings = { logJoinLeave: false, logMuteDeafen: true, logVideo: true, logStream: false, logSoundboard: false, ignoreBlockedUsers: true };
     assert.equal(read("sunbirdVoiceLogJoinLeave"), undefined);
     assert.equal(journal.reads, 0);
     journal.approval.resolve(true);
@@ -84,6 +84,7 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(read("sunbirdVoiceLogVideo"), true);
     assert.equal(read("sunbirdVoiceLogStream"), false);
     assert.equal(read("sunbirdVoiceLogSoundboard"), false);
+    assert.equal(read("sunbirdVoiceLogIgnoreBlocked"), true);
     assert.equal(read("sunbirdVoiceShowMembers"), undefined);
 
     click("Inclure les réglages de l’état vocal dans mes sauvegardes");
@@ -163,7 +164,7 @@ test("prepares separate voice restores with Boolean values and binds each write 
     let switched;
     const writes = [];
     const snapshots = {
-        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logSoundboard: true, logMuteDeafen: false, logVideo: true, logStream: false },
+        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logSoundboard: true, logMuteDeafen: false, logVideo: true, logStream: false, ignoreBlockedUsers: false },
         "Midnightcord-UserVoiceShow": { showInMemberList: true, showInMessages: true }
     };
     const module = registerWasmSettingsBackup({
@@ -181,15 +182,16 @@ test("prepares separate voice restores with Boolean values and binds each write 
         onUnload() {}
     });
     const restore = () => module.prepareWasmRestore({
-        VoiceChannelLog: { logJoinLeave: "false", logMuteDeafen: false, logVideo: false, logStream: true, undeclared: true },
+        VoiceChannelLog: { logJoinLeave: "false", logMuteDeafen: false, logVideo: false, logStream: true, ignoreBlockedUsers: true, undeclared: true },
         UserVoiceShow: { showInMemberList: false }
     });
     assert.deepEqual(restore(), []);
     module.buttons.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
     await setImmediate();
 
-    const [video, stream] = restore();
-    assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream"]);
+    const [video, stream, blocked] = restore();
+    assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream", "sunbirdVoiceLogIgnoreBlocked"]);
+    assert.equal(blocked.preview, "Journal vocal · Ignorer les utilisateurs bloqués · désactivé → activé");
     assert.equal(video.preview, "Journal vocal · Caméras · activé → désactivé");
     const running = video.begin();
     assert.equal(stream.begin(), null);

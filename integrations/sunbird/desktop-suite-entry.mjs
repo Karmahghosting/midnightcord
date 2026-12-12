@@ -8,7 +8,9 @@ import moment from "moment-timezone";
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterInvites } from "./better-invites.mts";
+import { registerBetterRoleContext } from "./better-role-context.mts";
 import { registerBetterSessions } from "./better-sessions.mts";
+import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -75,7 +77,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
+        [registerBetterRoleContext(host, preferences.BetterRoleContext), "betterRoleContextEnabled"],
         [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
+        [registerBiggerStreamPreview(host, preferences.BiggerStreamPreview), "biggerStreamPreviewEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],

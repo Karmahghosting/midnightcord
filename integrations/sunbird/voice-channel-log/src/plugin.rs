@@ -5,11 +5,12 @@
 
 use std::{
     cell::RefCell,
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeSet, hash_map::DefaultHasher},
     fmt::Write,
     hash::{Hash, Hasher},
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
 use crate::voice_batch::{BatchValue, VoiceBatchFeed, read_batch};
@@ -17,6 +18,7 @@ use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
     json::{Kind, Value},
+    stores::{Cell, sql},
     types::Place,
     ui::{
         Action as MenuHandle, Button, ButtonStyle, Choice, Component, MenuAction, MenuTarget, Mounted,
@@ -29,6 +31,8 @@ const READY: u32 = 1;
 const VOICE: u32 = 2;
 const MENU: u32 = 3;
 const HEADER: u32 = 4;
+const RELATIONSHIP_CHANGE: u32 = 5;
+const READ_BLOCKED: u32 = 1;
 const FIRST_PANEL_TAG: u32 = 10;
 const PAGE_SIZE: usize = 3;
 
@@ -36,6 +40,8 @@ const RECENT: u32 = 0;
 const OLDER: u32 = 1;
 const CLOSE: u32 = 2;
 const PANEL_TAG_COUNT: u32 = 3;
+
+const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -54,6 +60,13 @@ struct Options {
     log_video: bool,
     #[setting(key = "logStream", title = "Partages d’écran", default = true)]
     log_stream: bool,
+    #[setting(
+        key = "ignoreBlockedUsers",
+        title = "Ignorer les utilisateurs bloqués",
+        description = "Vérifie le cache du compte actif avant de consigner les autres participants.",
+        default = false
+    )]
+    ignore_blocked_users: bool,
 }
 
 impl From<Options> for Filters {
@@ -74,6 +87,7 @@ struct LogPanel {
     room: Room,
     index: usize,
     revision: u64,
+    blocked_ready: bool,
     handle: UserPanel,
 }
 
@@ -89,6 +103,9 @@ struct State {
     next_panel_tag: u32,
     journal: Journal,
     filters: Option<Filters>,
+    ignore_blocked: bool,
+    relationship_events: bool,
+    blocked: BlockedUsers,
 }
 
 thread_local! {
@@ -96,6 +113,23 @@ thread_local! {
 }
 
 impl State {
+    fn set_options(&mut self, account: Option<u64>, options: Options) {
+        if self.ignore_blocked != options.ignore_blocked_users {
+            self.ignore_blocked = options.ignore_blocked_users;
+            if self.ignore_blocked {
+                self.journal.retain_people(|user| Some(user) == account);
+            }
+        }
+        self.filters = Some(options.into());
+    }
+
+    fn blocked_ready(&self) -> bool {
+        !self.ignore_blocked || self.blocked.available()
+    }
+
+    fn allows_peer(&self, account: u64, room: Room, user: u64) -> bool {
+        !self.ignore_blocked || self.blocked.allows(Scope { account, room }, user)
+    }
     fn close_panel(&mut self) {
         if let Some(panel) = self.panel.take() {
             panel.handle.update(None);
@@ -104,6 +138,11 @@ impl State {
 
     fn refresh(&mut self, account: Option<u64>) {
         let room = self.journal.room(account);
+        let scope = account.zip(room).filter(|_| self.ignore_blocked && self.relationship_events)
+            .map(|(account, room)| Scope { account, room });
+        if let Some(ticket) = self.blocked.set_scope(scope) {
+            host::defer(READ_BLOCKED, ticket);
+        }
         // A batch can carry its guild on the envelope or on each row.
         self.voice_batch.update(account.zip(room), self.filters.is_some(), |tag, _| {
             let scope = Filter { channel: None, guild: None, author: None };
@@ -132,10 +171,12 @@ impl State {
             })).and_then(|node| mount(Slot::HeaderActions.name(), &node)).ok();
         }
         let revision = self.journal.revision();
-        if let Some(panel) = &mut self.panel && panel.revision != revision {
+        let blocked_ready = self.blocked_ready();
+        if let Some(panel) = &mut self.panel && (panel.revision != revision || panel.blocked_ready != blocked_ready) {
             panel.index = panel.index.min(last_page(&self.journal));
-            panel.handle.update(Some(&render_log(&self.journal, panel.index, panel.first_tag)));
+            panel.handle.update(Some(&render_log(&self.journal, panel.index, panel.first_tag, blocked_ready)));
             panel.revision = revision;
+            panel.blocked_ready = blocked_ready;
         }
     }
 
@@ -143,9 +184,10 @@ impl State {
         self.close_panel();
         let first_tag = self.next_panel_tag.max(FIRST_PANEL_TAG);
         self.next_panel_tag = first_tag.checked_add(PANEL_TAG_COUNT).unwrap_or(FIRST_PANEL_TAG);
-        let handle = add_user_panel(Some(&render_log(&self.journal, 0, first_tag)))?;
+        let blocked_ready = self.blocked_ready();
+        let handle = add_user_panel(Some(&render_log(&self.journal, 0, first_tag, blocked_ready)))?;
         self.panel = Some(LogPanel {
-            first_tag, account, room, index: 0, revision: self.journal.revision(), handle,
+            first_tag, account, room, index: 0, revision: self.journal.revision(), blocked_ready, handle,
         });
         Ok(())
     }
@@ -163,7 +205,7 @@ impl State {
         };
         if index != panel.index {
             panel.index = index;
-            panel.handle.update(Some(&render_log(&self.journal, index, panel.first_tag)));
+            panel.handle.update(Some(&render_log(&self.journal, index, panel.first_tag, panel.blocked_ready)));
         }
     }
 }
@@ -208,13 +250,18 @@ fn write_entry(text: &mut String, entry: &Entry) {
     let _ = write!(text, "{time} {name} · {action}");
 }
 
-fn render_log(journal: &Journal, index: usize, first_tag: u32) -> Panel {
+fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bool) -> Panel {
     let last = last_page(journal);
     let mut subtitle = String::new();
     for entry in journal.entries().rev().skip(index * PAGE_SIZE).take(PAGE_SIZE) {
         write_entry(&mut subtitle, entry);
     }
-    if subtitle.is_empty() { subtitle = "Aucun événement confirmé".to_owned(); }
+    if !blocked_ready {
+        if !subtitle.is_empty() { subtitle.push('\n'); }
+        subtitle.push_str("Liste de blocage en cours de vérification ou indisponible.");
+    } else if subtitle.is_empty() {
+        subtitle = "Aucun événement confirmé".to_owned();
+    }
     let mut buttons = Vec::new();
     let button = |action, label: &str| PanelButton { tag: first_tag + action, label: label.to_owned(), icon: None, active: false };
     if index > 0 { buttons.push(button(RECENT, "Récent")); }
@@ -329,7 +376,7 @@ fn observe_peer(
 }
 
 fn observe_batch(
-    journal: &mut Journal,
+    state: &mut State,
     account: u64,
     room: Room,
     payload: &Payload,
@@ -342,14 +389,24 @@ fn observe_batch(
     // Apply a verified local exit first, before accepting any peer rows in the same batch.
     for row in rows.iter().filter(|row| row.user == account) {
         if let Some(device) = device_tag(&row.value)
-            && journal.end_on_batch_transition(account, device, row.location, now)
+            && state.journal.end_on_batch_transition(account, device, row.location, now)
         {
             return;
         }
     }
     for row in rows.iter().filter(|row| row.user != account) {
-        observe_peer(journal, room, row.user, row.location, &row.value, now, filters);
+        if state.allows_peer(account, room, row.user) {
+            observe_peer(&mut state.journal, room, row.user, row.location, &row.value, now, filters);
+        }
     }
+}
+
+async fn load_blocked(account: u64) -> Option<BTreeSet<u64>> {
+    let rows = sql(BLOCKED_SQL.to_owned(), vec![account.to_string()]).await.ok()?;
+    decode_rows(account, rows.rows.iter().map(|row| match row.as_slice() {
+        [Cell::Text(kind), Cell::Text(id)] => Some((kind.as_str(), id.as_str())),
+        _ => None,
+    }))
 }
 
 fn update(change: impl FnOnce(&mut State, Option<u64>)) {
@@ -386,26 +443,30 @@ struct MidnightcordVoiceChannelLog;
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {
         let scope = Filter { channel: None, guild: None, author: None };
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             subscribe(READY, Event::Ready.name(), scope)?,
             subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?,
         ];
+        subscriptions.extend([Event::RelationshipAdd, Event::RelationshipUpdate, Event::RelationshipRemove]
+            .into_iter().filter_map(|event| subscribe(RELATIONSHIP_CHANGE, event.name(), scope).ok()));
+        let relationship_events = subscriptions.len() == 5;
         let action = MenuAction {
             row: Choice { label: "Journal vocal".to_owned(), icon: None, danger: false },
             priority: 0,
             conditional: true,
             children: Vec::new(),
         };
-        update(|state, _| {
+        update(|state, account| {
             state.subscriptions = subscriptions;
+            state.relationship_events = relationship_events;
             state.menu = add_menu_action(MENU, MenuTarget::Channel, &action).ok();
-            state.filters = Some(Options::load().into());
+            state.set_options(account, Options::load());
         });
         Ok(())
     }
 
     async fn setting_changed(_key: OptionsKey, options: Options) {
-        update(|state, _| state.filters = Some(options.into()));
+        update(|state, account| state.set_options(account, options));
     }
 
     async fn gateway_event(tag: u32, payload: &Payload) {
@@ -430,12 +491,30 @@ impl Plugin for MidnightcordVoiceChannelLog {
                             state.journal.observe_own_mute(account, device, room, read_self_mute(&voice), now, filters);
                         }
                     }
-                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
+                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
+                    && state.allows_peer(account, room, user)
+                {
                     observe_peer(&mut state.journal, room, user, location, &voice, now, filters);
+                }
+            } else if tag == RELATIONSHIP_CHANGE && state.ignore_blocked && state.journal.room(Some(account)).is_some() {
+                let relation = payload.json();
+                let user = field_id(&relation, "id").filter(|&user| user != account);
+                let kind = relation.get("type").and_then(|kind| kind.unsigned());
+                let possible_block = payload.event() != Event::RelationshipRemove.name()
+                    && kind.is_none_or(|kind| kind == 2);
+                if let Some(ticket) = state.blocked.changed(possible_block, user) {
+                    host::defer(READ_BLOCKED, ticket);
+                }
+                if possible_block {
+                    if let Some(user) = user.filter(|_| state.blocked_ready()) {
+                        state.journal.retain_people(|person| person != user);
+                    } else {
+                        state.journal.retain_people(|person| person == account);
+                    }
                 }
             } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
                 if state.voice_batch.owns(tag, account, room) && payload.event() == Event::VoiceStateUpdateBatch.name() {
-                    observe_batch(&mut state.journal, account, room, payload, host::now(), filters);
+                    observe_batch(state, account, room, payload, host::now(), filters);
                 } else if state.soundboard.owns(tag, account, room) && payload.event() == EFFECT_EVENT {
                     let effect = payload.json();
                     if let Some(user) = soundboard_sender(
@@ -444,10 +523,30 @@ impl Plugin for MidnightcordVoiceChannelLog {
                         field_id(&effect, "channel_id"),
                         field_id(&effect, "user_id"),
                         field_id(&effect, "sound_id"),
-                    ) {
+                    ) && state.allows_peer(account, room, user) {
                         state.journal.soundboard(account, room, user, host::now(), filters);
                     }
                 }
+            }
+        });
+    }
+
+    async fn deferred(tag: u32, ticket: u64) {
+        if tag != READ_BLOCKED { return; }
+        let Some(scope) = STATE.with_borrow(|state| state.blocked.request(ticket)) else { return };
+        if current_account() != Some(scope.account) { return; }
+        let blocked = load_blocked(scope.account).await;
+        update(|state, account| {
+            if account != Some(scope.account) || state.journal.room(account) != Some(scope.room)
+                || state.blocked.request(ticket) != Some(scope)
+            {
+                return;
+            }
+            if let Some(next) = state.blocked.complete(scope, ticket, blocked) {
+                host::defer(READ_BLOCKED, next);
+            } else {
+                let filter = &state.blocked;
+                state.journal.retain_people(|user| filter.allows(scope, user));
             }
         });
     }

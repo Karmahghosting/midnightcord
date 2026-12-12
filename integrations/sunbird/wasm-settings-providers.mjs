@@ -70,7 +70,8 @@ export const wasmSettingsProviders = [
             switchSetting("logSoundboard", "sunbirdVoiceLogSoundboard", "Sons du soundboard"),
             switchSetting("logMuteDeafen", "sunbirdVoiceLogMuteDeafen", "Micro et son coupés côté serveur"),
             switchSetting("logVideo", "sunbirdVoiceLogVideo", "Caméras"),
-            switchSetting("logStream", "sunbirdVoiceLogStream", "Partages d’écran")
+            switchSetting("logStream", "sunbirdVoiceLogStream", "Partages d’écran"),
+            switchSetting("ignoreBlockedUsers", "sunbirdVoiceLogIgnoreBlocked", "Ignorer les utilisateurs bloqués", false)
         ]
     },
     {

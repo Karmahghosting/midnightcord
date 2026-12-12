@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput,
-    onSend, cacheUi, readStore, scopedDiscordRead, initialSettings = {}
+    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -41,6 +41,7 @@ async function startFixture(entry, {
     const messageAccessories = [];
     const serverListButtons = [];
     const menuActions = [];
+    const events = new Map();
     const profileTabs = [];
     const clipboard = [];
     const copies = [];
@@ -81,8 +82,13 @@ async function startFixture(entry, {
         commands: { register(command) { commands.set(command.name, command); } },
         onAccountSwitch() {},
         onUnload() {},
-        gateway: { messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }) },
-        on() {},
+        gateway: {
+            messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
+            ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" })
+        },
+        on(signal, listener) {
+            if (signal === "voiceStateUpdate") events.set(signal, listener);
+        },
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
@@ -139,7 +145,7 @@ async function startFixture(entry, {
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
-        menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls };
+        menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls, events };
 }
 
 test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {
@@ -480,6 +486,62 @@ test("the native settings open the owned BetterSessions view after restoring its
     assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
 });
 
+test("the native role and stream actions use the account-bound reader after activating the restored modules", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678";
+    const person = "423456789012345678", role = "523456789012345678";
+    const streamKey = `guild:${guildId}:${channelId}:${person}`;
+    const stream = "https://cdn.discordapp.com/streams/" + streamKey + "/aa112233bb445566.png";
+    const calls = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, voiceUpdates: true, storage: new Map(),
+        scopedDiscordRead(id, path) {
+            assert.equal(id, account);
+            calls.push(path);
+            const payload = path === "/guilds/" + guildId + "/roles"
+                ? [{ id: role, name: "Modération", position: 1, color: 0x126ABB }]
+                : { url: stream };
+            return { ok: true, status: 200, text: () => JSON.stringify(payload) };
+        }
+    });
+    const plugins = { BetterRoleContext: { enabled: true, roleIconFileFormat: "webp" }, BiggerStreamPreview: { enabled: true } };
+    assert.equal(f.values.betterRoleContextEnabled, false);
+    assert.equal(f.values.biggerStreamPreviewEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId,
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({ plugins })) } },
+        reply() {}
+    });
+    assert.equal(f.values.betterRoleContextIconFormat, "webp");
+    const guildAction = f.menuActions.find(action => action.label === "Couleurs et icônes de rôles");
+    const roleContext = { target: "guild", id: guildId, guildId, currentUserId: account };
+    assert.equal(guildAction.visible(roleContext), true);
+    assert.deepEqual(calls, []);
+    guildAction.onPress(roleContext);
+    await new Promise(resolve => setImmediate(resolve));
+    f.privatePages.at(-1).sections[0].buttons[0].onPress();
+    f.privatePages.at(-1).sections.at(-1).buttons.find(button => button.label === "Copier #126ABB").onPress();
+    assert.equal(f.clipboard.at(-1), "#126ABB");
+
+    const voice = f.events.get("voiceStateUpdate");
+    const target = { target: "user", id: person, userId: person, currentUserId: account };
+    const preview = f.menuActions.find(action => action.label === "Agrandir l’aperçu du partage");
+    voice({ user_id: person, guild_id: guildId, channel_id: channelId, self_stream: true });
+    assert.equal(preview.visible(target), false);
+    voice({ user_id: account, guild_id: guildId, channel_id: channelId });
+    voice({ user_id: person, guild_id: guildId, channel_id: channelId, self_stream: true });
+    assert.equal(preview.visible(target), true);
+    preview.onPress(target);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ["/guilds/" + guildId + "/roles", "/streams/" + streamKey + "/preview"]);
+    assert.equal(f.privatePages.at(-1).sections[0].url, stream);
+    assert.equal(f.privatePages.at(-1).sections[0].width, 512);
+
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.BetterRoleContext, plugins.BetterRoleContext);
+    assert.deepEqual(f.copies.at(-1).plugins.BiggerStreamPreview, plugins.BiggerStreamPreview);
+});
+
 test("the desktop bundle restores KeywordNotify preferences and keeps rules and history local", async () => {
     const storage = { get() {}, set() {} };
     const f = await startFixture("desktop-suite-entry.mjs", { storage });
@@ -739,7 +801,7 @@ test("the built desktop bundle announces the installed package version after an 
 
 test("the desktop bundle restores only the approved and selected voice switch", async () => {
     const id = "Midnightcord-VoiceChannelLog";
-    const snapshot = { logJoinLeave: true, logSoundboard: true, logMuteDeafen: true, logVideo: true, logStream: true };
+    const snapshot = { logJoinLeave: true, logSoundboard: true, logMuteDeafen: true, logVideo: true, logStream: true, ignoreBlockedUsers: false };
     const writes = [];
     let closed = 0;
     const f = await startFixture("desktop-suite-entry.mjs", {
@@ -755,7 +817,7 @@ test("the desktop bundle restores only the approved and selected voice switch", 
     const restore = () => f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account,
         options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
-            plugins: { VoiceChannelLog: { logSoundboard: false, logVideo: false }, UserVoiceShow: { showInMessages: false } }
+            plugins: { VoiceChannelLog: { logSoundboard: false, logVideo: false, ignoreBlockedUsers: true }, UserVoiceShow: { showInMessages: false } }
         })) } },
         reply() {}
     });

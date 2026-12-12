@@ -272,6 +272,15 @@ impl Journal {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn retain_people(&mut self, keep: impl Fn(u64) -> bool) {
+        self.members.retain(|&user, _| keep(user));
+        let before = self.entries.len();
+        self.entries.retain(|entry| keep(entry.user));
+        if self.entries.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 { self.revision }
 
     pub(crate) fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
@@ -299,6 +308,21 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
+    }
+
+    #[test]
+    fn retaining_people_clears_their_names_events_and_mute_baselines() {
+        let mut journal = joined();
+        journal.observe(7, Location::Joined(ROOM), Flags::default(), Some("Camille".into()), 1_100, FILTERS);
+        journal.observe(8, Location::Joined(ROOM), Flags::default(), Some("Morgan".into()), 1_110, FILTERS);
+        journal.soundboard(1, ROOM, 1, 1_120, FILTERS);
+        journal.soundboard(1, ROOM, 7, 1_130, FILTERS);
+        journal.soundboard(1, ROOM, 8, 1_140, FILTERS);
+        let last = journal.revision();
+        journal.retain_people(|user| user != 7);
+        journal.soundboard(1, ROOM, 7, 1_150, FILTERS);
+        assert_ne!(journal.revision(), last);
+        assert_eq!(journal.entries().map(|row| row.user).collect::<Vec<_>>(), [1, 8]);
     }
 
     #[test]
