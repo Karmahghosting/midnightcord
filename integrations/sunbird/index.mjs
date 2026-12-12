@@ -408,11 +408,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(registerReportServer(pluginHost, preferences.ReportServer), "reportServerEnabled");
 
     let outgoingText;
+    let timestamps;
     let signature;
     let ingtoninator;
     if (typeof host.messages?.onSend === "function") {
         outgoingText = registerOutgoingTextTools(pluginHost, preferences);
-        const timestamps = registerSendTimestamps(pluginHost, preferences.SendTimestamps);
+        timestamps = registerSendTimestamps(pluginHost, preferences.SendTimestamps);
         const upperCase = registerWriteUpperCase(pluginHost, preferences.WriteUpperCase);
         const clearUrls = registerClearUrls(pluginHost, preferences.ClearURLs);
         const textReplace = registerTextReplace(pluginHost, preferences.TextReplace);
@@ -478,6 +479,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     hideChatButtons?.refresh();
     stealthMode?.refresh();
     outgoingText?.refresh();
+    timestamps?.refresh?.();
     signature?.refresh();
     customCommands?.refresh();
     ingtoninator?.refresh();

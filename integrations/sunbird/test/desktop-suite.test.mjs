@@ -306,6 +306,31 @@ test("QuietHours filters native Midnightcord alerts after the user enables it in
     assert.equal(f.notifications.length, 2);
 });
 
+test("the built desktop bundle mounts the timestamp picker next to the compose controls at startup", async () => {
+    const channelId = "223456789012345678";
+    const contributions = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        nativePageInput: true,
+        onSend() {},
+        initialPreferences: { SendTimestamps: { enabled: true } },
+        replyDrafts: { async insertComposerForForeground(options) { contributions.push(options); return true; } }
+    });
+    const picker = f.composer.find(item => item.label === "Insérer un horodatage Discord");
+    assert.ok(picker);
+    picker.onPress({ currentUserId: account, channelId });
+    f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit("2027-01-02 14:30");
+    f.privatePages.at(-1).sections.find(section => section.type === "buttons").buttons[0].onPress();
+    const preview = f.privatePages.at(-1);
+    const markup = preview.sections.find(section => section.type === "code").text;
+    assert.match(markup, /^<t:\d+>$/);
+    assert.deepEqual(contributions, []);
+    preview.sections.find(section => section.type === "buttons").buttons[0].onPress();
+    assert.equal(contributions.length, 1);
+    assert.deepEqual({ ...contributions[0] }, { accountId: account, channelId, text: markup + " " });
+    assert.equal(f.descriptor.sendTimestampsPickerOpen.type, "button");
+});
+
 test("the desktop bundle registers the imported Classic role tint in the native message body", async () => {
     const messageId = "623456789012345678";
     const f = await startFixture("desktop-suite-entry.mjs", {

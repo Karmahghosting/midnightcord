@@ -3,19 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-const formats = [
-    { name: "Heure", value: "t" },
-    { name: "Heure avec secondes", value: "T" },
-    { name: "Date courte", value: "d" },
-    { name: "Date longue", value: "D" },
-    { name: "Date et heure", value: "f" },
-    { name: "Date et heure détaillées", value: "F" },
-    { name: "Temps relatif", value: "R" }
-];
+import { createNativeTimestampPicker, parseLocalTimestampDate, timestampFormats, timestampMarkup, type TimestampPickerHost } from "./send-timestamps-picker.mts";
 
-interface Host {
+const formats = timestampFormats.filter(format => format.value !== "");
+type Setting = { type: "switch"; title: string; default: boolean; onChange?(): void; } | { type: "button"; title: string; onPress(): void; };
+
+interface Host extends TimestampPickerHost {
     settings: {
-        define(schema: Record<string, { type: "switch"; title: string; default: boolean; }>): Record<string, boolean>;
+        define(schema: Record<string, Setting>): Record<string, boolean>;
     };
     commands?: {
         register(command: {
@@ -28,11 +23,6 @@ interface Host {
             execute(args: string, context: { options?: Record<string, unknown>; reply(text: string): void; }): void;
         }): void;
     };
-    ui: { copy(text: string): void; };
-}
-
-function timestamp(time: Date, format: string) {
-    return "<t:" + Math.floor(time.getTime() / 1000) + ":" + format + ">";
 }
 
 function relativeHour(source: string, now: Date) {
@@ -53,23 +43,20 @@ function relativeHour(source: string, now: Date) {
     return result;
 }
 
-function localDate(source: string) {
-    const parts = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})$/.exec(source);
-    if (!parts) return;
-    const [year, month, day, hour, minute] = parts.slice(1).map(Number);
-    if (year < 1970 || hour > 23 || minute > 59) return;
-    const result = new Date(year, month - 1, day, hour, minute);
-    if (result.getFullYear() !== year || result.getMonth() !== month - 1 || result.getDate() !== day
-        || result.getHours() !== hour || result.getMinutes() !== minute) return;
-    return result;
-}
-
-export function registerSendTimestamps(host: Host, defaults: { enabled?: boolean; replaceMessageContents?: boolean; } = {}, clock = () => new Date()) {
+export function registerSendTimestamps(host: Host, defaults: { enabled?: boolean; replaceMessageContents?: boolean; composerPicker?: boolean; } = {}, clock = () => new Date()) {
+    const picker = createNativeTimestampPicker(host, () => settings.sendTimestampsEnabled === true, () => settings.sendTimestampsComposerPicker === true, clock);
     const settings = host.settings.define({
-        sendTimestampsEnabled: { type: "switch", title: "Activer les horodatages Discord", default: defaults.enabled === true },
+        sendTimestampsEnabled: { type: "switch", title: "Activer les horodatages Discord", default: defaults.enabled === true, onChange: picker?.refresh },
         sendTimestampsReplace: {
             type: "switch", title: "Convertir les heures entre accents graves", default: defaults.replaceMessageContents !== false
-        }
+        },
+        ...(picker?.hasComposer && {
+            sendTimestampsComposerPicker: {
+                type: "switch", title: "Afficher le bouton d’horodatage dans le composeur",
+                default: defaults.composerPicker !== false, onChange: picker.refresh
+            }
+        }),
+        ...(picker && { sendTimestampsPickerOpen: { type: "button", title: picker.copyLabel, onPress: picker.openClipboard } })
     });
 
     host.commands?.register({
@@ -82,24 +69,27 @@ export function registerSendTimestamps(host: Host, defaults: { enabled?: boolean
         execute(_args, context) {
             if (!settings.sendTimestampsEnabled) return;
             const source = context.options?.date;
-            const time = typeof source === "string" ? localDate(source) : undefined;
+            const time = typeof source === "string" ? parseLocalTimestampDate(source) : undefined;
             const format = context.options?.format ?? "f";
             if (!time || !formats.some(choice => choice.value === format)) {
                 context.reply("Entre une date et une heure locales valides au format AAAA-MM-JJ HH:MM.");
                 return;
             }
-            host.ui.copy(timestamp(time, String(format)));
+            host.ui.copy(timestampMarkup(time, String(format)));
             context.reply("Horodatage Discord copié.");
         }
     });
 
+    const description = "Convertit les heures entre accents graves à l’envoi.";
     return {
         module: {
             title: "Horodatages Discord",
-            description: host.commands
-                ? "Convertit les heures entre accents graves à l’envoi. La commande locale /midnightcord-horodatage copie une date complète."
-                : "Convertit les heures entre accents graves à l’envoi."
+            description: picker
+                ? "Prépare un horodatage depuis le sélecteur natif. " + description
+                : description + (host.commands ? " La commande locale /midnightcord-horodatage copie une date complète." : ""),
+            ...(picker && { buttons: [{ label: picker.copyLabel, onPress: picker.openClipboard }] })
         },
+        refresh: picker?.refresh,
         transform(text: string) {
             if (!settings.sendTimestampsEnabled || !settings.sendTimestampsReplace || !text.includes("`")) return text;
             const now = clock();
@@ -107,7 +97,7 @@ export function registerSendTimestamps(host: Host, defaults: { enabled?: boolean
                 if (index % 2) return part;
                 return part.replace(/(^|[^`\\])`(\d{1,2}:\d{2}(?: ?(?:am|pm))?)`(?!`)/gi, (original, prefix, source) => {
                     const time = relativeHour(source, now);
-                    return time ? prefix + timestamp(time, "t") : original;
+                    return time ? prefix + timestampMarkup(time, "t") : original;
                 });
             }).join("");
         }
