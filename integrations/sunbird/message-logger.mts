@@ -5,7 +5,7 @@
 
 import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
-import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
+import { logCacheDocument, messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
 import {
     createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
 } from "./message-logger-archive.mts";
@@ -97,7 +97,7 @@ type Select = { type: "select"; title: string; default: string; options: { label
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting =
     | "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions"
-    | "messageLoggerEditInclusions" | "messageLoggerImportHistory";
+    | "messageLoggerEditInclusions" | "messageLoggerImportHistory" | "messageLoggerClearAccountHistory";
 type ArchiveAction = "save" | "open" | "erase";
 type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
@@ -163,6 +163,11 @@ const exclusionMenuTargets = [
     { target: "guild", identity: "guildId", key: "ignoreGuilds", label: "ce serveur" }
 ] as const;
 const archiveExportTitle = "Exporter la copie en JSON";
+const archiveClearAccountTitle = "Effacer tous mes journaux locaux";
+const verifiedArchiveAccount = `WITH owner AS (
+    SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
+)
+SELECT 'verified' AS result FROM owner WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?1 LIMIT 1`;
 const importAction = "Ouvrir un fichier d’historique";
 const importedTitle = "Copie issue d’un fichier local";
 const importedLifetime = 2 * 60_000;
@@ -304,6 +309,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             },
             messageLoggerDeleteSnapshot: {
                 type: "button" as const, title: "Effacer l’historique enregistré de ce salon", onPress() { void manageArchive("erase"); }
+            },
+            messageLoggerClearAccountHistory: {
+                type: "button" as const, title: archiveClearAccountTitle, onPress() { void clearAccountHistory(); }
             }
         })
     });
@@ -637,6 +645,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (stored && offer) spec.sections.push({ type: "buttons", buttons: [{
                 label: archiveExportTitle, onPress() { void exportSavedSnapshot(stored, isCurrent); }
             }] });
+            if (archive && ui.supportsRevocablePageOnClose === true) spec.sections.push({ type: "buttons", buttons: [{
+                label: archiveClearAccountTitle, danger: true, onPress() { void clearAccountHistory(isCurrent); }
+            }] });
             const shown = open(spec);
             if (view === generation && stillOpen()) {
                 page = shown;
@@ -933,6 +944,45 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (shown()) page = nextPage;
             else nextPage.revoke();
         } catch { if (importedView === copy) close(); }
+    }
+
+    async function clearAccountHistory(fromView?: () => boolean) {
+        if (!archive || archiveOperation || fromView?.() === false) return;
+        const id = exclusionsAccount();
+        if (!id) return ui.toast?.("Compte Discord actif indisponible.");
+        const ticket = archiveOperation = {};
+        const expected = journal;
+        const current = () => archiveOperation === ticket && id === exclusionsAccount() && journal === expected && fromView?.() !== false;
+        const notice = (text: string) => { if (current()) ui.toast?.(text); };
+        const verified = async () => {
+            if (!current()) return false;
+            const rows = await cache.sql<{ result: unknown; }>(verifiedArchiveAccount, id);
+            return current() && rows.length === 1 && rows[0].result === "verified";
+        };
+        try {
+            if (!await verified()) return notice("Impossible de vérifier le compte du journal.");
+            const plan = archive.prepareEraseAccount(id);
+            if (!plan) return notice("Impossible de vérifier les copies locales du journal.");
+            if (!plan.count && !expected) return notice("Aucun journal local à effacer.");
+            const copies = plan.count === 1 ? "la copie enregistrée" : `les ${plan.count} copies enregistrées`;
+            const records = plan.count ? `Effacer ${copies} du compte Discord actif sur cet appareil ?` : "Effacer le journal actif ?";
+            const choice = await confirm({
+                title: archiveClearAccountTitle,
+                text: records + (expected ? " La capture en cours s’arrêtera et son historique en mémoire sera effacé." : ""),
+                options: ["Effacer mes journaux", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            const result = plan.erase();
+            if (result.status === "changed") return notice("Les copies du journal ont changé. Vérifie-les avant de réessayer.");
+            stop();
+            if (result.status === "partial") {
+                ui.toast?.(result.count ? "Certaines copies locales ont été effacées. Relance l’action pour les copies restantes."
+                    : "Impossible d’effacer les copies locales.");
+                return;
+            }
+            ui.toast?.("Journaux locaux effacés pour ce compte.");
+        } catch { notice("Impossible d’effacer les journaux locaux."); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
     async function manageArchive(action: ArchiveAction, fromMenu?: () => boolean) {
@@ -1613,7 +1663,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             { label: "Ouvrir le journal", onPress: openJournal },
             ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
                 ? [{ label: inclusionsTitle, onPress: openInclusions }] : []),
-            ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : [])
+            ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : []),
+            ...(archive ? [{ label: archiveClearAccountTitle, onPress() { void clearAccountHistory(); } }] : [])
         ]
     };
 }

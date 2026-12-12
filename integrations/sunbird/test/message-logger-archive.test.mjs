@@ -11,14 +11,19 @@ const event = { kind: "edit", messageId: "523456789012345678", timestamp: now - 
 
 function fixture() {
     const records = new Map(), reads = [], writes = [], deletes = [];
+    let blockedDelete;
     const storage = {
         get(key) { reads.push(key); return records.get(key); },
         set(key, value) { writes.push(key); records.set(key, JSON.parse(JSON.stringify(value))); },
         keys() { return [...records.keys()]; },
-        delete(key) { deletes.push(key); records.delete(key); }
+        delete(key) {
+            if (key === blockedDelete) throw new Error("storage write failed");
+            deletes.push(key);
+            records.delete(key);
+        }
     };
     const openArchive = () => createMessageLogArchive(storage, text => text.replace(/SECRET/g, "[masqué]"));
-    return { archive: openArchive(), openArchive, records, reads, writes, deletes };
+    return { archive: openArchive(), openArchive, records, reads, writes, deletes, blockDelete(key) { blockedDelete = key; } };
 }
 
 test("keeps the approved safe event projection across an archive reload", () => {
@@ -77,6 +82,52 @@ test("separates scopes and purges the expired payload only for the verified acco
     assert.equal(deletes.length, 2);
     assert.ok(deletes.every(key => !key.includes(otherAccount.accountId)));
     archive.pruneExpired(otherAccount.accountId, now + messageLogArchiveLifetimeMs);
+    assert.equal(records.size, 0);
+});
+
+test("clears every physical local snapshot of one account without reading other accounts or settings", () => {
+    const { archive, records, reads, deletes } = fixture();
+    const otherChannel = { ...scope, channelId: "823456789012345678", guildId: "723456789012345678" };
+    const otherAccount = { ...scope, accountId: "923456789012345678" };
+    for (const selected of [scope, otherChannel, otherAccount]) {
+        assert.equal(archive.save(archive.prepare(selected, [event], now), now), "saved");
+    }
+    const setting = `midnightcord.message-journal-exclusions.v1:${scope.accountId}:ignoreUsers`;
+    const mismatched = `midnightcord.message-journal.v1:${scope.accountId}:${scope.guildId}:623456789012345678`;
+    records.set(setting, "list");
+    records.set(mismatched, archive.prepare(otherAccount, [event], now));
+    const [, , otherKey] = records.keys();
+    const other = records.get(otherKey);
+    reads.length = 0;
+    const approved = archive.prepareEraseAccount(scope.accountId);
+    assert.equal(approved.count, 2);
+    assert.equal(archive.prepareEraseAccount(scope.accountId + "\n"), undefined);
+    assert.deepEqual(deletes, []);
+    assert.deepEqual(approved.erase(), { status: "erased", count: 2 });
+    assert.deepEqual(approved.erase(), { status: "changed" });
+    assert.equal(records.get(otherKey), other);
+    assert.equal(records.get(mismatched).scope.accountId, otherAccount.accountId);
+    assert.equal(records.get(setting), "list");
+    assert.equal(records.size, 3);
+    assert.ok(reads.every(key => key.includes(scope.accountId) && key !== setting));
+});
+
+test("an account erase plan rejects concurrent copy changes before deleting and a failed delete can be retried", () => {
+    const f = fixture();
+    const { archive, records, deletes } = f;
+    const otherChannel = { ...scope, channelId: "823456789012345678" };
+    for (const selected of [scope, otherChannel]) assert.equal(archive.save(archive.prepare(selected, [event], now), now), "saved");
+    const [[first, original], [second]] = records;
+    const before = archive.prepareEraseAccount(scope.accountId);
+    records.set(first, { ...original, entries: [{ ...event, before: "texte ajouté" }] });
+    assert.deepEqual(before.erase(), { status: "changed" });
+    assert.deepEqual(deletes, []);
+    f.blockDelete(second);
+    assert.deepEqual(archive.prepareEraseAccount(scope.accountId).erase(), { status: "partial", count: 1 });
+    assert.equal(records.size, 1);
+    assert.ok(records.has(second));
+    f.blockDelete();
+    assert.deepEqual(archive.prepareEraseAccount(scope.accountId).erase(), { status: "erased", count: 1 });
     assert.equal(records.size, 0);
 });
 

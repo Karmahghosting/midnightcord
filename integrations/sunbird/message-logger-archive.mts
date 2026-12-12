@@ -21,6 +21,7 @@ export interface MessageLogSnapshot {
 }
 
 type EraseMessagesResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
+type EraseAccountResult = { status: "erased" | "partial"; count: number; } | { status: "changed"; };
 
 const hour = 60 * 60_000;
 export const messageLogArchiveLifetimeMs = 24 * hour;
@@ -184,6 +185,50 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return true;
     }
 
+    function accountCopies(accountId: string) {
+        const keys = [...new Set(storage.keys())].filter(key => scopeFromKey(key)?.accountId === accountId).sort();
+        if (keys.length > maxArchives) return;
+        const copies = new Map<string, string>();
+        for (const key of keys) {
+            const scope = scopeFromKey(key);
+            const raw = record(storage.get(key));
+            if (!scope || !raw || !header(raw, scope) || !Array.isArray(raw.entries) || raw.entries.length > maxEntries) continue;
+            const serialized = JSON.stringify(raw);
+            if (byteLength(serialized) > messageLogArchiveMaxBytes) return;
+            copies.set(key, serialized);
+        }
+        return copies;
+    }
+
+    function prepareEraseAccount(accountId: string) {
+        if (!isSnowflake(accountId)) return;
+        const copies = accountCopies(accountId);
+        if (!copies) return;
+        let attempted = false;
+        return {
+            count: copies.size,
+            erase(): EraseAccountResult {
+                if (attempted) return { status: "changed" };
+                attempted = true;
+                const current = accountCopies(accountId);
+                // Compare exact stored values before touching the first copy, including text
+                // that could produce the same redacted preview in the journal.
+                if (!current || current.size !== copies.size || [...copies].some(([key, value]) => current.get(key) !== value)) {
+                    return { status: "changed" };
+                }
+                let count = 0;
+                for (const key of copies.keys()) {
+                    try {
+                        storage.delete(key);
+                        if (storage.keys().includes(key)) return { status: "partial", count };
+                        count++;
+                    } catch { return { status: "partial", count }; }
+                }
+                return { status: "erased", count };
+            }
+        };
+    }
+
     function matchesStored(displayed: MessageLogSnapshot, now: number) {
         const { scope } = displayed;
         if (!logScopeArgs(scope) || !time(now) || now < displayed.savedAt || now >= displayed.expiresAt) return false;
@@ -226,5 +271,5 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return eraseMessages(displayed, [messageId], now);
     }
 
-    return { prepare, save, open, erase, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
+    return { prepare, save, open, erase, prepareEraseAccount, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
 }

@@ -16,7 +16,7 @@ async function startFixture(entry, {
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
-    supportsFileDownloads = true, profileSections = false, logEvents = false, initialSettings = {}
+    supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -45,6 +45,7 @@ async function startFixture(entry, {
     const menuActions = [];
     const shortcuts = [];
     const events = new Map();
+    const notifications = [];
     const profileTabs = [];
     const profileBlocks = [];
     const clipboard = [];
@@ -52,6 +53,10 @@ async function startFixture(entry, {
     const queryCalls = [];
     const sheets = [];
     const registered = { channelBadges: 0, serverTooltip: 0 };
+    function registerEvent(signal, listener) {
+        const previous = managedMessageAlerts ? events.get(signal) : undefined;
+        events.set(signal, previous ? (...args) => { previous(...args); listener(...args); } : listener);
+    }
     const phoenix = {
         platform: "windows",
         ...(fetch && { fetch }),
@@ -89,7 +94,7 @@ async function startFixture(entry, {
         onAccountSwitch() {},
         onUnload() {},
         gateway: {
-            messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
+            messageCreate: managedMessageAlerts ? "messageCreate" : {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
             ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
             ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
@@ -100,9 +105,11 @@ async function startFixture(entry, {
             })
         },
         on(signal, listener) {
-            if (signal === "voiceStateUpdate") events.set(signal, listener);
+            if (signal === "voiceStateUpdate" || (managedMessageAlerts && signal === "messageCreate")) registerEvent(signal, listener);
         },
-        ...((guildUpdates || relationshipUpdates || logEvents) && { hook(signal, handlers) { events.set(signal, handlers.after); } }),
+        ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts) && {
+            hook(signal, handlers) { registerEvent(signal, handlers.after); }
+        }),
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
@@ -166,7 +173,12 @@ async function startFixture(entry, {
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             ...(supportsFileDownloads && { offerFileDownload: saveLocalFile ?? (() => assert.fail("Unexpected file export")) }),
             openUrl() { assert.fail("The fixture must not open a URL"); },
-            notify() { assert.fail("The fixture has no gateway messages"); },
+            notify(options) {
+                if (!managedMessageAlerts) assert.fail("The fixture has no gateway messages");
+                const notification = { options, dismissed: false };
+                notifications.push(notification);
+                return () => { notification.dismissed = true; };
+            },
             toast() {},
             choose() { assert.fail("This fixture must not open a file choice"); },
             copy(value) { clipboard.push(value); if (value.startsWith("{")) copies.push(JSON.parse(value)); },
@@ -175,8 +187,43 @@ async function startFixture(entry, {
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
     return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
-        menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events };
+        menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications };
 }
+
+test("the built desktop bundle suppresses only managed message banners when the foreground account is sharing", async () => {
+    const recipient = "423456789012345678";
+    const message = {
+        type: 0, channel_id: "523456789012345678", author: { id: recipient, username: "Ami" }
+    };
+    const ownVoice = { user_id: account, channel_id: "623456789012345678", session_id: "fixture-voice" };
+    const settings = { messageNotifierEnabled: true, messageNotifierUsers: recipient, privacyShieldEnabled: true };
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        voiceUpdates: true, managedMessageAlerts: true, initialSettings: settings,
+        readStore() { return [{ channelName: "Privé" }]; }
+    });
+    const run = async id => {
+        f.events.get("messageCreate")({ ...message, id });
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.ok(f.descriptor.privacyShieldEnabled);
+    await run("723456789012345678");
+    assert.equal(f.notifications.length, 1);
+    f.events.get("voiceStateUpdate")({ ...ownVoice, self_stream: true }, true);
+    assert.equal(f.notifications[0].dismissed, true);
+    await run("823456789012345678");
+    assert.equal(f.notifications.length, 1);
+    f.events.get("voiceStateUpdate")({ ...ownVoice, self_stream: false }, true);
+    await run("923456789012345678");
+    assert.equal(f.notifications.length, 2);
+
+    const older = await startFixture("desktop-suite-entry.mjs", {
+        managedMessageAlerts: true, initialSettings: settings, readStore() { return [{ channelName: "Privé" }]; }
+    });
+    assert.equal(older.descriptor.privacyShieldEnabled, undefined);
+    older.events.get("messageCreate")({ ...message, id: "723456789012345678" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(older.notifications.length, 1);
+});
 
 test("the built desktop bundle exposes the native event journals and restores LastSeen without collecting anything", async () => {
     const stock = await startFixture("desktop-suite-entry.mjs");

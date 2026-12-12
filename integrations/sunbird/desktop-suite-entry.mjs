@@ -55,6 +55,7 @@ import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPinDms } from "./pin-dms.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
+import { registerPrivacyShield } from "./privacy-shield.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerOpenInApp } from "./open-in-app.mts";
 import { registerQuickReply } from "./quick-reply.mts";
@@ -97,7 +98,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
-    const pingNotifications = registerPingNotifications(host, preferences.PingNotifications, preferences.ReplyPingControl);
+    const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield);
+    const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
+    const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
@@ -133,7 +136,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
-        [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
+        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
@@ -145,7 +148,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
-        [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
@@ -155,6 +158,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [pingNotifications?.reply, "replyPingControlEnabled"],
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
+        [privacyShield?.module, "privacyShieldEnabled"],
         [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],
         [registerNoReplyMention(host, preferences.NoReplyMention), "noReplyMentionEnabled"],
         [registerOpenInApp(host, preferences.OpenInApp), "openInAppEnabled"],

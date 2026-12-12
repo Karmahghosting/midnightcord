@@ -33,7 +33,7 @@ const liveEraseDisplayed = page => page.sections.flatMap(section => section.butt
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile) {
     const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
     const pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [];
+    const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
@@ -61,9 +61,13 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
         stores: { async sql(
-            _query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
+            query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
         ) {
             if (messageId === undefined) {
+                if (cacheChannel === undefined) {
+                    assert.match(query, /FROM meta WHERE k = 'me'/u);
+                    accountChecks.push(user);
+                }
                 if (scopeReadBarrier) await scopeReadBarrier;
                 return cacheAvailable ? [{ result: cacheMessage && categoryExcluded ? "excluded" : "verified" }] : [];
             }
@@ -118,7 +122,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, menuActions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates,
+        module, actions, menuActions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates, accountChecks,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -141,6 +145,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         importInSettings() { schema.messageLoggerImportHistory?.onPress(); return !!schema.messageLoggerImportHistory; },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
+        clearAccountInSettings() { schema.messageLoggerClearAccountHistory?.onPress(); return !!schema.messageLoggerClearAccountHistory; },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
         editInclusionsInSettings() { schema.messageLoggerEditInclusions?.onPress(); return !!schema.messageLoggerEditInclusions; },
         archiveInSettings(action) {
@@ -851,6 +856,85 @@ function prefillArchive(entries) {
     };
     return { disk: new Map([[key, snapshot]]), key, snapshot };
 }
+
+test("clears only the confirmed account's local archives from native settings outside the source channel", async t => {
+    const { disk, snapshot } = prefillArchive([{ kind: "delete", messageId: id, before: "Archive locale" }]);
+    const foreignUser = "923456789012345678", otherChannel = "823456789012345678";
+    const ownOther = `midnightcord.message-journal.v1:${account}:${guild}:${otherChannel}`;
+    const foreign = `midnightcord.message-journal.v1:${foreignUser}:${guild}:${channel}`;
+    const foreignValue = { ...snapshot, scope: { ...snapshot.scope, accountId: foreignUser } };
+    disk.set(ownOther, { ...snapshot, scope: { ...snapshot.scope, channelId: otherChannel } });
+    disk.set(foreign, foreignValue);
+    disk.set(inclusionKey(), author);
+    const f = fixture({}, disk);
+    t.after(f.unload);
+    const absent = fixture();
+    t.after(absent.unload);
+    assert.equal(absent.clearAccountInSettings(), false);
+    f.navigate(otherChannel, null);
+    assert.ok(f.module.buttons.some(button => button.label === "Effacer tous mes journaux locaux"));
+    assert.equal(f.clearAccountInSettings(), true);
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /les 2 copies enregistrées du compte Discord actif/u);
+    assert.equal(disk.size, 4);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(f.accountChecks, [account, account]);
+    assert.deepEqual([...disk], [[foreign, foreignValue], [inclusionKey(), author]]);
+    assert.equal(f.notices.at(-1), "Journaux locaux effacés pour ce compte.");
+});
+
+test("the archive clear-all button closes the verified journal and stops the active capture after approval", async t => {
+    const { disk } = prefillArchive([{ kind: "delete", messageId: id, before: "Archive locale" }]);
+    const f = fixture({}, disk);
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant approbation");
+    f.emit("create");
+    await f.tick();
+    const page = f.pages.at(-1);
+    f.archiveInSettings("Open");
+    await f.tick();
+    const saved = f.pages.at(-1);
+    assert.equal(saved.title, "Historique enregistré de ce salon");
+    const clear = saved.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Effacer tous mes journaux locaux");
+    clear.onPress();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /capture en cours s’arrêtera/u);
+    assert.equal(disk.size, 1);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(disk.size, 0);
+    assert.equal(saved.revoked, true);
+    assert.equal(page.revoked, true);
+    f.makeRecord("Après destruction du journal");
+    const reads = f.reads.length;
+    f.emit("create");
+    await f.tick();
+    assert.equal(f.reads.length, reads);
+    const previous = f.prompt;
+    clear.onPress();
+    await f.tick();
+    assert.equal(f.prompt, previous);
+});
+
+test("will not clear snapshots after cancelling, changing accounts, losing cache proof or seeing a changed copy", async t => {
+    for (const mode of ["cancel", "account", "cache", "revision"]) {
+        const { disk, key, snapshot } = prefillArchive([{ kind: "delete", messageId: id, before: "Texte enregistré" }]);
+        const f = fixture({}, disk);
+        t.after(f.unload);
+        assert.equal(f.clearAccountInSettings(), true);
+        await f.tick();
+        if (mode === "account") f.switchTo(author);
+        if (mode === "cache") f.setCacheAvailable(false);
+        if (mode === "revision") disk.set(key, { ...snapshot, entries: [{ ...snapshot.entries[0], before: "Texte ultérieur" }] });
+        f.prompt.decide(mode === "cancel" ? 1 : 0);
+        await f.tick();
+        assert.equal(disk.size, 1, mode);
+        assert.equal(disk.get(key).entries[0].before, mode === "revision" ? "Texte ultérieur" : "Texte enregistré", mode);
+        if (mode === "revision") assert.match(f.notices.at(-1), /ont changé/u);
+    }
+});
 
 test("removes only the unique messages represented on the current filtered saved page", async t => {
     const second = "623456789012345678", nextPage = "723456789012345678", filteredOut = "823456789012345678";
