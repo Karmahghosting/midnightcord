@@ -272,6 +272,68 @@ test("the built desktop bundle suppresses only managed message banners when the 
     assert.equal(older.notifications.length, 1);
 });
 
+test("QuietHours filters native Midnightcord alerts after the user enables it in settings", async () => {
+    const recipient = "423456789012345678";
+    const other = "923456789012345678";
+    const message = { type: 0, channel_id: "523456789012345678" };
+    const now = new Date();
+    const minute = now.getHours() * 60 + now.getMinutes();
+    function clock(offset) {
+        const time = (minute + offset + 1440) % 1440;
+        return [Math.floor(time / 60), time % 60].map(value => String(value).padStart(2, "0")).join(":");
+    }
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        managedMessageAlerts: true,
+        initialSettings: {
+            messageNotifierEnabled: true, messageNotifierUsers: recipient + ", " + other,
+            quietHoursAlertsStart: clock(-60), quietHoursAlertsEnd: clock(60), quietHoursAlertsVipUsers: recipient
+        },
+        readStore() { return [{ channelName: "Privé" }]; }
+    });
+    const emit = async (id, author) => {
+        f.events.get("messageCreate")({ ...message, id, author: { id: author } });
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.equal(f.descriptor.quietHoursAlertsEnabled.type, "switch");
+    assert.equal(f.descriptor.quietHoursAlertsEnabled.default, false);
+    await emit("723456789012345678", other);
+    assert.equal(f.notifications.length, 1);
+    f.values.quietHoursAlertsEnabled = true;
+    f.descriptor.quietHoursAlertsEnabled.onChange();
+    await emit("823456789012345678", other);
+    assert.equal(f.notifications.length, 1);
+    await emit("623456789012345678", recipient);
+    assert.equal(f.notifications.length, 2);
+});
+
+test("the desktop bundle registers the imported Classic role tint in the native message body", async () => {
+    const messageId = "623456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        initialPreferences: { RoleColorEverywhere: { enabled: true, colorChatMessages: true, messageSaturation: 40 } },
+        readStore(query, ...args) {
+            assert.match(query, /assigned_ids/);
+            assert.ok(args.includes(account));
+            assert.ok(args.includes(messageId));
+            return [{ color: 0x123456 }];
+        }
+    });
+    assert.equal(f.descriptor.roleColorEverywhereEnabled.default, true);
+    assert.equal(f.values.roleColorEverywhereIntensity, "40");
+    const active = f.messageAccessories.slice();
+    f.values.roleColorEverywhereEnabled = false;
+    f.descriptor.roleColorEverywhereEnabled.onChange();
+    const removed = active.filter(item => !f.messageAccessories.includes(item));
+    assert.equal(removed.length, 1);
+    const disabled = new Set(f.messageAccessories);
+    f.values.roleColorEverywhereEnabled = true;
+    f.descriptor.roleColorEverywhereEnabled.onChange();
+    const accessory = f.messageAccessories.find(item => !disabled.has(item));
+    assert.equal(accessory.placement, "content");
+    const result = await accessory.render({ messageId, currentUserId: null, channelId: null });
+    assert.equal(result?.textColor, 0x66123456);
+});
+
 test("the built desktop bundle exposes the native event journals and restores LastSeen without collecting anything", async () => {
     const stock = await startFixture("desktop-suite-entry.mjs");
     assert.equal(stock.descriptor.eventLogsMembersEnabled, undefined);

@@ -45,6 +45,22 @@ test("the importer carries only supported non-secret preferences from an exporte
     assert.throws(() => readSunbirdPreferences('{"plugins":{"__proto__":{}}}'), /clé interdite/);
 });
 
+test("the local build imports only the supported Classic role tint settings", () => {
+    const source = JSON.stringify({ plugins: {
+        RoleColorEverywhere: { enabled: true, colorChatMessages: true, messageSaturation: 40, colorPollResults: true }
+    } });
+    assert.deepEqual(readSunbirdPreferences(source), {});
+    assert.deepEqual(readSunbirdPreferences(source, { includeLocalRoleColor: true }), {
+        RoleColorEverywhere: { enabled: true, colorChatMessages: true, messageSaturation: 40 }
+    });
+    const disabled = JSON.stringify({ plugins: {
+        RoleColorEverywhere: { enabled: false, colorChatMessages: true, messageSaturation: 101 }
+    } });
+    assert.deepEqual(readSunbirdPreferences(disabled, { includeLocalRoleColor: true }), {
+        RoleColorEverywhere: { enabled: false, colorChatMessages: true }
+    });
+});
+
 test("Sunbird receives one live settings page for the native Backpack and its tools", async () => {
     let calls = 0;
     let schema;

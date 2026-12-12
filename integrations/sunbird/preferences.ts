@@ -13,7 +13,7 @@ import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields
 export type SunbirdPreferenceValue = boolean | number | string;
 export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
 export interface SunbirdPreferenceOptions {
-    preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; includeLocalLanguage?: boolean;
+    preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; includeLocalLanguage?: boolean; includeLocalRoleColor?: boolean;
 }
 
 export function includesSunbirdPreferences(preferences: SunbirdPreferences, patch: SunbirdPreferences) {
@@ -39,7 +39,7 @@ export function readSunbirdPreferencesFromObject(data: unknown, options?: Sunbir
 }
 
 function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["settings"], {
-    preserveMissing = false, includeLocalLoggerExclusions = false, includeLocalLanguage = false
+    preserveMissing = false, includeLocalLoggerExclusions = false, includeLocalLanguage = false, includeLocalRoleColor = false
 }: SunbirdPreferenceOptions = {}) {
     const preferences: SunbirdPreferences = {};
 
@@ -63,6 +63,17 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
     if (includeLocalLanguage) {
         const language = readMidnightcordLanguage(settings.language);
         if (language) preferences.AutoTranslateMidnightcord = { language };
+    }
+
+    const roleColor = settings.plugins.RoleColorEverywhere;
+    if (includeLocalRoleColor && isObject(roleColor)) {
+        const { enabled, colorChatMessages, messageSaturation } = roleColor;
+        const validIntensity = typeof messageSaturation === "number" && messageSaturation >= 0
+            && messageSaturation <= 100 && messageSaturation % 10 === 0;
+        preferences.RoleColorEverywhere = {
+            enabled: enabled === true, colorChatMessages: colorChatMessages === true,
+            ...(validIntensity && { messageSaturation })
+        };
     }
 
     if (!preserveMissing && preferences.UnitConverter) {

@@ -5,6 +5,7 @@
  */
 
 import { isPortableMessageNotifierUsers, isSnowflake } from "./portable-settings.mjs";
+import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
 
 type Settings = { readonly messageNotifierEnabled: boolean; readonly messageNotifierUsers: string; };
 type Incoming = {
@@ -53,7 +54,7 @@ function label(value: unknown) {
     return typeof value === "string" ? value.slice(0, 100).replace(/[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF]/gu, " ").trim() : "";
 }
 
-export function registerMessageNotifier(host: Host, defaults: { enabled?: boolean; users?: string; } = {}) {
+export function registerMessageNotifier(host: Host, defaults: { enabled?: boolean; users?: string; } = {}, allowAlert?: AllowMessageAlert) {
     const { messageCreate } = host.gateway ?? {};
     const { ui } = host;
     if (!messageCreate || typeof host.on !== "function" || typeof ui.currentPlace !== "function"
@@ -137,6 +138,7 @@ export function registerMessageNotifier(host: Host, defaults: { enabled?: boolea
         pending.delete(id);
         const latest = getPlace();
         if (!location || !canNotify(authorId) || token !== generation || !latest || latest.channelId === channel || latest.account !== start.account) return;
+        if (allowAlert?.(start.account, authorId, id) === false) return;
         const channelName = label(location.channelName);
         const guildName = label(location.guildName);
         const destination = guildName && channelName ? `${guildName} #${channelName}` : channelName;

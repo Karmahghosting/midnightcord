@@ -5,6 +5,7 @@
 
 import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
+import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
 
 type Incoming = {
     id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; };
@@ -120,7 +121,7 @@ const sources = {
 
 export function registerPingNotifications(host: Host, defaults: {
     enabled?: boolean; mentions?: boolean; dms?: boolean; showInActive?: boolean; ignoreMuted?: boolean;
-} = {}, replyDefaults: ReplyPreferences = {}) {
+} = {}, replyDefaults: ReplyPreferences = {}, allowAlert?: AllowMessageAlert) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
     if (!messageCreate || typeof host.on !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
@@ -220,6 +221,7 @@ export function registerPingNotifications(host: Host, defaults: {
             const direct = !reply && ordinary && mentioned === 1 && settings.pingNotificationsMentions === true;
             const dm = ordinary && (type === 1 || type === 3) && settings.pingNotificationsDms === true;
             if (!forced && !direct && !dm) return;
+            if (allowAlert?.(owner, authorId, id) === false) return;
             const close = notify({
                 title: forced ? "Nouvelle réponse Discord" : direct ? "Nouvelle mention Discord" : "Nouveau message privé Discord",
                 body: type === 1 ? sources.dm : type === 3 ? sources.group : sources.guild,

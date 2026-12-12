@@ -59,10 +59,12 @@ import { registerPrivacyShield } from "./privacy-shield.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerOpenInApp } from "./open-in-app.mts";
 import { registerQuickReply } from "./quick-reply.mts";
+import { registerQuietHoursAlerts } from "./quiet-hours-alerts.mts";
 import { registerQuoter } from "./quoter.mts";
 import { registerRecentDmSwitcher } from "./recent-dm-switcher.mts";
 import { registerRelationshipNotifier } from "./relationship-notifier.mts";
 import { registerReviewDb } from "./review-db.mts";
+import { registerRoleColorEverywhere } from "./role-color-everywhere.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
@@ -99,8 +101,9 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield);
+    const quietHours = registerQuietHoursAlerts(host);
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
-    const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl);
+    const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl, quietHours?.allowAlert);
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
@@ -137,7 +140,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
-        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify), "keywordNotifyEnabled"],
+        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert), "keywordNotifyEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
@@ -149,7 +152,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
-        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier), "messageNotifierEnabled"],
+        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
@@ -161,12 +164,14 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [privacyShield?.module, "privacyShieldEnabled"],
         [registerQuickReply(host, preferences.QuickReply, noReplyMention?.defaultMention), "quickReplyEnabled"],
+        [quietHours?.module, "quietHoursAlertsEnabled"],
         [noReplyMention, "noReplyMentionEnabled"],
         [registerOpenInApp(host, preferences.OpenInApp), "openInAppEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],
         [registerRelationshipNotifier(host, preferences.RelationshipNotifier), "relationshipNotifierEnabled"],
         [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
+        [registerRoleColorEverywhere(host, preferences.RoleColorEverywhere), "roleColorEverywhereEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
