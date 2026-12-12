@@ -33,7 +33,7 @@ const title = "Teams GIF";
 const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session";
 const pageSize = 12;
 const maxSessionMs = 20 * 60_000;
-const restoreImportDelays = [0, 30_000, 60_000, 120_000] as const;
+const restoreMembershipDelays = [0, 30_000, 60_000, 120_000] as const;
 const resumeAssociationDelays = [30_000, 90_000] as const;
 const maxGifSearchLength = 128;
 const unsafeGifSearch = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
@@ -211,6 +211,12 @@ class GifTeamsIssueUnavailable extends GifTeamsPairError {
     constructor(message: string, readonly minimumDelay = 0) { super(message); }
 }
 
+function retryMembershipAfter(error: unknown) {
+    if (!(error instanceof SunbirdGifTeamsError)) return;
+    if (error.code === "unavailable") return 0;
+    if (error.code === "rate_limited") return 60_000;
+}
+
 async function requestCloudSession(host: Host, cloud: SunbirdGifTeamsCloudSession, scope: SunbirdGifTeamsScope, current: () => boolean) {
     const authorization = cloud.authorization();
     if (!authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
@@ -256,7 +262,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const consent = cloudAccess && createSunbirdGifTeamsConsent(host.storage);
     const publicationConsent = cloudAccess && createSunbirdGifPublicationConsent(host.storage);
     const importConsent = cloudAccess && createSunbirdGifImportConsent(host.storage);
-    let restoringPublications: SessionLink | undefined;
+    let restoringPublications: BoundSession | undefined;
     let restoringImports: BoundSession | undefined;
     let restoredImports: BoundSession | undefined;
     let retryAfter = 0;
@@ -454,7 +460,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (!nativeImport || nativeImportAccount(linked) !== accountId || restoringImports === linked || restoredImports === linked) return;
         restoringImports = linked;
         try {
-            for (const delay of restoreImportDelays) {
+            let minimumDelay = 0;
+            for (const scheduled of restoreMembershipDelays) {
+                const delay = Math.max(scheduled, minimumDelay);
+                minimumDelay = 0;
                 if (delay) {
                     if (!host.sleep || Date.now() + delay >= linked.expiresAt) return;
                     await host.sleep(delay);
@@ -465,8 +474,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 let listing: Awaited<ReturnType<typeof client.listTeams>>;
                 try { listing = await client.listTeams(); }
                 catch (error) {
-                    if (nativeImportAccount(linked) !== accountId || !(error instanceof SunbirdGifTeamsError)
-                        || (error.code !== "unavailable" && error.code !== "rate_limited")) return;
+                    const retry = retryMembershipAfter(error);
+                    if (nativeImportAccount(linked) !== accountId || retry === undefined) return;
+                    minimumDelay = retry;
                     continue;
                 }
                 if (nativeImportAccount(linked) !== accountId) return;
@@ -562,57 +572,88 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         };
     }
 
-    async function restorePublications(accountId: string, link: SessionLink) {
+    async function restorePublications(accountId: string, bound: BoundSession) {
+        const { link } = bound;
         const authority = publicationAuthority(link, accountId);
-        if (!authority || !reader || !autoShare || restoringPublications === link) return;
-        const valid = () => session?.link === link && activeLink(link, accountId);
-        const saved = savedPublications(authority).filter(receipt => !autoShare.has(receipt.teamId));
-        if (!saved.length || !valid()) return;
-        restoringPublications = link;
+        if (!authority || !reader || !autoShare || restoringPublications === bound) return;
+        const linkIsCurrent = () => activeLink(link, accountId)
+            && (typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+        const valid = () => session === bound && linkIsCurrent();
+        if (!valid()) return;
+        restoringPublications = bound;
+        const deferred = new Set<string>();
+        const unchanged = (receipt: SunbirdGifPublicationReceipt) =>
+            savedPublications(authority).some(current => sameSunbirdGifPublication(current, receipt));
+        const matches = (entry: Pick<TeamDetail, "mode" | "sharingRevision">, receipt: SunbirdGifPublicationReceipt) =>
+            (entry.sharingRevision === receipt.revision || Boolean(receipt.pendingDigest && entry.sharingRevision === receipt.revision + 1))
+            && (receipt.folderId === null ? entry.mode === "auto" : entry.mode === "manual" || entry.mode === "off");
         try {
-            if ((await reader.me())?.id !== accountId || !valid()) return;
-            const { teams, viewerId } = await client.listTeams();
-            if (!valid()) return;
-            const unchanged = (receipt: SunbirdGifPublicationReceipt) =>
-                savedPublications(authority).some(current => sameSunbirdGifPublication(current, receipt));
-            const matches = (entry: Pick<TeamDetail, "mode" | "sharingRevision">, receipt: SunbirdGifPublicationReceipt) =>
-                (entry.sharingRevision === receipt.revision || Boolean(receipt.pendingDigest && entry.sharingRevision === receipt.revision + 1))
-                && (receipt.folderId === null ? entry.mode === "auto" : entry.mode === "manual" || entry.mode === "off");
-            for (const receipt of saved) {
+            let minimumDelay = 0;
+            for (const scheduled of restoreMembershipDelays) {
+                const delay = Math.max(scheduled, minimumDelay);
+                minimumDelay = 0;
+                if (delay) {
+                    if (!host.sleep || Date.now() + delay >= bound.expiresAt) return;
+                    await host.sleep(delay);
+                }
                 if (!valid()) return;
-                const { teamId, folderId, revision, digest, pendingDigest } = receipt;
-                if (!unchanged(receipt) || autoShare.has(teamId)) continue;
-                const summary = teams.find(team => team.id === teamId);
-                const source = folderId === null ? undefined : folderTools?.resumeAutomaticSharing(accountId, folderId);
-                if (!summary || !matches(summary, receipt) || (folderId !== null && !source)) {
-                    replacePublication(authority, receipt, null);
+                const saved = savedPublications(authority).filter(({ teamId }) => !deferred.has(teamId) && !autoShare.has(teamId));
+                if (!saved.length || (await reader.me())?.id !== accountId || !valid()) return;
+                let listing: Awaited<ReturnType<typeof client.listTeams>>;
+                try { listing = await client.listTeams(); }
+                catch (error) {
+                    const retry = retryMembershipAfter(error);
+                    if (retry === undefined || !valid()) return;
+                    minimumDelay = retry;
                     continue;
                 }
-                let team: TeamDetail;
-                try { team = await client.getTeam(teamId); }
-                catch (error) {
-                    if (error instanceof SunbirdGifTeamsError && error.code === "not_found") {
-                        if (valid()) replacePublication(authority, receipt, null);
+                const { teams, viewerId } = listing;
+                let retryNeeded = false;
+                for (const receipt of saved) {
+                    if (!valid()) return;
+                    const { teamId, folderId, revision, digest, pendingDigest } = receipt;
+                    if (!unchanged(receipt) || autoShare.has(teamId)) continue;
+                    const summary = teams.find(team => team.id === teamId);
+                    const source = folderId === null ? undefined : folderTools?.resumeAutomaticSharing(accountId, folderId);
+                    if (!summary || !matches(summary, receipt) || (folderId !== null && !source)) {
+                        replacePublication(authority, receipt, null);
                         continue;
                     }
-                    throw error;
+                    let team: TeamDetail;
+                    try { team = await client.getTeam(teamId); }
+                    catch (error) {
+                        if (!valid()) return;
+                        if (error instanceof SunbirdGifTeamsError && error.code === "not_found") {
+                            replacePublication(authority, receipt, null);
+                            continue;
+                        }
+                        const retry = retryMembershipAfter(error);
+                        if (retry === undefined) deferred.add(teamId);
+                        else {
+                            retryNeeded = true;
+                            minimumDelay = retry;
+                            if (minimumDelay > 0) break;
+                        }
+                        continue;
+                    }
+                    if (!valid()) return;
+                    if (!unchanged(receipt) || autoShare.has(teamId)) continue;
+                    const member = team.members.find(item => item.id === viewerId);
+                    if (!member || !matches(team, receipt)) {
+                        replacePublication(authority, receipt, null);
+                        continue;
+                    }
+                    autoShare.restore({
+                        accountId, teamId, revision, displayName: member.displayName, select: source?.select,
+                        valid: linkIsCurrent, ...publicationCallbacks(authority, teamId, folderId, receipt)
+                    }, digest, pendingDigest);
                 }
-                if (!valid()) return;
-                if (!unchanged(receipt)) continue;
-                const member = team.members.find(item => item.id === viewerId);
-                if (!member || !matches(team, receipt)) {
-                    replacePublication(authority, receipt, null);
-                    continue;
-                }
-                autoShare.restore({
-                    accountId, teamId, revision, displayName: member.displayName, select: source?.select,
-                    valid: () => activeLink(link, accountId), ...publicationCallbacks(authority, teamId, folderId, receipt)
-                }, digest, pendingDigest);
+                if (!retryNeeded) return;
             }
         } catch {
-            // A transient failure leaves the signed receipts available when Teams GIF is opened again.
+            // A host failure leaves the signed receipts for the next authorized session.
         } finally {
-            if (restoringPublications === link) restoringPublications = undefined;
+            if (restoringPublications === bound) restoringPublications = undefined;
         }
     }
 
@@ -637,6 +678,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 renewing = undefined;
                 if (session?.link !== link) autoShare?.clear();
                 else {
+                    void restorePublications(accountId, session);
                     if (nativeImportAccount(session) === accountId) {
                         const renewed = session;
                         for (const selected of pausedImports) {
@@ -692,9 +734,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const reopen = stillViewing(attempt.reopenView);
             const link = previous ?? { cloud, resumeScope: scope };
             bindSession(next, accountId, link);
-            if (!previous) {
-                void restorePublications(accountId, link);
-                if (session?.link === link) void restoreNativeImports(session, accountId);
+            if (!previous && session?.link === link) {
+                void restorePublications(accountId, session);
+                void restoreNativeImports(session, accountId);
             }
             if (reopen) showTeamList();
         } catch {
@@ -1407,7 +1449,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     function showTeams() {
         const credential = getCredential();
         if (credential && session?.accountId) {
-            void restorePublications(session.accountId, session.link);
+            void restorePublications(session.accountId, session);
             void restoreNativeImports(session, session.accountId);
         }
         showTeamList();

@@ -1481,6 +1481,109 @@ test("the selected live folder updates only its team and stops when the folder i
     f.unload();
 });
 
+test("saved publications retry membership reads without overwriting a changed or unconfirmed team", async t => {
+    for (const outcome of ["list unavailable", "one team unavailable", "rate limited", "account moved", "Cloud ended", "stop choice", "team changed"]) {
+        await t.test(outcome, async t => {
+            const anotherTeamId = "Q".repeat(22);
+            const teamIds = outcome === "one team unavailable" || outcome === "rate limited" ? [teamId, anotherTeamId] : [teamId];
+            const publicationKey = "gifTeamsPublicationConsent.v1." + account;
+            const records = teamIds.map(id => ({ teamId: id, folderId: null, scope: "sharing", revision: 1, digest: "A".repeat(43) }));
+            const sign = record => createHash("sha256").update(JSON.stringify([account, record])).digest("base64url");
+            const values = new Map([
+                ["gifTeamsCloudConsent.v1." + account, { scope: "sharing", proof: "A".repeat(43) }],
+                [publicationKey, records.map(record => ({ record, proof: sign(record) }))]
+            ]);
+            let sessionStarted;
+            let sessionEnded;
+            const cloud = {
+                get: id => id === account ? {
+                    accountId: id, persistent: true,
+                    authorization: () => "mc1." + "A".repeat(43),
+                    signConsent: scope => scope === "sharing" ? "A".repeat(43) : null,
+                    signPublication: sign
+                } : undefined,
+                onSession(listener) { sessionStarted = listener; return () => {}; },
+                onSessionEnd(listener) { sessionEnded = listener; return () => {}; }
+            };
+            const waits = [];
+            const detailReads = [];
+            const writes = [];
+            let lists = 0;
+            let revision = 1;
+            const summarize = id => ({ ...summary, id, mode: "auto", sharingRevision: id === teamId ? revision : 1 });
+            const f = fixture((url, init) => {
+                if (url.endsWith("/native-session?scope=sharing")) {
+                    return response({ code: sharingCode, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+                }
+                if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 300_000).toISOString() });
+                if (url === base) {
+                    lists++;
+                    if (lists === 1 && outcome === "list unavailable") return response({}, 503);
+                    return response({ ...list, teams: teamIds.map(summarize) });
+                }
+                if (url.endsWith("/sharing")) {
+                    assert.equal(init.method, "PUT");
+                    const id = url.split("/").at(-2);
+                    const body = JSON.parse(init.body);
+                    assert.equal(body.mode, "auto");
+                    assert.equal(body.revision, 1);
+                    assert.ok(values.get(publicationKey).some(({ record }) => record.teamId === id && record.pendingDigest));
+                    writes.push(id);
+                    return response({ mode: "auto", revision: 2, gifs: body.gifs });
+                }
+                const id = url.split("/").at(-1);
+                assert.ok(teamIds.includes(id));
+                detailReads.push(id);
+                if (lists === 1 && id === teamId) return response({}, outcome === "rate limited" ? 429 : 503);
+                return response({ ...summarize(id), ownerId: memberId, members: [{ ...member, mode: "auto" }] });
+            }, async () => assert.fail("saved choices must never open a sheet"), delay => {
+                const timer = Promise.withResolvers();
+                waits.push({ delay, ...timer });
+                return timer.promise;
+            }, undefined, cloud, {
+                get: key => values.get(key),
+                set: (key, value) => values.set(key, value),
+                delete: key => values.delete(key)
+            }, {
+                nativeCommands: true, enableNativeGifSharing: true, discord: {
+                    async me() { return { id: account }; },
+                    async favoriteGifs() { return [gif]; }
+                }
+            });
+            t.after(f.unload);
+            const wake = async delay => {
+                const index = waits.findIndex(timer => timer.delay === delay);
+                assert.notEqual(index, -1, "expected timer at " + delay);
+                waits.splice(index, 1)[0].resolve();
+                await f.flush();
+            };
+            sessionStarted(account);
+            await f.flush();
+            assert.deepEqual(writes, []);
+            if (outcome === "one team unavailable") assert.deepEqual(detailReads, [teamId, anotherTeamId]);
+            if (outcome === "rate limited") assert.deepEqual(detailReads, [teamId]);
+            if (outcome === "account moved") f.place.currentUserId = "223456789012345678";
+            if (outcome === "Cloud ended") sessionEnded(account);
+            if (outcome === "stop choice") values.delete(publicationKey);
+            if (outcome === "team changed") revision++;
+            await wake(outcome === "rate limited" ? 60_000 : 30_000);
+            assert.deepEqual(f.pages, []);
+            assert.deepEqual(writes, []);
+            if (["account moved", "Cloud ended", "stop choice", "team changed"].includes(outcome)) {
+                assert.equal(lists, outcome === "team changed" ? 2 : 1);
+                assert.deepEqual(detailReads, [teamId]);
+                assert.equal(values.has(publicationKey), outcome === "account moved" || outcome === "Cloud ended");
+                assert.equal(waits.some(timer => timer.delay === 60_000), false);
+            } else {
+                assert.equal(lists, 2);
+                assert.equal(detailReads.filter(id => id === anotherTeamId).length, teamIds.length - 1);
+                await wake(60_000);
+                assert.deepEqual(writes.sort(), [...teamIds].sort());
+            }
+        });
+    }
+});
+
 test("saved publication resumes silently and respects a later edit or Cloud revocation", async t => {
     for (const outcome of ["revoke", "stop button", "remote change", "renamed folder", "lost ack across restart", "uncommitted across restart", "competing write across restart", "journal not saved"]) {
         await t.test(outcome, async () => {
