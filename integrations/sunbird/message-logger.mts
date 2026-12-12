@@ -175,18 +175,22 @@ export function registerMessageLogger(host: Host) {
 
     async function consume(expected: Journal, event: JournalEvent) {
         const previous = expected.tracked.get(event.id);
-        if (event.kind === "delete" ? !previous : event.kind === "edit" && previous?.author !== event.author) return;
+        if (event.kind === "delete" && !previous) return;
+        if (event.kind === "edit" && (previous?.author !== event.author
+            || previous.edited === event.edited || (previous.edited && Date.parse(previous.edited) > Date.parse(event.edited ?? "")))) return;
         const witness = await read(expected.scope, event.id);
-        if (!current(expected) || !witness) return;
+        if (!current(expected)) return;
         if (event.kind === "delete") {
-            if (witness.state !== "absent" || !previous) return;
+            if (witness?.state !== "absent" || !previous) return;
             expected.tracked.delete(event.id);
             append(expected, { kind: "delete", messageId: event.id, timestamp: Date.now(), before: previous.text });
             return;
         }
-        if (witness.state !== "present" || witness.authorId !== event.author || witness.editedTimestamp !== event.edited) return;
+        if (witness?.state !== "present" || witness.authorId !== event.author || witness.editedTimestamp !== event.edited) {
+            if (event.kind === "edit") expected.tracked.delete(event.id);
+            return;
+        }
         const text = safeText(witness.content);
-        if (event.kind === "edit" && previous && previous.edited === event.edited) return;
         if (event.kind === "create" && previous) return;
         expected.tracked.delete(event.id);
         expected.tracked.set(event.id, { author: event.author, text, edited: event.edited });

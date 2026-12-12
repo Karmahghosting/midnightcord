@@ -131,6 +131,26 @@ test("shows witnessed edits and bulk deletes and masks recognized secret text", 
     assert.equal(f.pages[0].revoked, true);
 });
 
+test("drops an outdated baseline when an intervening edit cannot be verified in the cache", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Texte avant la modification");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord("Nouvelle version", later);
+    f.emit("edit", { edited_timestamp: later });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.match(f.pages.at(-1).sections[0].text, /Aucune modification/);
+});
+
 test("rejects unwitnessed edits and revokes existing history on navigation or account changes during a read", async t => {
     const f = fixture();
     t.after(f.unload);
