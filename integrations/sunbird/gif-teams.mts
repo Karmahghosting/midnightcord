@@ -6,7 +6,7 @@
 import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
-import { readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
+import { maxSunbirdGifFolderExportBytes, readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection, readSunbirdGifTeamInvitation, readSunbirdGifTeamsText, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import {
     createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sameSunbirdGifPublication, sunbirdGifTeamsScopes,
@@ -122,6 +122,30 @@ function isFolderExport(file: unknown) {
     if (!file || typeof file !== "object") return false;
     return ("filename" in file && typeof file.filename === "string" && /\.json$/i.test(file.filename))
         || ("contentType" in file && file.contentType === "application/json");
+}
+
+function isJsonExport(bytes: Uint8Array) {
+    const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+    for (let index = start; index < bytes.length; index++) {
+        const byte = bytes[index];
+        if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0d && byte !== 0x0a) return byte === 0x7b;
+    }
+    return false;
+}
+
+function readFileSharingDraft(file: unknown, json: boolean, report: (message: string) => void) {
+    if (json) {
+        try {
+            const exported = readSunbirdGifFolderExport(file);
+            if (exported.folders.length) return { exported };
+            report("Cet export ne contient aucun dossier GIF.");
+        } catch (error) {
+            report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire cet export GifCollections.");
+        }
+    } else {
+        try { return { gifs: readSunbirdGifSelection(file) }; }
+        catch { report("Choisissez un fichier texte contenant de 1 à 1 000 liens HTTPS publics, un par ligne."); }
+    }
 }
 
 function buttonList(title: string, buttons: Button[]): Section[] {
@@ -754,7 +778,24 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         autoShare?.stop(teamId);
         forgetPublication(session?.accountId, teamId);
         const updated = await client.replaceSharing(teamId, selection?.gifs ?? null, team.sharingRevision, member.displayName);
-        if (valid()) report(selection ? `${updated.count} GIF publié(s) dans cette team.` : "Partage désactivé.");
+        if (!valid()) return;
+        report(selection ? `${updated.count} GIF publié(s) dans cette team.` : "Partage désactivé.");
+        return true;
+    }
+
+    async function chooseFileSharing(draft: ReturnType<typeof readFileSharingDraft>, valid: () => boolean, report: (message: string) => void): Promise<ShareSelection | undefined> {
+        if (!draft || !valid()) return;
+        if (!draft.exported) return { gifs: draft.gifs };
+        const { exported } = draft;
+        const folderIndex = await host.ui.choose?.({
+            title: "Dossier à partager",
+            options: exported.folders.map(({ name, count }, index) => `${index + 1}. ${name} · ${count} GIF`)
+        });
+        if (!valid() || folderIndex === undefined || !Number.isInteger(folderIndex) || !exported.folders[folderIndex]) return;
+        try { return exported.selectFolder(exported.folders[folderIndex].index); }
+        catch (error) {
+            report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire ce dossier GIF.");
+        }
     }
 
     function sharingError(error: unknown, report: (message: string) => void) {
@@ -782,27 +823,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 const report = (message: string) => reply(context, message);
                 try {
                     const file = context.options?.fichier;
-                    let selection: ShareSelection;
-                    if (isFolderExport(file)) {
-                        let exported: ReturnType<typeof readSunbirdGifFolderExport>;
-                        try { exported = readSunbirdGifFolderExport(file); }
-                        catch (error) {
-                            return report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire cet export GifCollections.");
-                        }
-                        if (!exported.folders.length) return report("Cet export ne contient aucun dossier GIF.");
-                        const folderIndex = await host.ui.choose?.({
-                            title: "Dossier à partager",
-                            options: exported.folders.map(({ name, count }, index) => `${index + 1}. ${name} · ${count} GIF`)
-                        });
-                        if (!valid() || folderIndex === undefined || !Number.isInteger(folderIndex) || !exported.folders[folderIndex]) return;
-                        try { selection = exported.selectFolder(exported.folders[folderIndex].index); }
-                        catch (error) {
-                            return report(error instanceof SunbirdGifFolderImportError ? error.message : "Impossible de lire ce dossier GIF.");
-                        }
-                    } else {
-                        try { selection = { gifs: readSunbirdGifSelection(file) }; }
-                        catch { return report("Choisissez un fichier texte contenant de 1 à 1 000 liens HTTPS, un par ligne."); }
-                    }
+                    const selection = await chooseFileSharing(readFileSharingDraft(file, isFolderExport(file), report), valid, report);
+                    if (!selection || !valid()) return;
                     const { viewerId, teams } = await client.listTeams();
                     if (!valid()) return;
                     if (!teams.length) return report("Créez ou rejoignez une team pour partager des GIF.");
@@ -819,6 +841,37 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 }
             }
         });
+    }
+
+    async function shareLocalFile(teamId: string, viewerId: string) {
+        const credential = getCredential();
+        const accountId = session?.accountId;
+        const selectedView = displayedView;
+        const choose = host.ui.chooseLocalFile?.bind(host.ui);
+        if (!active || !choose || !accountId || accountId !== currentAccount() || sunbirdGifTeamsAccess(credential) < 4
+            || !selectedView || selectedView !== view || teamAction) return;
+        const ticket = {};
+        teamAction = ticket;
+        const valid = () => active && getCredential() === credential && accountId === currentAccount()
+            && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        try {
+            let bytes: Uint8Array | null;
+            try { bytes = await choose({ maxBytes: maxSunbirdGifFolderExportBytes }); }
+            catch { if (valid()) toast("Impossible d’ouvrir ce fichier GIF."); return; }
+            if (!(bytes instanceof Uint8Array)) return;
+            let draft: ReturnType<typeof readFileSharingDraft>;
+            try {
+                if (!valid()) return;
+                if (!bytes.byteLength || bytes.byteLength > maxSunbirdGifFolderExportBytes) return toast("Choisissez un fichier GIF de 1 Mio au maximum.");
+                draft = readFileSharingDraft({ data: bytes }, isJsonExport(bytes), toast);
+            } finally { bytes.fill(0); }
+            const selection = await chooseFileSharing(draft, valid, toast);
+            if (selection && valid() && await applySharing(teamId, viewerId, selection, valid, toast) && valid()) showTeam(teamId, viewerId);
+        } catch (error) {
+            if (valid()) sharingError(error, toast);
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
     }
 
     async function stopSharing(teamId: string, viewerId: string) {
@@ -1296,6 +1349,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             }
             if (access >= 4 && typeof host.ui.showSheet === "function") {
                 const buttons: Button[] = [];
+                if (session?.accountId && session.accountId === currentAccount() && typeof host.ui.chooseLocalFile === "function"
+                    && typeof host.ui.choose === "function" && team.members.some(member => member.id === viewerId)) buttons.push({
+                    label: "Partager un fichier de GIF",
+                    onPress() { void shareLocalFile(teamId, viewerId); }
+                });
                 if (folderTools && session?.accountId) buttons.push({
                     label: "Partager un dossier GIF",
                     onPress() { void shareNativeFolder(teamId, viewerId); }

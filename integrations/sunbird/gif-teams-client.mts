@@ -186,8 +186,11 @@ export function readSunbirdGifSelection(file: unknown) {
         throw new SunbirdGifTeamsError("invalid_request");
     }
     try {
-        const lines = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "").split(/\r\n|\n|\r/);
-        return sharingGifs(lines.map(line => line.trim())).map(gif => gif.url);
+        const rows = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)
+            .map(line => line.trim()).filter(Boolean).map(url => ({ url }));
+        const { gifs, skipped } = normalizeSunbirdGifRows(rows);
+        if (!gifs.length || skipped || gifs.length > maxMemberGifs) throw new SunbirdGifTeamsError("invalid_request");
+        return gifs.map(gif => gif.url);
     } catch { throw new SunbirdGifTeamsError("invalid_request"); }
 }
 

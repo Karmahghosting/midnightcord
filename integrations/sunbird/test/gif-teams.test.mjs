@@ -1797,3 +1797,114 @@ test("a read-only Teams session has no create or join settings controls", async 
     const current = f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []);
     assert.deepEqual(current.map(button => button.label), [name, "Dissocier cette session"]);
 });
+
+function nativeShareFixture(chooseLocalFile, showSheet, choose = async () => assert.fail("unexpected folder chooser"), access = sharingToken) {
+    return fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: access, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base + "/" + teamId + "/sharing" && init.method === "PUT") {
+            return response({ mode: "manual", gifs: JSON.parse(init.body).gifs, revision: 1 });
+        }
+    }, showSheet, undefined, choose, undefined, undefined, { nativeCommands: true, revocablePages: true, chooseLocalFile });
+}
+
+test("shares a GIF export from the active team in settings, clearing the file before confirmation", async () => {
+    const hidden = "https://media.tenor.com/other.gif";
+    const chosen = { url: gifUrl, src: gif.src, width: gif.width, height: gif.height, format: 1 };
+    const exportText = "\uFEFF\n " + JSON.stringify({
+        collections: [
+            { type: "Category", name: "Personnel", gifs: [{ url: hidden, src: hidden, width: 40, height: 50 }] },
+            { type: "Category", name: "À partager", gifs: [chosen] }
+        ]
+    });
+    let bytes;
+    const confirmations = [];
+    const f = nativeShareFixture(async options => {
+        assert.deepEqual(options, { maxBytes: 1_048_576 });
+        return bytes = Buffer.from(exportText);
+    }, async sheet => {
+        confirmations.push(sheet);
+        return confirmations.length === 1 ? 1 : 0;
+    }, async sheet => {
+        assert.deepEqual(sheet.options, ["1. Personnel · 1 GIF", "2. À partager · 1 GIF"]);
+        assert.ok(bytes.every(byte => byte === 0));
+        return 1;
+    });
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Partager un fichier de GIF");
+    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 0);
+    await f.press("Partager un fichier de GIF");
+    assert.equal(confirmations.length, 2);
+    for (const sheet of confirmations) {
+        assert.equal(sheet.title, name);
+        assert.match(sheet.text, /À partager/);
+        assert.doesNotMatch(sheet.text, /Personnel|https:/);
+    }
+    const uploads = f.calls.filter(call => call.init.method === "PUT");
+    assert.equal(uploads.length, 1);
+    assert.deepEqual(JSON.parse(uploads[0].init.body), { mode: "manual", gifs: [chosen], revision: 0, displayName });
+    assert.ok(f.toasts.includes("1 GIF publié(s) dans cette team."));
+    assert.equal(f.calls.filter(call => call.url === base && call.init.method === "GET").length, 1);
+});
+
+test("validates plain text exports locally and never transmits signed attachment URLs", async () => {
+    const signed = "https://cdn.discordapp.com/attachments/123/456/a.gif?ex=123&hm=SYNTHETIC";
+    let next = gifUrl + "\n" + signed;
+    let bytes;
+    const confirmations = [];
+    const f = nativeShareFixture(async () => bytes = Buffer.from(next), async sheet => {
+        assert.ok(bytes.every(byte => byte === 0));
+        confirmations.push(sheet);
+        return 0;
+    });
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    const before = f.calls.length;
+    await f.press("Partager un fichier de GIF");
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.equal(f.calls.length, before);
+    assert.ok(f.toasts.at(-1).includes("liens HTTPS publics"));
+    next = "\uFEFF" + gifUrl + "\n" + gifUrl + "#duplicate\r\n";
+    await f.press("Partager un fichier de GIF");
+    assert.equal(confirmations.length, 1);
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.init.method === "PUT").init.body).gifs.map(row => row.url), [gifUrl]);
+    assert.ok(!JSON.stringify({ calls: f.calls, toasts: f.toasts }).includes(signed));
+});
+
+test("drops a local GIF file or a confirmed write if the native account or team view changes", async () => {
+    let pick;
+    let confirm;
+    const f = nativeShareFixture(() => new Promise(resolve => { pick = resolve; }), () => new Promise(resolve => { confirm = resolve; }));
+    await f.execute(sharingCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Partager un fichier de GIF");
+    const bytes = Buffer.from(gifUrl);
+    const previous = f.calls.length;
+    f.place.currentUserId = "223456789012345678";
+    pick(bytes);
+    await f.flush();
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.equal(f.calls.length, previous);
+    assert.equal(confirm, undefined);
+
+    f.place.currentUserId = account;
+    await f.press("Partager un fichier de GIF");
+    pick(Buffer.from(gifUrl));
+    await f.flush();
+    assert.equal(typeof confirm, "function");
+    await f.press("Mes teams");
+    confirm(0);
+    await f.flush();
+    assert.ok(f.calls.every(call => call.init.method !== "PUT"));
+});
+
+test("the native file picker is hidden for a read-only Teams session", async () => {
+    const f = nativeShareFixture(async () => assert.fail("unexpected picker"), async () => 0, undefined, token);
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    assert.ok(!f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Partager un fichier de GIF"));
+});
