@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 
 import gifenc from "gifenc";
 
@@ -30,7 +31,10 @@ async function setup(t, overrides = {}) {
     const renders = [];
     const saves = [];
     const replies = [];
-    let command, switchAccount, unload, setting;
+    const pages = [];
+    const notices = [];
+    const saveBuffers = [];
+    let command, switchAccount, unload, setting, launcher;
     const place = { currentUserId: owner, channelId: channel };
     const state = {};
     let beforeResponse, tamper;
@@ -53,9 +57,10 @@ async function setup(t, overrides = {}) {
         settings: { define(schema) {
             state.petPetEnabled = schema.petPetEnabled.default;
             setting = schema.petPetEnabled.onChange;
+            launcher = schema.petPetOpen;
             return state;
         } },
-        commands: { register(spec) { command = spec; } },
+        commands: overrides.commands === false ? undefined : { register(spec) { command = spec; } },
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; },
         async sleep() { },
@@ -71,7 +76,21 @@ async function setup(t, overrides = {}) {
         },
         ui: {
             currentPlace: () => ({ ...place }),
-            async offerFileDownload(file) { saves.push(file); return overrides.save ?? "saved"; }
+            ...(overrides.native && {
+                supportsRevocablePageInput: true,
+                chooseLocalFile: overrides.pick ?? (() => Uint8Array.from(source)),
+                toast(text) { notices.push(text); },
+                openRevocablePage(spec) {
+                    const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
+                    pages.push(page);
+                    return page;
+                }
+            }),
+            async offerFileDownload(file) {
+                saveBuffers.push(file.data);
+                saves.push({ ...file, data: file.data.slice() });
+                return overrides.save ?? "saved";
+            }
         }
     }, { enabled: overrides.enabled ?? true });
 
@@ -86,7 +105,21 @@ async function setup(t, overrides = {}) {
     }
 
     return {
-        module, command, run, renders, requests, saves, replies, companion, place,
+        module, command, run, renders, requests, saves, saveBuffers, replies, pages, notices, launcher, companion, place,
+        submit(label, value) {
+            const field = pages.at(-1).sections.find(section => section.type === "input" && section.label === label);
+            assert.ok(field, label);
+            field.onSubmit(value);
+        },
+        press(label) {
+            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+            assert.ok(button, label);
+            button.onPress();
+        },
+        async complete() {
+            for (let attempt = 0; attempt < 1_000 && !pages.at(-1)?.revoked; attempt++) await setTimeout(5);
+            assert.ok(pages.at(-1)?.revoked, "the native operation must finish and revoke its page");
+        },
         call(options = {}) {
             return fetch(url, {
                 method: "POST",
@@ -173,14 +206,91 @@ test("the companion accepts only local native requests with valid pairing and bo
     assert.deepEqual(f.renders, []);
 });
 
-test("offline Chromium renders the original PetPet hand frames and composition to a native downloadable GIF", {
+test("native PetPet opens from settings and Backpack with no command support", async t => {
+    const chosen = Uint8Array.from(source);
+    const picker = [];
+    const f = await setup(t, { native: true, commands: false, pick(options) { picker.push(options); return chosen; } });
+    f.place.channelId = null;
+    assert.equal(f.command, undefined);
+    assert.equal(f.launcher.type, "button");
+    assert.equal(f.launcher.onPress, f.module.buttons[0].onPress);
+    f.launcher.onPress();
+    const oldInput = f.pages[0].sections.find(section => section.label === "Code temporaire du compagnon");
+    f.press("Choisir l’image…");
+    assert.deepEqual(picker, []);
+    f.submit("Code temporaire du compagnon", "incorrect");
+    assert.match(f.notices.at(-1), /code temporaire/);
+
+    f.submit("Code temporaire du compagnon", f.companion.code);
+    assert.equal(f.pages[0].revoked, true);
+    oldInput.onSubmit("mcp1." + "A".repeat(43));
+    f.submit("Résolution du GIF (px)", "12");
+    assert.match(f.notices.at(-1), /32 et 256/);
+    f.submit("Résolution du GIF (px)", "96");
+    f.submit("Durée par image (ms)", "74");
+    assert.equal(f.pages.at(-1).sections.find(section => section.label === "Durée par image (ms)").initial, "70");
+    assert.deepEqual(f.requests, []);
+    f.press("Choisir l’image…");
+    await f.complete();
+    assert.deepEqual(picker, [{ maxBytes: petPetInputBytes }]);
+    assert.deepEqual(f.renders, [{ resolution: 96, delayMs: 70 }]);
+    assert.equal(f.saves[0].filename, "petpet.gif");
+    assert.deepEqual(inspectConvertedGif(f.saves[0].data), { width: 96, height: 96, frames: 10, durationMs: 700 });
+    assert.equal(f.notices.at(-1), "GIF PetPet enregistré.");
+    assert.ok(chosen.every(byte => byte === 0));
+    assert.ok(f.saveBuffers[0].every(byte => byte === 0));
+    assert.doesNotMatch(JSON.stringify(f.pages), /mcp1\./);
+    assert.deepEqual(f.replies, []);
+});
+
+test("native cancellation, malformed files and stale scopes cannot start or save a PetPet GIF", async t => {
+    for (const mode of ["cancel", "account", "oversize", "picker closed", "disable", "unload", "save cancelled"]) {
+        await t.test(mode, async sub => {
+            let finishPicker;
+            const chosen = mode === "oversize" ? new Uint8Array(petPetInputBytes + 1).fill(1) : Uint8Array.from(source);
+            const f = await setup(sub, {
+                native: true, save: mode === "save cancelled" ? "cancelled" : "saved",
+                pick() { return new Promise(resolve => { finishPicker = resolve; }); }
+            });
+            f.prepareOnResponse(() => {
+                if (mode === "disable") f.disable();
+                if (mode === "unload") f.unload();
+            });
+            f.module.buttons[0].onPress();
+            f.submit("Code temporaire du compagnon", f.companion.code);
+            f.press("Choisir l’image…");
+            if (mode === "cancel") {
+                await f.run();
+                assert.deepEqual(f.replies, ["Une animation PetPet est déjà en cours."]);
+                f.press("Annuler");
+            }
+            if (mode === "account") f.switchAccount(other);
+            finishPicker(mode === "picker closed" ? null : chosen);
+            await f.complete();
+            await setTimeout(0);
+            if (mode !== "picker closed") assert.ok(chosen.every(byte => byte === 0));
+            const posted = ["disable", "unload", "save cancelled"].includes(mode);
+            assert.equal(f.requests.length, Number(posted));
+            assert.equal(f.saves.length, Number(mode === "save cancelled"));
+            if (mode === "save cancelled") assert.ok(f.saveBuffers[0].every(byte => byte === 0));
+            assert.equal(f.notices.includes("GIF PetPet enregistré."), false);
+        });
+    }
+});
+
+test("offline Chromium renders the original PetPet animation from the native picker to the native save dialog", {
     skip: !process.env.MIDNIGHTCORD_PETPET_RENDER
 }, async t => {
     const runtime = await createPetPetRuntime();
     t.after(() => runtime.close());
-    const f = await setup(t, { runtime });
-    await f.run({ resolution: 192, delai: 45 });
-    assert.deepEqual(f.replies, ["GIF PetPet enregistré."]);
+    const f = await setup(t, { runtime, native: true, commands: false });
+    f.launcher.onPress();
+    f.submit("Code temporaire du compagnon", f.companion.code);
+    f.submit("Résolution du GIF (px)", "192");
+    f.submit("Durée par image (ms)", "45");
+    f.press("Choisir l’image…");
+    await f.complete();
+    assert.deepEqual(f.notices, ["GIF PetPet enregistré."]);
     assert.equal(f.saves.length, 1);
     assert.deepEqual(inspectConvertedGif(f.saves[0].data), { width: 192, height: 192, frames: 10, durationMs: 500 });
     assert.ok(f.saves[0].data.length > 10_000, "the encoded frames include the hand artwork");

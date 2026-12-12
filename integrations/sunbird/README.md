@@ -156,7 +156,7 @@ Active **PetPet** dans les réglages de la suite de bureau Sunbird, puis démarr
 
     node --import tsx integrations/sunbird/petpet-companion.mjs
 
-Dans **/petpet**, choisis une image locale PNG, JPEG ou WebP et saisis le code temporaire du compagnon. Le GIF utilise les dix images originales de la main, avec une taille de 128 px et un délai de 20 ms par défaut. Tu peux modifier ces deux valeurs. Le compagnon tourne hors ligne côté rendu et le sélecteur Sunbird permet d’enregistrer le GIF sur Windows. [Crédits des images](./petpet-frames/ATTRIBUTION.md)
+Choisis **Animer une image locale** dans les réglages Midnightcord ou Backpack si le SDK prend en charge la saisie et les sélecteurs natifs. Saisis le code temporaire du compagnon, puis choisis une image locale PNG, JPEG ou WebP de 4 Mio maximum. La commande locale **/petpet** reste disponible. Le GIF utilise les dix images originales de la main, avec une taille de 128 px et un délai de 20 ms par défaut. Tu peux modifier ces deux valeurs. Le compagnon tourne hors ligne côté rendu et le sélecteur Sunbird permet d’enregistrer le GIF sur Windows. [Crédits des images](./petpet-frames/ATTRIBUTION.md)
 
 ### Citations
 
