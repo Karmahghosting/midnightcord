@@ -26,6 +26,8 @@ const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default"
 const title = "Synchronisation Cloud directe";
 const historyTitle = "Historique Cloud";
 const manageTitle = "Gérer les sauvegardes Cloud";
+const pauseTitle = "Mettre la synchronisation en pause";
+const unlinkTitle = "Dissocier cet appareil";
 const lifetimeMs = 30 * 60_000;
 const pollMs = 60_000;
 const maxKeyFileBytes = 64;
@@ -184,7 +186,8 @@ export function registerSunbirdCloudDirect<Baseline>(
     function ownsRememberedProfile(current: Session) {
         const profile = current.rememberedProfile;
         if (!remembered || !profile || !isCurrent(current) || !canPair(current.accountId)) return false;
-        return sameRememberedAssociation(profile, remembered.read(current.accountId));
+        const latest = remembered.read(current.accountId);
+        return sameRememberedAssociation(profile, latest) && !latest.paused;
     }
 
     async function checkRememberedOwner(current: Session) {
@@ -322,6 +325,33 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
+    async function pauseSync(current: Session) {
+        const profile = current.rememberedProfile;
+        if (!remembered || !profile || current.actionOpen || !isSessionForeground(current)) return;
+        const active = () => isCurrent(current) && canPair(current.accountId) && isSessionForeground(current);
+        current.actionOpen = true;
+        try {
+            if (!active() || !ownsRememberedProfile(current)) return;
+            const choice = await host.ui.showSheet({
+                title: pauseTitle,
+                text: "La synchronisation et l’ajout automatique des GIF s’arrêtent sur cet appareil. Tes sauvegardes, la clé enregistrée et les choix Teams GIF sont conservés.",
+                options: ["Mettre en pause", "Annuler"]
+            });
+            if (choice !== 0 || !active()) return;
+            const paused = await remembered.setPaused(current.accountId, profile, true, active);
+            if (!paused) {
+                if (active()) status("La mise en pause n’a pas pu être enregistrée.");
+                return;
+            }
+            if (session === current) {
+                const foreground = active();
+                stop();
+                if (foreground) status("Synchronisation Cloud en pause sur cet appareil.");
+            }
+        } catch { if (active()) status("La mise en pause n’a pas pu être enregistrée."); }
+        finally { current.actionOpen = false; }
+    }
+
     async function resume(accountId: string, selection?: ResumeSelection) {
         if (!remembered || !isCloudAccountId(accountId) || !canPair(accountId) || selection?.isForeground() === false) return;
         knownAccount = accountId;
@@ -332,11 +362,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         pairing = current;
         try {
             const profile = remembered.read(accountId);
-            if (selection && !sameRememberedAssociation(selection.profile, profile)) {
+            if (selection && (!sameRememberedAssociation(selection.profile, profile) || profile.paused !== selection.profile.paused)) {
                 if (canContinue(current)) status("L’association Cloud a changé. Rouvre les réglages Cloud.");
                 return;
             }
-            if (!profile) return;
+            if (!profile || (profile.paused && !selection)) return;
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
             // A host can lose QuickCSS support after a client upgrade. Resume the
             // same settings direction without changing the saved authorization.
@@ -344,15 +374,25 @@ export function registerSunbirdCloudDirect<Baseline>(
             const settings = capture(isUploadOnly(mode), accountId);
             const options = await prepareMode(mode, css);
             if (!canContinue(current)) return;
-            const canUnlock = () => canContinue(current) && sameRememberedAssociation(profile, remembered.read(accountId));
+            const canUnlock = () => {
+                if (!canContinue(current)) return false;
+                const latest = remembered.read(accountId);
+                return sameRememberedAssociation(profile, latest) && latest.paused === profile.paused;
+            };
             if (await remembered.currentAccount() !== accountId || !canUnlock()) return;
             const cloudKey = await remembered.unlock(accountId, profile, canUnlock);
             if (!canContinue(current)) return;
             if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
             const latest = remembered.read(accountId);
-            if (!sameRememberedAssociation(profile, latest)) return;
+            if (!sameRememberedAssociation(profile, latest) || latest.paused !== profile.paused) return;
             current.crypto = createSunbirdCloudCrypto(cloudKey);
-            const started = startSession(current, settings, options, true, latest, false);
+            if (latest.paused && !await remembered.setPaused(accountId, latest, false, canUnlock)) {
+                if (canContinue(current)) status("La reprise de la synchronisation n’a pas pu être enregistrée.");
+                return;
+            }
+            const resumed = remembered.read(accountId);
+            if (!canContinue(current) || !sameRememberedAssociation(latest, resumed) || resumed.paused) return;
+            const started = startSession(current, settings, options, true, resumed, false);
             if (started && isCurrent(started) && mode !== profile.mode) {
                 status("Les réglages Cloud reprennent. La synchronisation du QuickCSS nécessite une version compatible de Sunbird.");
             }
@@ -1010,6 +1050,24 @@ export function registerSunbirdCloudDirect<Baseline>(
         } finally { releasePairing(current); }
     }
 
+    async function unlinkPaused(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
+        if (!remembered || !isForeground()) return;
+        const choice = await host.ui.showSheet({
+            title: unlinkTitle,
+            text: "La clé enregistrée sera retirée de cet appareil. Tes sauvegardes resteront accessibles sur tes autres appareils associés.",
+            options: [unlinkTitle, "Annuler"]
+        });
+        if (choice !== 0 || !isForeground() || await remembered.currentAccount() !== accountId || !isForeground()) return;
+        const latest = remembered.read(accountId);
+        if (!sameRememberedAssociation(profile, latest) || !latest.paused) return;
+        if (!remembered.forget(accountId, latest) || remembered.read(accountId)) {
+            return status("La clé enregistrée n’a pas pu être retirée.");
+        }
+        stop();
+        revokePublication(accountId);
+        status("Cet appareil a été dissocié du Cloud.");
+    }
+
     async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
@@ -1023,17 +1081,23 @@ export function registerSunbirdCloudDirect<Baseline>(
             const profile = accountId ? remembered?.read(accountId) : undefined;
             const canCreate = Boolean(!profile && remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
             const primary = profile ? "Reprendre la synchronisation" : canCreate ? "Créer une clé" : undefined;
-            const options = [...(primary ? [primary] : []), profile ? "Associer une autre clé" : "Associer une clé existante", "Fermer"];
+            const options = [
+                ...(primary ? [primary] : []), profile ? "Associer une autre clé" : "Associer une clé existante",
+                ...(profile?.paused ? [unlinkTitle] : []), "Fermer"
+            ];
+            let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
+            if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
+            else if (profile) description = "Une clé Cloud est enregistrée pour ce compte Discord. Tu peux reprendre la synchronisation sur cet appareil.";
             const selection = await host.ui.showSheet({
                 title: "Configurer le Cloud",
-                text: profile
-                    ? "Une clé Cloud est enregistrée pour ce compte Discord. Tu peux reprendre la synchronisation sur cet appareil."
-                    : "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.",
+                text: description,
                 options
             });
             if (!canChoose()) return;
             if (profile && accountId && selection === 0) {
                 await resume(accountId, { profile, isForeground });
+            } else if (profile?.paused && accountId && selection === options.indexOf(unlinkTitle)) {
+                await unlinkPaused(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
             } else if (selection === (primary ? 1 : 0)) {
@@ -1063,7 +1127,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (!current || current.accountId !== accountId || current.actionOpen) return;
 
         const active = () => isCurrent(current) && canPair(accountId) && isSessionForeground(current);
-        const actions = [controls.historyButton, ...controls.manageButtons, ...controls.manualButtons, controls.stopButton];
+        const actions = [
+            controls.historyButton, ...controls.manageButtons, ...controls.manualButtons,
+            ...(current.rememberedProfile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
+            controls.stopButton
+        ];
         current.actionOpen = true;
         let action: typeof actions[number] | undefined;
         try {

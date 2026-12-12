@@ -17,6 +17,7 @@ export interface CloudKeyProtection {
 export interface SunbirdCloudProfile {
     mode: SunbirdCloudMode;
     protectedKey: string;
+    paused?: true;
     checkpoints?: Partial<Record<SunbirdCloudCheckpointItem, string>>;
 }
 
@@ -74,6 +75,7 @@ export function createSunbirdRememberedCloud(
             || !("protectedKey" in value) || !isProtectedCloudKey(value.protectedKey)) return;
         const { mode, protectedKey } = value;
         const profile: SunbirdCloudProfile = { mode, protectedKey };
+        if (Object.hasOwn(value, "paused") && "paused" in value && value.paused === true) profile.paused = true;
         const checkpoints = "checkpoints" in value ? value.checkpoints : undefined;
         if (checkpoints && typeof checkpoints === "object" && !Array.isArray(checkpoints)) {
             for (const item of ["settings", "quickCss"] as const) {
@@ -96,6 +98,19 @@ export function createSunbirdRememberedCloud(
         },
         currentAccount,
         read,
+        async setPaused(accountId: string, expected: SunbirdCloudProfile, paused: boolean, isCurrent: () => boolean) {
+            if (!isCloudAccountId(accountId) || !isCurrent()) return false;
+            const { mode, protectedKey, paused: wasPaused } = expected;
+            if (await currentAccount() !== accountId || !isCurrent()) return false;
+            const stored = read(accountId);
+            if (stored?.mode !== mode || stored.protectedKey !== protectedKey || stored.paused !== wasPaused) return false;
+            if (Boolean(stored.paused) === paused) return true;
+            if (paused) stored.paused = true;
+            else delete stored.paused;
+            set(profilePrefix + accountId, stored);
+            const saved = read(accountId);
+            return saved?.mode === mode && saved.protectedKey === protectedKey && saved.paused === stored.paused;
+        },
         // Checkpoints are opaque authenticated envelopes produced by the sync controller.
         async persistCheckpoint(
             accountId: string,
@@ -112,7 +127,7 @@ export function createSunbirdRememberedCloud(
 
             // Re-read after the await. The other item may have been saved while the account was being checked.
             const current = read(accountId);
-            if (current?.mode !== mode || current.protectedKey !== protectedKey || !isCurrent()) return false;
+            if (current?.mode !== mode || current.protectedKey !== protectedKey || current.paused || !isCurrent()) return false;
             if (current.checkpoints?.[item] === checkpoint) return true;
 
             const checkpoints = { ...current.checkpoints };

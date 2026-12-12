@@ -195,6 +195,26 @@ test("a delayed checkpoint cannot mutate a replaced profile or a different activ
     assert.deepEqual(remembered.read(owner), replacement);
 });
 
+test("pausing a protected profile preserves its latest checkpoints and prevents pending checkpoint updates", async () => {
+    const stored = { mode: "write", protectedKey: blob, checkpoints: { settings: "mcp1.old" } };
+    const storage = memory([[profileKey(owner), stored], [profileKey(other), stored]]);
+    const account = Promise.withResolvers();
+    const remembered = checkpointManager(storage, () => account.promise);
+    const current = () => true;
+    const updateBeforePause = remembered.persistCheckpoint(owner, stored, "settings", "mcp1.new", current);
+    const pausing = remembered.setPaused(owner, stored, true, current);
+    const updateAfterPause = remembered.persistCheckpoint(owner, stored, "settings", "mcp1.stale", current);
+    account.resolve({ id: owner });
+    assert.deepEqual(await Promise.all([updateBeforePause, pausing, updateAfterPause]), [true, true, false]);
+    const paused = { ...stored, checkpoints: { settings: "mcp1.new" }, paused: true };
+    assert.deepEqual(remembered.read(owner), paused);
+    assert.deepEqual(remembered.read(other), stored);
+    assert.equal(await remembered.setPaused(owner, stored, false, current), false);
+    assert.equal(await remembered.setPaused(other, stored, true, current), false);
+    assert.equal(await remembered.setPaused(owner, paused, false, current), true);
+    assert.deepEqual(remembered.read(owner), { ...stored, checkpoints: paused.checkpoints });
+});
+
 function fixture(storage, firstAccount = owner, loadGate, { signedMode = "receive", themes, remote = entry, includeQuickCss = false } = {}) {
     const commands = new Map();
     const requests = [];
@@ -400,16 +420,16 @@ test("a locally edited profile mode does not turn a remembered read into a write
     f.unload();
 });
 
-function nativeRecovery(t, waitForNonceSource = async () => {}) {
+function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage) {
     const crypto = createSunbirdCloudCrypto(cloudKey);
     const mode = "write";
     const codec = createUploadCheckpoint(crypto, { accountId: owner, mode, protectedKey: blob });
     const stored = { mode, protectedKey: blob, checkpoints: { settings: codec.encode({ etag: entry.etag, fields: {} }) } };
-    const storage = memory([[profileKey(owner), stored]]);
+    const storage = sharedStorage ?? memory([[profileKey(owner), stored]]);
     const prompts = [], toasts = [], accesses = [], requests = [];
     let activeAccount = owner;
     let canUnlock = false;
-    const remembered = createSunbirdRememberedCloud(storage, {
+    const remembered = createSunbirdRememberedCloud({ ...storage, set(...args) { storage.set(...args); } }, {
         protect: () => assert.fail("Retrying Cloud must not replace the protected record"),
         async unprotect(accountId, currentMode, protectedKey) {
             accesses.push({ accountId, currentMode, protectedKey });
@@ -516,6 +536,113 @@ test("a stale recovery action cannot use a different account or a replaced prote
         assert.equal(f.direct.isActive(), false);
         assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
         assert.deepEqual(f.storage.get(profileKey(owner)), ["replaced", "pending"].includes(change) ? replacement : f.stored);
+    }
+});
+
+test("native pause preserves one linked account and its signed Teams choices across restart", async t => {
+    const f = nativeRecovery(t);
+    f.allowUnlock();
+    await f.direct.resumeOnStartup();
+    await pause();
+    const events = [];
+    t.after(f.direct.gifTeamsCloudAccess.onSession(id => events.push(["open", id])));
+    t.after(f.direct.gifTeamsCloudAccess.onSessionEnd(id => events.push(["close", id])));
+    t.after(f.direct.gifTeamsCloudAccess.onPublicationRevoked(id => events.push(["revoke", id])));
+    const access = f.direct.gifTeamsCloudAccess.get(owner);
+    const purpose = { teamId: "T".repeat(22), viewerId: "V".repeat(24), scope: "read" };
+    const proof = access.signGifImport(purpose);
+    assert.ok(proof);
+    const first = f.direct.openNativeSettings();
+    const option = "Mettre la synchronisation en pause";
+    const select = f.prompts.at(-1);
+    assert.equal(select.sheet.title, "Cloud Midnightcord");
+    assert.ok(select.sheet.options.includes(option));
+    select.choose(select.sheet.options.indexOf(option));
+    await pause();
+    assert.deepEqual(f.prompts.at(-1).sheet.options, ["Mettre en pause", "Annuler"]);
+    f.prompts.at(-1).choose(0);
+    await first;
+
+    const paused = { ...f.stored, paused: true };
+    assert.equal(f.direct.isActive(), false);
+    assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+    assert.equal(access.authorization(), null);
+    assert.deepEqual(events, [["open", owner], ["close", owner]]);
+    assert.deepEqual(f.storage.get(profileKey(owner)), paused);
+    assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+
+    const restarted = nativeRecovery(t, undefined, f.storage);
+    await restarted.direct.resumeOnStartup();
+    await restarted.direct.resume(owner);
+    assert.equal(restarted.direct.isActive(), false);
+    assert.deepEqual(restarted.accesses, []);
+    assert.deepEqual(restarted.requests, []);
+    const failed = restarted.direct.openNativeSettings();
+    const { sheet, choose } = restarted.prompts.at(-1);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", "Dissocier cet appareil", "Fermer"]);
+    assert.match(sheet.text, /en pause/);
+    choose(0);
+    await failed;
+    assert.equal(restarted.direct.isActive(), false);
+    assert.deepEqual(restarted.storage.get(profileKey(owner)), paused);
+    assert.deepEqual(restarted.requests, []);
+
+    restarted.allowUnlock();
+    const resume = restarted.direct.openNativeSettings();
+    restarted.prompts.at(-1).choose(0);
+    await resume;
+    await pause();
+    assert.equal(restarted.direct.isActive(), true);
+    assert.deepEqual(restarted.storage.get(profileKey(owner)), f.stored);
+    assert.equal(restarted.direct.gifTeamsCloudAccess.get(owner).signGifImport(purpose), proof);
+    assert.deepEqual(restarted.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+    assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts, restarted.prompts, restarted.toasts]), /mcc1-|Bearer /);
+});
+
+test("cancelled or stale pause confirmations do not change another account or a replacement profile", async t => {
+    for (const change of ["cancel", "account", "replacement", "failed write"]) {
+        const f = nativeRecovery(t);
+        f.allowUnlock();
+        await f.direct.resumeOnStartup();
+        await pause();
+        const open = f.direct.openNativeSettings();
+        const action = f.prompts.at(-1);
+        action.choose(action.sheet.options.indexOf("Mettre la synchronisation en pause"));
+        await pause();
+        const replacement = { ...f.stored, protectedKey: "ab" };
+        if (change === "account") f.setAccount(other);
+        if (change === "replacement") f.storage.set(profileKey(owner), replacement);
+        if (change === "failed write") f.storage.set = () => {};
+        f.prompts.at(-1).choose(change === "cancel" ? 1 : 0);
+        await open;
+        assert.deepEqual(f.storage.get(profileKey(owner)), change === "replacement" ? replacement : f.stored);
+        assert.equal(f.storage.get(profileKey(other)), undefined);
+        assert.equal(f.direct.isActive(), true);
+        if (change === "failed write") assert.match(f.toasts.at(-1), /pause n’a pas pu être enregistrée/);
+    }
+});
+
+test("a paused device can be unlinked without opening its key or deleting another profile", async t => {
+    const f = nativeRecovery(t);
+    const paused = { ...f.stored, paused: true };
+    f.storage.set(profileKey(owner), paused);
+    const sibling = { mode: "receive", protectedKey: "ab" };
+    f.storage.set(profileKey(other), sibling);
+    const revoked = [];
+    t.after(f.direct.gifTeamsCloudAccess.onPublicationRevoked(id => revoked.push(id)));
+    for (const choice of [1, 0]) {
+        const open = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        menu.choose(menu.sheet.options.indexOf("Dissocier cet appareil"));
+        await pause();
+        assert.equal(f.prompts.at(-1).sheet.title, "Dissocier cet appareil");
+        f.prompts.at(-1).choose(choice);
+        await open;
+        assert.deepEqual(f.storage.get(profileKey(other)), sibling);
+        assert.deepEqual(f.storage.get(profileKey(owner)), choice === 1 ? paused : undefined);
+        assert.deepEqual(revoked, choice === 1 ? [] : [owner]);
+        assert.deepEqual(f.requests, []);
+        assert.deepEqual(f.accesses, []);
     }
 });
 
