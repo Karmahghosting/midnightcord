@@ -16,6 +16,7 @@ import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
+import { registerForceOwnerCrown } from "./force-owner-crown.mts";
 import { registerFriendTags } from "./friend-tags.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
@@ -70,6 +71,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
+        [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
