@@ -96,6 +96,63 @@ test("Sunbird receives one live settings page for the native Backpack and its to
     assert.equal(action.visible(ctx), false);
 });
 
+test("modules can be enabled from the native Midnightcord settings without a slash command", () => {
+    for (const writable of [true, false]) {
+        const pages = [];
+        const actions = new Map();
+        const value = new Map();
+        let definitions;
+        let writes = 0;
+        const host = {
+            settings: { define(schema) {
+                definitions = schema;
+                const settings = {};
+                for (const [key, spec] of Object.entries(schema)) {
+                    value.set(key, spec.default);
+                    Object.defineProperty(settings, key, {
+                        get: () => value.get(key),
+                        ...((writable || spec.type === "select") && { set(next) { writes++; value.set(key, next); } })
+                    });
+                }
+                return settings;
+            } },
+            ui: {
+                addComposerButton() { return () => {}; },
+                addMessageAction(action) { actions.set(action.label, action); return () => {}; },
+                openPage(spec) { pages.push(spec); return { close() {} }; },
+                copy() {}, async showSheet() { return -1; }
+            },
+            onUnload() {}
+        };
+        startMidnightcord(host);
+        assert.equal(definitions.midnightcordPlugins.type, "button");
+        assert.equal(definitions.unitConverterEnabled.type, "switch");
+        assert.equal(value.get("unitConverterEnabled"), false);
+        definitions.midnightcordPlugins.onPress();
+        const catalog = pages.at(-1);
+        assert.ok(catalog.sections.some(section => section.title === "Convertisseur d’unités" && /Désactivé/.test(section.text)));
+        const activate = catalog.sections.flatMap(section => section.buttons ?? []).find(
+            button => button.label.startsWith("Activer") && button.label.includes("Convertisseur d’unités")
+        );
+        assert.equal(writes, 0);
+        const context = { message: { content: "0°C" } };
+        if (writable) {
+            assert.ok(activate, "the native writable switch appears in the settings catalog");
+            activate.onPress();
+            assert.equal(value.get("unitConverterEnabled"), true);
+            assert.equal(writes, 1);
+            assert.equal(actions.get("Convertir les unités").visible(context), true);
+            activate.onPress();
+            assert.equal(writes, 1, "the old page cannot toggle the setting");
+        } else {
+            assert.equal(activate, undefined);
+            value.set("unitConverterEnabled", true);
+            definitions.unitConverterEnabled.onChange?.(true);
+            assert.equal(actions.get("Convertir les unités").visible(context), true, "the native switch works on older runtimes");
+        }
+    }
+});
+
 test("the saved StealthMode setting conceals Backpack at startup and the shortcut restores it", () => {
     const buttons = new Map();
     const shortcuts = new Map();

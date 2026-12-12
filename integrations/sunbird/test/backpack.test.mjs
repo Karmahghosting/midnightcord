@@ -141,6 +141,157 @@ test("the native catalog sorts modules, refreshes live filters, and invalidates 
     assert.equal(calls.sheets.length, 0);
 });
 
+test("the settings catalog reuses filtering and sorting without observing accounts or executing Backpack tools", () => {
+    const { host, calls } = createHost();
+    let openSettings;
+    let observations = 0;
+    let toolRuns = 0;
+    const tools = [
+        { title: "ZIP", description: "Archiver", observeAccount() { observations++; } },
+        { title: "Copier", description: "Copier du texte", get buttons() {
+            toolRuns++;
+            return [{ label: "Copier un message", onPress: assert.fail }];
+        } },
+        { title: "Cloud", description: "Stockage" }
+    ];
+    const states = new Map([[tools[0], true], [tools[1], false]]);
+    const changes = [];
+    registerBackpack(host, tools, undefined, module => states.get(module), {
+        connect(open) { openSettings = open; },
+        toggleFor(module) {
+            if (module === tools[1]) return next => { changes.push(next); states.set(module, next); return true; };
+        }
+    });
+    const current = () => calls.pages.at(-1);
+    const labels = () => current().sections.flatMap(section => (section.buttons ?? []).map(({ label }) => label));
+    openSettings();
+    assert.equal(current().title, "Modules de Midnightcord");
+    assert.deepEqual(moduleNames(current()), ["Cloud", "Copier", "ZIP"]);
+    assert.equal(observations, 0);
+    assert.equal(toolRuns, 0);
+    assert.equal(labels().includes("Retour au Backpack"), false);
+    assert.equal(labels().includes("Copier un message"), false);
+    assert.equal(labels().includes("Activer Copier"), true);
+    assert.equal(labels().includes("Désactiver ZIP"), false);
+    assert.equal(labels().includes("Activer Cloud"), false);
+
+    press(current(), "Trier");
+    press(current(), "Nom Z–A");
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier", "Cloud"]);
+    press(current(), "Désactivés");
+    press(current(), "Activer Copier");
+    assert.deepEqual(changes, [true]);
+    assert.equal(labels().includes("Désactivés ✓"), true);
+    assert.match(current().sections.at(-1).text, /Aucun module/);
+    press(current(), "Tous");
+    assert.deepEqual(moduleNames(current()), ["ZIP", "Copier", "Cloud"]);
+    assert.equal(labels().includes("Désactiver Copier"), true);
+    assert.equal(observations, 0);
+    assert.equal(toolRuns, 0);
+
+    calls.composer[0].onPress();
+    press(current(), "Modules de Midnightcord");
+    assert.equal(labels().includes("Désactiver Copier"), false);
+    assert.equal(labels().includes("Copier un message"), true);
+    assert.ok(observations > 0);
+    assert.ok(toolRuns > 0);
+});
+
+test("settings catalog rejects stale or no-longer-applicable writes, revokes its page and preserves read-only fallback", () => {
+    const { host, calls } = createHost();
+    let openSettings;
+    let switched;
+    let state = true;
+    let succeed = false;
+    const writes = [];
+    const revoked = [];
+    const module = { title: "Journal" };
+    host.onAccountSwitch = callback => { switched = callback; };
+    host.ui.openRevocablePage = page => {
+        calls.pages.push(page);
+        return { revoke() { revoked.push(page); } };
+    };
+    const dispose = registerBackpack(host, [module], undefined, () => state, {
+        connect(open) { openSettings = open; },
+        toggleFor() { return next => { writes.push(next); if (succeed) state = next; return succeed; }; }
+    });
+    const current = () => calls.pages.at(-1);
+    openSettings();
+    const first = current();
+    state = false;
+    press(first, "Désactiver Journal");
+    assert.deepEqual(writes, []);
+    state = true;
+    press(first, "Désactiver Journal");
+    assert.deepEqual(writes, [false]);
+    assert.equal(current(), first);
+    succeed = true;
+    press(first, "Désactiver Journal");
+    assert.deepEqual(writes, [false, false]);
+    assert.equal(revoked.at(-1), first);
+    assert.notEqual(current(), first);
+    press(first, "Désactiver Journal");
+    assert.deepEqual(writes, [false, false]);
+
+    const second = current();
+    switched("223456789012345678");
+    assert.equal(revoked.at(-1), second);
+    press(second, "Activer Journal");
+    assert.deepEqual(writes, [false, false]);
+    dispose();
+    const count = calls.pages.length;
+    openSettings();
+    assert.equal(calls.pages.length, count);
+    assert.equal(calls.composer.length, 0);
+
+    const older = createHost();
+    let openOlder;
+    registerBackpack(older.host, [module], undefined, () => true, { connect(open) { openOlder = open; } });
+    openOlder();
+    const readonly = older.calls.pages[0];
+    assert.match(readonly.sections.find(section => section.title === "Journal").text, /Activé/);
+    assert.equal(readonly.sections.flatMap(section => section.buttons ?? []).some(({ label }) => label === "Désactiver Journal"), false);
+});
+
+test("StealthMode leaves the settings catalog usable while hiding composer-owned pages", () => {
+    const { host, calls } = createHost();
+    let hidden = false;
+    let watch;
+    let unload;
+    let openSettings;
+    const closed = [];
+    const setHidden = next => { hidden = next; watch?.(next); };
+    const stealth = { isHidden: () => hidden,
+        onVisibilityChange(callback) { watch = callback; return () => { watch = undefined; }; } };
+    host.onUnload = callback => { unload = callback; };
+    host.ui.openPage = spec => { calls.pages.push(spec); return { close() { closed.push(spec); } }; };
+    registerBackpack(host, [{ title: "Mode discret" }], stealth, () => hidden, {
+        connect(open) { openSettings = open; },
+        toggleFor() { return next => { setHidden(next); return true; }; }
+    });
+    const current = () => calls.pages.at(-1);
+    calls.composer[0].onPress();
+    const composerPage = current();
+    setHidden(true);
+    assert.equal(closed.at(-1), composerPage);
+    calls.composer[0].onPress();
+    assert.equal(current(), composerPage);
+
+    openSettings();
+    assert.equal(current().title, "Modules de Midnightcord");
+    press(current(), "Désactiver Mode discret");
+    assert.equal(hidden, false);
+    const settingsPage = current();
+    press(settingsPage, "Activer Mode discret");
+    assert.equal(hidden, true);
+    assert.equal(closed.at(-1), settingsPage);
+    assert.equal(current().title, "Modules de Midnightcord");
+    assert.match(current().sections.find(section => section.title === "Mode discret").text, /Activé/);
+    unload();
+    assert.equal(closed.at(-1), current());
+    assert.equal(watch, undefined);
+});
+
 test("the running bundle binds catalog entries to each native setting, including compound registrations", () => {
     const { host, calls, values } = createHost();
     host.settings.define = schema => {

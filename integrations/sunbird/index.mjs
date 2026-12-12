@@ -93,7 +93,13 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
 
     // Sunbird exposes a single settings page per plugin. Modules contribute to
     // that page and keep live access to their own settings after registration.
-    const definitions = {};
+    let openModuleSettings;
+    const definitions = {
+        midnightcordPlugins: {
+            type: "button", title: "Plugins Midnightcord",
+            onPress() { openModuleSettings?.(); }
+        }
+    };
     let storedSettings;
     let abbreviationAccessor;
     const pluginHost = {
@@ -146,15 +152,44 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
 
     const modules = [];
     const moduleStates = new Map();
-    const readModuleState = module => moduleStates.get(module)?.();
+    function readModuleState(module) {
+        const binding = moduleStates.get(module);
+        if (!binding) return;
+        const { setting, enabledValue } = binding;
+        const value = storedSettings?.[setting];
+        return typeof value === typeof enabledValue ? value === enabledValue : undefined;
+    }
+
+    function moduleToggle(module) {
+        const binding = moduleStates.get(module);
+        if (!binding || !storedSettings) return;
+        const { setting, enabledValue } = binding;
+        const definition = definitions[setting];
+        const slot = Object.getOwnPropertyDescriptor(storedSettings, setting);
+        if (!slot?.set && slot?.writable !== true) return;
+        const disabledValue = definition.type === "switch" && typeof enabledValue === "boolean" ? !enabledValue
+            : definition.type === "select" && definition.options?.length === 2
+                && definition.options.some(option => option.value === enabledValue)
+                ? definition.options.find(option => option.value !== enabledValue)?.value : undefined;
+        if (disabledValue === undefined) return;
+        return enabled => {
+            if (typeof enabled !== "boolean" || readModuleState(module) === undefined) return false;
+            const value = enabled ? enabledValue : disabledValue;
+            if (storedSettings[setting] === value) return true;
+            try {
+                storedSettings[setting] = value;
+                if (storedSettings[setting] !== value) return false;
+            } catch { return false; }
+            try { definition.onChange?.(value); } catch { }
+            return true;
+        };
+    }
+
     function addModule(module, setting = module?.enabledSetting, enabledValue = true) {
         if (!module) return;
         modules.push(module);
         if (typeof setting !== "string" || !Object.hasOwn(definitions, setting)) return;
-        moduleStates.set(module, () => {
-            const value = storedSettings?.[setting];
-            return typeof value === typeof enabledValue ? value === enabledValue : undefined;
-        });
+        moduleStates.set(module, { setting, enabledValue });
     }
 
     const desktopTools = registerDesktopTools?.(pluginHost, () => {
@@ -383,5 +418,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(registerGifTeams(host, teamsCloudAccess, enableNativeGifSharing));
     }
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
-    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState);
+    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {
+        connect(open) { openModuleSettings = open; },
+        toggleFor: moduleToggle
+    });
 }
