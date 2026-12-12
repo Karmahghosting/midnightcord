@@ -11,7 +11,11 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, cacheUi, readStore, initialSettings = {} } = {}) {
+async function startFixture(entry, {
+    native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
+    requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput,
+    onSend, cacheUi, readStore, scopedDiscordRead, initialSettings = {}
+} = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -84,7 +88,10 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         discord: {
             async me() { return { id: account }; },
             async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
-            async getForForeground() { assert.fail("The fixture must not consult Discord without a native action"); },
+            async getForForeground(...args) {
+                assert.ok(scopedDiscordRead, "The fixture must not consult Discord without a native action");
+                return scopedDiscordRead(...args);
+            },
             ...(cacheUi && { async reactingUsers() { assert.fail("The fixture must not read reactions without a choice"); } }),
             async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
         },
@@ -150,6 +157,11 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.lastActiveEnabled.type, "switch");
     assert.equal(f.descriptor.betterInvitesEnabled.type, "switch");
     assert.equal(f.descriptor.whoReactedEnabled.type, "switch");
+    assert.equal(f.descriptor.friendsSinceEnabled.type, "switch");
+    assert.equal(f.descriptor.showConnectionsEnabled.type, "switch");
+    assert.equal(f.descriptor.betterSessionsEnabled.type, "switch");
+    assert.ok(f.menuActions.some(action => action.label === "Date d’amitié"));
+    assert.ok(f.menuActions.some(action => action.label === "Afficher les comptes liés"));
     assert.equal(f.descriptor.songLinkEnabled.type, "switch");
     assert.equal(f.descriptor.streaksEnabled.type, "switch");
     assert.equal(f.descriptor.streaksEnabled.default, false);
@@ -430,6 +442,42 @@ test("the desktop bundle restores the Classic DM plugin preferences without expo
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.Ghosted, ghosted);
     assert.deepEqual(f.copies.at(-1).plugins.Streaks, { enabled: true });
+});
+
+test("the native settings open the owned BetterSessions view after restoring its portable options", async () => {
+    const storage = new Map(), requests = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        storage,
+        scopedDiscordRead(...args) {
+            requests.push(args);
+            return {
+                ok: true, status: 200, text: () => JSON.stringify({ user_sessions: [
+                    { id_hash: "offline-integration-session", client_info: { os: "Linux", platform: "Discord" } }
+                ] })
+            };
+        }
+    });
+    const options = { enabled: true, backgroundCheck: false, checkInterval: 25 };
+    const plugins = { BetterSessions: options, FriendsSince: { enabled: true }, ShowConnections: { enabled: true } };
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({ plugins })) } },
+        reply() {}
+    });
+    assert.equal(f.values.betterSessionsCheckInterval, 25);
+    assert.deepEqual(requests, []);
+    f.descriptor.betterSessionsOpen.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [[account, "/auth/sessions"]]);
+    assert.match(JSON.stringify(f.privatePages.at(-1)), /Linux · Discord/);
+    assert.doesNotMatch(JSON.stringify([...storage.entries()]), /offline-integration-session/);
+
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.BetterSessions, options);
+    assert.deepEqual(f.copies.at(-1).plugins.FriendsSince, { enabled: true });
+    assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
 });
 
 test("the desktop bundle restores KeywordNotify preferences and keeps rules and history local", async () => {

@@ -8,6 +8,7 @@ import moment from "moment-timezone";
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterInvites } from "./better-invites.mts";
+import { registerBetterSessions } from "./better-sessions.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -19,6 +20,7 @@ import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
 import { registerForceOwnerCrown } from "./force-owner-crown.mts";
 import { registerFriendTags } from "./friend-tags.mts";
+import { registerFriendsSince } from "./friends-since.mts";
 import { registerGhosted } from "./ghosted.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
@@ -43,6 +45,7 @@ import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
 import { registerServerSearch } from "./server-search.mts";
+import { registerShowConnections } from "./show-connections.mts";
 import { registerSongLink } from "./song-link.mts";
 import { registerStreaks } from "./streaks.mts";
 import { registerTimezones } from "./timezones.mts";
@@ -72,6 +75,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
+        [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
@@ -83,6 +87,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
+        [registerFriendsSince(host, preferences.FriendsSince), "friendsSinceEnabled"],
         [registerGhosted(host, preferences.Ghosted), "ghostedEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
@@ -106,6 +111,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
+        [registerShowConnections(host, preferences.ShowConnections), "showConnectionsEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
