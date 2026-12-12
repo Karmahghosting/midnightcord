@@ -142,6 +142,10 @@ test("cache-backed modules expose native switches and ServerSearch works from th
         }
     });
     assert.equal(f.descriptor.messageLinkEmbedsEnabled.type, "switch");
+    assert.equal(f.descriptor.lastActiveEnabled.type, "switch");
+    assert.equal(f.descriptor.betterInvitesEnabled.type, "switch");
+    assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message en cache"));
+    assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
     assert.equal(f.descriptor.serverSearchEnabled.type, "switch");
     assert.equal(f.descriptor.serverSearchOpen.type, "button");
     assert.ok(f.messageAccessories.some(accessory => accessory.placement === "content"));

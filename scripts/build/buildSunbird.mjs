@@ -285,7 +285,7 @@ if (restoreJson) {
 } else if (!cloudLoopback) {
     const root = resolve(import.meta.dirname, "../..");
     const { version } = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
-    const { ChannelBadges, FindReply, MemberCount, MessageNotifier, PermissionsViewer, PreviewMessage, ...basePreferences } = preferences;
+    const { ChannelBadges, FindReply, MemberCount, MessageFetchTimer, MessageNotifier, PermissionsViewer, PreviewMessage, UnsuppressEmbeds, ...basePreferences } = preferences;
     const installedVersion = JSON.stringify(version);
     const defaults = {
         MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(basePreferences),
@@ -311,6 +311,16 @@ if (restoreJson) {
         {
             entry: "secret-guard-edits-entry.mjs", name: "Midnightcord-SecretGuardEdits.js", permissions: "discord-write", platform: "desktop",
             description: "Midnightcord · Vérification locale du texte des modifications de messages"
+        },
+        {
+            entry: "unsuppress-embeds-entry.mjs", name: "Midnightcord-UnsuppressEmbeds.js", permissions: "discord-read discord-write", platform: "desktop",
+            description: "Midnightcord · Masquer et réafficher les aperçus d’un message",
+            define: { MIDNIGHTCORD_SUNBIRD_UNSUPPRESS_EMBEDS: JSON.stringify(UnsuppressEmbeds ?? {}) }
+        },
+        {
+            entry: "message-fetch-timer-entry.mjs", name: "Midnightcord-MessageFetchTimer.js", permissions: "discord-write", platform: "windows-x86_64",
+            description: "Midnightcord · Temps de réponse réseau des messages",
+            define: { MIDNIGHTCORD_SUNBIRD_MESSAGE_FETCH_TIMER: JSON.stringify(MessageFetchTimer ?? {}) }
         },
         {
             entry: "channel-badges-entry.mjs", name: "Midnightcord-ChannelBadges.js", permissions: "gateway",
@@ -428,6 +438,8 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ServerListIndicators.js (compteurs optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-SecretGuardEdits.js (contrôle optionnel des modifications).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-UnsuppressEmbeds.js (affichage des aperçus sur demande).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-MessageFetchTimer.js (temps de réponse réseau des messages).");
     console.log("Sunbird : dist/sunbird/Midnightcord-ChannelBadges.js (badges optionnels).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MessageNotifier.js (alertes optionnelles, avec l’API du salon actif).");
     console.log("Sunbird : dist/sunbird/Midnightcord-FindReply.js (navigation dans les réponses en cache).");

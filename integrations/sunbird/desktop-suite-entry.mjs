@@ -7,6 +7,7 @@ import moment from "moment-timezone";
 
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
+import { registerBetterInvites } from "./better-invites.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
@@ -22,6 +23,7 @@ import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
+import { registerLastActive } from "./last-active.mts";
 import { registerMemberCount } from "./member-count.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
@@ -64,6 +66,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
+        [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
@@ -78,6 +81,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
+        [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageLinkEmbeds(host, preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [registerMessageLogger(host, preferences.MessageLogger), "messageLoggerEnabled"],

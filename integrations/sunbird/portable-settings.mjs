@@ -40,6 +40,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MusicControls: "musicControlsEnabled",
     FindReply: "findReplyEnabled",
     JumpTo: "jumpToEnabled",
+    LastActive: "lastActiveEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
     AutoZipper: "autoZipperEnabled",
@@ -67,6 +68,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     TalkInReverse: "talkInReverseEnabled",
     SendTimestamps: "sendTimestampsEnabled",
     MessageLatency: "messageLatencyEnabled",
+    MessageFetchTimer: "messageFetchTimerEnabled",
     ReplyTimestamp: "replyTimestampEnabled",
     ReportServer: "reportServerEnabled",
     ServerSearch: "serverSearchEnabled",
@@ -88,8 +90,10 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ImageOptimizer: "imageOptimizerEnabled",
     GifConvertor: "gifConvertorEnabled",
     UncompressedImages: "uncompressedImagesEnabled",
+    UnsuppressEmbeds: "unsuppressEmbedsEnabled",
     ImageLink: "imageLinkEnabled",
     BetterGifAltText: "betterGifAltTextEnabled",
+    BetterInvites: "betterInvitesEnabled",
     GoogleThat: "googleThatEnabled",
     PolishWording: "polishWordingEnabled",
     LocalOCR: "localOcrEnabled",
@@ -310,9 +314,17 @@ export const portableSettingFields = [
     { plugin: "Ingtoninator", option: "showIcon", key: "ingtoninatorShowIcon" },
     { plugin: "Ingtoninator", option: "isEnabled", key: "ingtoninatorMode", nativeBoolean: { on: "active", off: "paused" } },
     { plugin: "MoreUserTags", option: "showWebhookTagFully", key: "moreUserTagsShowWebhookTagFully" },
+    { plugin: "MessageFetchTimer", option: "showIcon", key: "messageFetchTimerShowIcon" },
+    { plugin: "MessageFetchTimer", option: "showMs", key: "messageFetchTimerShowMs" },
+    { plugin: "MessageFetchTimer", option: "iconColor", key: "messageFetchTimerIconColor", validateText: isMessageFetchTimerColor },
     { plugin: "MessageLinkTooltip", option: "onReply", key: "messageLinkTooltipOnReply" },
     { plugin: "MessageLinkTooltip", option: "onForward", key: "messageLinkTooltipOnForward" }
 ];
+
+/** @param {unknown} value @returns {value is string} */
+export function isMessageFetchTimerColor(value) {
+    return typeof value === "string" && /^#(?:[\da-f]{3}|[\da-f]{6})(?![\s\S])/i.test(value);
+}
 
 /** @param {unknown} value @returns {value is number} */
 export function isMusicLyricDelay(value) {

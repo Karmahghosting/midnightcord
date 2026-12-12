@@ -273,7 +273,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
         Quoter: "時".repeat(32),
         AnonymiseFileNames: "時".repeat(64),
-        AutoZipper: Array(28).fill("." + "時".repeat(16)).join(",")
+        AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),
+        MessageFetchTimer: "#ffffff"
     };
     for (const field of portableSettingFields) {
         let value = false;
@@ -292,7 +293,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.validateNumber) value = Number.MAX_VALUE;
         else if (field.choices) value = field.choices.reduce((a, b) =>
             Buffer.byteLength(JSON.stringify(a)) >= Buffer.byteLength(JSON.stringify(b)) ? a : b);
-        assert.ok(isPortableSettingValue(field, value));
+        assert.ok(isPortableSettingValue(field, value), field.key);
         writePortableSetting(plugins[field.plugin] ??= {}, field, value);
     }
     const revision = '"9007199254740991-' + "A".repeat(43) + '"';
