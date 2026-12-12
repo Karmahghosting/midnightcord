@@ -16,6 +16,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 
 - **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. ShowID affiche aussi l’identifiant dans l’onglet principal du profil quand le SDK le fournit.
 - **MutualGroupDMs** ajoute l’onglet **Groupes en commun** au profil. Son bouton ouvre les groupes de DM partagés visibles dans le cache du compte actif. La copie du lien vérifie à nouveau le groupe.
+- **Expressions du message** reprend la sélection d’ExpressionCloner. Active le module dans les paramètres, puis ouvre son entrée dans le menu d’un message pour lister les émojis personnalisés visibles, les réactions et les stickers. La vue permet de copier le lien de l’élément ou de l’ouvrir dans le navigateur. Le menu du sélecteur d’expressions et l’import dans un serveur restent à porter.
 - **CopyStickerLinks** et **ViewRaw** s’ouvrent depuis le menu d’un message. Le premier donne accès aux stickers visibles. ViewRaw affiche les métadonnées et le texte du message chargé. Les signatures d’URL sont retirées et les secrets détectés sont masqués.
 - **Unindent**, **TalkInReverse**, **WriteUpperCase** et **SendTimestamps** traitent le texte au moment de l’envoi. TalkInReverse se contrôle depuis la zone de saisie. `/midnightcord-horodatage` permet aussi de copier un horodatage complet. SecretGuard vérifie le texte initial comme le texte transformé.
 - **MessageLogger** ouvre un journal local des modifications et suppressions dans un salon textuel de serveur. Active le module dans les paramètres, sélectionne **Ouvrir le journal des messages** dans les paramètres ou dans Backpack, puis confirme le salon. Le menu d’un message permet de suivre aussi un message déjà visible, d’afficher son historique ou de l’effacer. La vue du salon filtre les modifications et suppressions et propose un champ de recherche. Les différences peuvent être affichées en ligne ou dans deux vues séparées depuis les paramètres. Celui-ci reste en mémoire et s’efface après 30 minutes, au changement de salon ou de compte, ou avec `/midnightcord-journal effacer`. Il vérifie les messages dans le cache du compte actif et masque les textes sensibles détectés. Les options Classic de modification, de suppression et d’exclusion de ses propres messages ou modifications sont portables. Cette version requiert les vues révocables et le contexte du salon fournis par le SDK candidat.
@@ -223,6 +224,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-NotificationVolume.wasm* ajout
 Le composant optionnel *dist/sunbird/Midnightcord-QuietHoursSounds.wasm* coupe les sons et les sonneries de Discord sur la plage horaire choisie. Le volume habituel revient à la fin de la plage. [Compilation et réglages](./quiet-hours/README.md)
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
+
+Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton indicateur de saisie. Active-le dans la liste des plugins de Sunbird, puis choisis le comportement par défaut et les exceptions par identifiant de salon ou de DM dans ses paramètres natifs.
 
 Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
 

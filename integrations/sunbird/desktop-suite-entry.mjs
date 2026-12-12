@@ -12,6 +12,7 @@ import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
 import { registerExportDm } from "./export-dm.mts";
+import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
@@ -62,6 +63,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
+        [registerExpressionPreview(host), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
