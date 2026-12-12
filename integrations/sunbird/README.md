@@ -205,7 +205,7 @@ Pour restaurer le volume, les filtres du journal vocal ou l’affichage de l’�
 
 **CopyProfileColors** copie les deux couleurs du profil global depuis le menu utilisateur lorsque Sunbird peut lire le profil du compte sélectionné.
 
-**SaveProfile** exporte les champs disponibles dans le cache du profil actif avec `/midnightcord-sauvegarder-profil`. Le JSON local contient le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. La réapplication d’un profil dépend des capacités natives de Sunbird.
+**SaveProfile** permet de nommer, consulter, renommer et supprimer des sauvegardes locales depuis **Gérer mes profils sauvegardés** dans les paramètres et depuis Backpack. Compare une sauvegarde au profil actif ou exporte-la en JSON si le sélecteur d’enregistrement est disponible. Les sauvegardes contiennent le nom d’affichage, les empreintes des images et la couleur d’accent lorsqu’ils sont disponibles. `/midnightcord-sauvegarder-profil` exporte directement le profil actif. La réapplication d’un profil dépend des capacités natives de Sunbird.
 
 **SaveVideos** enregistre une vidéo MP4 ou WebM jointe au message sélectionné, jusqu’à 8 Mio. Le menu du message ouvre le choix de la pièce jointe, puis le sélecteur d’enregistrement de Sunbird.
 
