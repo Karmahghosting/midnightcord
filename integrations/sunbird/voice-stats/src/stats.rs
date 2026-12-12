@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-const MAX_ACTIVE: usize = 128;
+pub(crate) const MAX_ACTIVE: usize = 128;
 pub(crate) const MAX_TOTALS: usize = 256;
 pub(crate) const MAX_STORAGE_BYTES: usize = 12_288;
 const MAX_TOTAL_MS: u64 = 10 * 366 * 24 * 60 * 60 * 1_000;
@@ -101,6 +101,8 @@ impl Tracker {
 
     pub(crate) fn owner(&self) -> Option<u64> { self.owner }
 
+    pub(crate) fn room(&self) -> Option<Room> { self.call.map(|call| call.room) }
+
     pub(crate) fn ready(&mut self, owner: u64, device: u64) {
         if self.owner == Some(owner) && self.gateway_device != Some(device) {
             self.gateway_device = Some(device);
@@ -148,6 +150,32 @@ impl Tracker {
                 Location::Left(guild) if guild == room.guild => { self.present.remove(&update.user); }
                 _ => {}
             }
+        }
+    }
+
+    pub(crate) fn seed_guild_roster(&mut self, now: u64, owner: u64, room: Room, device: u64, present: BTreeSet<u64>) {
+        if self.owner != Some(owner) || room.guild.is_none() || present.len() > MAX_ACTIVE
+            || present.contains(&owner) || present.iter().any(|&user| !is_id(user))
+        {
+            return;
+        }
+        let witnessed = Call { room, device };
+        if self.call.is_none() {
+            self.observe_own(now, &Update { user: owner, device: Some(device), location: Location::Joined(room) });
+        }
+        if self.call != Some(witnessed) {
+            return;
+        }
+        self.advance(now);
+        self.present = present;
+    }
+
+    pub(crate) fn end_guild_call(&mut self, owner: u64, guild: u64, now: u64) {
+        if self.owner == Some(owner) && self.call.is_some_and(|call| call.room.guild == Some(guild)) {
+            self.advance(now);
+            self.call = None;
+            self.pending = None;
+            self.present.clear();
         }
     }
 
@@ -231,6 +259,53 @@ mod tests {
 
     fn update(user: u64, device: Option<u64>, location: Location) -> Update {
         Update { user, device, location }
+    }
+
+    #[test]
+    fn a_verified_guild_roster_begins_at_observation_and_replaces_absent_peers() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        stats.ready(OWNER, DEVICE);
+        stats.advance(1_000);
+        stats.seed_guild_roster(4_000, OWNER, HERE, DEVICE, BTreeSet::from([PEER]));
+        assert!(stats.room() == Some(HERE));
+        assert_eq!(stats.preview_seconds(OWNER, PEER, 5_000), 1);
+        stats.seed_guild_roster(6_000, OWNER, HERE, DEVICE, BTreeSet::from([OTHER]));
+        stats.advance(8_000);
+        assert_eq!(stats.seconds(OWNER, PEER), 2);
+        assert_eq!(stats.seconds(OWNER, OTHER), 2);
+    }
+
+    #[test]
+    fn snapshots_and_guild_removals_cannot_change_another_call_or_account() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        stats.ready(OWNER, DEVICE);
+        stats.seed_guild_roster(1_000, OWNER, HERE, DEVICE + 1, BTreeSet::from([PEER]));
+        stats.seed_guild_roster(1_000, OTHER, HERE, DEVICE, BTreeSet::from([PEER]));
+        assert!(stats.room().is_none());
+        stats.seed_guild_roster(1_000, OWNER, HERE, DEVICE, BTreeSet::from([PEER]));
+        stats.seed_guild_roster(2_000, OWNER, NEXT, DEVICE, BTreeSet::from([OTHER]));
+        stats.seed_guild_roster(3_000, OWNER, HERE, DEVICE + 1, BTreeSet::from([OTHER]));
+        stats.end_guild_call(OWNER, HERE.guild.unwrap() + 1, 4_000);
+        stats.end_guild_call(OTHER, HERE.guild.unwrap(), 5_000);
+        assert!(stats.room() == Some(HERE));
+        stats.end_guild_call(OWNER, HERE.guild.unwrap(), 6_000);
+        assert!(stats.room().is_none());
+        stats.advance(8_000);
+        assert_eq!(stats.seconds(OWNER, PEER), 5);
+        assert_eq!(stats.seconds(OWNER, OTHER), 0);
+    }
+
+    #[test]
+    fn an_explicit_local_join_can_confirm_a_snapshot_with_a_distinct_device() {
+        let mut stats = Tracker::new(Some(OWNER), Totals::default());
+        stats.ready(OWNER, DEVICE);
+        stats.requested_join(OWNER, HERE.channel, 1_000);
+        stats.seed_guild_roster(2_000, OWNER, NEXT, DEVICE + 1, BTreeSet::from([PEER]));
+        assert!(stats.room().is_none());
+        stats.seed_guild_roster(3_000, OWNER, HERE, DEVICE + 1, BTreeSet::from([PEER]));
+        assert!(stats.room() == Some(HERE));
+        stats.advance(5_000);
+        assert_eq!(stats.seconds(OWNER, PEER), 2);
     }
 
     #[test]

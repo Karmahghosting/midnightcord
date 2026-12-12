@@ -11,11 +11,12 @@ use sunbird::plugin::{
     types::Place,
     ui::{
         Action, Choice, Component, Dialog, DialogSize, MenuAction, MenuTarget, Mounted, Node,
-        ProfileTab, Text, TextStyle, add_menu_action, add_profile_tab, open_dialog, toast,
+        ProfileTab, Text, TextStyle, add_menu_action, add_profile_tab, current_place, open_dialog, toast,
     },
 };
 use sunbird_sdk::Event;
 
+use crate::guild_roster::{RosterValue, read_roster};
 use crate::native_view::{MenuOffer, active_tick};
 use crate::stats::{Location, MAX_STORAGE_BYTES, MAX_TOTALS, Room, Totals, Tracker, Update, format_seconds, is_id};
 
@@ -26,6 +27,7 @@ const PROFILE: u32 = 4;
 const TICK: u32 = 5;
 const USER_MENU: u32 = 6;
 const VIEW_TICK: u32 = 7;
+const GUILD_ROSTER: u32 = 9;
 #[cfg(feature = "local-voice-intent")]
 const JOIN_REQUEST: u32 = 8;
 const FIRST_PROFILE_VIEW: u32 = 10;
@@ -197,6 +199,27 @@ fn id(payload: &Value, field: &str) -> Option<u64> {
     payload.get(field)?.unsigned().filter(|&id| is_id(id))
 }
 
+impl RosterValue for Value {
+    fn field(&self, key: &str) -> Option<Self> { self.get(key) }
+    fn id(&self) -> Option<u64> { self.unsigned() }
+    fn array(&self) -> Option<Vec<Self>> { (self.kind() == Kind::Array).then(|| self.items()) }
+    fn is_null(&self) -> bool { self.kind() == Kind::Null }
+    fn is_false(&self) -> bool { self.boolean() == Some(false) }
+}
+
+fn observe_guild_roster(tracker: &mut Tracker, value: &Value, owner: u64, now: u64) {
+    let room = tracker.room().or_else(|| {
+        let place = current_place();
+        Some(Room { channel: place.channel?, guild: Some(place.guild?) })
+    });
+    if let Some(room) = room
+        && let Some((own, peers)) = read_roster(value, owner, room)
+        && let Some(device) = device_tag(&own)
+    {
+        tracker.seed_guild_roster(now, owner, room, device, peers);
+    }
+}
+
 fn parse_guild(payload: &Value, inherited: Option<u64>) -> Option<Option<u64>> {
     match payload.get("guild_id") {
         Some(value) if value.kind() == Kind::Null => Some(None),
@@ -273,6 +296,8 @@ impl Plugin for MidnightcordVoiceStats {
         }
         let mut subscriptions = vec![subscribe(READY, Event::Ready.name(), scope)?, subscribe(VOICE, Event::VoiceStateUpdate.name(), scope)?];
         if let Ok(batch) = subscribe(BATCH, Event::VoiceStateUpdateBatch.name(), scope) { subscriptions.push(batch); }
+        subscriptions.extend([Event::GuildCreate, Event::GuildDelete].into_iter()
+            .filter_map(|event| subscribe(GUILD_ROSTER, event.name(), scope).ok()));
         #[cfg(feature = "local-voice-intent")]
         let local_join = sunbird::plugin::ui::hook_voice_join_requests(JOIN_REQUEST).ok();
         STATE.with_borrow_mut(|state| {
@@ -314,6 +339,12 @@ impl Plugin for MidnightcordVoiceStats {
                 let mut budget = MAX_BATCH;
                 batch_updates(&value, None, 0, &mut budget, &mut updates);
                 if !updates.is_empty() { state.tracker.observe(now, &updates); }
+            } else if tag == GUILD_ROSTER {
+                if payload.event() == Event::GuildDelete.name() {
+                    if let Some(guild) = id(&value, "id") { state.tracker.end_guild_call(owner, guild, now); }
+                } else {
+                    observe_guild_roster(&mut state.tracker, &value, owner, now);
+                }
             }
             state.refresh_view();
         });
