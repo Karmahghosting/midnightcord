@@ -199,13 +199,17 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(f.queryCalls, []);
 });
 
-test("AI restores only its switch and creativity when the local transport is available", async () => {
+test("AI and message translation restore their portable settings without connecting", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         fetchLoopback() { assert.fail("Importing AI settings must never connect to the companion"); }
     });
     const restore = f.commands.get("midnightcord-restaurer");
+    assert.equal(f.values.translateMessageEnabled, false);
     const data = new TextEncoder().encode(JSON.stringify({
-        plugins: { MidnightcordAI: { enabled: true, temperature: 0.5, provider: "custom", systemPrompt: "Local preference" } }
+        plugins: {
+            MidnightcordAI: { enabled: true, temperature: 0.5, provider: "custom", systemPrompt: "Local preference" },
+            Translate: { enabled: true }
+        }
     }));
     await restore.execute("", {
         currentUserId: null, channelId: "223456789012345678",
@@ -215,10 +219,17 @@ test("AI restores only its switch and creativity when the local transport is ava
     assert.equal(f.values.midnightcordAIEnabled, true);
     assert.equal(f.values.midnightcordAIKeepHistory, false);
     assert.equal(f.values.midnightcordAITemperature, "0.5");
+    assert.equal(f.values.translateMessageEnabled, true);
     assert.ok(f.commands.has("midnightcord-ai"));
+    const translate = f.messageActions.find(action => action.label === "Traduire le message");
+    const messageId = "923456789012345678";
+    const channelId = "223456789012345678";
+    assert.equal(translate.visible({ currentUserId: account, channelId, messageId,
+        message: { id: messageId, channel_id: channelId, guild_id: "323456789012345678", content: "Bonjour." } }), true);
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.MidnightcordAI, { enabled: true, temperature: 0.5 });
+    assert.deepEqual(f.copies.at(-1).plugins.Translate, { enabled: true });
 });
 
 test("the desktop ViewIcons menus follow the shared setting without reading the cache during menu creation", async () => {

@@ -151,6 +151,56 @@ test("Midnightcord AI gates on public native capabilities and previews the provi
     assert.equal(f.storage.size, 0);
 });
 
+test("native settings can connect the companion without a chat command", async () => {
+    const f = fixture();
+    f.mount();
+    f.schema.midnightcordAIOpen.onPress();
+    const entry = f.pages.at(-1).spec.sections.find(section => section.type === "input");
+    assert.equal(entry.label, "Code de connexion local");
+    assert.deepEqual(f.requests, []);
+    entry.onSubmit(code);
+    await until(() => f.pages.length === 2);
+    assert.deepEqual(f.requests.map(({ path }) => path), [route]);
+    assert.deepEqual(f.replies, []);
+    assert.doesNotMatch(JSON.stringify(f.pages), /mca1\./u);
+    assert.ok(f.pages[0].revoked);
+
+    entry.onSubmit(code);
+    await nextTurn();
+    assert.equal(f.requests.length, 1);
+});
+
+test("the translation bridge owns one validated Ollama job and cancels only its own id", async () => {
+    const f = fixture();
+    const { getTranslationCompanion } = f.mount();
+    const selected = { account: alice, channel };
+    assert.equal(getTranslationCompanion(selected), undefined);
+    await f.command("connecter", { code });
+    const connection = getTranslationCompanion(selected);
+    assert.ok(connection?.isCurrent());
+    assert.equal(getTranslationCompanion({ ...selected, channel: otherChannel }), undefined);
+    assert.equal(f.requests.length, 1);
+
+    const otherJob = "f".repeat(32);
+    const payload = { temperature: 0, turns: [{ role: "user", content: "Bonjour." }] };
+    assert.equal((await connection.read(otherJob)).status, 409);
+    await connection.cancel(otherJob);
+    assert.equal((await connection.start({ temperature: 0, turns: [
+        { role: "user", content: "Avant" }, { role: "assistant", content: "Après" }, ...payload.turns
+    ] })).status, 409);
+    assert.equal(f.requests.length, 1);
+
+    assert.equal((await connection.start(payload)).status, 202);
+    assert.equal((await connection.start(payload)).status, 409);
+    f.goTo(otherChannel);
+    assert.equal((await connection.read(id)).status, 409);
+    assert.equal(connection.isCurrent(), false);
+    await connection.cancel(id);
+    await connection.cancel(id);
+    assert.deepEqual(f.requests.map(({ path }) => path), [route, post, cancel]);
+    assert.equal(f.storage.size, 0);
+});
+
 test("a selected message stays local until the user sends its preview, with explicit refresh after completion", async () => {
     const f = fixture();
     f.mount();

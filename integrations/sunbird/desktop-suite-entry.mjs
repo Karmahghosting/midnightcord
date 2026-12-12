@@ -36,6 +36,7 @@ import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
 import { registerTimezones } from "./timezones.mts";
+import { registerTranslateMessage } from "./translate-message.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
@@ -55,6 +56,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     registerViewIconsMenus(host, readViewIconOptions);
+    const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
@@ -74,7 +76,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageLogger(host, preferences.MessageLogger), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
-        [registerMidnightcordAI(host, preferences.MidnightcordAI), "midnightcordAIEnabled"],
+        [ai, "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
@@ -86,6 +88,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
         [registerTimezones(host, moment.tz, preferences.Timezones), "timezonesEnabled"],
+        [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
             ? registerWasmSettingsBackup(host) : undefined]

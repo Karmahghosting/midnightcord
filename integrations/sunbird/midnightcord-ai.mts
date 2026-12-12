@@ -23,7 +23,12 @@ type Link = { account: string; code: string; provider: AiDescriptor; expires: nu
 type Job = { link: Link; scope: Scope; id?: string; };
 
 interface Host {
-    settings: { define(schema: { midnightcordAIEnabled: Switch; midnightcordAIKeepHistory: Switch; midnightcordAITemperature: Select; }): {
+    settings: { define(schema: {
+        midnightcordAIEnabled: Switch;
+        midnightcordAIKeepHistory: Switch;
+        midnightcordAITemperature: Select;
+        midnightcordAIOpen: { type: "button"; title: string; onPress(): void; };
+    }): {
         readonly midnightcordAIEnabled: boolean;
         readonly midnightcordAIKeepHistory: boolean;
         readonly midnightcordAITemperature: string;
@@ -94,7 +99,8 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
             type: "select", title: "Créativité de Midnightcord AI",
             default: temperatures.includes(defaultsTemperature) ? defaultsTemperature : "0.7",
             options: temperatures.map(value => ({ value, label: value }))
-        }
+        },
+        midnightcordAIOpen: { type: "button", title: "Ouvrir Midnightcord AI", onPress: openPanel }
     });
 
     function scope(context?: Place): Scope | undefined {
@@ -113,6 +119,35 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
 
     function connection(selected: Scope) {
         if (link?.account === selected.account && link.expires > now()) return link;
+    }
+
+    function getTranslationCompanion(selected: Scope) {
+        const current = connection(selected);
+        if (!current || current.provider.provider !== "ollama" || !valid(selected)) return;
+        const isCurrent = () => valid(selected) && connection(selected) === current;
+        let started = false;
+        let nativeJobId: string | undefined;
+        return {
+            provider: current.provider, isCurrent,
+            async start(input: AiPayload) {
+                const payload = aiPayload(input);
+                if (started || payload?.turns.length !== 1 || !isCurrent()) return { status: 409 };
+                started = true;
+                const result = await request(current.code, "/chat", payload);
+                const id = result.payload?.id;
+                if (result.status === 202 && typeof id === "string" && aiJobPattern.test(id)) nativeJobId = id;
+                return result;
+            },
+            async read(id: string) {
+                if (!nativeJobId || id !== nativeJobId || !isCurrent()) return { status: 409 };
+                return request(current.code, "/chat/" + id);
+            },
+            async cancel(id: string) {
+                if (!nativeJobId || id !== nativeJobId) return;
+                nativeJobId = undefined;
+                await request(current.code, "/chat/" + id + "/cancel", {});
+            }
+        };
     }
 
     async function request(code: string, path: string, body?: AiPayload | Record<string, never>) {
@@ -198,6 +233,11 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         }
     }
 
+    function openPanel() {
+        const selected = scope();
+        if (selected) show(selected);
+    }
+
     function show(selected: Scope, pendingText?: string) {
         if (!valid(selected)) return;
         closePage();
@@ -209,8 +249,14 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         const pending = job?.link === current && job?.scope.channel === selected.channel ? job : undefined;
         const send = (text: string) => { if (ready()) void submit(text, selected); };
 
-        if (!current) sections.push({ type: "text", text: unconnected });
-        else {
+        if (!current) {
+            if (ui.supportsRevocablePageInput === true) {
+                sections.push({ type: "text", text: "Démarre le compagnon et saisis son code pour connecter le fournisseur." },
+                    { type: "input", label: "Code de connexion local", maxLength: 48, onSubmit(code) {
+                        if (ready()) void pair(code, selected);
+                    } });
+            } else sections.push({ type: "text", text: unconnected });
+        } else {
             const provider = aiProviders[current.provider.provider].label + " · " + current.provider.model;
             sections.push({ type: "text", text: provider });
             if (pendingText) {
@@ -375,9 +421,7 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
 
     return {
         title, description: "Consulte le fournisseur IA connecté depuis un panneau privé.",
-        buttons: [{ label: "Ouvrir Midnightcord AI", onPress() {
-            const selected = scope();
-            if (selected) show(selected);
-        } }]
+        buttons: [{ label: "Ouvrir Midnightcord AI", onPress: openPanel }],
+        getTranslationCompanion
     };
 }

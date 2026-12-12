@@ -35,6 +35,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MutualGroupDMs: "mutualGroupDmsEnabled",
     FriendTags: "friendTagsEnabled",
     MidnightcordAI: "midnightcordAIEnabled",
+    Translate: "translateMessageEnabled",
     Timezones: "timezonesEnabled",
     MusicControls: "musicControlsEnabled",
     FindReply: "findReplyEnabled",
