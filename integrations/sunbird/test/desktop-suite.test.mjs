@@ -203,6 +203,7 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.replyPingControlWhitelist.type, "text");
     assert.equal(f.descriptor.messageLoggerIgnoreWebhooks.default, true);
     assert.equal(f.descriptor.messageLoggerArchiveRetention.default, "86400000");
+    assert.equal(f.descriptor.messageLoggerCacheLimit.default, "128");
     assert.ok(f.menuActions.some(action => action.label === "Ouvrir dans un nouvel onglet"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
     assert.equal(f.descriptor.serverSearchEnabled.type, "switch");
@@ -582,13 +583,14 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
         options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
             plugins: {
                 QuickReply: { enabled: true, shouldMention: 0, ignoreBlockedAndIgnored: true },
-                MessageLoggerEnhanced: { sortNewest: false, ignoreWebhooks: false }
+                MessageLoggerEnhanced: { sortNewest: false, ignoreWebhooks: false, cacheLimit: 64 }
             }
         })) } }, reply() {}
     });
     assert.equal(f.values.quickReplyShouldMention, "0");
     assert.equal(f.values.messageLoggerSortNewest, false);
     assert.equal(f.values.messageLoggerIgnoreWebhooks, false);
+    assert.equal(f.values.messageLoggerCacheLimit, "64");
     const up = f.shortcuts.find(shortcut => shortcut.key === "up");
     assert.equal(up.ctrl, true);
     up.run();

@@ -13,16 +13,19 @@ use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
+use crate::view::{CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
 use crate::voice_batch::{BatchValue, VoiceBatchFeed, read_batch};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
     json::{Kind, Value},
+    settings::{Kind as SettingKind, Spec, SwitchSpec, Value as SettingValue, define, get},
     stores::{Cell, sql},
     types::Place,
     ui::{
-        Action as MenuHandle, Button, ButtonStyle, Choice, Component, MenuAction, MenuTarget, Mounted,
-        Node, Panel, PanelButton, UiError, UserPanel, add_menu_action, add_user_panel, mount, toast,
+        Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize,
+        MenuAction, MenuTarget, Mounted, Node, Panel, PanelButton, Space, Stack, Text, TextStyle,
+        UiError, UserPanel, add_menu_action, add_user_panel, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::{Event, Slot};
@@ -34,61 +37,163 @@ const HEADER: u32 = 4;
 const RELATIONSHIP_CHANGE: u32 = 5;
 const READ_BLOCKED: u32 = 1;
 const FIRST_PANEL_TAG: u32 = 10;
-const PAGE_SIZE: usize = 3;
-
-const RECENT: u32 = 0;
-const OLDER: u32 = 1;
-const CLOSE: u32 = 2;
-const PANEL_TAG_COUNT: u32 = 3;
+const OPEN_KEY: &str = "openVoiceChannelLog";
+const LOG_TITLE: &str = "Journal vocal";
 
 const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
 
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-    #[setting(key = "logJoinLeave", title = "Arrivées et départs observés", default = true)]
-    log_join_leave: bool,
-    #[setting(
-        key = "logSoundboard",
-        title = "Sons du soundboard",
-        description = "Journalise les sons dans ton appel si Sunbird reçoit ces événements.",
-        default = true
-    )]
-    log_soundboard: bool,
-    #[setting(key = "logMuteDeafen", title = "Micro et son coupés (client et serveur)", default = true)]
-    log_mute_deafen: bool,
-    #[setting(key = "logVideo", title = "Caméras", default = true)]
-    log_video: bool,
-    #[setting(key = "logStream", title = "Partages d’écran", default = true)]
-    log_stream: bool,
-    #[setting(
-        key = "ignoreBlockedUsers",
-        title = "Ignorer les utilisateurs bloqués",
-        description = "Vérifie le cache du compte actif avant de consigner les autres participants.",
-        default = false
-    )]
-    ignore_blocked_users: bool,
+struct Switch {
+    key: &'static str,
+    title: &'static str,
+    description: Option<&'static str>,
+    default: bool,
 }
 
-impl From<Options> for Filters {
-    fn from(value: Options) -> Self {
-        Self {
-            join_leave: value.log_join_leave,
-            soundboard: value.log_soundboard,
-            mute_deafen: value.log_mute_deafen,
-            video: value.log_video,
-            stream: value.log_stream,
+impl Switch {
+    const fn new(key: &'static str, title: &'static str) -> Self {
+        Self { key, title, description: None, default: true }
+    }
+
+    fn spec(&self) -> Spec {
+        Spec {
+            key: self.key.to_owned(), title: self.title.to_owned(),
+            description: self.description.map(str::to_owned),
+            kind: SettingKind::Switch(SwitchSpec { default: self.default, holds: None }),
+        }
+    }
+
+    fn load(&self) -> bool {
+        match get(self.key) {
+            SettingValue::Switch(on) => on,
+            _ => self.default,
         }
     }
 }
 
-struct LogPanel {
+const JOIN_LEAVE: Switch = Switch::new("logJoinLeave", "Arrivées et départs observés");
+const SOUNDBOARD: Switch = Switch {
+    description: Some("Journalise les sons dans ton appel si Sunbird reçoit ces événements."),
+    ..Switch::new("logSoundboard", "Sons du soundboard")
+};
+const MUTE_DEAFEN: Switch = Switch::new("logMuteDeafen", "Micro et son coupés (client et serveur)");
+const VIDEO: Switch = Switch::new("logVideo", "Caméras");
+const STREAM: Switch = Switch::new("logStream", "Partages d’écran");
+const IGNORE_BLOCKED: Switch = Switch {
+    description: Some("Vérifie le cache du compte actif avant de consigner les autres participants."),
+    default: false,
+    ..Switch::new("ignoreBlockedUsers", "Ignorer les utilisateurs bloqués")
+};
+
+fn define_settings() {
+    define(&[
+        Spec {
+            key: OPEN_KEY.to_owned(),
+            title: "Ouvrir le journal vocal".to_owned(),
+            description: Some("Affiche les événements confirmés de ton appel en cours.".to_owned()),
+            kind: SettingKind::Button(None),
+        },
+        JOIN_LEAVE.spec(), SOUNDBOARD.spec(), MUTE_DEAFEN.spec(), VIDEO.spec(), STREAM.spec(), IGNORE_BLOCKED.spec(),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Panel,
+    Dialog,
+}
+
+struct LogDialog {
+    _mounted: Mounted,
+    title: Node,
+    text: Node,
+    recent: Node,
+    older: Node,
+}
+
+fn dialog_text(value: String, style: TextStyle) -> Component {
+    Component::Text(Text { value, style, color: None })
+}
+
+fn dialog_button(label: &str, disabled: bool) -> Component {
+    Component::Button(Button {
+        label: label.to_owned(), icon: None, style: ButtonStyle::Secondary, active: false, disabled,
+    })
+}
+
+impl LogDialog {
+    fn open(tag: u32, content: &Panel) -> Result<Self, UiError> {
+        let root = Node::create(tag + DIALOG, &Component::Column(Stack {
+            gap: Space::Sm, align: Align::Stretch, wrap: false,
+        }))?;
+        let title = Node::create(tag + DIALOG, &Self::page_label(content))?;
+        let text = Node::create(tag + DIALOG, &dialog_text(content.subtitle.clone(), TextStyle::Body))?;
+        root.insert(&title, None);
+        root.insert(&text, None);
+
+        let actions = Node::create(tag + DIALOG, &Component::Row(Stack {
+            gap: Space::Sm, align: Align::Center, wrap: true,
+        }))?;
+        let recent = Node::create(tag + RECENT, &dialog_button("Récent", !Self::has_action(content, tag + RECENT)))?;
+        let older = Node::create(tag + OLDER, &dialog_button("Ancien", !Self::has_action(content, tag + OLDER)))?;
+        let close = Node::create(tag + CLOSE, &dialog_button("Fermer", false))?;
+        actions.insert(&recent, None);
+        actions.insert(&older, None);
+        actions.insert(&close, None);
+        root.insert(&actions, None);
+
+        let mounted = open_dialog(&Dialog {
+            title: LOG_TITLE.to_owned(),
+            subtitle: None,
+            size: DialogSize::Medium,
+        }, &root, None)?;
+        Ok(Self { _mounted: mounted, title, text, recent, older })
+    }
+
+    fn page_label(content: &Panel) -> Component {
+        let page = content.title.strip_prefix(LOG_TITLE).and_then(|text| text.strip_prefix(" · "));
+        dialog_text(page.map_or_else(|| content.title.clone(), |page| format!("Page {page}")), TextStyle::Label)
+    }
+
+    fn has_action(content: &Panel, tag: u32) -> bool {
+        content.buttons.iter().any(|button| button.tag == tag)
+    }
+
+    fn update(&self, tag: u32, content: &Panel) {
+        let _ = self.title.update(&Self::page_label(content));
+        let _ = self.text.update(&dialog_text(content.subtitle.clone(), TextStyle::Body));
+        let _ = self.recent.update(&dialog_button("Récent", !Self::has_action(content, tag + RECENT)));
+        let _ = self.older.update(&dialog_button("Ancien", !Self::has_action(content, tag + OLDER)));
+    }
+}
+
+enum LogHandle {
+    Panel(UserPanel),
+    Dialog(LogDialog),
+}
+
+impl LogHandle {
+    fn surface(&self) -> Surface {
+        match self {
+            Self::Panel(_) => Surface::Panel,
+            Self::Dialog(_) => Surface::Dialog,
+        }
+    }
+
+    fn update(&self, tag: u32, content: &Panel) {
+        match self {
+            Self::Panel(panel) => panel.update(Some(content)),
+            Self::Dialog(dialog) => dialog.update(tag, content),
+        }
+    }
+}
+
+struct LogView {
     first_tag: u32,
-    account: u64,
-    room: Room,
+    scope: Scope,
     index: usize,
     revision: u64,
     blocked_ready: bool,
-    handle: UserPanel,
+    handle: LogHandle,
 }
 
 #[derive(Default)]
@@ -99,8 +204,8 @@ struct State {
     menu: Option<MenuHandle>,
     header: Option<Mounted>,
     tried_header: bool,
-    panel: Option<LogPanel>,
-    next_panel_tag: u32,
+    view: Option<LogView>,
+    next_view_tag: u32,
     journal: Journal,
     filters: Option<Filters>,
     ignore_blocked: bool,
@@ -113,14 +218,18 @@ thread_local! {
 }
 
 impl State {
-    fn set_options(&mut self, account: Option<u64>, options: Options) {
-        if self.ignore_blocked != options.ignore_blocked_users {
-            self.ignore_blocked = options.ignore_blocked_users;
-            if self.ignore_blocked {
+    fn load_options(&mut self, account: Option<u64>) {
+        let ignore_blocked = IGNORE_BLOCKED.load();
+        if self.ignore_blocked != ignore_blocked {
+            self.ignore_blocked = ignore_blocked;
+            if ignore_blocked {
                 self.journal.retain_people(|user| Some(user) == account);
             }
         }
-        self.filters = Some(options.into());
+        self.filters = Some(Filters {
+            join_leave: JOIN_LEAVE.load(), soundboard: SOUNDBOARD.load(), mute_deafen: MUTE_DEAFEN.load(),
+            video: VIDEO.load(), stream: STREAM.load(),
+        });
     }
 
     fn blocked_ready(&self) -> bool {
@@ -130,9 +239,11 @@ impl State {
     fn allows_peer(&self, account: u64, room: Room, user: u64) -> bool {
         !self.ignore_blocked || self.blocked.allows(Scope { account, room }, user)
     }
-    fn close_panel(&mut self) {
-        if let Some(panel) = self.panel.take() {
-            panel.handle.update(None);
+    fn close_view(&mut self) {
+        if let Some(view) = self.view.take()
+            && let LogHandle::Panel(panel) = view.handle
+        {
+            panel.update(None);
         }
     }
 
@@ -152,18 +263,18 @@ impl State {
             subscribe(tag, EFFECT_EVENT, Filter { channel: Some(room.channel), guild: room.guild, author: None }).ok()
         });
         let Some(room) = room else {
-            self.close_panel();
+            self.close_view();
             self.header = None;
             self.tried_header = false;
             return;
         };
-        if self.panel.as_ref().is_some_and(|panel| panel.room != room || Some(panel.account) != account) {
-            self.close_panel();
+        if self.view.as_ref().is_some_and(|view| view.scope.room != room || Some(view.scope.account) != account) {
+            self.close_view();
         }
         if !self.tried_header {
             self.tried_header = true;
             self.header = Node::create(HEADER, &Component::Button(Button {
-                label: "Journal vocal".to_owned(),
+                label: LOG_TITLE.to_owned(),
                 icon: None,
                 style: ButtonStyle::Ghost,
                 active: false,
@@ -172,46 +283,56 @@ impl State {
         }
         let revision = self.journal.revision();
         let blocked_ready = self.blocked_ready();
-        if let Some(panel) = &mut self.panel && (panel.revision != revision || panel.blocked_ready != blocked_ready) {
-            panel.index = panel.index.min(last_page(&self.journal));
-            panel.handle.update(Some(&render_log(&self.journal, panel.index, panel.first_tag, blocked_ready)));
-            panel.revision = revision;
-            panel.blocked_ready = blocked_ready;
+        if let Some(view) = &mut self.view && (view.revision != revision || view.blocked_ready != blocked_ready) {
+            view.index = view.index.min(last_page(self.journal.entries().count()));
+            view.handle.update(view.first_tag, &render_log(&self.journal, view.index, view.first_tag, blocked_ready));
+            view.revision = revision;
+            view.blocked_ready = blocked_ready;
         }
     }
 
-    fn open(&mut self, account: u64, room: Room) -> Result<(), UiError> {
-        self.close_panel();
-        let first_tag = self.next_panel_tag.max(FIRST_PANEL_TAG);
-        self.next_panel_tag = first_tag.checked_add(PANEL_TAG_COUNT).unwrap_or(FIRST_PANEL_TAG);
+    fn open(&mut self, scope: Scope, surface: Surface) -> Result<(), UiError> {
+        if surface == Surface::Dialog
+            && self.view.as_ref().is_some_and(|view| view.scope == scope && view.handle.surface() == surface)
+        {
+            return Ok(());
+        }
+        self.close_view();
+        let first_tag = self.next_view_tag.max(FIRST_PANEL_TAG);
+        self.next_view_tag = first_tag.checked_add(TAG_COUNT).ok_or(UiError::Failed)?;
         let blocked_ready = self.blocked_ready();
-        let handle = add_user_panel(Some(&render_log(&self.journal, 0, first_tag, blocked_ready)))?;
-        self.panel = Some(LogPanel {
-            first_tag, account, room, index: 0, revision: self.journal.revision(), blocked_ready, handle,
+        let content = render_log(&self.journal, 0, first_tag, blocked_ready);
+        let handle = match surface {
+            Surface::Panel => LogHandle::Panel(add_user_panel(Some(&content))?),
+            Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content)?),
+        };
+        self.view = Some(LogView {
+            first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, handle,
         });
         Ok(())
     }
 
-    fn panel_press(&mut self, account: Option<u64>, tag: u32) {
-        let Some(panel) = &mut self.panel else { return };
-        if account != Some(panel.account) || self.journal.room(account) != Some(panel.room) {
-            return;
-        }
-        let index = match tag.checked_sub(panel.first_tag) {
-            Some(RECENT) => panel.index.saturating_sub(1),
-            Some(OLDER) => (panel.index + 1).min(last_page(&self.journal)),
-            Some(CLOSE) => return self.close_panel(),
-            _ => return,
-        };
-        if index != panel.index {
-            panel.index = index;
-            panel.handle.update(Some(&render_log(&self.journal, index, panel.first_tag, panel.blocked_ready)));
+    fn view_press(&mut self, account: Option<u64>, tag: u32) {
+        let Some(view) = &mut self.view else { return };
+        let action = page_press(view.scope, account, self.journal.room(account), view.first_tag, tag,
+            view.index, last_page(self.journal.entries().count()));
+        match action {
+            Some(Press::Close) => self.close_view(),
+            Some(Press::Page(index)) if index != view.index => {
+                view.index = index;
+                view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready));
+            }
+            _ => {}
         }
     }
-}
 
-fn last_page(journal: &Journal) -> usize {
-    journal.entries().count().saturating_sub(1) / PAGE_SIZE
+    fn dismiss(&mut self, tag: u32) {
+        if self.view.as_ref().is_some_and(|view| {
+            view.handle.surface() == Surface::Dialog && tag == view.first_tag + DIALOG
+        }) {
+            self.close_view();
+        }
+    }
 }
 
 fn write_entry(text: &mut String, entry: &Entry) {
@@ -251,9 +372,9 @@ fn write_entry(text: &mut String, entry: &Entry) {
 }
 
 fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bool) -> Panel {
-    let last = last_page(journal);
+    let last = last_page(journal.entries().count());
     let mut subtitle = String::new();
-    for entry in journal.entries().rev().skip(index * PAGE_SIZE).take(PAGE_SIZE) {
+    for entry in journal.entries().rev().skip(index * EVENTS_PER_PAGE).take(EVENTS_PER_PAGE) {
         write_entry(&mut subtitle, entry);
     }
     if !blocked_ready {
@@ -269,7 +390,7 @@ fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bo
     buttons.push(button(CLOSE, "Fermer"));
     Panel {
         image: None,
-        title: format!("Journal vocal · {}/{}", index + 1, last + 1),
+        title: format!("{LOG_TITLE} · {}/{}", index + 1, last + 1),
         subtitle,
         progress: None,
         buttons,
@@ -418,11 +539,16 @@ fn update(change: impl FnOnce(&mut State, Option<u64>)) {
     });
 }
 
-fn open_log(channel: Option<u64>) {
+fn open_log(channel: Option<u64>, surface: Surface) {
     update(|state, account| {
-        if let Some((account, room)) = account.zip(state.journal.room(account))
-            && channel.is_none_or(|channel| channel == room.channel)
-            && state.open(account, room).is_err()
+        let Some((account, room)) = account.zip(state.journal.room(account)) else {
+            if surface == Surface::Dialog {
+                toast("Aucun appel vocal confirmé pour le compte actif.");
+            }
+            return;
+        };
+        if channel.is_none_or(|channel| channel == room.channel)
+            && state.open(Scope { account, room }, surface).is_err()
         {
             toast("Impossible d’afficher le journal vocal sur cette version de Sunbird.");
         }
@@ -438,10 +564,10 @@ struct MidnightcordVoiceChannelLog;
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
     version: "0.1.0",
-    settings: Options,
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {
+        define_settings();
         let scope = Filter { channel: None, guild: None, author: None };
         let mut subscriptions = vec![
             subscribe(READY, Event::Ready.name(), scope)?,
@@ -451,7 +577,7 @@ impl Plugin for MidnightcordVoiceChannelLog {
             .into_iter().filter_map(|event| subscribe(RELATIONSHIP_CHANGE, event.name(), scope).ok()));
         let relationship_events = subscriptions.len() == 5;
         let action = MenuAction {
-            row: Choice { label: "Journal vocal".to_owned(), icon: None, danger: false },
+            row: Choice { label: LOG_TITLE.to_owned(), icon: None, danger: false },
             priority: 0,
             conditional: true,
             children: Vec::new(),
@@ -460,13 +586,19 @@ impl Plugin for MidnightcordVoiceChannelLog {
             state.subscriptions = subscriptions;
             state.relationship_events = relationship_events;
             state.menu = add_menu_action(MENU, MenuTarget::Channel, &action).ok();
-            state.set_options(account, Options::load());
+            state.load_options(account);
         });
         Ok(())
     }
 
-    async fn setting_changed(_key: OptionsKey, options: Options) {
-        update(|state, account| state.set_options(account, options));
+    async fn setting_changed(_key: String, _value: SettingValue) {
+        update(State::load_options);
+    }
+
+    async fn setting_pressed(key: String) {
+        if key == OPEN_KEY {
+            open_log(None, Surface::Dialog);
+        }
     }
 
     async fn gateway_event(tag: u32, payload: &Payload) {
@@ -558,17 +690,16 @@ impl Plugin for MidnightcordVoiceChannelLog {
 
     async fn menu_action(tag: u32, child: Option<u32>, target: MenuTarget, channel: u64) {
         if tag == MENU && child.is_none() && matches!(target, MenuTarget::Channel) {
-            open_log(Some(channel));
+            open_log(Some(channel), Surface::Panel);
         }
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
-        if matches!(event, UiEvent::Press) {
-            if tag == HEADER {
-                open_log(None);
-            } else if tag >= FIRST_PANEL_TAG {
-                update(|state, account| state.panel_press(account, tag));
-            }
+        match event {
+            UiEvent::Press if tag == HEADER => open_log(None, Surface::Panel),
+            UiEvent::Press if tag >= FIRST_PANEL_TAG => update(|state, account| state.view_press(account, tag)),
+            UiEvent::Dismissed if tag >= FIRST_PANEL_TAG => update(|state, _| state.dismiss(tag)),
+            _ => {}
         }
     }
 

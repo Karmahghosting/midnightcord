@@ -107,6 +107,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
         setPageSize(value) { settings.messageLoggerPageSize = value; schema.messageLoggerPageSize.onChange(); },
+        setCacheLimit(value) { settings.messageLoggerCacheLimit = value; schema.messageLoggerCacheLimit.onChange(); },
         setArchiveRetention(value) { settings.messageLoggerArchiveRetention = value; schema.messageLoggerArchiveRetention.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
@@ -1277,7 +1278,7 @@ test("ignores unrelated edits when retaining ghost-ping witnesses", async t => {
 });
 
 test("prunes revision tokens when old messages leave the bounded live journal", async t => {
-    const f = fixture();
+    const f = fixture({ cacheLimit: 32 });
     t.after(f.unload);
     f.setDetectGhostPings(true);
     await f.start();
@@ -1983,4 +1984,83 @@ test("watches an explicitly selected webhook only when its cache origin matches 
     f.run("afficher");
     assert.match(JSON.stringify(f.pages.at(-1).sections), /Témoin exact/);
     assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Témoin d’un autre webhook/);
+});
+
+test("bounds witnessed live baselines at the approved native cache limit", async t => {
+    const f = fixture({ cacheLimit: 32 });
+    t.after(f.unload);
+    assert.equal(f.settings.messageLoggerCacheLimit, "32");
+    await f.start();
+    assert.match(f.prompt.sheet.text, /32 messages au maximum/);
+    const ids = Array.from({ length: 34 }, (_, index) => String(623456789012345678n + BigInt(index)));
+    for (const [index, messageId] of ids.entries()) {
+        f.makeRecord(`Témoin ${index}`, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        if (index === 5) {
+            f.makeRecord("Témoin révisé", edited, ids[0]);
+            f.emit("edit", { id: ids[0], edited_timestamp: edited });
+            await f.tick();
+        }
+    }
+
+    const checkpoints = [ids[1], ids[2], ids[0], ids.at(-1)];
+    for (const messageId of checkpoints) f.makeRecord(undefined, null, messageId);
+    const before = f.reads.length;
+    f.emit("bulk", { ids: checkpoints });
+    await f.tick();
+    assert.deepEqual(f.reads.slice(before).map(row => row.messageId), [ids[0], ids.at(-1)]);
+    f.run("afficher", { options: { type: "delete" } });
+    const text = JSON.stringify(f.pages.at(-1).sections);
+    assert.match(text, /Témoin révisé/);
+    assert.match(text, /Témoin 33/);
+});
+
+test("requires renewed consent after changing the native cache limit and keeps approved archives", async t => {
+    const disk = new Map(), f = fixture({ cacheLimit: 1_000 }, disk);
+    t.after(f.unload);
+    assert.equal(f.settings.messageLoggerCacheLimit, "128");
+    await f.start();
+    f.makeRecord("Historique avant réglage");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [archive] = disk.values();
+    assert.equal(archive.entries[0].before, "Historique avant réglage");
+
+    f.setCacheLimit("32");
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.openInSettings();
+    await f.tick();
+    const pending = f.prompt;
+    f.setCacheLimit("64");
+    f.setCacheLimit("32");
+    pending.decide(0);
+    await f.tick();
+    const before = f.reads.length;
+    f.makeRecord("Sans accord");
+    f.emit("create");
+    assert.equal(f.reads.length, before);
+    assert.equal([...disk.values()][0], archive);
+
+    f.setCacheLimit("032");
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, pending);
+    f.setCacheLimit("64");
+    f.openInSettings();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /64 messages au maximum/);
+    f.prompt.decide(0);
+    await f.tick();
+    f.emit("create");
+    await f.tick();
+    assert.equal(f.reads.length, before + 1);
+    assert.equal([...disk.values()][0], archive);
 });

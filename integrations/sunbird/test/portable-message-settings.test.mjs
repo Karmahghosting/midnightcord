@@ -294,6 +294,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "ghostedMaxInactiveTimeMs") value = Math.max(...ghostedAgeChoices.map(({ value }) => value));
         else if (field.key === "quickReplyShouldMention") value = 2;
         else if (field.key === "messageLoggerPageSize") value = 20;
+        else if (field.key === "messageLoggerCacheLimit") value = 128;
         else if (field.key === "permissionsViewerSortOrder" || field.key === "pinDmsPinOrder") value = 1;
         else if (field.key === "recentDmSwitcherHistoryLimit") value = 50;
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);

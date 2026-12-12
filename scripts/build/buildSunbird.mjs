@@ -350,6 +350,11 @@ if (restoreJson) {
             description: "Midnightcord · Photo de profil ou bannière depuis une image jointe"
         },
         {
+            entry: "profile-sets-entry.mjs", name: "Midnightcord-ProfileSets.js",
+            permissions: "discord-read discord-write", platform: "windows-x86_64",
+            description: "Midnightcord · Profils d’images enregistrés"
+        },
+        {
             entry: "pause-invites-forever-entry.mjs", name: "Midnightcord-PauseInvitesForever.js",
             permissions: "discord-read discord-write", platform: "windows-x86_64",
             description: "Midnightcord · Suspension sans limite des invitations du serveur actif"
@@ -462,6 +467,7 @@ if (restoreJson) {
     console.log("Sunbird : dist/sunbird/Midnightcord-FindReply.js (navigation dans les réponses en cache).");
     console.log("Sunbird : dist/sunbird/Midnightcord-PermissionsViewer.js (lecture des permissions Discord).");
     console.log("Sunbird : dist/sunbird/Midnightcord-PreviewMessage.js (aperçu local via les pages révocables).");
+    console.log("Sunbird : dist/sunbird/Midnightcord-ProfileSets.js (application des images de profil depuis les réglages).");
     console.log("Sunbird : dist/sunbird/Midnightcord-MemberCount.js (comptage dans les infobulles).");
     if (nativeCloudLibraryUrl) console.log("Sunbird : dist/sunbird/Midnightcord-CloudBidirectional.js (pour la bibliothèque native x64 épinglée).");
 }

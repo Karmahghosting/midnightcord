@@ -122,6 +122,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerMessageLogger(host, {
             ...preferences.MessageLogger,
             ignoreWebhooks: preferences.MessageLoggerEnhanced?.ignoreWebhooks,
+            cacheLimit: preferences.MessageLoggerEnhanced?.cacheLimit,
             sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],

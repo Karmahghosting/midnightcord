@@ -4,7 +4,7 @@ import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeF
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { isGhostedAge } from "./ghosted-options.mjs";
-import { isMessageLoggerPageSize } from "./message-logger-options.mjs";
+import { isMessageLoggerCacheLimit, isMessageLoggerPageSize } from "./message-logger-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
@@ -288,6 +288,8 @@ export const portableSettingFields = [
     { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
     { plugin: "MessageLogger", option: "separatedDiffs", key: "messageLoggerSeparatedDiffs" },
     { plugin: "MessageLoggerEnhanced", option: "sortNewest", key: "messageLoggerSortNewest" },
+    { plugin: "MessageLoggerEnhanced", option: "cacheLimit", key: "messageLoggerCacheLimit",
+        validateNumber: isMessageLoggerCacheLimit, nativeNumericSelect: true },
     { plugin: "MessageLoggerEnhanced", option: "messagesToDisplayAtOnceInLogs", key: "messageLoggerPageSize",
         validateNumber: isMessageLoggerPageSize, nativeNumericSelect: true },
     { plugin: "NoReplyMention", option: "userList", key: "noReplyMentionUserList", validateText: isPortableReplyMentionIds },

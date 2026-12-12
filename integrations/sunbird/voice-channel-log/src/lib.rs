@@ -13,6 +13,8 @@ mod room_feed;
 mod soundboard;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod voice_batch;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod view;
 
 // The SDK settings derives resolve bindings from the crate root.
 #[cfg(target_arch = "wasm32")]

@@ -13,7 +13,9 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
-import { isMessageLoggerPageSize, messageLoggerPageSizes } from "./message-logger-options.mjs";
+import {
+    isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
+} from "./message-logger-options.mjs";
 import {
     filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery,
@@ -47,6 +49,7 @@ type Journal = {
     excludedChannels: readonly string[];
     ignoreBots: boolean;
     ignoreWebhooks: boolean;
+    cacheLimit: number;
     detectGhostPings: boolean;
     indexMedia: boolean;
     metadataUpdates: Map<string, object>;
@@ -71,7 +74,7 @@ type CommandOption = { name: string; description: string; type: "text"; maxLengt
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
     "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreWebhooks" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs" | "sortNewest", boolean
->> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; };
+>> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; cacheLimit?: number; };
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreWebhooks" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
     | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
@@ -88,9 +91,11 @@ type HistoryPage = {
 };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
-        & Partial<Record<LocalSetting, SettingButton>> & { messageLoggerPageSize: Select; messageLoggerArchiveRetention?: Select; }):
+        & Partial<Record<LocalSetting, SettingButton>> & {
+            messageLoggerPageSize: Select; messageLoggerCacheLimit: Select; messageLoggerArchiveRetention?: Select;
+        }):
         Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean> & {
-            messageLoggerPageSize: string; messageLoggerArchiveRetention?: string;
+            messageLoggerPageSize: string; messageLoggerCacheLimit: string; messageLoggerArchiveRetention?: string;
         }>
         & { messageLoggerSortNewest: boolean; }; };
     commands?: { register(command: {
@@ -123,7 +128,6 @@ interface Host {
 
 const title = "Journal des messages";
 const lifetime = 30 * 60_000;
-const maxTracked = 128;
 const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
@@ -207,6 +211,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         messageLoggerSortNewest: {
             type: "switch", title: "Afficher les événements les plus récents d’abord", default: preferences.sortNewest !== false, onChange: close
+        },
+        messageLoggerCacheLimit: {
+            type: "select", title: "Messages maximum suivis en mémoire",
+            default: String(isMessageLoggerCacheLimit(preferences.cacheLimit) ? preferences.cacheLimit : messageLoggerDefaultCacheLimit),
+            options: messageLoggerCacheLimits.map(limit => ({ label: String(limit), value: String(limit) })), onChange: stop
         },
         messageLoggerPageSize: {
             type: "select", title: "Événements par page dans le journal",
@@ -354,10 +363,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return settings.messageLoggerIgnoreWebhooks !== false;
     }
 
+    function currentCacheLimit() {
+        return messageLoggerCacheLimits.find(limit => String(limit) === settings.messageLoggerCacheLimit);
+    }
+
     function current(expected: Journal) {
         if (journal !== expected) return false;
         if (Date.now() >= expected.until || expected.ignoreBots !== ignoresBots() || expected.ignoreWebhooks !== ignoresWebhooks()
-            || !sameLogScope(expected.scope, selected())) {
+            || expected.cacheLimit !== currentCacheLimit() || !sameLogScope(expected.scope, selected())) {
             stop();
             return false;
         }
@@ -669,6 +682,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     async function start(scope: MessageLogScope) {
         if (journal && current(journal)) return display(journal);
         if (consent) return;
+        const cacheLimit = currentCacheLimit();
+        if (cacheLimit === undefined) return ui.toast?.("Choisis un nombre de messages suivis disponible dans les paramètres du journal.");
         const users = readExclusions(scope.accountId, "ignoreUsers");
         const channels = readExclusions(scope.accountId, "ignoreChannels");
         const guilds = readExclusions(scope.accountId, "ignoreGuilds");
@@ -683,6 +698,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const indexMedia = settings.messageLoggerIndexMedia === true;
         const ticket = consent = {};
         const stillSelected = () => consent === ticket && ignoreBots === ignoresBots() && ignoreWebhooks === ignoresWebhooks()
+            && cacheLimit === currentCacheLimit()
             && detectGhostPings === (settings.messageLoggerDetectGhostPings === true)
             && indexMedia === (settings.messageLoggerIndexMedia === true) && sameLogScope(scope, selected());
         const allowed = async () => {
@@ -700,13 +716,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     + (!ignoreWebhooks ? "Les messages de webhooks visibles peuvent être suivis. " : "")
                     + (detectGhostPings ? "Les suppressions peuvent inclure un indicateur de mention directe ou générale. " : "")
                     + (indexMedia ? "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche. " : "")
+                    + `Le suivi porte sur ${cacheLimit} messages au maximum. `
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
             if (excludedChannels.length > 0 && (!await allowed() || !stillSelected())) return;
             const next: Journal = {
-                scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, ignoreWebhooks, until: Date.now() + lifetime,
+                scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, ignoreWebhooks, cacheLimit, until: Date.now() + lifetime,
                 detectGhostPings, indexMedia, metadataUpdates: new Map(),
                 tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
@@ -793,7 +810,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ...(witness.mention && { mention: witness.mention }), ...(witness.media && { media: witness.media }),
             metadataRevision: event.kind === "edit" ? event.metadataRevision : undefined
         });
-        if (expected.tracked.size > maxTracked) {
+        if (expected.tracked.size > expected.cacheLimit) {
             const evicted = expected.tracked.keys().next().value!;
             expected.tracked.delete(evicted);
             pruneMetadataRevision(expected, evicted);
@@ -842,7 +859,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function trackMetadataRevision(expected: Journal, id: string) {
         if (!hasMetadataSource(expected, id)) return;
-        if (expected.metadataUpdates.size >= maxTracked + maxPending + 1 && !expected.metadataUpdates.has(id)) {
+        if (expected.metadataUpdates.size >= expected.cacheLimit + maxPending + 1 && !expected.metadataUpdates.has(id)) {
             expected.detectGhostPings = false;
             expected.indexMedia = false;
             expected.metadataUpdates.clear();
