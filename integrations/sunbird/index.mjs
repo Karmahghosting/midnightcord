@@ -85,6 +85,7 @@ import { registerZipPreview } from "./zip-preview.mts";
 const programmaticallyWritableText = new Set([
     "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules"
 ]);
+const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
 
@@ -134,7 +135,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         })
     };
     let storedSettings;
-    const writableTextSettings = new Map();
+    const writableSettings = new Map();
     const pluginHost = {
         ui: host.ui,
         messages: host.messages,
@@ -162,11 +163,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 for (const [key, spec] of Object.entries(schema)) {
                     if (Object.hasOwn(definitions, key)) throw new Error("Réglage Sunbird défini plusieurs fois : " + key);
                     const writableText = spec.type === "text" && programmaticallyWritableText.has(key);
+                    const writable = writableText || spec.type === "switch" && programmaticallyWritableSwitches.has(key);
                     definitions[key] = writableText ? { ...spec, writable: true } : spec;
-                    if (writableText) writableTextSettings.set(key, accessors);
+                    if (writable) writableSettings.set(key, accessors);
                     Object.defineProperty(accessors, key, {
                         enumerable: true,
-                        configurable: writableText,
+                        configurable: writable,
                         get: () => storedSettings ? storedSettings[key] : spec.default,
                         ...(spec.type === "select" && {
                             set: value => { storedSettings[key] = value; }
@@ -418,7 +420,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(registerMessageReminders(pluginHost, preferences.MessageReminders), "messageRemindersEnabled");
     }
     storedSettings = host.settings.define(definitions);
-    for (const [key, accessors] of writableTextSettings) {
+    for (const [key, accessors] of writableSettings) {
         if (Object.getOwnPropertyDescriptor(storedSettings, key)?.set) {
             Object.defineProperty(accessors, key, {
                 configurable: false,

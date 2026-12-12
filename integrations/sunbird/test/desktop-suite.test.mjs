@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
-    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, nativeShortcuts = false, guildUpdates = false, initialSettings = {}
+    onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false, guildUpdates = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -106,6 +106,7 @@ async function startFixture(entry, {
             async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
         },
         ui: {
+            ...replyDrafts,
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             ...(cacheUi && {
@@ -526,6 +527,43 @@ test("CommandPalette opens real native actions from the shortcut and Backpack af
     assert.equal(shortcut(), undefined);
     f.descriptor.commandPaletteOpen.onPress();
     assert.equal(launch().title, "Palette de commandes");
+});
+
+test("the desktop bundle restores and runs QuickReply through the scoped native draft API", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678", target = "423456789012345678";
+    const reads = [], changes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativeShortcuts: true, guildUpdates: true, storage: new Map(),
+        replyDrafts: {
+            async replyDraftForForeground(scope) { reads.push(scope); return null; },
+            async setReplyDraftForForeground(change) { changes.push(change); return true; }
+        },
+        readStore(query, ...args) {
+            assert.match(query, /FROM relationships/);
+            assert.deepEqual(args.slice(0, 4), [account, guildId.padStart(20, "0") + ":" + channelId.padStart(20, "0"), channelId, guildId]);
+            return [{ id: target }];
+        }
+    });
+    assert.equal(f.shortcuts.some(shortcut => shortcut.key === "up"), false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId,
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
+            plugins: {
+                QuickReply: { enabled: true, shouldMention: 0, ignoreBlockedAndIgnored: true },
+                MessageLoggerEnhanced: { sortNewest: false }
+            }
+        })) } }, reply() {}
+    });
+    assert.equal(f.values.quickReplyShouldMention, "0");
+    assert.equal(f.values.messageLoggerSortNewest, false);
+    const up = f.shortcuts.find(shortcut => shortcut.key === "up");
+    assert.equal(up.ctrl, true);
+    up.run();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads.map(item => ({ ...item })), [{ accountId: account, channelId }]);
+    assert.deepEqual(changes.map(item => ({ ...item })), [
+        { accountId: account, channelId, expectedMessageId: null, messageId: target, mention: false }
+    ]);
 });
 
 test("the native SaveProfile manager exposes banner export only when the byte reader advertises support", async () => {

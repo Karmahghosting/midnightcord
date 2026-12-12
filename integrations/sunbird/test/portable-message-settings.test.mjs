@@ -290,6 +290,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "midnightcordAITemperature") value = 0.7;
         else if (field.key === "betterSessionsCheckInterval") value = 1440;
         else if (field.key === "ghostedMaxInactiveTimeMs") value = Math.max(...ghostedAgeChoices.map(({ value }) => value));
+        else if (field.key === "quickReplyShouldMention") value = 2;
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;

@@ -1327,3 +1327,86 @@ test("offers the Classic ghost-ping filter in the live journal and its approved 
     await f.tick();
     assert.deepEqual([...disk.values()][0].entries.map(row => row.messageId), [id]);
 });
+
+test("restores chronological journal sorting across filtered live and saved pages", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    let clock = Date.parse("2026-12-12T10:00:00.000Z");
+    t.mock.method(Date, "now", () => clock);
+    f.setDetectGhostPings(true);
+    await f.start();
+    for (const [offset, note, mentionKind] of [
+        [1_000, "première discussion", "direct"],
+        [2_000, "deuxième discussion", "general"],
+        [2_000, "troisième discussion", "direct"],
+        [3_000, "quatrième discussion", "general"],
+        [4_000, "suppression courante", undefined]
+    ]) {
+        const messageId = String(623456789012345678n + BigInt(f.reads.length));
+        clock = Date.parse("2026-12-12T10:00:00.000Z") + offset;
+        f.makeRecord(note, null, messageId, author, 0, mentionKind);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+
+    const top = () => f.pages.at(-1);
+    const notes = () => top().sections.filter(row => row.title === "Dernier texte enregistré").map(row => row.text);
+    const button = label => top().sections.flatMap(row => row.buttons ?? []).find(row => row.label === label);
+    f.run("afficher", { options: { type: "ghost", recherche: "discussion" } });
+    assert.equal(f.settings.messageLoggerSortNewest, true);
+    assert.deepEqual(notes(), ["quatrième discussion", "troisième discussion", "deuxième discussion"]);
+    const sort = button("Plus anciens d’abord");
+    sort.onPress();
+    assert.equal(f.settings.messageLoggerSortNewest, false);
+    assert.deepEqual(notes(), ["première discussion", "deuxième discussion", "troisième discussion"]);
+    sort.onPress();
+    assert.equal(f.settings.messageLoggerSortNewest, false);
+    button("Page suivante").onPress();
+    assert.deepEqual(notes(), ["quatrième discussion"]);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [snapshot] = disk.values();
+    assert.deepEqual(snapshot.entries.map(row => row.before), [
+        "suppression courante", "quatrième discussion", "troisième discussion", "deuxième discussion", "première discussion"
+    ]);
+    f.archiveInSettings("Open");
+    await f.tick();
+    button("Mentions supprimées").onPress();
+    assert.deepEqual(notes(), ["première discussion", "deuxième discussion", "troisième discussion"]);
+    button("Plus récents d’abord").onPress();
+    assert.equal(f.settings.messageLoggerSortNewest, true);
+    assert.deepEqual(notes(), ["quatrième discussion", "troisième discussion", "deuxième discussion"]);
+    assert.equal([...disk.values()][0], snapshot);
+});
+
+test("supports a view-local sort on hosts with a read-only settings object", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    Object.defineProperty(f.settings, "messageLoggerSortNewest", { value: true, writable: false });
+    await f.start();
+    for (const [index, note] of ["première version", "seconde version"].entries()) {
+        const messageId = String(623456789012345678n + BigInt(index));
+        f.makeRecord(note, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    const notes = () => f.pages.at(-1).sections.filter(row => row.title === "Dernier texte enregistré").map(row => row.text);
+    const button = label => f.pages.at(-1).sections.flatMap(row => row.buttons ?? []).find(row => row.label === label);
+    f.run("afficher");
+    button("Plus anciens d’abord").onPress();
+    assert.equal(f.settings.messageLoggerSortNewest, true);
+    assert.deepEqual(notes(), ["première version", "seconde version"]);
+    button("Suppressions").onPress();
+    assert.deepEqual(notes(), ["première version", "seconde version"]);
+    f.run("afficher");
+    assert.deepEqual(notes(), ["seconde version", "première version"]);
+});

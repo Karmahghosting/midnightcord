@@ -1,0 +1,169 @@
+/*
+ * Midnightcord port of QuickReply's reply shortcuts by fawn, Ven and pylix.
+ * Copyright (c) 2022 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { isSnowflake } from "./portable-settings.mjs";
+import { recentReplyIds, type QuickReplyScope } from "./quick-reply-cache.mts";
+import type { MessageLogStores } from "./message-log-cache-scope.mts";
+
+type Mention = "0" | "1" | "2";
+type Direction = "up" | "down";
+type DraftScope = Pick<QuickReplyScope, "accountId" | "channelId">;
+type DraftChange = DraftScope & { expectedMessageId: string | null; messageId: string | null; mention?: boolean; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type Session = { scope: QuickReplyScope; directions: Direction[]; };
+type ShortcutRegistration = { handles: (() => void)[]; };
+
+interface Host {
+    settings: { define(schema: {
+        quickReplyEnabled: Switch;
+        quickReplyIgnoreBlockedAndIgnored: Switch;
+        quickReplyShouldMention: {
+            type: "select"; title: string; default: Mention;
+            options: readonly { label: string; value: Mention; }[]; onChange(): void;
+        };
+    }): {
+        readonly quickReplyEnabled: boolean;
+        readonly quickReplyIgnoreBlockedAndIgnored: boolean;
+        readonly quickReplyShouldMention: Mention;
+    }; };
+    stores?: MessageLogStores;
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
+        addShortcut?(options: { key: Direction; ctrl: true; run(): void; }): () => void;
+        replyDraftForForeground?(scope: DraftScope): Promise<string | null>;
+        setReplyDraftForForeground?(change: DraftChange): Promise<boolean>;
+    };
+    onAccountSwitch?(handler: (account: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const directions: readonly Direction[] = ["up", "down"];
+const maxQueued = 8;
+
+function sameScope(first: QuickReplyScope, second: QuickReplyScope | undefined) {
+    return first.accountId === second?.accountId && first.channelId === second.channelId && first.guildId === second.guildId;
+}
+
+function adjacent(ids: readonly string[], anchor: string | null, direction: Direction) {
+    const index = anchor === null ? -1 : ids.indexOf(anchor);
+    if (index === -1) return ids[0] ?? null;
+    const offset = direction === "up" ? 1 : -1;
+    return ids[index + offset] ?? null;
+}
+
+function mentionSetting(value: unknown): Mention {
+    if (value === 0 || value === "0") return "0";
+    if (value === 1 || value === "1") return "1";
+    return "2";
+}
+
+export function registerQuickReply(host: Host, defaults: { enabled?: boolean; ignoreBlockedAndIgnored?: boolean; shouldMention?: number; } = {}) {
+    const { ui, stores } = host;
+    if (typeof ui.currentPlace !== "function" || typeof ui.addShortcut !== "function"
+        || typeof ui.replyDraftForForeground !== "function" || typeof ui.setReplyDraftForForeground !== "function"
+        || typeof stores?.sql !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const getPlace = ui.currentPlace.bind(ui);
+    const addShortcut = ui.addShortcut.bind(ui);
+    const readDraft = ui.replyDraftForForeground.bind(ui);
+    const writeDraft = ui.setReplyDraftForForeground.bind(ui);
+    let active = true;
+    let observedAccount: string | null | undefined;
+    let pending: Session | undefined;
+    let installed: ShortcutRegistration | undefined;
+    const settings = host.settings.define({
+        quickReplyEnabled: {
+            type: "switch", title: "Naviguer dans les réponses avec Ctrl et les flèches", default: defaults.enabled === true, onChange: refresh
+        },
+        quickReplyIgnoreBlockedAndIgnored: {
+            type: "switch", title: "Ignorer les auteurs bloqués ou ignorés", default: defaults.ignoreBlockedAndIgnored !== false, onChange: cancel
+        },
+        quickReplyShouldMention: {
+            type: "select", title: "Mention dans la réponse", default: mentionSetting(defaults.shouldMention),
+            options: [
+                { label: "Par défaut dans Discord", value: "2" },
+                { label: "Activée", value: "1" },
+                { label: "Désactivée", value: "0" }
+            ], onChange: cancel
+        }
+    });
+
+    function cancel() { pending = undefined; }
+
+    function foreground(): QuickReplyScope | undefined {
+        if (!active || settings.quickReplyEnabled !== true || !installed) return;
+        try {
+            const { currentUserId: accountId, channelId, guildId } = getPlace();
+            if (isSnowflake(accountId) && isSnowflake(channelId) && (guildId == null || isSnowflake(guildId))
+                && (observedAccount === undefined || observedAccount === accountId)) return { accountId, channelId, guildId: guildId ?? null };
+        } catch { }
+    }
+
+    async function run(store: MessageLogStores, session: Session) {
+        const { scope } = session;
+        const draftScope = { accountId: scope.accountId, channelId: scope.channelId };
+        const current = () => pending === session && sameScope(scope, foreground());
+        const mention = mentionSetting(settings.quickReplyShouldMention);
+        try {
+            while (current() && session.directions.length) {
+                const direction = session.directions.shift()!;
+                const expectedMessageId = await readDraft(draftScope);
+                if (!current() || (expectedMessageId !== null && !isSnowflake(expectedMessageId))) return;
+                const recent = await recentReplyIds(store, scope, settings.quickReplyIgnoreBlockedAndIgnored !== false);
+                if (!current() || !recent?.length) return;
+                const messageId = adjacent(recent, expectedMessageId, direction);
+                if (messageId === expectedMessageId) continue;
+                const written = await writeDraft({
+                    ...draftScope, expectedMessageId, messageId,
+                    ...(messageId !== null && mention !== "2" && { mention: mention === "1" })
+                });
+                if (!written) return;
+            }
+        } catch {
+            // The cache or a native draft can briefly be unavailable. Do not retry a stale shortcut.
+        } finally {
+            if (pending === session) cancel();
+        }
+    }
+
+    function enqueue(store: MessageLogStores, direction: Direction) {
+        const scope = foreground();
+        if (!scope) return;
+        if (pending && sameScope(pending.scope, scope)) {
+            if (pending.directions.length < maxQueued) pending.directions.push(direction);
+            return;
+        }
+        const session = pending = { scope, directions: [direction] };
+        void run(store, session);
+    }
+
+    function release() {
+        const previous = installed;
+        installed = undefined;
+        for (const remove of previous?.handles ?? []) {
+            try { remove(); } catch { }
+        }
+    }
+
+    function refresh() {
+        cancel();
+        if (!active || settings.quickReplyEnabled !== true) { release(); return; }
+        if (installed || !stores) return;
+        const registration: ShortcutRegistration = { handles: [] };
+        installed = registration;
+        try {
+            for (const key of directions) {
+                registration.handles.push(addShortcut({
+                    key, ctrl: true, run() { if (installed === registration) enqueue(stores, key); }
+                }));
+            }
+        } catch { release(); }
+    }
+
+    host.onAccountSwitch(account => { observedAccount = account; cancel(); });
+    host.onUnload(() => { active = false; cancel(); release(); });
+    refresh();
+    return { title: "QuickReply", description: "Prépare une réponse native à un message récent du salon avec Ctrl et les flèches.", refresh };
+}

@@ -54,13 +54,13 @@ type MessageContext = Place & { messageId: string; message?: MessageEvent & {
     type?: number; flags?: number; webhook_id?: string | null; deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
 }; };
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
-type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; };
+type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
-    "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs", boolean
+    "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs" | "sortNewest", boolean
 >> & Partial<Record<MessageLoggerExclusionKey, string>>;
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
-    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings";
+    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
@@ -73,7 +73,7 @@ type HistoryPage = {
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
         & Partial<Record<LocalSetting, SettingButton>>):
-        Readonly<Record<SettingKey, boolean>>; };
+        Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean>> & { messageLoggerSortNewest: boolean; }; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
         execute(args: string, context: Context): void;
@@ -162,6 +162,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         messageLoggerSeparatedDiffs: {
             type: "switch", title: "Séparer les ajouts et les retraits", default: preferences.separatedDiffs === true, onChange: close
+        },
+        messageLoggerSortNewest: {
+            type: "switch", title: "Afficher les événements les plus récents d’abord", default: preferences.sortNewest !== false, onChange: close
         },
         ...(canStoreExclusions && ui.supportsRevocablePageInput === true && {
             messageLoggerEditExclusions: { type: "button" as const, title: exclusionsTitle, onPress: openExclusions }
@@ -321,7 +324,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 refresh(next);
             };
             const all = events();
-            const entries = selection.messageId ? all.filter(entry => entry.messageId === selection.messageId) : all;
+            const entries = selection.messageId ? all.filter(entry => entry.messageId === selection.messageId) : [...all];
+            const newest = selection.sortNewest ?? (settings.messageLoggerSortNewest !== false);
+            // Equal timestamps keep their capture order for the selected direction.
+            if (!newest) entries.reverse();
+            entries.sort(newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs
@@ -343,11 +350,19 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (!selection.messageId) {
                 spec.sections.push({ type: "buttons", buttons: messageLoggerHistoryOptions.map(({ name, value }) => ({
                     label: name, onPress() {
-                        refresh(0, { filter: { ...selection.filter, kind: value } });
+                        refresh(0, { ...selection, filter: { ...selection.filter, kind: value } });
                     }
                 })) });
             }
-            const controls = [{ label: "Actualiser", onPress: () => navigate(0) }];
+            const controls = [{ label: "Actualiser", onPress: () => navigate(0) }, {
+                label: newest ? "Plus anciens d’abord" : "Plus récents d’abord",
+                onPress() {
+                    if (!isCurrent()) return;
+                    const next = !newest;
+                    try { settings.messageLoggerSortNewest = next; } catch { }
+                    refresh(0, { ...selection, sortNewest: settings.messageLoggerSortNewest === next ? undefined : next });
+                }
+            }];
             if (selection.filter.query) controls.push({ label: "Effacer la recherche", onPress() {
                 refresh(0, { ...selection, filter: { kind: selection.filter.kind } });
             } });
