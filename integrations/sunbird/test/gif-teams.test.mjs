@@ -2478,12 +2478,13 @@ test("the native file picker is hidden for a read-only Teams session", async () 
 
 function rememberedImportFixture({
     values = new Map(), writes = [], rows = [], persistent = true, viewer = memberId, choice = 1,
-    sleep = () => new Promise(() => {}), listResponse
+    sleep = () => new Promise(() => {}), listResponse, issueResponse, redeemResponse
 } = {}) {
     const peer = { ...member, id: "Z".repeat(24), role: "member", displayName: "Une amie" };
     const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
     const prompts = [];
     let onSession;
+    let onEnd;
     let onRevoke;
     const sign = record => createHash("sha256").update(JSON.stringify(record)).digest("base64url");
     const cloud = {
@@ -2496,12 +2497,16 @@ function rememberedImportFixture({
             };
         },
         onSession(listener) { onSession = listener; return () => { onSession = undefined; }; },
+        onSessionEnd(listener) { onEnd = listener; return () => { onEnd = undefined; }; },
         onPublicationRevoked(listener) { onRevoke = listener; return () => { onRevoke = undefined; }; }
     };
     const f = fixture((url, init) => {
-        if (url === base + "/native-session") return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
-        if (url === base + "/native-session/redeem" && listResponse) {
-            return response({ token, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() });
+        if (url === base + "/native-session") {
+            return issueResponse?.() ?? response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        }
+        if (url === base + "/native-session/redeem") {
+            return redeemResponse?.() ?? (listResponse
+                ? response({ token, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() }) : undefined);
         }
         if (url === base) return listResponse?.() ?? response({ ...list, viewerId: viewer });
         if (url === base + "/" + teamId) return response(team);
@@ -2519,7 +2524,7 @@ function rememberedImportFixture({
         set(key, value) { values.set(key, value); },
         delete(key) { values.delete(key); }
     }, {
-        nativeCommands: true, revocablePages: true, enableNativeGifSharing: true,
+        nativeCommands: true, revocablePages: true, nativePageClose: true, enableNativeGifSharing: true,
         gifFavorites: { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; } }
     });
     return {
@@ -2529,6 +2534,7 @@ function rememberedImportFixture({
             await f.flush();
         },
         async resume() { onSession?.(account); await f.flush(); },
+        async endCloud() { onEnd?.(account); await f.flush(); },
         async revoke() { onRevoke?.(account); await f.flush(); },
         async openReceived() { await f.open(); await f.press(name); await f.press("GIF reçus"); }
     };
@@ -2560,6 +2566,82 @@ test("a chosen native favorites import continues after reload with the same sign
     await stopped.resume();
     assert.deepEqual(stopped.writes, [gifUrl, next.url]);
     stopped.unload();
+});
+
+test("the saved Cloud association resumes in the background after a temporary issuance failure", async t => {
+    for (const outcome of ["recovered", "rate limited", "dismissed", "retry budget reached", "Cloud ended", "place changed", "choice removed", "manual code", "redeem response lost", "denied"]) {
+        await t.test(outcome, async t => {
+            const initial = rememberedImportFixture();
+            await initial.connect();
+            await initial.openReceived();
+            await initial.press("Ajouter automatiquement aux favoris Discord");
+            initial.unload();
+            const associationKey = "gifTeamsCloudConsent.v1." + account;
+            assert.ok(initial.values.has(associationKey));
+
+            const waits = [];
+            let issues = 0;
+            const restarted = rememberedImportFixture({
+                values: initial.values, rows: [gif],
+                sleep: milliseconds => {
+                    const timer = Promise.withResolvers();
+                    waits.push({ milliseconds, ...timer });
+                    return timer.promise;
+                },
+                issueResponse() {
+                    issues++;
+                    if (outcome === "denied") return response({}, 403);
+                    if (outcome === "redeem response lost") return;
+                    if (outcome === "retry budget reached") return response({}, 503);
+                    if (issues === 1) return response({}, outcome === "rate limited" ? 429 : 503);
+                    if (issues === 2 && outcome === "recovered") return Promise.reject(new Error("network unavailable"));
+                },
+                redeemResponse: outcome === "redeem response lost" ? () => Promise.reject(new Error("response lost")) : undefined
+            });
+            t.after(restarted.unload);
+            await restarted.resume();
+            assert.equal(issues, 1);
+            assert.deepEqual(restarted.writes, []);
+
+            if (outcome === "denied" || outcome === "redeem response lost") {
+                assert.deepEqual(waits, []);
+                assert.ok(initial.values.has(associationKey));
+                assert.equal(restarted.calls.length, outcome === "denied" ? 1 : 2);
+                return;
+            }
+            assert.equal(waits[0].milliseconds, outcome === "rate limited" ? 60_000 : 30_000);
+            if (outcome === "Cloud ended") await restarted.endCloud();
+            if (outcome === "place changed") restarted.place.currentUserId = "223456789012345678";
+            if (outcome === "choice removed") restarted.values.delete(associationKey);
+            if (outcome === "manual code") {
+                await restarted.execute();
+                await restarted.openSettings();
+                assert.ok(restarted.calls.some(call => call.url === base && call.init.method === "GET"));
+            }
+            if (outcome === "recovered" || outcome === "dismissed") await restarted.openSettings();
+            const displayed = restarted.pages.length;
+            if (outcome === "dismissed") restarted.pages.at(-1).dismiss();
+            waits[0].resolve();
+            await restarted.flush();
+
+            if (outcome === "recovered" || outcome === "retry budget reached") {
+                assert.equal(issues, 2);
+                assert.equal(waits[1].milliseconds, 90_000);
+                assert.deepEqual(restarted.writes, []);
+                waits[1].resolve();
+                await restarted.flush();
+                assert.equal(issues, 3);
+                if (outcome === "recovered") assert.ok(restarted.button(name));
+                else assert.equal(waits.length, 2);
+            } else assert.equal(issues, outcome === "rate limited" || outcome === "dismissed" ? 2 : 1);
+            if (outcome === "dismissed") {
+                assert.equal(restarted.pages.length, displayed);
+                assert.equal(restarted.pages.at(-1).open, false);
+            }
+            assert.deepEqual(restarted.writes, ["recovered", "rate limited", "dismissed"].includes(outcome) ? [gifUrl] : []);
+            assert.deepEqual(restarted.prompts, []);
+        });
+    }
 });
 
 test("remembered import retries membership verification after transient failures and rate limits", async t => {

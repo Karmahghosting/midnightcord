@@ -34,6 +34,7 @@ const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-
 const pageSize = 12;
 const maxSessionMs = 20 * 60_000;
 const restoreImportDelays = [0, 30_000, 60_000, 120_000] as const;
+const resumeAssociationDelays = [30_000, 90_000] as const;
 const maxGifSearchLength = 128;
 const unsafeGifSearch = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
 
@@ -93,6 +94,7 @@ interface SessionLink {
     resumeScope?: SunbirdGifTeamsScope;
 }
 interface BoundSession extends Session { accountId?: string; link: SessionLink; }
+interface RememberedPairing { accountId: string; reopenView?: number; wake?: () => void; }
 interface PublicationAuthority {
     accountId: string;
     cloud: SunbirdGifTeamsCloudSession;
@@ -205,22 +207,30 @@ async function redeem(host: Host, code: string): Promise<Session | null> {
 }
 
 class GifTeamsPairError extends Error { }
+class GifTeamsIssueUnavailable extends GifTeamsPairError {
+    constructor(message: string, readonly minimumDelay = 0) { super(message); }
+}
 
 async function requestCloudSession(host: Host, cloud: SunbirdGifTeamsCloudSession, scope: SunbirdGifTeamsScope, current: () => boolean) {
     const authorization = cloud.authorization();
     if (!authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
     if (!/^mc1\.[A-Za-z0-9_-]{43}$/.test(authorization) || authorization.length !== 47) throw new Error();
     const suffix = scope.scope === "read" ? "" : "?scope=" + scope.scope;
-    const response = await host.fetch(nativeSessionUrl + suffix, {
-        method: "POST",
-        headers: { Accept: "application/json", Authorization: "Bearer " + authorization, "X-Midnightcord-Client": "gif-teams-v1" }
-    });
+    const unavailable = "L’association Teams GIF est momentanément indisponible.";
+    let response: Awaited<ReturnType<Host["fetch"]>>;
+    try {
+        response = await host.fetch(nativeSessionUrl + suffix, {
+            method: "POST",
+            headers: { Accept: "application/json", Authorization: "Bearer " + authorization, "X-Midnightcord-Client": "gif-teams-v1" }
+        });
+    } catch { throw new GifTeamsIssueUnavailable(unavailable); }
     if (!current()) return;
     if (cloud.authorization() !== authorization) throw new GifTeamsPairError("La session Cloud a pris fin. Relancez l’association.");
     if (response.status === 404 && scope.scope === "read") {
         throw new GifTeamsPairError("Aucune team n’est associée à ce compte. Choisissez un accès permettant de créer ou rejoindre une team.");
     }
-    if (response.status === 429) throw new GifTeamsPairError("Trop de tentatives d’association. Patientez avant de réessayer.");
+    if (response.status === 429) throw new GifTeamsIssueUnavailable("Trop de tentatives d’association. Patientez avant de réessayer.", 60_000);
+    if (response.status >= 500 && response.status < 600) throw new GifTeamsIssueUnavailable(unavailable);
     const issued = readNativeResponse(response);
     if (!issued || !validPairingCode(issued.code) || !issued.code.startsWith(scope.prefix) || !futureExpiry(issued.expiresAt)) throw new Error();
     const next = await redeem(host, issued.code);
@@ -234,7 +244,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let active = true;
     let session: BoundSession | null = null;
     let pairing: object | null = null;
-    let renewing: { link: SessionLink; accountId: string; requestedView: boolean; } | undefined;
+    let rememberedPairing: RememberedPairing | undefined;
+    let renewing: { link: SessionLink; accountId: string; requestedView?: number; } | undefined;
     let activeAccount: string | undefined;
     let backpackAccount: string | undefined;
     let teamAction: object | null = null;
@@ -283,13 +294,25 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         return pausedImports;
     }
 
+    function cancelRememberedPairing() {
+        const previous = rememberedPairing;
+        rememberedPairing = undefined;
+        if (pairing === previous) pairing = null;
+        previous?.wake?.();
+    }
+
     function clearSession() {
         pairing = null;
+        cancelRememberedPairing();
         expireSession();
     }
 
     function endCloudBinding(accountId: string) {
-        if ((session?.accountId === accountId && session.link.cloud) || renewing?.accountId === accountId) clearSession();
+        if ((session?.accountId === accountId && session.link.cloud)
+            || renewing?.accountId === accountId || rememberedPairing?.accountId === accountId) {
+            retryAfter = 0;
+            clearSession();
+        }
     }
 
     function getCredential() {
@@ -600,11 +623,15 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         void watchExpiry(sessionVersion, next.expiresAt);
     }
 
+    function stillViewing(expectedView: number | undefined) {
+        return expectedView !== undefined && expectedView === displayedView && expectedView === view;
+    }
+
     async function renewSession(link: SessionLink, accountId: string, pausedImports: readonly PausedSunbirdGifImport[]) {
-        const renewal = { link, accountId, requestedView: false };
+        const renewal: NonNullable<typeof renewing> = { link, accountId };
         renewing = renewal;
         try {
-            await resumeRemembered(accountId, false, link);
+            await resumeRemembered(accountId, undefined, link);
         } finally {
             if (renewing === renewal) {
                 renewing = undefined;
@@ -618,31 +645,51 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         }
                         void restoreNativeImports(renewed, accountId, pausedImports);
                     }
-                    if (renewal.requestedView) showTeamList();
+                    if (stillViewing(renewal.requestedView)) showTeamList();
                 }
             }
         }
     }
 
-    async function resumeRemembered(accountId: string, reopen = false, previous?: SessionLink) {
-        if (!active || pairing || !consent || (activeAccount !== undefined && activeAccount !== accountId)
+    async function resumeRemembered(accountId: string, reopenView?: number, previous?: SessionLink) {
+        const accountIsActive = () => active && (activeAccount === undefined || activeAccount === accountId)
+            && (typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+        if (!accountIsActive() || !consent
             || (session && session.expiresAt > Date.now()) || Date.now() < retryAfter) return;
-        const attempt = {};
+        if (pairing) {
+            if (rememberedPairing && pairing === rememberedPairing && rememberedPairing.accountId === accountId && reopenView !== undefined) {
+                rememberedPairing.reopenView = reopenView;
+            }
+            return;
+        }
+        const attempt: RememberedPairing = { accountId, reopenView };
         pairing = attempt;
-        const current = () => active && pairing === attempt;
+        rememberedPairing = attempt;
+        const current = () => pairing === attempt && accountIsActive();
         try {
             const cloud = cloudAccess?.get(accountId);
             if (!cloud?.persistent) return;
             const scope = consent.read(accountId, cloud);
-            if (!scope) return;
-            const sameAssociation = () => {
-                if (!previous) return true;
-                const authorization = previous.cloud?.authorization();
-                return Boolean(authorization && authorization === cloud.authorization() && previous.resumeScope === scope);
-            };
-            if (!sameAssociation()) return;
-            const next = await requestCloudSession(host, cloud, scope, current);
-            if (!next || !current() || consent.read(accountId, cloud) !== scope || !sameAssociation()) return;
+            const authorization = cloud.authorization();
+            if (!scope || !authorization) return;
+            const valid = () => current() && cloud.authorization() === authorization && consent.read(accountId, cloud) === scope
+                && (!previous || (previous.resumeScope === scope && previous.cloud?.authorization() === authorization));
+            let next: Session | undefined;
+            for (let retry = 0; valid(); retry++) {
+                try {
+                    next = await requestCloudSession(host, cloud, scope, valid);
+                    break;
+                } catch (error) {
+                    const delay = resumeAssociationDelays[retry];
+                    if (!(error instanceof GifTeamsIssueUnavailable) || delay === undefined || !host.sleep || !valid()) throw error;
+                    const interruption = new Promise<void>(resolve => { attempt.wake = resolve; });
+                    try { await Promise.race([host.sleep(Math.max(delay, error.minimumDelay)), interruption]); }
+                    finally { attempt.wake = undefined; }
+                }
+            }
+            // A response lost during redemption must not be replayed as a new association.
+            if (!next || !valid()) return;
+            const reopen = stillViewing(attempt.reopenView);
             const link = previous ?? { cloud, resumeScope: scope };
             bindSession(next, accountId, link);
             if (!previous) {
@@ -654,6 +701,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (current()) retryAfter = Date.now() + 60_000;
         } finally {
             if (pairing === attempt) pairing = null;
+            if (rememberedPairing === attempt) rememberedPairing = undefined;
         }
     }
 
@@ -674,6 +722,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function pairWithCloud(accountId: string, report: (message: string) => void, commandIsCurrent = () => true) {
         if (!active || (activeAccount !== undefined && activeAccount !== accountId) || !commandIsCurrent()) return;
+        if (rememberedPairing?.wake) cancelRememberedPairing();
         if (pairing) return report("Une association Teams GIF est déjà en cours.");
         const cloud = cloudAccess?.get(accountId);
         if (!cloud) return report("Démarrez la synchronisation directe Midnightcord Cloud avec ce compte.");
@@ -745,8 +794,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function pairWithCode(code: string, accountId: string | undefined, current: () => boolean, report: (message: string) => void,
         onPaired: () => void, failureMessage: string) {
-        if (pairing) return report("Une association Teams GIF est déjà en cours.");
         if (!active || !current()) return;
+        if (rememberedPairing?.wake) cancelRememberedPairing();
+        if (pairing) return report("Une association Teams GIF est déjà en cours.");
         const attempt = {};
         pairing = attempt;
         const valid = () => active && pairing === attempt && current();
@@ -769,7 +819,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         options: [{ name: "code", description: "Code d’association Teams GIF", type: "text", required: true, minLength: 31, maxLength: 31 }],
         async execute(_args, context) {
             if (!active) return;
-            if (pairing) return reply(context, "Une association Teams GIF est déjà en cours.");
+            if (pairing && !rememberedPairing?.wake) return reply(context, "Une association Teams GIF est déjà en cours.");
             const code = context.options?.code;
             if (!validPairingCode(code)) {
                 return reply(context, "Saisissez un code d’association de Teams GIF dans l’option code.");
@@ -1269,7 +1319,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try {
             const page = token ? await load() : {
                 title,
-                sections: pairingSections()
+                sections: pairingSections(),
+                onClose() { view++; closePage(); }
             };
             if (stillBound() && view === nextView) present(page, nextView, stillBound);
         } catch (error) {
@@ -1354,14 +1405,16 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function showTeams() {
-        if (!getCredential()) {
-            if (renewing) renewing.requestedView = true;
-            else if (backpackAccount) void resumeRemembered(backpackAccount, true);
-        } else if (session?.accountId) {
+        const credential = getCredential();
+        if (credential && session?.accountId) {
             void restorePublications(session.accountId, session.link);
             void restoreNativeImports(session, session.accountId);
         }
         showTeamList();
+        if (!credential && displayedView !== 0 && displayedView === view) {
+            if (renewing) renewing.requestedView = displayedView;
+            else if (backpackAccount) void resumeRemembered(backpackAccount, displayedView);
+        }
     }
 
     function disconnect(accountId: string | undefined) {
