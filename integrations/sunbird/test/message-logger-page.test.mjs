@@ -71,6 +71,29 @@ test("offers one bound erase action per visible message even with active differe
     assert.doesNotMatch(JSON.stringify(page), /(?:123456789012345678|223456789012345678|323456789012345678)/);
 });
 
+test("batch removal binds only distinct message IDs on the rendered page after filtering", () => {
+    const second = "223456789012345678", third = "323456789012345678", hidden = "423456789012345678";
+    const source = [
+        { ...edit, before: "texte exclu", after: "invisible", messageId: hidden },
+        { ...edit, before: "lot initial" },
+        { ...edit, before: "lot répété" },
+        { ...edit, before: "lot suivant", messageId: second },
+        { ...edit, before: "lot page suivante", messageId: third }
+    ];
+    const selections = [];
+    const viewed = page => filteredMessageLoggerHistoryPage(source, { kind: "edit", query: "lot" }, page, assert.fail, undefined,
+        assert.fail, ids => selections.push(ids));
+    const eraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
+        .find(action => action.label === "Effacer les messages affichés");
+    const first = viewed(0);
+    const remove = eraseDisplayed(first);
+    assert.ok(remove.danger);
+    remove.onPress();
+    assert.deepEqual(selections, [[messageId, second]]);
+    assert.equal(eraseDisplayed(viewed(1)), undefined);
+    assert.doesNotMatch(JSON.stringify(first), new RegExp([messageId, second, third, hidden].join("|")));
+});
+
 test("previews are UTF-16 bounded without splitting emoji and distinguish empty from unavailable text", () => {
     const prefix = "x".repeat(1_998);
     const view = messageLoggerHistoryPage([{ ...edit, before: prefix + "🧪 autre texte", after: "", timestamp: Number.NaN },

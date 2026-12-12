@@ -73,7 +73,8 @@ export function messageLoggerHistoryPage(
     page: number,
     navigate: (nextPage: number) => void,
     diffOptions: MessageLoggerDiffOptions = {},
-    eraseMessage?: (messageId: string) => void
+    eraseMessage?: (messageId: string) => void,
+    eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
     if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
     const lastPage = Math.ceil(entries.length / pageSize) - 1;
@@ -94,7 +95,7 @@ export function messageLoggerHistoryPage(
             if (edit) sections.push({ type: "text", title: "Après",
                 text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
         }
-        if (eraseMessage && !displayedMessages.has(entry.messageId)) {
+        if (eraseMessage && isSnowflake(entry.messageId) && !displayedMessages.has(entry.messageId)) {
             displayedMessages.add(entry.messageId);
             sections.push({ type: "buttons", buttons: [{
                 label: "Effacer ce message de la copie", danger: true, onPress() { eraseMessage(entry.messageId); }
@@ -102,6 +103,12 @@ export function messageLoggerHistoryPage(
         }
     }
 
+    if (eraseDisplayed && displayedMessages.size > 1) {
+        const messageIds = [...displayedMessages];
+        sections.push({ type: "buttons", buttons: [{
+            label: "Effacer les messages affichés", danger: true, onPress() { eraseDisplayed(messageIds); }
+        }] });
+    }
     const buttons: Button[] = [];
     if (current > 0) buttons.push({ label: "Page précédente", onPress() { navigate(current - 1); } });
     if (current < lastPage) buttons.push({ label: "Page suivante", onPress() { navigate(current + 1); } });
@@ -154,18 +161,19 @@ export function filteredMessageLoggerHistoryPage(
     page: number,
     navigate: (nextPage: number) => void,
     diffOptions: MessageLoggerDiffOptions = {},
-    eraseMessage?: (messageId: string) => void
+    eraseMessage?: (messageId: string) => void,
+    eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
     const { kind } = filter;
     const search = parseSearch(filter.query === undefined ? "" : filter.query);
     if (!search || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
-    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage);
+    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage, eraseDisplayed);
     const { filters, text } = search;
     const matches = entries.filter(entry => (kind === "all" || entry.kind === kind)
         && filters.every(matchesFilter => matchesFilter(entry))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
-    return messageLoggerHistoryPage(matches, page, navigate, diffOptions, eraseMessage);
+    return messageLoggerHistoryPage(matches, page, navigate, diffOptions, eraseMessage, eraseDisplayed);
 }

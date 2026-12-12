@@ -6,7 +6,7 @@
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
 import { createMessageLogArchive, type MessageLogArchiveStorage, type MessageLogSnapshot } from "./message-logger-archive.mts";
-import { createMessageLoggerCache } from "./message-logger-cache.mts";
+import { createMessageLoggerCache, verifyMessageLoggerCapture } from "./message-logger-cache.mts";
 import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
@@ -36,6 +36,7 @@ type Tracked = { author: string; text: string; edited: string | null; };
 type Journal = {
     scope: MessageLogScope;
     excludedAuthors: ReadonlySet<string>;
+    excludedChannels: readonly string[];
     until: number;
     tracked: Map<string, Tracked>;
     events: MessageLogEntry[];
@@ -310,7 +311,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs
-            }, stored && (messageId => { void eraseSavedMessage(stored, messageId, position, selection, isCurrent); }));
+            },
+            stored && (messageId => { void eraseSavedMessages(stored, [messageId], position, selection, isCurrent); }),
+            stored && (messageIds => { void eraseSavedMessages(stored, messageIds, position, selection, isCurrent); }));
             const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
             if (ui.supportsRevocablePageInput === true) spec.sections.push({
                 type: "text", text: "Filtre par auteur (from:ID), message (message:ID) ou date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ)."
@@ -376,9 +379,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         void monitor();
     }
 
-    async function eraseSavedMessage(
+    async function eraseSavedMessages(
         snapshot: MessageLogSnapshot,
-        messageId: string,
+        messageIds: readonly string[],
         position: number,
         selection: HistoryView,
         isDisplayed: () => boolean
@@ -389,25 +392,35 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
         const verified = async () => current() && await verifyMessageLogScope(cache, scope) && current();
         const notify = (text: string) => { if (current()) ui.toast?.(text); };
+        const changed = () => {
+            if (!current()) return;
+            savedView = undefined;
+            close();
+            ui.toast?.("La copie enregistrée a changé. Rouvre-la pour vérifier son contenu.");
+        };
+        const several = messageIds.length > 1;
+        const target = several ? `ces ${messageIds.length} messages affichés` : "ce message";
+        const accessError = "Impossible de vérifier l’accès à ce salon.";
         try {
-            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
+            if (!await verified()) return notify(accessError);
+            if (!archive.matchesStored(snapshot, Date.now())) return changed();
             const choice = await confirm({
-                title: "Effacer l’historique de ce message",
-                text: "Effacer toutes les modifications et suppressions de ce message de la copie enregistrée sur cet appareil ?",
+                title: several ? "Effacer les messages affichés" : "Effacer l’historique de ce message",
+                text: `Effacer toutes les modifications et suppressions de ${target} de la copie enregistrée sur cet appareil ?`,
                 options: ["Effacer de la copie", "Annuler"]
             });
             if (choice !== 0) return;
-            if (!await verified()) return notify("Impossible de vérifier l’accès à ce salon.");
-            const result = archive.eraseMessage(snapshot, messageId, Date.now());
-            if (result.status === "erased" && result.snapshot) {
+            if (!await verified()) return notify(accessError);
+            const result = archive.eraseMessages(snapshot, messageIds, Date.now());
+            if (result.status === "changed") return changed();
+            if (result.snapshot) {
                 openSaved(result.snapshot, position, selection);
             } else {
                 savedView = undefined;
                 close();
             }
-            ui.toast?.(result.status === "erased" ? "Historique de ce message effacé de la copie."
-                : "La copie enregistrée a changé. Rouvre-la pour vérifier son contenu.");
-        } catch { notify("Impossible d’effacer l’historique de ce message."); }
+            ui.toast?.(`Historique de ${target} effacé de la copie.`);
+        } catch { notify(`Impossible d’effacer l’historique de ${target}.`); }
         finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
@@ -517,22 +530,28 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (channels.ids.has(scope.channelId) || guilds.ids.has(scope.guildId)) {
             return ui.toast?.("Ce salon ou ce serveur est exclu du journal.");
         }
+        const excludedChannels = [...channels.ids];
         const ticket = consent = {};
         const stillSelected = () => consent === ticket && sameLogScope(scope, selected());
+        const allowed = async () => {
+            const result = await verifyMessageLoggerCapture(cache, scope, excludedChannels);
+            if (!stillSelected()) return false;
+            if (result === "verified") return true;
+            ui.toast?.(result === "excluded" ? "La catégorie de ce salon est exclue ou indisponible."
+                : "Le journal est disponible dans les salons textuels de serveur pris en charge.");
+            return false;
+        };
         try {
-            if (!await verifyMessageLogScope(cache, scope)) {
-                if (stillSelected()) ui.toast?.("Le journal est disponible dans les salons textuels de serveur pris en charge.");
-                return;
-            }
-            if (!stillSelected()) return;
+            if (!await allowed()) return;
             const choice = await confirm({
                 title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
+            if (excludedChannels.length > 0 && (!await allowed() || !stillSelected())) return;
             const next: Journal = {
-                scope, excludedAuthors: users.ids, until: Date.now() + lifetime,
+                scope, excludedAuthors: users.ids, excludedChannels, until: Date.now() + lifetime,
                 tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
             journal = next;
@@ -565,7 +584,15 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             || previous.edited === event.edited || (previous.edited && Date.parse(previous.edited) > Date.parse(event.edited ?? "")))) return;
         const revision = expected.revision;
         const activeRead = () => current(expected) && expected.revision === revision;
-        let witness = await read(expected.scope, event.id);
+        const readForCapture = async () => {
+            const snapshot = await read(expected.scope, event.id, expected.excludedChannels);
+            if (activeRead() && snapshot?.state === "excluded") {
+                stop();
+                ui.toast?.("Journal arrêté : la catégorie de ce salon est exclue ou indisponible.");
+            }
+            return snapshot;
+        };
+        let witness = await readForCapture();
         if (!activeRead()) return;
 
         // The gateway callback can precede the cache commit. Retry only an absent row or the verified old version.
@@ -574,7 +601,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (oldVersion || (event.kind !== "delete" && witness?.state === "absent")) {
             await sleep(messageLogCacheRetryMs);
             if (!activeRead()) return;
-            witness = await read(expected.scope, event.id);
+            witness = await readForCapture();
             if (!activeRead()) return;
         }
         if (author && ignoresAuthor(expected, author)) {

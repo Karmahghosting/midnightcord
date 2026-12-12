@@ -1,21 +1,35 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import {
-    logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel,
+    logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel, verifyMessageLogScope,
     type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Present = { state: "present"; authorId: string; content: string; editedTimestamp: string | null; };
-type Snapshot = { state: "absent"; } | Present;
+type Snapshot = { state: "absent" | "excluded"; } | Present;
 type Row = { state: unknown; authorId: unknown; content: unknown; editedTimestamp: unknown; };
 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
 
-// The sole negative witness is a missing physical row in a verified account and channel.
-const snapshotSql = verifiedLogChannel + `, message AS (
-  SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+function permittedLogChannel(exclusionsParam: "?5" | "?7") {
+    return verifiedLogChannel + `, parent AS (
+  SELECT JSON_TYPE(doc, '$.parent_id') AS kind, JSON_EXTRACT(doc, '$.parent_id') AS id FROM channel
+), capture_scope AS (
+  SELECT 1 FROM scope CROSS JOIN parent
+  WHERE JSON_ARRAY_LENGTH(${exclusionsParam}) = 0 OR COALESCE(parent.kind, 'null') = 'null' OR (
+    parent.kind = 'text' AND LENGTH(CAST(parent.id AS BLOB)) BETWEEN 17 AND 20
+    AND INSTR(CAST(parent.id AS BLOB), X'00') = 0 AND parent.id NOT GLOB '*[^0-9]*'
+    AND parent.id NOT GLOB '0*' AND parent.id <> ?3 AND (LENGTH(parent.id) < 20 OR parent.id <= '18446744073709551615')
+    AND NOT EXISTS (SELECT 1 FROM JSON_EACH(${exclusionsParam}) AS excluded WHERE excluded.value = parent.id)
+  )
+)`;
+}
+
+// A missing message is a deletion witness only while the current channel remains permitted.
+const snapshotSql = permittedLogChannel("?7") + `, message AS (
+  SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM capture_scope)
 ), eligible AS (
   SELECT k, CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) AS authorId,
     JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp
@@ -39,11 +53,13 @@ const snapshotSql = verifiedLogChannel + `, message AS (
     AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= ${maxContentBytes}
     AND INSTR(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB), X'00') = 0
     AND INSTR(JSON_EXTRACT(doc, '$.content'), '||') = 0
+    AND INSTR(JSON_EXTRACT(doc, '$.content'), CHAR(8203, 8204, 8203) || 'NC_WP:') <> 1
     AND COALESCE(JSON_TYPE(doc, '$.edited_timestamp'), 'null') IN ('null', 'text')
     AND LENGTH(CAST(COALESCE(editedTimestamp, '') AS BLOB)) <= 35
     AND INSTR(CAST(COALESCE(editedTimestamp, '') AS BLOB), X'00') = 0
 )
-SELECT CASE WHEN m.k IS NULL THEN 'absent' WHEN e.k IS NOT NULL THEN 'present' ELSE 'unproven' END AS state,
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM capture_scope) THEN 'excluded'
+  WHEN m.k IS NULL THEN 'absent' WHEN e.k IS NOT NULL THEN 'present' ELSE 'unproven' END AS state,
   e.authorId, e.content, e.editedTimestamp
 FROM scope LEFT JOIN message m ON 1 = 1 LEFT JOIN eligible e ON e.k = m.k LIMIT 1
 `;
@@ -57,15 +73,29 @@ function knownTimestamp(value: unknown): value is string {
     return Number.isFinite(localDate.getTime()) && localDate.getUTCDate() === Number(day);
 }
 
+const verifyCaptureSql = permittedLogChannel("?5") + `
+SELECT CASE WHEN EXISTS (SELECT 1 FROM capture_scope) THEN 'verified' ELSE 'excluded' END AS result FROM scope LIMIT 1`;
+
+export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope: MessageLogScope, excludedChannels: readonly string[]) {
+    if (!excludedChannels.length) return await verifyMessageLogScope(stores, scope) ? "verified" : undefined;
+    const args = logScopeArgs(scope);
+    if (!args) return;
+    try {
+        const rows = await stores.sql<{ result: unknown; }>(verifyCaptureSql, ...args, JSON.stringify(excludedChannels));
+        const result = rows.length === 1 ? rows[0].result : undefined;
+        if (result === "verified" || result === "excluded") return result;
+    } catch { }
+}
+
 export function createMessageLoggerCache(stores: MessageLogStores) {
-    return async function readMessage(scope: MessageLogScope, id: string): Promise<Snapshot | undefined> {
+    return async function readMessage(scope: MessageLogScope, id: string, excludedChannels: readonly string[] = []): Promise<Snapshot | undefined> {
         const args = logScopeArgs(scope);
         if (!args || !isSnowflake(id)) return;
         try {
-            const rows = await stores.sql<Row>(snapshotSql, ...args, logCacheKey(scope.channelId, id), id);
+            const rows = await stores.sql<Row>(snapshotSql, ...args, logCacheKey(scope.channelId, id), id, JSON.stringify(excludedChannels));
             if (rows.length !== 1) return;
             const row = rows[0];
-            if (row.state === "absent") return { state: "absent" };
+            if (row.state === "absent" || row.state === "excluded") return { state: row.state };
             if (row.state !== "present" || !isSnowflake(row.authorId) || typeof row.content !== "string"
                 || row.content.length > maxContentUnits || row.content.includes("||")
                 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u.test(row.content)

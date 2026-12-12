@@ -4,7 +4,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 
 export const messageLoggerExclusionFields = [
     { key: "ignoreUsers", label: "Auteurs à exclure" },
-    { key: "ignoreChannels", label: "Salons à exclure" },
+    { key: "ignoreChannels", label: "Salons ou catégories à exclure" },
     { key: "ignoreGuilds", label: "Serveurs à exclure" }
 ] as const;
 

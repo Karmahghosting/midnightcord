@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-import { createMessageLoggerCache } from "../message-logger-cache.mts";
+import { createMessageLoggerCache, verifyMessageLoggerCapture } from "../message-logger-cache.mts";
 
 const accountId = "123456789012345678";
 const guildId = "223456789012345678";
@@ -52,6 +52,7 @@ function fixture(t) {
     channel();
     return {
         db, set, owner, channel, message, read: createMessageLoggerCache(stores),
+        canCapture: (scope, excludedChannels) => verifyMessageLoggerCapture(stores, scope, excludedChannels),
         calls: () => calls, rows: () => lastRows?.map(row => ({ ...row }))
     };
 }
@@ -124,6 +125,7 @@ test("disallowed content, inconsistent identities and invalid texts never become
         { flags: 1 << 6 }, { flags: 1 << 7 }, { flags: 1 << 14 }, { flags: 1 << 15 }, { flags: 4294967296 },
         { redacted: true }, { deleted: true }, { deleted_at: "2026-12-11T12:06:13Z" },
         { content: ["not text"] }, { content: "some ||hidden|| text" }, { content: "truncated\u0000text" },
+        { content: "\u200b\u200c\u200bNC_WP:wallpaper fixture" },
         { content: "back\u202efront" }, { content: "💚".repeat(4001) },
         { edited_timestamp: "2026-02-29T18:21:04.504928+00:00" }, { edited_timestamp: 0 },
         { author: { id: authorId + "\u0000" } },
@@ -135,6 +137,34 @@ test("disallowed content, inconsistent identities and invalid texts never become
     }
     f.message({ content: "💚".repeat(4000), edited_timestamp: "2024-02-29T12:06:13Z" });
     assert.equal((await f.read(scope, messageId)).content.length, 8000);
+});
+
+test("excludes exact channel parents in the same SQLite snapshot as the message without reading its content", async t => {
+    const f = fixture(t);
+    const categoryId = "723456789012345678";
+    f.message({ content: "private-fixture-must-never-be-returned" });
+    f.channel({ parent_id: categoryId });
+    assert.equal(await f.canCapture(scope, [categoryId]), "excluded");
+    assert.deepEqual(await f.read(scope, messageId, [categoryId]), { state: "excluded" });
+    assert.deepEqual(f.rows(), [{ state: "excluded", authorId: null, content: null, editedTimestamp: null }]);
+    assert.deepEqual(await f.read(scope, differentId, [categoryId]), { state: "excluded" });
+    assert.equal(await f.canCapture(scope, [differentId]), "verified");
+    assert.equal((await f.read(scope, messageId, [differentId])).state, "present");
+
+    for (const malformed of [channelId, 42, "not-a-snowflake", [categoryId], categoryId + "\u0000", "99999999999999999999"]) {
+        f.channel({ parent_id: malformed });
+        assert.equal(await f.canCapture(scope, [categoryId]), "excluded");
+        assert.deepEqual(await f.read(scope, messageId, [categoryId]), { state: "excluded" });
+    }
+    for (const uncategorized of [{}, { parent_id: null }]) {
+        f.channel(uncategorized);
+        assert.equal(await f.canCapture(scope, [categoryId]), "verified");
+        assert.equal((await f.read(scope, messageId, [categoryId])).state, "present");
+    }
+    assert.equal(await f.canCapture({ ...scope, accountId: differentId }, [categoryId]), undefined);
+    f.channel({ parent_id: categoryId });
+    assert.equal(await f.canCapture(scope, []), "verified");
+    assert.equal((await f.read(scope, messageId)).state, "present");
 });
 
 test("invalid arguments and unsupported SQL never produce a positive or negative witness", async t => {

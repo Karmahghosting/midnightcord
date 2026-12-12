@@ -10,15 +10,15 @@ const now = Date.parse("2026-12-12T10:00:00Z");
 const event = { kind: "edit", messageId: "523456789012345678", timestamp: now - 1, before: "a", after: "b" };
 
 function fixture() {
-    const records = new Map(), reads = [], deletes = [];
+    const records = new Map(), reads = [], writes = [], deletes = [];
     const storage = {
         get(key) { reads.push(key); return records.get(key); },
-        set(key, value) { records.set(key, JSON.parse(JSON.stringify(value))); },
+        set(key, value) { writes.push(key); records.set(key, JSON.parse(JSON.stringify(value))); },
         keys() { return [...records.keys()]; },
         delete(key) { deletes.push(key); records.delete(key); }
     };
     const openArchive = () => createMessageLogArchive(storage, text => text.replace(/SECRET/g, "[masqué]"));
-    return { archive: openArchive(), openArchive, records, reads, deletes };
+    return { archive: openArchive(), openArchive, records, reads, writes, deletes };
 }
 
 test("keeps the approved safe event projection across an archive reload", () => {
@@ -159,6 +159,33 @@ test("erases only the requested message's events without extending expiry, then 
     assert.equal(archive.open(scope, now + 500), undefined);
     assert.equal(records.size, 1);
     assert.ok(archive.open(otherScope, now + 500));
+});
+
+test("removes all revisions of selected messages in one write and denies mixed valid and absent IDs", () => {
+    const { archive, records, writes, deletes } = fixture();
+    const sibling = { ...event, messageId: "623456789012345678" };
+    const untouched = { ...event, messageId: "723456789012345678" };
+    const absent = "823456789012345678";
+    const again = { kind: "delete", messageId: event.messageId, timestamp: now, before: "version voisine" };
+    const shown = archive.prepare(scope, [event, sibling, untouched, again], now);
+    assert.equal(archive.save(shown, now), "saved");
+    const [[key, stored]] = records;
+    for (const invalid of [[], [event.messageId, absent], [sibling.messageId, "bad"]]) {
+        assert.deepEqual(archive.eraseMessages(shown, invalid, now), { status: "changed" });
+        assert.equal(records.get(key), stored);
+    }
+    assert.equal(writes.length, 1);
+    const result = archive.eraseMessages(shown, [event.messageId, sibling.messageId, event.messageId], now);
+    const remaining = { ...shown, entries: [untouched] };
+    assert.deepEqual(result, { status: "erased", snapshot: remaining });
+    assert.deepEqual(records.get(key), remaining);
+    assert.equal(writes.length, 2);
+    assert.equal(deletes.length, 0);
+    assert.deepEqual(archive.eraseMessages(shown, [untouched.messageId], now), { status: "changed" });
+    assert.deepEqual(archive.eraseMessage(remaining, untouched.messageId, now), { status: "erased" });
+    assert.equal(records.size, 0);
+    assert.equal(writes.length, 2);
+    assert.equal(deletes.length, 1);
 });
 
 test("requires the exact physical snapshot even when changed text redacts to the same display", () => {

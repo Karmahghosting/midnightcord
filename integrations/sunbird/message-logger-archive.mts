@@ -19,7 +19,7 @@ export interface MessageLogSnapshot {
     readonly entries: readonly MessageLogEntry[];
 }
 
-type EraseMessageResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
+type EraseMessagesResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
 
 export const messageLogArchiveLifetimeMs = 24 * 60 * 60_000;
 export const messageLogArchiveMaxBytes = 128 * 1024;
@@ -186,11 +186,15 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return exportJsonBytes(JSON.stringify({ format: exportFormat, ...projection }));
     }
 
-    function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number): EraseMessageResult {
-        if (!isSnowflake(messageId) || !matchesStored(displayed, now)) return { status: "changed" };
+    function eraseMessages(displayed: MessageLogSnapshot, messageIds: readonly string[], now: number): EraseMessagesResult {
+        if (!messageIds.length || messageIds.length > maxEntries || !messageIds.every(isSnowflake) || !matchesStored(displayed, now)) {
+            return { status: "changed" };
+        }
+        const targets = new Set(messageIds);
+        const present = new Set(displayed.entries.map(entry => entry.messageId));
+        if ([...targets].some(id => !present.has(id))) return { status: "changed" };
         const key = keyFor(displayed.scope);
-        const remaining = displayed.entries.filter(entry => entry.messageId !== messageId);
-        if (remaining.length === displayed.entries.length) return { status: "changed" };
+        const remaining = displayed.entries.filter(entry => !targets.has(entry.messageId));
         if (!remaining.length) {
             storage.delete(key);
             return { status: "erased" };
@@ -200,5 +204,9 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return { status: "erased", snapshot };
     }
 
-    return { prepare, save, open, erase, eraseMessage, pruneExpired, exportSnapshot };
+    function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number) {
+        return eraseMessages(displayed, [messageId], now);
+    }
+
+    return { prepare, save, open, erase, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
 }

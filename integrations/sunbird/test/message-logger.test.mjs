@@ -16,6 +16,8 @@ const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
 const archiveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer ce message de la copie");
+const archiveEraseDisplayedButton = page => page.sections.flatMap(section => section.buttons ?? [])
+    .find(button => button.label === "Effacer les messages affichés");
 const archiveExportButton = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Exporter la copie en JSON");
 
@@ -25,6 +27,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
     let cacheAvailable = true;
+    let categoryExcluded = false;
     const module = registerMessageLogger({
         gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
         hook(signal, handler) { hooks.set(signal, handler.after); },
@@ -41,15 +44,15 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             return settings;
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
-        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId) {
+        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels) {
             if (messageId === undefined) {
                 if (scopeReadBarrier) await scopeReadBarrier;
-                return cacheAvailable ? [{ result: "verified" }] : [];
+                return cacheAvailable ? [{ result: cacheMessage && categoryExcluded ? "excluded" : "verified" }] : [];
             }
             reads.push({ cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId });
             const snapshot = records.get(messageId) ?? { state: "absent" };
             if (readBarrier) await readBarrier;
-            return [snapshot];
+            return categoryExcluded && excludedChannels !== "[]" ? [{ state: "excluded" }] : [snapshot];
         } },
         ui: {
             ...(supportsInput && { supportsRevocablePageInput: true }),
@@ -93,6 +96,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             return !!setting;
         },
         setCacheAvailable(value) { cacheAvailable = value; },
+        setCategoryExcluded(value) { categoryExcluded = value; },
         onRetry(handler) { retry = handler; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next) { place.channelId = next; wake?.(); },
@@ -435,6 +439,109 @@ test("erases the chosen archived message only, revokes the old page, and preserv
     assert.match(JSON.stringify(f.pages.at(-1).sections), /Version à effacer/);
 });
 
+function prefillArchive(entries) {
+    const savedAt = Date.now();
+    const key = `midnightcord.message-journal.v1:${account}:${guild}:${channel}`;
+    const snapshot = {
+        version: 1, scope: { accountId: account, guildId: guild, channelId: channel },
+        savedAt, expiresAt: savedAt + 24 * 60 * 60_000,
+        entries: entries.map(entry => ({ timestamp: savedAt - 1, ...entry }))
+    };
+    return { disk: new Map([[key, snapshot]]), key, snapshot };
+}
+
+test("removes only the unique messages represented on the current filtered saved page", async t => {
+    const second = "623456789012345678", nextPage = "723456789012345678", filteredOut = "823456789012345678";
+    const edit = (messageId, before) => ({ kind: "edit", messageId, before, after: "Révision" });
+    const { disk, key, snapshot } = prefillArchive([
+        edit(filteredOut, "Détail indépendant"),
+        edit(id, "Premier du groupe"),
+        edit(id, "Autre version du groupe"),
+        edit(second, "Deuxième du groupe"),
+        edit(nextPage, "Troisième du groupe"),
+        { kind: "delete", messageId: id, before: "Suppression liée, hors filtre" }
+    ]);
+    const f = fixture({ enabled: true }, disk);
+    t.after(f.unload);
+    f.archiveInSettings("Open");
+    await f.tick();
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit("groupe");
+    const filtered = f.pages.at(-1);
+    const batch = archiveEraseDisplayedButton(filtered);
+    assert.ok(batch.danger);
+    assert.equal(archiveEraseButtons(filtered).length, 2);
+    batch.onPress();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /toutes les modifications et suppressions de ces 2 messages affichés/);
+    const first = f.prompt;
+    batch.onPress();
+    await f.tick();
+    assert.equal(f.prompt, first);
+    first.decide(1);
+    await f.tick();
+    assert.equal(disk.get(key), snapshot);
+    assert.equal(filtered.revoked, false);
+
+    batch.onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const next = f.pages.at(-1);
+    assert.ok(filtered.revoked);
+    assert.deepEqual(disk.get(key), { ...snapshot, entries: [snapshot.entries[0], snapshot.entries[4]] });
+    assert.match(JSON.stringify(next.sections), /Troisième du groupe/);
+    assert.doesNotMatch(JSON.stringify(next.sections), /Détail indépendant|Premier du groupe|Deuxième du groupe/);
+    assert.equal(archiveEraseDisplayedButton(next), undefined);
+    const prompt = f.prompt;
+    batch.onPress();
+    await f.tick();
+    assert.equal(f.prompt, prompt);
+});
+
+test("rejects a stale physical copy before batch confirmation and revalidates the filtered page after approval", async t => {
+    const second = "623456789012345678";
+    const { disk, key, snapshot } = prefillArchive([
+        { kind: "delete", messageId: id, before: "Premier texte" },
+        { kind: "delete", messageId: second, before: "Second texte" }
+    ]);
+    const f = fixture({ enabled: true }, disk);
+    t.after(f.unload);
+    f.archiveInSettings("Open");
+    await f.tick();
+    const initial = f.pages.at(-1);
+    const newer = { ...snapshot, entries: [{ ...snapshot.entries[0], before: "Autre texte" }, snapshot.entries[1]] };
+    disk.set(key, newer);
+    archiveEraseDisplayedButton(initial).onPress();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    assert.ok(initial.revoked);
+    assert.match(f.notices.at(-1), /copie enregistrée a changé/);
+    assert.equal(disk.get(key), newer);
+
+    f.archiveInSettings("Open");
+    await f.tick();
+    const secondView = f.pages.at(-1);
+    archiveEraseDisplayedButton(secondView).onPress();
+    await f.tick();
+    disk.set(key, snapshot);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.ok(secondView.revoked);
+    assert.equal(disk.get(key), snapshot);
+
+    f.archiveInSettings("Open");
+    await f.tick();
+    const third = f.pages.at(-1);
+    archiveEraseDisplayedButton(third).onPress();
+    await f.tick();
+    third.sections.find(section => section.type === "input").onSubmit("second");
+    f.prompt.decide(0);
+    await f.tick();
+    assert.ok(third.revoked);
+    assert.equal(disk.get(key), snapshot);
+    assert.equal(archiveEraseDisplayedButton(f.pages.at(-1)), undefined);
+});
+
 test("denies archive row deletion when access, view generation, account or the physical revision changes", async t => {
     const disk = new Map(), f = fixture(undefined, disk);
     t.after(f.unload);
@@ -701,6 +808,45 @@ test("rejects excluded or malformed channel and guild lists before journal conse
     f.openInSettings();
     await f.tick();
     assert.ok(f.prompt);
+});
+
+test("rechecks the category after consent and stops a live journal when its parent is excluded", async t => {
+    const f = fixture({ ignoreChannels: "823456789012345678" });
+    t.after(f.unload);
+    f.setEnabled(true);
+    f.setCategoryExcluded(true);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    assert.match(f.notices.at(-1), /catégorie/);
+
+    f.setCategoryExcluded(false);
+    f.openInSettings();
+    await f.tick();
+    f.setCategoryExcluded(true);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(f.pages.length, 0);
+
+    f.setCategoryExcluded(false);
+    f.openInSettings();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const original = f.pages.at(-1);
+    f.makeRecord("Avant le déplacement");
+    f.emit("create");
+    await f.tick();
+    f.setCategoryExcluded(true);
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    assert.ok(original.revoked);
+    assert.match(f.notices.at(-1), /Journal arrêté/);
+    const count = f.reads.length;
+    f.emit("create");
+    await f.tick();
+    assert.equal(f.reads.length, count);
 });
 
 test("omits excluded authors before cache reads and revokes an in-flight read when exclusions change", async t => {
