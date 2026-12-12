@@ -10,20 +10,35 @@ import { strToU8, zipSync } from "fflate";
 
 import { registerZipPreview } from "../zip-preview.mts";
 
+const accountId = "123456789012345678";
+const channelId = "223456789012345678";
+
 function fixture(defaults, options = {}) {
-    let settingsDefinition;
+    let settingsDefinitions;
     let command;
+    let messageAction;
     let cleanup;
+    let accountChange;
+    let account = accountId;
+    let channel = channelId;
     let registrations = 0;
     const stored = {};
     const replies = [];
     const sheets = [];
+    const pages = [];
+    const picks = [];
+    const fetches = [];
+    const toasts = [];
     const module = registerZipPreview({
         platform: options.platform ?? "windows",
+        ...(options.fetchBytes && { async fetchBytes(address, limits) {
+            fetches.push({ address, limits });
+            return options.fetchBytes(address, limits);
+        } }),
         settings: {
-            define({ zipPreviewEnabled }) {
-                settingsDefinition = zipPreviewEnabled;
-                stored.zipPreviewEnabled = zipPreviewEnabled.default;
+            define(definitions) {
+                settingsDefinitions = definitions;
+                stored.zipPreviewEnabled = definitions.zipPreviewEnabled.default;
                 return stored;
             }
         },
@@ -36,18 +51,49 @@ function fixture(defaults, options = {}) {
             }
         },
         ui: {
-            async showSheet(sheet) { sheets.push(sheet); return -1; }
+            async showSheet(sheet) { sheets.push(sheet); return -1; },
+            ...(options.chooseFile && {
+                async chooseLocalFile(request) {
+                    picks.push(request);
+                    return options.chooseFile();
+                }
+            }),
+            ...(options.chooseFile || options.fetchBytes) && {
+                currentPlace: () => ({ currentUserId: account, channelId: channel }),
+                openRevocablePage(spec) {
+                    const page = { spec, revoked: false };
+                    pages.push(page);
+                    options.afterOpen?.();
+                    return { revoke() { page.revoked = true; }, close() { assert.fail("Use the revocable handle."); } };
+                },
+                toast(text) { toasts.push(text); }
+            },
+            ...(options.fetchBytes && {
+                choose: options.choose,
+                addMessageAction(value) {
+                    messageAction = value;
+                    return () => { messageAction = undefined; };
+                }
+            })
         },
+        onAccountSwitch(handler) { accountChange = handler; },
         onUnload(handler) { cleanup = handler; }
     }, defaults);
     return {
-        module, replies, sheets,
+        module, replies, sheets, pages, picks, fetches, toasts,
         get command() { return command; },
+        get messageAction() { return messageAction; },
         get registrations() { return registrations; },
+        get open() { return settingsDefinitions?.zipPreviewOpen; },
         set(value) {
             stored.zipPreviewEnabled = value;
-            settingsDefinition.onChange();
+            settingsDefinitions.zipPreviewEnabled.onChange();
         },
+        switchAccount(next) {
+            account = next;
+            accountChange?.(next);
+        },
+        switchChannel(next) { channel = next; },
         unload() { cleanup(); },
         execute(fichier) {
             return command.execute("", { options: { fichier }, reply(text) { replies.push(text); return ""; } });
@@ -76,6 +122,90 @@ test("the desktop file-picker command is opt-in and unregisters on disable or un
     tool.set(true);
     assert.equal(tool.command, undefined);
     assert.equal(tool.registrations, 2);
+});
+
+function messageArchive(name, id, size) {
+    return {
+        id, filename: name, size,
+        url: "https://cdn.discordapp.com/attachments/" + channelId + "/" + id + "/" + name
+            + "?ex=69abc&is=6912&hm=" + "a".repeat(64)
+    };
+}
+
+function archiveMessage(...attachments) {
+    const messageId = "523456789012345678";
+    return { currentUserId: accountId, channelId, messageId, message: { id: messageId, channel_id: channelId, attachments } };
+}
+
+async function settled() {
+    await new Promise(resolve => setImmediate(resolve));
+}
+
+test("the native message menu previews only the selected ZIP through its exact bounded CDN URL", async () => {
+    const archive = zipFile({ "résumé.txt": strToU8("texte dans le ZIP") }).data;
+    const first = messageArchive("test.zip", "323456789012345678", 30);
+    const second = messageArchive("sélection.ZIP", "423456789012345678", archive.byteLength);
+    second.url = second.url.replace("sélection.ZIP", encodeURIComponent("sélection.ZIP"));
+    const tool = fixture({}, {
+        async choose({ options }) { assert.deepEqual(options, [first.filename, second.filename]); return 1; },
+        fetchBytes: () => ({ status: 200, body: archive })
+    });
+    const context = archiveMessage(first, second);
+    assert.equal(tool.messageAction.visible(context), false);
+    tool.set(true);
+    assert.equal(tool.messageAction.visible(context), true);
+    assert.deepEqual(tool.fetches, []);
+    tool.messageAction.onPress(context);
+    await settled();
+    assert.deepEqual(tool.fetches, [{ address: second.url, limits: { maxBytes: second.size } }]);
+    assert.equal(tool.pages[0].spec.sections[0].text, "1 fichier\nrésumé.txt  ·  17 o");
+    assert.ok(archive.every(byte => byte === 0));
+    tool.switchAccount("623456789012345678");
+    assert.ok(tool.pages[0].revoked);
+    tool.unload();
+    assert.equal(tool.messageAction, undefined);
+});
+
+test("never fetches a hidden, foreign, modified or oversized ZIP attachment", async () => {
+    const valid = messageArchive("test.zip", "323456789012345678", 30);
+    const tool = fixture({ enabled: true }, { fetchBytes: () => assert.fail("unexpected fetch") });
+    for (const context of [
+        archiveMessage({ ...valid, is_spoiler: true }),
+        archiveMessage({ ...valid, url: valid.url.replace("cdn.discordapp.com", "example.org") }),
+        archiveMessage({ ...valid, url: valid.url.replace(channelId, "723456789012345678") }),
+        archiveMessage({ ...valid, url: valid.url.replace("test.zip", "other.zip") }),
+        archiveMessage({ ...valid, url: valid.url + "&width=90" }),
+        archiveMessage({ ...valid, size: 8 * 1024 * 1024 + 1 }),
+        archiveMessage(valid, valid),
+        { ...archiveMessage(valid), currentUserId: "623456789012345678" }
+    ]) {
+        assert.equal(tool.messageAction.visible(context), false);
+        tool.messageAction.onPress(context);
+    }
+    await settled();
+    assert.deepEqual(tool.fetches, []);
+    assert.deepEqual(tool.pages, []);
+});
+
+test("rejects incomplete attachments and wipes downloads completed after changing channels", async () => {
+    const complete = zipFile().data;
+    const entry = messageArchive("test.zip", "323456789012345678", complete.byteLength);
+    let deliver;
+    const tool = fixture({ enabled: true }, { fetchBytes: () => new Promise(resolve => { deliver = resolve; }) });
+    tool.messageAction.onPress(archiveMessage(entry));
+    const incomplete = complete.slice(0, -1);
+    deliver({ status: 200, body: incomplete });
+    await settled();
+    assert.equal(tool.toasts.at(-1), "Impossible de lire la pièce jointe complète.");
+    assert.ok(incomplete.every(byte => byte === 0));
+
+    tool.messageAction.onPress(archiveMessage(entry));
+    tool.switchChannel("723456789012345678");
+    deliver({ status: 200, body: complete });
+    await settled();
+    assert.ok(complete.every(byte => byte === 0));
+    assert.deepEqual(tool.pages, []);
+    assert.equal(tool.toasts.length, 1);
 });
 
 test("shows sorted names and uncompressed metadata for the chosen file without uploading or exposing payloads", async () => {
@@ -123,4 +253,84 @@ test("rejects malformed, oversized, or multi-volume archives using local replies
     await tool.execute(archive);
     assert.match(tool.replies.at(-1), /ZIP classiques en un seul fichier/);
     assert.equal(tool.sheets.length, 0);
+});
+
+test("settings and Backpack can browse a picked ZIP and discard its input bytes", async () => {
+    const first = zipFile({ "entrée.txt": strToU8("contents stay hidden") }).data;
+    const second = zipFile({ "autre.txt": strToU8("next") }).data;
+    const files = [first, second];
+    const tool = fixture({}, { chooseFile: () => files.shift() });
+
+    assert.equal(tool.open.title, "Ouvrir une archive ZIP");
+    await tool.open.onPress();
+    assert.deepEqual(tool.picks, []);
+    assert.match(tool.toasts.at(-1), /Active l’aperçu ZIP/);
+    tool.set(true);
+
+    await tool.open.onPress();
+    assert.deepEqual(tool.picks, [{ maxBytes: 8 * 1024 * 1024 }]);
+    assert.deepEqual(tool.pages[0].spec, {
+        title: "Contenu de l’archive ZIP",
+        sections: [{ type: "code", text: "1 fichier\nentrée.txt  ·  20 o", monospace: true, highlight: false }]
+    });
+    assert.ok(first.every(byte => byte === 0));
+    assert.deepEqual(tool.sheets, []);
+
+    await tool.module.buttons[0].onPress();
+    assert.equal(tool.pages[0].revoked, true);
+    assert.match(tool.pages[1].spec.sections[0].text, /autre\.txt/);
+    assert.ok(second.every(byte => byte === 0));
+    tool.set(false);
+    assert.equal(tool.pages[1].revoked, true);
+});
+
+test("a cancelled, malformed or oversized pick does not open a preview", async () => {
+    const malformed = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+    const oversized = new Uint8Array(8 * 1024 * 1024 + 1);
+    oversized[0] = 0xff;
+    const files = [null, malformed, oversized];
+    const tool = fixture({ enabled: true }, { chooseFile: () => files.shift() });
+    await tool.open.onPress();
+    assert.deepEqual(tool.toasts, []);
+    await tool.open.onPress();
+    assert.equal(tool.toasts.at(-1), "L’archive ZIP est illisible.");
+    await tool.open.onPress();
+    assert.match(tool.toasts.at(-1), /8 Mio/);
+    assert.deepEqual(tool.pages, []);
+    assert.ok(malformed.every(byte => byte === 0));
+    assert.equal(oversized[0], 0);
+    assert.equal(fixture({ enabled: true }).open, undefined);
+});
+
+test("pending ZIP picks are deduplicated and invalidated by account switches, disable and unload", async () => {
+    for (const invalidate of [
+        tool => {
+            tool.switchAccount("223456789012345678");
+            tool.switchAccount("123456789012345678");
+        },
+        tool => { tool.set(false); tool.set(true); },
+        tool => tool.unload()
+    ]) {
+        const archive = zipFile().data;
+        let picked;
+        const tool = fixture({ enabled: true }, { chooseFile: () => new Promise(resolve => { picked = resolve; }) });
+        const pending = tool.open.onPress();
+        await tool.open.onPress();
+        assert.equal(tool.picks.length, 1);
+        invalidate(tool);
+        picked(archive);
+        await pending;
+        assert.deepEqual(tool.pages, []);
+        assert.deepEqual(tool.toasts, []);
+        assert.ok(archive.every(byte => byte === 0));
+    }
+});
+
+test("a page opening across an account switch is revoked immediately", async () => {
+    const tool = fixture({ enabled: true }, {
+        chooseFile: () => zipFile().data,
+        afterOpen: () => tool.switchAccount("223456789012345678")
+    });
+    await tool.open.onPress();
+    assert.equal(tool.pages[0].revoked, true);
 });
