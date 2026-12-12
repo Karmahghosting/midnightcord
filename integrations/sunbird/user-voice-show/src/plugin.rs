@@ -6,7 +6,8 @@
 
 use std::cell::RefCell;
 
-use crate::roster::{Badge, Change, Room, Roster, VoiceState};
+use crate::roster::{Badge, Change, Roster};
+use crate::voice_batch::{BatchSubscription, VoiceValue, read_batch, read_voice_state};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
@@ -34,6 +35,7 @@ struct Options {
 #[derive(Default)]
 struct State {
     subscription: Option<Subscription>,
+    batch: BatchSubscription<Subscription>,
     members: Option<Decorator>,
     messages: Option<Decorator>,
     roster: Roster,
@@ -46,10 +48,20 @@ impl State {
         if !self.has_placement() {
             self.roster.clear();
         }
+        self.refresh_batch();
     }
 
     fn has_placement(&self) -> bool {
         self.members.is_some() || self.messages.is_some()
+    }
+
+    fn refresh_batch(&mut self) {
+        let scope = self.roster.scope().filter(|_| self.has_placement());
+        self.batch.update(scope, |tag| {
+            // Some batches identify the guild per row instead of on the envelope.
+            let filter = Filter { channel: None, guild: None, author: None };
+            subscribe(tag, Event::VoiceStateUpdateBatch.name(), filter).ok()
+        });
     }
 
     fn invalidate(&self, change: Change) {
@@ -80,30 +92,22 @@ fn current_account() -> Option<u64> {
     host::current_user().filter(|&id| id != 0)
 }
 
-fn unsigned_id(value: &Value) -> Option<u64> {
-    value.unsigned().filter(|&number| number != 0)
-}
-
-fn parse_voice_state(value: &Value) -> Option<(u64, VoiceState)> {
-    let user = unsigned_id(&value.get("user_id")?)?;
-    let guild = match value.get("guild_id") {
-        Some(guild) if guild.kind() != Kind::Null => Some(unsigned_id(&guild)?),
-        _ => None,
-    };
-    let channel = value.get("channel_id")?;
-    if channel.kind() == Kind::Null {
-        return Some((user, VoiceState::Left(guild)));
+impl VoiceValue for Value {
+    fn field(&self, key: &str) -> Option<Self> {
+        self.get(key)
     }
-    let room = Room { guild, channel: unsigned_id(&channel)? };
-    let flag = |name| value.get(name).and_then(|value| value.boolean()) == Some(true);
-    let badge = if flag("deaf") || flag("self_deaf") {
-        Badge::Deafened
-    } else if flag("mute") || flag("self_mute") {
-        Badge::Muted
-    } else {
-        Badge::Connected
-    };
-    Some((user, VoiceState::Joined(room, badge)))
+
+    fn array_items(&self) -> Option<Vec<Self>> {
+        (self.kind() == Kind::Array).then(|| self.items())
+    }
+
+    fn id(&self) -> Option<u64> {
+        self.unsigned().filter(|&id| id != 0)
+    }
+
+    fn is_null(&self) -> bool { self.kind() == Kind::Null }
+
+    fn is_true(&self) -> bool { self.boolean() == Some(true) }
 }
 
 struct MidnightcordUserVoiceShow;
@@ -129,16 +133,26 @@ impl Plugin for MidnightcordUserVoiceShow {
     }
 
     async fn gateway_event(tag: u32, payload: &Payload) {
-        if tag != VOICE {
-            return;
-        }
         STATE.with_borrow_mut(|state| {
             let change = state.roster.set_account(current_account());
             state.invalidate(change);
-            if state.has_placement() && let Some((user, voice)) = parse_voice_state(&payload.json()) {
-                let change = state.roster.observe(user, voice);
+            if !state.has_placement() {
+                return;
+            }
+            if tag == VOICE {
+                if let Some((user, voice)) = read_voice_state(&payload.json()) {
+                    let change = state.roster.observe(user, voice);
+                    state.invalidate(change);
+                }
+            } else if let Some(scope) = state.roster.scope()
+                && state.batch.owns(tag, scope)
+                && payload.event() == Event::VoiceStateUpdateBatch.name()
+                && let Some(rows) = read_batch(payload.json(), scope.1)
+            {
+                let change = state.roster.observe_peers(scope, &rows);
                 state.invalidate(change);
             }
+            state.refresh_batch();
         });
     }
 
@@ -147,11 +161,16 @@ impl Plugin for MidnightcordUserVoiceShow {
             let change = state.roster.clear();
             state.roster.set_account(current_account());
             state.invalidate(change);
+            state.refresh_batch();
         });
     }
 
     async fn setting_changed(_key: OptionsKey, options: Options) {
-        STATE.with_borrow_mut(|state| state.update_placements(options));
+        STATE.with_borrow_mut(|state| {
+            let change = state.roster.set_account(current_account());
+            state.invalidate(change);
+            state.update_placements(options);
+        });
     }
 
     fn render(_tag: u32, user: u64) -> Option<Rendered> {

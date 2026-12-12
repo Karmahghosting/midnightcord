@@ -38,6 +38,10 @@ pub struct Roster {
 }
 
 impl Roster {
+    pub fn scope(&self) -> Option<(u64, Room)> {
+        self.account.zip(self.room)
+    }
+
     pub fn set_account(&mut self, account: Option<u64>) -> Change {
         if self.account == account {
             return Change::None;
@@ -85,6 +89,27 @@ impl Roster {
             VoiceState::Left(guild) if guild == active.guild => self.forget(user),
             _ => Change::None,
         }
+    }
+
+    pub fn observe_peers(&mut self, scope: (u64, Room), rows: &[(u64, VoiceState)]) -> Change {
+        if self.scope() != Some(scope) {
+            return Change::None;
+        }
+        let (account, room) = scope;
+        // A contradictory local row may refer to another device. Let the individual
+        // update confirm a move before changing the room or decorating any new peers.
+        if rows.iter().any(|&(user, voice)| {
+            user == account && !matches!(voice, VoiceState::Joined(joined, _) if joined == room)
+        }) {
+            return Change::None;
+        }
+        let mut change = Change::None;
+        for &(user, voice) in rows {
+            if user != account && self.observe(user, voice) != Change::None {
+                change = Change::All;
+            }
+        }
+        change
     }
 
     fn remember(&mut self, user: u64, badge: Badge) -> Change {
