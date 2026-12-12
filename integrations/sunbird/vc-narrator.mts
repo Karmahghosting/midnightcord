@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { logCacheDocument, logCacheKey } from "./message-log-cache-scope.mts";
+import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
 
 type Library = { url: string; sha256: string; };
 type Name = { username: string; display: string; nickname: string; };
 type Voice = {
-    user: string; guild?: string; channel: string | null; session?: string;
+    user: string; guild: string | null; channel: string | null; session?: string;
     mute?: boolean; deaf?: boolean; effectiveMute?: boolean; effectiveDeaf?: boolean; stream?: boolean;
     name?: Name;
 };
@@ -23,19 +23,26 @@ type Setting = {
     | { type: "text"; default: string; }
     | { type: "button"; onPress(): void; });
 type Room = {
-    account: string; guild: string; channel: string; verified: boolean; title?: string;
+    account: string; guild: string | null; channel: string; verified: boolean; title?: string;
     self: Voice; peers: Map<string, Voice>; arrival: "join" | "move"; speechError?: true;
     lastStateNotices: Map<string, Partial<Record<StateField, StateNotice>>>;
+    privateCall?: PrivateCall & {
+        departed: Set<string>;
+        complete: boolean;
+    };
+    // Drop an initial roster if newer updates arrive before its cache check.
+    pendingRoster?: Voice[];
 };
 type Job = { account: string; room?: Room; stateNotice?: StateNotice; text: string; };
 type VoiceOption = { key: string; label: string; };
+type PrivateCall = { kind: 1 | 3; title: string; recipients: Map<string, Name>; };
 
 interface Host {
     platform?: string;
     settings: { define(schema: Record<string, Setting>): Record<string, SettingsValue>; };
     storage: { get(key: string): unknown; set(key: string, value: string): void; };
     ui?: {
-        currentPlace?(): { currentUserId?: string | null; };
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         choose?(options: { title: string; options: string[]; }): Promise<number>;
         toast?(message: string): void;
     };
@@ -44,7 +51,8 @@ interface Host {
         load?(url: string, hash: string): Promise<number>;
         call?(id: number, entry: string, argument?: string): string | undefined;
     };
-    gateway?: { ready?: unknown; voiceStateUpdate?: unknown; voiceStateUpdateBatch?: unknown; };
+    gateway?: Partial<Record<"ready" | "voiceStateUpdate" | "voiceStateUpdateBatch" | "callCreate" | "callDelete"
+        | "channelUpdate" | "channelDelete" | "channelRecipientAdd" | "channelRecipientRemove", unknown>>;
     on?(signal: unknown, handler: (data: unknown, ok: boolean) => void): void;
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -52,6 +60,7 @@ interface Host {
 }
 
 const title = "Narrateur vocal";
+const maxPrivateRecipients = 32;
 export const vcNarratorRoomSql = `
 WITH owner AS (
     SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
@@ -76,6 +85,32 @@ WHERE JSON_TYPE(owner.doc, '$.id') = 'text' AND JSON_EXTRACT(owner.doc, '$.id') 
     AND (JSON_TYPE(channel.doc, '$.flags') IS NULL OR (JSON_TYPE(channel.doc, '$.flags') = 'integer'
         AND JSON_EXTRACT(channel.doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(channel.doc, '$.flags') & 131072) = 0))
 LIMIT 1`;
+const privateCallSql = verifiedPrivateLogChannel + `, participants AS (
+    SELECT JSON_EXTRACT(doc, '$.type') AS kind,
+        CASE WHEN JSON_TYPE(doc, '$.name') = 'text'
+            AND LENGTH(CAST(JSON_EXTRACT(doc, '$.name') AS BLOB)) <= 400
+            THEN JSON_EXTRACT(doc, '$.name') END AS title,
+        CASE WHEN JSON_TYPE(doc, '$.recipients') = 'array'
+            AND JSON_ARRAY_LENGTH(doc, '$.recipients') BETWEEN 1 AND ${maxPrivateRecipients}
+            THEN JSON_EXTRACT(doc, '$.recipients') END AS recipients
+    FROM channel
+    WHERE EXISTS (SELECT 1 FROM scope)
+        AND EXISTS (SELECT 1 FROM owner WHERE JSON_TYPE(doc, '$.id') = 'text')
+        AND JSON_TYPE(doc, '$.id') = 'text'
+        AND COALESCE(JSON_TYPE(doc, '$.hidden'), 'false') IN ('null', 'false')
+), members_in_call AS (
+    SELECT kind, title, CASE WHEN member.type = 'object' THEN member.value END AS member
+    FROM participants CROSS JOIN JSON_EACH(recipients) AS member
+    WHERE kind = 3 OR JSON_ARRAY_LENGTH(recipients) = 1
+)
+SELECT kind, title, JSON_EXTRACT(member, '$.id') AS id,
+    CASE WHEN JSON_TYPE(member, '$.global_name') = 'text'
+        AND LENGTH(CAST(JSON_EXTRACT(member, '$.global_name') AS BLOB)) <= 400
+        THEN JSON_EXTRACT(member, '$.global_name') END AS global_name,
+    CASE WHEN JSON_TYPE(member, '$.username') = 'text'
+        AND LENGTH(CAST(JSON_EXTRACT(member, '$.username') AS BLOB)) <= 400
+        THEN JSON_EXTRACT(member, '$.username') END AS username
+FROM members_in_call`;
 const examples = {
     join: ["Arrivées", "{{USER}} a rejoint l’appel"],
     leave: ["Départs", "{{USER}} a quitté l’appel"],
@@ -133,19 +168,23 @@ function eventVoice(data: unknown): Voice | undefined {
     const row = object(data);
     if (!row || !validId(row.user_id) || (row.channel_id !== null && !validId(row.channel_id))
         || (row.guild_id != null && !validId(row.guild_id))) return;
-    const session = typeof row.session_id === "string" && row.session_id.length <= 128 ? row.session_id : undefined;
+    const session = voiceSession(row.session_id) ? row.session_id : undefined;
     const mute = boolean(row.self_mute);
     const deaf = boolean(row.self_deaf);
     // Go Live is optionally present in a full Voice State. A partial event cannot establish a stop.
     const stream = !("self_stream" in row) && session && mute !== undefined && deaf !== undefined
         && typeof row.mute === "boolean" && typeof row.deaf === "boolean" ? false : boolean(row.self_stream);
     return {
-        user: row.user_id, channel: row.channel_id, guild: row.guild_id ?? undefined,
+        user: row.user_id, channel: row.channel_id, guild: row.guild_id ?? null,
         session, mute, deaf, stream,
         effectiveMute: effectiveVoiceState(mute, row.mute),
         effectiveDeaf: effectiveVoiceState(deaf, row.deaf),
         name: nameFor(row.user_id, object(row.member)?.user, row.member)
     };
+}
+
+function voiceSession(value: unknown): value is string {
+    return typeof value === "string" && value.length > 0 && value.length <= 128 && !/\p{Cc}/u.test(value);
 }
 
 function voiceOptions(raw: string | undefined): VoiceOption[] | undefined {
@@ -249,6 +288,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (account() !== job.account) return false;
         if (!job.room) return true;
         if (room !== job.room || !room.verified || settings.vcNarratorEnabled !== true) return false;
+        if (room.guild === null && !selectedPrivate(room.account, room.channel)) return false;
         const notice = job.stateNotice;
         if (!notice) return true;
         const state = notice.user === room.account ? room.self : room.peers.get(notice.user);
@@ -279,6 +319,8 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
                 if (queue !== local || !current(job)) continue;
                 const argument = JSON.stringify({ text: job.text, voice: voiceFor(job.account), rate, volume });
                 for (let attempt = 0; attempt < 20 && queue === local && current(job); attempt++) {
+                    if (job.room?.privateCall && !await verifyPrivateSpeech(job.room)) break;
+                    if (queue !== local || !current(job)) break;
                     const status = call(id, "midnightcord_narrator_speak", argument);
                     if (status === "busy") {
                         await sleep(150);
@@ -318,7 +360,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
             USER: sayName ? words(name?.username, 40, lat) : "",
             DISPLAY_NAME: sayName ? words(name?.display, 40, lat) : "",
             NICKNAME: sayName ? words(name?.nickname, 40, lat) : "",
-            CHANNEL: words(scope.title, 64, lat) || "salon vocal"
+            CHANNEL: words(scope.title, 64, lat) || (scope.guild === null ? "appel privé" : "salon vocal")
         };
         const fallback = self && !sayName && template === examples[event][1]
             ? (event === "join" ? "Tu as rejoint l’appel" : event === "move" ? "Tu as changé de salon" : undefined) : undefined;
@@ -363,16 +405,77 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         }
     }
 
+    function selectedPrivate(owner: string, channel: string) {
+        try {
+            const place = ui?.currentPlace?.();
+            return place?.currentUserId === owner && place.channelId === channel && place.guildId == null;
+        } catch { return false; }
+    }
+
+    async function privateCall(scope: Room): Promise<PrivateCall | undefined> {
+        const args = logScopeArgs({ accountId: scope.account, channelId: scope.channel, guildId: null }, true);
+        if (!args || !selectedPrivate(scope.account, scope.channel)) return;
+        const rows = await sql(privateCallSql, ...args);
+        const kind = rows[0]?.kind;
+        if (kind !== 1 && kind !== 3 || rows.length > maxPrivateRecipients || (kind === 1 && rows.length !== 1)) return;
+        const title = words(rows[0].title, 64);
+        const members = new Map<string, Name>();
+        for (const row of rows) {
+            if (row.kind !== kind || !validId(row.id) || members.has(row.id)) return;
+            const display = words(row.global_name, 40);
+            const username = words(row.username, 40) || display || "Participant";
+            members.set(row.id, { username, display: display || username, nickname: display || username });
+        }
+        members.delete(scope.account);
+        if (members.size > 0) return { kind, title, recipients: members };
+    }
+
+    async function verifyPrivateSpeech(scope: Room) {
+        const expected = scope.privateCall;
+        if (!expected) return false;
+        try {
+            const current = await privateCall(scope);
+            if (room !== scope || account() !== scope.account || !selectedPrivate(scope.account, scope.channel)) return false;
+            if (current?.kind === expected.kind && current.title === expected.title
+                && current.recipients.size === expected.recipients.size
+                && [...current.recipients].every(([id, name]) => {
+                    const before = expected.recipients.get(id);
+                    return before?.username === name.username && before.display === name.display;
+                })) return true;
+        } catch { }
+        if (room === scope) resetRoom();
+        return false;
+    }
+
+    function seedPrivateRoster(scope: Room, initial: Voice[]) {
+        const call = scope.privateCall;
+        if (!call) return;
+        call.complete = initial.every(row => call.recipients.has(row.user));
+        if (!call.complete) return;
+        scope.peers.clear();
+        scope.lastStateNotices.clear();
+        call.departed.clear();
+        for (const row of initial) peerVoice(scope, row, true);
+    }
+
     async function verifyRoom(scope: Room) {
         try {
-            const rows = await sql(vcNarratorRoomSql, scope.account, logCacheKey(scope.guild, scope.channel), scope.channel, scope.guild);
-            if (room !== scope || account() !== scope.account || settings.vcNarratorEnabled !== true) return;
-            const channel = rows.length === 1 ? rows[0] : undefined;
-            if (channel?.owner !== scope.account || channel.id !== scope.channel || channel.guild !== scope.guild || channel.type !== 2) {
-                resetRoom();
-                return;
+            if (scope.guild === null) {
+                const call = await privateCall(scope);
+                if (room !== scope || account() !== scope.account || settings.vcNarratorEnabled !== true) return;
+                if (!call || !selectedPrivate(scope.account, scope.channel)) return resetRoom();
+                scope.privateCall = { ...call, departed: new Set(), complete: false };
+                scope.title = call.title;
+                const initial = scope.pendingRoster;
+                scope.pendingRoster = undefined;
+                if (initial) seedPrivateRoster(scope, initial);
+            } else {
+                const rows = await sql(vcNarratorRoomSql, scope.account, logCacheKey(scope.guild, scope.channel), scope.channel, scope.guild);
+                if (room !== scope || account() !== scope.account || settings.vcNarratorEnabled !== true) return;
+                const channel = rows.length === 1 ? rows[0] : undefined;
+                if (channel?.owner !== scope.account || channel.id !== scope.channel || channel.guild !== scope.guild || channel.type !== 2) return resetRoom();
+                scope.title = words(channel.name, 64);
             }
-            scope.title = words(channel.name, 64);
             scope.verified = true;
             announce(scope, scope.arrival, ready?.name, true);
         } catch {
@@ -380,36 +483,45 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         }
     }
 
-    function ownVoice(owner: string, row: Voice) {
+    function ownVoice(owner: string, row: Voice, initial?: Voice[]) {
         if (ready?.account !== owner || row.session !== ready.session) return;
         const same = room?.account === owner && room.channel === row.channel && room.guild === row.guild;
         if (same && room) {
             const before = room.self;
             room.self = row;
-            soundForSelf(room, before, row);
-            if (settings.announceSelfStream === true) announceState(room, before, row, "stream", true);
+            if (initial) {
+                if (room.verified) seedPrivateRoster(room, initial);
+                else room.pendingRoster = initial;
+            } else {
+                soundForSelf(room, before, row);
+                if (settings.announceSelfStream === true) announceState(room, before, row, "stream", true);
+            }
             return;
         }
         const arrival = room?.verified ? "move" : "join";
         resetRoom();
-        if (!row.guild || !row.channel) return;
+        if (!row.channel || (row.guild === null && !selectedPrivate(owner, row.channel))) return;
         const scope: Room = room = {
             account: owner, guild: row.guild, channel: row.channel,
-            verified: false, self: row, peers: new Map(), arrival, lastStateNotices: new Map()
+            verified: false, self: row, peers: new Map(), arrival, lastStateNotices: new Map(), pendingRoster: initial
         };
         void verifyRoom(scope);
     }
 
     function peerVoice(scope: Room, row: Voice, initial: boolean) {
         if (row.guild !== scope.guild) return;
+        const call = scope.privateCall;
+        const privateName = call?.recipients.get(row.user);
+        if (scope.guild === null && (!privateName || !row.session)) return;
         const before = scope.peers.get(row.user);
         const inside = row.channel === scope.channel;
         if (inside) {
             if (!before && scope.peers.size >= maxPeers) return;
             const sameSession = row.session && before?.session === row.session;
-            const next = { ...row, name: row.name ?? (sameSession ? before?.name : undefined) };
+            const next = { ...row, name: privateName ?? row.name ?? (sameSession ? before?.name : undefined) };
             scope.peers.set(row.user, next);
-            if (!initial && !before) announce(scope, "join", row.name);
+            const firstArrival = call?.departed.delete(row.user) || call?.complete;
+            if (!initial && !before && (!call || firstArrival)) announce(scope, "join", next.name);
             if (before && sameSession && !initial) {
                 if (settings.announceOthersStream === true) announceState(scope, before, next, "stream", false);
                 if (settings.announceOthersDeafen === true && stateChanged(before, next, "effectiveDeaf")) {
@@ -418,10 +530,11 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
                     announceState(scope, before, next, "effectiveMute", false);
                 }
             }
-        } else if (before) {
+        } else if (before && (!call || row.session === before.session)) {
             scope.peers.delete(row.user);
             scope.lastStateNotices.delete(row.user);
-            announce(scope, row.channel ? "move" : "leave", row.name ?? before.name);
+            call?.departed.add(row.user);
+            if (!call || !initial) announce(scope, !call && row.channel ? "move" : "leave", privateName ?? row.name ?? before.name);
         }
     }
 
@@ -431,6 +544,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
             if (room) resetRoom();
             return;
         }
+        if (room?.guild === null && !selectedPrivate(owner, room.channel)) resetRoom();
         const original = room;
         const own = rows.filter(row => row.user === owner);
         if (own.length > 1) {
@@ -440,8 +554,36 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (own[0]) ownVoice(owner, own[0]);
         const scope = room;
         if (!scope) return;
-        const initial = batch && original !== scope;
-        for (const row of rows) if (row.user !== owner) peerVoice(scope, row, initial);
+        const initial = batch && (original !== scope || scope.guild === null);
+        let unambiguous = rows;
+        if (scope.guild === null && batch) {
+            const counts = new Map<string, number>();
+            for (const row of rows) counts.set(row.user, (counts.get(row.user) ?? 0) + 1);
+            unambiguous = rows.filter(row => {
+                if (counts.get(row.user) === 1) return true;
+                uncertainPrivateRow(row.user, row.channel, row.guild);
+                return false;
+            });
+        }
+        for (const row of unambiguous) {
+            if (row.user === owner) continue;
+            if (row.guild === null && scope.pendingRoster
+                && (row.channel === scope.channel || scope.pendingRoster.some(peer => peer.user === row.user))) {
+                scope.pendingRoster = undefined;
+            }
+            peerVoice(scope, row, initial);
+        }
+    }
+
+    function uncertainPrivateRow(user: unknown, channel: unknown, guild: unknown) {
+        const scope = room;
+        if (scope?.guild !== null || (channel !== scope.channel
+            && !(guild == null && validId(user) && (scope.peers.has(user) || scope.pendingRoster?.some(peer => peer.user === user))))) return;
+        scope.pendingRoster = undefined;
+        if (scope.privateCall) {
+            scope.privateCall.complete = false;
+            if (validId(user)) scope.privateCall.departed.delete(user);
+        }
     }
 
     async function pickVoice() {
@@ -490,8 +632,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (ok !== true) return;
         const owner = account();
         const value = object(data);
-        if (!owner || object(value?.user)?.id !== owner || typeof value?.session_id !== "string"
-            || !value.session_id.length || value.session_id.length > 128) return;
+        if (!owner || object(value?.user)?.id !== owner || !voiceSession(value?.session_id)) return;
         const old = ready;
         ready = { account: owner, session: value.session_id, name: nameFor(owner, value.user) };
         if (old?.session !== ready.session || old?.account !== owner) resetRoom();
@@ -499,13 +640,58 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
     host.on(gateway.voiceStateUpdate, (data, ok) => {
         if (ok !== true || settings.vcNarratorEnabled !== true) return;
         const value = eventVoice(data);
+        if (!value?.session) {
+            const raw = object(data);
+            uncertainPrivateRow(raw?.user_id, raw?.channel_id, raw?.guild_id);
+        }
         if (value) observe([value], false);
     });
     if (gateway.voiceStateUpdateBatch) host.on(gateway.voiceStateUpdateBatch, (data, ok) => {
         if (ok !== true || settings.vcNarratorEnabled !== true) return;
-        const values = Array.isArray(data) ? data : object(data)?.voice_states;
-        if (Array.isArray(values) && values.length <= 128) observe(values.map(eventVoice).filter(value => value !== undefined), true);
+        const envelope = object(data);
+        const values = Array.isArray(data) ? data : envelope?.voice_states;
+        if (!Array.isArray(values) || values.length > 128) return;
+        const voices: Voice[] = [];
+        for (const raw of values) {
+            const value = eventVoice(raw);
+            if (value?.guild === null && envelope?.guild_id != null) continue;
+            if (!value?.session) {
+                const row = object(raw);
+                uncertainPrivateRow(row?.user_id, row?.channel_id, row?.guild_id ?? envelope?.guild_id);
+            }
+            if (value) voices.push(value);
+        }
+        observe(voices, true);
     });
+    if (gateway.callCreate) host.on(gateway.callCreate, (data, ok) => {
+        if (ok !== true || settings.vcNarratorEnabled !== true) return;
+        const owner = account();
+        const event = object(data);
+        const channel = event?.channel_id;
+        if (!owner || ready?.account !== owner || !validId(channel) || event?.guild_id != null
+            || !selectedPrivate(owner, channel)) return;
+        const rows = event?.voice_states;
+        if (!Array.isArray(rows) || rows.length < 1 || rows.length > maxPrivateRecipients + 1) return;
+        const present = new Map<string, Voice>();
+        for (const raw of rows) {
+            const row = eventVoice(raw);
+            if (!row?.session || row.guild !== null || row.channel !== channel || present.has(row.user)) return;
+            present.set(row.user, row);
+        }
+        const own = present.get(owner);
+        if (own?.session !== ready.session) return;
+        present.delete(owner);
+        ownVoice(owner, own, [...present.values()]);
+    });
+    for (const [signal, key] of [
+        [gateway.callDelete, "channel_id"], [gateway.channelDelete, "id"], [gateway.channelUpdate, "id"],
+        [gateway.channelRecipientAdd, "channel_id"], [gateway.channelRecipientRemove, "channel_id"]
+    ] as const) {
+        if (signal == null) continue;
+        host.on(signal, (data, ok) => {
+            if (ok === true && room?.guild === null && object(data)?.[key] === room.channel) resetRoom();
+        });
+    }
     host.onAccountSwitch(id => {
         observed = validId(id) ? id : null;
         ready = undefined;

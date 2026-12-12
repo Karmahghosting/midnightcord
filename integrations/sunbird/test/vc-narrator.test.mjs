@@ -10,6 +10,7 @@ const channel = "333333333333333333";
 const peer = "444444444444444444";
 const other = "555555555555555555";
 const anotherRoom = "666666666666666666";
+const dm = "777777777777777777";
 const session = "matched-local-session";
 
 const library = { url: "https://example.test/a%20b/Midnightcord-Native-Vc-Narrator-x64.dll", sha256: "ab".repeat(32) };
@@ -40,7 +41,12 @@ function voice(user, where = channel, extra = {}) {
     };
 }
 
-function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad, pick = 1, busy = false, speechStatus = "spoken", denyNative = false } = {}) {
+function privateVoice(user, where = dm, extra = {}) {
+    return voice(user, where, { guild_id: null, member: undefined, ...extra });
+}
+
+function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad, pick = 1, busy = false, speechStatus = "spoken",
+    denyNative = false, privateChannel } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT);");
     db.prepare("INSERT INTO meta VALUES ('me', ?)").run(JSON.stringify({ id: dbOwner }));
@@ -49,8 +55,15 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
             id, guild_id: guild, type: kind, name: "Salon oral", ...(hidden && { flags: 131072 })
         }));
     }
+    const privateDocument = {
+        id: dm, type: 1, name: "Salon privé", recipients: [{ id: peer, username: "Chloé", global_name: "Clo" }],
+        ...privateChannel
+    };
+    const writePrivate = db.prepare("INSERT OR REPLACE INTO channels VALUES (?, ?)");
+    if (privateChannel) writePrivate.run(key("0", dm), JSON.stringify(privateDocument));
 
     let account = acct;
+    let place = privateChannel ? { channelId: dm, guildId: null } : {};
     let schema;
     let changeAccount;
     let unload;
@@ -103,14 +116,16 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
             }
         },
         ui: {
-            currentPlace: () => ({currentUserId: account}),
+            currentPlace: () => ({ ...place, currentUserId: account }),
             choose: async options => {
                 assert.equal(options.options[1], "Microsoft Hortense");
                 return pick;
             },
             toast: message => notices.push(message)
         },
-        gateway: { ready: "ready", voiceStateUpdate: "voice", voiceStateUpdateBatch: "batch" },
+        gateway: { ready: "ready", voiceStateUpdate: "voice", voiceStateUpdateBatch: "batch", callCreate: "callCreate",
+            callDelete: "callDelete", channelDelete: "channelDelete", channelUpdate: "channelUpdate",
+            channelRecipientAdd: "channelRecipientAdd", channelRecipientRemove: "channelRecipientRemove" },
         on(name, callback) { events[name] = callback; },
         onAccountSwitch(callback) { changeAccount = callback; },
         onUnload(callback) { unload = callback; },
@@ -127,6 +142,10 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
         ready(ok = true) { events.ready({ user: {id: acct, username: "Mon compte"}, session_id: session }, ok); },
         voice(row, ok = true) { events.voice(row, ok); },
         batch(rows, ok = true) { events.batch({voice_states: rows}, ok); },
+        event(name, payload, ok = true) { events[name](payload, ok); },
+        call(rows, ok = true) { events.callCreate({ channel_id: dm, voice_states: rows }, ok); },
+        select(channelId, guildId = null) { place = { channelId, guildId }; },
+        changePrivate(changes) { writePrivate.run(key("0", dm), JSON.stringify({ ...privateDocument, ...changes })); },
         set(name, value) { settings[name] = value; schema[name].onChange(); },
         switchTo(id) { account = id; changeAccount(id); },
         stop() { unload(); db.close(); }
@@ -143,6 +162,127 @@ test("defaults to disabled and ignores voice events before opt-in", async () => 
     assert.deepEqual(f.reads, []);
     assert.deepEqual(f.calls, []);
     f.stop();
+});
+
+test("narrates a confirmed DM using cached recipient names and the existing text settings", async () => {
+    const f = fixture({ privateChannel: {} });
+    f.set("vcNarratorEnabled", true);
+    f.set("joinMessage", "{{USER}} arrive dans {{CHANNEL}}");
+    f.set("leaveMessage", "{{DISPLAY_NAME}} part de {{CHANNEL}}");
+    f.set("announceOthersStream", true);
+    f.set("announceOthersMute", true);
+    f.set("announceSelfStream", true);
+    f.set("stateChangeCooldownMs", 0);
+    f.ready();
+    f.call([privateVoice(acct)]);
+    await flush();
+    assert.deepEqual(f.speaks().map(phrase => phrase.text), ["arrive dans Salon privé"]);
+    assert.ok(f.reads.every(args => args.join("/") === [acct, key("0", dm), dm, ""].join("/")));
+
+    f.voice(privateVoice(other));
+    f.voice(privateVoice(peer, anotherRoom));
+    f.voice(privateVoice(peer, dm, { member: { user: { id: peer, username: "Wrong name" } } }));
+    await flush();
+    f.voice(privateVoice(peer, dm, { self_stream: true, self_mute: true }));
+    f.voice(privateVoice(acct, dm, { self_stream: true }));
+    await flush();
+    f.voice(privateVoice(peer, null, { session_id: "different-device" }));
+    f.voice(privateVoice(peer, null));
+    await flush();
+    assert.deepEqual(f.speaks().slice(1).map(phrase => phrase.text), [
+        "Chloé arrive dans Salon privé", "Clo a lancé un partage d’écran", "Clo a le micro coupé",
+        "Tu as lancé un partage d’écran", "Clo part de Salon privé"
+    ]);
+    f.stop();
+});
+
+test("requires exact selected group, READY session and cached membership", async t => {
+    for (const [label, privateChannel, configure] of [
+        ["off screen", { type: 3 }, f => f.select(anotherRoom)],
+        ["different session", { type: 3 }, f => f.call([privateVoice(acct, dm, { session_id: "other-device" })])],
+        ["no READY", { type: 3 }, f => f.call([privateVoice(acct)])],
+        ["hidden", { type: 3, hidden: true }, f => f.call([privateVoice(acct)])],
+        ["outside guild", { type: 3, guild_id: guild }, f => f.call([privateVoice(acct)])],
+        ["duplicate recipients", { type: 3, recipients: [{ id: peer }, { id: peer }] }, f => f.call([privateVoice(acct)])],
+        ["malformed recipients", { type: 3, recipients: [peer] }, f => f.call([privateVoice(acct)])],
+        ["duplicate occupants", { type: 3 }, f => f.call([privateVoice(acct), privateVoice(peer), privateVoice(peer)])]
+    ]) await t.test(label, async () => {
+        const f = fixture({ privateChannel });
+        f.set("vcNarratorEnabled", true);
+        if (label !== "no READY") f.ready();
+        configure(f);
+        if (label === "off screen") f.call([privateVoice(acct)]);
+        f.voice(privateVoice(peer));
+        await flush();
+        assert.deepEqual(f.speaks(), []);
+        f.stop();
+    });
+});
+
+test("keeps an existing private participant quiet on call start and falls back to quiet baselines", async () => {
+    const recipients = [{ id: peer, username: "Chloé" }, { id: other, username: "Alex" }];
+    const f = fixture({ privateChannel: { type: 3, recipients } });
+    f.set("vcNarratorEnabled", true);
+    f.ready();
+    f.call([privateVoice(acct), privateVoice(peer)]);
+    await flush();
+    f.voice(privateVoice(peer));
+    f.voice(privateVoice(other));
+    await flush();
+    assert.deepEqual(f.speaks().map(phrase => phrase.text), ["Tu as rejoint l’appel", "Alex a rejoint l’appel"]);
+    f.event("callDelete", { channel_id: dm });
+
+    f.voice(privateVoice(acct));
+    await flush();
+    f.voice(privateVoice(peer));
+    await flush();
+    assert.equal(f.speaks().at(-1).text, "Tu as rejoint l’appel");
+    f.voice(privateVoice(peer, null));
+    f.voice(privateVoice(peer));
+    await flush();
+    assert.deepEqual(f.speaks().slice(-2).map(phrase => phrase.text), ["Chloé a quitté l’appel", "Chloé a rejoint l’appel"]);
+    f.stop();
+});
+
+test("revokes queued private speech on cache changes, call end, selection, or account switch", async t => {
+    for (const [label, change] of [
+        ["cache witness changed", f => f.changePrivate({ recipients: [{ id: other, username: "Alex" }] })],
+        ["group recipient removed", f => f.event("channelRecipientRemove", { channel_id: dm, user: { id: peer } })],
+        ["call ended", f => f.event("callDelete", { channel_id: dm })],
+        ["channel changed", f => f.select(anotherRoom)],
+        ["account switched", f => f.switchTo(other)]
+    ]) await t.test(label, async () => {
+        const nativeLoad = deferred();
+        const f = fixture({ privateChannel: {}, nativeLoad });
+        f.set("vcNarratorEnabled", true);
+        f.ready();
+        f.call([privateVoice(acct)]);
+        await flush();
+        f.voice(privateVoice(peer));
+        change(f);
+        nativeLoad.finish(7);
+        await flush();
+        assert.deepEqual(f.speaks(), []);
+        f.stop();
+    });
+});
+
+test("does not infer an initial private arrival after a malformed or duplicate room update", async t => {
+    for (const [label, update] of [
+        ["missing session", f => f.voice(privateVoice(peer, dm, { session_id: undefined }))],
+        ["duplicate occupant", f => f.batch([privateVoice(peer), privateVoice(peer)])]
+    ]) await t.test(label, async () => {
+        const f = fixture({ privateChannel: {} });
+        f.set("vcNarratorEnabled", true);
+        f.ready();
+        f.call([privateVoice(acct)]);
+        await flush();
+        update(f);
+        f.voice(privateVoice(peer));
+        await flush();
+        assert.deepEqual(f.speaks().map(phrase => phrase.text), ["Tu as rejoint l’appel"]);
+        f.stop();
+    });
 });
 
 test("announces observed room arrivals, moves, departures and self-mute changes using verified local names", async () => {
