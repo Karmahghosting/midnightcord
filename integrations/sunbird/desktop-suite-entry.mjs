@@ -15,6 +15,7 @@ import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
+import { registerEventLogsTimeouts } from "./event-logs-timeouts.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
@@ -85,6 +86,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
+        [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],

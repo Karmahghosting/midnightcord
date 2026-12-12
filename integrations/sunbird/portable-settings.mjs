@@ -278,6 +278,7 @@ export const portableSettingFields = [
     { plugin: "ChannelBadges", option: "showNSFWBadge", key: "channelBadgesShowNsfw" },
     { plugin: "ChannelBadges", option: "showLockedBadge", key: "channelBadgesShowLocked" },
     { plugin: "ChannelBadges", option: "showRulesBadge", key: "channelBadgesShowRules" },
+    { plugin: "CopyEmojiMarkdown", option: "copyUnicode", key: "copyEmojiMarkdownUnicode" },
     { plugin: "FindReply", option: "includePings", key: "findReplyIncludePings" },
     { plugin: "FindReply", option: "includeAuthor", key: "findReplyIncludeAuthor" },
     { plugin: "FindReply", option: "hideButtonIfNoReply", key: "findReplyHideButtonIfNoReply" },

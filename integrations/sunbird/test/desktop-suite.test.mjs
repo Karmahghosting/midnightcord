@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput,
-    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, nativeShortcuts = false, initialSettings = {}
+    onSend, cacheUi, readStore, scopedDiscordRead, voiceUpdates = false, nativeShortcuts = false, guildUpdates = false, initialSettings = {}
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -85,11 +85,13 @@ async function startFixture(entry, {
         onUnload() {},
         gateway: {
             messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
-            ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" })
+            ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
+            ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" })
         },
         on(signal, listener) {
             if (signal === "voiceStateUpdate") events.set(signal, listener);
         },
+        ...(guildUpdates && { hook(signal, handlers) { if (signal === "guildMemberUpdate") events.set(signal, handlers.after); } }),
         sleep() { return new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
@@ -523,6 +525,62 @@ test("CommandPalette opens real native actions from the shortcut and Backpack af
     assert.equal(shortcut(), undefined);
     f.descriptor.commandPaletteOpen.onPress();
     assert.equal(launch().title, "Palette de commandes");
+});
+
+test("the desktop bundle restores the Unicode emoji setting independently of custom emoji copy", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", { cacheUi: true, storage: new Map() });
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { CopyEmojiMarkdown: { enabled: true, copyUnicode: false } }
+    }));
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data } }, reply() {}
+    });
+    const custom = f.messageActions.find(action => action.label === "Copier les émojis en Markdown");
+    const unicode = f.messageActions.find(action => action.label === "Copier les émojis Unicode");
+    const channelId = "223456789012345678", id = "423456789012345678";
+    const context = {
+        currentUserId: account, messageId: id, channelId,
+        message: { id, channel_id: channelId, content: "Bonjour 👩🏽‍💻 <:salut:523456789012345678>" }
+    };
+    assert.equal(unicode.visible(context), false);
+    assert.equal(custom.visible(context), true);
+    custom.onPress(context);
+    assert.equal(f.clipboard.at(-1), "<:salut:523456789012345678>");
+    f.values.copyEmojiMarkdownUnicode = true;
+    assert.equal(unicode.visible(context), true);
+    unicode.onPress(context);
+    assert.equal(f.clipboard.at(-1), "👩🏽‍💻");
+});
+
+test("the native EventLogs settings start and display only verified timeouts of the current member", async () => {
+    const guild = "323456789012345678";
+    let deadline = null;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, guildUpdates: true,
+        readStore(query, ...args) {
+            assert.equal(args[0], account);
+            assert.equal(args[3], guild);
+            if (query.includes("SELECT 'verified'")) return [{ result: "verified" }];
+            assert.match(query, /FROM members/);
+            return [{ kind: deadline === null ? "null" : "text", deadline }];
+        }
+    });
+    assert.equal(f.descriptor.eventLogsTimeoutsEnabled.default, false);
+    assert.equal(f.descriptor.eventLogsTimeoutsOpen.type, "button");
+    f.values.eventLogsTimeoutsEnabled = true;
+    f.descriptor.eventLogsTimeoutsOpen.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    const refresh = () => f.privatePages.at(-1).sections.at(-1).buttons[0].onPress();
+    assert.equal(f.privatePages.at(-1).title, "Journal de mes exclusions temporaires");
+    deadline = new Date(Date.now() + 3_600_000).toISOString();
+    const update = f.events.get("guildMemberUpdate");
+    update({ guild_id: guild, user: { id: "423456789012345678" }, communication_disabled_until: deadline }, true);
+    assert.equal(f.queryCalls.length, 2);
+    update({ guild_id: guild, user: { id: account }, communication_disabled_until: deadline }, true);
+    await new Promise(resolve => setImmediate(resolve));
+    refresh();
+    assert.equal(f.privatePages.at(-1).sections[0].title, "Exclusion temporaire appliquée");
 });
 
 test("the native role and stream actions use the account-bound reader after activating the restored modules", async () => {

@@ -12,34 +12,45 @@ const messageId = "123456789012345678";
 const userId = "234567890123456789";
 const nextUser = "345678901234567890";
 const staticEmoji = "<:Duck_2:456789012345678901>";
+const channelId = "623456789012345678";
+const guildId = "723456789012345678";
 const animated = "<a:wiggle:5678901234567890123>";
 
 function context(content, currentUserId = userId) {
     return { messageId, currentUserId, message: { id: messageId, content } };
 }
 
-function fixture(defaults) {
+function fixture(defaults, scoped = false) {
     const settings = { copyEmojiMarkdownEnabled: undefined };
     const copied = [];
+    const actions = [];
+    const removed = [];
+    const place = { channelId, guildId, currentUserId: userId };
     const toasts = [];
-    let action, switchAccount, unload;
+    let schema, switchAccount, unload;
     const module = registerCopyEmojiMarkdown({
         settings: {
-            define(schema) {
+            define(definitions) {
+                schema = definitions;
                 assert.equal(schema.copyEmojiMarkdownEnabled.type, "switch");
                 settings.copyEmojiMarkdownEnabled = schema.copyEmojiMarkdownEnabled.default;
+                settings.copyEmojiMarkdownUnicode = schema.copyEmojiMarkdownUnicode?.default;
                 return settings;
             }
         },
         ui: {
-            addMessageAction(options) { action = options; },
+            ...(scoped && { currentPlace: () => ({ ...place }) }),
+            addMessageAction(options) {
+                actions.push(options);
+                return () => { removed.push(options.label); };
+            },
             copy(text) { copied.push(text); },
             toast(text) { toasts.push(text); }
         },
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; }
     }, defaults);
-    return { module, settings, copied, toasts, action, switchAccount, unload };
+    return { module, settings, schema, copied, toasts, action: actions[0], unicode: actions[1], place, removed, switchAccount, unload };
 }
 
 test("the action is disabled unless opted in or previously enabled", () => {
@@ -99,4 +110,99 @@ test("checks the live preference and ignores previous-account or unloaded callba
     unload();
     action.onPress(context(animated, nextUser));
     assert.deepEqual(copied, []);
+});
+
+function scopedContext(content, patch = {}, messagePatch = {}) {
+    return {
+        ...context(content), channelId, guildId, ...patch,
+        message: { ...context(content).message, channel_id: channelId, guild_id: guildId, type: 0, ...messagePatch }
+    };
+}
+
+test("Unicode defaults on with the plugin and keeps custom Markdown separate", () => {
+    const f = fixture({ enabled: true }, true);
+    assert.equal(f.schema.copyEmojiMarkdownUnicode.default, true);
+    assert.equal(f.unicode.label, "Copier les émojis Unicode");
+    const ctx = scopedContext("Bonjour " + staticEmoji + " 👋 puis 🌈 !");
+    assert.equal(f.action.visible(ctx), true);
+    assert.equal(f.unicode.visible(ctx), true);
+    f.action.onPress(ctx);
+    f.unicode.onPress(ctx);
+    assert.deepEqual(f.copied, [staticEmoji, "👋 🌈"]);
+    assert.equal(fixture({ enabled: true }).unicode, undefined);
+});
+
+test("copies complete Unicode clusters in order, preserving modifiers, flags, keycaps and ZWJ", () => {
+    const f = fixture({ enabled: true }, true);
+    const scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+    const all = ["👩🏽‍💻", "🏳️‍🌈", "🇫🇷", "1️⃣", "🫠", "❤️", scotland, "🇨🇦", "👩🏽‍💻"];
+    const ctx = scopedContext("prose " + all.join(" puis ") + " et les symboles © ☀ ©️");
+    f.unicode.onPress(ctx);
+    assert.deepEqual(f.copied, [all.join(" ") + " ©️"]);
+});
+
+test("omits spoilers, escaped text, URL contents, code, shortcodes and text-style symbols", () => {
+    const f = fixture({ enabled: true }, true);
+    f.unicode.onPress(scopedContext("😀 ||🤫|| \\😂 https://example.invalid/🤭 :wave: © ☀ 👋\uFE0E"));
+    assert.deepEqual(f.copied, ["😀"]);
+    for (const text of [
+        "||🙈", "\x60😶\x60", "\x60\x60\x60text\n👻\n\x60\x60\x60", "[lien](https://example.invalid/🙉)",
+        "🇫", "🏽", "www.example.invalid/🙊", ":wave:"
+    ]) {
+        assert.equal(f.unicode.visible(scopedContext(text)), false);
+        f.unicode.onPress(scopedContext(text));
+    }
+    assert.deepEqual(f.copied, ["😀"]);
+});
+
+test("uses the current account and exact native message scope and suppresses hidden or stale data", () => {
+    const f = fixture({ enabled: true }, true);
+    const visible = scopedContext("👋", {}, { type: 19 });
+    assert.equal(f.unicode.visible(visible), true);
+    for (const ctx of [
+        scopedContext("👋", { currentUserId: nextUser }),
+        scopedContext("👋", { channelId: nextUser }),
+        scopedContext("👋", { guildId: nextUser }),
+        scopedContext("👋", {}, { channel_id: nextUser }),
+        scopedContext("👋", {}, { guild_id: nextUser }),
+        scopedContext("👋", {}, { type: 6 }),
+        scopedContext("👋", {}, { flags: 1 << 6 }),
+        scopedContext("👋", {}, { deleted_at: "2026-01-01" }),
+        scopedContext("👋", {}, { redacted: true }),
+        scopedContext("a".repeat(8_000) + "👋")
+    ]) {
+        assert.equal(f.unicode.visible(ctx), false);
+        f.unicode.onPress(ctx);
+    }
+    f.place.channelId = nextUser;
+    f.unicode.onPress(visible);
+    f.place.channelId = channelId;
+    f.switchAccount(nextUser);
+    f.unicode.onPress(visible);
+    f.unload();
+    f.unicode.onPress(visible);
+    assert.deepEqual(f.copied, []);
+    assert.deepEqual(f.removed, ["Copier les émojis en Markdown", "Copier les émojis Unicode"]);
+});
+
+test("preference changes affect the Unicode action without disturbing custom codes", () => {
+    const f = fixture({ enabled: true, copyUnicode: false }, true);
+    const ctx = scopedContext("😃 " + staticEmoji);
+    assert.equal(f.schema.copyEmojiMarkdownUnicode.default, false);
+    assert.equal(f.unicode.visible(ctx), false);
+    f.unicode.onPress(ctx);
+    f.action.onPress(ctx);
+    assert.deepEqual(f.copied, [staticEmoji]);
+    f.settings.copyEmojiMarkdownUnicode = true;
+    f.unicode.onPress(ctx);
+    assert.deepEqual(f.copied, [staticEmoji, "😃"]);
+    f.settings.copyEmojiMarkdownEnabled = false;
+    f.unicode.onPress(ctx);
+    assert.deepEqual(f.copied, [staticEmoji, "😃"]);
+});
+
+test("caps Unicode clipboard output on long repeated emoji sequences", () => {
+    const f = fixture({ enabled: true }, true);
+    f.unicode.onPress(scopedContext("🧑🏿‍🚒 ".repeat(1_000)));
+    assert.equal(f.copied[0]?.split(" ").length, 64);
 });
