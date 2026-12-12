@@ -67,6 +67,7 @@ import { registerSignature } from "./signature.mts";
 import { registerSpotifyIdleActivity, registerSpotifyVoicePlayback } from "./spotify-idle-activity.mts";
 import { registerStealthMode } from "./stealth-mode.mts";
 import { registerVoiceDownload } from "./voice-download.mts";
+import { registerTextReplaceEditor } from "./text-replace-editor.mts";
 import { registerTextReplaceRegex } from "./text-replace-regex.mts";
 import { registerTextReplace } from "./text-replace.mts";
 import { registerThemeLibrary } from "./theme-library.mts";
@@ -79,6 +80,10 @@ import { registerWriteUpperCase } from "./write-upper-case.mts";
 import { registerZipPreview } from "./zip-preview.mts";
 
 // Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
+const programmaticallyWritableText = new Set([
+    "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules"
+]);
+
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
 
 export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion) {
@@ -152,7 +157,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 const accessors = {};
                 for (const [key, spec] of Object.entries(schema)) {
                     if (Object.hasOwn(definitions, key)) throw new Error("Réglage Sunbird défini plusieurs fois : " + key);
-                    const writableText = spec.type === "text" && (key === "abbreviationEntries" || key === "keywordNotifyRules");
+                    const writableText = spec.type === "text" && programmaticallyWritableText.has(key);
                     definitions[key] = writableText ? { ...spec, writable: true } : spec;
                     if (writableText) writableTextSettings.set(key, accessors);
                     Object.defineProperty(accessors, key, {
@@ -346,6 +351,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const clearUrls = registerClearUrls(pluginHost, preferences.ClearURLs);
         const textReplace = registerTextReplace(pluginHost, preferences.TextReplace);
         const regexReplace = registerTextReplaceRegex(pluginHost, preferences.TextReplace ?? {}, textReplace.enabled);
+        const textReplaceEditor = registerTextReplaceEditor(pluginHost, {
+            stringRules: textReplace.ruleList, regexRules: regexReplace.ruleList
+        }, textReplace.enabled);
         const abbreviation = registerAbbreviation(pluginHost, preferences.Abbreviation);
         const noBulletPoints = registerNoBulletPoints(pluginHost, preferences.MidnightcordHelper ?? preferences.EquicordHelper);
         const polishWording = registerPolishWording(pluginHost, preferences.PolishWording);
@@ -367,7 +375,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(timestamps.module, "sendTimestampsEnabled");
         addModule(upperCase.module, "writeUpperCaseEnabled");
         addModule(clearUrls.module, "clearUrlsEnabled");
-        addModule(textReplace.module, "textReplaceEnabled");
+        addModule({ ...textReplace.module, ...textReplaceEditor }, "textReplaceEnabled");
         addModule(abbreviation.module, "abbreviationEnabled");
         addModule(polishWording.module, "polishWordingEnabled");
         addModule(signature.module, "signatureEnabled");

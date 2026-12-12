@@ -5,18 +5,19 @@
  */
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
-import { textReplaceFormats } from "./text-replace-rule-settings.mts";
+import { readReplacementRule, readTextReplaceRows, trackTextReplaceRules } from "./text-replace-rule-settings.mts";
 
 interface Host {
     settings: {
         define(schema: {
-            textReplaceEnabled: { type: "switch"; title: string; default: boolean; };
+            textReplaceEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
             textReplaceStringRules: {
                 type: "text";
                 title: string;
                 description: string;
                 default: string;
                 multiline: true;
+                onChange(): void;
             };
         }): {
             readonly textReplaceEnabled: boolean;
@@ -31,7 +32,6 @@ interface Rule {
     onlyIfIncludes: string;
 }
 
-const { maxRules, maxRulesLength, maxFindLength, maxReplacementLength } = textReplaceFormats.stringRules;
 const standardMessageLimit = 2_000;
 const extendedMessageLimit = 4_000;
 const protectedTokens = new RegExp([
@@ -40,22 +40,19 @@ const protectedTokens = new RegExp([
     /\b(?:[a-z][a-z0-9+.-]{0,20}:\/\/|www\.|discord\.(?:gg|com)\/)[^\s<>`]+/.source
 ].join("|"), "giu");
 
-function readRules(value: unknown): Rule[] {
-    if (typeof value !== "string" || value.length > maxRulesLength) return [];
-    let rows: unknown;
-    try { rows = JSON.parse(value); } catch { return []; }
-    if (!Array.isArray(rows) || rows.length > maxRules) return [];
+function outgoingRule(value: unknown) {
+    const rule = readReplacementRule(value, "stringRules");
+    if (rule?.find && rule.scope !== "othersMessages") return rule;
+}
 
+function readRules(value: unknown): Rule[] {
     const rules: Rule[] = [];
-    for (const row of rows) {
-        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-        const { find, replace, onlyIfIncludes, scope } = row;
-        if (scope != null && scope !== "myMessages" && scope !== "allMessages") continue;
-        if (typeof find !== "string" || !find || find.length > maxFindLength
-            || typeof replace !== "string" || replace.length > maxReplacementLength
-            || (onlyIfIncludes != null && (typeof onlyIfIncludes !== "string" || onlyIfIncludes.length > maxFindLength))) continue;
+    for (const row of readTextReplaceRows(value, "stringRules") ?? []) {
+        const rule = outgoingRule(row);
+        if (!rule) continue;
+        const { find, replace, onlyIfIncludes } = rule;
         const replacement = replace.replaceAll("\\n", "\n").split(/(\$\$|\$&|\$`|\$')/);
-        rules.push({ find, replacement, onlyIfIncludes: onlyIfIncludes ?? "" });
+        rules.push({ find, replacement, onlyIfIncludes });
     }
     return rules;
 }
@@ -103,16 +100,19 @@ function replaceWithLimit(text: string, rule: Rule, limit: number) {
 }
 
 export function registerTextReplace(host: Host, defaults: { enabled?: boolean; } = {}) {
+    const changes = trackTextReplaceRules("stringRules", rows => new Set(rows.flatMap((row, index) => outgoingRule(row) ? [index] : [])));
     const settings = host.settings.define({
         textReplaceEnabled: {
-            type: "switch", title: "Remplacer du texte dans mes messages envoyés", default: defaults.enabled === true
+            type: "switch", title: "Remplacer du texte dans mes messages envoyés", default: defaults.enabled === true,
+            onChange: changes.onChange
         },
         textReplaceStringRules: {
             type: "text",
             title: "Règles de remplacement de texte",
             description: 'Colle jusqu’à 32 règles dans un tableau JSON. Exemple [{"find":"rdv","replace":"rendez-vous"}].',
             default: "[]",
-            multiline: true
+            multiline: true,
+            onChange: changes.onChange
         }
     });
 
@@ -123,6 +123,7 @@ export function registerTextReplace(host: Host, defaults: { enabled?: boolean; }
             title: "Remplacement de texte",
             description: "Applique tes règles de remplacement à l’envoi. Les liens et les blocs de code sont préservés."
         },
+        ruleList: changes.list(settings),
         enabled() { return settings.textReplaceEnabled === true; },
         transform(text: string) {
             if (settings.textReplaceEnabled !== true || !text || text.length > extendedMessageLimit) return text;

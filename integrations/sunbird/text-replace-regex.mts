@@ -8,17 +8,18 @@ import { RE2JS } from "re2js";
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
 import { replaceOutsideTokens } from "./text-replace.mjs";
-import { textReplaceFormats } from "./text-replace-rule-settings.mts";
+import { readReplacementRule, readTextReplaceRows, textReplaceFormats, trackTextReplaceRules } from "./text-replace-rule-settings.mts";
 
 interface Host {
     settings: {
         define(schema: {
-            textReplaceRegexRules: { type: "text"; title: string; description: string; default: string; multiline: true; };
+            textReplaceRegexRules: { type: "text"; title: string; description: string; default: string; multiline: true; onChange(): void; };
         }): { readonly textReplaceRegexRules: string; };
     };
 }
 
 interface Rule {
+    index: number;
     expression: RE2JS;
     global: boolean;
     sticky: boolean;
@@ -28,7 +29,7 @@ interface Rule {
 
 type Span = { start: number; end: number; };
 
-const { maxRules, maxRulesLength, maxFindLength: maxPatternLength, maxReplacementLength } = textReplaceFormats.regexRules;
+const { maxRulesLength } = textReplaceFormats.regexRules;
 const maxProgramSize = 128;
 const maxProgramTotal = 512;
 const maxGroups = 16;
@@ -51,21 +52,13 @@ function boundedRepeats(pattern: string) {
     return true;
 }
 
-function readRules(value: unknown): Rule[] {
-    if (typeof value !== "string" || value.length > maxRulesLength) return [];
-    let rows: unknown;
-    try { rows = JSON.parse(value); } catch { return []; }
-    if (!Array.isArray(rows) || rows.length > maxRules) return [];
-
+function readRules(rows: readonly unknown[]): Rule[] {
     let size = 0;
     const rules: Rule[] = [];
-    for (const row of rows) {
-        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-        const { find, replace, onlyIfIncludes, scope } = row;
-        if (scope != null && scope !== "myMessages" && scope !== "allMessages") continue;
-        if (typeof find !== "string" || !find || find.length > maxPatternLength
-            || typeof replace !== "string" || replace.length > maxReplacementLength
-            || (onlyIfIncludes != null && (typeof onlyIfIncludes !== "string" || onlyIfIncludes.length > maxPatternLength))) continue;
+    for (const [index, row] of rows.entries()) {
+        const rule = readReplacementRule(row, "regexRules");
+        if (!rule?.find || rule.scope === "othersMessages") continue;
+        const { find, replace, onlyIfIncludes } = rule;
 
         // Classic accepts bare expressions (global by default) and /pattern/flags.
         const match = /^(\/)?(.+?)(?:\/([gimsuyv]*))?$/.exec(find);
@@ -81,8 +74,8 @@ function readRules(value: unknown): Rule[] {
             if (cost > maxProgramSize || size + cost > maxProgramTotal || expression.groupCount() > maxGroups) continue;
             const replacement = replace.replaceAll("\\n", "\n").split(/(\$\$|\$&|\$`|\$'|\$\d{1,2}|\$<[^>]+>)/u);
             rules.push({
-                expression, global: flags.includes("g"), sticky: flags.includes("y"),
-                replacement, onlyIfIncludes: onlyIfIncludes ?? ""
+                index, expression, global: flags.includes("g"), sticky: flags.includes("y"),
+                replacement, onlyIfIncludes
             });
             size += cost;
         } catch { }
@@ -158,24 +151,27 @@ function applyRule(text: string, rule: Rule, limit: number, budget: { matches: n
 }
 
 export function registerTextReplaceRegex(host: Host, defaults: { regexRules?: string; }, isTextReplaceEnabled: () => boolean) {
+    const changes = trackTextReplaceRules("regexRules", rows => new Set(readRules(rows).map(rule => rule.index)));
     const settings = host.settings.define({
         textReplaceRegexRules: {
             type: "text",
             title: "Règles de remplacement par expression régulière",
             description: 'Saisis un tableau JSON de 16 règles au plus. Exemple [{"find":"/\\\\bbrb\\\\b/gi","replace":"je reviens"}].',
             default: typeof defaults.regexRules === "string" && defaults.regexRules.length <= maxRulesLength ? defaults.regexRules : "[]",
-            multiline: true
+            multiline: true,
+            onChange: changes.onChange
         }
     });
     let previous: unknown;
     let rules: Rule[] = [];
     return {
+        ruleList: changes.list(settings),
         transform(text: string) {
             if (!isTextReplaceEnabled() || !text || text.length > extendedMessageLimit) return text;
             const source = settings.textReplaceRegexRules;
             if (source !== previous) {
                 previous = source;
-                rules = readRules(source);
+                rules = readRules(readTextReplaceRows(source, "regexRules") ?? []);
             }
             const limit = text.length > standardMessageLimit ? extendedMessageLimit : standardMessageLimit;
             const budget = { matches: maxMatches };

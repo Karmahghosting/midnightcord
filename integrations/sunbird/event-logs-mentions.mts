@@ -9,14 +9,16 @@ import {
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
-type Incoming = { id?: unknown; ids?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; };
+type Incoming = { id?: unknown; ids?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; edited_timestamp?: unknown; };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; };
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
-type Entry = { id: string; authorId: string; receivedAt: number; deleted?: true; };
+type MentionKind = "received" | "edited";
+type Filter = "all" | MentionKind;
+type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; deleted?: true; };
 type Preview = { entry: Entry; expiresAt?: number; };
-type Session = { scope: MessageLogScope; expiresAt: number; pending: Set<string>; entries: Map<string, Entry>; };
+type Session = { scope: MessageLogScope; expiresAt: number; filter: Filter; pending: Set<string>; entries: Map<string, Entry>; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
@@ -29,7 +31,7 @@ interface Host {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
     }): void | (() => void); };
-    gateway?: { messageCreate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
+    gateway?: { messageCreate?: unknown; messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     hook?(signal: unknown, hooks: { after(payload: Incoming, ok: boolean): void; }): void;
     stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
@@ -55,6 +57,18 @@ const maxPreviewSource = 4_000;
 const maxPreviewLength = 2_000;
 const previewLifetimeMs = 30_000;
 const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b|\[[a-f\d]*:[a-f\d:.]+\]/iu;
+const filterLabels: Record<Filter, string> = {
+    all: "Toutes les mentions",
+    received: "Nouveaux messages",
+    edited: "Messages modifiés"
+};
+const editTimestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
+
+function validEditTimestamp(value: unknown): value is string {
+    if (typeof value !== "string" || !editTimestamp.test(value) || !Number.isFinite(Date.parse(value))) return false;
+    const date = new Date(value.slice(0, 10) + "T00:00:00Z");
+    return date.getUTCDate() === Number(value.slice(8, 10));
+}
 
 function previewText(value: unknown) {
     if (typeof value !== "string" || value.length > maxPreviewSource * 2) return;
@@ -72,8 +86,14 @@ function previewText(value: unknown) {
 }
 
 function sortedEntries(expected: Session) {
-    return Array.from(expected.entries.values()).sort((left, right) => right.receivedAt - left.receivedAt
-        || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
+    return Array.from(expected.entries.values())
+        .filter(entry => expected.filter === "all" || entry.kind === expected.filter)
+        .sort((left, right) => right.receivedAt - left.receivedAt
+            || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
+}
+
+function availableEntry(expected: Session, entry: Entry) {
+    return !entry.deleted && expected.entries.get(entry.id) === entry;
 }
 
 function timestampUtc(receivedAt: number) {
@@ -84,7 +104,7 @@ function sourceLink({ guildId, channelId }: MessageLogScope, id: string) {
     return `https://discord.com/channels/${guildId}/${channelId}/${id}`;
 }
 
-const stillMentioned = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
+const visibleMessage = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
     AND CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) <> ?1
     AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
@@ -92,8 +112,8 @@ const stillMentioned = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
     AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
     AND (JSON_TYPE(doc, '$.flags') IS NULL OR (JSON_TYPE(doc, '$.flags') = 'integer'
-        AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
-    AND EXISTS (
+        AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))`;
+const mentionsAccount = `EXISTS (
         SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'
             AND JSON_ARRAY_LENGTH(doc, '$.mentions') BETWEEN 1 AND 100 THEN JSON_EXTRACT(doc, '$.mentions') END) AS recipient
         WHERE CAST(JSON_EXTRACT(CASE WHEN recipient.type = 'object' THEN recipient.value END, '$.id') AS TEXT) = ?1
@@ -101,10 +121,12 @@ const stillMentioned = `CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
 
 const exactMention = verifiedLogChannel + `, message AS (
     SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
-), eligible AS (
+), candidate AS (
     SELECT k, doc FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
         AND (?7 = '' OR CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) = ?7)
-        AND ${stillMentioned}
+        AND ${visibleMessage}
+), eligible AS (
+    SELECT k, doc FROM candidate WHERE ${mentionsAccount}
 )`;
 
 // The cache reports an absent exact row only after independently proving the scope.
@@ -112,6 +134,16 @@ const verifiedMention = exactMention + `
 SELECT CASE WHEN message.k IS NULL THEN 'absent' ELSE 'verified' END AS result
 FROM scope LEFT JOIN message ON 1 = 1 LEFT JOIN eligible ON eligible.k = message.k
 WHERE message.k IS NULL OR eligible.k IS NOT NULL LIMIT 1`;
+const verifiedEditedMention = exactMention + `
+SELECT CASE WHEN message.k IS NULL THEN 'absent'
+    WHEN JSON_EXTRACT(candidate.doc, '$.edited_timestamp') = ?8
+        THEN CASE WHEN eligible.k IS NOT NULL THEN 'verified' END
+    WHEN COALESCE(JSON_TYPE(candidate.doc, '$.edited_timestamp'), 'null') IN ('null', 'text')
+        THEN 'unpublished'
+END AS result
+FROM scope LEFT JOIN message ON 1 = 1 LEFT JOIN candidate ON candidate.k = message.k
+    LEFT JOIN eligible ON eligible.k = candidate.k
+WHERE message.k IS NULL OR candidate.k IS NOT NULL LIMIT 1`;
 const verifiedMentionPreview = exactMention + `
 SELECT JSON_EXTRACT(doc, '$.content') AS content FROM eligible
 WHERE JSON_TYPE(doc, '$.content') = 'text'
@@ -143,6 +175,7 @@ export function registerEventLogsMentions(host: Host) {
     let copyInFlight: object | undefined;
     let preview: Preview | undefined;
     let exportInFlight = false;
+    let editsAvailable = false;
     let view = 0;
     const settings = host.settings.define({
         eventLogsMentionsEnabled: { type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange: stop },
@@ -191,28 +224,31 @@ export function registerEventLogsMentions(host: Host) {
         return true;
     }
 
-    async function readMentionWitness(scope: MessageLogScope, id: string, authorId = ""): Promise<"verified" | "absent" | undefined> {
+    async function readMentionWitness(scope: MessageLogScope, id: string, authorId = "", edited?: string) {
         const args = logScopeArgs(scope);
         if (!args) return;
         try {
-            const rows = await sql<{ result?: unknown; }>(verifiedMention, ...args, logCacheKey(scope.channelId, id), id, authorId);
+            const query = edited ? verifiedEditedMention : verifiedMention;
+            const rows = await sql<{ result?: unknown; }>(query, ...args, logCacheKey(scope.channelId, id), id, authorId,
+                ...(edited ? [edited] : []));
             const result = rows.length === 1 ? rows[0].result : undefined;
-            if (result === "verified" || result === "absent") return result;
+            if (result === "verified" || result === "absent" || (edited && result === "unpublished")) return result;
         } catch { }
     }
 
     async function readExportWitnesses(scope: MessageLogScope, snapshot: Entry[]) {
         const args = logScopeArgs(scope);
         if (!args || !snapshot.length || snapshot.length > maxEntries) return;
-        const requested = snapshot.map(() => "(?,?)").join(",");
-        const entries = snapshot.flatMap(({ id }) => [logCacheKey(scope.channelId, id), id]);
+        const requested = snapshot.map(() => "(?,?,?)").join(",");
+        const entries = snapshot.flatMap(({ id, authorId }) => [logCacheKey(scope.channelId, id), id, authorId]);
         try {
             // The scope witness and the exact message witnesses come from one cache snapshot.
-            const rows = await sql<{ id?: unknown; }>(verifiedLogChannel + `, requested(k, id) AS (VALUES ${requested}), message AS (
-                SELECT requested.id, ${logCacheDocument} AS doc
+            const rows = await sql<{ id?: unknown; }>(verifiedLogChannel + `, requested(k, id, author) AS (VALUES ${requested}), message AS (
+                SELECT requested.id, requested.author, ${logCacheDocument} AS doc
                 FROM scope CROSS JOIN requested JOIN messages ON messages.k = requested.k
             ) SELECT NULL AS id FROM scope UNION ALL
-            SELECT id FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = id AND ${stillMentioned}`,
+            SELECT id FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = id
+                AND CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) = author AND ${visibleMessage} AND ${mentionsAccount}`,
             ...args, ...entries);
             if (rows.length <= snapshot.length + 1 && rows.some(row => row?.id === null)) {
                 return new Set(rows.map(row => row?.id).filter(isSnowflake));
@@ -247,12 +283,14 @@ export function registerEventLogsMentions(host: Host) {
         try {
             if (!await verifyMessageLogScope(logStore, scope) || !stillSelected()) return;
             const choice = await confirm({
-                title, text: "Garder les liens des mentions directes de ce salon pendant 30 minutes ? "
+                title, text: (editsAvailable
+                    ? "Garder les liens des mentions directes reçues dans ce salon, y compris dans les messages modifiés, pendant 30 minutes ? "
+                    : "Garder les liens des mentions directes de ce salon pendant 30 minutes ? ")
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
-            const next: Session = { scope, expiresAt: Date.now() + durationMs, entries: new Map(), pending: new Set() };
+            const next: Session = { scope, expiresAt: Date.now() + durationMs, filter: "all", entries: new Map(), pending: new Set() };
             session = next;
             void watch(next);
             display(next);
@@ -260,31 +298,31 @@ export function registerEventLogsMentions(host: Host) {
         finally { if (consent === ticket) consent = undefined; }
     }
 
-    async function record(expected: Session, id: string, authorId: string) {
+    async function record(expected: Session, id: string, authorId: string, edited?: string) {
         const receivedAt = Date.now();
         expected.pending.add(id);
         try {
-            let witness = await readMentionWitness(expected.scope, id, authorId);
+            let witness = await readMentionWitness(expected.scope, id, authorId, edited);
             if (!current(expected)) return;
-            if (witness === "absent") {
-                // A handled create can precede its cache row. Recheck just this key once.
+            if (witness === "absent" || witness === "unpublished") {
+                // A handled event can precede the cache write. Recheck just this key once.
                 await sleep(messageLogCacheRetryMs);
                 if (!current(expected)) return;
-                witness = await readMentionWitness(expected.scope, id, authorId);
+                witness = await readMentionWitness(expected.scope, id, authorId, edited);
             }
             if (witness !== "verified" || !current(expected)) return;
-            expected.entries.set(id, { id, authorId, receivedAt });
+            expected.entries.set(id, { id, authorId, receivedAt, kind: edited ? "edited" : "received" });
             if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
         } catch { }
         finally { expected.pending.delete(id); }
     }
 
     async function copySource(expected: Session, entry: Entry, isVisible: () => boolean) {
-        const permitted = () => isVisible() && current(expected) && expected.entries.get(entry.id) === entry;
+        const permitted = () => isVisible() && current(expected) && availableEntry(expected, entry);
         if (copyInFlight || !permitted()) return;
         const ticket = copyInFlight = {};
         try {
-            const witness = await readMentionWitness(expected.scope, entry.id);
+            const witness = await readMentionWitness(expected.scope, entry.id, entry.authorId);
             if (copyInFlight !== ticket || !permitted()) return;
             if (witness !== "verified") {
                 ui.toast?.("Ce message n’est plus disponible dans le salon actif.");
@@ -296,7 +334,7 @@ export function registerEventLogsMentions(host: Host) {
     }
 
     async function showPreview(expected: Session, entry: Entry, position: number, isVisible: () => boolean) {
-        const eligible = () => current(expected) && !entry.deleted && expected.entries.get(entry.id) === entry;
+        const eligible = () => current(expected) && availableEntry(expected, entry);
         if (preview || !isVisible() || !eligible()) return;
         const args = logScopeArgs(expected.scope);
         if (!args) return;
@@ -343,16 +381,20 @@ export function registerEventLogsMentions(host: Host) {
             const entry = expected.entries.get(id);
             if (!entry) continue;
             entry.deleted = true;
-            if (preview?.entry !== entry) continue;
-            if (preview.expiresAt === undefined) preview = undefined;
-            else close();
+            invalidatePreview(entry);
         }
+    }
+
+    function invalidatePreview(entry: Entry) {
+        if (preview?.entry !== entry) return;
+        if (preview.expiresAt === undefined) preview = undefined;
+        else close();
     }
 
     async function exportMentions(expected: Session, isVisible: () => boolean) {
         const permitted = () => isVisible() && current(expected);
         if (!offer || exportInFlight || !permitted()) return;
-        const snapshot = sortedEntries(expected).slice(0, maxEntries);
+        const snapshot = sortedEntries(expected).filter(entry => availableEntry(expected, entry));
         if (!snapshot.length) {
             ui.toast?.("Aucune mention à exporter.");
             return;
@@ -363,11 +405,13 @@ export function registerEventLogsMentions(host: Host) {
         try {
             const choice = await confirm({
                 title: exportTitle,
-                text: "Enregistrer les heures et les liens des mentions encore accessibles de ce salon dans un fichier texte local ?",
+                text: expected.filter === "all"
+                    ? "Enregistrer les heures et les liens des mentions encore accessibles de ce salon dans un fichier texte local ?"
+                    : "Enregistrer les heures et les liens des mentions encore accessibles qui correspondent au filtre sélectionné ?",
                 options: ["Continuer vers l’enregistrement", "Annuler"]
             });
             if (choice !== 0 || !permitted()) return;
-            const candidates = snapshot.filter(entry => expected.entries.get(entry.id) === entry);
+            const candidates = snapshot.filter(entry => availableEntry(expected, entry));
             if (!candidates.length) {
                 ui.toast?.("Aucune mention disponible à exporter.");
                 return;
@@ -379,7 +423,7 @@ export function registerEventLogsMentions(host: Host) {
                 return;
             }
 
-            const lines = candidates.filter(entry => verified.has(entry.id) && expected.entries.get(entry.id) === entry)
+            const lines = candidates.filter(entry => verified.has(entry.id) && availableEntry(expected, entry))
                 .map(entry => `${timestampUtc(entry.receivedAt)}\t${sourceLink(expected.scope, entry.id)}`);
             if (!lines.length) {
                 ui.toast?.("Aucune mention disponible à exporter.");
@@ -411,19 +455,33 @@ export function registerEventLogsMentions(host: Host) {
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(index, last);
         const sections: Section[] = [];
-        if (!entries.length) sections.push({ type: "text", text: "Aucune mention directe enregistrée." });
+        if (!entries.length) sections.push({ type: "text", text: expected.filter === "all"
+            ? "Aucune mention directe enregistrée." : "Aucune mention dans ce filtre." });
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
         for (const entry of entries.slice(position * pageSize, (position + 1) * pageSize)) {
-            sections.push({ type: "text", text: `Mention directe · ${timestampUtc(entry.receivedAt)}` });
-            const buttons: Button[] = [{ label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }];
-            if (!entry.deleted) buttons.unshift({ label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } });
-            sections.push({ type: "buttons", buttons });
+            const label = entry.kind === "edited" ? "Mention dans un message modifié" : "Mention directe";
+            sections.push({ type: "text", text: `${label} · ${timestampUtc(entry.receivedAt)}${entry.deleted ? " · Message supprimé" : ""}` });
+            if (!entry.deleted) sections.push({ type: "buttons", buttons: [
+                { label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } },
+                { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }
+            ] });
         }
         const navigate = (next: number) => { if (isVisible() && current(expected)) display(expected, next); };
         const navigation: Button[] = [{ label: "Actualiser", onPress() { navigate(0); } }];
         if (position > 0) navigation.push({ label: "Page précédente", onPress() { navigate(position - 1); } });
         if (position < last) navigation.push({ label: "Page suivante", onPress() { navigate(position + 1); } });
         sections.push({ type: "buttons", buttons: navigation });
+        if (editsAvailable) {
+            sections.push({ type: "text", text: `Filtre · ${filterLabels[expected.filter]}` });
+            sections.push({ type: "buttons", buttons: (["all", "received", "edited"] as const)
+                .filter(filter => filter !== expected.filter)
+                .map(filter => ({ label: filterLabels[filter], onPress() {
+                    if (!isVisible() || !current(expected)) return;
+                    expected.filter = filter;
+                    display(expected);
+                } }))
+            });
+        }
         if (offer) sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
         try {
             const shown = open({ title, sections });
@@ -432,20 +490,34 @@ export function registerEventLogsMentions(host: Host) {
         } catch { }
     }
 
-    try {
-        host.hook(gateway.messageCreate, { after(message, ok) {
-            const expected = session;
-            if (ok !== true || !expected || !current(expected)) return;
-            const { id, channel_id: channelId, guild_id: guildId, author, mentions } = message ?? {};
-            const authorId = author?.id;
-            if (channelId !== expected.scope.channelId || guildId !== expected.scope.guildId
-                || !isSnowflake(id) || !isSnowflake(authorId) || authorId === expected.scope.accountId
-                || expected.pending.size >= maxPending || expected.pending.has(id) || expected.entries.has(id)
-                || !Array.isArray(mentions) || mentions.length > 100
-                || !mentions.some(item => item && typeof item === "object" && item.id === expected.scope.accountId)) return;
-            void record(expected, id, authorId);
-        } });
-    } catch { return; }
+    function observe(message: Incoming, ok: boolean, kind: MentionKind) {
+        const expected = session;
+        if (ok !== true || !expected || !current(expected)) return;
+        const { id, channel_id: channelId, guild_id: guildId, author, mentions, edited_timestamp } = message ?? {};
+        const authorId = author?.id;
+        if (channelId !== expected.scope.channelId || guildId !== expected.scope.guildId
+            || !isSnowflake(id) || !isSnowflake(authorId) || authorId === expected.scope.accountId) return;
+        let edited: string | undefined;
+        if (kind === "edited") {
+            if (!validEditTimestamp(edited_timestamp)) return;
+            edited = edited_timestamp;
+            const known = expected.entries.get(id);
+            if (known?.authorId === authorId) invalidatePreview(known);
+        }
+        if (expected.pending.size >= maxPending || expected.pending.has(id) || expected.entries.has(id)
+            || !Array.isArray(mentions) || mentions.length > 100
+            || !mentions.some(item => item && typeof item === "object" && item.id === expected.scope.accountId)) return;
+        void record(expected, id, authorId, edited);
+    }
+
+    try { host.hook(gateway.messageCreate, { after(message, ok) { observe(message, ok, "received"); } }); }
+    catch { return; }
+    if (gateway.messageUpdate) {
+        try {
+            host.hook(gateway.messageUpdate, { after(message, ok) { observe(message, ok, "edited"); } });
+            editsAvailable = true;
+        } catch { }
+    }
     for (const signal of [gateway.messageDelete, gateway.messageDeleteBulk]) {
         if (signal) {
             try { host.hook(signal, { after: revokeDeletedPreview }); } catch { }

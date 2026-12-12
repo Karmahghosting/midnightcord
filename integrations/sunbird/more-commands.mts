@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { type CountdownCommand, registerLocalCountdown } from "./local-countdown.mjs";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { type CountdownCommand, registerLocalCountdown } from "./local-countdown.mts";
+import { createNativeMoreCommands, type MoreCommandsNativeUi } from "./more-commands-native.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 type Options = Record<string, unknown>;
 type CommandOption = {
@@ -20,6 +23,7 @@ interface Subcommand {
     description: string;
     options?: CommandOption[];
 }
+export type LocalTool = Subcommand & { title: string; run(options: Options): string; };
 interface ToolsContext {
     subcommand?: string[];
     options?: Options;
@@ -27,8 +31,12 @@ interface ToolsContext {
 }
 interface Host {
     settings: {
-        define(schema: { moreCommandsEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; }; }): { readonly moreCommandsEnabled: boolean; };
+        define(schema: {
+            moreCommandsEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; };
+            moreCommandsOpen?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly moreCommandsEnabled: boolean; };
     };
+    ui?: MoreCommandsNativeUi & { currentPlace?(): { currentUserId?: string | null; channelId?: string | null; }; };
     commands?: {
         register(command: CountdownCommand | {
             name: string;
@@ -125,27 +133,62 @@ function convertMorse(input: unknown) {
     return codes.join(" ");
 }
 
+function runTool(tool: LocalTool, options: Options) {
+    const result = tool.run(options);
+    return result.length <= maxOutput ? result : "Le résultat dépasse 2 000 caractères.";
+}
+
 export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; } = {}, {
     random = Math.random,
     now = () => new Date()
 } = {}) {
-    if (typeof host.commands?.register !== "function") return;
+    const { commands, ui } = host;
+    const register = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
+    const scoped = typeof ui?.currentPlace === "function" && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function";
     let countdown: ReturnType<typeof registerLocalCountdown>;
+    let active = true;
+    let expectedAccount: string | null | undefined;
+    const enabled = (): boolean => active && settings.moreCommandsEnabled;
+    const native = scoped && ui ? createNativeMoreCommands(ui, {
+        active: () => active, enabled,
+        foreground() {
+            const account = resolveSunbirdCommandAccount(ui, {});
+            if (account && (expectedAccount === undefined || account === expectedAccount)) return account;
+        },
+        tools: () => tools,
+        run: runTool,
+        countdown: () => countdown
+    }) : undefined;
+    if (!register && !native) return;
     const settings = host.settings.define({
         moreCommandsEnabled: {
-            type: "switch", title: "Activer les commandes locales de MoreCommands", default: defaults.enabled === true,
-            onChange(value) { if (!value) countdown?.cancel(); }
-        }
+            type: "switch", title: "Activer les outils locaux de MoreCommands", default: defaults.enabled === true,
+            onChange(value) {
+                if (!value) {
+                    countdown?.cancel();
+                    native?.invalidate();
+                }
+            }
+        },
+        ...(native && { moreCommandsOpen: { type: "button", title: native.label, onPress: native.launch } })
     });
-    countdown = registerLocalCountdown(host, () => settings.moreCommandsEnabled);
+    countdown = registerLocalCountdown(host, enabled, !!native);
+    host.onAccountSwitch?.(account => {
+        expectedAccount = isSnowflake(account) ? account : null;
+        native?.invalidate();
+    });
+    host.onUnload?.(() => {
+        active = false;
+        native?.invalidate();
+    });
 
     function pick<T>(values: readonly T[]) {
         return values[Math.floor(random() * values.length)];
     }
 
-    const commands: (Subcommand & { run(options: Options): string; })[] = [
+    const tools: LocalTool[] = [
         {
-            name: "choose", description: "Tirer une option au hasard",
+            name: "choose", title: "Choisir au hasard", description: "Tirer une option au hasard",
             options: [textOption("choices", "Choix séparés par des virgules")],
             run(options) {
                 const choices = text(options.choices)?.split(",").map(choice => choice.trim()).filter(Boolean) ?? [];
@@ -155,7 +198,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "rolldice", description: "Lancer un dé",
+            name: "rolldice", title: "Lancer un dé", description: "Lancer un dé",
             options: [{ name: "sides", description: "Nombre de faces, 6 par défaut", type: "integer", minValue: 1, maxValue: maxFaces }],
             run(options) {
                 const sides = options.sides ?? 6;
@@ -164,11 +207,11 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "flipcoin", description: "Jouer à pile ou face",
+            name: "flipcoin", title: "Pile ou face", description: "Jouer à pile ou face",
             run: () => random() < 0.5 ? "Face." : "Pile."
         },
         {
-            name: "ask", description: "Tirer une réponse au hasard à une question",
+            name: "ask", title: "Question au hasard", description: "Tirer une réponse au hasard à une question",
             options: [textOption("question", "Question à poser")],
             run(options) {
                 const question = text(options.question);
@@ -176,11 +219,11 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "gettime", description: "Afficher l’heure locale",
+            name: "gettime", title: "Heure locale", description: "Afficher l’heure locale",
             run: () => formatTime(now())
         },
         {
-            name: "randomnumber", description: "Tirer un nombre entier dans un intervalle inclusif",
+            name: "randomnumber", title: "Tirer un nombre", description: "Tirer un nombre entier dans un intervalle inclusif",
             options: [
                 { name: "min", description: "Minimum", type: "integer", required: true, minValue: -randomBound, maxValue: randomBound },
                 { name: "max", description: "Maximum", type: "integer", required: true, minValue: -randomBound, maxValue: randomBound }
@@ -192,7 +235,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "wordcount", description: "Compter les mots d’un texte",
+            name: "wordcount", title: "Compter les mots", description: "Compter les mots d’un texte",
             options: [textOption("text", "Texte à compter")],
             run(options) {
                 const input = text(options.text);
@@ -202,7 +245,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "transform", description: "Changer la casse ou transformer du texte",
+            name: "transform", title: "Transformer du texte", description: "Changer la casse ou transformer du texte",
             options: [
                 { name: "mode", description: "Transformation de la casse", type: "text", required: true, maxLength: 32, choices: caseModes },
                 textOption("text", "Texte à transformer"),
@@ -216,12 +259,12 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             run: transformText
         },
         {
-            name: "morse", description: "Convertir du texte en morse ou décoder du morse",
+            name: "morse", title: "Convertir le morse", description: "Convertir du texte en morse ou décoder du morse",
             options: [textOption("text", "Texte ou code morse")],
             run: options => convertMorse(options.text)
         },
         {
-            name: "mock", description: "Alterner majuscules et minuscules",
+            name: "mock", title: "Alterner la casse", description: "Alterner majuscules et minuscules",
             options: [textOption("text", "Texte à convertir")],
             run(options) {
                 const input = text(options.text);
@@ -229,33 +272,34 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             }
         },
         {
-            name: "echo", description: "Afficher un texte uniquement pour toi",
+            name: "echo", title: "Écho local", description: "Afficher un texte uniquement pour toi",
             options: [textOption("message", "Texte à afficher")],
             run: options => text(options.message) ?? "Entre un texte à afficher."
         }
     ];
 
-    host.commands.register({
+    register?.({
         name: "midnightcord-outils",
         description: "Commandes locales Midnightcord",
-        subcommands: commands.map(({ name, description, options }) => ({ name, description, options })),
+        subcommands: tools.map(({ name, description, options }) => ({ name, description, options })),
         execute(_args: string, context: ToolsContext) {
+            if (!active) return;
             if (!settings.moreCommandsEnabled) {
                 context.reply("Active MoreCommands dans les réglages Midnightcord pour utiliser ces commandes.");
                 return;
             }
             const subcommand = context.subcommand;
-            const command = subcommand?.length === 1 ? commands.find(entry => entry.name === subcommand[0]) : undefined;
+            const command = subcommand?.length === 1 ? tools.find(entry => entry.name === subcommand[0]) : undefined;
             if (!command) return;
-            const result = command.run(context.options ?? {});
-            context.reply(result.length <= maxOutput ? result : "Le résultat dépasse 2 000 caractères.");
+            context.reply(runTool(command, context.options ?? {}));
         }
     });
 
     return {
         title: "MoreCommands",
         description: countdown
-            ? "Outils locaux et compte à rebours via /midnightcord-outils et /midnightcord-compte-a-rebours."
-            : "Choisis une commande locale avec /midnightcord-outils dans le composeur."
+            ? "Tirages au sort, transformations de texte, heure locale et compte à rebours."
+            : "Tirages au sort, transformations de texte et heure locale.",
+        ...(native && { buttons: [{ label: native.label, onPress: native.launch }] })
     };
 }

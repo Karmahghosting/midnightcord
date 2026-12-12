@@ -5,25 +5,84 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { registerMoreCommands } from "../more-commands.mts";
 
-function fixture({ enabled = true, random = 0, date = new Date(2026, 11, 11, 14, 15, 16) } = {}) {
-    let command;
+const account = "123456789012345678";
+const otherAccount = "223456789012345678";
+
+function fixture({
+    enabled = true, random = 0, date = new Date(2026, 11, 11, 14, 15, 16), native = false,
+    withCommands = true, canCopy = true, controlledTime = false
+} = {}) {
+    let command, countdown, launcher, changeSetting;
     const settings = { moreCommandsEnabled: false };
+    const place = { currentUserId: account, channelId: null };
+    const pages = [];
+    const copied = [];
+    const notices = [];
+    const switches = [];
+    const unloads = [];
+    const ticks = [];
     const module = registerMoreCommands({
         settings: {
             define(schema) {
                 assert.equal(schema.moreCommandsEnabled.type, "switch");
                 settings.moreCommandsEnabled = schema.moreCommandsEnabled.default;
+                launcher = schema.moreCommandsOpen;
+                changeSetting = schema.moreCommandsEnabled.onChange;
                 return settings;
             }
         },
-        commands: { register(registered) { command = registered; } }
+        commands: withCommands ? { register(registered) {
+            if (registered.name === "midnightcord-outils") command = registered;
+            else countdown = registered;
+        } } : undefined,
+        ...(native && {
+            ui: {
+                supportsRevocablePageInput: true,
+                currentPlace: () => ({ ...place }),
+                openRevocablePage(options) {
+                    const page = { ...options, revoked: false, revoke() { this.revoked = true; } };
+                    pages.push(page);
+                    return page;
+                },
+                ...(canCopy && { copy(result) { copied.push(result); } }),
+                toast(text) { notices.push(text); }
+            }
+        }),
+        onAccountSwitch(change) { switches.push(change); },
+        onUnload(cleanup) { unloads.push(cleanup); },
+        ...(controlledTime && { sleep(ms) {
+            assert.equal(ms, 1_000);
+            return new Promise(resolve => ticks.push(resolve));
+        } })
     }, { enabled }, { random: () => random, now: () => date });
 
     return {
-        command, module, settings,
+        command, countdown, module, settings, launcher, pages, copied, notices, place, ticks,
+        setEnabled(value) { settings.moreCommandsEnabled = value; changeSetting(value); },
+        signalSwitch(id) { switches.forEach(change => change(id)); },
+        unload() { unloads.forEach(cleanup => cleanup()); },
+        buttons() { return pages.at(-1).sections.flatMap(section => section.buttons ?? []); },
+        press(label) {
+            const button = this.buttons().find(button => button.label === label);
+            assert.ok(button, label);
+            button.onPress();
+        },
+        field(label) {
+            const field = pages.at(-1).sections.find(section => section.type === "input" && section.label === label);
+            assert.ok(field, label);
+            return field;
+        },
+        result() { return pages.at(-1).sections.find(section => section.type === "text")?.text; },
+        async tick() {
+            const resolve = ticks.shift();
+            assert.equal(typeof resolve, "function");
+            resolve();
+            await setImmediate();
+        },
         run(name, options) {
             const replies = [];
             const returned = command.execute("ignored raw command text", {
@@ -111,4 +170,135 @@ test("echo replies locally with the exact bounded input", () => {
     for (const message of [undefined, 1, " \n ", maximum + "!"]) {
         assert.equal(run("echo", { message }), "Entre un texte à afficher.");
     }
+});
+
+test("the native settings and Backpack offer all eleven tools without needing commands", () => {
+    const f = fixture({ native: true, withCommands: false, enabled: false });
+    assert.equal(f.command, undefined);
+    assert.equal(f.launcher.type, "button");
+    assert.equal(f.launcher.onPress, f.module.buttons[0].onPress);
+    f.launcher.onPress();
+    assert.equal(f.pages.length, 0);
+    assert.match(f.notices.at(-1), /Active MoreCommands/);
+    f.setEnabled(true);
+    f.launcher.onPress();
+
+    const cases = [
+        ["Choisir au hasard", { "Choix séparés par des virgules": " pomme, poire " }, "Je choisis pomme."],
+        ["Lancer un dé", { "Nombre de faces, 6 par défaut": "12" }, "Le dé est tombé sur 1."],
+        ["Pile ou face", null, "Face."],
+        ["Question au hasard", { "Question à poser": "Ça marche ?" }, "Ça marche ? — Oui."],
+        ["Heure locale", null, "Heure locale du 11/12/2026 à 14:15:16"],
+        ["Tirer un nombre", { Minimum: "-5", Maximum: "-2" }, "Nombre tiré entre -5 et -2 · -5"],
+        ["Compter les mots", { "Texte à compter": " un   deux trois " }, "3 mots."],
+        ["Transformer du texte", { "Texte à transformer": " e\u0301💡", "Nombre de répétitions": "2" }, "💡É 💡É "],
+        ["Convertir le morse", { "Texte ou code morse": "SOS 2" }, "... --- ... / ..---"],
+        ["Alterner la casse", { "Texte à convertir": "Bébé 💡b" }, "bÉbÉ 💡b"],
+        ["Écho local", { "Texte à afficher": "  Bonjour 💡  " }, "  Bonjour 💡  "]
+    ];
+    assert.deepEqual(f.buttons().map(button => button.label), cases.map(([name]) => name));
+    for (const [name, fields, result] of cases) {
+        f.press(name);
+        if (fields) {
+            for (const [label, value] of Object.entries(fields)) f.field(label).onSubmit(value);
+            if (name === "Transformer du texte") {
+                f.press("Majuscules");
+                f.press("NFC");
+                f.press("Inverser le texte · Non");
+            }
+            f.press("Exécuter");
+        }
+        assert.equal(f.result(), result);
+        f.press("Retour aux outils");
+    }
+    assert.deepEqual(f.copied, []);
+});
+
+test("native inputs and copy are bounded and revoked across page and account changes", () => {
+    const f = fixture({ native: true });
+    f.launcher.onPress();
+    f.press("Tirer un nombre");
+    const stale = f.field("Minimum");
+    stale.onSubmit("-1000000000");
+    assert.equal(stale.maxLength, 11);
+    assert.equal(f.field("Minimum").initial, "-1000000000");
+    stale.onSubmit("3");
+    assert.equal(f.field("Minimum").initial, "-1000000000");
+    f.field("Maximum").onSubmit("1e3");
+    assert.match(f.notices.at(-1), /Entre un entier/);
+    f.press("Exécuter");
+    assert.match(f.notices.at(-1), /champs obligatoires/);
+    f.field("Maximum").onSubmit("1000000000");
+    f.press("Exécuter");
+    const before = f.pages.at(-1);
+    const copy = f.buttons()[0].onPress;
+    assert.deepEqual(f.copied, []);
+    f.press("Copier le résultat");
+    assert.deepEqual(f.copied, ["Nombre tiré entre -1000000000 et 1000000000 · -1000000000"]);
+
+    f.place.currentUserId = otherAccount;
+    copy();
+    assert.equal(before.revoked, true);
+    assert.equal(f.copied.length, 1);
+    f.signalSwitch(otherAccount);
+    f.launcher.onPress();
+    f.press("Convertir le morse");
+    f.field("Texte ou code morse").onSubmit("0".repeat(1_000));
+    f.press("Exécuter");
+    assert.match(f.result(), /dépasse 2 000 caractères/);
+    f.setEnabled(false);
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.setEnabled(true);
+    f.launcher.onPress();
+    f.unload();
+    assert.equal(f.pages.at(-1).revoked, true);
+    assert.equal(f.run("gettime"), undefined);
+
+    const noClipboard = fixture({ native: true, canCopy: false, withCommands: false });
+    noClipboard.launcher.onPress();
+    noClipboard.press("Pile ou face");
+    assert.equal(noClipboard.result(), "Face.");
+    assert.equal(noClipboard.buttons().some(button => button.label === "Copier le résultat"), false);
+});
+
+test("the native countdown keeps one-second local cadence without reopening a dismissed page", async () => {
+    const f = fixture({ native: true, withCommands: false, controlledTime: true });
+    f.launcher.onPress();
+    f.press("Compte à rebours");
+    f.field("Durée (secondes)").onSubmit("11");
+    assert.match(f.notices.at(-1), /durée entière/);
+    f.field("Durée (secondes)").onSubmit("3");
+    f.press("Lancer le compte à rebours");
+    assert.equal(f.result(), "Compte à rebours · 3…");
+    await f.tick();
+    assert.equal(f.notices.at(-1), "2…");
+    f.press("Voir l’avancement");
+    assert.equal(f.result(), "2…");
+    const page = f.pages.at(-1);
+    page.revoke();
+    const pageCount = f.pages.length;
+    await f.tick();
+    await f.tick();
+    assert.equal(f.pages.length, pageCount);
+    assert.deepEqual(f.notices.slice(-3), ["2…", "1…", "🎉 Go !"]);
+    assert.equal(f.ticks.length, 0);
+});
+
+test("cancelling native countdowns or changing foreground suppresses stale ticks", async () => {
+    const f = fixture({ native: true, controlledTime: true });
+    f.launcher.onPress();
+    f.press("Compte à rebours");
+    f.press("Lancer le compte à rebours");
+    f.press("Annuler");
+    f.press("Compte à rebours");
+    f.field("Durée (secondes)").onSubmit("1");
+    f.press("Lancer le compte à rebours");
+    await f.tick();
+    assert.deepEqual(f.notices, []);
+    f.place.currentUserId = otherAccount;
+    f.signalSwitch(otherAccount);
+    await f.tick();
+    assert.deepEqual(f.notices, []);
+    assert.equal(f.pages.at(-1).revoked, true);
+    assert.equal(f.ticks.length, 0);
 });

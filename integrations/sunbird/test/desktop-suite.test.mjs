@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -49,6 +49,7 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         ...(supportsFetchBytesUserAgent && { supportsFetchBytesUserAgent }),
         ...(storage && { storage }),
         ...(spotify && { spotify }),
+        ...(onSend && { messages: { onSend } }),
         ...((native || nativeMedia) && { native: {
             load() { assert.fail("Importing encryption preferences must never load the DLL"); },
             call() { assert.fail("Importing encryption preferences must not call native crypto"); }
@@ -383,6 +384,30 @@ test("the native keyword editor writes through the bundled settings page", async
     assert.equal(f.values.keywordNotifyRules, "[]");
     button("Enregistrer la règle").onPress();
     assert.equal(JSON.parse(f.values.keywordNotifyRules)[0].regex, "livraison|colis");
+});
+
+test("the bundled replacement editor writes the declared setting and changes the outgoing transform", async () => {
+    let intercept;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        nativePageInput: true,
+        onSend(handler) { intercept = handler; return () => {}; },
+        initialSettings: { textReplaceEnabled: true }
+    });
+    const onPage = label => f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .find(action => action.label === label).onPress();
+    const replaceInput = text => f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit(text);
+    assert.equal(f.descriptor.textReplaceStringRules.writable, true);
+    assert.equal(f.descriptor.textReplaceRegexRules.writable, true);
+    f.descriptor.textReplaceManageRules.onPress();
+    onPage("Règles littérales");
+    onPage("Ajouter une règle");
+    onPage("Modifier la recherche");
+    replaceInput("rdv.");
+    onPage("Modifier le remplacement");
+    replaceInput("rendez-vous");
+    onPage("Enregistrer la règle");
+    assert.equal(JSON.parse(f.values.textReplaceStringRules)[0].replace, "rendez-vous");
+    assert.equal(intercept("rdv.", { channelId: "223456789012345678", currentUserId: account }), "rendez-vous");
 });
 
 test("the desktop bundle preserves the original AnonymiseFileNames modes in Classic backups", async () => {

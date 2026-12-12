@@ -14,6 +14,7 @@ const channel = "423456789012345678";
 const peer = "523456789012345678";
 const message = "623456789012345678";
 const otherChannel = "723456789012345678";
+const editedAt = "2026-01-02T03:04:05.001+00:00";
 const privateFixture = "Test body must never be shown or copied";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 
@@ -23,7 +24,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false, deletes = false } = {}) {
+function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -43,7 +44,7 @@ function fixture(t, { saveFiles = false, deletes = false } = {}) {
     const sheets = [];
     const downloads = [];
     const sleeps = [];
-    const gateway = { messageCreate: {}, ...(deletes && { messageDelete: {}, messageDeleteBulk: {} }) };
+    const gateway = { messageCreate: {}, ...(edits && { messageUpdate: {} }), ...(deletes && { messageDelete: {}, messageDeleteBulk: {} }) };
     const hooks = new Map();
     let schema, command, switched, unloaded;
     let removed = 0;
@@ -127,6 +128,7 @@ function fixture(t, { saveFiles = false, deletes = false } = {}) {
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
         push(eventOptions = event(), ok = true) { hooks.get(gateway.messageCreate)(eventOptions, ok); },
+        pushEdit(eventOptions = event(), ok = true) { hooks.get(gateway.messageUpdate)(eventOptions, ok); },
         pushDelete(eventOptions = event(), ok = true) {
             hooks.get(Array.isArray(eventOptions.ids) ? gateway.messageDeleteBulk : gateway.messageDelete)(eventOptions, ok);
         },
@@ -622,7 +624,7 @@ test("exports at most 80 current, still-visible mentions as timestamped links fr
     pending.resolve(0);
     await f.flush();
     assert.equal(f.queries.length, queryCount + 1);
-    assert.equal(f.queries.at(-1).args.length, 4 + 80 * 2);
+    assert.equal(f.queries.at(-1).args.length, 4 + 80 * 3);
     assert.equal(f.downloads.length, 1);
     assert.match(f.downloads[0].filename, /^midnightcord_mentions_\d{4}-\d{2}-\d{2}\.txt$/);
     const text = f.downloads[0].data.toString("utf8");
@@ -701,4 +703,163 @@ test("does not offer a second save until an old native picker finishes or report
     await f.flush();
     assert.equal(f.downloads.length, 2);
     assert.match(f.toasts.at(-1), /enregistré/);
+});
+
+test("records an edit mention only after confirming the handled event's exact cached revision", async t => {
+    const f = fixture(t, { edits: true });
+    const edited = f.event(message, { edited_timestamp: editedAt });
+    Object.defineProperty(edited, "content", { get() { assert.fail("Gateway content was consulted"); } });
+    f.set(true);
+    f.pushEdit(edited);
+    assert.equal(f.queries.length, 0);
+    f.run("demarrer");
+    await f.flush();
+    assert.match(f.sheets[0].text, /messages modifiés/);
+
+    f.pushEdit(edited, false);
+    for (const fields of [
+        { channel_id: otherChannel }, { guild_id: undefined }, { author: { id: account } },
+        { edited_timestamp: "2026-02-31T03:04:05Z" }, { edited_timestamp: null },
+        { mentions: [{ id: another }] }
+    ]) f.pushEdit(f.event(message, { edited_timestamp: editedAt, ...fields }));
+    assert.equal(f.queries.length, 1);
+
+    f.cache(f.event(message, { mentions: [] }));
+    f.pushEdit(edited);
+    await f.flush();
+    const initial = f.queries.at(-1);
+    assert.deepEqual(initial.args, [account, key(guild, channel), channel, guild, key(channel, message), message, peer, editedAt]);
+    assert.deepEqual(initial.rows, [{ result: "unpublished" }]);
+    assert.equal(f.sleeps.at(-1).ms, messageLogCacheRetryMs);
+    f.pushEdit(edited);
+    assert.equal(f.queries.length, 2);
+
+    f.cache(f.event(message, { edited_timestamp: editedAt }));
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1), { args: initial.args, rows: [{ result: "verified" }] });
+    f.pushEdit(edited);
+    f.push(f.event());
+    assert.equal(f.queries.length, 3);
+    f.run("afficher");
+    const rows = f.last().sections.flatMap(row => row.text ?? []);
+    assert.equal(rows.filter(text => text.startsWith("Mention dans un message modifié ·")).length, 1);
+    assert.ok(!rows.some(text => text.includes(privateFixture)));
+});
+
+test("rejects mismatched edit witnesses and cancels a stale revision retry on account switch", async t => {
+    const f = fixture(t, { edits: true });
+    const edited = f.event(message, { edited_timestamp: editedAt });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache(f.event(message, { edited_timestamp: editedAt, author: { id: another } }));
+    f.pushEdit(edited);
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000]);
+
+    f.cache(f.event(message, { edited_timestamp: editedAt, mentions: [] }));
+    f.pushEdit(edited);
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, [{ result: null }]);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000]);
+
+    f.cache(f.event(message, { edited_timestamp: "2026-01-02T03:04:05.000+00:00" }));
+    f.pushEdit(edited);
+    await f.flush();
+    const count = f.queries.length;
+    const retry = f.sleeps.at(-1);
+    assert.equal(retry.ms, messageLogCacheRetryMs);
+    f.run("afficher");
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+    f.switchTo(another);
+    f.switchTo(account);
+    f.cache(f.event(message, { edited_timestamp: editedAt }));
+    retry.resolve();
+    await f.flush();
+    assert.equal(f.queries.length, count);
+    f.run("afficher");
+    assert.match(f.replies.at(-1), /Démarre le journal/);
+});
+
+test("filters and paginates locally and exports only still-verified links from the chosen filter", async t => {
+    t.mock.method(Date, "now", () => Date.parse("2026-01-02T03:04:05.000Z"));
+    const f = fixture(t, { edits: true, deletes: true, saveFiles: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+
+    const ids = Array.from({ length: 4 }, (_, index) => "82345678901234567" + index);
+    for (const id of ids) {
+        const event = f.event(id, { edited_timestamp: editedAt });
+        f.cache(event);
+        f.pushEdit(event);
+        await f.flush();
+    }
+
+    const count = f.queries.length;
+    f.click("Messages modifiés");
+    const first = f.last();
+    assert.equal(first.sections[0].text, "Page 1 sur 2");
+    assert.equal(first.sections.filter(row => row.text?.startsWith("Mention dans un message modifié ·")).length, 3);
+    f.click("Page suivante");
+    assert.equal(f.last().sections[0].text, "Page 2 sur 2");
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention dans un message modifié ·")).length, 1);
+    f.click("Nouveaux messages", first);
+    assert.equal(f.last().sections[0].text, "Page 2 sur 2");
+    assert.equal(f.queries.length, count);
+
+    f.cache(f.event(ids[3], { edited_timestamp: editedAt, author: { id: another } }));
+    f.pushDelete(f.event(ids[2]));
+    f.click("Exporter les mentions");
+    await f.flush();
+    assert.match(f.sheets.at(-1).text, /filtre sélectionné/);
+    assert.equal(f.queries.length, count + 1);
+    const text = f.downloads[0].data.toString("utf8");
+    assert.deepEqual(text.trimEnd().split("\r\n").map(line => line.split("\t")[1]),
+        ids.slice(0, 2).reverse().map(id => `https://discord.com/channels/${guild}/${channel}/${id}`));
+    assert.ok(!text.includes(privateFixture) && !text.includes(peer));
+
+    f.click("Nouveaux messages");
+    assert.match(f.last().sections[0].text, /^Mention directe · /);
+    assert.ok(f.last().sections.some(row => row.text === "Filtre · Nouveaux messages"));
+    f.run("afficher");
+    assert.ok(f.last().sections.some(row => row.text === "Filtre · Nouveaux messages"));
+    f.switchTo(another);
+    f.switchTo(account);
+    f.run("demarrer");
+    await f.flush();
+    assert.ok(f.last().sections.some(row => row.text === "Filtre · Toutes les mentions"));
+});
+
+test("an edit of the same scoped mention revokes open and pending text previews", async t => {
+    const f = fixture(t, { edits: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    const pending = f.pauseNextRead();
+    const list = f.last();
+    f.click("Voir l’aperçu");
+    f.pushEdit(f.event(message, { edited_timestamp: editedAt, mentions: [] }));
+    pending.resolve();
+    await f.flush();
+    assert.equal(f.last(), list);
+
+    f.click("Voir l’aperçu");
+    await f.flush();
+    const preview = f.last();
+    assert.equal(preview.title, "Aperçu de la mention");
+    f.pushEdit(f.event(message, { edited_timestamp: editedAt, channel_id: otherChannel }));
+    f.pushEdit(f.event(message, { edited_timestamp: editedAt, author: { id: another } }));
+    assert.equal(preview.revoked, false);
+    f.pushEdit(f.event(message, { edited_timestamp: editedAt, mentions: [] }));
+    assert.equal(preview.revoked, true);
 });
