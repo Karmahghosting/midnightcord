@@ -5,19 +5,24 @@ import { formatSunbirdExportDmExtra, isSunbirdExportDmExtraFormat, sunbirdExport
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
 
-type Place = { channelId: string | null; guildId: string | null; currentUserId: string | null; };
+type Place = { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
 type Selection = { channel: string; account: string; };
 type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; };
 type ExportRow = { id: string; timestamp: string; author: string; content: string; };
 type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
+type Report = (text: string) => void;
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 interface Host {
     platform?: string;
-    settings: { define(schema: { exportDmEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
-        { readonly exportDmEnabled: boolean; }; };
+    settings: { define(schema: {
+        exportDmEnabled: Switch;
+        exportDmOpen?: { type: "button"; title: string; onPress(): void; };
+        exportDmHeaderButton?: Switch;
+    }): { readonly exportDmEnabled: boolean; readonly exportDmHeaderButton?: boolean; }; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
-    onAccountSwitch?(handler: (accountId: string) => void): void;
+    onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     commands?: { register(command: {
         name: string; description: string;
@@ -26,12 +31,18 @@ interface Host {
     }): (() => void) | void; };
     ui: {
         currentPlace?(): Place;
+        choose?(options: { title: string; options: string[]; }): Promise<number>;
+        addHeaderButton?(options: { label: string; icon: string; onPress(): void; }): () => void;
+        toast?(text: string): void;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
     };
 }
 
 const title = "Exporter le DM en cache";
+const formatChoices = [
+    { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }, ...sunbirdExportDmExtraChoices
+] satisfies { name: string; value: Format; }[];
 const rowLimit = 100;
 const contentLimit = 4000;
 const byteLimit = 2 * 1024 * 1024;
@@ -130,87 +141,151 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
     const { ui, stores, commands } = host;
     if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.offerFileDownload !== "function" || typeof stores?.sql !== "function"
-        || typeof commands?.register !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const nativeChoose = typeof ui.toast === "function" && typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
+    const addHeader = nativeChoose && typeof ui.addHeaderButton === "function" ? ui.addHeaderButton.bind(ui) : undefined;
+    const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
+    if (!nativeChoose && !registerCommand) return;
     const place = ui.currentPlace.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const offer = ui.offerFileDownload.bind(ui);
     const read = stores.sql.bind(stores);
     let active = true;
     let account: string | null | undefined;
-    let pending: object | undefined;
+    let header: (() => void) | undefined;
+    let pending = false;
+    let revision = 0;
     const settings = host.settings.define({
-        exportDmEnabled: { type: "switch", title, default: defaults.enabled === true, onChange() { pending = undefined; } }
+        exportDmEnabled: {
+            type: "switch", title, default: defaults.enabled === true,
+            onChange() { revision++; refresh(); }
+        },
+        ...(nativeChoose && { exportDmOpen: { type: "button", title: "Choisir un format d’export DM", onPress: openNative } }),
+        ...(addHeader && { exportDmHeaderButton: {
+            type: "switch", title: "Afficher le bouton d’export dans la barre du salon",
+            default: false, onChange: refresh
+        } })
     });
 
     function foreground(): Selection | undefined {
         if (!active) return;
         try {
             const current = place();
-            if (current?.guildId === null && isSnowflake(current.channelId) && isSnowflake(current.currentUserId)
+            if (current?.guildId == null && isSnowflake(current?.channelId) && isSnowflake(current.currentUserId)
                 && (account === undefined || account === current.currentUserId)) return { channel: current.channelId, account: current.currentUserId };
         } catch { }
     }
 
-    const removeCommand = commands.register({
+    function notice(text: string) {
+        try { ui.toast?.(text); } catch { }
+    }
+
+    function openNative() {
+        if (!active || !nativeChoose) return;
+        if (!settings.exportDmEnabled) return notice("Active l’export des DM dans les réglages Midnightcord.");
+        const selected = foreground();
+        if (!selected) return notice("Ouvre la conversation privée à exporter.");
+        void exportConversation(selected, notice);
+    }
+
+    function refresh() {
+        if (!active || !settings.exportDmEnabled || settings.exportDmHeaderButton !== true) {
+            const previous = header;
+            header = undefined;
+            try { previous?.(); } catch { }
+            return;
+        }
+        if (!header && addHeader) {
+            const mounted = addHeader({ label: title, icon: "res://ic_mana_angle_brackets", onPress() {
+                if (header === mounted) openNative();
+            } });
+            header = mounted;
+        }
+    }
+
+    async function exportConversation(selected: Selection, report: Report, format?: Format) {
+        if (pending) return report("Un export est déjà en cours.");
+        pending = true;
+        const expected = revision;
+        const current = () => {
+            const next = foreground();
+            return expected === revision && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
+        };
+        const snapshot = async () => {
+            if (!current()) return;
+            const raw = await read<CacheRow>(cachedDmSql, selected.account, selected.channel.padStart(20, "0"), selected.channel);
+            if (!current()) return;
+            return exportRows(raw, selected.channel);
+        };
+        let bytes: Uint8Array | undefined;
+        try {
+            if (format === undefined) {
+                if (!nativeChoose) return;
+                const index = await nativeChoose({ title: "Format de l’export du DM", options: formatChoices.map(choice => choice.name) });
+                if (!current() || !Number.isInteger(index) || index < 0 || index >= formatChoices.length) return;
+                format = formatChoices[index].value;
+            }
+
+            const messages = await snapshot();
+            if (!messages || !current()) return;
+            if (!messages.length) return report("Aucun message texte récent en cache dans ce DM.");
+            const summary = messages.length === 1 ? "1 message texte du DM ouvert sera exporté" : `${messages.length} messages texte du DM ouvert seront exportés`;
+            const pick = await confirm({
+                title,
+                text: `${summary} en ${format.toUpperCase()}.\n`
+                    + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées.",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (pick !== 0 || !current()) return;
+            const checked = await snapshot();
+            if (!checked || !current()) return;
+            if (JSON.stringify(checked) !== JSON.stringify(messages)) return report("Le contenu en cache a changé. Relance l’export.");
+            const timestamp = new Date(now()).toISOString();
+            bytes = encodeUtf8(formatExport(checked, format, selected.channel, timestamp));
+            if (!bytes) return report("L’export texte dépasse 2 Mio.");
+            if (!current()) return;
+            const result = await offer({ filename: `midnightcord-dm-${timestamp.slice(0, 10)}.${format}`, data: bytes });
+            if (!current() || result === "cancelled") return;
+            if (result === "saved") report("Export du DM enregistré.");
+            else if (result === "exists") report("Le fichier existe déjà. Choisis un autre nom.");
+            else report("Impossible d’enregistrer l’export avec le sélecteur Sunbird.");
+        } catch {
+            if (current()) report("Impossible d’exporter les messages en cache de ce DM.");
+        } finally {
+            bytes?.fill(0);
+            pending = false;
+        }
+    }
+
+    const removeCommand = registerCommand?.({
         name: "midnightcord-exporter-dm",
         description: "Exporter des messages texte récents du DM actuellement ouvert",
-        options: [{ name: "format", description: "Format du fichier (texte par défaut)", type: "text", choices: [
-            { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }, ...sunbirdExportDmExtraChoices
-        ] }],
+        options: [{ name: "format", description: "Format du fichier (texte par défaut)", type: "text", choices: formatChoices }],
         async execute(_args, context) {
             const reply = (value: string) => { try { context.reply(value); } catch { } };
             const selected = foreground();
             if (!selected || selected.channel !== context.channelId
                 || (context.currentUserId != null && selected.account !== context.currentUserId)) return;
             if (!settings.exportDmEnabled) return reply("Active l’export des DM dans les réglages Midnightcord.");
-            if (pending) return reply("Un export est déjà en cours.");
             const format = context.options?.format ?? "txt";
-            if (format !== "txt" && format !== "json" && !isSunbirdExportDmExtraFormat(format)) return;
-            const ticket = pending = {};
-            const current = () => {
-                const next = foreground();
-                return pending === ticket && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
-            };
-            const snapshot = async () => {
-                if (!current()) return;
-                const raw = await read<CacheRow>(cachedDmSql, selected.account, selected.channel.padStart(20, "0"), selected.channel);
-                if (!current()) return;
-                return exportRows(raw, selected.channel);
-            };
-            let bytes: Uint8Array | undefined;
-            try {
-                const messages = await snapshot();
-                if (!messages || !current()) return;
-                if (!messages.length) return reply("Aucun message texte récent en cache dans ce DM.");
-                const summary = messages.length === 1 ? "1 message texte du DM ouvert sera exporté" : `${messages.length} messages texte du DM ouvert seront exportés`;
-                const pick = await confirm({
-                    title,
-                    text: `${summary} en ${format.toUpperCase()}.\n`
-                        + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées.",
-                    options: ["Continuer vers l’enregistrement", "Annuler"]
-                });
-                if (pick !== 0 || !current()) return;
-                const checked = await snapshot();
-                if (!checked || !current()) return;
-                if (JSON.stringify(checked) !== JSON.stringify(messages)) return reply("Le contenu en cache a changé. Relance l’export.");
-                const timestamp = new Date(now()).toISOString();
-                bytes = encodeUtf8(formatExport(checked, format, selected.channel, timestamp));
-                if (!bytes) return reply("L’export texte dépasse 2 Mio.");
-                if (!current()) return;
-                const result = await offer({ filename: `midnightcord-dm-${timestamp.slice(0, 10)}.${format}`, data: bytes });
-                if (!current() || result === "cancelled") return;
-                if (result === "saved") reply("Export du DM enregistré.");
-                else if (result === "exists") reply("Le fichier existe déjà. Choisis un autre nom.");
-                else reply("Impossible d’enregistrer l’export avec le sélecteur Sunbird.");
-            } catch {
-                if (current()) reply("Impossible d’exporter les messages en cache de ce DM.");
-            } finally {
-                bytes?.fill(0);
-                if (pending === ticket) pending = undefined;
+            if (format === "txt" || format === "json" || isSunbirdExportDmExtraFormat(format)) {
+                await exportConversation(selected, reply, format);
             }
         }
     });
-    host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; pending = undefined; });
-    host.onUnload(() => { active = false; pending = undefined; removeCommand?.(); });
-    return { title, description: "Enregistre les messages texte récents en cache du DM ouvert." };
+    host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; revision++; });
+    host.onUnload(() => {
+        active = false;
+        revision++;
+        refresh();
+        removeCommand?.();
+    });
+    return {
+        title,
+        description: "Enregistre les messages texte récents en cache du DM ouvert.",
+        get buttons() {
+            return nativeChoose && active && settings.exportDmEnabled ? [{ label: title, onPress: openNative }] : [];
+        },
+        refresh
+    };
 }

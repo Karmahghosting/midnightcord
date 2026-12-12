@@ -33,7 +33,7 @@ export function isMessageLoggerHistoryKind(value: unknown): value is MessageLogg
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
 type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
-type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; };
+type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; eraseFrom?: "live"; };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
 export const messageLoggerMaxQueryLength = 120;
@@ -120,7 +120,8 @@ export function messageLoggerHistoryPage(
         if (eraseMessage && isSnowflake(entry.messageId) && !displayedMessages.has(entry.messageId)) {
             displayedMessages.add(entry.messageId);
             sections.push({ type: "buttons", buttons: [{
-                label: "Effacer ce message de la copie", danger: true, onPress() { eraseMessage(entry.messageId); }
+                label: options.eraseFrom === "live" ? "Effacer cet historique du journal actif" : "Effacer ce message de la copie",
+                danger: true, onPress() { eraseMessage(entry.messageId); }
             }] });
         }
     }
@@ -128,7 +129,8 @@ export function messageLoggerHistoryPage(
     if (eraseDisplayed && displayedMessages.size > 1) {
         const messageIds = [...displayedMessages];
         sections.push({ type: "buttons", buttons: [{
-            label: "Effacer les messages affichés", danger: true, onPress() { eraseDisplayed(messageIds); }
+            label: options.eraseFrom === "live" ? "Effacer les historiques affichés du journal actif" : "Effacer les messages affichés",
+            danger: true, onPress() { eraseDisplayed(messageIds); }
         }] });
     }
     const buttons: Button[] = [];

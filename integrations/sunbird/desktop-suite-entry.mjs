@@ -63,6 +63,7 @@ import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
+import { registerWordBomb } from "./word-bomb.mts";
 
 function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const host = {
@@ -140,6 +141,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
+        [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
             ? registerWasmSettingsBackup(host) : undefined]
     ];

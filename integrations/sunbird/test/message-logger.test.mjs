@@ -20,8 +20,12 @@ const archiveEraseDisplayedButton = page => page.sections.flatMap(section => sec
     .find(button => button.label === "Effacer les messages affichés");
 const archiveExportButton = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Exporter la copie en JSON");
+const liveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
+    .filter(button => button.label === "Effacer cet historique du journal actif");
+const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
+    .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true) {
     const hooks = new Map(), actions = new Map(), userActions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
@@ -57,6 +61,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         } },
         ui: {
             ...(supportsInput && { supportsRevocablePageInput: true }),
+            ...(supportsClose && { supportsRevocablePageOnClose: true }),
             offerFileDownload,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
@@ -1648,4 +1653,126 @@ test("restricts the user menu in a saved view to the exact previously opened sna
     await f.tick();
     assert.equal(page.revoked, true);
     assert.equal(action.visible(context), false);
+});
+
+test("clears every version of only the displayed live messages and preserves the approved saved copy", async t => {
+    const disk = new Map(), f = fixture(undefined, disk);
+    t.after(f.unload);
+    await f.start();
+    const ids = Array.from({ length: 6 }, (_, index) => String(623456789012345678n + BigInt(index)));
+    for (const [index, messageId] of ids.entries()) {
+        const note = index === 3 ? "hors filtre" : `choisi ${index}`;
+        f.makeRecord(note, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        if (index === 5) {
+            f.makeRecord(note + " édité", edited, messageId);
+            f.emit("edit", { id: messageId, edited_timestamp: edited });
+            await f.tick();
+        }
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const copy = [...disk.values()][0];
+    const latest = () => f.pages.at(-1);
+    f.run("afficher", { options: { recherche: "choisi" } });
+    assert.equal(liveEraseButtons(latest()).length, 2);
+    assert.ok(liveEraseDisplayed(latest()).danger);
+    liveEraseDisplayed(latest()).onPress();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /ces 2 messages affichés/);
+    f.prompt.decide(0);
+    await f.tick();
+    const afterBatch = JSON.stringify(latest().sections);
+    assert.doesNotMatch(afterBatch, /choisi [45]|hors filtre/);
+    assert.match(afterBatch, /choisi [012]/);
+    assert.equal([...disk.values()][0], copy);
+
+    liveEraseButtons(latest())[0].onPress();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /de ce message/);
+    f.prompt.decide(0);
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(latest().sections), /hors filtre/);
+    assert.doesNotMatch(JSON.stringify(latest().sections), /choisi [245]/);
+    assert.equal([...disk.values()][0], copy);
+    assert.equal(f.settings.messageLoggerEnabled, true);
+});
+
+test("clearing a displayed message revokes its pending or active read and preserves unrelated reads", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    const another = "623456789012345678";
+    for (const [messageId, text] of [[id, "ceci"], [another, "autre"]]) {
+        f.makeRecord(text, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(text + " modifié", edited, messageId);
+        f.emit("edit", { id: messageId, edited_timestamp: edited });
+        await f.tick();
+    }
+    const erase = async query => {
+        f.run("afficher", { options: { recherche: query } });
+        liveEraseButtons(f.pages.at(-1))[0].onPress();
+        await f.tick();
+        f.prompt.decide(0);
+        await f.tick();
+    };
+    const first = Promise.withResolvers();
+    f.barrier(first.promise);
+    f.makeRecord("autre nouveau texte", later, another);
+    f.emit("edit", { id: another, edited_timestamp: later });
+    f.makeRecord("ceci nouveau texte", later, id);
+    f.emit("edit", { id, edited_timestamp: later });
+    await erase("ceci");
+    f.barrier(undefined);
+    first.resolve();
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /autre nouveau texte/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /ceci/);
+    assert.equal(f.reads.filter(row => row.messageId === id).length, 2);
+
+    const second = Promise.withResolvers();
+    f.barrier(second.promise);
+    const final = "2026-12-12T12:00:00.000Z";
+    f.makeRecord("autre texte retenu", final, another);
+    f.emit("edit", { id: another, edited_timestamp: final });
+    await erase("autre");
+    f.barrier(undefined);
+    second.resolve();
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Aucune modification ni suppression enregistrée/);
+});
+
+test("dismissal and a lost cache scope invalidate the live erase confirmation", async t => {
+    for (const mode of ["close", "cache", "cancel"]) {
+        const f = fixture();
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Historique à conserver");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord(undefined);
+        f.emit("delete");
+        await f.tick();
+        f.run("afficher");
+        const page = f.pages.at(-1);
+        liveEraseButtons(page)[0].onPress();
+        await f.tick();
+        if (mode === "close") page.onClose();
+        if (mode === "cache") f.setCacheAvailable(false);
+        f.prompt.decide(mode === "cancel" ? 1 : 0);
+        await f.tick();
+        f.run("afficher");
+        assert.match(JSON.stringify(f.pages.at(-1).sections), /Historique à conserver/);
+    }
 });

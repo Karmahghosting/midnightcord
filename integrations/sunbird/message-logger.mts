@@ -35,6 +35,7 @@ type JournalEvent = { kind: "create" | "edit"; id: string; author: string; bot?:
     | { kind: "watch"; id: string; author: string; bot?: boolean; }
     | { kind: "delete"; id: string; };
 type Tracked = { author: string; bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number; metadataRevision?: object; };
+type JournalRead = { id: string; revoked: boolean; };
 type Journal = {
     scope: MessageLogScope;
     excludedAuthors: ReadonlySet<string>;
@@ -48,7 +49,7 @@ type Journal = {
     events: MessageLogEntry[];
     pending: JournalEvent[];
     processing: boolean;
-    readingId?: string;
+    reading?: JournalRead;
     revision: number;
 };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; options?: Record<string, unknown>; };
@@ -59,6 +60,7 @@ type MessageContext = Place & { messageId: string; message?: MessageEvent & {
 type AuthorHistorySelection = { author: string; scope: MessageLogScope; } & (
     { live: Journal; saved?: never; } | { live?: never; saved: MessageLogSnapshot; }
 );
+type HistorySource = { live: Journal; stored?: never; } | { live?: never; stored: MessageLogSnapshot; };
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
@@ -76,6 +78,7 @@ type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" 
 type HistoryPage = {
     title: string;
     sections: (MessageLogSection | { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; })[];
+    onClose?(): void;
 };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
@@ -94,6 +97,7 @@ interface Host {
     ui: {
         currentPlace?(): Place;
         supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: HistoryPage): { revoke(): void; };
         addMenuAction?(options: {
             target: "user"; label: string; visible(context: UserMenuContext): boolean; onPress(context: UserMenuContext): void;
@@ -150,6 +154,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let consent: object | undefined;
     let archiveOperation: object | undefined;
     let savedView: MessageLogSnapshot | undefined;
+    let liveEraseOperation: object | undefined;
     let authorMenuSelection: AuthorHistorySelection | undefined;
     let authorMenuRequest: object | undefined;
     let page: { revoke(): void; } | undefined;
@@ -285,12 +290,17 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
-    function close() {
+    function forgetHistoryPage() {
         view++;
         authorMenuSelection = undefined;
         authorMenuRequest = undefined;
-        const previous = page;
+        liveEraseOperation = undefined;
         page = undefined;
+    }
+
+    function close() {
+        const previous = page;
+        forgetHistoryPage();
         try { previous?.revoke(); } catch { }
     }
 
@@ -325,7 +335,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     function display(expected: Journal, position = 0, selection = defaultView) {
         if (!current(expected)) return;
         savedView = undefined;
-        render(() => expected.events, () => current(expected), position, selection);
+        render(() => expected.events, () => current(expected), position, selection, { live: expected });
     }
 
     function render(
@@ -333,15 +343,16 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         stillOpen: () => boolean,
         position: number,
         selection: HistoryView,
-        stored?: MessageLogSnapshot
+        source: HistorySource
     ) {
+        const { live, stored } = source;
         if (!stillOpen()) return;
         close();
         const generation = view;
         try {
             const isCurrent = () => view === generation && stillOpen();
             const refresh = (next: number, nextSelection = selection) => {
-                if (isCurrent()) render(events, stillOpen, next, nextSelection, stored);
+                if (isCurrent()) render(events, stillOpen, next, nextSelection, source);
             };
             const navigate = (next: number) => {
                 refresh(next);
@@ -352,14 +363,23 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             // Equal timestamps keep their capture order for the selected direction.
             if (!newest) entries.reverse();
             entries.sort(newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
+            const erase = (messageIds: readonly string[]) => {
+                if (live) void eraseLiveMessages(live, messageIds, position, selection, isCurrent);
+                else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent);
+            };
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
                 separatedDiffs: settings.messageLoggerSeparatedDiffs,
-                pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize)
-            },
-            stored && (messageId => { void eraseSavedMessages(stored, [messageId], position, selection, isCurrent); }),
-            stored && (messageIds => { void eraseSavedMessages(stored, messageIds, position, selection, isCurrent); }));
-            const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
+                pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
+                eraseFrom: live ? "live" : undefined
+            }, messageId => erase([messageId]), erase);
+            const spec: HistoryPage = {
+                ...rendered,
+                ...(stored && { title: "Historique enregistré de ce salon" }),
+                ...(ui.supportsRevocablePageOnClose === true && {
+                    onClose() { if (view === generation) forgetHistoryPage(); }
+                })
+            };
             if (ui.supportsRevocablePageInput === true) spec.sections.push({
                 type: "text", text: "Filtre par auteur (from:ID), message (message:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) "
                     + "ou contenu (has:attachment, has:image, has:video, has:embed, has:link)."
@@ -424,7 +444,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (same && expired) void purgeExpiredArchive(snapshot.scope);
             return false;
         };
-        render(() => snapshot.entries, currentSaved, position, selection, snapshot);
+        render(() => snapshot.entries, currentSaved, position, selection, { stored: snapshot });
         const monitor = async () => {
             while (currentSaved()) {
                 try { await sleep(Math.min(1_000, Math.max(1, snapshot.expiresAt - Date.now()))); }
@@ -432,6 +452,40 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }
         };
         if (!alreadyOpen) void monitor();
+    }
+
+    async function eraseLiveMessages(
+        expected: Journal,
+        messageIds: readonly string[],
+        position: number,
+        selection: HistoryView,
+        isDisplayed: () => boolean
+    ) {
+        if (liveEraseOperation || !isDisplayed() || !messageIds.length) return;
+        const ids = new Set(messageIds);
+        const targetsPresent = () => messageIds.every(id => hasHistory(expected, id));
+        if (!targetsPresent()) return;
+        const ticket = liveEraseOperation = {};
+        const currentSelection = () => liveEraseOperation === ticket && isDisplayed();
+        const verified = async () => currentSelection()
+            && await verifyMessageLoggerCapture(cache, expected.scope, expected.excludedChannels) === "verified"
+            && currentSelection() && targetsPresent();
+        const target = ids.size === 1 ? "ce message" : `ces ${ids.size} messages affichés`;
+        const notice = (text: string) => { if (currentSelection()) ui.toast?.(text); };
+        try {
+            if (!await verified()) return notice("L’historique affiché ou l’accès au salon a changé.");
+            const choice = await confirm({
+                title: "Effacer du journal actif",
+                text: `Effacer toutes les versions de ${target} du journal actif ?`,
+                options: ["Effacer du journal actif", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return notice("L’historique affiché ou l’accès au salon a changé.");
+            discardLiveMessages(expected, ids);
+            display(expected, position, selection);
+            ui.toast?.(`Historique de ${target} retiré du journal actif.`);
+        } catch { notice("Impossible de retirer l’historique affiché du journal actif."); }
+        finally { if (liveEraseOperation === ticket) liveEraseOperation = undefined; }
     }
 
     async function eraseSavedMessages(
@@ -634,7 +688,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return expected.excludedAuthors.has(author) || (settings.messageLoggerIgnoreSelf && author === expected.scope.accountId);
     }
 
-    async function consume(expected: Journal, event: JournalEvent) {
+    async function consume(expected: Journal, event: JournalEvent, reading: JournalRead) {
         const previous = expected.tracked.get(event.id);
         const author = event.kind === "delete" ? previous?.author : event.author;
         if (author && ignoresAuthor(expected, author)) {
@@ -645,8 +699,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if ((event.kind === "watch" || event.kind === "create") && previous) return;
         if (event.kind === "edit" && (previous?.author !== event.author
             || previous.edited === event.edited || (previous.edited && Date.parse(previous.edited) > Date.parse(event.edited ?? "")))) return;
-        const revision = expected.revision;
-        const activeRead = () => current(expected) && expected.revision === revision;
+        const activeRead = () => current(expected) && !reading.revoked;
         const readForCapture = async () => {
             const snapshot = await read(expected.scope, event.id, expected.excludedChannels, !expected.ignoreBots,
                 expected.detectGhostPings && event.kind !== "delete", expected.indexMedia && event.kind !== "delete");
@@ -727,10 +780,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             while (current(expected)) {
                 const event = expected.pending.shift();
                 if (!event) return;
-                expected.readingId = event.id;
-                try { await consume(expected, event); } catch { }
+                const reading = expected.reading = { id: event.id, revoked: false };
+                try { await consume(expected, event, reading); } catch { }
                 finally {
-                    expected.readingId = undefined;
+                    expected.reading = undefined;
                     pruneMetadataRevision(expected, event.id);
                 }
             }
@@ -738,7 +791,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function hasMetadataSource(expected: Journal, id: string) {
-        return expected.tracked.has(id) || expected.readingId === id || expected.pending.some(event => event.id === id);
+        return expected.tracked.has(id) || (expected.reading?.id === id && !expected.reading.revoked)
+            || expected.pending.some(event => event.id === id);
     }
 
     function pruneMetadataRevision(expected: Journal, id: string) {
@@ -816,6 +870,17 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function hasHistory(expected: Journal, id: string) {
         return expected.events.some(entry => entry.messageId === id);
+    }
+
+    function discardLiveMessages(expected: Journal, ids: ReadonlySet<string>) {
+        expected.revision++;
+        expected.events = expected.events.filter(entry => !ids.has(entry.messageId));
+        expected.pending = expected.pending.filter(event => !ids.has(event.id));
+        if (expected.reading && ids.has(expected.reading.id)) expected.reading.revoked = true;
+        for (const id of ids) {
+            expected.tracked.delete(id);
+            pruneMetadataRevision(expected, id);
+        }
     }
 
     function authorMenuTarget(context: UserMenuContext, scope: MessageLogScope) {
@@ -913,11 +978,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 const found = messageInScope(context);
                 if (!found || !hasHistory(found.expected, found.messageId)) return;
                 const { expected, messageId } = found;
-                expected.revision++;
-                expected.events = expected.events.filter(entry => entry.messageId !== messageId);
-                expected.pending = expected.pending.filter(event => event.id !== messageId);
-                expected.tracked.delete(messageId);
-                pruneMetadataRevision(expected, messageId);
+                discardLiveMessages(expected, new Set([messageId]));
                 close();
                 ui.toast?.("Historique de ce message effacé.");
             }

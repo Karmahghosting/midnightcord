@@ -82,6 +82,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ReviewDB: "reviewDbEnabled",
     WriteUpperCase: "writeUpperCaseEnabled",
     WhoReacted: "whoReactedEnabled",
+    WordBomb: "wordBombEnabled",
     ClearURLs: "clearUrlsEnabled",
     ToneIndicators: "toneIndicatorsEnabled",
     ViewIcons: "viewIconsEnabled",

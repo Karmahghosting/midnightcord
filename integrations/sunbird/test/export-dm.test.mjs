@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { registerExportDm } from "../export-dm.mts";
 
@@ -14,12 +15,15 @@ const guild = "523456789012345679";
 const now = Date.parse("2026-12-11T12:00:00Z");
 const key = (prefix, id) => `${prefix.padStart(20, "0")}:${id.padStart(20, "0")}`;
 
-function fixture(t, { channelType = 1, save = true, enabled = true, choose, result = "saved" } = {}) {
+function fixture(t, {
+    channelType = 1, save = true, enabled = true, choose, result = "saved",
+    native = false, pickFormat, withCommands = true, omitGuild = false
+} = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB);");
     const insert = (table, name, value) => db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?, ?)`).run(name, Buffer.from(JSON.stringify(value)));
-    const place = { channelId: channel, guildId: null, currentUserId: account };
+    const place = { channelId: channel, currentUserId: account, ...(!omitGuild && { guildId: null }) };
     insert("meta", "me", { id: account });
     insert("channels", key("0", channel), { id: channel, type: channelType });
     insert("channels", key("0", otherChannel), { id: otherChannel, type: 1 });
@@ -27,18 +31,31 @@ function fixture(t, { channelType = 1, save = true, enabled = true, choose, resu
     const saved = [];
     const queries = [];
     const replies = [];
-    let command, switchAccount, unload, removed = 0;
+    const selections = [];
+    const toasts = [];
+    const headers = [];
+    const settings = {};
+    let schema, command, switchAccount, unload, removed = 0, headersRemoved = 0;
     const module = registerExportDm({
-        settings: { define(schema) { return { exportDmEnabled: schema.exportDmEnabled.default }; } },
+        settings: { define(spec) {
+            schema = spec;
+            for (const [key, definition] of Object.entries(spec)) settings[key] = definition.default;
+            return settings;
+        } },
         stores: { async sql(query, ...args) {
             const binds = Object.fromEntries(args.map((value, index) => [`?${index + 1}`, value]));
             queries.push({ args, plan: db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(binds).map(row => row.detail) });
             return db.prepare(query).all(binds);
         } },
-        commands: { register(spec) { command = spec; return () => { removed++; }; } },
+        commands: withCommands ? { register(spec) { command = spec; return () => { removed++; }; } } : undefined,
         ui: {
             currentPlace: () => ({ ...place }),
             async showSheet(sheet) { opened.push(sheet); return choose?.(controls) ?? 0; },
+            ...(native && {
+                async choose(options) { selections.push(options); return pickFormat?.(controls) ?? 0; },
+                toast(text) { toasts.push(text); },
+                addHeaderButton(spec) { headers.push(spec); return () => { headersRemoved++; }; }
+            }),
             ...(save && { async offerFileDownload(file) {
                 saved.push({ filename: file.filename, copied: Buffer.from(file.data), handed: file.data });
                 return result;
@@ -66,7 +83,11 @@ function fixture(t, { channelType = 1, save = true, enabled = true, choose, resu
         });
         assert.equal(returned, undefined, "a returned command result could publish to Discord");
     }
-    return { module, command, run, opened, saved, queries, replies, controls, removed: () => removed };
+    return {
+        module, command, schema, run, opened, saved, queries, replies, controls, selections, toasts, headers,
+        removed: () => removed, headersRemoved: () => headersRemoved,
+        toggle(key, value) { settings[key] = value; schema[key].onChange(); }
+    };
 }
 
 test("exports only the selected account's exact DM row and safe current text in chronological order", async t => {
@@ -187,4 +208,93 @@ test("cancel, cached deletion, account switch, navigation or unload is checked b
         else assert.deepEqual(f.replies, []);
         if (outcome === "unload") assert.equal(f.removed(), 1);
     });
+});
+
+test("exports an actual native DM without guildId from settings and Backpack without commands", async t => {
+    let pick = 0;
+    const f = fixture(t, { native: true, withCommands: false, omitGuild: true, pickFormat: () => pick });
+    f.controls.insertMessage(1, "Bonjour du DM");
+    assert.equal(f.command, undefined);
+    assert.equal(f.schema.exportDmOpen.type, "button");
+    f.schema.exportDmOpen.onPress();
+    await setImmediate();
+    assert.deepEqual(f.selections[0].options, ["Texte", "JSON", "CSV", "Markdown", "HTML sans contenu distant"]);
+    assert.equal(f.saved[0].filename, "midnightcord-dm-2026-12-11.txt");
+    assert.doesNotMatch(f.opened[0].text, /Bonjour du DM/);
+    assert.match(f.toasts.at(-1), /enregistré/);
+    pick = 4;
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const saved = f.saved.at(-1);
+    assert.match(saved.filename, /\.html$/);
+    assert.match(saved.copied.toString(), /Bonjour du DM/);
+    assert.ok(saved.handed.every(byte => byte === 0));
+    assert.deepEqual(f.replies, []);
+});
+
+test("cancelled and stale native format selectors read no messages and serialize concurrent exports", async t => {
+    let resume;
+    const f = fixture(t, { native: true, omitGuild: true, pickFormat() {
+        return new Promise(resolve => { resume = resolve; });
+    } });
+    f.controls.insertMessage(1, "Texte privé");
+    const start = () => f.schema.exportDmOpen.onPress();
+    start();
+    start();
+    await f.run();
+    assert.equal(f.selections.length, 1);
+    assert.deepEqual(f.queries, []);
+    assert.match(f.replies.at(-1), /déjà en cours/);
+    resume(-1);
+    await setImmediate();
+    assert.equal(f.opened.length, 0);
+
+    for (const move of [
+        () => { f.controls.place.channelId = otherChannel; },
+        () => { f.toggle("exportDmEnabled", false); f.toggle("exportDmEnabled", true); }
+    ]) {
+        start();
+        move();
+        resume(0);
+        await setImmediate();
+        f.controls.place.channelId = channel;
+    }
+    assert.equal(f.selections.length, 3);
+    assert.deepEqual(f.queries, []);
+    assert.deepEqual(f.opened, []);
+    assert.deepEqual(f.saved, []);
+});
+
+test("the optional toolbar control has a verified DM scope and unregisters on disable or unload", async t => {
+    const f = fixture(t, { native: true });
+    f.controls.insertMessage(1, "DM sélectionné");
+    assert.equal(f.schema.exportDmHeaderButton.default, false);
+    f.module.refresh();
+    assert.deepEqual(f.headers, []);
+    f.toggle("exportDmHeaderButton", true);
+    assert.equal(f.headers.length, 1);
+
+    f.controls.place.guildId = guild;
+    f.headers[0].onPress();
+    assert.deepEqual(f.selections, []);
+    assert.deepEqual(f.queries, []);
+    assert.match(f.toasts.at(-1), /Ouvre la conversation privée/);
+
+    delete f.controls.place.guildId;
+    f.headers[0].onPress();
+    await setImmediate();
+    assert.equal(f.saved.length, 1);
+
+    f.toggle("exportDmEnabled", false);
+    assert.equal(f.headersRemoved(), 1);
+    assert.deepEqual(f.module.buttons, []);
+    f.headers[0].onPress();
+    assert.equal(f.selections.length, 1);
+
+    f.toggle("exportDmEnabled", true);
+    assert.equal(f.headers.length, 2);
+    f.controls.unload();
+    f.headers[1].onPress();
+    assert.equal(f.headersRemoved(), 2);
+    assert.equal(f.selections.length, 1);
 });
