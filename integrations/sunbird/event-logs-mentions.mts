@@ -2,9 +2,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import {
+    logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, nonVisibleLogMessageFlags, sameLogScope,
+    verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
+} from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
-
-type Scope = { accountId: string; guildId: string; channelId: string; };
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
 type Incoming = { id?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; }; mentions?: unknown; };
 type Context = Place & { reply(text: string): void; subcommand?: string[]; };
@@ -12,19 +14,21 @@ type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
 type Entry = { id: string; receivedAt: number; };
-type Session = { scope: Scope; expiresAt: number; pending: Set<string>; entries: Map<string, Entry>; };
+type Session = { scope: MessageLogScope; expiresAt: number; pending: Set<string>; entries: Map<string, Entry>; };
 
 interface Host {
-    settings: { define(schema: { eventLogsMentionsEnabled: {
-        type: "switch"; title: string; default: boolean; onChange(): void;
-    }; }): { readonly eventLogsMentionsEnabled: boolean; }; };
+    settings: { define(schema: {
+        eventLogsMentionsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        eventLogsMentionsOpen: { type: "button"; title: string; onPress(): void; };
+        eventLogsMentionsClear: { type: "button"; title: string; onPress(): void; };
+    }): { readonly eventLogsMentionsEnabled: boolean; }; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
     }): void | (() => void); };
     gateway?: { messageCreate?: unknown; };
     hook?(signal: unknown, hooks: { after(payload: Incoming, ok: boolean): void; }): void;
-    stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
+    stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
@@ -42,33 +46,12 @@ const durationMs = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 8;
 const pageSize = 3;
-const maxCacheDocumentBytes = 256 * 1024;
-const hiddenChannel = 1 << 17;
-const hiddenMessage = (1 << 6) | (1 << 7) | (1 << 14) | (1 << 15);
 
-const document = `CASE WHEN LENGTH(CAST(v AS BLOB)) <= ${maxCacheDocumentBytes}
-    AND JSON_VALID(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END`;
-const cacheScope = `WITH owner AS (
-    SELECT ${document} AS doc FROM meta WHERE k = 'me'
-), channel AS (
-    SELECT ${document} AS doc FROM channels WHERE k = ?2
-), scope AS (
-    SELECT 1 FROM owner CROSS JOIN channel
-    WHERE CAST(JSON_EXTRACT(owner.doc, '$.id') AS TEXT) = ?1
-        AND CAST(JSON_EXTRACT(channel.doc, '$.id') AS TEXT) = ?3
-        AND (JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(channel.doc, '$.guild_id') AS TEXT) = ?4)
-        AND JSON_TYPE(channel.doc, '$.type') = 'integer' AND JSON_EXTRACT(channel.doc, '$.type') = 0
-        AND COALESCE(JSON_TYPE(channel.doc, '$.nsfw'), 'false') = 'false'
-        AND (JSON_TYPE(channel.doc, '$.flags') IS NULL OR (JSON_TYPE(channel.doc, '$.flags') = 'integer'
-            AND JSON_EXTRACT(channel.doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(channel.doc, '$.flags') & ${hiddenChannel}) = 0))
-)`;
-
-// The host's cache returns a match marker only. Event payload text is never consulted.
-const verifiedChannel = cacheScope + "\nSELECT 'verified' AS result FROM scope LIMIT 1";
-const verifiedMention = cacheScope + `, message AS (
-    SELECT ${document} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
-)
-SELECT 'verified' AS result FROM message
+// The cache reports an absent exact row only after independently proving the scope.
+const verifiedMention = verifiedLogChannel + `, message AS (
+    SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+), eligible AS (
+SELECT k FROM message
 WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
     AND (JSON_EXTRACT(doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT) = ?4)
@@ -79,21 +62,16 @@ WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
     AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
     AND (JSON_TYPE(doc, '$.flags') IS NULL OR (JSON_TYPE(doc, '$.flags') = 'integer'
-        AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${hiddenMessage}) = 0))
+        AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
     AND EXISTS (
         SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'
             AND JSON_ARRAY_LENGTH(doc, '$.mentions') BETWEEN 1 AND 100 THEN JSON_EXTRACT(doc, '$.mentions') END) AS recipient
         WHERE CAST(JSON_EXTRACT(CASE WHEN recipient.type = 'object' THEN recipient.value END, '$.id') AS TEXT) = ?1
     )
-LIMIT 1`;
-
-function key(left: string, right: string) {
-    return left.padStart(20, "0") + ":" + right.padStart(20, "0");
-}
-
-function sameScope(left: Scope, right: Scope | undefined) {
-    return left.accountId === right?.accountId && left.guildId === right.guildId && left.channelId === right.channelId;
-}
+)
+SELECT CASE WHEN message.k IS NULL THEN 'absent' ELSE 'verified' END AS result
+FROM scope LEFT JOIN message ON 1 = 1 LEFT JOIN eligible ON eligible.k = message.k
+WHERE message.k IS NULL OR eligible.k IS NOT NULL LIMIT 1`;
 
 export function registerEventLogsMentions(host: Host) {
     const { gateway, ui, commands, stores } = host;
@@ -106,7 +84,8 @@ export function registerEventLogsMentions(host: Host) {
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const copy = ui.copy.bind(ui);
-    const sql = stores.sql.bind(stores);
+    const logStore: MessageLogStores = stores;
+    const sql = logStore.sql.bind(logStore);
     const sleep = host.sleep.bind(host);
     let account: string | null | undefined;
     let active = true;
@@ -116,10 +95,17 @@ export function registerEventLogsMentions(host: Host) {
     let copyInFlight: object | undefined;
     let view = 0;
     const settings = host.settings.define({
-        eventLogsMentionsEnabled: { type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange: stop }
+        eventLogsMentionsEnabled: { type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange: stop },
+        eventLogsMentionsOpen: { type: "button", title: "Ouvrir le journal des mentions", onPress: openMentions },
+        eventLogsMentionsClear: {
+            type: "button", title: "Arrêter et effacer le journal des mentions", onPress() {
+                stop();
+                ui.toast?.("Journal des mentions effacé.");
+            }
+        }
     });
 
-    function selected(): Scope | undefined {
+    function selected(): MessageLogScope | undefined {
         if (!active || settings.eventLogsMentionsEnabled !== true) return;
         try {
             const { currentUserId, channelId, guildId } = getPlace();
@@ -147,22 +133,21 @@ export function registerEventLogsMentions(host: Host) {
 
     function current(expected: Session) {
         if (session !== expected) return false;
-        if (Date.now() >= expected.expiresAt || !sameScope(expected.scope, selected())) {
+        if (Date.now() >= expected.expiresAt || !sameLogScope(expected.scope, selected())) {
             stop();
             return false;
         }
         return true;
     }
 
-    async function verify({ accountId, guildId, channelId }: Scope, id?: string, authorId = "") {
+    async function readMentionWitness(scope: MessageLogScope, id: string, authorId = ""): Promise<"verified" | "absent" | undefined> {
+        const args = logScopeArgs(scope);
+        if (!args) return;
         try {
-            const args = [accountId, key(guildId, channelId), channelId, guildId];
-            if (id !== undefined) args.push(key(channelId, id), id, authorId);
-            const rows = await sql<{ result?: unknown; }>(id === undefined ? verifiedChannel : verifiedMention, ...args);
-            return rows.length === 1 && rows[0].result === "verified";
-        } catch {
-            return false;
-        }
+            const rows = await sql<{ result?: unknown; }>(verifiedMention, ...args, logCacheKey(scope.channelId, id), id, authorId);
+            const result = rows.length === 1 ? rows[0].result : undefined;
+            if (result === "verified" || result === "absent") return result;
+        } catch { }
     }
 
     async function watch(expected: Session) {
@@ -173,13 +158,19 @@ export function registerEventLogsMentions(host: Host) {
         }
     }
 
-    async function acquire(scope: Scope) {
+    function openMentions() {
+        const scope = selected();
+        if (scope) void acquire(scope);
+        else ui.toast?.("Active le journal puis ouvre un salon textuel de serveur.");
+    }
+
+    async function acquire(scope: MessageLogScope) {
         if (session && current(session)) return display(session);
         if (consent) return;
         const ticket = consent = {};
-        const stillSelected = () => consent === ticket && sameScope(scope, selected());
+        const stillSelected = () => consent === ticket && sameLogScope(scope, selected());
         try {
-            if (!await verify(scope) || !stillSelected()) return;
+            if (!await verifyMessageLogScope(logStore, scope) || !stillSelected()) return;
             const choice = await confirm({
                 title, text: "Garder les liens des mentions directes de ce salon pendant 30 minutes ? "
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
@@ -198,10 +189,19 @@ export function registerEventLogsMentions(host: Host) {
         const receivedAt = Date.now();
         expected.pending.add(id);
         try {
-            if (!await verify(expected.scope, id, authorId) || !current(expected)) return;
+            let witness = await readMentionWitness(expected.scope, id, authorId);
+            if (!current(expected)) return;
+            if (witness === "absent") {
+                // A handled create can precede its cache row. Recheck just this key once.
+                await sleep(messageLogCacheRetryMs);
+                if (!current(expected)) return;
+                witness = await readMentionWitness(expected.scope, id, authorId);
+            }
+            if (witness !== "verified" || !current(expected)) return;
             expected.entries.set(id, { id, receivedAt });
             if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
-        } finally { expected.pending.delete(id); }
+        } catch { }
+        finally { expected.pending.delete(id); }
     }
 
     async function copySource(expected: Session, entry: Entry, isVisible: () => boolean) {
@@ -209,9 +209,9 @@ export function registerEventLogsMentions(host: Host) {
         if (copyInFlight || !permitted()) return;
         const ticket = copyInFlight = {};
         try {
-            const confirmed = await verify(expected.scope, entry.id);
+            const witness = await readMentionWitness(expected.scope, entry.id);
             if (copyInFlight !== ticket || !permitted()) return;
-            if (!confirmed) {
+            if (witness !== "verified") {
                 ui.toast?.("Ce message n’est plus disponible dans le salon actif.");
                 return;
             }
@@ -297,10 +297,6 @@ export function registerEventLogsMentions(host: Host) {
 
     return {
         title, description: "Garde les liens des mentions directes du salon actif pendant 30 minutes, après confirmation.",
-        buttons: [{ label: "Ouvrir le journal des mentions", onPress() {
-            const scope = selected();
-            if (scope) void acquire(scope);
-            else ui.toast?.("Active le journal puis ouvre un salon textuel de serveur.");
-        } }]
+        buttons: [{ label: "Ouvrir le journal des mentions", onPress: openMentions }]
     };
 }

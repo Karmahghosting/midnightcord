@@ -4,16 +4,16 @@
  */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
 import { createMessageLoggerCache } from "./message-logger-cache.mts";
 import {
     filteredMessageLoggerHistoryPage, messageLoggerMaxQueryLength, messageLoggerRedactedText, normalizeMessageLoggerQuery,
-    type MessageLogEntry, type MessageLoggerHistoryFilter
+    type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 
-type Scope = { accountId: string; guildId: string; channelId: string; };
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
 type MessageEvent = {
     id?: unknown;
@@ -29,7 +29,7 @@ type JournalEvent = { kind: "create" | "edit"; id: string; author: string; edite
     | { kind: "delete"; id: string; };
 type Tracked = { author: string; text: string; edited: string | null; };
 type Journal = {
-    scope: Scope;
+    scope: MessageLogScope;
     until: number;
     tracked: Map<string, Tracked>;
     events: MessageLogEntry[];
@@ -41,12 +41,20 @@ type Context = Place & { reply(text: string): void; subcommand?: string[]; optio
 type MessageContext = Place & { messageId: string; message?: MessageEvent & { type?: number; flags?: number; webhook_id?: string | null; }; };
 type CommandOption = { name: string; description: string; type: "text"; maxLength: number; choices?: { name: string; value: string; }[]; };
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; };
-type LoggerPreferences = Partial<Record<"enabled" | "logDeletes" | "logEdits" | "ignoreSelf" | "ignoreSelfEdits", boolean>>;
+type LoggerPreferences = Partial<Record<
+    "enabled" | "logDeletes" | "logEdits" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs", boolean
+>>;
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
-    | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits";
+    | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits" | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
+type SettingButton = { type: "button"; title: string; onPress(): void; };
+type HistoryPage = {
+    title: string;
+    sections: (MessageLogSection | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; })[];
+};
 interface Host {
-    settings: { define(schema: Record<SettingKey, Switch>): Readonly<Record<SettingKey, boolean>>; };
+    settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>):
+        Readonly<Record<SettingKey, boolean>>; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
         execute(args: string, context: Context): void;
@@ -57,7 +65,7 @@ interface Host {
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
-        openRevocablePage?(options: ReturnType<typeof filteredMessageLoggerHistoryPage>): { revoke(): void; };
+        openRevocablePage?(options: HistoryPage): { revoke(): void; };
         addMessageAction?(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): void | (() => void);
@@ -81,10 +89,6 @@ const eventFilters = [
 ] as const;
 const defaultView: HistoryView = { filter: { kind: "all" } };
 
-function sameScope(left: Scope, right: Scope | undefined) {
-    return left.accountId === right?.accountId && left.guildId === right.guildId && left.channelId === right.channelId;
-}
-
 function safeText(value: string) {
     const secrets = inspectSecretText(value);
     if (secrets === "tooLong" || secrets.length) return messageLoggerRedactedText;
@@ -98,11 +102,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         || typeof host.hook !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.sleep !== "function") return;
+    const cache = stores;
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const sleep = host.sleep.bind(host);
-    const read = createMessageLoggerCache(stores);
+    const read = createMessageLoggerCache(cache);
     let account: string | null | undefined;
     let active = true;
     let journal: Journal | undefined;
@@ -116,10 +121,23 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         messageLoggerLogEdits: { type: "switch", title: "Consigner les modifications", default: preferences.logEdits !== false },
         messageLoggerLogDeletes: { type: "switch", title: "Consigner les suppressions", default: preferences.logDeletes !== false },
         messageLoggerIgnoreSelf: { type: "switch", title: "Ignorer mes messages", default: preferences.ignoreSelf === true },
-        messageLoggerIgnoreSelfEdits: { type: "switch", title: "Ignorer mes propres modifications", default: preferences.ignoreSelfEdits === true }
+        messageLoggerIgnoreSelfEdits: { type: "switch", title: "Ignorer mes propres modifications", default: preferences.ignoreSelfEdits === true },
+        messageLoggerShowEditDiffs: {
+            type: "switch", title: "Mettre en évidence le texte ajouté et retiré", default: preferences.showEditDiffs === true, onChange: close
+        },
+        messageLoggerSeparatedDiffs: {
+            type: "switch", title: "Séparer les ajouts et les retraits", default: preferences.separatedDiffs === true, onChange: close
+        },
+        messageLoggerOpen: { type: "button", title: "Ouvrir le journal des messages", onPress: openJournal },
+        messageLoggerClear: {
+            type: "button", title: "Arrêter et effacer le journal des messages", onPress() {
+                stop();
+                ui.toast?.("Journal des messages effacé.");
+            }
+        }
     });
 
-    function selected(): Scope | undefined {
+    function selected(): MessageLogScope | undefined {
         if (!active || !settings.messageLoggerEnabled) return;
         try {
             const place = getPlace();
@@ -150,7 +168,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function current(expected: Journal) {
         if (journal !== expected) return false;
-        if (Date.now() >= expected.until || !sameScope(expected.scope, selected())) {
+        if (Date.now() >= expected.until || !sameLogScope(expected.scope, selected())) {
             stop();
             return false;
         }
@@ -167,7 +185,20 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 if (isCurrent()) display(expected, next, selection);
             };
             const entries = selection.messageId ? expected.events.filter(entry => entry.messageId === selection.messageId) : expected.events;
-            const spec = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate);
+            const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
+                showEditDiffs: settings.messageLoggerShowEditDiffs,
+                separatedDiffs: settings.messageLoggerSeparatedDiffs
+            });
+            const spec: HistoryPage = { ...rendered };
+            spec.sections.push({
+                type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
+                onSubmit(value) {
+                    if (!isCurrent()) return;
+                    const query = normalizeMessageLoggerQuery(value);
+                    if (query === undefined) { ui.toast?.("Ce filtre est indisponible."); return; }
+                    display(expected, 0, { ...selection, filter: { ...selection.filter, query } });
+                }
+            });
             if (!selection.messageId) {
                 spec.sections.push({ type: "buttons", buttons: eventFilters.map(({ name, value }) => ({
                     label: name, onPress() {
@@ -186,17 +217,29 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         } catch { }
     }
 
-    async function start(scope: Scope) {
+    function openJournal() {
+        const scope = selected();
+        if (scope) void start(scope);
+        else ui.toast?.("Active le journal puis ouvre un salon textuel de serveur.");
+    }
+
+    async function start(scope: MessageLogScope) {
         if (journal && current(journal)) return display(journal);
         if (consent) return;
         const ticket = consent = {};
+        const stillSelected = () => consent === ticket && sameLogScope(scope, selected());
         try {
+            if (!await verifyMessageLogScope(cache, scope)) {
+                if (stillSelected()) ui.toast?.("Le journal est disponible dans les salons textuels de serveur pris en charge.");
+                return;
+            }
+            if (!stillSelected()) return;
             const choice = await confirm({
                 title, text: "Suivre les modifications et suppressions des nouveaux messages de ce salon pendant 30 minutes ? "
                     + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
-            if (choice !== 0 || consent !== ticket || !sameScope(scope, selected())) return;
+            if (choice !== 0 || !stillSelected()) return;
             const next: Journal = {
                 scope, until: Date.now() + lifetime, tracked: new Map(), events: [], pending: [], processing: false, revision: 0
             };
@@ -229,8 +272,19 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (event.kind === "edit" && (previous?.author !== event.author
             || previous.edited === event.edited || (previous.edited && Date.parse(previous.edited) > Date.parse(event.edited ?? "")))) return;
         const revision = expected.revision;
-        const witness = await read(expected.scope, event.id);
-        if (!current(expected) || expected.revision !== revision) return;
+        const activeRead = () => current(expected) && expected.revision === revision;
+        let witness = await read(expected.scope, event.id);
+        if (!activeRead()) return;
+
+        // The gateway callback can precede the cache commit. Retry only an absent row or the verified old version.
+        const oldVersion = witness?.state === "present" && witness.authorId === author
+            && (event.kind === "delete" || (event.kind === "edit" && witness.editedTimestamp === previous?.edited));
+        if (oldVersion || (event.kind !== "delete" && witness?.state === "absent")) {
+            await sleep(messageLogCacheRetryMs);
+            if (!activeRead()) return;
+            witness = await read(expected.scope, event.id);
+            if (!activeRead()) return;
+        }
         if (author && ignoresAuthor(expected, author)) {
             expected.tracked.delete(event.id);
             return;
@@ -419,10 +473,6 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     return {
         title, description: "Suit les modifications et suppressions observées dans le salon actif, après confirmation.",
-        buttons: [{ label: "Ouvrir le journal", onPress() {
-            const scope = selected();
-            if (scope) void start(scope);
-            else ui.toast?.("Active le journal puis ouvre un salon textuel de serveur.");
-        } }]
+        buttons: [{ label: "Ouvrir le journal", onPress: openJournal }]
     };
 }

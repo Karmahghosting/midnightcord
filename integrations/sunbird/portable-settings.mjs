@@ -236,6 +236,8 @@ export const portableSettingFields = [
     { plugin: "MessageLogger", option: "logDeletes", key: "messageLoggerLogDeletes" },
     { plugin: "MessageLogger", option: "ignoreSelf", key: "messageLoggerIgnoreSelf" },
     { plugin: "MessageLogger", option: "ignoreSelfEdits", key: "messageLoggerIgnoreSelfEdits" },
+    { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
+    { plugin: "MessageLogger", option: "separatedDiffs", key: "messageLoggerSeparatedDiffs" },
     { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
     { plugin: "MemberCount", option: "toolTip", key: "memberCountToolTip" },
     { plugin: "ChannelBadges", option: "oneBadgePerChannel", key: "channelBadgesOneBadgePerChannel" },

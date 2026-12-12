@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { registerEventLogsMentions } from "../event-logs-mentions.mts";
+import { messageLogCacheRetryMs } from "../message-log-cache-scope.mts";
 
 const account = "123456789012345678";
 const another = "223456789012345678";
@@ -70,7 +71,7 @@ function fixture(t) {
         sleep(ms) {
             assert.equal(ms > 0 && ms <= 1000, true);
             const wait = deferred();
-            sleeps.push(wait);
+            sleeps.push({ ms, ...wait });
             return wait.promise;
         },
         onAccountSwitch(fn) { switched = fn; },
@@ -112,6 +113,8 @@ function fixture(t) {
     setChannel();
     return {
         settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, descriptor, run, flush, owner, setChannel, event, cache,
+        cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
+        removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
         push(eventOptions = event(), ok = true) { afterCreate(eventOptions, ok); },
         set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.onChange(); },
         switchTo(id) { place.currentUserId = id; switched(id); },
@@ -187,11 +190,16 @@ test("rejects unsuccessful events, inactive channels and claims that don't match
         await f.flush();
         assert.deepEqual(f.queries.at(-1).rows, []);
     }
-    f.owner(another);
-    f.cache();
+    f.cacheMalformed();
     f.push();
     await f.flush();
     assert.deepEqual(f.queries.at(-1).rows, []);
+    f.owner(another);
+    f.removeCached();
+    f.push();
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000]);
     f.run("afficher");
     assert.match(f.last().sections[0].text, /Aucune mention/);
 });
@@ -276,4 +284,75 @@ test("requires a standard cache-verified guild text channel and disposes setting
     assert.equal(f.last().revoked, true);
     f.unload();
     assert.equal(f.removed(), 1);
+});
+
+test("checks one absent exact cache row again after the bounded delay and never retries to copy a missing link", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+
+    f.push();
+    await f.flush();
+    const first = f.queries.at(-1);
+    assert.deepEqual(first.rows, [{ result: "absent" }]);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000, messageLogCacheRetryMs]);
+    f.push();
+    assert.equal(f.queries.length, 2);
+    f.cache();
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.equal(f.queries.length, 3);
+    assert.deepEqual(f.queries.at(-1), { args: first.args, rows: [{ result: "verified" }] });
+    f.run("afficher");
+    assert.match(f.last().sections[0].text, /^Mention directe/);
+
+    f.removeCached();
+    f.click("Copier le lien");
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, [{ result: "absent" }]);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000, messageLogCacheRetryMs]);
+    assert.deepEqual(f.copies, []);
+    assert.match(f.toasts.at(-1), /n’est plus disponible/);
+});
+
+test("gives up after a single miss and cancels a retained retry on channel leave or account switch", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.push();
+    await f.flush();
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.equal(f.queries.length, 3);
+    assert.deepEqual(f.queries.at(-1).rows, [{ result: "absent" }]);
+    assert.deepEqual(f.sleeps.map(wait => wait.ms), [1_000, messageLogCacheRetryMs]);
+    f.run("afficher");
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+
+    f.push();
+    await f.flush();
+    const oldPage = f.last();
+    f.cache();
+    f.place.channelId = otherChannel;
+    f.sleeps.at(-1).resolve();
+    await f.flush();
+    assert.equal(f.queries.length, 4);
+    assert.equal(oldPage.revoked, true);
+    f.place.channelId = channel;
+    f.run("demarrer");
+    await f.flush();
+    f.removeCached();
+    f.push();
+    await f.flush();
+    const pending = f.sleeps.at(-1);
+    f.switchTo(another);
+    f.switchTo(account);
+    f.cache();
+    pending.resolve();
+    await f.flush();
+    assert.equal(f.queries.length, 6);
+    f.run("afficher");
+    assert.match(f.replies.at(-1), /Démarre le journal/);
 });

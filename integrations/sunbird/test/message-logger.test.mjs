@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { registerMessageLogger } from "../message-logger.mts";
+import { messageLogCacheRetryMs } from "../message-log-cache-scope.mts";
 import preferencesModule from "../preferences.ts";
 
 const account = "123456789012345678";
@@ -18,18 +19,20 @@ function fixture(preferences) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {};
     let place = { currentUserId: account, channelId: channel, guildId: guild };
-    let onSwitch, onUnload, onChange, command, prompt, wake, readBarrier;
+    let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, retry;
+    let cacheAvailable = true;
     const module = registerMessageLogger({
         gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
         hook(signal, handler) { hooks.set(signal, handler.after); },
-        settings: { define(schema) {
+        settings: { define(definitions) {
+            schema = definitions;
             assert.equal(schema.messageLoggerEnabled.default, preferences?.enabled === true);
             for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
-            onChange = schema.messageLoggerEnabled.onChange;
             return settings;
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
-        stores: { async sql(_query, _meta, cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId) {
+        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId) {
+            if (messageId === undefined) return cacheAvailable ? [{ result: "verified" }] : [];
             reads.push({ cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId });
             const snapshot = records.get(messageId) ?? { state: "absent" };
             if (readBarrier) await readBarrier;
@@ -46,7 +49,12 @@ function fixture(preferences) {
             },
             toast(value) { notices.push(value); }
         },
-        sleep() { const later = Promise.withResolvers(); wake = later.resolve; return later.promise; },
+        sleep(milliseconds) {
+            if (milliseconds === messageLogCacheRetryMs) return retry?.() ?? Promise.resolve();
+            const next = Promise.withResolvers();
+            wake = next.resolve;
+            return next.promise;
+        },
         onAccountSwitch(listener) { onSwitch = listener; },
         onUnload(listener) { onUnload = listener; }
     }, preferences);
@@ -60,7 +68,11 @@ function fixture(preferences) {
             };
         },
         get prompt() { return prompt; },
-        setEnabled(value) { settings.messageLoggerEnabled = value; onChange(); },
+        setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
+        openInSettings() { schema.messageLoggerOpen.onPress(); },
+        clearInSettings() { schema.messageLoggerClear.onPress(); },
+        setCacheAvailable(value) { cacheAvailable = value; },
+        onRetry(handler) { retry = handler; },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next) { place.channelId = next; wake?.(); },
         barrier(next) { readBarrier = next; },
@@ -75,7 +87,7 @@ function fixture(preferences) {
         run(action, extra = {}) {
             return command.execute("", { ...place, currentUserId: null, subcommand: [action], reply: value => replies.push(value), ...extra });
         },
-        async start() { f.setEnabled(true); f.run("demarrer"); prompt.decide(0); await tick(); }
+        async start() { f.setEnabled(true); f.openInSettings(); await tick(); prompt.decide(0); await tick(); }
     };
     return f;
 }
@@ -94,6 +106,7 @@ test("starts only after permission and local confirmation in the selected guild 
     f.run("demarrer");
     f.emit("create");
     assert.deepEqual(f.reads, []);
+    await f.tick();
     assert.match(f.prompt.sheet.text, /30 minutes/);
     f.prompt.decide(1);
     await f.tick();
@@ -233,7 +246,8 @@ test("restores Classic capture filters while retaining a valid deletion baseline
     f.makeRecord("Avant la session", null, id, account);
     f.emit("create", { author: { id: account } });
     assert.equal(f.reads.length, 0, "an imported enabled flag does not start capture");
-    f.run("demarrer");
+    f.openInSettings();
+    await f.tick();
     f.prompt.decide(0);
     await f.tick();
     f.emit("create", { author: { id: account } });
@@ -267,6 +281,68 @@ test("restores Classic capture filters while retaining a valid deletion baseline
     await f.tick();
     f.run("afficher");
     assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Autre texte/);
+});
+
+test("checks the native text channel before prompting and allows opening, searching and stopping from the settings UI", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    f.setEnabled(true);
+    f.setCacheAvailable(false);
+    f.openInSettings();
+    await f.tick();
+    assert.equal(f.prompt, undefined);
+    assert.match(f.notices.at(-1), /salons textuels/);
+    f.setCacheAvailable(true);
+    await f.start();
+    f.makeRecord("Avant réunion");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après la réunion", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.openInSettings();
+    const input = f.pages.at(-1).sections.find(section => section.type === "input");
+    input.onSubmit("Inexistant");
+    assert.match(f.pages.at(-1).sections[0].text, /Aucun message ne correspond/);
+    input.onSubmit("réunion");
+    assert.match(f.pages.at(-1).sections[0].text, /Aucun message ne correspond/, "old input is revoked");
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit("Réunion");
+    assert.equal(f.pages.at(-1).sections.some(section => section.text === "Après la réunion"), true);
+    f.clearInSettings();
+    assert.equal(f.pages.at(-1).revoked, true);
+    assert.match(f.notices.at(-1), /effacé/);
+});
+
+test("rechecks an exact older cache row once and abandons deferred reads after a scope switch", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Initial");
+    f.emit("create");
+    await f.tick();
+    let retries = 0;
+    f.onRetry(() => { retries++; f.makeRecord("Mis à jour après le callback", edited); return Promise.resolve(); });
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    assert.equal(retries, 1);
+    f.openInSettings();
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Mis à jour après le callback/);
+
+    const paused = Promise.withResolvers();
+    f.onRetry(() => { retries++; return paused.promise; });
+    f.emit("delete");
+    await f.tick();
+    assert.equal(retries, 2);
+    const readsBeforeSwitch = f.reads.length;
+    f.switchTo("923456789012345678");
+    f.makeRecord(undefined);
+    paused.resolve();
+    await f.tick();
+    assert.equal(f.reads.length, readsBeforeSwitch);
+    assert.equal(f.pages.at(-1).revoked, true);
 });
 
 test("drops an outdated baseline when an intervening edit cannot be verified in the cache", async t => {

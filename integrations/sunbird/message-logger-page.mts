@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
+
 export type MessageLogEntry = {
     kind: "edit" | "delete";
     messageId: string;
@@ -11,6 +13,7 @@ export type MessageLogEntry = {
 type Button = { label: string; onPress(): void; };
 export type MessageLogSection = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 export type MessageLoggerHistoryFilter = { kind: "all" | MessageLogEntry["kind"]; query?: string; };
+export type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
 export const messageLoggerMaxQueryLength = 120;
@@ -18,7 +21,9 @@ export const messageLoggerRedactedText = "[texte sensible masqué]";
 
 const title = "Historique des messages";
 const pageSize = 3;
-const maximumPreview = 2_000;
+const maximumPreview = maximumMessageLoggerDiffText;
+const maximumMarkers = 64;
+const existingMarkers = /\[[+-]|[+-]\]/u;
 
 function preview(text: string) {
     if (!text.length) return "Aucun texte.";
@@ -37,7 +42,36 @@ function dateLabel(timestamp: number) {
         + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
 }
 
-export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], page: number, navigate: (nextPage: number) => void): HistoryPage {
+function diffSections(entry: MessageLogEntry, options: MessageLoggerDiffOptions): MessageLogSection[] | undefined {
+    if (options.showEditDiffs !== true || entry.kind !== "edit" || entry.after === undefined || entry.before === entry.after
+        || entry.before === messageLoggerRedactedText || entry.after === messageLoggerRedactedText
+        || existingMarkers.test(entry.before) || existingMarkers.test(entry.after)) return;
+    const parts = messageLoggerTextDiff(entry.before, entry.after);
+    if (!parts || parts.length > maximumMarkers) return;
+    const marked = (part: typeof parts[number]) => {
+        if (part.kind === "removed") return `[-${part.text}-]`;
+        if (part.kind === "added") return `[+${part.text}+]`;
+        return part.text;
+    };
+    if (options.separatedDiffs === true) {
+        const original = parts.filter(part => part.kind !== "added").map(marked).join("");
+        const updated = parts.filter(part => part.kind !== "removed").map(marked).join("");
+        if (original.length > maximumPreview || updated.length > maximumPreview) return;
+        return [
+            { type: "text", title: "Avant (− retiré)", text: preview(original) },
+            { type: "text", title: "Après (+ ajouté)", text: preview(updated) }
+        ];
+    }
+    const text = parts.map(marked).join("");
+    if (text.length <= maximumPreview) return [{ type: "text", title: "Différence (− retiré, + ajouté)", text }];
+}
+
+export function messageLoggerHistoryPage(
+    entries: readonly MessageLogEntry[],
+    page: number,
+    navigate: (nextPage: number) => void,
+    diffOptions: MessageLoggerDiffOptions = {}
+): HistoryPage {
     if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
     const lastPage = Math.ceil(entries.length / pageSize) - 1;
     const current = Math.min(lastPage, Math.max(0, Number.isFinite(page) ? Math.trunc(page) : 0));
@@ -48,6 +82,11 @@ export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], pa
     for (const entry of entries.slice(start, start + pageSize)) {
         const edit = entry.kind === "edit";
         sections.push({ type: "text", title: edit ? "Message modifié" : "Message supprimé", text: dateLabel(entry.timestamp) });
+        const differences = diffSections(entry, diffOptions);
+        if (differences) {
+            sections.push(...differences);
+            continue;
+        }
         sections.push({ type: "text", title: edit ? "Avant" : "Dernier texte enregistré", text: preview(entry.before) });
         if (edit) sections.push({ type: "text", title: "Après",
             text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
@@ -79,16 +118,17 @@ export function filteredMessageLoggerHistoryPage(
     entries: readonly MessageLogEntry[],
     filter: MessageLoggerHistoryFilter,
     page: number,
-    navigate: (nextPage: number) => void
+    navigate: (nextPage: number) => void,
+    diffOptions: MessageLoggerDiffOptions = {}
 ): HistoryPage {
     const { kind } = filter;
     const query = normalizeMessageLoggerQuery(filter.query === undefined ? "" : filter.query);
     if (query === undefined || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
-    if (kind === "all" && !query) return messageLoggerHistoryPage(entries, page, navigate);
+    if (kind === "all" && !query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions);
     const matches = entries.filter(entry => (kind === "all" || entry.kind === kind)
         && (!query || matchesRetainedText(entry.before, query) || (entry.kind === "edit" && matchesRetainedText(entry.after, query))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
-    return messageLoggerHistoryPage(matches, page, navigate);
+    return messageLoggerHistoryPage(matches, page, navigate, diffOptions);
 }

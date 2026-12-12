@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { messageLoggerTextDiff } from "../message-logger-diff.mts";
 import { filteredMessageLoggerHistoryPage, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery } from "../message-logger-page.mts";
 
@@ -109,5 +110,80 @@ test("invalid filters never fall back to an unfiltered view or echo their input"
         { kind: "all", query: "[privé]\u202e" }]) {
         const view = filteredMessageLoggerHistoryPage([edit], filter, 0, assert.fail);
         assert.deepEqual(view.sections, [{ type: "text", text: "Le filtre du journal est invalide." }]);
+    }
+});
+
+test("the native inline diff preserves literal context and marks changes only when enabled", () => {
+    const source = [{ ...edit, before: "Un <@123456789012345678> mot a ici.", after: "Un <@123456789012345678> mot b ici." }];
+    const ordinary = messageLoggerHistoryPage(source, 0, assert.fail, { showEditDiffs: false, separatedDiffs: true });
+    assert.deepEqual(ordinary.sections.slice(1).map(section => section.title), ["Avant", "Après"]);
+    const view = messageLoggerHistoryPage(source, 0, assert.fail, { showEditDiffs: true });
+    assert.deepEqual(view.sections[1], { type: "text", title: "Différence (− retiré, + ajouté)", text: "Un <@123456789012345678> mot [-a-][+b+] ici." });
+    assert.equal(view.sections.length, 2);
+});
+
+test("separated differences preserve each version's context and carry through a history filter", () => {
+    const source = [{ ...edit, before: "Un mot a ici.", after: "Un mot b ici." },
+        { ...edit, kind: "delete", before: "Version supprimée" }];
+    const view = filteredMessageLoggerHistoryPage(source, { kind: "edit", query: "mot b" }, 0, assert.fail,
+        { showEditDiffs: true, separatedDiffs: true });
+    assert.deepEqual(view.sections.slice(1), [
+        { type: "text", title: "Avant (− retiré)", text: "Un mot [-a-] ici." },
+        { type: "text", title: "Après (+ ajouté)", text: "Un mot [+b+] ici." }
+    ]);
+    const cleared = filteredMessageLoggerHistoryPage(source.slice(0, 1), { kind: "all" }, 0, assert.fail, { showEditDiffs: true });
+    assert.equal(cleared.sections[1].title, "Différence (− retiré, + ajouté)");
+});
+
+test("redacted, incomplete, deletion and over-budget entries use ordinary history previews", () => {
+    const options = { showEditDiffs: true, separatedDiffs: true };
+    const longBefore = "a".repeat(500);
+    const longAfter = "b".repeat(500);
+    for (const [source, expected] of [
+        [{ ...edit, before: messageLoggerRedactedText, after: "un texte sûr" }, [messageLoggerRedactedText, "un texte sûr"]],
+        [{ ...edit, before: "un texte sûr", after: messageLoggerRedactedText }, ["un texte sûr", messageLoggerRedactedText]],
+        [{ ...edit, before: "un texte sûr", after: undefined }, ["un texte sûr", "Version modifiée indisponible."]],
+        [{ ...edit, before: "Des marques [-littérales-]", after: "Changé [+littéralement+]" },
+            ["Des marques [-littérales-]", "Changé [+littéralement+]"]],
+        [{ ...edit, before: longBefore, after: longAfter }, [longBefore, longAfter]],
+        [{ ...edit, before: "a0".repeat(45), after: "a1".repeat(45) }, ["a0".repeat(45), "a1".repeat(45)]],
+        [{ ...edit, before: "a".repeat(1_999) + "x", after: "a".repeat(1_999) + "y" }, ["a".repeat(1_999) + "x", "a".repeat(1_999) + "y"]]
+    ]) {
+        const view = messageLoggerHistoryPage([source], 0, assert.fail, options);
+        assert.deepEqual(view.sections.slice(1).map(({ title, text }) => [title, text]), [["Avant", expected[0]], ["Après", expected[1]]]);
+    }
+    const deleted = messageLoggerHistoryPage([{ ...edit, kind: "delete", before: "Dernier", after: "masqué" }], 0, assert.fail, options);
+    assert.deepEqual(deleted.sections.slice(1), [{ type: "text", title: "Dernier texte enregistré", text: "Dernier" }]);
+});
+
+test("the diff reconstructs both versions, preserves Discord tokens and trims a long equal context", () => {
+    const first = "<@123456789012345678> teste 👩‍💻, puis a et z.";
+    const second = "<@123456789012345679> teste 👨‍💻, puis b et w.";
+    const parts = messageLoggerTextDiff(first, second);
+    assert.equal(parts.filter(part => part.kind !== "added").map(part => part.text).join(""), first);
+    assert.equal(parts.filter(part => part.kind !== "removed").map(part => part.text).join(""), second);
+    assert.deepEqual(parts.slice(0, 2), [{ kind: "removed", text: "<@123456789012345678>" }, { kind: "added", text: "<@123456789012345679>" }]);
+    assert.equal(parts.some(part => part.kind === "removed" && part.text === "👩‍💻"), true);
+    assert.equal(parts.some(part => part.kind === "added" && part.text === "👨‍💻"), true);
+
+    const prefix = "a".repeat(1_990);
+    assert.deepEqual(messageLoggerTextDiff(prefix + "x fin", prefix + "y fin"), [
+        { kind: "same", text: prefix }, { kind: "removed", text: "x" }, { kind: "added", text: "y" }, { kind: "same", text: " fin" }
+    ]);
+    assert.equal(messageLoggerTextDiff("x".repeat(2_001), ""), undefined);
+});
+
+test("the fallback without Intl keeps common grapheme sequences together", async () => {
+    const intl = Object.getOwnPropertyDescriptor(globalThis, "Intl");
+    Object.defineProperty(globalThis, "Intl", { configurable: true, value: undefined });
+    try {
+        const fallbackModule = await import(new URL("../message-logger-diff.mts?without-intl", import.meta.url));
+        const old = "👩🏽‍💻 🇫🇷 e\u0301";
+        const replacement = "👨🏼‍💻 🇨🇦 u\u0300";
+        const parts = fallbackModule.messageLoggerTextDiff(old, replacement);
+        assert.deepEqual(parts.filter(part => part.kind === "removed").map(part => part.text), ["👩🏽‍💻", "🇫🇷", "e\u0301"]);
+        assert.deepEqual(parts.filter(part => part.kind === "added").map(part => part.text), ["👨🏼‍💻", "🇨🇦", "u\u0300"]);
+    } finally {
+        if (intl) Object.defineProperty(globalThis, "Intl", intl);
     }
 });
