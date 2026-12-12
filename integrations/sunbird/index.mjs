@@ -420,7 +420,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const regexReplace = registerTextReplaceRegex(pluginHost, preferences.TextReplace ?? {}, textReplace.enabled);
         const textReplaceEditor = registerTextReplaceEditor(pluginHost, {
             stringRules: textReplace.ruleList, regexRules: regexReplace.ruleList
-        }, textReplace.enabled);
+        }, textReplace.enabled, value => regexReplace.testAllRules(textReplace.testAllRules(value)));
         const abbreviation = registerAbbreviation(pluginHost, preferences.Abbreviation);
         const noBulletPoints = registerNoBulletPoints(pluginHost, preferences.MidnightcordHelper ?? preferences.EquicordHelper);
         const polishWording = registerPolishWording(pluginHost, preferences.PolishWording);

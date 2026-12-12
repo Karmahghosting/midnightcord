@@ -6,6 +6,7 @@ import { type ReplacementRule, type TextReplaceRuleList, type TextRuleList, read
 
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "code"; title: string; text: string; monospace: boolean; }
     | { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type Field = "find" | "replace" | "onlyIfIncludes";
@@ -24,6 +25,7 @@ interface Host {
     settings: {
         define(schema: {
             textReplaceManageRules: { type: "button"; title: string; onPress(): void; };
+            textReplaceTestRules?: { type: "button"; title: string; onPress(): void; };
         }): unknown;
     };
     ui?: {
@@ -37,6 +39,7 @@ interface Host {
 }
 
 const title = "Gérer les règles de remplacement";
+const testTitle = "Tester les règles de remplacement";
 const headings = { stringRules: "Règles littérales", regexRules: "Expressions régulières" };
 const maxNativeLength = 1_024;
 const pageSize = 4;
@@ -54,11 +57,17 @@ function preview(value: string) {
     return characters.length > 64 ? characters.slice(0, 64).join("") + "…" : visible;
 }
 
+function testOutput(value: string) {
+    const findings = inspectSecretText(value);
+    return findings === "tooLong" || findings.length || nonNativeText.test(value.replace(/[\n\t]/g, ""))
+        ? "[valeur masquée]" : value;
+}
+
 function button(guard: () => boolean, label: string, press: () => void): Button {
     return { label, onPress() { if (guard()) press(); } };
 }
 
-export function registerTextReplaceEditor(host: Host, lists: Lists, enabled: () => boolean) {
+export function registerTextReplaceEditor(host: Host, lists: Lists, enabled: () => boolean, testRules?: (value: string) => string) {
     const { ui } = host;
     if (ui?.supportsRevocablePageInput !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
@@ -110,9 +119,38 @@ export function registerTextReplaceEditor(host: Host, lists: Lists, enabled: () 
         present(() => sameScope(scope), title, current => [{
             type: "buttons", buttons: [
                 button(current, headings.stringRules, () => list(scope, "stringRules")),
-                button(current, headings.regexRules, () => list(scope, "regexRules"))
+                button(current, headings.regexRules, () => list(scope, "regexRules")),
+                ...(testRules ? [button(current, testTitle, () => tester(scope))] : [])
             ]
         }]);
+    }
+
+    function tester(scope: Scope, initial = "") {
+        if (!testRules) return;
+        const evaluate = testRules;
+        present(() => sameScope(scope), testTitle, current => [
+            { type: "input", label: "Texte d’essai", maxLength: maxNativeLength, initial: visibleText(initial), onSubmit(value) {
+                if (!current() || typeof value !== "string" || value.length > maxNativeLength || nonNativeText.test(value)) return;
+                if (!value) return notice("Entre un texte d’essai.");
+                try {
+                    const output = evaluate(value);
+                    if (current()) testResult(scope, value, output);
+                } catch { if (current()) notice("Impossible d’appliquer les règles au texte d’essai."); }
+            } },
+            { type: "buttons", buttons: [button(current, "Types de règle", () => menu(scope))] }
+        ]);
+    }
+
+    function testResult(scope: Scope, source: string, output: string) {
+        present(() => sameScope(scope), testTitle, current => [
+            { type: "code", title: "Texte d’essai", text: testOutput(source), monospace: true },
+            ...(output ? [{ type: "code" as const, title: "Après remplacement", text: testOutput(output), monospace: true }]
+                : [{ type: "text" as const, text: "Les règles ont supprimé tout le texte d’essai." }]),
+            { type: "buttons", buttons: [
+                button(current, "Modifier le texte d’essai", () => tester(scope, source)),
+                button(current, "Types de règle", () => menu(scope))
+            ] }
+        ]);
     }
 
     function list(scope: Scope, kind: TextRuleList, offset = 0) {
@@ -254,10 +292,19 @@ export function registerTextReplaceEditor(host: Host, lists: Lists, enabled: () 
         else if (active) notice("Compte Discord actif indisponible.");
     }
 
+    function openTester() {
+        const id = account();
+        if (id) tester({ account: id, enabled: enabled() });
+        else if (active) notice("Compte Discord actif indisponible.");
+    }
+
     lists.stringRules.onChange(close);
     lists.regexRules.onChange(close);
     host.onAccountSwitch(close);
     host.onUnload(() => { active = false; close(); });
-    host.settings.define({ textReplaceManageRules: { title, type: "button", onPress: openEditor } });
-    return { buttons: [{ label: title, onPress: openEditor }] };
+    host.settings.define({
+        textReplaceManageRules: { title, type: "button", onPress: openEditor },
+        ...(testRules && { textReplaceTestRules: { title: testTitle, type: "button", onPress: openTester } })
+    });
+    return { buttons: [{ label: title, onPress: openEditor }, ...(testRules ? [{ label: testTitle, onPress: openTester }] : [])] };
 }

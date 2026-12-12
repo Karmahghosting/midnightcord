@@ -12,6 +12,7 @@ const other = "123456789012345678";
 const literalKey = "textReplaceStringRules";
 const regexKey = "textReplaceRegexRules";
 const manager = "Gérer les règles de remplacement";
+const tester = "Tester les règles de remplacement";
 
 function fixture({ literal = [], regex = [], native = true, writable = true } = {}) {
     let account = me;
@@ -50,7 +51,8 @@ function fixture({ literal = [], regex = [], native = true, writable = true } = 
     const stringTool = registerTextReplace(host, { enabled: true });
     const regexTool = registerTextReplaceRegex(host, { regexRules: JSON.stringify(regex) }, stringTool.enabled);
     values[literalKey] = JSON.stringify(literal);
-    const editor = registerTextReplaceEditor(host, { stringRules: stringTool.ruleList, regexRules: regexTool.ruleList }, stringTool.enabled);
+    const editor = registerTextReplaceEditor(host, { stringRules: stringTool.ruleList, regexRules: regexTool.ruleList }, stringTool.enabled,
+        value => regexTool.testAllRules(stringTool.testAllRules(value)));
     return {
         definitions, editor, pages, toasts, values, writes,
         apply(text) { return regexTool.transform(stringTool.transform(text)); },
@@ -211,4 +213,54 @@ test("older, read-only and malformed hosts retain the multiline JSON fallback", 
     malformed.button("Expressions régulières")();
     assert.match(malformed.toasts.at(-1), /Corrige le tableau JSON/);
     assert.deepEqual(malformed.writes, []);
+});
+
+test("the native tester previews stored Classic rules in order and leaves live rules and messages untouched", () => {
+    const f = fixture({
+        literal: [
+            { find: "brb", replace: "de retour", scope: "myMessages" },
+            { find: "retour", replace: "retour demain", onlyIfIncludes: "de retour", scope: "othersMessages" }
+        ],
+        regex: [
+            { find: "/^de retour demain/g", replace: "À demain\\nBonne journée", scope: "othersMessages" },
+            { find: "/journée/g", replace: "soirée", scope: "allMessages" }
+        ],
+        writable: false
+    });
+    assert.equal(f.definitions.textReplaceTestRules.title, tester);
+    assert.equal(f.apply("brb"), "de retour");
+    f.external("textReplaceEnabled", false);
+    f.definitions.textReplaceTestRules.onPress();
+    const form = f.pages.at(-1);
+    f.input("Texte d’essai").onSubmit("brb");
+    assert.equal(form.revoked, true);
+    assert.deepEqual(f.pages.at(-1).sections.filter(section => section.type === "code"), [
+        { type: "code", title: "Texte d’essai", text: "brb", monospace: true },
+        { type: "code", title: "Après remplacement", text: "À demain\nBonne soirée", monospace: true }
+    ]);
+    assert.equal(f.apply("brb"), "brb");
+    assert.deepEqual(f.writes, []);
+    f.button("Modifier le texte d’essai")();
+    assert.equal(f.input("Texte d’essai").initial, "brb");
+});
+
+test("the tester masks detected secrets, preserves protected tokens, and invalidates stale forms", () => {
+    const dummyKey = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const f = fixture({ literal: [{ find: "subject", replace: dummyKey, scope: "othersMessages" }] });
+    f.editor.buttons.find(button => button.label === tester).onPress();
+    f.input("Texte d’essai").onSubmit("subject");
+    assert.equal(f.pages.at(-1).sections[1].text, "[valeur masquée]");
+    f.button("Modifier le texte d’essai")();
+    const code = "`subject` https://example.invalid/subject <@123456789012345678>";
+    f.input("Texte d’essai").onSubmit(code);
+    assert.equal(f.pages.at(-1).sections[1].text, code);
+
+    f.button("Modifier le texte d’essai")();
+    const stale = f.input("Texte d’essai");
+    f.switchAccount(other);
+    const count = f.pages.length;
+    stale.onSubmit("subject");
+    assert.equal(f.pages.length, count);
+    assert.equal(f.pages.at(-1).revoked, true);
+    assert.deepEqual(f.writes, []);
 });

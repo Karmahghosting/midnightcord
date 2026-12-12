@@ -52,12 +52,12 @@ function boundedRepeats(pattern: string) {
     return true;
 }
 
-function readRules(rows: readonly unknown[]): Rule[] {
+function readRules(rows: readonly unknown[], includeOthers = false): Rule[] {
     let size = 0;
     const rules: Rule[] = [];
     for (const [index, row] of rows.entries()) {
         const rule = readReplacementRule(row, "regexRules");
-        if (!rule?.find || rule.scope === "othersMessages") continue;
+        if (!rule?.find || (!includeOthers && rule.scope === "othersMessages")) continue;
         const { find, replace, onlyIfIncludes } = rule;
 
         // Classic accepts bare expressions (global by default) and /pattern/flags.
@@ -150,6 +150,21 @@ function applyRule(text: string, rule: Rule, limit: number, budget: { matches: n
     return result + text.slice(cursor);
 }
 
+function applyRules(text: string, rules: readonly Rule[]) {
+    const limit = text.length > standardMessageLimit ? extendedMessageLimit : standardMessageLimit;
+    const budget = { matches: maxMatches };
+    let output = text;
+    try {
+        for (const rule of rules) {
+            if (rule.onlyIfIncludes && !output.includes(rule.onlyIfIncludes)) continue;
+            const next = applyRule(output, rule, limit, budget);
+            if (next === undefined) return text;
+            output = next;
+        }
+    } catch { return text; }
+    return output === text ? text : output.trim();
+}
+
 export function registerTextReplaceRegex(host: Host, defaults: { regexRules?: string; }, isTextReplaceEnabled: () => boolean) {
     const changes = trackTextReplaceRules("regexRules", rows => new Set(readRules(rows).map(rule => rule.index)));
     const settings = host.settings.define({
@@ -166,6 +181,10 @@ export function registerTextReplaceRegex(host: Host, defaults: { regexRules?: st
     let rules: Rule[] = [];
     return {
         ruleList: changes.list(settings),
+        testAllRules(text: string) {
+            return text && text.length <= extendedMessageLimit
+                ? applyRules(text, readRules(readTextReplaceRows(settings.textReplaceRegexRules, "regexRules") ?? [], true)) : text;
+        },
         transform(text: string) {
             if (!isTextReplaceEnabled() || !text || text.length > extendedMessageLimit) return text;
             const source = settings.textReplaceRegexRules;
@@ -173,18 +192,7 @@ export function registerTextReplaceRegex(host: Host, defaults: { regexRules?: st
                 previous = source;
                 rules = readRules(readTextReplaceRows(source, "regexRules") ?? []);
             }
-            const limit = text.length > standardMessageLimit ? extendedMessageLimit : standardMessageLimit;
-            const budget = { matches: maxMatches };
-            let output = text;
-            try {
-                for (const rule of rules) {
-                    if (rule.onlyIfIncludes && !output.includes(rule.onlyIfIncludes)) continue;
-                    const next = applyRule(output, rule, limit, budget);
-                    if (next === undefined) return text;
-                    output = next;
-                }
-            } catch { return text; }
-            return output === text ? text : output.trim();
+            return applyRules(text, rules);
         }
     };
 }

@@ -45,11 +45,11 @@ function outgoingRule(value: unknown) {
     if (rule?.find && rule.scope !== "othersMessages") return rule;
 }
 
-function readRules(value: unknown): Rule[] {
+function readRules(value: unknown, includeOthers = false): Rule[] {
     const rules: Rule[] = [];
     for (const row of readTextReplaceRows(value, "stringRules") ?? []) {
-        const rule = outgoingRule(row);
-        if (!rule) continue;
+        const rule = includeOthers ? readReplacementRule(row, "stringRules") : outgoingRule(row);
+        if (!rule?.find) continue;
         const { find, replace, onlyIfIncludes } = rule;
         const replacement = replace.replaceAll("\\n", "\n").split(/(\$\$|\$&|\$`|\$')/);
         rules.push({ find, replacement, onlyIfIncludes });
@@ -99,6 +99,23 @@ function replaceWithLimit(text: string, rule: Rule, limit: number) {
     return overflow ? undefined : result;
 }
 
+function applyRules(text: string, rules: readonly Rule[]) {
+    const limit = text.length > standardMessageLimit ? extendedMessageLimit : standardMessageLimit;
+    let content = text;
+    for (const rule of rules) {
+        if (rule.onlyIfIncludes && !content.includes(rule.onlyIfIncludes)) continue;
+        // The original plugin permits matches that include the space at either edge.
+        const padded = " " + content + " ";
+        if (!padded.includes(rule.find)) continue;
+        const replaced = replaceWithLimit(padded, rule, limit + 2);
+        if (replaced === undefined) return text;
+        if (replaced !== padded) content = replaced.replace(/^\s|\s$/g, "");
+    }
+    if (content === text) return text;
+    const trimmed = content.trim();
+    return trimmed.length <= limit ? trimmed : text;
+}
+
 export function registerTextReplace(host: Host, defaults: { enabled?: boolean; } = {}) {
     const changes = trackTextReplaceRules("stringRules", rows => new Set(rows.flatMap((row, index) => outgoingRule(row) ? [index] : [])));
     const settings = host.settings.define({
@@ -125,6 +142,9 @@ export function registerTextReplace(host: Host, defaults: { enabled?: boolean; }
         },
         ruleList: changes.list(settings),
         enabled() { return settings.textReplaceEnabled === true; },
+        testAllRules(text: string) {
+            return text && text.length <= extendedMessageLimit ? applyRules(text, readRules(settings.textReplaceStringRules, true)) : text;
+        },
         transform(text: string) {
             if (settings.textReplaceEnabled !== true || !text || text.length > extendedMessageLimit) return text;
             const rawRules = settings.textReplaceStringRules;
@@ -133,20 +153,7 @@ export function registerTextReplace(host: Host, defaults: { enabled?: boolean; }
                 previousRules = rawRules;
             }
 
-            const limit = text.length > standardMessageLimit ? extendedMessageLimit : standardMessageLimit;
-            let content = text;
-            for (const rule of rules) {
-                if (rule.onlyIfIncludes && !content.includes(rule.onlyIfIncludes)) continue;
-                // The original plugin permits matches that include the space at either edge.
-                const padded = " " + content + " ";
-                if (!padded.includes(rule.find)) continue;
-                const replaced = replaceWithLimit(padded, rule, limit + 2);
-                if (replaced === undefined) return text;
-                if (replaced !== padded) content = replaced.replace(/^\s|\s$/g, "");
-            }
-            if (content === text) return text;
-            const trimmed = content.trim();
-            return trimmed.length <= limit ? trimmed : text;
+            return applyRules(text, rules);
         }
     };
 }
