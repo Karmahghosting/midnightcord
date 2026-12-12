@@ -76,6 +76,9 @@ export function parseDiscordImageReply(response: DiscordImageReply, maxLength = 
 export function matchesDiscordImage(image: DiscordImageCandidate, bytes: Uint8Array, maxBytes: number) {
     if (bytes.byteLength !== image.size || bytes.byteLength > maxBytes) return false;
     if (image.mime === "image/gif") {
+        if (bytes.byteLength < 14 || bytes.at(-1) !== 0x3b) return false;
+        const signature = String.fromCharCode(...bytes.subarray(0, 6));
+        if (signature !== "GIF87a" && signature !== "GIF89a") return false;
         const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         return header.getUint16(6, true) === image.width && header.getUint16(8, true) === image.height;
     }

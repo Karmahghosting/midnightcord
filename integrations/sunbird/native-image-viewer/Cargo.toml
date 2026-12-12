@@ -10,6 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 base64 = "=0.23.1"
+gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"

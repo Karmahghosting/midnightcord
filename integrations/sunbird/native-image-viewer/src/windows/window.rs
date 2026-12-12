@@ -11,10 +11,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Instant,
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM},
+    Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
     Graphics::{
         Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient},
         GdiPlus::{GdipCreateFromHDC, GdipDeleteGraphics, GdipGraphicsClear},
@@ -195,7 +196,7 @@ fn run(control: &Control, request: Request) -> Option<()> {
         return Some(());
     }
     let gdi = GdiPlus::start()?;
-    let image = Image::decode(&gdi, request.image, request.size)?;
+    let image = Image::decode(&gdi, request.image, request.size, || control.cancelled())?;
     if control.cancelled() {
         return Some(());
     }
@@ -223,7 +224,7 @@ fn run(control: &Control, request: Request) -> Option<()> {
         return None;
     }
     control.show(hwnd);
-    let waited = message_loop(control);
+    let waited = message_loop(&data);
     data.geometry.borrow_mut().revoke();
     // SAFETY: DestroyWindow acts only on a live window belonging to this worker. The worker
     // creates exactly one window, so a freed HWND cannot resolve to a different one of ours.
@@ -233,20 +234,45 @@ fn run(control: &Control, request: Request) -> Option<()> {
     waited
 }
 
-fn message_loop(control: &Control) -> Option<()> {
+fn message_loop(data: &WindowData<'_>) -> Option<()> {
+    let control = data.control;
     let events: [HANDLE; 1] = [control.cancel_event.as_raw_handle()];
-    while !control.cancelled() {
+    let start = Instant::now();
+    let mut frame = 0;
+    while !control.cancelled() && !data.hwnd.get().is_null() {
+        let mut timeout = INFINITE;
+        if let Some(animation) = &data.image.animation {
+            let (next, wait) = animation.position(start.elapsed().as_millis());
+            if next != frame && !control.cancelled() {
+                if !data.image.select_frame(next) {
+                    return None;
+                }
+                frame = next;
+                // SAFETY: Invalidation is restricted to this worker's still-live window.
+                unsafe { InvalidateRect(data.hwnd.get(), ptr::null(), 0) };
+            }
+            timeout = wait.unwrap_or(INFINITE);
+        }
         // SAFETY: The worker waits only on its own event and its own message queue.
-        let wait = unsafe { MsgWaitForMultipleObjectsEx(1, events.as_ptr(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        let wait = unsafe { MsgWaitForMultipleObjectsEx(1, events.as_ptr(), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if wait == WAIT_OBJECT_0 {
             return Some(());
+        }
+        if wait == WAIT_TIMEOUT {
+            continue;
         }
         if wait != WAIT_OBJECT_0 + 1 {
             return None;
         }
         let mut message = MSG::default();
-        // SAFETY: MSG is writable, and the worker dispatches messages from its own queue.
-        while !control.cancelled() && unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        // Bound each batch so sustained input does not starve animation or cancellation.
+        for _ in 0..32 {
+            // SAFETY: MSG is writable, and the worker dispatches messages from its own queue.
+            if control.cancelled() || data.hwnd.get().is_null()
+                || unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } == 0
+            {
+                break;
+            }
             if message.message == WM_QUIT {
                 return Some(());
             }
@@ -317,6 +343,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         match message {
             WM_DESTROY => {
+                data.hwnd.set(ptr::null_mut());
                 PostQuitMessage(0);
                 return 0;
             }
@@ -382,7 +409,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     #[test]
     fn cursor_coordinates_are_signed_for_secondary_monitors() {

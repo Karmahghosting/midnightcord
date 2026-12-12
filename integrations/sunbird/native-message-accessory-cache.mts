@@ -8,7 +8,7 @@ type Scope = { accountId: string; channelId: string; guildId: string | null; };
 type Place = { currentUserId?: unknown; channelId?: unknown; guildId?: unknown; };
 type Context = { messageId: string; channelId?: string | null; currentUserId?: string | null; guildId?: string | null; message?: unknown; };
 type Accessory = { (): void; update?(messageId?: string): void; };
-type AccessorySpec = { render(context: Context): unknown; };
+type AccessorySpec = { render(context: Context): unknown; shouldHydrate?(context: Context): boolean; };
 type Event = { id?: unknown; ids?: unknown; channel_id?: unknown; edited_timestamp?: unknown; deleted?: unknown; redacted?: unknown; };
 interface CacheHost {
     ui: { currentPlace?(): Place; };
@@ -290,6 +290,11 @@ export function createNativeMessageAccessoryCache(host: CacheHost) {
             || (context.currentUserId != null && context.currentUserId !== scope.accountId)
             || (context.guildId != null && context.guildId !== scope.guildId) || wasDeleted(scope.accountId, context.messageId)) return;
         const authorized = scope;
+        const scopedContext = {
+            ...context, channelId: authorized.channelId, currentUserId: authorized.accountId, guildId: authorized.guildId
+        };
+        const needsMessage = () => !spec.shouldHydrate || spec.shouldHydrate(scopedContext);
+        if (!needsMessage()) return;
         if (!view || !sameScope(scope, view.scope)) {
             clear();
             view = { scope, entries: new Map(), queues: new Map() };
@@ -298,7 +303,7 @@ export function createNativeMessageAccessoryCache(host: CacheHost) {
         const result = lookup(current, projection, context.messageId);
 
         function display(payload: string | undefined) {
-            if (!payload || view !== current || !enabled() || wasDeleted(authorized.accountId, context.messageId)) return;
+            if (!payload || view !== current || !enabled() || !needsMessage() || wasDeleted(authorized.accountId, context.messageId)) return;
             let message;
             try { message = JSON.parse(payload, (_, value) => value === null ? undefined : value); } catch { return; }
             if (message?.id !== context.messageId || message.channel_id !== authorized.channelId
@@ -308,11 +313,9 @@ export function createNativeMessageAccessoryCache(host: CacheHost) {
             const channelKey = authorized.accountId + ":" + authorized.channelId;
             if (!drawnChannels.has(channelKey) && drawnChannels.size >= maxDrawnChannels) void Promise.resolve().then(redraw);
             remember(drawnChannels, channelKey, true, maxDrawnChannels);
-            const result = spec.render({
-                ...context, message, channelId: authorized.channelId, currentUserId: authorized.accountId, guildId: authorized.guildId
-            });
+            const result = spec.render({ ...scopedContext, message });
             return result instanceof Promise
-                ? result.then(value => view === current && sameScope(authorized, foreground()) && enabled() ? value : undefined)
+                ? result.then(value => view === current && sameScope(authorized, foreground()) && enabled() && needsMessage() ? value : undefined)
                 : result;
         }
 
@@ -390,7 +393,10 @@ export function withNativeMessageAccessory<
             if (key === "isNativeDesktopMessageAccessory") return true;
             if (key === "wasNativeMessageDeleted") return cache?.wasDeleted;
             if (key === "addMessageAccessory" && add && cache) {
-                return (spec: AccessorySpec) => cache.track(add({ ...spec, render: context => cache.render(spec, enabled, projection, context) }));
+                return (spec: AccessorySpec) => {
+                    const { shouldHydrate, ...nativeSpec } = spec;
+                    return cache.track(add({ ...nativeSpec, render: context => cache.render(spec, enabled, projection, context) }));
+                };
             }
             return Reflect.get(raw, key);
         }

@@ -135,3 +135,70 @@ fn renders_the_real_crop_with_a_circular_or_square_clip_in_memory() {
         assert_eq!(target.get(75, 50), GREEN);
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn decodes_and_paints_the_gif_frames_at_their_recorded_delays() {
+    use crate::{animation::tests::gif_fixture, windows::decoded::{GdiPlus as DecoderSession, Image}};
+
+    let gdi = DecoderSession::start().unwrap();
+    let size = PixelSize { width: 2, height: 1 };
+    let bytes = gif_fixture((2, 1), &[12, 27, 38], gif::Repeat::Finite(1));
+    let image = Image::decode(&gdi, bytes, size, || false).unwrap();
+    let timeline = image.animation.as_ref().unwrap();
+    let target = Bitmap::new();
+    let mut viewer = Viewer::new(size, size, Settings::default()).unwrap();
+    assert!(viewer.press_pointer(Point { x: 0.0, y: 0.0 }));
+    for (elapsed, frame, wait, color) in [
+        (0, 0, Some(120), RED), (120, 1, Some(270), BLUE),
+        (390, 2, Some(380), GREEN), (770, 0, Some(120), RED),
+        (1540, 2, None, GREEN),
+    ] {
+        assert_eq!(timeline.position(elapsed), (frame, wait));
+        assert!(image.select_frame(frame));
+        let graphics = target.graphics();
+        // SAFETY: Both GDI+ bitmaps belong to this session on the calling thread.
+        unsafe { paint(graphics.handle, image.bitmap, &viewer) }.unwrap();
+        drop(graphics);
+        assert_eq!(target.get(0, 0), color);
+    }
+    assert!(!image.select_frame(3));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn paints_positioned_gif_frames_on_the_canvas_and_restores_the_prior_pixels() {
+    use std::borrow::Cow;
+
+    use crate::windows::decoded::{GdiPlus as DecoderSession, Image};
+
+    let mut bytes = Vec::new();
+    {
+        let palette = [255, 0, 0, 0, 0, 255, 0, 255, 0];
+        let mut encoder = gif::Encoder::new(&mut bytes, 2, 1, &palette).unwrap();
+        for (left, pixels, dispose) in [
+            (0, &[0, 0][..], gif::DisposalMethod::Keep),
+            (1, &[1][..], gif::DisposalMethod::Previous),
+            (0, &[2][..], gif::DisposalMethod::Keep),
+        ] {
+            encoder.write_frame(&gif::Frame {
+                left, width: pixels.len() as u16, height: 1, delay: 10, dispose,
+                buffer: Cow::Borrowed(pixels), ..gif::Frame::default()
+            }).unwrap();
+        }
+    }
+    let gdi = DecoderSession::start().unwrap();
+    let size = PixelSize { width: 2, height: 1 };
+    let image = Image::decode(&gdi, bytes, size, || false).unwrap();
+    let viewer = Viewer::new(size, size, Settings::default()).unwrap();
+    let target = Bitmap::new();
+
+    for (frame, left, right) in [(0, RED, RED), (1, RED, BLUE), (2, GREEN, RED), (0, RED, RED)] {
+        assert!(image.select_frame(frame));
+        let graphics = target.graphics();
+        // SAFETY: Both GDI+ bitmaps belong to this session on the calling thread.
+        unsafe { paint(graphics.handle, image.bitmap, &viewer) }.unwrap();
+        drop(graphics);
+        assert_eq!((target.get(0, 0), target.get(1, 0)), (left, right));
+    }
+}

@@ -3,6 +3,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::{LensShape, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS, PixelSize, Sampling, Settings};
+use crate::animation::gif_size;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER: usize = 96;
@@ -61,7 +62,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Option<PixelSize> {
     } else if bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9") {
         jpeg_size(bytes)?
     } else {
-        return None;
+        gif_size(bytes)?
     };
     (size.within(MAX_IMAGE_EDGE) && size.area() <= MAX_IMAGE_PIXELS).then_some(size)
 }

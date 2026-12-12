@@ -54,7 +54,7 @@ interface Host {
 }
 
 const label = "Ouvrir avec la loupe ImageZoom";
-const limits = { maxBytes: 4 * 1024 * 1024, maxDimension: 8192 };
+const limits = { maxBytes: 4 * 1024 * 1024, maxDimension: 8192, gifs: true } as const;
 const invalidSource = "Cette image du message n’est plus disponible.";
 const unavailable = "Impossible d’ouvrir cette image dans la loupe.";
 
@@ -277,5 +277,5 @@ export function registerImageZoom(host: Host, library: Library | null | undefine
     host.on(gateway.messageDeleteBulk, changed);
     host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); try { remove?.(); } catch { } });
-    return { title: "ImageZoom", description: "Ouvre une image PNG ou JPEG jointe dans la loupe Windows." };
+    return { title: "ImageZoom", description: "Ouvre une image PNG, JPEG ou GIF jointe dans la loupe Windows." };
 }

@@ -245,7 +245,11 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     }, withMessage) ?? [];
     for (const [module, setting] of desktopTools) addModule(module, setting);
 
-    addModule(registerUnitConverter(pluginHost, preferences.UnitConverter), "unitConverterEnabled");
+    const unitConverterHost = withMessage({
+        ...pluginHost, gateway: host.gateway,
+        on: typeof host.on === "function" ? host.on.bind(host) : undefined
+    }, "unitConverterEnabled", "body");
+    addModule(registerUnitConverter(unitConverterHost, preferences.UnitConverter), "unitConverterEnabled");
     addModule(registerNormalizeMessageLinks(pluginHost, preferences.NormalizeMessageLinks), "normalizeMessageLinksEnabled");
     addModule(registerCopyEmojiMarkdown(pluginHost, preferences.CopyEmojiMarkdown), "copyEmojiMarkdownEnabled");
     addModule(registerImageFilename(pluginHost, preferences.ImageFilename), "imageFilenameEnabled");

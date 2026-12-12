@@ -53,6 +53,7 @@ function start(t, initialSettings, { direct = false } = {}) {
 
     const place = { currentUserId: account, channelId: channel, ...(!direct && { guildId: guild }) };
     const accessories = new Set();
+    const messageActions = new Map();
     const accountCallbacks = [];
     const teardown = [];
     const gateway = {
@@ -96,7 +97,10 @@ function start(t, initialSettings, { direct = false } = {}) {
             supportsMessageAccessoryHeader: true,
             currentPlace: () => ({ ...place }),
             addComposerButton: noop,
-            addMessageAction: noop,
+            addMessageAction(spec) {
+                messageActions.set(spec.label, spec);
+                return () => messageActions.delete(spec.label);
+            },
             addMessageAccessory(spec) {
                 accessories.add(spec);
                 return Object.assign(() => accessories.delete(spec), { update() { redraws++; } });
@@ -122,9 +126,17 @@ function start(t, initialSettings, { direct = false } = {}) {
         emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event); },
         setCacheOwner(value) { put("meta", "me", { id: value }); },
         message(id, content, { room = channel, ...fields } = {}) {
-            put("messages", key(room, id), {
+            const message = {
                 id, timestamp, channel_id: room, guild_id: activeGuild, content, type: 0, author: { id: author }, ...fields
-            });
+            };
+            put("messages", key(room, id), message);
+            return message;
+        },
+        async pressMessageAction(label, message) {
+            const action = messageActions.get(label);
+            const context = { messageId: message.id, channelId: message.channel_id, currentUserId: place.currentUserId, message };
+            assert.ok(action?.visible(context), label);
+            await action.onPress(context);
         },
         pause() {
             let entered, release;
@@ -243,6 +255,25 @@ test("disabled native accessory modules do not request SQLite rows", async t => 
     assert.equal(f.queryCount, 0);
 });
 
+test("native UnitConverter reads only the selected message and stops hydration after dismissal", async t => {
+    const f = start(t, { unitConverterEnabled: true, unitConverterUnits: "imperial" });
+    const selected = f.message(messageId, "La température est à 20°C.");
+    f.message(foreignMessage, "Une autre température de 18°C.");
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+    assert.equal(f.queryCount, 0);
+
+    await f.pressMessageAction("Convertir les unités", selected);
+    assert.deepEqual(await f.draw(foreignMessage, "content"), []);
+    assert.equal(f.queryCount, 0);
+    const conversion = await f.draw(messageId, "content");
+    assert.equal(conversion.length, 1);
+    assert.match(conversion[0].text, /20°C → 68(?:\.00)?°?F/u);
+    assert.equal(f.queryCount, 1);
+
+    await f.pressMessageAction("Masquer la conversion", selected);
+    assert.deepEqual(await f.draw(messageId, "content"), []);
+    assert.equal(f.queryCount, 1);
+});
 
 test("native reply headers read only a same-channel cached parent when the inline reply is absent", async t => {
     const f = start(t, { replyTimestampEnabled: true });

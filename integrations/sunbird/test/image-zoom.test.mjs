@@ -13,6 +13,7 @@ const channelId = "323456789012345678";
 const messageId = "423456789012345678";
 const attachmentId = "523456789012345678";
 const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
+const animated = "R0lGODlhAQABAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAAIBAABBAQAIfkEAQoAAQAsAAAAAAEAAQCBAAD/AAAAAAAAAAAACAQAAQQEADs=";
 const library = { url: "https://fixtures.invalid/native/Midnightcord-Native-Image-Viewer-x64.dll", sha256: "a".repeat(64) };
 const confirmation = "Ouvrir avec la loupe ImageZoom";
 
@@ -147,6 +148,28 @@ test("downloads the refreshed signed URL only when it still identifies the selec
     await setImmediate();
     assert.deepEqual(f.downloads, [[updated.url, { maxBytes: updated.size }]]);
     assert.equal(f.calls[0][1], "midnightcord_image_open");
+    f.unload();
+});
+
+test("passes the verified animated GIF intact and refuses a forged GIF signature", async () => {
+    const bytes = Buffer.from(animated, "base64");
+    const gif = { ...attachment(), filename: "image.GIF", content_type: "image/gif",
+        url: attachment().url.replace("image.png", "image.GIF"), size: bytes.length };
+    const context = message([gif]);
+    const f = fixture();
+    f.control.read = async () => ({ status: 200, ok: true, text: () => JSON.stringify(context) });
+    f.control.body = Uint8Array.from(bytes);
+    f.control.body[0] = 0xff;
+    f.chooseImage(context);
+    await setImmediate();
+    assert.deepEqual(f.calls, []);
+    assert.ok(f.control.body.every(byte => byte === 0));
+    f.control.body = Uint8Array.from(bytes);
+    f.chooseImage(context);
+    await setImmediate();
+    assert.deepEqual(f.downloads, Array(2).fill([gif.url, { maxBytes: bytes.length }]));
+    assert.deepEqual(f.calls, [[47, "midnightcord_image_open", "IZ1 2 100 0.5 3\n" + animated]]);
+    assert.ok(f.control.body.every(byte => byte === 0));
     f.unload();
 });
 
