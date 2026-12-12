@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { takeLocalPassphrase } from "./local-passphrase.mts";
+import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { maxLocalPassphraseFileBytes, takeLocalPassphrase, takeLocalPassphraseBytes } from "./local-passphrase.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import type { createSecureBookmarksStore } from "./secure-bookmarks-store.mjs";
 
@@ -44,8 +45,10 @@ interface Host {
     currentAccount(): string | null | undefined | Promise<string | null | undefined>;
     sleep?(milliseconds: number): Promise<void>;
     settings: {
-        define(schema: { secureBookmarksEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
-        { readonly secureBookmarksEnabled: boolean; };
+        define(schema: {
+            secureBookmarksEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+            secureBookmarksManage?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly secureBookmarksEnabled: boolean; };
     };
     commands: {
         register(command: {
@@ -57,6 +60,7 @@ interface Host {
     };
     ui: {
         currentPlace?(): { channelId: string | null; currentUserId: string | null; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         addMessageAction(options: {
             label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void;
         }): (() => void) | undefined;
@@ -77,6 +81,7 @@ const commandName = "midnightcord-favoris";
 const pageSize = 6;
 const ephemeral = 1 << 6;
 const locked = "Ouvre ton coffre avec /midnightcord-favoris ouvrir, ou crée-le avec /midnightcord-favoris creer. Sélectionne un fichier texte local contenant uniquement le mot de passe.";
+const invalidPassphrase = "Choisis un fichier texte contenant le mot de passe sur une seule ligne.";
 const durations = [
     { value: "forever", label: "Sans expiration" }, { value: "30m", label: "30 minutes" },
     { value: "1h", label: "1 heure" }, { value: "2h", label: "2 heures" },
@@ -109,8 +114,8 @@ function selectedMessage({ message, messageId, channelId }: MessageContext): Pay
 function vaultError(error: unknown) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     switch (code) {
-        case "exists": return "Un coffre existe déjà pour ce compte. Utilise /midnightcord-favoris ouvrir.";
-        case "missing": return "Ce compte n’a pas encore de coffre. Utilise /midnightcord-favoris creer.";
+        case "exists": return "Un coffre existe déjà pour ce compte. Ouvre le coffre existant.";
+        case "missing": return "Ce compte n’a pas encore de coffre. Crée un coffre pour continuer.";
         case "password": return "Mot de passe incorrect ou coffre illisible.";
         case "capacity": return "Ce coffre a atteint sa limite de favoris.";
         case "changed": return "Le coffre a changé. Verrouille-le puis rouvre-le pour actualiser la liste.";
@@ -118,7 +123,7 @@ function vaultError(error: unknown) {
     }
 }
 
-interface Lease { account: string; session?: Session; }
+interface Lease { account: string; native?: true; password?: Uint8Array; session?: Session; }
 
 export function registerSecureBookmarks(host: Host, prepareStore: () => Store | Promise<Store>, defaults: { enabled?: boolean; } = {}) {
     const { ui } = host;
@@ -127,6 +132,8 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
         || typeof ui.openPage !== "function" || typeof ui.showSheet !== "function") return;
     const openRevocablePage = typeof ui.openRevocablePage === "function" ? ui.openRevocablePage.bind(ui) : undefined;
+    const chooseFile = typeof ui.chooseLocalFile === "function" && typeof ui.currentPlace === "function"
+        ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
     let active = true;
     let account: string | undefined;
@@ -140,12 +147,16 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         secureBookmarksEnabled: {
             type: "switch", title: "Activer les favoris chiffrés locaux", default: defaults.enabled === true,
             onChange: lock
-        }
+        },
+        ...(chooseFile && {
+            secureBookmarksManage: { type: "button" as const, title: "Gérer le coffre des favoris chiffrés", onPress: openBookmarks }
+        })
     });
 
     function enabled() { return active && settings.secureBookmarksEnabled === true; }
     function current(expected: Lease) {
-        return enabled() && lease === expected && (account === undefined || account === expected.account);
+        return enabled() && lease === expected && (account === undefined || account === expected.account)
+            && (!expected.native || resolveSunbirdCommandAccount(ui, { currentUserId: expected.account }) === expected.account);
     }
     async function checkAccount(expected: Lease) {
         if (!current(expected)) return false;
@@ -170,6 +181,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         lease = undefined;
         dialog = undefined;
         closePage();
+        previous?.password?.fill(0);
         previous?.session?.close();
     }
     async function ask(valid: () => boolean, open: () => Promise<number>) {
@@ -359,7 +371,9 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
             const source = eligible(context);
             if (!source) return;
             const expected = lease;
-            if (!expected?.session || expected.account !== context.currentUserId) return notify(locked);
+            if (!expected?.session || expected.account !== context.currentUserId) {
+                return notify(chooseFile ? "Ouvre le coffre des favoris chiffrés dans les réglages Midnightcord." : locked);
+            }
             void guarded(expected, async () => {
                 if (dialog) return;
                 closePage();
@@ -374,6 +388,61 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         }
     });
 
+    async function unlock(expected: Lease, password: Uint8Array, mode: "create" | "open") {
+        expected.password = password;
+        let opened: Session | undefined;
+        try {
+            if (!await checkAccount(expected)) return false;
+            const store = await prepareStore();
+            if (!await checkAccount(expected)) return false;
+            opened = await store.unlock(expected.account, password, () => current(expected), mode, () => checkAccount(expected));
+            if (!await checkAccount(expected)) return false;
+            expected.session = opened;
+            opened = undefined;
+            return true;
+        } finally {
+            password.fill(0);
+            delete expected.password;
+            opened?.close();
+        }
+    }
+
+    async function chooseVaultFile(choose: NonNullable<typeof chooseFile>) {
+        const owner = resolveSunbirdCommandAccount(ui, { currentUserId: null });
+        if (!owner || (account !== undefined && owner !== account)) return notify("Compte Discord actif indisponible.");
+        const expected: Lease = lease = { account: owner, native: true };
+        try {
+            if (!await checkAccount(expected)) return;
+            const choice = await ask(() => current(expected), () => ui.showSheet({
+                title, text: "Sélectionne un fichier texte local contenant uniquement le mot de passe du coffre.",
+                options: ["Ouvrir mon coffre", "Créer un coffre", "Fermer"]
+            }));
+            if ((choice !== 0 && choice !== 1) || !await checkAccount(expected)) return;
+            const data = await choose({ maxBytes: maxLocalPassphraseFileBytes });
+            if (!current(expected)) {
+                if (data instanceof Uint8Array) data.fill(0);
+                return;
+            }
+            if (data === null) return;
+            const password = takeLocalPassphraseBytes(data);
+            if (!password) return notify(invalidPassphrase);
+            if (await unlock(expected, password, choice === 1 ? "create" : "open") && current(expected)) manager(expected, 0);
+        } catch (error) {
+            if (current(expected)) notify(vaultError(error));
+        } finally {
+            if (lease === expected && (!current(expected) || !expected.session)) lock();
+        }
+    }
+
+    function openBookmarks() {
+        if (!enabled()) return notify("Active les favoris chiffrés dans les réglages Midnightcord.");
+        const expected = lease;
+        if (expected?.session) { void guarded(expected, () => manager(expected, 0)); return; }
+        if (expected || dialog) return;
+        if (chooseFile) void chooseVaultFile(chooseFile);
+        else void ask(enabled, () => ui.showSheet({ title, text: locked, options: ["Fermer"] }));
+    }
+
     const passwordOption = { name: "fichier", description: "Fichier texte local contenant le mot de passe", type: "attachment", required: true } as const;
     host.commands.register({
         name: commandName, description: "Créer ou ouvrir le coffre de favoris chiffrés",
@@ -384,7 +453,6 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         async execute(_args, context) {
             const password = takeLocalPassphrase(context.options?.fichier);
             let expected: Lease | undefined;
-            let opened: Session | undefined;
             try {
                 let owner = context.currentUserId;
                 if (owner == null && isSnowflake(context.channelId)) {
@@ -394,24 +462,16 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
                 if (!enabled() || !isSnowflake(owner) || (account !== undefined && account !== owner)) return;
                 const [operation] = context.subcommand ?? [];
                 if (context.subcommand?.length !== 1 || (operation !== "creer" && operation !== "ouvrir")) return;
-                if (!password) { context.reply("Choisis un fichier .txt contenant le mot de passe sur une seule ligne."); return; }
+                if (!password) { context.reply(invalidPassphrase); return; }
                 lock();
                 expected = lease = { account: owner };
-                const unlocked = expected;
-                if (!await checkAccount(unlocked)) return;
-                const store = await prepareStore();
-                if (!await checkAccount(unlocked) || !current(unlocked)) return;
-                opened = await store.unlock(owner, password, () => current(unlocked), operation === "creer" ? "create" : "open",
-                    () => checkAccount(unlocked));
-                if (!await checkAccount(unlocked) || !current(unlocked)) return;
-                unlocked.session = opened;
-                opened = undefined;
-                context.reply("Coffre ouvert. Retrouve tes favoris dans Backpack.");
+                if (await unlock(expected, password, operation === "creer" ? "create" : "open") && current(expected)) {
+                    context.reply("Coffre ouvert. Retrouve tes favoris dans Backpack.");
+                }
             } catch (error) {
                 if (expected && current(expected)) context.reply(vaultError(error));
             } finally {
                 password?.fill(0);
-                opened?.close();
                 if (expected && lease === expected && !expected.session) lock();
             }
         }
@@ -422,11 +482,6 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
     return {
         title,
         description: "Enregistre des messages dans un coffre chiffré sur cet appareil.",
-        buttons: [{ label: "Mes favoris chiffrés", onPress() {
-            if (!enabled()) return notify("Active les favoris chiffrés dans les réglages Midnightcord.");
-            const expected = lease;
-            if (!expected?.session) { void ask(enabled, () => ui.showSheet({ title, text: locked, options: ["Fermer"] })); return; }
-            void guarded(expected, () => manager(expected, 0));
-        } }]
+        buttons: [{ label: "Mes favoris chiffrés", onPress: openBookmarks }]
     };
 }

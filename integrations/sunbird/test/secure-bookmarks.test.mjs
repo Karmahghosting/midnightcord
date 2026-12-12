@@ -29,13 +29,15 @@ const context = {
     }
 };
 
-function fixture(enabled = true, { revocable = false, sleep } = {}) {
+function fixture(enabled = true, { revocable = false, nativePicker = false, sleep } = {}) {
     let activeAccount = account;
     let now = timestamp;
     let unload;
     let accountSwitch;
     let action;
     let command;
+    let settingsSpec;
+    const values = {};
     let removed = 0;
     let suspended = false;
     const stored = new Map();
@@ -43,6 +45,7 @@ function fixture(enabled = true, { revocable = false, sleep } = {}) {
     const pages = [];
     const privatePages = [];
     const sheets = [];
+    const picks = [];
     const chooses = [];
     const replies = [];
     const toasts = [];
@@ -67,12 +70,20 @@ function fixture(enabled = true, { revocable = false, sleep } = {}) {
         currentAccount: async () => activeAccount,
         sleep,
         settings: {
-            define({ secureBookmarksEnabled }) { return { secureBookmarksEnabled: secureBookmarksEnabled.default }; }
+            define(spec) {
+                settingsSpec = spec;
+                values.secureBookmarksEnabled = spec.secureBookmarksEnabled.default;
+                return values;
+            }
         },
         commands: { register(value) { command = value; } },
         ui: {
             choose: input(chooses),
             showSheet: input(sheets),
+            ...(nativePicker && {
+                chooseLocalFile: input(picks),
+                currentPlace: () => ({ channelId, currentUserId: activeAccount })
+            }),
             addMessageAction(value) { action = value; return () => { removed++; }; },
             openPage(options) {
                 const page = { ...options, closed: false };
@@ -128,8 +139,10 @@ function fixture(enabled = true, { revocable = false, sleep } = {}) {
         await setImmediate();
     }
     return {
-        module, action, command, host, store, writes, pages, privatePages, sheets, chooses, replies, toasts, opened, copied,
+        module, action, command, host, store, writes, pages, privatePages, sheets, picks, chooses, replies, toasts, opened, copied,
         unload, removed: () => removed, run, save, showManager, press,
+        settingsSpec,
+        toggle(next) { values.secureBookmarksEnabled = next; settingsSpec.secureBookmarksEnabled.onChange(); },
         switchTo(id) { activeAccount = id; accountSwitch(id); },
         setForeground(id) { activeAccount = id; },
         suspendPage() { suspended = true; },
@@ -137,8 +150,9 @@ function fixture(enabled = true, { revocable = false, sleep } = {}) {
     };
 }
 
-test("the local picker is an attachment-only command, and the message action encrypts the selected payload", async () => {
+test("the fallback picker is an attachment-only command, and the message action encrypts the selected payload", async () => {
     const f = fixture();
+    assert.equal(f.settingsSpec.secureBookmarksManage, undefined);
     assert.equal(f.command.name, "midnightcord-favoris");
     for (const subcommand of f.command.subcommands) {
         assert.deepEqual(subcommand.options.map(({ name, type, required }) => [name, type, required]), [["fichier", "attachment", true]]);
@@ -177,6 +191,97 @@ test("the local picker is an attachment-only command, and the message action enc
     const auditSession = await f.store.unlock(account, new Uint8Array(Buffer.from(password)), () => true, "open");
     assert.equal(auditSession.list()[0].expiresAt, timestamp + 30 * 60_000);
     auditSession.close();
+});
+
+test("settings create, open and lock the vault with a bounded local picker and no command", async () => {
+    const f = fixture(false, { nativePicker: true });
+    const { secureBookmarksManage } = f.settingsSpec;
+    assert.equal(secureBookmarksManage.type, "button");
+    secureBookmarksManage.onPress();
+    assert.equal(f.sheets.length, 0);
+    f.toggle(true);
+    secureBookmarksManage.onPress();
+    secureBookmarksManage.onPress();
+    await setImmediate();
+    assert.equal(f.sheets.length, 1);
+    assert.deepEqual(f.sheets[0].options, ["Ouvrir mon coffre", "Créer un coffre", "Fermer"]);
+    f.sheets[0].choose(1);
+    await setImmediate();
+    assert.equal(f.picks[0].maxBytes, 1029);
+    const secret = new Uint8Array(Buffer.from("\uFEFF" + password + "\r\n"));
+    f.picks[0].choose(secret);
+    await setImmediate();
+    assert.ok(secret.every(byte => byte === 0));
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.replies.length, 0);
+    await f.save();
+    assert.equal(f.writes.length, 2);
+
+    const initial = await f.showManager();
+    await f.press(initial, "Verrouiller");
+    assert.ok(initial.closed);
+    secureBookmarksManage.onPress();
+    await setImmediate();
+    f.sheets.at(-1).choose(0);
+    await setImmediate();
+    const wrong = new Uint8Array(Buffer.from("incorrect"));
+    f.picks.at(-1).choose(wrong);
+    await setImmediate();
+    assert.ok(wrong.every(byte => byte === 0));
+    assert.match(f.toasts.at(-1), /Mot de passe incorrect/);
+    assert.equal(f.pages.at(-1), initial);
+
+    secureBookmarksManage.onPress();
+    await setImmediate();
+    f.sheets.at(-1).choose(0);
+    await setImmediate();
+    const existing = new Uint8Array(Buffer.from(password));
+    f.picks.at(-1).choose(existing);
+    await setImmediate();
+    assert.ok(existing.every(byte => byte === 0));
+    assert.equal(f.pages.at(-1).sections[0].title, "Favori 1");
+    assert.equal(f.writes.length, 2);
+    f.unload();
+});
+
+test("cancelled, invalid and stale native picks never open a vault and wipe any returned bytes", async () => {
+    const f = fixture(true, { nativePicker: true });
+    const open = f.settingsSpec.secureBookmarksManage.onPress;
+    async function startPick() {
+        open();
+        await setImmediate();
+        f.sheets.at(-1).choose(1);
+        await setImmediate();
+        return f.picks.at(-1);
+    }
+    const cancelled = await startPick();
+    cancelled.choose(null);
+    await setImmediate();
+
+    const bad = await startPick();
+    assert.notEqual(bad, cancelled);
+    const invalid = new Uint8Array(Buffer.from("line one\nline two"));
+    bad.choose(invalid);
+    await setImmediate();
+    assert.ok(invalid.every(byte => byte === 0));
+    assert.match(f.toasts.at(-1), /une seule ligne/);
+
+    const beforeSwitch = await startPick();
+    const stale = new Uint8Array(Buffer.from(password));
+    f.switchTo(secondAccount);
+    beforeSwitch.choose(stale);
+    await setImmediate();
+    assert.ok(stale.every(byte => byte === 0));
+
+    const beforeDisable = await startPick();
+    const disabled = new Uint8Array(Buffer.from(password));
+    f.toggle(false);
+    beforeDisable.choose(disabled);
+    await setImmediate();
+    assert.ok(disabled.every(byte => byte === 0));
+    assert.deepEqual(f.pages, []);
+    assert.deepEqual(f.writes, []);
+    f.unload();
 });
 
 test("native command without a cached account requires the open channel and uses its foreground account", async () => {
