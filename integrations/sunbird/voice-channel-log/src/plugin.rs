@@ -564,7 +564,7 @@ fn observe_peer(
 
 fn selected(room: Room) -> bool {
     let place = current_place();
-    place.channel == Some(room.channel) && place.guild == room.guild
+    room.matches_displayed(place.channel, place.guild)
 }
 
 fn observe_private_call(state: &mut State, account: u64, payload: &Payload, now: u64) {
@@ -654,12 +654,14 @@ fn observe_guild_roster(state: &mut State, account: u64, payload: &Payload) {
         }
         return;
     }
+    let Some(guild_id) = field_id(&guild, "id") else { return };
+    if active_room.is_some_and(|active| active.guild != Some(guild_id)) { return; }
     let place = current_place();
-    let (Some(channel), Some(guild_id), Some(filters)) = (place.channel, place.guild, state.filters) else { return };
-    if field_id(&guild, "id") != Some(guild_id) {
-        return;
-    }
+    let (Some(channel), Some(filters)) = (place.channel, state.filters) else { return };
     let room = Room { channel, guild: Some(guild_id) };
+    // Stock desktop supplies the displayed channel without a guild. The complete guild
+    // snapshot still needs our own matching voice session in that exact channel.
+    if !room.matches_displayed(place.channel, place.guild) { return; }
     if active_room.is_some_and(|active| active != room) || !state.blocked_ready() {
         state.journal.invalidate_roster();
         return;

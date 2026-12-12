@@ -11,6 +11,12 @@ pub(crate) struct Room {
     pub(crate) guild: Option<u64>,
 }
 
+impl Room {
+    pub(crate) fn matches_displayed(self, channel: Option<u64>, guild: Option<u64>) -> bool {
+        channel == Some(self.channel) && guild.is_none_or(|guild| self.guild == Some(guild))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Location {
     Joined(Room),
@@ -445,6 +451,19 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
+    }
+
+    #[test]
+    fn a_confirmed_room_matches_the_exact_displayed_channel_when_the_host_omits_the_guild() {
+        assert!(ROOM.matches_displayed(Some(ROOM.channel), None));
+        assert!(ROOM.matches_displayed(Some(ROOM.channel), ROOM.guild));
+        assert!(!ROOM.matches_displayed(Some(ROOM.channel), Some(22)));
+        assert!(!ROOM.matches_displayed(Some(SECOND.channel), ROOM.guild));
+        assert!(!ROOM.matches_displayed(None, ROOM.guild));
+
+        let private = Room { channel: 10, guild: None };
+        assert!(private.matches_displayed(Some(10), None));
+        assert!(!private.matches_displayed(Some(10), ROOM.guild));
     }
 
     #[test]

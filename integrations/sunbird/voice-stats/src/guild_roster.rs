@@ -6,6 +6,25 @@ use crate::stats::{MAX_ACTIVE, Room, is_id};
 
 const MAX_GUILD_VOICE_STATES: usize = 512;
 
+pub(crate) fn roster_room(
+    active: Option<Room>,
+    displayed_channel: Option<u64>,
+    displayed_guild: Option<u64>,
+    event_guild: u64,
+) -> Option<Room> {
+    if !is_id(event_guild) { return None; }
+    if let Some(active) = active {
+        return (active.guild == Some(event_guild)
+            && (displayed_channel != Some(active.channel) || displayed_guild.is_none_or(|guild| guild == event_guild)))
+            .then_some(active);
+    }
+    let channel = displayed_channel.filter(|&channel| is_id(channel))?;
+    // A desktop place can omit the guild. The snapshot decoder and tracker must still
+    // find our own current voice session in precisely this displayed channel.
+    displayed_guild.is_none_or(|guild| guild == event_guild)
+        .then_some(Room { channel, guild: Some(event_guild) })
+}
+
 pub(crate) trait RosterValue: Sized {
     fn field(&self, key: &str) -> Option<Self>;
     fn id(&self) -> Option<u64>;
@@ -89,6 +108,30 @@ mod tests {
 
     fn snapshot(guild: u64, unavailable: bool, rows: Vec<Value>) -> Value {
         Value::Object(vec![("id", Value::Id(guild)), ("unavailable", Value::Flag(unavailable)), ("voice_states", Value::Array(rows))])
+    }
+
+    #[test]
+    fn stock_desktop_without_a_place_guild_uses_only_the_exact_channel_in_the_snapshot() {
+        let guild = ROOM.guild.unwrap();
+        let shown = roster_room(None, Some(ROOM.channel), None, guild).unwrap();
+        assert!(shown == ROOM);
+        let rows = vec![row(OWNER, ROOM.channel), row(PEER, ROOM.channel)];
+        let event = snapshot(guild, false, rows);
+        assert!(read_roster(&event, OWNER, shown).is_some());
+
+        let other_channel = roster_room(None, Some(ROOM.channel + 1), None, guild).unwrap();
+        assert!(read_roster(&event, OWNER, other_channel).is_none());
+        assert!(roster_room(None, Some(ROOM.channel), Some(guild + 1), guild).is_none());
+        assert!(roster_room(None, None, None, guild).is_none());
+    }
+
+    #[test]
+    fn an_active_room_rejects_an_explicit_conflict_or_an_unrelated_snapshot() {
+        let guild = ROOM.guild.unwrap();
+        assert!(roster_room(Some(ROOM), Some(ROOM.channel), Some(guild + 1), guild).is_none());
+        assert!(roster_room(Some(ROOM), Some(ROOM.channel), None, guild + 1).is_none());
+        assert!(roster_room(Some(ROOM), Some(ROOM.channel), None, guild) == Some(ROOM));
+        assert!(roster_room(Some(ROOM), Some(ROOM.channel + 1), Some(guild + 1), guild) == Some(ROOM));
     }
 
     #[test]

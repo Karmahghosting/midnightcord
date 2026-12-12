@@ -16,7 +16,7 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::Event;
 
-use crate::guild_roster::{RosterValue, read_roster};
+use crate::guild_roster::{RosterValue, read_roster, roster_room};
 use crate::native_view::{MenuOffer, active_tick};
 use crate::stats::{Location, MAX_STORAGE_BYTES, MAX_TOTALS, Room, Totals, Tracker, Update, format_seconds, is_id};
 
@@ -208,11 +208,11 @@ impl RosterValue for Value {
 }
 
 fn observe_guild_roster(tracker: &mut Tracker, value: &Value, owner: u64, now: u64) {
-    let room = tracker.room().or_else(|| {
-        let place = current_place();
-        Some(Room { channel: place.channel?, guild: Some(place.guild?) })
-    });
-    if let Some(room) = room
+    let Some(guild) = id(value, "id") else { return };
+    let active = tracker.room();
+    if active.is_some_and(|room| room.guild != Some(guild)) { return; }
+    let place = current_place();
+    if let Some(room) = roster_room(active, place.channel, place.guild, guild)
         && let Some((own, peers)) = read_roster(value, owner, room)
         && let Some(device) = device_tag(&own)
     {
