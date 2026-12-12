@@ -127,6 +127,19 @@ impl Journal {
         if account.is_some() && self.account == account { self.room } else { None }
     }
 
+    pub(crate) fn end_on_batch_transition(&mut self, account: u64, device: u64, location: Location, now: u64) -> bool {
+        let Some(room) = self.room(Some(account)) else { return false };
+        let changed = match location {
+            Location::Joined(next) => next != room && next.guild == room.guild,
+            Location::Left(guild) => guild == room.guild,
+        };
+        if !changed || self.device != Some(device) {
+            return false;
+        }
+        self.own_state(account, device, Location::Left(room.guild), now);
+        true
+    }
+
     pub(crate) fn observes(&self, user: u64, location: Location) -> bool {
         let Some(room) = self.room else { return false };
         match location {
@@ -386,6 +399,21 @@ mod tests {
         journal.own_state(1, 456, Location::Joined(SECOND), 3_000);
         journal.set_account(Some(2));
         assert_eq!(journal.room(Some(2)), None);
+        assert!(actions(&journal).is_empty());
+    }
+
+    #[test]
+    fn a_batch_can_only_end_the_current_call_for_the_exact_account_and_device() {
+        let mut journal = joined();
+        let move_out = Location::Joined(SECOND);
+        assert!(!journal.end_on_batch_transition(2, 123, move_out, 2_000));
+        assert!(!journal.end_on_batch_transition(1, 456, move_out, 2_000));
+        assert!(!journal.end_on_batch_transition(1, 123, Location::Joined(ROOM), 2_000));
+        assert!(!journal.end_on_batch_transition(1, 123, Location::Left(Some(900)), 2_000));
+        assert_eq!(journal.room(Some(1)), Some(ROOM));
+        assert!(journal.end_on_batch_transition(1, 123, move_out, 2_000));
+        assert_eq!(journal.room(Some(1)), None);
+        assert!(!journal.end_on_batch_transition(1, 123, Location::Joined(SECOND), 2_001));
         assert!(actions(&journal).is_empty());
     }
 

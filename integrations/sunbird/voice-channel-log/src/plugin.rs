@@ -12,6 +12,7 @@ use std::{
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
+use crate::voice_batch::{BatchValue, VoiceBatchFeed, read_batch};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
@@ -80,6 +81,7 @@ struct LogPanel {
 struct State {
     subscriptions: Vec<Subscription>,
     soundboard: SoundboardFeed<Subscription>,
+    voice_batch: VoiceBatchFeed<Subscription>,
     menu: Option<MenuHandle>,
     header: Option<Mounted>,
     tried_header: bool,
@@ -102,6 +104,11 @@ impl State {
 
     fn refresh(&mut self, account: Option<u64>) {
         let room = self.journal.room(account);
+        // A batch can carry its guild on the envelope or on each row.
+        self.voice_batch.update(account.zip(room), self.filters.is_some(), |tag, _| {
+            let scope = Filter { channel: None, guild: None, author: None };
+            subscribe(tag, Event::VoiceStateUpdateBatch.name(), scope).ok()
+        });
         self.soundboard.update(account.zip(room), self.filters.is_some_and(|filters| filters.soundboard), |tag, room| {
             subscribe(tag, EFFECT_EVENT, Filter { channel: Some(room.channel), guild: room.guild, author: None }).ok()
         });
@@ -226,6 +233,24 @@ fn field_id(payload: &Value, field: &str) -> Option<u64> {
     payload.get(field)?.unsigned().filter(|&id| id != 0)
 }
 
+impl BatchValue for Value {
+    fn array_items(&self) -> Option<Vec<Self>> {
+        (self.kind() == Kind::Array).then(|| self.items())
+    }
+
+    fn field(&self, key: &str) -> Option<Self> {
+        self.get(key)
+    }
+
+    fn id(&self) -> Option<u64> {
+        self.unsigned().filter(|&id| id != 0)
+    }
+
+    fn is_null(&self) -> bool {
+        self.kind() == Kind::Null
+    }
+}
+
 fn device_tag(payload: &Value) -> Option<u64> {
     let value = payload.get("session_id")?.text()?;
     if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) { return None; }
@@ -265,6 +290,49 @@ fn member_name(payload: &Value) -> Option<String> {
         .take(64)
         .collect();
     (!clean.trim().is_empty()).then_some(clean)
+}
+
+fn observe_peer(
+    journal: &mut Journal,
+    room: Room,
+    user: u64,
+    location: Location,
+    voice: &Value,
+    now: u64,
+    filters: Filters,
+) {
+    if !journal.observes(user, location) {
+        return;
+    }
+    let (name, flags) = match location {
+        Location::Joined(joined) if joined == room => (member_name(voice), read_flags(voice)),
+        _ => (None, Flags::default()),
+    };
+    journal.observe(user, location, flags, name, now, filters);
+}
+
+fn observe_batch(
+    journal: &mut Journal,
+    account: u64,
+    room: Room,
+    payload: &Payload,
+    now: u64,
+    filters: Filters,
+) {
+    let Some(rows) = read_batch(payload.json(), room) else {
+        return;
+    };
+    // Apply a verified local exit first, before accepting any peer rows in the same batch.
+    for row in rows.iter().filter(|row| row.user == account) {
+        if let Some(device) = device_tag(&row.value)
+            && journal.end_on_batch_transition(account, device, row.location, now)
+        {
+            return;
+        }
+    }
+    for row in rows.iter().filter(|row| row.user != account) {
+        observe_peer(journal, room, row.user, row.location, &row.value, now, filters);
+    }
 }
 
 fn update(change: impl FnOnce(&mut State, Option<u64>)) {
@@ -341,28 +409,23 @@ impl Plugin for MidnightcordVoiceChannelLog {
                     if let Some(device) = device_tag(&voice) {
                         state.journal.own_state(account, device, location, now);
                     }
-                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
-                    && state.journal.observes(user, location)
-                {
-                    let name = match location {
-                        Location::Joined(joined) if joined == room => member_name(&voice),
-                        _ => None,
-                    };
-                    state.journal.observe(user, location, read_flags(&voice), name, now, filters);
+                } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
+                    observe_peer(&mut state.journal, room, user, location, &voice, now, filters);
                 }
-            } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters)
-                && state.soundboard.owns(tag, account, room)
-                && payload.event() == EFFECT_EVENT
-            {
-                let effect = payload.json();
-                if let Some(user) = soundboard_sender(
-                    room,
-                    field_id(&effect, "guild_id"),
-                    field_id(&effect, "channel_id"),
-                    field_id(&effect, "user_id"),
-                    field_id(&effect, "sound_id"),
-                ) {
-                    state.journal.soundboard(account, room, user, host::now(), filters);
+            } else if let (Some(room), Some(filters)) = (state.journal.room(Some(account)), state.filters) {
+                if state.voice_batch.owns(tag, account, room) && payload.event() == Event::VoiceStateUpdateBatch.name() {
+                    observe_batch(&mut state.journal, account, room, payload, host::now(), filters);
+                } else if state.soundboard.owns(tag, account, room) && payload.event() == EFFECT_EVENT {
+                    let effect = payload.json();
+                    if let Some(user) = soundboard_sender(
+                        room,
+                        field_id(&effect, "guild_id"),
+                        field_id(&effect, "channel_id"),
+                        field_id(&effect, "user_id"),
+                        field_id(&effect, "sound_id"),
+                    ) {
+                        state.journal.soundboard(account, room, user, host::now(), filters);
+                    }
                 }
             }
         });

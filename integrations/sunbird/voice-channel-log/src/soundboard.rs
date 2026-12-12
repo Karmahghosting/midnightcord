@@ -1,50 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::journal::Room;
+use crate::room_feed::RoomFeed;
 
 const FIRST_TAG: u32 = 8;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const EFFECT_EVENT: &str = "VOICE_CHANNEL_EFFECT_SEND";
 
-pub(crate) struct SoundboardFeed<Lease> {
-    scope: Option<(u64, Room)>,
-    subscription: Option<(u32, Lease)>,
-    next_tag: u32,
-}
-
-impl<Lease> Default for SoundboardFeed<Lease> {
-    fn default() -> Self {
-        Self { scope: None, subscription: None, next_tag: FIRST_TAG }
-    }
-}
-
-impl<Lease> SoundboardFeed<Lease> {
-    pub(crate) fn update(
-        &mut self,
-        owner_room: Option<(u64, Room)>,
-        enabled: bool,
-        subscribe: impl FnOnce(u32, Room) -> Option<Lease>,
-    ) {
-        let scope = owner_room.filter(|&(account, room)| enabled && account != 0
-            && room.channel != 0 && room.guild.is_some_and(|guild| guild != 0));
-        if self.scope == scope {
-            return;
-        }
-
-        self.subscription = None;
-        self.scope = scope;
-        if let Some((_, room)) = scope {
-            let tag = self.next_tag;
-            self.next_tag = tag.checked_add(1).unwrap_or(FIRST_TAG);
-            self.subscription = subscribe(tag, room).map(|lease| (tag, lease));
-        }
-    }
-
-    pub(crate) fn owns(&self, tag: u32, owner: u64, room: Room) -> bool {
-        self.scope == Some((owner, room))
-            && self.subscription.as_ref().is_some_and(|(active, _)| *active == tag)
-    }
-}
+pub(crate) type SoundboardFeed<Lease> = RoomFeed<Lease, FIRST_TAG>;
 
 pub(crate) fn soundboard_sender(
     expected: Room,
@@ -107,15 +70,15 @@ mod tests {
         feed.update(Some((1, ROOM)), true, |_, _| unreachable!());
         feed.update(Some((2, ROOM)), true, subscribe);
         assert!(!feed.owns(tag, 2, ROOM));
-        assert!(feed.owns(tag + 1, 2, ROOM));
+        assert!(feed.owns(tag + 2, 2, ROOM));
         assert_eq!(dropped.borrow().as_slice(), [tag]);
 
         feed.update(Some((2, ANOTHER)), true, subscribe);
-        assert!(!feed.owns(tag + 1, 2, ANOTHER));
-        assert!(feed.owns(tag + 2, 2, ANOTHER));
-        feed.update(Some((2, ANOTHER)), false, |_, _| unreachable!());
         assert!(!feed.owns(tag + 2, 2, ANOTHER));
-        assert_eq!(dropped.borrow().as_slice(), [tag, tag + 1, tag + 2]);
+        assert!(feed.owns(tag + 4, 2, ANOTHER));
+        feed.update(Some((2, ANOTHER)), false, |_, _| unreachable!());
+        assert!(!feed.owns(tag + 4, 2, ANOTHER));
+        assert_eq!(dropped.borrow().as_slice(), [tag, tag + 2, tag + 4]);
     }
 
     #[test]
@@ -127,6 +90,6 @@ mod tests {
         feed.update(Some((1, ROOM)), true, |_, _| unreachable!());
         feed.update(Some((1, ROOM)), false, |_, _| unreachable!());
         feed.update(Some((1, ROOM)), true, |_, _| Some(()));
-        assert!(feed.owns(FIRST_TAG + 1, 1, ROOM));
+        assert!(feed.owns(FIRST_TAG + 2, 1, ROOM));
     }
 }
