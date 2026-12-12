@@ -810,6 +810,107 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             });
         }
 
+        function editSelection(folder: Folder, visible: IsCurrent, back: () => void) {
+            void runForAccount(accountId, visible, async valid => {
+                const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                if (!snapshot || !valid()) return;
+                if (!unchangedFolder(load(accountId).folders, folder)) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
+
+                const original = new Set(folder.selected);
+                const selected = new Set(original);
+                const items = snapshot.gifs.map(gif => {
+                    const name = label(gif);
+                    return { id: favoriteFingerprint(gif), name, search: browseSearchKey(name), gif };
+                });
+                const available = new Set(items.map(item => item.id));
+                let query = "";
+                let selectedOnly = false;
+
+                async function saveSelection(viewIsCurrent: IsCurrent) {
+                    const added = items.filter(item => selected.has(item.id) && !original.has(item.id)).map(item => item.gif);
+                    const removedAbsent = new Set(folder.selected.filter(id => !available.has(id) && !selected.has(id)));
+                    const saved = [...selected];
+                    let updated = false;
+                    await runForAccount(accountId, viewIsCurrent, async valid => {
+                        if (added.length || removedAbsent.size) {
+                            const latest = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
+                            if (!latest || !valid()) return;
+                            const reappeared = removedAbsent.size && latest.gifs.some(gif => removedAbsent.has(favoriteFingerprint(gif)));
+                            if (!confirmedNativeGifSelection(added, latest.gifs) || reappeared) {
+                                return "Les favoris Discord ont changé. Rouvrez le dossier pour vérifier vos choix.";
+                            }
+                        }
+                        const registry = load(accountId);
+                        const target = unchangedFolder(registry.folders, folder);
+                        if (!target) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
+                        target.selected = saved;
+                        save(accountId, registry);
+                        updated = true;
+                        return "Sélection du dossier enregistrée.";
+                    }, report);
+                    if (updated && viewIsCurrent()) back();
+                }
+
+                function toggle(id: string, offset: number) {
+                    if (selected.has(id)) selected.delete(id);
+                    else if (selected.size < maxSunbirdGifShareItems) selected.add(id);
+                    else return report("Sélectionnez 1 000 GIF maximum dans ce dossier.");
+                    show(offset);
+                }
+
+                function show(offset = 0) {
+                    const needle = browseSearchKey(query);
+                    const matches = items.filter(item => (!selectedOnly || selected.has(item.id)) && item.search.includes(needle));
+                    const missing = [...selected].filter(id => !available.has(id));
+                    const start = Math.min(offset, Math.max(0, Math.ceil(matches.length / gifsPerBrowsePage) - 1) * gifsPerBrowsePage);
+                    const changed = selected.size !== original.size || folder.selected.some(id => !selected.has(id));
+                    present(`Modifier la sélection · ${folder.name}`, ({ visible, button, guard }) => {
+                        const sections: FolderSection[] = [
+                            { type: "text", text: `${selected.size} GIF sélectionné${selected.size === 1 ? "" : "s"}` },
+                            { type: "input", label: "Rechercher parmi mes favoris", maxLength: maxBrowseSearchLength, initial: query,
+                                onSubmit: guard(value => {
+                                    if (typeof value !== "string" || value.length > maxBrowseSearchLength || unsafeBrowseText.test(value)) {
+                                        return report("Saisissez une recherche sur une seule ligne.");
+                                    }
+                                    query = value.trim();
+                                    show();
+                                }) },
+                            { type: "buttons", buttons: [
+                                button(selectedOnly ? "Afficher tous les favoris" : "Afficher seulement ma sélection", () => { selectedOnly = !selectedOnly; show(); }),
+                                ...(missing.length ? [button(`Retirer les GIF absents · ${missing.length}`, () => {
+                                    for (const id of missing) selected.delete(id);
+                                    show(start);
+                                })] : []),
+                                ...(changed ? [button("Enregistrer la sélection", () => { void saveSelection(visible); })] : []),
+                                button("Annuler les modifications", back)
+                            ] }
+                        ];
+                        if (!matches.length) sections.push({ type: "text", text: "Aucun favori ne correspond à cette sélection." });
+                        for (const item of matches.slice(start, start + gifsPerBrowsePage)) {
+                            const { gif, id, name } = item;
+                            const action = selected.has(id) ? "Retirer" : "Sélectionner";
+                            const image = host.ui.supportsPageImages === true ? sunbirdGifPreview(gif) : undefined;
+                            const buttons = [button(`${action} ${name}`, () => toggle(id, start))];
+                            if (image) buttons.push(button(`Aperçu ${name}`, () => present(name, ({ button }) => [
+                                image,
+                                { type: "buttons", buttons: [
+                                    button(`${action} ce GIF`, () => toggle(id, start)), button("Retour à la sélection", () => show(start))
+                                ] }
+                            ])));
+                            sections.push({ type: "buttons", buttons });
+                        }
+                        const navigation = [];
+                        if (start) navigation.push(button("Page précédente", () => show(start - gifsPerBrowsePage)));
+                        if (start + gifsPerBrowsePage < matches.length) navigation.push(button("Page suivante", () => show(start + gifsPerBrowsePage)));
+                        if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
+                        return sections;
+                    });
+                }
+
+                show();
+            }, report);
+        }
+
         function render(folderId?: string, offset = 0) {
             if (!bound()) return;
             const { folders } = load(accountId);
@@ -837,7 +938,10 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                     });
                     sections.push({ type: "buttons", buttons: [
                         ...(folder.selected.length ? [button("Parcourir les GIF de ce dossier", () => browse(folder, visible, () => render(folder.id, offset)))] : []),
-                        button("Modifier la sélection", () => apply(valid => editFolder(accountId, valid, folder))),
+                        button("Modifier la sélection", () => {
+                            if (canEnterName && host.ui.supportsRevocablePageOnClose === true) editSelection(folder, visible, () => render(folder.id, offset));
+                            else apply(valid => editFolder(accountId, valid, folder));
+                        }),
                         ...(offerFile && folder.selected.length ? [button("Exporter ce dossier GIF", () => {
                             void runForAccount(accountId, visible, valid => exportFolders(accountId, valid, folder), report);
                         })] : []),

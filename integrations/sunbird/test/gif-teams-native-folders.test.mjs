@@ -220,6 +220,91 @@ test("native settings create, select, rename, move and delete folders without di
     assert.equal(tool.pages.slice(0, -1).every(page => page.revoked), true);
 });
 
+test("the native folder editor searches and previews actual favorites and persists only the confirmed local draft", async () => {
+    const first = gif(1);
+    const missing = gif(99);
+    const picked = { ...gif(8), url: "https://tenor.com/view/f%C3%AAte-dossier?param=opaque", src: "https://media.tenor.com/fete.gif", format: 1 };
+    const own = [{ name: "Dossier", selected: [fingerprint(first), fingerprint(missing)] }];
+    const other = [{ name: "Autre", selected: [fingerprint(gif(98))] }];
+    const tool = fixture({ [firstAccount]: own, [secondAccount]: other }, { nativeManager: "input", nativeClose: true, nativeImages: true });
+    tool.setFavorites(firstAccount, [first, ...Array.from({ length: 6 }, (_value, index) => gif(index + 2)), picked]);
+    await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+    managerButton(tool.pages.at(-1), "Dossier · 2 GIF").onPress();
+    managerButton(tool.pages.at(-1), "Modifier la sélection").onPress();
+    await setImmediate();
+    const old = tool.pages.at(-1);
+    const labels = () => tool.pages.at(-1).sections.flatMap(section => (section.buttons ?? []).map(button => button.label));
+    assert.ok(labels().includes("Retirer tenor.com/view/gif-1"));
+    assert.ok(labels().includes("Retirer les GIF absents · 1"));
+    assert.ok(!labels().includes("Enregistrer la sélection"));
+    managerButton(old, "Page suivante").onPress();
+    assert.ok(labels().includes("Sélectionner tenor.com/view/fête-dossier"));
+    assert.doesNotMatch(JSON.stringify(tool.pages.at(-1)), /opaque/u);
+
+    const search = managerInput(tool.pages.at(-1), "Rechercher parmi mes favoris");
+    search.onSubmit("fete");
+    assert.equal(managerInput(tool.pages.at(-1), "Rechercher parmi mes favoris").initial, "fete");
+    assert.ok(!labels().includes("Sélectionner tenor.com/view/gif-7"));
+    managerButton(tool.pages.at(-1), "Aperçu tenor.com/view/fête-dossier").onPress();
+    assert.deepEqual(tool.pages.at(-1).sections[0], { type: "image", url: picked.src, width: 120, height: 80 });
+    managerButton(tool.pages.at(-1), "Sélectionner ce GIF").onPress();
+    assert.deepEqual(tool.favoriteReads, [firstAccount]);
+    assert.deepEqual(tool.writes, []);
+    managerButton(tool.pages.at(-1), "Enregistrer la sélection").onPress();
+    await setImmediate();
+    assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+    assert.equal(tool.writes.length, 1);
+    assert.equal(tool.writes[0].key, storagePrefix + firstAccount);
+    assert.deepEqual(tool.folders(firstAccount)[0].selected, [fingerprint(first), fingerprint(missing), fingerprint(picked)]);
+    assert.deepEqual(tool.folders(secondAccount), other);
+    assert.equal(tool.pages.at(-1).title, "Dossier");
+    old.onClose();
+    assert.equal(tool.pages.at(-1).revoked, false);
+});
+
+test("the native folder draft can remove absent GIFs explicitly and discard or reject stale edits", async t => {
+    for (const situation of ["remove absent", "favorite reappeared", "discard", "folder changed", "favorite removed", "preview changed", "account changed", "closed before save"]) {
+        await t.test(situation, async () => {
+            const first = gif(1), other = gif(2), missing = gif(99);
+            const own = [{ name: "Dossier", selected: [fingerprint(first), fingerprint(missing)] }];
+            const tool = fixture({ [firstAccount]: own }, { nativeManager: "input", nativeClose: true });
+            tool.setFavorites(firstAccount, [first, other]);
+            await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+            managerButton(tool.pages.at(-1), "Dossier · 2 GIF").onPress();
+            managerButton(tool.pages.at(-1), "Modifier la sélection").onPress();
+            await setImmediate();
+            const edit = tool.pages.at(-1);
+            if (situation === "remove absent" || situation === "favorite reappeared") managerButton(edit, "Retirer les GIF absents · 1").onPress();
+            else managerButton(edit, "Sélectionner tenor.com/view/gif-2").onPress();
+            const draft = tool.pages.at(-1);
+            assert.deepEqual(tool.writes, []);
+            if (situation === "discard") {
+                managerButton(draft, "Annuler les modifications").onPress();
+                assert.equal(tool.pages.at(-1).title, "Dossier");
+                assert.deepEqual(tool.folders(firstAccount), own);
+                return;
+            }
+            const changed = [{ name: "Nouveau nom", selected: own[0].selected }];
+            if (situation === "folder changed") tool.replaceFolders(firstAccount, changed);
+            if (situation === "favorite removed") tool.setFavorites(firstAccount, [first]);
+            if (situation === "favorite reappeared") tool.setFavorites(firstAccount, [first, other, missing]);
+            if (situation === "preview changed") tool.setFavorites(firstAccount, [first, { ...other, height: 160 }]);
+            if (situation === "account changed") tool.switchTo(secondAccount);
+            managerButton(draft, "Enregistrer la sélection").onPress();
+            if (situation === "closed before save") draft.onClose();
+            await setImmediate();
+            if (situation === "remove absent") {
+                assert.deepEqual(tool.folders(firstAccount)[0].selected, [fingerprint(first)]);
+                assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+            } else {
+                assert.deepEqual(tool.writes, []);
+                assert.deepEqual(tool.folders(firstAccount), situation === "folder changed" ? changed : own);
+                assert.equal(tool.folders(secondAccount), undefined);
+            }
+        });
+    }
+});
+
 test("native folder browsing filters current favorites before inserting a GIF once in the original draft", async () => {
     const first = { ...gif(1), url: "https://tenor.com/view/f%C3%AAte-dossier?param=opaque", src: "https://media.tenor.com/fete.gif", format: 1 };
     const favorites = [first, ...Array.from({ length: 6 }, (_value, index) => gif(index + 2))];
