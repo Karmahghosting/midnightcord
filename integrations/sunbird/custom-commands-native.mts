@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { maxBody, maxName, type Tag } from "./custom-command-tags.mts";
+import { maxBody, maxName, maxParameter, parseTemplate, renderTag, tagParameters, type Tag } from "./custom-command-tags.mts";
 
 type Page = { revoke(): void; };
 type Button = { label: string; onPress(): void; danger?: boolean; };
@@ -11,7 +11,9 @@ type Section =
 
 export interface CustomCommandsNativeUi {
     supportsRevocablePageInput?: true;
-    openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+    supportsRevocablePageOnClose?: true;
+    openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
+    copy?(text: string): void;
     chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
     toast?(message: string): void;
 }
@@ -48,6 +50,7 @@ function splitBody(text: string): [string, string] {
 export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services: Services) {
     if (ui.supportsRevocablePageInput !== true || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
+    const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
     let view: { page?: Page; } | undefined;
     const report = (text: string) => { try { ui.toast?.(text.replaceAll("`", "")); } catch { } };
 
@@ -81,7 +84,10 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
                 };
             }
             try {
-                const page = open({ title, sections: build(guard, current) });
+                const page = open({
+                    title, sections: build(guard, current),
+                    ...(ui.supportsRevocablePageOnClose === true && { onClose() { if (view === ticket) view = undefined; } })
+                });
                 if (current()) ticket.page = page;
                 else page.revoke();
             } catch {
@@ -130,11 +136,78 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
             show(selected.name, guard => [
                 { type: "text", text: displayBody(selected.body) },
                 { type: "buttons", buttons: [
+                    ...(copy ? [{ label: "Utiliser le modèle", onPress: guard(() => useModel(offset, selected, copy)) }] : []),
                     { label: "Modifier le modèle", onPress: guard(() => editor(offset, selected)) },
                     { label: "Supprimer le modèle…", onPress: guard(() => confirmDelete(offset, selected)), danger: true },
                     { label: "Retour aux modèles", onPress: guard(() => list(offset)) }
                 ] }
             ]);
+        }
+
+        function useModel(offset: number, tag: Tag, copyResult: (text: string) => void) {
+            const placeholders = parseTemplate(tag.body);
+            if (!placeholders) return;
+            const parameters = [...tagParameters(placeholders)];
+            const values = new Map<string, string>();
+
+            const back = () => detail(tag.name, offset);
+            function stillStored() {
+                if (services.list(account).some(current => current.name === tag.name && current.body === tag.body)) return true;
+                report("Ce modèle a changé. Rouvre-le avant de l’utiliser.");
+                back();
+                return false;
+            }
+
+            function step(position: number) {
+                if (!stillStored()) return;
+                const current = parameters[position];
+                if (!current) return preview();
+                const [name, required] = current;
+                const title = "Paramètre " + (position + 1) + " sur " + parameters.length;
+                show(title, guard => [
+                    { type: "input", label: name, initial: values.get(name) ?? "", maxLength: maxParameter,
+                        onSubmit: guard(value => {
+                            if (typeof value !== "string" || value.length > maxParameter || unsupportedInput.test(value)) {
+                                return report("Entre une valeur sur une seule ligne, de 256 caractères maximum.");
+                            }
+                            values.set(name, value);
+                            step(position + 1);
+                        })
+                    },
+                    { type: "buttons", buttons: [
+                        ...(!required ? [{ label: "Utiliser la valeur par défaut", onPress: guard(() => {
+                            values.delete(name);
+                            step(position + 1);
+                        }) }] : []),
+                        { label: "Retour", onPress: guard(() => position > 0 ? step(position - 1) : back()) }
+                    ] }
+                ]);
+            }
+
+            const preview = () => {
+                const result = renderTag(tag, placeholders, values);
+                show("Aperçu de " + tag.name, guard => {
+                    const buttons: Button[] = [];
+                    if ("preview" in result) buttons.push({
+                        label: "Copier le texte",
+                        onPress: guard(() => {
+                            if (!stillStored()) return;
+                            try {
+                                copyResult(result.preview);
+                                report("Texte copié. Tu peux le coller dans le composeur.");
+                            } catch { report("Impossible de copier le texte."); }
+                        })
+                    });
+                    if (parameters.length) buttons.push({
+                        label: "Retour aux paramètres", onPress: guard(() => step(parameters.length - 1))
+                    });
+                    buttons.push({ label: "Retour au modèle", onPress: guard(back) });
+                    return [{ type: "text", text: "preview" in result ? result.preview : result.error.replaceAll("\x60", "") },
+                        { type: "buttons", buttons }];
+                });
+            };
+
+            step(0);
         }
 
         function confirmDelete(offset: number, tag: Tag) {

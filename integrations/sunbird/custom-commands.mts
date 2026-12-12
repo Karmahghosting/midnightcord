@@ -8,8 +8,8 @@ import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import {
     cleanName, maxBody, maxDistinctPlaceholders, maxName, maxParameter, maxTags, parameterPattern, parseTemplate,
-    readClassicTagSettings, readNativeTagSettings, readTags, serializeTagSettings,
-    type Placeholder, type SunbirdTagSettingsStore, type Tag
+    readClassicTagSettings, readNativeTagSettings, readTags, renderTag, serializeTagSettings, tagParameters,
+    type SunbirdTagSettingsStore, type Tag
 } from "./custom-command-tags.mts";
 import { createNativeCustomCommands, type CustomCommandsNativeUi, type TagMutation, type TagResult } from "./custom-commands-native.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -44,7 +44,6 @@ interface Host {
     };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui?: CustomCommandsNativeUi & {
-        copy?(text: string): void;
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
@@ -55,7 +54,6 @@ interface Host {
 const storagePrefix = "midnightcord.tags.v1:";
 const aliasPrefix = "mc-tag-";
 const maxValues = 1_600;
-const maxPreview = 2_000;
 
 function record(value: unknown): Record<string, unknown> | undefined {
     if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -82,29 +80,6 @@ function parseValues(raw: unknown) {
         values.set(name, value);
     }
     return values;
-}
-
-function renderTag(
-    tag: Tag, placeholders: readonly Placeholder[], values: ReadonlyMap<string, string>
-): { preview: string; } | { error: string; } {
-    const names = new Set(placeholders.map(placeholder => placeholder.name));
-    for (const name of values.keys()) {
-        if (!names.has(name)) return { error: `Paramètre inconnu \`${name}\`.` };
-    }
-    const missing = new Set(placeholders
-        .filter(placeholder => placeholder.defaultValue === undefined && !values.has(placeholder.name))
-        .map(placeholder => placeholder.name));
-    if (missing.size) return { error: `Renseigne ${[...missing].map(name => `\`${name}\``).join(", ")} avant l’aperçu.` };
-
-    let output = "";
-    let offset = 0;
-    for (const placeholder of placeholders) {
-        output += tag.body.slice(offset, placeholder.start) + (values.get(placeholder.name) ?? placeholder.defaultValue ?? "");
-        offset = placeholder.end;
-    }
-    const preview = (output + tag.body.slice(offset)).replaceAll("\\n", "\n");
-    if (preview.length > maxPreview) return { error: "L’aperçu dépasse 2 000 caractères." };
-    return preview.trim() ? { preview } : { error: "L’aperçu du modèle est vide." };
 }
 
 function previewTag(tag: Tag, rawValues: unknown) {
@@ -205,10 +180,7 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
             if (reserved.has(name) || aliases.has(name)) continue;
             const placeholders = parseTemplate(tag.body);
             if (!placeholders) continue;
-            const parameters = new Map<string, boolean>();
-            for (const placeholder of placeholders) {
-                parameters.set(placeholder.name, !!parameters.get(placeholder.name) || placeholder.defaultValue === undefined);
-            }
+            const parameters = tagParameters(placeholders);
             if (parameters.has(localOption.name)) continue;
             const options: CommandOption[] = Array.from(parameters, ([name, required]) => ({
                 name, description: name, type: "text", maxLength: maxParameter, required
@@ -447,7 +419,7 @@ export function registerCustomCommands(host: Host, preferences: { enabled?: bool
     } : undefined;
     return {
         title: "CustomCommands",
-        description: "Gère les modèles de texte de ton compte Discord.",
+        description: "Gère les modèles de texte de ton compte et prépare leur résultat à coller dans le composeur.",
         ...(native && { buttons: [{ label: native.label, onPress: native.openManager }] }),
         refresh,
         cloudTags

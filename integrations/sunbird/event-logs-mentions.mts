@@ -15,18 +15,20 @@ type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
 type MentionKind = "received" | "edited";
-type Filter = "all" | MentionKind;
-type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; deleted?: true; };
+type Filter = "all" | "unread" | MentionKind;
+type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deleted?: true; };
 type Preview = { entry: Entry; expiresAt?: number; };
 type Session = { scope: MessageLogScope; expiresAt: number; filter: Filter; pending: Set<string>; entries: Map<string, Entry>; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
+type Header = { remove?(): void; };
 
 interface Host {
     settings: { define(schema: {
         eventLogsMentionsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        eventLogsMentionsHeader?: { type: "switch"; title: string; default: boolean; onChange(): void; };
         eventLogsMentionsOpen: { type: "button"; title: string; onPress(): void; };
         eventLogsMentionsClear: { type: "button"; title: string; onPress(): void; };
-    }): { readonly eventLogsMentionsEnabled: boolean; }; };
+    }): { readonly eventLogsMentionsEnabled: boolean; readonly eventLogsMentionsHeader?: boolean; }; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
@@ -37,7 +39,9 @@ interface Host {
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        addHeaderButton?(options: { label: string; icon: string; onPress(): void; }): () => void;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         copy?(text: string): void;
@@ -59,6 +63,7 @@ const previewLifetimeMs = 30_000;
 const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b|\[[a-f\d]*:[a-f\d:.]+\]/iu;
 const filterLabels: Record<Filter, string> = {
     all: "Toutes les mentions",
+    unread: "Mentions non lues",
     received: "Nouveaux messages",
     edited: "Messages modifiés"
 };
@@ -87,7 +92,7 @@ function previewText(value: unknown) {
 
 function sortedEntries(expected: Session) {
     return Array.from(expected.entries.values())
-        .filter(entry => expected.filter === "all" || entry.kind === expected.filter)
+        .filter(entry => expected.filter === "all" || entry.kind === expected.filter || (expected.filter === "unread" && entry.unread))
         .sort((left, right) => right.receivedAt - left.receivedAt
             || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
 }
@@ -163,6 +168,7 @@ export function registerEventLogsMentions(host: Host) {
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
+    const addHeader = typeof ui.addHeaderButton === "function" ? ui.addHeaderButton.bind(ui) : undefined;
     const copy = ui.copy.bind(ui);
     const logStore: MessageLogStores = stores;
     const sql = logStore.sql.bind(logStore);
@@ -177,8 +183,19 @@ export function registerEventLogsMentions(host: Host) {
     let exportInFlight = false;
     let editsAvailable = false;
     let view = 0;
+    let header: Header | undefined;
     const settings = host.settings.define({
-        eventLogsMentionsEnabled: { type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange: stop },
+        eventLogsMentionsEnabled: {
+            type: "switch", title: "Autoriser un journal local des mentions", default: false, onChange() {
+                stop();
+                refreshHeader();
+            }
+        },
+        ...(addHeader && {
+            eventLogsMentionsHeader: {
+                type: "switch" as const, title: "Afficher le journal des mentions dans l’en-tête", default: false, onChange: refreshHeader
+            }
+        }),
         eventLogsMentionsOpen: { type: "button", title: "Ouvrir le journal des mentions", onPress: openMentions },
         eventLogsMentionsClear: {
             type: "button", title: "Arrêter et effacer le journal des mentions", onPress() {
@@ -197,12 +214,16 @@ export function registerEventLogsMentions(host: Host) {
         } catch { }
     }
 
-    function close() {
+    function forgetView() {
         view++;
         copyInFlight = undefined;
         preview = undefined;
-        const previous = page;
         page = undefined;
+    }
+
+    function close() {
+        const previous = page;
+        forgetView();
         try { previous?.revoke(); } catch { }
     }
 
@@ -269,6 +290,22 @@ export function registerEventLogsMentions(host: Host) {
         }
     }
 
+    function refreshHeader() {
+        if (!active || settings.eventLogsMentionsEnabled !== true || settings.eventLogsMentionsHeader !== true) {
+            const previous = header;
+            header = undefined;
+            try { previous?.remove?.(); } catch { }
+            return;
+        }
+        if (!addHeader || header) return;
+        const mounted: Header = header = {};
+        try {
+            mounted.remove = addHeader({ label: title, icon: "res://ic_mana_link", onPress() {
+                if (header === mounted) openMentions();
+            } });
+        } catch { header = undefined; }
+    }
+
     function openMentions() {
         const scope = selected();
         if (scope) void acquire(scope);
@@ -311,7 +348,7 @@ export function registerEventLogsMentions(host: Host) {
                 witness = await readMentionWitness(expected.scope, id, authorId, edited);
             }
             if (witness !== "verified" || !current(expected)) return;
-            expected.entries.set(id, { id, authorId, receivedAt, kind: edited ? "edited" : "received" });
+            expected.entries.set(id, { id, authorId, receivedAt, kind: edited ? "edited" : "received", unread: true });
             if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
         } catch { }
         finally { expected.pending.delete(id); }
@@ -456,11 +493,15 @@ export function registerEventLogsMentions(host: Host) {
         const position = Math.min(index, last);
         const sections: Section[] = [];
         if (!entries.length) sections.push({ type: "text", text: expected.filter === "all"
-            ? "Aucune mention directe enregistrée." : "Aucune mention dans ce filtre." });
+            ? "Aucune mention directe enregistrée." : expected.filter === "unread" ? "Aucune mention non lue." : "Aucune mention dans ce filtre." });
         if (last > 0) sections.push({ type: "text", text: `Page ${position + 1} sur ${last + 1}` });
-        for (const entry of entries.slice(position * pageSize, (position + 1) * pageSize)) {
+        const displayed = entries.slice(position * pageSize, (position + 1) * pageSize);
+        for (const entry of displayed) {
             const label = entry.kind === "edited" ? "Mention dans un message modifié" : "Mention directe";
-            sections.push({ type: "text", text: `${label} · ${timestampUtc(entry.receivedAt)}${entry.deleted ? " · Message supprimé" : ""}` });
+            sections.push({
+                type: "text", text: `${label} · ${timestampUtc(entry.receivedAt)}${entry.deleted ? " · Message supprimé" : ""}`
+                    + (entry.unread ? " · Nouvelle" : "")
+            });
             if (!entry.deleted) sections.push({ type: "buttons", buttons: [
                 { label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } },
                 { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } }
@@ -471,20 +512,30 @@ export function registerEventLogsMentions(host: Host) {
         if (position > 0) navigation.push({ label: "Page précédente", onPress() { navigate(position - 1); } });
         if (position < last) navigation.push({ label: "Page suivante", onPress() { navigate(position + 1); } });
         sections.push({ type: "buttons", buttons: navigation });
-        if (editsAvailable) {
-            sections.push({ type: "text", text: `Filtre · ${filterLabels[expected.filter]}` });
-            sections.push({ type: "buttons", buttons: (["all", "received", "edited"] as const)
-                .filter(filter => filter !== expected.filter)
-                .map(filter => ({ label: filterLabels[filter], onPress() {
-                    if (!isVisible() || !current(expected)) return;
-                    expected.filter = filter;
-                    display(expected);
-                } }))
-            });
-        }
+        const unread = [...expected.entries.values()].filter(entry => entry.unread).length;
+        if (unread) sections.push({ type: "text", text: `Mentions non lues dans ce salon · ${unread}` });
+        if (displayed.some(entry => entry.unread)) sections.push({ type: "buttons", buttons: [{
+            label: "Marquer les mentions affichées comme lues", onPress() {
+                if (!isVisible() || !current(expected)) return;
+                for (const entry of displayed) if (expected.entries.get(entry.id) === entry) entry.unread = false;
+                display(expected, expected.filter === "unread" ? 0 : position);
+            }
+        }] });
+        sections.push({ type: "text", text: `Filtre · ${filterLabels[expected.filter]}` });
+        const filters: Filter[] = editsAvailable ? ["all", "unread", "received", "edited"] : ["all", "unread"];
+        sections.push({ type: "buttons", buttons: filters.filter(filter => filter !== expected.filter)
+            .map(filter => ({ label: filterLabels[filter], onPress() {
+                if (!isVisible() || !current(expected)) return;
+                expected.filter = filter;
+                display(expected);
+            } }))
+        });
         if (offer) sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
         try {
-            const shown = open({ title, sections });
+            const shown = open({
+                title, sections,
+                ...(ui.supportsRevocablePageOnClose === true && { onClose() { if (isVisible()) forgetView(); } })
+            });
             if (isVisible() && current(expected)) page = shown;
             else shown.revoke();
         } catch { }
@@ -552,7 +603,8 @@ export function registerEventLogsMentions(host: Host) {
         account = isSnowflake(id) ? id : null;
         stop();
     });
-    host.onUnload(() => { active = false; stop(); removeCommand?.(); });
+    host.onUnload(() => { active = false; stop(); refreshHeader(); removeCommand?.(); });
+    refreshHeader();
 
     return {
         title, description: "Garde les liens des mentions directes du salon actif pendant 30 minutes, après confirmation.",

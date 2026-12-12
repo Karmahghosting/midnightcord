@@ -187,7 +187,10 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     assert.equal(f.descriptor.ghostedEnabled.type, "switch");
     assert.equal(f.descriptor.ghostedOpen.type, "button");
     assert.equal(f.descriptor.iRememberYouEnabled.type, "switch");
-    assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message en cache"));
+    assert.ok(f.menuActions.some(action => action.label === "Aller à son dernier message"));
+    assert.equal(f.descriptor.channelTabsEnabled.type, "switch");
+    assert.equal(f.descriptor.channelTabsOpen.type, "button");
+    assert.ok(f.menuActions.some(action => action.label === "Ouvrir dans un nouvel onglet"));
     assert.ok(f.messageActions.some(action => action.label === "Prévisualiser l’invitation Discord"));
     assert.equal(f.descriptor.serverSearchEnabled.type, "switch");
     assert.equal(f.descriptor.serverSearchOpen.type, "button");

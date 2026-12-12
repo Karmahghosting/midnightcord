@@ -54,9 +54,14 @@ function fixture({
             ...((composer || migration || native) && { currentPlace: () => ({ ...place }) }),
             ...(native && {
                 supportsRevocablePageInput: true,
+                supportsRevocablePageOnClose: true,
                 chooseLocalFile,
                 openRevocablePage(spec) {
-                    const page = { ...spec, revoked: false, revoke() { this.revoked = true; } };
+                    const page = {
+                        ...spec, revoked: false,
+                        revoke() { this.revoked = true; },
+                        dismiss() { this.onClose?.(); }
+                    };
                     pages.push(page);
                     return page;
                 },
@@ -481,4 +486,80 @@ test("native Classic import requires an explicit replace choice and revokes conf
     await setImmediate();
     assert.equal(f.stored.get(key)[0].body, "Classic");
     assert.equal(f.state.writes, 2);
+});
+
+test("uses a saved model from the native manager without a command or writing to storage", () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    const body = "Bonjour {{nom}} !\\n{{ville=Lyon}}, {{nom}} et retour à {{ville=Paris}}.";
+    const f = fixture({ native: true, withCommands: false, stored: new Map([[key, [{ name: "salut", body }]]]) });
+    f.launcher.onPress();
+    f.press("salut");
+    f.press("Utiliser le modèle");
+    assert.equal(f.field("nom").maxLength, 256);
+    const oldInput = f.field("nom");
+    oldInput.onSubmit("Élo\nmalformé");
+    assert.match(f.notices.at(-1), /une seule ligne/);
+    oldInput.onSubmit("Élodie ; $&{{ville}}");
+    assert.equal(f.field("ville").initial, "");
+    oldInput.onSubmit("Ne doit pas remplacer");
+    f.press("Utiliser la valeur par défaut");
+    const fallback = "Bonjour Élodie ; $&{{ville}} !\nLyon, Élodie ; $&{{ville}} et retour à Paris.";
+    assert.equal(f.pages.at(-1).sections[0].text, fallback);
+    assert.deepEqual(f.copied, []);
+    f.press("Copier le texte");
+    assert.deepEqual(f.copied, [fallback]);
+
+    f.press("Retour aux paramètres");
+    f.field("ville").onSubmit("Marseille");
+    assert.equal(f.pages.at(-1).sections[0].text,
+        "Bonjour Élodie ; $&{{ville}} !\nMarseille, Élodie ; $&{{ville}} et retour à Marseille.");
+    assert.equal(f.state.writes, 0);
+    assert.equal(f.commands.size, 0);
+});
+
+test("copies models without parameters and rejects output beyond the shared length limit", () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    const tags = [
+        { name: "direct", body: "Envoi manuel\\nAvec une deuxième ligne." },
+        { name: "limite", body: "{{name}}".repeat(12) }
+    ];
+    const f = fixture({ native: true, withCommands: false, stored: new Map([[key, tags]]) });
+    f.module.buttons[0].onPress();
+    f.press("direct");
+    f.press("Utiliser le modèle");
+    f.press("Copier le texte");
+    assert.deepEqual(f.copied, ["Envoi manuel\nAvec une deuxième ligne."]);
+    f.press("Retour au modèle");
+    f.press("Retour aux modèles");
+    f.press("limite");
+    f.press("Utiliser le modèle");
+    f.field("name").onSubmit("x".repeat(256));
+    assert.match(f.pages.at(-1).sections[0].text, /dépasse 2 000 caractères/);
+    assert.equal(f.pages.at(-1).sections[1].buttons.some(button => button.label === "Copier le texte"), false);
+});
+
+test("dismissal, option changes, stale templates and account switches invalidate model previews", () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    for (const invalidate of [
+        f => f.pages.at(-1).dismiss(),
+        f => { f.setEnabled(false); f.setEnabled(true); },
+        f => f.stored.set(key, [{ name: "direct", body: "Nouveau texte." }]),
+        f => { f.place.currentUserId = secondAccount; }
+    ]) {
+        const f = fixture({ native: true, withCommands: false, stored: new Map([[key, [{ name: "direct", body: "Ancien texte." }]]]) });
+        f.launcher.onPress();
+        f.press("direct");
+        f.press("Utiliser le modèle");
+        const old = f.pages.at(-1).sections[1].buttons[0];
+        assert.equal(old.label, "Copier le texte");
+        invalidate(f);
+        old.onPress();
+        assert.deepEqual(f.copied, []);
+        assert.equal(f.state.writes, 0);
+    }
+    const withoutCopy = fixture({ native: true, withCommands: false, canCopy: false,
+        stored: new Map([[key, [{ name: "direct", body: "Un modèle." }]]]) });
+    withoutCopy.launcher.onPress();
+    withoutCopy.press("direct");
+    assert.equal(withoutCopy.pages.at(-1).sections[1].buttons.some(button => button.label === "Utiliser le modèle"), false);
 });

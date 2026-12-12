@@ -15,6 +15,7 @@ import { registerBetterRoleContext } from "./better-role-context.mts";
 import { registerBetterSessions } from "./better-sessions.mts";
 import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
+import { registerChannelTabs } from "./channel-tabs.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
@@ -91,6 +92,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
         [registerBiggerStreamPreview(host, preferences.BiggerStreamPreview), "biggerStreamPreviewEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
+        [registerChannelTabs(host, preferences.ChannelTabs), "channelTabsEnabled"],
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],

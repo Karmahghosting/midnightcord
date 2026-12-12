@@ -24,7 +24,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) {
+function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -43,6 +43,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
     const replies = [];
     const sheets = [];
     const downloads = [];
+    const headers = [];
     const sleeps = [];
     const gateway = { messageCreate: {}, ...(edits && { messageUpdate: {} }), ...(deletes && { messageDelete: {}, messageDeleteBulk: {} }) };
     const hooks = new Map();
@@ -58,8 +59,8 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
             hooks.set(point, listeners.after);
         },
         settings: { define(spec) {
-            schema = spec.eventLogsMentionsEnabled;
-            settings.eventLogsMentionsEnabled = schema.default;
+            schema = spec;
+            for (const [key, option] of Object.entries(schema)) if (option.type === "switch") settings[key] = option.default;
             return settings;
         } },
         commands: { register(spec) { command = spec; return () => { removed++; }; } },
@@ -81,6 +82,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
         onUnload(fn) { unloaded = fn; },
         ui: {
             currentPlace: () => ({ ...place }),
+            ...(pageOnClose && { supportsRevocablePageOnClose: true }),
             async showSheet(spec) {
                 sheets.push(spec);
                 const gate = nextSheetGate;
@@ -94,6 +96,13 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
             },
             copy(text) { copies.push(text); },
             toast(text) { toasts.push(text); },
+            ...(headerButtons && {
+                addHeaderButton(spec) {
+                    const shown = { ...spec, removed: false };
+                    headers.push(shown);
+                    return () => { shown.removed = true; };
+                }
+            }),
             ...(saveFiles && {
                 async offerFileDownload({ filename, data }) {
                     assert.ok(data instanceof Uint8Array);
@@ -124,7 +133,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
     owner();
     setChannel();
     return {
-        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, descriptor, run, flush, owner, setChannel, event, cache,
+        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor, run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
         push(eventOptions = event(), ok = true) { hooks.get(gateway.messageCreate)(eventOptions, ok); },
@@ -132,7 +141,8 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false } = {}) 
         pushDelete(eventOptions = event(), ok = true) {
             hooks.get(Array.isArray(eventOptions.ids) ? gateway.messageDeleteBulk : gateway.messageDelete)(eventOptions, ok);
         },
-        set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.onChange(); },
+        set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.eventLogsMentionsEnabled.onChange(); },
+        setHeader(visible) { settings.eventLogsMentionsHeader = visible; schema.eventLogsMentionsHeader.onChange(); },
         switchTo(id) { place.currentUserId = id; switched(id); },
         unload() { unloaded(); },
         removed: () => removed,
@@ -862,4 +872,103 @@ test("an edit of the same scoped mention revokes open and pending text previews"
     assert.equal(preview.revoked, false);
     f.pushEdit(f.event(message, { edited_timestamp: editedAt, mentions: [] }));
     assert.equal(preview.revoked, true);
+});
+
+test("mounts the optional EventLogs header shortcut only while enabled and revokes older callbacks", async t => {
+    const f = fixture(t, { headerButtons: true });
+    assert.equal(f.settings.eventLogsMentionsHeader, false);
+    assert.deepEqual(f.headers, []);
+    f.setHeader(true);
+    assert.deepEqual(f.headers, []);
+    f.set(true);
+    const [first] = f.headers;
+    assert.equal(first.label, "Journal des mentions");
+    assert.equal(first.icon, "res://ic_mana_link");
+    first.onPress();
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+    assert.equal(f.last().title, "Journal des mentions");
+
+    f.setHeader(false);
+    assert.equal(first.removed, true);
+    assert.equal(f.last().revoked, false);
+    f.run("effacer");
+    first.onPress();
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+
+    f.setHeader(true);
+    const second = f.headers.at(-1);
+    assert.notEqual(second, first);
+    f.set(false);
+    assert.equal(second.removed, true);
+    second.onPress();
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+
+    f.set(true);
+    const third = f.headers.at(-1);
+    assert.notEqual(third, second);
+    f.unload();
+    assert.equal(third.removed, true);
+    third.onPress();
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+});
+
+test("acknowledges only a rendered unread page and exports the remaining verified mentions", async t => {
+    const f = fixture(t, { saveFiles: true, pageOnClose: true });
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    assert.equal(Object.hasOwn(f.settings, "eventLogsMentionsHeader"), false);
+    const ids = Array.from({ length: 4 }, (_, index) => String(823456789012345670n + BigInt(index)));
+    for (const id of ids) {
+        const incoming = f.event(id);
+        f.cache(incoming);
+        f.push(incoming);
+        await f.flush();
+    }
+    const bogus = f.event(message);
+    f.push(bogus, false);
+    f.run("afficher");
+    assert.ok(f.last().sections.some(row => row.text === "Mentions non lues dans ce salon · 4"));
+    f.click("Mentions non lues");
+    const first = f.last();
+    assert.equal(first.sections.filter(row => row.text?.endsWith(" · Nouvelle")).length, 3);
+    first.onClose();
+    f.click("Marquer les mentions affichées comme lues", first);
+    f.run("afficher");
+    assert.ok(f.last().sections.some(row => row.text === "Mentions non lues dans ce salon · 4"));
+    f.click("Page suivante");
+    const second = f.last();
+    assert.equal(second.sections.filter(row => row.text?.endsWith(" · Nouvelle")).length, 1);
+
+    const queryCount = f.queries.length;
+    f.click("Marquer les mentions affichées comme lues", first);
+    assert.equal(f.last(), second);
+    f.click("Marquer les mentions affichées comme lues", second);
+    assert.ok(f.last().sections.some(row => row.text === "Mentions non lues dans ce salon · 3"));
+    assert.equal(f.queries.length, queryCount);
+    f.click("Exporter les mentions");
+    await f.flush();
+    const exported = f.downloads[0].data.toString("utf8").trimEnd();
+    assert.deepEqual(exported.split("\r\n").map(line => line.split("\t")[1]),
+        ids.slice(1).reverse().map(id => `https://discord.com/channels/${guild}/${channel}/${id}`));
+
+    f.click("Marquer les mentions affichées comme lues");
+    assert.equal(f.last().sections[0].text, "Aucune mention non lue.");
+    f.click("Toutes les mentions");
+    assert.equal(f.last().sections[0].text, "Page 1 sur 2");
+    assert.ok(!f.last().sections.some(row => row.text?.endsWith(" · Nouvelle")));
+    f.push(f.event(ids[0]));
+    f.run("afficher");
+    assert.ok(!f.last().sections.some(row => row.text?.startsWith("Mentions non lues dans ce salon")));
+
+    f.switchTo(another);
+    f.switchTo(account);
+    f.run("demarrer");
+    await f.flush();
+    f.click("Mentions non lues");
+    assert.equal(f.last().sections[0].text, "Aucune mention non lue.");
 });

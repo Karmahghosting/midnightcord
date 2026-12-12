@@ -18,6 +18,7 @@ export const maxTags = 32;
 export const maxName = 32;
 export const maxBody = 1_600;
 export const maxParameter = 256;
+const maxPreview = 2_000;
 const maxPlaceholderOccurrences = 24;
 export const maxDistinctPlaceholders = 12;
 const tagNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -48,6 +49,37 @@ export function parseTemplate(body: unknown) {
     }
 
     return names.size <= maxDistinctPlaceholders && !body.slice(end).includes("{{") ? placeholders : undefined;
+}
+
+export function tagParameters(placeholders: readonly Placeholder[]) {
+    const parameters = new Map<string, boolean>();
+    for (const { name, defaultValue } of placeholders) {
+        parameters.set(name, parameters.get(name) === true || defaultValue === undefined);
+    }
+    return parameters;
+}
+
+export function renderTag(
+    tag: Tag, placeholders: readonly Placeholder[], values: ReadonlyMap<string, string>
+): { preview: string; } | { error: string; } {
+    const names = new Set(placeholders.map(placeholder => placeholder.name));
+    for (const name of values.keys()) {
+        if (!names.has(name)) return { error: `Paramètre inconnu \`${name}\`.` };
+    }
+    const missing = new Set(placeholders
+        .filter(placeholder => placeholder.defaultValue === undefined && !values.has(placeholder.name))
+        .map(placeholder => placeholder.name));
+    if (missing.size) return { error: `Renseigne ${[...missing].map(name => `\`${name}\``).join(", ")} avant l’aperçu.` };
+
+    let output = "";
+    let offset = 0;
+    for (const placeholder of placeholders) {
+        output += tag.body.slice(offset, placeholder.start) + (values.get(placeholder.name) ?? placeholder.defaultValue ?? "");
+        offset = placeholder.end;
+    }
+    const preview = (output + tag.body.slice(offset)).replaceAll("\\n", "\n");
+    if (preview.length > maxPreview) return { error: "L’aperçu dépasse 2 000 caractères." };
+    return preview.trim() ? { preview } : { error: "L’aperçu du modèle est vide." };
 }
 
 export function readTags(value: unknown): Tag[] {
