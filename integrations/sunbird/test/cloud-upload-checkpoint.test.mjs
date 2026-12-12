@@ -7,7 +7,9 @@ import { test } from "node:test";
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
 import { createUploadCheckpoint } from "../cloud-upload-checkpoint.mts";
+import { tagField } from "../custom-command-tags.mts";
 import { portableSettingFields } from "../portable-settings.mjs";
+import { textRuleFields } from "../text-replace-rule-settings.mts";
 
 const { createCloudKey } = cloudCrypto;
 const profile = {
@@ -185,11 +187,17 @@ test("rejects foreign field names, unsupported bindings, oversized data and inva
 test("the complete known native settings catalog fits the bound without plaintext values", t => {
     const { codec } = fixture(t);
     const unique = "private-fixture-checkpoint-value-" + createCloudKey();
-    const fields = Object.fromEntries(portableSettingFields.map(({ key }) => [
+    const fields = Object.fromEntries([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => [
         key, { local: codec.fingerprint(key, unique), remote: codec.fingerprint(key, null), conflict: true }
     ]));
     const encoded = codec.encode({ etag, fields });
     assert.ok(encoded.length < 32 * 1024);
     assert.ok(!encoded.includes(unique));
+    const compact = JSON.parse(encoded);
+    assert.equal(compact.version, 2);
+    assert.deepEqual(compact.fields.unindentEnabled, [fields.unindentEnabled.local, fields.unindentEnabled.remote, true]);
     assert.deepEqual(codec.decode(encoded), { etag, fields });
+    assert.equal(codec.encode({ etag, fields: Object.fromEntries(Object.entries(fields).reverse()) }), encoded);
+    compact.fields.unindentEnabled[2] = false;
+    assert.equal(codec.decode(JSON.stringify(compact)), null);
 });

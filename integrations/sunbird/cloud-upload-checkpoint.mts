@@ -32,7 +32,8 @@ export interface UploadCheckpointSnapshot {
     fields: Record<string, UploadCheckpointField>;
 }
 
-const version = 1;
+const legacyVersion = 1;
+const compactVersion = 2;
 const maxCheckpointLength = 32 * 1024;
 const maxValueLength = 256 * 1024;
 const settingsKeys = new Set([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => key));
@@ -78,6 +79,24 @@ function readSnapshot(value: unknown, allowed: ReadonlySet<string>): UploadCheck
     return { etag, fields: normalized };
 }
 
+function packFields(fields: UploadCheckpointSnapshot["fields"]) {
+    return Object.fromEntries(Object.entries(fields).map(([key, { local, remote, conflict }]) =>
+        [key, conflict ? [local, remote, true] : [local, remote]]));
+}
+
+function unpackFields(fields: unknown, allowed: ReadonlySet<string>) {
+    if (!isRecord(fields)) return;
+    const entries = Object.entries(fields);
+    if (entries.length > allowed.size) return;
+    const unpacked: Record<string, unknown> = {};
+    for (const [key, field] of entries) {
+        if (!allowed.has(key) || !Array.isArray(field) || (field.length !== 2 && !(field.length === 3 && field[2] === true))) return;
+        const [local, remote, conflict] = field;
+        unpacked[key] = conflict === true ? { local, remote, conflict } : { local, remote };
+    }
+    return unpacked;
+}
+
 function isValue(value: unknown): value is boolean | number | string | null {
     return value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))
         || (typeof value === "string" && value.length <= maxValueLength);
@@ -98,6 +117,16 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
         return cloudCrypto.signUploadCheckpoint(kind + ":" + scope + ":" + payload);
     }
 
+    function canonical(snapshot: UploadCheckpointSnapshot, version: typeof legacyVersion | typeof compactVersion) {
+        return { version, etag: snapshot.etag, fields: version === compactVersion ? packFields(snapshot.fields) : snapshot.fields };
+    }
+
+    function encodeRecord(record: ReturnType<typeof canonical>) {
+        const proof = sign("snapshot", JSON.stringify(record));
+        if (!isProof(proof)) throw new Error("Session Cloud fermée.");
+        return JSON.stringify({ ...record, proof });
+    }
+
     return {
         fingerprint(fieldId: string, value: boolean | number | string | null) {
             if (!allowed.has(fieldId) || !isValue(value)) throw new Error("Valeur Cloud invalide.");
@@ -108,22 +137,23 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
         encode(snapshot: UploadCheckpointSnapshot) {
             const normalized = readSnapshot(snapshot, allowed);
             if (!normalized) throw new Error("Point de reprise Cloud invalide.");
-            const record = { version, ...normalized };
-            const proof = sign("snapshot", JSON.stringify(record));
-            if (!isProof(proof)) throw new Error("Session Cloud fermée.");
-            const stored = JSON.stringify({ ...record, proof });
-            if (stored.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
-            return stored;
+            // Keep existing receipts compatible while the named-field format fits on disk.
+            const legacy = encodeRecord(canonical(normalized, legacyVersion));
+            if (legacy.length <= maxCheckpointLength) return legacy;
+            const compact = encodeRecord(canonical(normalized, compactVersion));
+            if (compact.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
+            return compact;
         },
         decode(stored: unknown): UploadCheckpointSnapshot | null {
             if (typeof stored !== "string" || stored.length > maxCheckpointLength) return null;
             try {
                 const value: unknown = JSON.parse(stored);
-                if (!isRecord(value) || value.version !== version || !isProof(value.proof)) return null;
-                const { etag, fields, proof } = value;
-                const normalized = readSnapshot({ etag, fields }, allowed);
+                if (!isRecord(value) || !isProof(value.proof)) return null;
+                const { etag, fields, proof, version } = value;
+                if (version !== legacyVersion && version !== compactVersion) return null;
+                const normalized = readSnapshot({ etag, fields: version === compactVersion ? unpackFields(fields, allowed) : fields }, allowed);
                 if (!normalized) return null;
-                const record = { version, ...normalized };
+                const record = canonical(normalized, version);
                 if (JSON.stringify({ ...record, proof }) !== stored) return null;
                 const expected = sign("snapshot", JSON.stringify(record));
                 return isProof(expected) && equalProofs(expected, proof) ? normalized : null;
