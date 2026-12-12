@@ -68,7 +68,7 @@ export function hasVisibleMessageFlags(flags: number | undefined) {
     return hasVisibleFlags(flags, unsupportedMessageFlags);
 }
 
-export function isVisibleAttachment(attachment: Attachment) {
+export function isVisibleAttachment(attachment: Pick<Attachment, "id" | "filename" | "ephemeral" | "is_spoiler" | "is_thumbnail" | "flags">) {
     return attachment && isSnowflake(attachment.id) && typeof attachment.filename === "string"
         && !/^SPOILER_/i.test(attachment.filename) && !/[/\\%\u0000-\u001f\u007f]/.test(attachment.filename)
         && !attachment.ephemeral && !attachment.is_spoiler && !attachment.is_thumbnail

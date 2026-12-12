@@ -2,7 +2,10 @@
 
 export type SunbirdExportDmExtraFormat = "csv" | "md" | "html";
 
-type Row = { id: string; timestamp: string; author: string; content: string; };
+export type SunbirdExportDmAttachment = { filename: string; size: number; };
+export type SunbirdExportDmRow = {
+    id: string; timestamp: string; author: string; content: string; attachments?: readonly SunbirdExportDmAttachment[];
+};
 
 export const sunbirdExportDmExtraChoices = [
     { name: "CSV", value: "csv" },
@@ -28,9 +31,18 @@ function csvCell(value: string) {
     return `"${text.replaceAll('"', '""')}"`;
 }
 
-function formatCsv(messages: readonly Row[]) {
-    const rows = ["ID,Timestamp,AuthorName,Content"];
-    for (const { id, timestamp, author, content } of messages) rows.push([id, timestamp, author, content].map(csvCell).join(","));
+export function formatSunbirdExportDmAttachments(attachments: readonly SunbirdExportDmAttachment[] | undefined) {
+    return attachments?.map(({ filename, size }) => `Pièce jointe · ${filename} (${size} octets)`).join("\n") ?? "";
+}
+
+function formatCsv(messages: readonly SunbirdExportDmRow[]) {
+    const includeAttachments = messages.some(row => row.attachments?.length);
+    const rows = [includeAttachments ? "ID,Timestamp,AuthorName,Content,Attachments" : "ID,Timestamp,AuthorName,Content"];
+    for (const { id, timestamp, author, content, attachments } of messages) {
+        const cells = [id, timestamp, author, content];
+        if (includeAttachments) cells.push(formatSunbirdExportDmAttachments(attachments));
+        rows.push(cells.map(csvCell).join(","));
+    }
     return rows.join("\r\n") + "\r\n";
 }
 
@@ -50,11 +62,12 @@ function countText(count: number) {
     return `${count} message${count === 1 ? "" : "s"}`;
 }
 
-function formatMarkdown(messages: readonly Row[], exportedAt: string) {
+function formatMarkdown(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
     const lines = [`# ${title}`, "", `Exporté le ${inlineCode(exportedAt)} · ${countText(messages.length)}`, ""];
-    for (const { author, timestamp, content } of messages) {
-        const fence = backticks(content, 3);
-        lines.push(`## ${inlineCode(author)} · ${inlineCode(timestamp)}`, "", fence, content.replace(/\r\n?/gu, "\n"), fence, "");
+    for (const { author, timestamp, content, attachments } of messages) {
+        const body = [content.replace(/\r\n?/gu, "\n"), formatSunbirdExportDmAttachments(attachments)].filter(Boolean).join("\n\n");
+        const fence = backticks(body, 3);
+        lines.push(`## ${inlineCode(author)} · ${inlineCode(timestamp)}`, "", fence, body, fence, "");
     }
     return lines.join("\n");
 }
@@ -64,9 +77,14 @@ function time(value: string) {
     return `<time datetime="${text}">${text}</time>`;
 }
 
-function formatHtml(messages: readonly Row[], exportedAt: string) {
-    const entries = messages.map(({ author, timestamp, content }) =>
-        `<li><article><h2>${htmlText(author)}</h2><p class="date">${time(timestamp)}</p><p class="message">${htmlText(content)}</p></article></li>`);
+function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
+    const entries = messages.map(({ author, timestamp, content, attachments }) => {
+        const media = formatSunbirdExportDmAttachments(attachments);
+        return `<li><article><h2>${htmlText(author)}</h2><p class="date">${time(timestamp)}</p>`
+            + (content ? `<p class="message">${htmlText(content)}</p>` : "")
+            + (media ? `<p class="message">${htmlText(media)}</p>` : "")
+            + "</article></li>";
+    });
 
     return `<!doctype html>
 <html lang="fr">
@@ -99,7 +117,7 @@ function formatHtml(messages: readonly Row[], exportedAt: string) {
 `;
 }
 
-export function formatSunbirdExportDmExtra(messages: readonly Row[], format: SunbirdExportDmExtraFormat, exportedAt: string): string {
+export function formatSunbirdExportDmExtra(messages: readonly SunbirdExportDmRow[], format: SunbirdExportDmExtraFormat, exportedAt: string): string {
     switch (format) {
         case "csv": return formatCsv(messages);
         case "md": return formatMarkdown(messages, exportedAt);

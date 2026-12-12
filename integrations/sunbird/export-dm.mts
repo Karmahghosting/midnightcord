@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { formatSunbirdExportDmExtra, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
-    type SunbirdExportDmExtraFormat } from "./export-dm-formats.mts";
+import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
+    type SunbirdExportDmAttachment, type SunbirdExportDmExtraFormat, type SunbirdExportDmRow } from "./export-dm-formats.mts";
+import { logCacheDocument, logScopeArgs, nonVisibleLogMessageFlags, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
+import { isVisibleAttachment } from "./uncompressed-images.mjs";
 
 type Place = { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
 type Selection = { channel: string; account: string; };
-type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; };
-type ExportRow = { id: string; timestamp: string; author: string; content: string; };
+type CacheRow = { id?: unknown; channel?: unknown; author?: unknown; content?: unknown; attachments?: unknown; };
 type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
@@ -18,9 +19,10 @@ interface Host {
     platform?: string;
     settings: { define(schema: {
         exportDmEnabled: Switch;
+        exportDmAttachmentInfo: Switch;
         exportDmOpen?: { type: "button"; title: string; onPress(): void; };
         exportDmHeaderButton?: Switch;
-    }): { readonly exportDmEnabled: boolean; readonly exportDmHeaderButton?: boolean; }; };
+    }): { readonly exportDmEnabled: boolean; readonly exportDmAttachmentInfo: boolean; readonly exportDmHeaderButton?: boolean; }; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -45,46 +47,56 @@ const formatChoices = [
 ] satisfies { name: string; value: Format; }[];
 const rowLimit = 100;
 const contentLimit = 4000;
+const attachmentLimit = 10;
+const filenameLimit = 120;
 const byteLimit = 2 * 1024 * 1024;
 const discordEpochMs = 1_420_070_400_000;
 const attachmentLink = /https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i;
 
 // Match the exact foreground account and zero-guild channel row first. The indexed key
 // range contains only the currently open DM, and the candidate rows are bounded before projection.
-const cachedDmSql = `
-WITH owner AS (
-    SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN json_valid(CAST(v AS TEXT))
-        THEN CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) END = ?1
-), channel AS (
-    SELECT CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
-    FROM channels WHERE k = '00000000000000000000:' || ?2
-), recent AS (
-    SELECT k, CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
+const cachedDmSql = verifiedPrivateLogChannel + `, recent AS (
+    SELECT k, ${logCacheDocument} AS doc
     FROM messages
-    WHERE k >= ?2 || ':' AND k < ?2 || ';'
+    WHERE k >= ?5 || ':' AND k < ?5 || ';'
         AND LENGTH(k) = 41 AND SUBSTR(k, 22) NOT GLOB '*[^0-9]*'
-        AND EXISTS (SELECT 1 FROM owner)
-        AND EXISTS (SELECT 1 FROM channel
-            WHERE CAST(json_extract(doc, '$.id') AS TEXT) = ?3
-                AND json_type(doc, '$.type') = 'integer' AND json_extract(doc, '$.type') IN (1, 3)
-                AND (json_type(doc, '$.guild_id') IS NULL OR json_type(doc, '$.guild_id') = 'null'))
+        AND EXISTS (SELECT 1 FROM scope)
     ORDER BY k DESC LIMIT ${rowLimit}
 )
 SELECT LTRIM(SUBSTR(k, 22), '0') AS id,
     CAST(json_extract(doc, '$.channel_id') AS TEXT) AS channel,
     SUBSTR(COALESCE(json_extract(doc, '$.author.global_name'), json_extract(doc, '$.author.username')), 1, 80) AS author,
-    json_extract(doc, '$.content') AS content
+    json_extract(doc, '$.content') AS content,
+    CASE WHEN ?6 = '1' AND json_type(doc, '$.attachments') = 'array'
+        AND json_array_length(doc, '$.attachments') BETWEEN 1 AND ${attachmentLimit}
+        THEN (SELECT json_group_array(json_object(
+            'id', CASE WHEN json_type(file.value, '$.id') = 'text' AND LENGTH(json_extract(file.value, '$.id')) BETWEEN 17 AND 20
+                THEN json_extract(file.value, '$.id') END,
+            'name', CASE WHEN json_type(file.value, '$.filename') = 'text'
+                AND LENGTH(CAST(json_extract(file.value, '$.filename') AS BLOB)) <= ${filenameLimit * 4}
+                THEN json_extract(file.value, '$.filename') END,
+            'size', CASE WHEN json_type(file.value, '$.size') = 'integer' THEN json_extract(file.value, '$.size') END,
+            'flags', CASE COALESCE(json_type(file.value, '$.flags'), 'null')
+                WHEN 'null' THEN NULL WHEN 'integer' THEN json_extract(file.value, '$.flags') ELSE -1 END,
+            'private', CASE WHEN COALESCE(json_type(file.value, '$.ephemeral'), 'false') NOT IN ('null', 'false')
+                OR COALESCE(json_type(file.value, '$.is_spoiler'), 'false') NOT IN ('null', 'false')
+                OR COALESCE(json_type(file.value, '$.spoiler'), 'false') NOT IN ('null', 'false')
+                OR COALESCE(json_type(file.value, '$.is_thumbnail'), 'false') NOT IN ('null', 'false') THEN 1 ELSE 0 END
+        )) FROM json_each(json_extract(doc, '$.attachments')) AS file WHERE file.type = 'object')
+    END AS attachments
 FROM recent
 WHERE CAST(json_extract(doc, '$.id') AS TEXT) = LTRIM(SUBSTR(k, 22), '0')
     AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?3
     AND (json_type(doc, '$.guild_id') IS NULL OR json_type(doc, '$.guild_id') = 'null')
     AND (json_type(doc, '$.channel_type') IS NULL OR json_extract(doc, '$.channel_type') IN (1, 3))
     AND json_type(doc, '$.type') = 'integer' AND json_extract(doc, '$.type') IN (0, 19)
-    AND (json_type(doc, '$.flags') IS NULL OR (json_type(doc, '$.flags') = 'integer' AND (json_extract(doc, '$.flags') & 192) = 0))
+    AND (json_type(doc, '$.flags') IS NULL OR (json_type(doc, '$.flags') = 'integer'
+        AND json_extract(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (json_extract(doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
     AND COALESCE(json_type(doc, '$.deleted'), 'null') IN ('null', 'false')
     AND COALESCE(json_type(doc, '$.deleted_at'), 'null') = 'null'
     AND COALESCE(json_type(doc, '$.redacted'), 'null') IN ('null', 'false')
-    AND json_type(doc, '$.content') = 'text' AND LENGTH(json_extract(doc, '$.content')) BETWEEN 1 AND ${contentLimit}
+    AND COALESCE(json_type(doc, '$.ephemeral'), 'null') IN ('null', 'false')
+    AND json_type(doc, '$.content') = 'text' AND LENGTH(json_extract(doc, '$.content')) BETWEEN 0 AND ${contentLimit}
     AND LENGTH(CAST(json_extract(doc, '$.content') AS BLOB)) <= ${contentLimit * 4}
     AND INSTR(json_extract(doc, '$.content'), CHAR(0)) = 0
 ORDER BY k DESC`;
@@ -101,17 +113,41 @@ function safeText(value: string) {
     return text;
 }
 
-function exportRows(rows: CacheRow[], channel: string): ExportRow[] {
-    const messages = new Map<string, ExportRow>();
+function readAttachments(value: unknown): SunbirdExportDmAttachment[] {
+    if (typeof value !== "string" || value.length > attachmentLimit * (filenameLimit * 6 + 128)) return [];
+    try {
+        const rows: unknown = JSON.parse(value);
+        if (!Array.isArray(rows) || rows.length > attachmentLimit) return [];
+        const files = new Map<string, SunbirdExportDmAttachment>();
+        for (const value of rows as unknown[]) {
+            if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+            const row = value as Record<string, unknown>;
+            if (row.private !== 0 || !isSnowflake(row.id) || typeof row.name !== "string"
+                || !row.name || row.name.length > filenameLimit || cleanText(row.name) !== row.name || /\p{Cf}/u.test(row.name)
+                || typeof row.size !== "number" || !Number.isSafeInteger(row.size) || row.size < 0
+                || (row.flags != null && typeof row.flags !== "number") || files.has(row.id)) continue;
+            if (!isVisibleAttachment({ id: row.id, filename: row.name, flags: row.flags ?? undefined }) || safeText(row.name) !== row.name) continue;
+            files.set(row.id, { filename: row.name, size: row.size });
+        }
+        return [...files.values()];
+    } catch { return []; }
+}
+
+function exportRows(rows: CacheRow[], channel: string, includeAttachments: boolean): SunbirdExportDmRow[] {
+    const messages = new Map<string, SunbirdExportDmRow>();
     for (const row of rows.slice(0, rowLimit)) {
         if (!isSnowflake(row?.id) || row.channel !== channel || typeof row.content !== "string" || row.content.length > contentLimit * 2
             || messages.has(row.id)) continue;
         const content = safeText(row.content);
-        if (!content) continue;
+        const attachments = includeAttachments && content === cleanText(row.content) ? readAttachments(row.attachments) : [];
+        if (!content && !attachments.length) continue;
         const date = new Date(Number(BigInt(row.id) >> 22n) + discordEpochMs);
         const author = typeof row.author === "string" && row.author.length <= 160
             ? safeText(row.author).replace(/\s+/gu, " ") : "";
-        messages.set(row.id, { id: row.id, timestamp: date.toISOString(), author: author || "Auteur Discord", content });
+        messages.set(row.id, {
+            id: row.id, timestamp: date.toISOString(), author: author || "Auteur Discord", content,
+            ...(attachments.length && { attachments })
+        });
     }
     return [...messages.values()].sort((left, right) => left.id.length - right.id.length || (left.id < right.id ? -1 : 1));
 }
@@ -130,11 +166,13 @@ function encodeUtf8(text: string) {
     return bytes.subarray(0, length);
 }
 
-function formatExport(messages: ExportRow[], format: Format, channelId: string, timestamp: string) {
+function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId: string, timestamp: string) {
     if (format === "json") return JSON.stringify({ version: 1, channelId, source: "local-cache", exportedAt: timestamp, messages }, null, 2) + "\n";
     if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp);
-    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(({ timestamp, author, content }) =>
-        `[${timestamp}] ${author}\n  ${content.replaceAll("\n", "\n  ")}`)].join("\n\n") + "\n";
+    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(({ timestamp, author, content, attachments }) => {
+        const body = [content, formatSunbirdExportDmAttachments(attachments)].filter(Boolean).join("\n");
+        return `[${timestamp}] ${author}\n  ${body.replaceAll("\n", "\n  ")}`;
+    })].join("\n\n") + "\n";
 }
 
 export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
@@ -159,6 +197,10 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
         exportDmEnabled: {
             type: "switch", title, default: defaults.enabled === true,
             onChange() { revision++; refresh(); }
+        },
+        exportDmAttachmentInfo: {
+            type: "switch", title: "Inclure les noms et tailles des pièces jointes dans les exports DM", default: false,
+            onChange() { revision++; }
         },
         ...(nativeChoose && { exportDmOpen: { type: "button", title: "Choisir un format d’export DM", onPress: openNative } }),
         ...(addHeader && { exportDmHeaderButton: {
@@ -207,15 +249,18 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
         if (pending) return report("Un export est déjà en cours.");
         pending = true;
         const expected = revision;
+        const includeAttachments = settings.exportDmAttachmentInfo === true;
         const current = () => {
             const next = foreground();
             return expected === revision && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
         };
         const snapshot = async () => {
             if (!current()) return;
-            const raw = await read<CacheRow>(cachedDmSql, selected.account, selected.channel.padStart(20, "0"), selected.channel);
+            const args = logScopeArgs({ accountId: selected.account, channelId: selected.channel, guildId: null }, true);
+            if (!args) return;
+            const raw = await read<CacheRow>(cachedDmSql, ...args, selected.channel.padStart(20, "0"), includeAttachments ? "1" : "0");
             if (!current()) return;
-            return exportRows(raw, selected.channel);
+            return exportRows(raw, selected.channel, includeAttachments);
         };
         let bytes: Uint8Array | undefined;
         try {
@@ -228,12 +273,16 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
 
             const messages = await snapshot();
             if (!messages || !current()) return;
-            if (!messages.length) return report("Aucun message texte récent en cache dans ce DM.");
-            const summary = messages.length === 1 ? "1 message texte du DM ouvert sera exporté" : `${messages.length} messages texte du DM ouvert seront exportés`;
+            if (!messages.length) return report("Aucun message récent exportable en cache dans ce DM.");
+            const mediaSummary = messages.some(row => row.attachments?.length)
+                ? "\nLes noms et tailles des pièces jointes visibles sont inclus." : "";
+            const type = mediaSummary ? "" : " texte";
+            const summary = messages.length === 1 ? `1 message${type} du DM ouvert sera exporté` : `${messages.length} messages${type} du DM ouvert seront exportés`;
             const pick = await confirm({
                 title,
                 text: `${summary} en ${format.toUpperCase()}.\n`
-                    + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées.",
+                    + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées."
+                    + mediaSummary,
                 options: ["Continuer vers l’enregistrement", "Annuler"]
             });
             if (pick !== 0 || !current()) return;
@@ -259,7 +308,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
 
     const removeCommand = registerCommand?.({
         name: "midnightcord-exporter-dm",
-        description: "Exporter des messages texte récents du DM actuellement ouvert",
+        description: "Exporter les messages récents en cache dans le DM actuellement ouvert",
         options: [{ name: "format", description: "Format du fichier (texte par défaut)", type: "text", choices: formatChoices }],
         async execute(_args, context) {
             const reply = (value: string) => { try { context.reply(value); } catch { } };
@@ -282,7 +331,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; } = 
     });
     return {
         title,
-        description: "Enregistre les messages texte récents en cache du DM ouvert.",
+        description: "Enregistre les messages récents en cache du DM ouvert.",
         get buttons() {
             return nativeChoose && active && settings.exportDmEnabled ? [{ label: title, onPress: openNative }] : [];
         },

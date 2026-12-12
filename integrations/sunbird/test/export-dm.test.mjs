@@ -92,7 +92,9 @@ function fixture(t, {
 
 test("exports only the selected account's exact DM row and safe current text in chronological order", async t => {
     const f = fixture(t);
-    const first = f.controls.insertMessage(1, "Bonjour 👋\nCette ligne est visible", { attachments: [{ filename: "private-media.jpg" }] });
+    const first = f.controls.insertMessage(1, "Bonjour 👋\nCette ligne est visible", {
+        attachments: [{ id: otherChannel, filename: "private-media.jpg", size: 12 }]
+    });
     const latest = f.controls.insertMessage(2, "Réponse visible", { type: 19, referenced_message: { content: "nested-deleted-text" } });
     f.controls.insertMessage(3, "outside active DM", {}, otherChannel);
     f.controls.insertMessage(4, "type system", { type: 4 });
@@ -123,9 +125,64 @@ test("exports only the selected account's exact DM row and safe current text in 
     assert.doesNotMatch(content, /private-media|nested-deleted-text|outside active DM|plaintext|never-export-this|wrong physical/);
     assert.doesNotMatch(f.opened[0].text, /Élodie|Bonjour|Réponse visible/);
     assert.equal(f.queries.length, 2);
-    assert.deepEqual(f.queries[0].args, [account, channel.padStart(20, "0"), channel]);
+    assert.deepEqual(f.queries[0].args, [account, key("0", channel), channel, "", channel.padStart(20, "0"), "0"]);
     assert.match(f.queries[0].plan.join("\n"), /SEARCH messages USING INDEX.*\(k>\? AND k<\?\)/);
     assert.ok(f.saved[0].handed.every(byte => byte === 0));
+});
+
+test("attachment information is optional and available in all formats for visible messages in the active DM", async t => {
+    const f = fixture(t);
+    const visible = { id: account, filename: "notes<2026>.pdf", size: 42, flags: 0,
+        url: "https://cdn.discordapp.com/attachments/1/2/file.txt?hm=never-export-this", description: "private-metadata" };
+    const files = [
+        visible, { ...visible, id: channel, filename: "SPOILER_hidden.png" },
+        { ...visible, id: otherAccount, filename: "hidden-flag.png", flags: 8 },
+        { ...visible, id: otherAccount, filename: "temporary.png", ephemeral: true },
+        { ...visible, id: guild, filename: "spoiler-field.png", spoiler: true },
+        { ...visible, id: otherChannel, filename: "bad-flags.png", flags: "0" },
+        { ...visible, id: otherChannel, filename: "bad-name\u0000.png" },
+        { ...visible, id: otherChannel, filename: "https://download.invalid/hidden.txt" },
+        "malformed"
+    ];
+    const id = f.controls.insertMessage(1, "", { attachments: files });
+    f.controls.insertMessage(2, "||masqué||", { attachments: [{ ...visible, filename: "hidden-message.pdf" }] });
+    f.controls.insertMessage(3, "", { attachments: [{ ...visible, filename: "foreign-message.pdf" }] }, otherChannel);
+    assert.equal(f.schema.exportDmAttachmentInfo.default, false);
+    f.toggle("exportDmAttachmentInfo", true);
+    for (const format of ["json", "txt", "md", "html", "csv"]) {
+        await f.run({ options: { format } });
+        const content = f.saved.at(-1).copied.toString("utf8");
+        assert.match(f.opened.at(-1).text, /noms et tailles/);
+        assert.doesNotMatch(f.opened.at(-1).text, /notes<2026>/);
+        assert.doesNotMatch(content, /private-metadata|never-export-this|hidden|temporary|bad-flags|bad-name|foreign-message/);
+        if (format === "json") {
+            const [attachmentOnly, maskedMessage] = JSON.parse(content).messages;
+            assert.equal(attachmentOnly.id, id);
+            assert.equal(attachmentOnly.content, "");
+            assert.deepEqual(attachmentOnly.attachments, [{ filename: "notes<2026>.pdf", size: 42 }]);
+            assert.equal(maskedMessage.attachments, undefined);
+        } else if (format === "html") {
+            assert.match(content, /notes&lt;2026&gt;\.pdf \(42 octets\)/);
+            assert.doesNotMatch(content, /<(?:a\s|img\s|audio\s|video\s)/);
+        } else {
+            assert.match(content, /notes<2026>\.pdf \(42 octets\)/);
+            if (format === "csv") assert.ok(content.startsWith("ID,Timestamp,AuthorName,Content,Attachments\r\n"));
+        }
+        assert.ok(f.saved.at(-1).handed.every(byte => byte === 0));
+    }
+});
+
+test("cancels the export if visible attachment metadata changes while the confirmation is open", async t => {
+    const attachment = { id: otherChannel, filename: "ancienne.pdf", size: 42 };
+    const f = fixture(t, { choose(controls) {
+        controls.insertMessage(1, "", { attachments: [{ ...attachment, filename: "nouvelle.pdf" }] });
+        return 0;
+    } });
+    f.toggle("exportDmAttachmentInfo", true);
+    f.controls.insertMessage(1, "", { attachments: [attachment] });
+    await f.run({ options: { format: "json" } });
+    assert.deepEqual(f.saved, []);
+    assert.match(f.replies.at(-1), /cache a changé/);
 });
 
 test("the native DM export command saves Markdown, CSV, and standalone HTML", async t => {
