@@ -17,7 +17,7 @@ const otherPeer = "723456789012345678";
 const startTime = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, privateKind) {
+function fixture(t, privateKind, { search = false, exportFile = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["meta", "channels"]) db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
@@ -33,7 +33,7 @@ function fixture(t, privateKind) {
         channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildCreate: "guildCreate", guildDelete: "guildDelete",
         callCreate: "callCreate", callDelete: "callDelete", channelRecipientRemove: "channelRecipientRemove"
     };
-    const observers = new Map(), pages = [], reads = [], prompts = [], waits = [];
+    const observers = new Map(), pages = [], reads = [], prompts = [], waits = [], files = [], toasts = [];
     let schema, changeAccount, unload, decision = Promise.resolve(0);
     const host = {
         gateway,
@@ -52,13 +52,19 @@ function fixture(t, privateKind) {
         onUnload(fn) { unload = fn; },
         ui: {
             currentPlace: () => ({ currentUserId: activeUser, guildId: activeGuild, channelId: visibleChannel }),
+            ...(search && { supportsRevocablePageInput: true }),
             supportsRevocablePageOnClose: true,
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false };
                 pages.push(page);
                 return { revoke() { page.revoked = true; page.onClose(); } };
             },
-            showSheet(spec) { prompts.push(spec); return decision; }
+            showSheet(spec) { prompts.push(spec); return decision; },
+            ...(exportFile && { async offerFileDownload(file) {
+                files.push({ filename: file.filename, text: new TextDecoder().decode(file.data), supplied: file.data });
+                return "saved";
+            } }),
+            toast(message) { toasts.push(message); }
         }
     };
     const module = registerEventLogsVoice(host, () => clock);
@@ -85,7 +91,7 @@ function fixture(t, privateKind) {
     };
     const open = () => schema.eventLogsVoiceOpen.onPress();
     return {
-        module, pages, reads, prompts, waits, state, emit, ready, single, enable, open, unload, setChannel,
+        module, pages, reads, prompts, waits, files, toasts, state, emit, ready, single, enable, open, unload, setChannel,
         async start() { ready(); single(user); enable(); open(); await tick(); },
         decide(promise) { decision = promise; },
         setCacheAccount(id) { insert("meta", "me", { id }); },
@@ -96,6 +102,9 @@ function fixture(t, privateKind) {
             const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
             assert.ok(button, label);
             button.onPress();
+        },
+        input() {
+            return pages.at(-1)?.sections.find(section => section.type === "input");
         },
         logs() {
             return pages.at(-1)?.sections.filter(section => section.type === "text" && section.title);
@@ -149,6 +158,106 @@ test("EventLogs voice records real in-room microphone, sound, moderator and shar
     assert.match(f.logs()[0].text, /^Toi\n/);
     assert.match(f.logs()[1].text, /^Utilisateur fictif\n/);
     assert.equal(f.reads.length, 2);
+});
+
+test("the native voice journal searches the current call by displayed participant or event", async t => {
+    const f = fixture(t, 3, { search: true });
+    await f.start();
+    f.single(peer);
+    f.single(otherPeer);
+    f.single(peer, { self_mute: true });
+    f.single(otherPeer, { self_stream: true });
+    f.action("Actualiser");
+    await tick();
+    const unfiltered = f.input();
+    assert.equal(unfiltered.initial, "");
+    unfiltered.onSubmit("  CONTACT PRIVÉ  ");
+    await tick();
+    assert.equal(f.input().initial, "CONTACT PRIVÉ");
+    assert.deepEqual(f.logs().map(row => row.title), ["A coupé son micro"]);
+    assert.match(f.logs()[0].text, /^Contact privé\n/);
+    unfiltered.onSubmit("groupe");
+    await tick();
+    assert.equal(f.input().initial, "CONTACT PRIVÉ");
+    f.input().onSubmit("partage");
+    await tick();
+    assert.deepEqual(f.logs().map(row => row.title), ["A lancé son partage d’écran"]);
+    f.input().onSubmit("x".repeat(129));
+    f.input().onSubmit("partage\ncontact");
+    assert.deepEqual(f.toasts, ["Saisis une recherche sur une seule ligne.", "Saisis une recherche sur une seule ligne."]);
+    f.input().onSubmit("absent");
+    await tick();
+    assert.deepEqual(f.logs(), []);
+    assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun événement ne correspond à la recherche."));
+    f.action("Effacer la recherche");
+    await tick();
+    assert.equal(f.input().initial, "");
+    assert.equal(f.logs().length, 2);
+});
+
+test("the voice TXT export uses the exact verified matching rows across pages", async t => {
+    const f = fixture(t, 3, { search: true, exportFile: true });
+    await f.start();
+    f.single(peer);
+    f.single(otherPeer);
+    for (let index = 0; index < 8; index++) {
+        f.advance(1_000);
+        f.single(peer, { self_mute: index % 2 === 0 });
+    }
+    f.single(otherPeer, { self_deaf: true });
+    f.action("Actualiser");
+    await tick();
+    f.input().onSubmit("micro");
+    await tick();
+    assert.equal(f.logs().length, 6);
+    f.action("Plus anciens");
+    await tick();
+    assert.equal(f.input().initial, "micro");
+    assert.equal(f.logs().length, 2);
+
+    const decision = Promise.withResolvers();
+    f.decide(decision.promise);
+    f.action("Exporter les événements vocaux");
+    f.action("Exporter les événements vocaux");
+    await tick();
+    assert.equal(f.prompts.length, 2, "one capture confirmation and one export confirmation");
+    assert.equal(f.files.length, 0);
+    f.single(peer, { self_mute: true });
+    decision.resolve(0);
+    await tick();
+    assert.equal(f.files.length, 1);
+    const { filename, text, supplied } = f.files[0];
+    assert.equal(filename, "midnightcord_appel_2026-12-12.txt");
+    assert.equal(text.trim().split("\r\n").length, 8, "exports every currently selected row, including other pages");
+    assert.match(text, /^2026-12-12T10:00:08.000Z\tA rétabli son micro\tContact privé/);
+    assert.doesNotMatch(text, new RegExp([user, peer, channel, "Membre du groupe", "A coupé son son"].join("|")));
+    assert.ok(supplied.every(byte => byte === 0));
+    assert.equal(f.toasts.at(-1), "Journal vocal exporté.");
+});
+
+test("a voice export cannot write a file after cancellation, page dismissal, or scope change", async t => {
+    for (const outcome of ["cancel", "dismiss", "account", "channel", "members", "evicted"]) await t.test(outcome, async t => {
+        const f = fixture(t, 3, { exportFile: true });
+        await f.start();
+        f.single(peer);
+        f.single(peer, { self_mute: true });
+        f.action("Actualiser");
+        await tick();
+        const decision = Promise.withResolvers();
+        f.decide(decision.promise);
+        f.action("Exporter les événements vocaux");
+        await tick();
+        assert.equal(f.prompts.length, 2);
+        if (outcome === "dismiss") f.pages.at(-1).onClose();
+        if (outcome === "account") f.switch(otherPeer);
+        if (outcome === "channel") f.selectChannel(elsewhere);
+        if (outcome === "members") f.setChannel({ recipients: [{ id: otherPeer }] });
+        if (outcome === "evicted") for (let index = 0; index < 48; index++) f.single(peer, { self_mute: index % 2 !== 0 });
+        decision.resolve(outcome === "cancel" ? 1 : 0);
+        await tick();
+        assert.deepEqual(f.files, []);
+        if (outcome === "members") assert.equal(f.pages.at(-1).revoked, true);
+    });
 });
 
 test("EventLogs voice only records departures, moves, and returns after a peer baseline in the shared room", async t => {

@@ -1,6 +1,7 @@
 /* Midnightcord port of the EventLogs shared voice journal. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { logCacheKey, logScopeArgs, verifiedPrivateLogChannel, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
@@ -11,8 +12,10 @@ type Settings = {
     eventLogsVoiceOpen: { type: "button"; title: string; onPress(): void; };
 };
 type Section = { type: "text"; title?: string; text: string; }
-    | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
+    | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(value: string): void; };
 type Page = { revoke(): void; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Signals = Partial<Record<"ready" | "voiceStateUpdate" | "voiceStateUpdateBatch" | "channelUpdate"
     | "channelDelete" | "channelRecipientAdd" | "channelRecipientRemove" | "callCreate" | "callDelete" | "guildCreate" | "guildDelete", unknown>>;
 interface Host {
@@ -22,8 +25,10 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         toast?(text: string): void;
     };
     stores?: MessageLogStores;
@@ -56,6 +61,10 @@ const maxPeers = 64;
 const maxGuildSnapshot = 512;
 const maxPrivateRecipients = 32;
 const privateScopeCheckInterval = 5_000;
+const maxQueryLength = 128;
+const maxExportBytes = 32 * 1024;
+const exportTitle = "Exporter les événements vocaux";
+const unsafeQuery = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
 const privateCallSql = verifiedPrivateLogChannel + `, participants AS (
     SELECT JSON_EXTRACT(doc, '$.type') AS kind,
         CASE WHEN JSON_TYPE(doc, '$.recipients') = 'array'
@@ -100,6 +109,14 @@ function samePrivatePeers(left: PrivatePeers | undefined, right: PrivatePeers | 
     return left.size === right.size && [...left.keys()].every(id => right.has(id));
 }
 
+function searchKey(value: string) {
+    return value.normalize("NFKC").toLowerCase();
+}
+
+function exportField(value: string) {
+    return value.replace(/[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/gu, " ");
+}
+
 function voice(data: unknown): Voice | undefined {
     const row = record(data);
     if (!row || !isSnowflake(row.user_id) || (row.guild_id != null && !isSnowflake(row.guild_id))
@@ -131,6 +148,7 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
     const sql = stores.sql.bind(stores);
     const open = ui.openRevocablePage.bind(ui);
     const ask = ui.showSheet.bind(ui);
+    const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     let active = true;
     let foreground: string | null | undefined;
@@ -140,6 +158,7 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
     let prompt: object | undefined;
     let view: { page?: Page; } | undefined;
     let pendingView: object | undefined;
+    let exportInFlight = false;
     const settings = host.settings.define({
         eventLogsVoiceEnabled: {
             type: "switch", title: "Autoriser un journal local de mon appel vocal", default: false, onChange: stop
@@ -215,33 +234,92 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
         if (row?.owner === account && row.id === channel && row.guild === guild && row.type === 2) return {};
     }
 
-    function show(expected: Journal, requestedPage = 0) {
-        if (!expected.privatePeers) return render(expected, requestedPage);
+    function show(expected: Journal, requestedPage = 0, query = "") {
+        if (!expected.privatePeers) return render(expected, requestedPage, query);
         if (!current(expected)) return;
         const request = pendingView = {};
         void verify(expected.call).then(verified => {
             if (pendingView !== request || !current(expected)) return;
             if (!verified || !samePrivatePeers(expected.privatePeers, verified.privatePeers)) return stop();
-            render(expected, requestedPage);
+            render(expected, requestedPage, query);
         }, () => { if (pendingView === request && current(expected)) stop(); });
     }
 
-    function render(expected: Journal, requestedPage = 0) {
+    async function exportEntries(expected: Journal, entries: readonly Entry[], stillShown: () => boolean) {
+        if (!offer || exportInFlight || !entries.length || !stillShown()) return;
+        async function verified() {
+            if (!stillShown()) return false;
+            const witness = await verify(expected.call);
+            if (!stillShown()) return false;
+            if (!witness || !samePrivatePeers(expected.privatePeers, witness.privatePeers)) {
+                stop();
+                return false;
+            }
+            return entries.every(entry => expected.entries.includes(entry));
+        }
+        const notify = (message: string) => { if (stillShown()) ui.toast?.(message); };
+        exportInFlight = true;
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await verified()) return notify("Les événements ont changé. Actualise le journal avant de l’exporter.");
+            const choice = await ask({
+                title: exportTitle,
+                text: "Enregistrer les heures, les participants affichés et les changements vocaux de cette sélection dans un fichier texte local ?",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return notify("Les événements ont changé. Actualise le journal avant de l’exporter.");
+            const lines = entries.map(({ at, detail, label }) => new Date(at).toISOString() + "\t" + detail + "\t" + exportField(label));
+            bytes = encodeSunbirdText(lines.join("\r\n") + "\r\n", maxExportBytes);
+            if (!bytes) return notify("Impossible de préparer le journal vocal à exporter.");
+            const date = new Date(now()).toISOString().slice(0, 10);
+            const pending = offer({ filename: `midnightcord_appel_${date}.txt`, data: bytes });
+            // Sunbird copies the text before opening the native save dialog.
+            bytes.fill(0);
+            bytes = undefined;
+            const result = await pending;
+            if (result === "saved") notify("Journal vocal exporté.");
+            else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
+            else if (result !== "cancelled") notify("Impossible d’enregistrer le journal avec le sélecteur Sunbird.");
+        } catch { notify("Impossible d’exporter le journal vocal."); }
+        finally {
+            bytes?.fill(0);
+            exportInFlight = false;
+        }
+    }
+
+    function render(expected: Journal, requestedPage = 0, query = "") {
         if (!current(expected)) return;
         close();
         const ticket: NonNullable<typeof view> = {};
         view = ticket;
         const stillShown = () => view === ticket && current(expected);
-        const finalPage = Math.max(0, Math.ceil(expected.entries.length / pageSize) - 1);
+        const filter = searchKey(query);
+        const entries = expected.entries.filter(entry => !filter
+            || searchKey(entry.label).includes(filter) || searchKey(entry.detail).includes(filter));
+        const finalPage = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const page = Math.min(requestedPage, finalPage);
-        const sections: Section[] = expected.entries.slice(page * pageSize, (page + 1) * pageSize).map(entry => ({
+        const sections: Section[] = entries.slice(page * pageSize, (page + 1) * pageSize).map(entry => ({
             type: "text", title: entry.detail, text: entry.label + "\n" + new Date(entry.at).toISOString()
         }));
-        if (!sections.length) sections.push({ type: "text", text: "Aucun changement vocal confirmé." });
-        const go = (page: number) => { if (stillShown()) show(expected, page); };
+        if (!sections.length) sections.push({ type: "text", text: query
+            ? "Aucun événement ne correspond à la recherche." : "Aucun changement vocal confirmé." });
+        if (ui.supportsRevocablePageInput === true) sections.push({
+            type: "input", label: "Rechercher par participant ou événement", initial: query, maxLength: maxQueryLength,
+            onSubmit(value) {
+                if (!stillShown()) return;
+                if (typeof value !== "string" || value.length > maxQueryLength || unsafeQuery.test(value)) {
+                    return ui.toast?.("Saisis une recherche sur une seule ligne.");
+                }
+                show(expected, 0, value.trim());
+            }
+        });
+        const go = (page: number) => { if (stillShown()) show(expected, page, query); };
         const buttons = [{ label: "Actualiser", onPress() { go(page); } }];
         if (page > 0) buttons.push({ label: "Plus récents", onPress() { go(page - 1); } });
         if (page < finalPage) buttons.push({ label: "Plus anciens", onPress() { go(page + 1); } });
+        if (query) buttons.push({ label: "Effacer la recherche", onPress() { if (stillShown()) show(expected); } });
+        if (offer && entries.length) buttons.push({ label: exportTitle, onPress() { void exportEntries(expected, entries, stillShown); } });
         buttons.push({ label: "Arrêter et effacer", onPress() { if (stillShown()) stop(); } });
         sections.push({ type: "buttons", buttons });
         try {
