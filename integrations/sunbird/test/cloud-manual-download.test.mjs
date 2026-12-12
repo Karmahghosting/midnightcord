@@ -70,7 +70,8 @@ function fixture({ revisions = [[settings]], answers = [0], quickCss = ".before 
         ui: {
             async showSheet(sheet) {
                 sheets.push(sheet);
-                if (sheet.options[0] === "Appliquer sur cet appareil" || sheet.options[0].startsWith("Activer ")) await afterReview?.();
+                if (sheet.options[0] === "Appliquer sur cet appareil" || sheet.options[0].startsWith("Activer ")
+                    || sheet.options[0] === "Désactiver le thème de base") await afterReview?.();
                 return answers.shift();
             },
             toast(message) { toasts.push(message); }
@@ -120,27 +121,37 @@ test("cancel, changed revision and changed local settings prevent the apply", as
     assert.match(localEdit.toasts[0], /valeurs locales ont changé/u);
 });
 
-function themeFixture(options = {}) {
+function themeFixture({ themeSettings, ...options } = {}) {
     const f = fixture({ answers: [1, 0], ...options });
     const selected = "Forest.theme.css";
     let activeTheme = "Ocean.theme.css";
+    let duplicateActiveTheme = false;
     const installed = ["Ocean.theme.css", selected, "Unrelated.theme.css"];
     f.options.installedThemes = {
         supported: () => true,
-        list() { return installed.map(id => ({ id, name: id, active: id === activeTheme })); },
-        apply(id) { f.calls.push(["activate theme", id]); activeTheme = id; }
+        list() {
+            const themes = installed.map(id => ({ id, name: id, active: id === activeTheme }));
+            if (duplicateActiveTheme && activeTheme) themes.push({ id: activeTheme, name: activeTheme, active: false });
+            return themes;
+        },
+        apply(id) { f.calls.push(["activate theme", id]); activeTheme = id; },
+        clear() { f.calls.push("clear base theme"); activeTheme = undefined; }
     };
     const data = JSON.stringify({ settings: {
         plugins: { UnitConverter: { myUnits: "metric" } },
-        enabledThemes: [selected, "Not installed.theme.css", "../escape.theme.css", "https://example.test/Unsafe.theme.css"],
-        themeLinks: ["https://example.test/link.theme.css"]
+        ...(themeSettings ?? {
+            enabledThemes: [selected, "Not installed.theme.css", "../escape.theme.css", "https://example.test/Unsafe.theme.css"],
+            themeLinks: ["https://example.test/link.theme.css"]
+        })
     } });
     f.options.cloud.getSettings = async expected => {
         f.calls.push(["settings", expected]);
         return { entry: expected, data: "", ciphertext: Buffer.from(data) };
     };
     return {
-        ...f, selected,
+        ...f, selected, readTheme() { return activeTheme; },
+        resetTheme() { activeTheme = undefined; },
+        duplicateTheme() { duplicateActiveTheme = true; },
         switchTheme() { activeTheme = "Unrelated.theme.css"; },
         removeTheme() { installed.splice(1, 1); }
     };
@@ -156,6 +167,61 @@ test("downloads an encrypted theme selection and only activates a verified match
     assert.doesNotMatch(JSON.stringify(f.sheets), /example.test|escape.theme|Unrelated.theme/);
     assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt", "manifest", ["activate theme", f.selected]]);
     assert.deepEqual(f.toasts, ["Thème activé sur cet appareil · v4."]);
+});
+
+test("an explicitly disabled base theme can be restored without altering QuickCSS or settings", async () => {
+    const f = themeFixture({ themeSettings: { enabledThemes: [], themeLinks: [], enabledThemeLinks: [] } });
+    assert.equal(await f.run(), undefined, "theme changes must not acknowledge the settings checkpoint");
+    assert.deepEqual(f.sheets[1].options, ["Désactiver le thème de base", "Annuler"]);
+    assert.match(f.sheets[1].text, /conserve le QuickCSS local.*Ocean\.theme\.css/su);
+    assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt", "manifest", "clear base theme"]);
+    assert.deepEqual(f.toasts, ["Thème de base désactivé sur cet appareil · v4."]);
+    assert.equal(f.readTheme(), undefined);
+    assert.equal(f.readCss(), ".local { }");
+});
+
+test("an absent, malformed, filtered or online-only theme selection never clears a local theme", async t => {
+    for (const [description, themeSettings] of [
+        ["missing", {}],
+        ["malformed", { enabledThemes: {} }],
+        ["filtered", { enabledThemes: ["../unavailable.theme.css"] }],
+        ["unknown", { enabledThemes: ["Uninstalled.theme.css"] }],
+        ["online", { enabledThemes: [], themeLinks: ["https://example.test/online.theme.css"] }],
+        ["enabled online", { enabledThemes: [], enabledThemeLinks: ["https://example.test/online.theme.css"] }],
+        ["invalid links", { enabledThemes: [], enabledThemeLinks: "https://example.test/online.theme.css" }]
+    ]) await t.test(description, async () => {
+        const f = themeFixture({ themeSettings });
+        await f.run();
+        assert.equal(f.sheets.length, 1);
+        assert.equal(f.readTheme(), "Ocean.theme.css");
+        assert.deepEqual(f.calls, ["manifest", ["settings", settings], "decrypt"]);
+        assert.doesNotMatch(JSON.stringify(f.sheets), /example\.test/);
+    });
+});
+
+test("disabling a theme is scoped to the reviewed revision, active account and local theme", async t => {
+    for (const reason of ["changed remotely", "account switched", "local theme changed", "local theme duplicated", "cancelled", "old host", "already disabled", "unconfirmed clear"]) {
+        await t.test(reason, async () => {
+            const f = themeFixture({
+                themeSettings: { enabledThemes: [] },
+                revisions: reason === "changed remotely" ? [[settings], [entry("settings", 5)]] : [[settings]],
+                answers: reason === "cancelled" ? [1, 1] : [1, 0]
+            });
+            if (reason === "account switched") f.afterReview(f.disable);
+            if (reason === "local theme changed") f.afterReview(f.switchTheme);
+            if (reason === "local theme duplicated") f.afterReview(f.duplicateTheme);
+            if (reason === "old host") delete f.options.installedThemes.clear;
+            if (reason === "already disabled") f.resetTheme();
+            if (reason === "unconfirmed clear") f.options.installedThemes.clear = () => {};
+            await f.run();
+            assert.ok(!f.calls.includes("clear base theme"));
+            if (reason === "changed remotely") assert.match(f.toasts[0], /sauvegarde Cloud a changé/u);
+            if (reason.startsWith("local theme")) assert.match(f.toasts[0], /thèmes locaux ont changé/u);
+            if (reason === "old host") assert.match(f.toasts[0], /ne permet pas de désactiver/u);
+            if (reason === "already disabled") assert.match(f.toasts[0], /Aucun thème de base n’est actif/u);
+            if (reason === "unconfirmed clear") assert.match(f.toasts[0], /Impossible de confirmer la désactivation/u);
+        });
+    }
 });
 
 test("theme activation rechecks the same account, remote revision and local theme at the final choice", async t => {
@@ -201,14 +267,14 @@ test("a denied final theme revision check reaches the Cloud session owner", asyn
     assert.deepEqual(f.toasts, []);
 });
 
-test("the native Cloud download action activates a theme without QuickCSS or a settings checkpoint", async t => {
+async function checkNativeThemeDownload(t, disabled) {
     const { checksumBytes, createCloudKey, deriveCloudAuthorization, encryptCloudPayload } = classicCrypto;
     const account = "123456789012345678";
     const key = createCloudKey();
     const authorization = "Bearer " + await deriveCloudAuthorization(key);
     const candidate = "Forest.theme.css";
     const ciphertext = await encryptCloudPayload(key, JSON.stringify({
-        settings: { enabledThemes: [candidate], plugins: { UnitConverter: { myUnits: "metric" } } }
+        settings: { enabledThemes: disabled ? [] : [candidate], plugins: { UnitConverter: { myUnits: "metric" } } }
     }));
     const checksum = await checksumBytes(ciphertext);
     const reviewed = { ...settings, checksum, size: ciphertext.byteLength, etag: `"${settings.version}-${checksum}"` };
@@ -217,6 +283,8 @@ test("the native Cloud download action activates a theme without QuickCSS or a s
     const applied = [];
     let activeAccount = account;
     let activeTheme = "Ocean.theme.css";
+    const action = disabled ? "Désactiver le thème de base" : "Activer " + candidate;
+    const expectedTheme = disabled ? null : candidate;
     let keyCommand;
     const direct = registerSunbirdCloudDirect({
         commands: { register(command) { keyCommand = command; } },
@@ -237,21 +305,22 @@ test("the native Cloud download action activates a theme without QuickCSS or a s
         themes: {
             supported: () => true,
             list: () => ["Ocean.theme.css", candidate].map(id => ({ id, name: id, active: id === activeTheme })),
-            apply(id) { activeTheme = id; applied.push(id); }
+            apply(id) { activeTheme = id; applied.push(id); },
+            clear() { activeTheme = null; applied.push(null); }
         },
         prepareSettingsDownload() { assert.fail("Only a local theme was chosen."); },
         ui: {
             currentPlace: () => ({ currentUserId: activeAccount }),
             toast: message => toasts.push(message),
             async showSheet({ options }) {
-                for (const label of ["Transferts manuels", "Thèmes installés", "Activer " + candidate]) {
+                for (const label of ["Transferts manuels", "Thèmes installés", action]) {
                     if (options.includes(label)) return options.indexOf(label);
                 }
                 assert.fail("Unexpected Cloud dialog");
             }
         }
     }, id => id === account, () => true, () => ({}), () => assert.fail("Manual theme receipt must not reconcile settings."),
-    undefined, () => assert.fail("Theme activation must not acknowledge settings."));
+    undefined, () => assert.fail("Theme changes must not acknowledge settings."));
     t.after(() => direct.stop());
     await keyCommand.execute("", { currentUserId: account, options: { fichier: { data: Buffer.from(key) } } });
     const receive = direct.manualButtons.find(button => button.label === "Télécharger du Cloud");
@@ -259,12 +328,17 @@ test("the native Cloud download action activates a theme without QuickCSS or a s
     assert.deepEqual(paths, []);
     await receive.onPress();
     assert.deepEqual(paths, ["/v1/cloud/manifest", "/v1/cloud/data/settings", "/v1/cloud/manifest"]);
-    assert.deepEqual(applied, [candidate]);
-    assert.match(toasts.at(-1), /Thème activé.*v4/u);
+    assert.deepEqual(applied, [expectedTheme]);
+    assert.match(toasts.at(-1), disabled ? /Thème de base désactivé.*v4/u : /Thème activé.*v4/u);
     activeAccount = "223456789012345678";
     await receive.onPress();
     assert.equal(paths.length, 3);
-    assert.deepEqual(applied, [candidate]);
+    assert.deepEqual(applied, [expectedTheme]);
+}
+
+test("the native Cloud download action restores an installed theme independently of QuickCSS and settings", async t => {
+    await t.test("activates an installed theme", child => checkNativeThemeDownload(child, false));
+    await t.test("clears the base theme from an authenticated disabled snapshot", child => checkNativeThemeDownload(child, true));
 });
 
 test("receiving QuickCSS previews the remote sheet and writes it against the original local bytes only", async () => {

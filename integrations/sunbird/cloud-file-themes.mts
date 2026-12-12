@@ -16,6 +16,7 @@ export interface VencordInstalledThemeHost {
     supported(): boolean;
     list(): InstalledTheme[];
     apply(id: string): void;
+    clear?(): void;
 }
 type InstallResult = "installed" | "exists" | "cancelled" | "invalid" | "failed";
 export type InstallLocalCss = (accountId: string, filename: string, css: Uint8Array) => Promise<InstallResult>;
@@ -92,13 +93,14 @@ function displayName(name: unknown, fallback: string) {
 
 export function prepareVencordThemeImport(
     themes: Partial<VencordInstalledThemeHost> | undefined,
-    selection: NonNullable<ReturnType<typeof readVencordExportThemeSelection>>,
+    selection: NonNullable<ReturnType<typeof readVencordExportThemeSelection>> & { baseThemeDisabled?: true; },
     active: () => boolean
 ) {
     const notes = [];
+    const clearBaseTheme = selection.baseThemeDisabled === true && !selection.ids.length && !selection.malformed && !selection.online;
     if (selection.online) notes.push("La sélection utilise les fichiers déjà installés dans Sunbird.");
     if (selection.malformed) notes.push("La liste des thèmes locaux dans l’export est invalide.");
-    if (!selection.ids.length) {
+    if (!selection.ids.length && !clearBaseTheme) {
         if (!selection.malformed && !selection.online) notes.push("L’export ne référence aucun fichier de thème compatible.");
         return { kind: "unavailable" as const, preview: notes.join("\n") };
     }
@@ -109,6 +111,10 @@ export function prepareVencordThemeImport(
     const supported = themes.supported.bind(themes);
     const list = themes.list.bind(themes);
     const apply = themes.apply.bind(themes);
+    const clear = typeof themes.clear === "function" ? themes.clear.bind(themes) : undefined;
+    if (clearBaseTheme && !clear) {
+        return { kind: "unavailable" as const, preview: "Cette version de Sunbird ne permet pas de désactiver le thème de base." };
+    }
 
     function snapshot() {
         if (!active() || !supported()) return;
@@ -116,6 +122,7 @@ export function prepareVencordThemeImport(
         const selected = catalogue.filter(theme => theme?.active === true);
         if (selected.length > 1 || (selected.length === 1 && typeof selected[0].id !== "string")) return;
         const activeId = selected[0]?.id;
+        if (clearBaseTheme && activeId !== undefined && catalogue.filter(theme => theme?.id === activeId).length !== 1) return;
         const candidates = [];
         for (const id of selection.ids) {
             const matches = catalogue.filter(theme => theme?.id === id);
@@ -137,14 +144,23 @@ export function prepareVencordThemeImport(
     const { activeId, activeName, candidates } = before;
     const missing = selection.ids.length - candidates.length;
     if (missing) notes.push(`${missing} référence(s) à un fichier absent du dossier des thèmes Sunbird.`);
-    const choices = candidates.filter(({ id }) => id !== activeId);
+    const choices: { id?: string; name: string; }[] = candidates.filter(({ id }) => id !== activeId);
+    if (clearBaseTheme) {
+        if (activeId === undefined) {
+            return { kind: "unavailable" as const, preview: "Aucun thème de base n’est actif sur cet appareil." };
+        }
+        choices.push({ name: "Aucun thème de base" });
+        notes.push("La sauvegarde n’active aucun thème de base. L’action conserve le QuickCSS local.");
+    }
     if (!choices.length) {
         if (candidates.length) notes.push("Le thème de l’export déjà installé est actif.");
         else notes.push("Aucun thème de cet export n’est installé dans Sunbird.");
         return { kind: "unavailable" as const, preview: notes.join("\n") };
     }
-    notes.push(`${choices.length} thème(s) de l’export sont disponibles dans Sunbird. Tu peux choisir un seul thème de base.`);
-    notes.push("Cette action active un fichier déjà installé dans Sunbird.");
+    if (!clearBaseTheme) {
+        notes.push(`${choices.length} thème(s) de l’export sont disponibles dans Sunbird. Tu peux choisir un seul thème de base.`);
+        notes.push("Cette action active un fichier déjà installé dans Sunbird.");
+    }
 
     return {
         kind: "ready" as const,
@@ -155,12 +171,12 @@ export function prepareVencordThemeImport(
                 let offset = 0;
                 while (verifyAccount() && active()) {
                     const visible = choices.slice(offset, offset + pageSize);
-                    const options = visible.map(({ id }) => `Activer ${id}`);
+                    const options = visible.map(({ id }) => id === undefined ? "Désactiver le thème de base" : `Activer ${id}`);
                     const previous = offset ? options.push("Page précédente") - 1 : -1;
                     const next = offset + pageSize < choices.length ? options.push("Page suivante") - 1 : -1;
                     const picked = await showSheet({
                         title: "Thèmes déjà installés",
-                        text: [`Thème de base actuel · ${activeName}`, ...visible.map(({ id, name }) => name === id ? id : `${name} (${id})`)].join("\n"),
+                        text: [`Thème de base actuel · ${activeName}`, ...visible.map(({ id, name }) => !id || name === id ? name : `${name} (${id})`)].join("\n"),
                         options: [...options, "Annuler"]
                     });
                     if (!active()) return "cancelled";
@@ -181,10 +197,12 @@ export function prepareVencordThemeImport(
                 const current = snapshot();
                 const { id, name } = chosen;
                 if (!current || current.activeId !== activeId || current.activeName !== activeName
-                    || !current.candidates.some(theme => theme.id === id && theme.name === name)) return "stale";
-                apply(id);
+                    || (id !== undefined && !current.candidates.some(theme => theme.id === id && theme.name === name))) return "stale";
+                if (id !== undefined) apply(id);
+                else clear?.();
                 if (!active()) return "cancelled";
-                return snapshot()?.activeId === id ? "applied" : "failed";
+                const applied = snapshot();
+                return applied && applied.activeId === id ? "applied" : "failed";
             } catch {
                 return active() ? "failed" : "cancelled";
             }

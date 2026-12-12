@@ -82,9 +82,15 @@ function settingsSnapshot(backup: unknown) {
     const unsupportedSettings: string[] = readTextReplaceFileSettings(backup).filter(rule => !rule.incoming).map(rule => rule.setting);
     const tags = readClassicTagSettings(backup);
     if (tags && !tags.incoming) unsupportedSettings.push(tagField.key);
+    const baseThemeDisabled = Object.hasOwn(settings, "enabledThemes") && Array.isArray(settings.enabledThemes)
+        && settings.enabledThemes.length === 0 && ["themeLinks", "enabledThemeLinks"].every(key => {
+            const links = settings[key];
+            return !Object.hasOwn(settings, key) || (Array.isArray(links) && links.length === 0);
+        });
     return {
         preferences,
         enabledThemes: readSunbirdThemeSelection(settings.enabledThemes),
+        ...(baseThemeDisabled && { baseThemeDisabled: true as const }),
         ...(unsupportedSettings.length && { unsupportedSettings })
     };
 }

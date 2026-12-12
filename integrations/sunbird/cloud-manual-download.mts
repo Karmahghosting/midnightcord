@@ -150,11 +150,11 @@ export async function runManualCloudDownload({
         let wasmPlans: SunbirdWasmRestore[] = [];
         let css: string | undefined;
         if (entry.key === "settings") {
-            const { preferences, enabledThemes } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
+            const { preferences, enabledThemes, baseThemeDisabled } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
             if (!activeForSelection()) return;
             if (kind === "themes") {
                 const theme = prepareVencordThemeImport(installedThemes, {
-                    ids: enabledThemes ?? [], malformed: false, online: false
+                    ids: enabledThemes ?? [], malformed: false, online: false, baseThemeDisabled
                 }, activeForSelection);
                 if (!activeForSelection()) return;
                 if (theme.kind === "unavailable") return ui.toast(theme.preview);
@@ -162,9 +162,9 @@ export async function runManualCloudDownload({
                     ...sheet, title: label + " Cloud · " + version, text: "Sauvegarde du " + date + "\n\n" + theme.preview + "\n\n" + sheet.text
                 }), activeForSelection, verifyLatest);
                 if (!activeForSelection()) return;
-                if (outcome === "applied") ui.toast("Thème activé sur cet appareil · " + version + ".");
+                if (outcome === "applied") ui.toast((baseThemeDisabled ? "Thème de base désactivé sur cet appareil" : "Thème activé sur cet appareil") + " · " + version + ".");
                 else if (outcome === "stale") ui.toast("Les thèmes locaux ont changé pendant l’aperçu. Relance la réception.");
-                else if (outcome === "failed") ui.toast("Impossible de confirmer l’activation du thème.");
+                else if (outcome === "failed") ui.toast(baseThemeDisabled ? "Impossible de confirmer la désactivation du thème." : "Impossible de confirmer l’activation du thème.");
                 return;
             }
             if (wasm) wasmPlans = prepareWasmRestore?.(writableWasmPreferences(preferences)) ?? [];
