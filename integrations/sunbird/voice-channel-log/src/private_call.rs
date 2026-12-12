@@ -44,7 +44,7 @@ pub(crate) struct Peer {
 
 pub(crate) enum Observation {
     Roster { device: u64, peers: Vec<Peer> },
-    Peer { at: u64, peer: Peer },
+    Peer { at: u64, peer: Peer, record: bool },
 }
 
 #[derive(Default)]
@@ -89,6 +89,14 @@ impl Pending {
 
     pub(crate) fn request(&self, ticket: u64) -> Option<Scope> {
         self.scope.filter(|_| self.ticket == Some(ticket))
+    }
+
+    pub(crate) fn silence_existing(&mut self) {
+        for event in &mut self.observations {
+            if let Observation::Peer { record, .. } = event {
+                *record = false;
+            }
+        }
     }
 
     fn schedule(&mut self) -> Option<u64> {
@@ -159,8 +167,9 @@ pub(crate) fn apply(
                     .map(|peer| (peer.user, peer.device, peer.flags, recipients[&peer.user].clone()));
                 journal.seed_private_roster(scope.account, scope.room, device, occupants);
             }
-            Observation::Peer { at, peer } => {
+            Observation::Peer { at, peer, record } => {
                 if let Some(name) = recipients.get(&peer.user).filter(|_| allows(peer.user)) {
+                    let filters = if record { filters } else { Filters::default() };
                     journal.observe_private(peer.user, peer.device, peer.location, peer.flags, name.clone(), at, filters);
                 }
             }
@@ -180,7 +189,7 @@ mod tests {
     const FILTERS: Filters = Filters { join_leave: true, mute_deafen: true, video: true, stream: true, soundboard: true };
 
     fn observation() -> Observation {
-        Observation::Peer { at: 1, peer: Peer { user: MEMBER, device: 12, location: Location::Joined(ROOM), flags: Flags::default() } }
+        Observation::Peer { at: 1, record: true, peer: Peer { user: MEMBER, device: 12, location: Location::Joined(ROOM), flags: Flags::default() } }
     }
 
     #[test]
@@ -227,6 +236,36 @@ mod tests {
     }
 
     #[test]
+    fn clearing_mutes_pending_events_at_the_boundary_but_keeps_their_baselines() {
+        let camera = |enabled| Flags { video: Some(enabled), ..Flags::default() };
+        let observation = |enabled| Observation::Peer {
+            at: 200, record: true, peer: Peer { user: MEMBER, device: 12, location: Location::Joined(ROOM), flags: camera(enabled) },
+        };
+        let mut journal = Journal::default();
+        journal.set_account(Some(OWNER));
+        journal.ready(OWNER, 10);
+        journal.own_state(OWNER, 10, Location::Joined(ROOM), 100, true);
+        journal.seed_private_roster(OWNER, ROOM, 10, [(MEMBER, 12, camera(false), None)].into_iter());
+
+        let mut pending = Pending::default();
+        pending.follow(Some(SCOPE));
+        let first = pending.queue(SCOPE, observation(true)).unwrap().unwrap();
+        let (_, count) = pending.begin(first).unwrap();
+        journal.clear_entries();
+        pending.silence_existing();
+        assert_eq!(pending.queue(SCOPE, observation(false)), Ok(None));
+        let (before, next) = pending.finish(SCOPE, first, count).unwrap();
+        let recipients = || BTreeMap::from([(MEMBER, Some("Camille".into()))]);
+        apply(&mut journal, SCOPE, before, recipients(), FILTERS, true, |_| true);
+        assert!(journal.entries().next().is_none());
+        let next = next.unwrap();
+        let (_, count) = pending.begin(next).unwrap();
+        let (after, _) = pending.finish(SCOPE, next, count).unwrap();
+        apply(&mut journal, SCOPE, after, recipients(), FILTERS, true, |_| true);
+        assert_eq!(journal.entries().map(|row| row.action).collect::<Vec<_>>(), [Action::Video(false)]);
+    }
+
+    #[test]
     fn the_private_cache_requires_an_exact_owner_and_unique_bounded_recipients() {
         let owner = OWNER.to_string();
         let member = MEMBER.to_string();
@@ -248,7 +287,7 @@ mod tests {
         const BLOCKED: u64 = 523456789012345678;
         const FOREIGN: u64 = 623456789012345678;
         let peer = |user, at, flags| Observation::Peer {
-            at, peer: Peer { user, flags, device: user, location: Location::Joined(ROOM) },
+            at, record: true, peer: Peer { user, flags, device: user, location: Location::Joined(ROOM) },
         };
         let mut journal = Journal::default();
         journal.set_account(Some(OWNER));

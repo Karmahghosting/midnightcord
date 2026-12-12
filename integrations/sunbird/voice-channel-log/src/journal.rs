@@ -55,7 +55,7 @@ pub(crate) enum Action {
     Soundboard,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Filters {
     pub(crate) join_leave: bool,
     pub(crate) mute_deafen: bool,
@@ -413,6 +413,13 @@ impl Journal {
 
     pub(crate) fn revision(&self) -> u64 { self.revision }
 
+    pub(crate) fn clear_entries(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
         self.entries.iter()
     }
@@ -438,6 +445,28 @@ mod tests {
         journal.ready(1, 123);
         journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
         journal
+    }
+
+    #[test]
+    fn clearing_displayed_events_keeps_the_call_clock_and_known_mute_and_peer_states() {
+        let mut journal = joined();
+        let scope = Location::Joined(ROOM);
+        let open = SelfMuteFlags { muted: Some(false), deafened: Some(false) };
+        let muted = SelfMuteFlags { muted: Some(true), ..open };
+        journal.observe_own_mute(1, 123, ROOM, open, 1_100, FILTERS);
+        journal.observe(2, scope, Flags::default(), Some("Camille".into()), 1_150, FILTERS);
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_200, FILTERS);
+        let before = journal.revision();
+        journal.clear_entries();
+        assert!(journal.entries().next().is_none());
+        assert_ne!(journal.revision(), before);
+        assert_eq!(journal.room(Some(1)), Some(ROOM));
+
+        journal.observe_own_mute(1, 123, ROOM, muted, 1_250, FILTERS);
+        journal.observe_own_mute(1, 123, ROOM, open, 1_300, FILTERS);
+        journal.observe(2, Location::Left(ROOM.guild), Flags::default(), None, 1_400, FILTERS);
+        let entries: Vec<_> = journal.entries().map(|row| (row.action, row.elapsed_ms, row.name.as_deref())).collect();
+        assert_eq!(entries, [(Action::SelfMuted(false), 300, Some("Toi")), (Action::Left, 400, Some("Camille"))]);
     }
 
     #[test]

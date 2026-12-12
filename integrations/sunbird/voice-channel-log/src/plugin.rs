@@ -14,7 +14,7 @@ use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
-use crate::view::{CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
+use crate::view::{CLEAR, CLOSE, ClearRequest, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
@@ -26,7 +26,7 @@ use sunbird::plugin::{
     ui::{
         Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize,
         MenuAction, MenuTarget, Mounted, Node, Panel, PanelButton, Space, Stack, Text, TextStyle,
-        UiError, UserPanel, add_menu_action, add_user_panel, current_place, mount, open_dialog, toast,
+        UiError, UserPanel, add_menu_action, add_user_panel, choose, current_place, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::{Event, Slot};
@@ -43,6 +43,7 @@ const READ_PRIVATE: u32 = 2;
 const FIRST_PANEL_TAG: u32 = 10;
 const OPEN_KEY: &str = "openVoiceChannelLog";
 const LOG_TITLE: &str = "Journal vocal";
+const CLEAR_TITLE: &str = "Effacer le journal";
 
 const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
 const PRIVATE_SQL: &str = include_str!("private_call.sql");
@@ -113,15 +114,16 @@ struct LogDialog {
     text: Node,
     recent: Node,
     older: Node,
+    clear: Node,
 }
 
 fn dialog_text(value: String, style: TextStyle) -> Component {
     Component::Text(Text { value, style, color: None })
 }
 
-fn dialog_button(label: &str, disabled: bool) -> Component {
+fn dialog_button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
     Component::Button(Button {
-        label: label.to_owned(), icon: None, style: ButtonStyle::Secondary, active: false, disabled,
+        label: label.to_owned(), icon: None, style, active: false, disabled,
     })
 }
 
@@ -138,11 +140,13 @@ impl LogDialog {
         let actions = Node::create(tag + DIALOG, &Component::Row(Stack {
             gap: Space::Sm, align: Align::Center, wrap: true,
         }))?;
-        let recent = Node::create(tag + RECENT, &dialog_button("Récent", !Self::has_action(content, tag + RECENT)))?;
-        let older = Node::create(tag + OLDER, &dialog_button("Ancien", !Self::has_action(content, tag + OLDER)))?;
-        let close = Node::create(tag + CLOSE, &dialog_button("Fermer", false))?;
+        let recent = Node::create(tag + RECENT, &dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)))?;
+        let older = Node::create(tag + OLDER, &dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)))?;
+        let clear = Node::create(tag + CLEAR, &dialog_button(CLEAR_TITLE, ButtonStyle::Danger, !Self::has_action(content, tag + CLEAR)))?;
+        let close = Node::create(tag + CLOSE, &dialog_button("Fermer", ButtonStyle::Secondary, false))?;
         actions.insert(&recent, None);
         actions.insert(&older, None);
+        actions.insert(&clear, None);
         actions.insert(&close, None);
         root.insert(&actions, None);
 
@@ -151,7 +155,7 @@ impl LogDialog {
             subtitle: None,
             size: DialogSize::Medium,
         }, &root, None)?;
-        Ok(Self { _mounted: mounted, title, text, recent, older })
+        Ok(Self { _mounted: mounted, title, text, recent, older, clear })
     }
 
     fn page_label(content: &Panel) -> Component {
@@ -166,8 +170,9 @@ impl LogDialog {
     fn update(&self, tag: u32, content: &Panel) {
         let _ = self.title.update(&Self::page_label(content));
         let _ = self.text.update(&dialog_text(content.subtitle.clone(), TextStyle::Body));
-        let _ = self.recent.update(&dialog_button("Récent", !Self::has_action(content, tag + RECENT)));
-        let _ = self.older.update(&dialog_button("Ancien", !Self::has_action(content, tag + OLDER)));
+        let _ = self.recent.update(&dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)));
+        let _ = self.older.update(&dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)));
+        let _ = self.clear.update(&dialog_button(CLEAR_TITLE, ButtonStyle::Danger, !Self::has_action(content, tag + CLEAR)));
     }
 }
 
@@ -198,6 +203,7 @@ struct LogView {
     index: usize,
     revision: u64,
     blocked_ready: bool,
+    clear_pending: bool,
     handle: LogHandle,
 }
 
@@ -331,13 +337,13 @@ impl State {
             Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content)?),
         };
         self.view = Some(LogView {
-            first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, handle,
+            first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, clear_pending: false, handle,
         });
         Ok(())
     }
 
-    fn view_press(&mut self, account: Option<u64>, tag: u32) {
-        let Some(view) = &mut self.view else { return };
+    fn view_press(&mut self, account: Option<u64>, tag: u32) -> Option<ClearRequest> {
+        let view = self.view.as_mut()?;
         let action = page_press(view.scope, account, self.journal.room(account), view.first_tag, tag,
             view.index, last_page(self.journal.entries().count()));
         match action {
@@ -346,7 +352,26 @@ impl State {
                 view.index = index;
                 view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready));
             }
+            Some(Press::Clear(request)) if !view.clear_pending && self.journal.entries().next().is_some()
+                && (request.scope.room.guild.is_some() || selected(request.scope.room)) =>
+            {
+                view.clear_pending = true;
+                return Some(request);
+            }
             _ => {}
+        }
+        None
+    }
+
+    fn finish_clear(&mut self, account: Option<u64>, request: ClearRequest, accepted: bool) {
+        let Some(view) = self.view.as_mut() else { return };
+        if !view.clear_pending || !request.matches(view.scope, view.first_tag, account, self.journal.room(account)) {
+            return;
+        }
+        view.clear_pending = false;
+        if accepted && (request.scope.room.guild.is_some() || selected(request.scope.room)) {
+            self.private.silence_existing();
+            self.journal.clear_entries();
         }
     }
 
@@ -411,6 +436,7 @@ fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bo
     let button = |action, label: &str| PanelButton { tag: first_tag + action, label: label.to_owned(), icon: None, active: false };
     if index > 0 { buttons.push(button(RECENT, "Récent")); }
     if index < last { buttons.push(button(OLDER, "Ancien")); }
+    if journal.entries().next().is_some() { buttons.push(button(CLEAR, "Effacer")); }
     buttons.push(button(CLOSE, "Fermer"));
     Panel {
         image: None,
@@ -605,7 +631,7 @@ fn observe_private_peer(state: &mut State, scope: Scope, user: u64, location: Lo
     };
     let flags = if inside { read_flags(voice) } else { Flags::default() };
     state.private.follow(Some(scope));
-    state.queue_private(scope, Observation::Peer { at: now, peer: Peer { user, device, location, flags } });
+    state.queue_private(scope, Observation::Peer { at: now, record: true, peer: Peer { user, device, location, flags } });
 }
 
 async fn load_private_recipients(scope: Scope) -> Option<BTreeMap<u64, Option<String>>> {
@@ -932,7 +958,21 @@ impl Plugin for MidnightcordVoiceChannelLog {
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
         match event {
             UiEvent::Press if tag == HEADER => open_log(None, Surface::Panel),
-            UiEvent::Press if tag >= FIRST_PANEL_TAG => update(|state, account| state.view_press(account, tag)),
+            UiEvent::Press if tag >= FIRST_PANEL_TAG => {
+                let mut request = None;
+                update(|state, account| request = state.view_press(account, tag));
+                if let Some(request) = request {
+                    let accepted = choose(
+                        Some(CLEAR_TITLE.to_owned()),
+                        Some("Effacer les événements de cet appel ? Le journal continuera à suivre les prochains changements.".to_owned()),
+                        vec![
+                            Choice { label: "Effacer".to_owned(), icon: None, danger: true },
+                            Choice { label: "Annuler".to_owned(), icon: None, danger: false },
+                        ],
+                    ).await == Some(0);
+                    update(|state, account| state.finish_clear(account, request, accepted));
+                }
+            }
             UiEvent::Dismissed if tag >= FIRST_PANEL_TAG => update(|state, _| state.dismiss(tag)),
             _ => {}
         }
