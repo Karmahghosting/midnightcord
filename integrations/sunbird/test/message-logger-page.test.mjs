@@ -3,12 +3,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { messageLoggerTextDiff } from "../message-logger-diff.mts";
-import { filteredMessageLoggerHistoryPage, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
+import { filteredMessageLoggerHistoryPage, messageLoggerHistoryPage, messageLoggerLiveExportText, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery } from "../message-logger-page.mts";
 
 const timestamp = Date.UTC(2026, 11, 12, 9, 8, 7);
 const messageId = "123456789012345678";
 const edit = { kind: "edit", messageId, timestamp, before: "Avant", after: "Après" };
+
+test("live text exports use the visible journal projection including truncation and diff options", () => {
+    const source = [{ ...edit, before: "🧪\n" + "é".repeat(2_000) + "Hors aperçu", after: messageLoggerRedactedText },
+        { ...edit, before: "Un mot", after: "Un autre mot" }];
+    const options = { showEditDiffs: true, separatedDiffs: true };
+    const display = messageLoggerHistoryPage(source, 0, assert.fail, options);
+    const expected = display.sections.map(section =>
+        section.title + "\r\n  " + section.text.replace(/\r\n?|\n/gu, "\r\n  ")
+    );
+    const text = messageLoggerLiveExportText(source, options);
+    assert.ok(expected.every(section => text.includes(section)));
+    assert.match(text, /🧪\r\n  é+…/);
+    assert.match(text, /texte sensible masqué/);
+    assert.match(text, /Avant \(− retiré\)/);
+    assert.doesNotMatch(text, /Hors aperçu|123456789012345678/);
+});
+
+test("the native live export action passes all rows matching the journal filter, not just its page", () => {
+    const source = Array.from({ length: 8 }, (_, index) => ({
+        ...edit,
+        messageId: String(623456789012345678n + BigInt(index)),
+        before: index === 7 ? "Hors critère" : "Sélection"
+    }));
+    let selected;
+    const view = filteredMessageLoggerHistoryPage(source, { kind: "edit", query: "sélection" }, 1, assert.fail, {
+        pageSize: 3, exportSelection: entries => { selected = entries; }
+    });
+    const button = view.sections.flatMap(section => section.buttons ?? []).find(item => item.label === "Exporter le filtre en texte");
+    assert.equal(selected, undefined);
+    button.onPress();
+    assert.deepEqual(selected, source.slice(0, 7));
+});
 
 test("the native message history has an empty state without any navigation action", () => {
     assert.deepEqual(messageLoggerHistoryPage([], 10, assert.fail), {

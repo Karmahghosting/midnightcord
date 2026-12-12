@@ -22,6 +22,8 @@ const archiveEraseDisplayedButton = page => page.sections.flatMap(section => sec
     .find(button => button.label === "Effacer les messages affichés");
 const archiveExportButton = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Exporter la copie en JSON");
+const liveExportButton = page => page.sections.flatMap(section => section.buttons ?? [])
+    .find(button => button.label === "Exporter le filtre en texte");
 const liveEraseButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Effacer cet historique du journal actif");
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
@@ -521,6 +523,161 @@ test("denies export after cache loss, physical changes, or revocation before nat
     await f.tick();
     assert.ok(history.revoked);
     assert.deepEqual(downloads, []);
+});
+
+test("exports exactly the live journal filter without a saved copy, later events or newly exposed metadata", async t => {
+    const downloads = [], result = Promise.withResolvers();
+    const f = fixture(undefined, undefined, true, file => {
+        downloads.push({ ...file, text: new TextDecoder().decode(file.data) });
+        return result.promise;
+    });
+    t.after(f.unload);
+    await f.start();
+    assert.equal(liveExportButton(f.pages.at(-1)), undefined);
+    const savedAuthor = "623456789012345678";
+    const secret = "ghp_" + "Ab3C4d5E".repeat(5);
+    for (const [messageId, authorId, before, after] of [
+        [id, author, "Premier message https://example.test/avant", "Jeton " + secret],
+        ["723456789012345678", savedAuthor, "Texte non sélectionné https://example.test/auteur", "Autre version"],
+        ["823456789012345678", author, "Autre message sans lien", "Autre modification"]
+    ]) {
+        f.makeRecord(before, null, messageId, authorId);
+        f.emit("create", { id: messageId, author: { id: authorId } });
+        await f.tick();
+        f.makeRecord(after, edited, messageId, authorId);
+        f.emit("edit", { id: messageId, author: { id: authorId }, edited_timestamp: edited });
+        await f.tick();
+    }
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    const editedOnly = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Modifications");
+    editedOnly.onPress();
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit(`from:${author} has:link`);
+    const shown = f.pages.at(-1);
+    assert.equal(archiveExportButton(shown), undefined);
+    const button = liveExportButton(shown);
+    button.onPress();
+    await f.tick();
+    assert.equal(f.prompt.sheet.title, "Exporter le filtre en texte");
+    assert.match(f.prompt.sheet.text, /l’événement affiché.*en clair/);
+    assert.equal(downloads.length, 0);
+
+    const laterMessage = "923456789012345678";
+    f.makeRecord("Événement arrivé pendant la confirmation https://example.test/tard", null, laterMessage);
+    f.emit("create", { id: laterMessage });
+    await f.tick();
+    f.makeRecord("Nouvelle version", later, laterMessage);
+    f.emit("edit", { id: laterMessage, edited_timestamp: later });
+    await f.tick();
+    const reads = f.reads.length;
+    f.prompt.decide(0);
+    await f.tick();
+    assert.equal(downloads.length, 1);
+    assert.equal(f.reads.length, reads);
+    assert.match(downloads[0].filename, /^midnightcord-journal_\d{4}-\d{2}-\d{2}\.txt$/);
+    assert.match(downloads[0].text, /Message modifié[\s\S]*Avant[\s\S]*Premier message https:\/\/example\.test\/avant[\s\S]*Après[\s\S]*texte sensible masqué/);
+    assert.doesNotMatch(downloads[0].text, new RegExp([secret, author, id, guild, channel, account, "Texte non sélectionné",
+        "Autre message", "pendant la confirmation", "Message supprimé"].join("|")));
+    assert.ok(downloads[0].data.every(byte => byte === 0));
+    result.resolve("saved");
+    await f.tick();
+    assert.equal(f.notices.at(-1), "Filtre du journal exporté.");
+});
+
+test("cancels the live export on dismissal, filter changes or loss of the exact source scope", async t => {
+    for (const invalidated of ["cancel", "closed", "filter", "account", "channel", "cache", "category"]) {
+        const files = [];
+        const f = fixture({ ignoreChannels: "823456789012345678" }, undefined, true, async file => { files.push(file); return "saved"; });
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Version antérieure visible");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("Version modifiée visible", edited);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.openInSettings();
+        const page = f.pages.at(-1);
+        const action = liveExportButton(page);
+        action.onPress();
+        await f.tick();
+        const prompt = f.prompt;
+        if (invalidated === "closed") page.onClose();
+        if (invalidated === "filter") page.sections.find(section => section.type === "input").onSubmit("recherche différente");
+        if (invalidated === "account") f.switchTo("923456789012345678");
+        if (invalidated === "channel") f.navigate("923456789012345678");
+        if (invalidated === "cache") f.setCacheAvailable(false);
+        if (invalidated === "category") f.setCategoryExcluded(true);
+        prompt.decide(invalidated === "cancel" ? 1 : 0);
+        await f.tick();
+        assert.deepEqual(files, [], invalidated);
+    }
+});
+
+test("refuses an evicted live export row even if the native filter view has not changed", async t => {
+    const files = [];
+    const f = fixture(undefined, undefined, true, async file => { files.push(file); return "saved"; });
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Ancienne ligne du journal");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    const shown = f.pages.at(-1);
+    liveExportButton(shown).onPress();
+    await f.tick();
+    const prompt = f.prompt;
+    for (let index = 0n; index < 80n; index++) {
+        const messageId = String(923456789012345678n + index);
+        f.makeRecord("Nouvelle ligne du journal", null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    assert.equal(f.pages.at(-1), shown);
+    prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(files, []);
+    assert.match(f.notices.at(-1), /Actualise le journal/);
+});
+
+test("requires a revocable live page and ignores native save results after dismissal", async t => {
+    for (const supportsClose of [false, true]) {
+        const files = [], save = Promise.withResolvers();
+        const f = fixture(undefined, undefined, true, file => { files.push(file); return save.promise; }, supportsClose);
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Dernier texte visible avant suppression");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord(undefined);
+        f.emit("delete");
+        await f.tick();
+        f.openInSettings();
+        const page = f.pages.at(-1);
+        const action = liveExportButton(page);
+        assert.equal(Boolean(action), supportsClose);
+        if (!action) continue;
+
+        action.onPress();
+        await f.tick();
+        f.prompt.decide(0);
+        await f.tick();
+        assert.equal(files.length, 1);
+        page.onClose();
+        const noticeCount = f.notices.length;
+        save.resolve("saved");
+        await f.tick();
+        assert.equal(f.notices.length, noticeCount);
+        assert.ok(files[0].data.every(byte => byte === 0));
+    }
 });
 
 test("erases the chosen archived message only, revokes the old page, and preserves live history", async t => {

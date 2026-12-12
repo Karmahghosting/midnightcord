@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogScope } from "./message-log-cache-scope.mts";
 import {
@@ -19,7 +20,7 @@ import {
 } from "./message-logger-options.mjs";
 import {
     filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerInlineHistory,
-    messageLoggerMaxQueryLength,
+    messageLoggerLiveExportText, messageLoggerLiveExportTitle, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery,
     type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
@@ -149,6 +150,7 @@ const lifetime = 30 * 60_000;
 const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
+const maxLiveExportBytes = 1_048_576;
 const exclusionsTitle = "Exclusions du journal";
 const exclusionMenuTargets = [
     { target: "user", identity: "userId", key: "ignoreUsers", label: "cet auteur" },
@@ -201,6 +203,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let journal: Journal | undefined;
     let consent: object | undefined;
     let archiveOperation: object | undefined;
+    let liveExportOperation: object | undefined;
     let importOperation: object | undefined;
     let importedView: ImportedHistory | undefined;
     let archiveRetentionRevision = {};
@@ -543,12 +546,19 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 if (live) void eraseLiveMessages(live, messageIds, position, selection, isCurrent);
                 else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent);
             };
+            const diffOptions = {
+                showEditDiffs: settings.messageLoggerShowEditDiffs, separatedDiffs: settings.messageLoggerSeparatedDiffs
+            };
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
+                ...diffOptions,
                 scope: live?.scope ?? stored?.scope,
-                showEditDiffs: settings.messageLoggerShowEditDiffs,
-                separatedDiffs: settings.messageLoggerSeparatedDiffs,
                 pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
-                eraseFrom: live ? "live" : undefined
+                eraseFrom: live ? "live" : undefined,
+                ...(live && offer && ui.supportsRevocablePageOnClose === true && {
+                    exportSelection(matches: readonly MessageLogEntry[]) {
+                        void exportLiveSelection(live, matches, diffOptions, isCurrent);
+                    }
+                })
             }, messageId => erase([messageId]), erase);
             const spec: HistoryPage = {
                 ...rendered,
@@ -711,8 +721,55 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
+    async function exportLiveSelection(
+        expected: Journal, entries: readonly MessageLogEntry[], diffOptions: Parameters<typeof messageLoggerLiveExportText>[1],
+        isDisplayed: () => boolean
+    ) {
+        if (!offer || liveExportOperation || archiveOperation || !isDisplayed() || !entries.length || entries.length > maxEntries) return;
+        const ticket = liveExportOperation = {};
+        const currentSelection = () => liveExportOperation === ticket && isDisplayed();
+        const retained = () => {
+            const known = new Set(expected.events);
+            return entries.every(entry => known.has(entry));
+        };
+        const verified = async () => currentSelection() && retained()
+            && await verifyMessageLoggerCapture(cache, expected.scope, expected.excludedChannels) === "verified"
+            && currentSelection() && retained();
+        const notify = (text: string) => { if (currentSelection()) ui.toast?.(text); };
+        const unavailable = "Le filtre affiché ou l’accès au salon a changé. Actualise le journal pour réessayer.";
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await verified()) return notify(unavailable);
+            const count = entries.length;
+            const choice = await confirm({
+                title: messageLoggerLiveExportTitle,
+                text: `Enregistrer ${count === 1 ? "l’événement affiché" : `les ${count} événements de ce filtre`} dans un fichier texte local en clair ?`,
+                options: ["Choisir où enregistrer", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return notify(unavailable);
+            bytes = encodeSunbirdText(messageLoggerLiveExportText(entries, diffOptions), maxLiveExportBytes);
+            if (!bytes) return notify("Le texte du journal dépasse la taille maximale de l’export.");
+            if (!currentSelection() || !retained()) return;
+            const date = new Date().toISOString().slice(0, 10);
+            const pending = offer({ filename: `midnightcord-journal_${date}.txt`, data: bytes });
+            // Sunbird copies the text before opening the native save dialog.
+            bytes.fill(0);
+            bytes = undefined;
+            const result = await pending;
+            if (result === "cancelled" || !await verified()) return;
+            if (result === "saved") notify("Filtre du journal exporté.");
+            else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
+            else notify("Impossible d’enregistrer le filtre avec le sélecteur Sunbird.");
+        } catch { notify("Impossible d’exporter le filtre du journal."); }
+        finally {
+            bytes?.fill(0);
+            if (liveExportOperation === ticket) liveExportOperation = undefined;
+        }
+    }
+
     async function exportSavedSnapshot(snapshot: MessageLogSnapshot, isDisplayed: () => boolean) {
-        if (!archive || !offer || archiveOperation || !isDisplayed()) return;
+        if (!archive || !offer || liveExportOperation || archiveOperation || !isDisplayed()) return;
         const { scope } = snapshot;
         const ticket = archiveOperation = {};
         const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());

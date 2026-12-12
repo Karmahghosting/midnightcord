@@ -38,11 +38,15 @@ type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; }
 type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
 type SearchScope = Pick<MessageLogScope, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
-type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; eraseFrom?: "live"; scope?: SearchScope; };
+type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
+    pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
+    exportSelection?(entries: readonly MessageLogEntry[]): void;
+};
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
 export const messageLoggerMaxQueryLength = 120;
 export const messageLoggerRedactedText = "[texte sensible masqué]";
+export const messageLoggerLiveExportTitle = "Exporter le filtre en texte";
 
 const title = "Historique des messages";
 const maximumPreview = maximumMessageLoggerDiffText;
@@ -93,6 +97,28 @@ function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): M
     if (text.length <= maximumPreview) return [{ type: "text", title: "Différence (− retiré, + ajouté)", text }];
 }
 
+function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogTextSection[] {
+    const edit = entry.kind === "edit";
+    let label = edit ? "Message modifié" : "Message supprimé";
+    if (!edit && entry.ghostPing === "direct") label = "Mention directe supprimée";
+    if (!edit && entry.ghostPing === "general") label = "Mention générale supprimée";
+    const sections: MessageLogTextSection[] = [{ type: "text", title: label, text: dateLabel(entry.timestamp) }];
+    const differences = diffSections(entry, options);
+    if (differences) sections.push(...differences);
+    else {
+        sections.push({ type: "text", title: edit ? "Avant" : "Dernier texte enregistré", text: preview(entry.before) });
+        if (edit) sections.push({ type: "text", title: "Après",
+            text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
+    }
+    return sections;
+}
+
+export function messageLoggerLiveExportText(entries: readonly MessageLogEntry[], options: MessageLoggerDiffOptions) {
+    return entries.map(entry => messageSections(entry, options).map(section =>
+        section.title + "\r\n  " + section.text.replace(/\r\n?|\n/gu, "\r\n  ")
+    ).join("\r\n")).join("\r\n\r\n") + "\r\n";
+}
+
 export function messageLoggerInlineHistory(entries: readonly MessageLogEntry[], options: MessageLoggerDiffOptions) {
     const visible = entries.slice(0, maximumInlineVersions).reverse().map(entry => {
         const diff = diffSections(entry, options);
@@ -123,19 +149,7 @@ export function messageLoggerHistoryPage(
 
     if (lastPage > 0) sections.push({ type: "text", text: `Page ${current + 1} sur ${lastPage + 1}` });
     for (const entry of entries.slice(start, start + pageSize)) {
-        const edit = entry.kind === "edit";
-        let label = edit ? "Message modifié" : "Message supprimé";
-        if (!edit && entry.ghostPing === "direct") label = "Mention directe supprimée";
-        if (!edit && entry.ghostPing === "general") label = "Mention générale supprimée";
-        sections.push({ type: "text", title: label, text: dateLabel(entry.timestamp) });
-        const differences = diffSections(entry, options);
-        if (differences) {
-            sections.push(...differences);
-        } else {
-            sections.push({ type: "text", title: edit ? "Avant" : "Dernier texte enregistré", text: preview(entry.before) });
-            if (edit) sections.push({ type: "text", title: "Après",
-                text: entry.after === undefined ? "Version modifiée indisponible." : preview(entry.after) });
-        }
+        sections.push(...messageSections(entry, options));
         const { messageId } = entry;
         if (eraseMessage && isSnowflake(messageId) && !displayedMessages.has(messageId)) {
             displayedMessages.add(messageId);
@@ -256,12 +270,18 @@ export function filteredMessageLoggerHistoryPage(
     if (!search || !isMessageLoggerHistoryKind(kind)) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
-    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, options, eraseMessage, eraseDisplayed);
     const { filters, text } = search;
-    const matches = entries.filter(entry => (kind === "all" || entry.kind === kind
+    const matches = kind === "all" && !search.query ? entries : entries.filter(entry => (kind === "all" || entry.kind === kind
         || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
         && filters.every(matchesFilter => matchesFilter(entry, options.scope))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
-    if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
-    return messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);
+    if (!matches.length && (kind !== "all" || search.query)) {
+        return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
+    }
+    const result = messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);
+    const exportSelection = options.exportSelection;
+    if (matches.length && exportSelection) result.sections.push({
+        type: "buttons", buttons: [{ label: messageLoggerLiveExportTitle, onPress() { exportSelection(matches); } }]
+    });
+    return result;
 }
