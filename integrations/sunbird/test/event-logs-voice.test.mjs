@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+
+import { registerEventLogsVoice } from "../event-logs-voice.mts";
+import { logCacheKey } from "../message-log-cache-scope.mts";
+
+const user = "123456789012345678";
+const peer = "223456789012345678";
+const guild = "323456789012345678";
+const channel = "423456789012345678";
+const elsewhere = "523456789012345678";
+const otherGuild = "623456789012345678";
+const startTime = Date.parse("2026-12-12T10:00:00Z");
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture(t) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    for (const table of ["meta", "channels"]) db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+    function insert(table, key, value) {
+        db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(key, Buffer.from(JSON.stringify(value)));
+    }
+    let activeUser = user, visibleChannel = channel, clock = startTime;
+    const settings = { eventLogsVoiceEnabled: false };
+    const gateway = {
+        ready: "ready", voiceStateUpdate: "single", voiceStateUpdateBatch: "batch",
+        channelUpdate: "channelUpdate", channelDelete: "channelDelete", guildDelete: "guildDelete"
+    };
+    const observers = new Map(), pages = [], reads = [], prompts = [], waits = [];
+    let schema, changeAccount, unload, decision = Promise.resolve(0);
+    const host = {
+        gateway,
+        on(signal, callback) { observers.set(signal, callback); },
+        settings: { define(spec) { schema = spec; return settings; } },
+        stores: { async sql(query, ...args) {
+            reads.push(args);
+            return db.prepare(query).all(...args);
+        } },
+        sleep(ms) {
+            const timer = Promise.withResolvers();
+            waits.push({ ms, ...timer });
+            return timer.promise;
+        },
+        onAccountSwitch(fn) { changeAccount = fn; },
+        onUnload(fn) { unload = fn; },
+        ui: {
+            currentPlace: () => ({ currentUserId: activeUser, guildId: guild, channelId: visibleChannel }),
+            supportsRevocablePageOnClose: true,
+            openRevocablePage(spec) {
+                const page = { ...spec, revoked: false };
+                pages.push(page);
+                return { revoke() { page.revoked = true; page.onClose(); } };
+            },
+            showSheet(spec) { prompts.push(spec); return decision; }
+        }
+    };
+    const module = registerEventLogsVoice(host, () => clock);
+    t.after(unload);
+    insert("meta", "me", { id: user });
+    const setChannel = (patch = {}) => insert("channels", logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 2, ...patch });
+    setChannel();
+    const state = (id, patch = {}) => ({
+        user_id: id, guild_id: guild, channel_id: channel, session_id: id === user ? "voice-session" : "peer-session",
+        self_mute: false, self_deaf: false, mute: false, deaf: false, self_stream: false,
+        member: { user: { id, username: id === user ? "Mon compte" : "Utilisateur fictif" } },
+        ...patch
+    });
+    const emit = (signal, data, ok = true) => observers.get(gateway[signal])(data, ok);
+    const ready = (id = user, session = "gateway-session") => emit("ready", { user: { id }, session_id: session });
+    const single = (id, patch, ok = true) => emit("voiceStateUpdate", state(id, patch), ok);
+    const enable = (value = true) => {
+        settings.eventLogsVoiceEnabled = value;
+        schema.eventLogsVoiceEnabled.onChange();
+    };
+    const open = () => schema.eventLogsVoiceOpen.onPress();
+    return {
+        module, pages, reads, prompts, waits, state, emit, ready, single, enable, open, unload, setChannel,
+        async start() { ready(); single(user); enable(); open(); await tick(); },
+        decide(promise) { decision = promise; },
+        selectChannel(id) { visibleChannel = id; },
+        switch(id) { activeUser = id; changeAccount(id); },
+        advance(ms) { clock += ms; },
+        action(label) {
+            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+            assert.ok(button, label);
+            button.onPress();
+        },
+        logs() {
+            return pages.at(-1)?.sections.filter(section => section.type === "text" && section.title);
+        }
+    };
+}
+
+test("EventLogs voice requires native consent, a confirmed account and the exact foreground call", async t => {
+    const f = fixture(t);
+    f.single(user);
+    f.open();
+    f.enable();
+    f.single(user);
+    f.open();
+    f.ready(peer);
+    f.single(user);
+    f.open();
+    f.ready();
+    f.single(user, { session_id: undefined });
+    f.open();
+    f.selectChannel(elsewhere);
+    f.single(user);
+    f.open();
+    await tick();
+    assert.deepEqual(f.reads, []);
+    f.selectChannel(channel);
+    f.single(user);
+    f.decide(Promise.resolve(1));
+    f.module.buttons[0].onPress();
+    await tick();
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.pages.length, 0);
+    f.decide(Promise.resolve(0));
+    f.open();
+    await tick();
+    assert.deepEqual(f.logs(), []);
+    assert.deepEqual(f.reads, Array(3).fill([user, logCacheKey(guild, channel), channel, guild]));
+});
+
+test("EventLogs voice records real in-room microphone, sound, moderator and sharing transitions", async t => {
+    const f = fixture(t);
+    await f.start();
+    f.emit("voiceStateUpdateBatch", { voice_states: [f.state(user), f.state(peer)] });
+    f.single(peer, { self_mute: true, self_deaf: true, mute: true, self_stream: true });
+    f.single(peer, { self_mute: true, self_deaf: true, mute: true, self_stream: true });
+    f.single(user, { self_stream: true });
+    f.action("Actualiser");
+    assert.deepEqual(f.logs().map(row => row.title), [
+        "A lancé son partage d’écran", "A lancé son partage d’écran", "Micro coupé par la modération", "A coupé son son", "A coupé son micro"
+    ]);
+    assert.match(f.logs()[0].text, /^Toi\n/);
+    assert.match(f.logs()[1].text, /^Utilisateur fictif\n/);
+    assert.equal(f.reads.length, 2);
+});
+
+test("EventLogs voice only records departures, moves, and returns after a peer baseline in the shared room", async t => {
+    const f = fixture(t);
+    await f.start();
+    f.single(peer, { guild_id: otherGuild });
+    f.single(peer, { channel_id: elsewhere });
+    f.single(peer);
+    f.single(peer, { channel_id: elsewhere, session_id: "unknown-session" });
+    f.action("Actualiser");
+    assert.deepEqual(f.logs(), []);
+    f.single(peer, { channel_id: elsewhere, member: { user: { id: peer, username: "Nom hors salon" } } });
+    f.single(peer, { session_id: "peer-new-session" });
+    f.single(peer, { session_id: "peer-new-session", channel_id: null });
+    f.action("Actualiser");
+    assert.deepEqual(f.logs().map(row => row.title), ["A quitté le salon vocal", "A rejoint le salon vocal", "A changé de salon vocal"]);
+    assert.doesNotMatch(JSON.stringify(f.logs()), new RegExp(elsewhere + "|Nom hors salon|session"));
+    f.single(user, { channel_id: elsewhere });
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("EventLogs voice begins with silent peer baselines and treats partial or duplicate batches as unknown", async t => {
+    const f = fixture(t);
+    await f.start();
+    f.single(peer, { self_stream: true }, false);
+    f.single(peer, { self_stream: true });
+    f.single(peer, { self_stream: undefined, self_mute: undefined });
+    f.emit("voiceStateUpdateBatch", [f.state(peer, { self_mute: true }), f.state(peer, { self_mute: true })]);
+    f.single(peer);
+    f.action("Actualiser");
+    assert.deepEqual(f.logs(), []);
+    f.emit("voiceStateUpdateBatch", [f.state(user), f.state(user, { channel_id: elsewhere })]);
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("EventLogs voice suppresses hidden or changed channels and cancels pending confirmation on account change", async t => {
+    const f = fixture(t);
+    f.setChannel({ hidden: true });
+    await f.start();
+    assert.deepEqual(f.prompts, []);
+    f.setChannel();
+    const decision = Promise.withResolvers();
+    f.decide(decision.promise);
+    f.open();
+    await tick();
+    assert.equal(f.prompts.length, 1);
+    f.switch(peer);
+    decision.resolve(0);
+    await tick();
+    assert.deepEqual(f.pages, []);
+    f.switch(user);
+    f.decide(Promise.resolve(0));
+    await f.start();
+    assert.ok(f.pages.length);
+    f.emit("channelUpdate", { id: channel });
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("a different voice session or a different displayed channel revokes a same-account journal", async t => {
+    const f = fixture(t);
+    await f.start();
+    f.single(user, { session_id: "new-voice-session" });
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.open();
+    await tick();
+    assert.equal(f.pages.at(-1).revoked, false);
+    f.selectChannel(elsewhere);
+    f.waits.at(-1).resolve();
+    await tick();
+    assert.equal(f.pages.at(-1).revoked, true);
+});
+
+test("EventLogs voice expires, caps memory, and revokes old page actions", async t => {
+    const f = fixture(t);
+    await f.start();
+    f.single(peer);
+    for (let index = 0; index < 60; index++) f.single(peer, { self_mute: index % 2 === 0 });
+    const first = f.pages.at(-1);
+    f.action("Actualiser");
+    let count = f.logs().length;
+    for (let page = 1; page < 8; page++) { f.action("Plus anciens"); count += f.logs().length; }
+    assert.equal(count, 48);
+    assert.equal(f.pages.at(-1).sections.some(section => section.buttons?.some(button => button.label === "Plus anciens")), false);
+    first.sections.at(-1).buttons[0].onPress();
+    assert.equal(f.pages.length, 9);
+    f.advance(30 * 60_000);
+    f.waits[0].resolve();
+    await tick();
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.open();
+    await tick();
+    assert.deepEqual(f.logs(), []);
+});

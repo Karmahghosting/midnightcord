@@ -23,9 +23,11 @@ import { registerEventLogsMentions } from "./event-logs-mentions.mts";
 import { registerEventLogsMembers } from "./event-logs-members.mts";
 import { registerEventLogsRelationships } from "./event-logs-relationships.mts";
 import { registerEventLogsTimeouts } from "./event-logs-timeouts.mts";
+import { registerEventLogsVoice } from "./event-logs-voice.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
+import { registerFastPing } from "./fast-ping.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
 import { registerForceOwnerCrown } from "./force-owner-crown.mts";
@@ -114,9 +116,11 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
         [registerEventLogsRelationships(host), "eventLogsRelationshipsEnabled"],
         [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
+        [registerEventLogsVoice(host), "eventLogsVoiceEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
+        [registerFastPing(host, preferences.FastPing), "fastPingEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],

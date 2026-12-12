@@ -284,6 +284,124 @@ test("native Favorites import is a separate consent only on a same-account Cloud
     moved.unload();
 });
 
+const startAllGifImports = "Activer l’ajout aux favoris pour toutes mes teams";
+const stopAllGifImports = "Arrêter l’ajout aux favoris pour toutes mes teams";
+
+function bulkImportFixture({ writer = true } = {}) {
+    const peer = { ...member, id: "T".repeat(24), role: "member", displayName: "Autre membre" };
+    const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
+    const second = { ...team, id: "L".repeat(22), name: "Team du soir" };
+    const secondGif = { ...gif, id: "F".repeat(43), url: "https://tenor.com/view/exemple-456" };
+    const reads = [], writes = [], prompts = [];
+    const timers = [];
+    let teams = [team, second];
+    let viewerId = memberId;
+    let approval = Promise.resolve(0);
+    const values = new Map();
+    const f = fixture((url, init) => {
+        if (url === base + "/native-session") return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        if (url === base) return response({ ...list, viewerId, teams });
+        const selected = [team, second].find(item => url === `${base}/${item.id}` || url.startsWith(`${base}/${item.id}/gifs?`));
+        if (!selected) return;
+        if (url === `${base}/${selected.id}`) return response(selected);
+        assert.equal(init.method, "GET");
+        reads.push(selected.id);
+        const item = { ...(selected === team ? gif : secondGif), memberId: peer.id, displayName: peer.displayName };
+        return response({ items: [item], total: 1, offset: 0, nextOffset: null });
+    }, sheet => {
+        if (sheet.title === "Associer Teams GIF avec le Cloud") return Promise.resolve(0);
+        prompts.push(sheet);
+        return approval;
+    }, delay => new Promise(resolve => timers.push({ delay, resolve })), undefined, {
+        get: () => ({ accountId: account, persistent: false, authorization: () => "mc1." + "Q".repeat(43) }),
+        onSession: () => () => {}
+    }, {
+        get: key => values.get(key),
+        set(key, value) { values.set(key, value); }
+    }, {
+        gifFavorites: writer ? { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; } } : undefined,
+        enableNativeGifSharing: true, nativeCommands: true, revocablePages: true, nativePageClose: true
+    });
+    return {
+        ...f, reads, writes, prompts, second,
+        setApproval(next) { approval = next; },
+        changeMembership() { teams = [team]; },
+        changeViewer() { viewerId = "X".repeat(24); },
+        tickWorker() {
+            const ready = timers.filter(timer => timer.delay === 5_000);
+            assert.ok(ready.length, "the native writer waits between teams");
+            ready.forEach(timer => timer.resolve());
+        },
+        labels() { return f.pages.at(-1)?.spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []); },
+        async connect() { await f.run("midnightcord-teams-cloud", {}); await f.flush(); }
+    };
+}
+
+test("native Favorites import adds GIF from the confirmed teams through one shared control and can stop them together", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const f = bulkImportFixture();
+    await f.connect();
+    assert.ok(f.labels().includes(startAllGifImports));
+    assert.ok(!f.labels().includes(stopAllGifImports));
+    const consent = Promise.withResolvers();
+    f.setApproval(consent.promise);
+    await f.press(startAllGifImports);
+    assert.equal(f.prompts.length, 1);
+    assert.match(f.prompts[0].text, /Les amis[\s\S]*Team du soir/u);
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.writes, []);
+    consent.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.reads, [teamId]);
+    assert.deepEqual(f.writes, [gifUrl]);
+    assert.ok(!f.labels().includes(startAllGifImports));
+    assert.ok(f.labels().includes(stopAllGifImports));
+    now += 5_000;
+    f.tickWorker();
+    await f.flush();
+    assert.deepEqual(f.reads, [teamId, f.second.id]);
+    assert.deepEqual(f.writes, [gifUrl, "https://tenor.com/view/exemple-456"]);
+    await f.press(stopAllGifImports);
+    assert.ok(f.labels().includes(startAllGifImports));
+    assert.ok(!f.labels().includes(stopAllGifImports));
+    assert.deepEqual(f.writes, [gifUrl, "https://tenor.com/view/exemple-456"]);
+    f.unload();
+});
+
+test("the global GIF import ignores cancellation, stale views, changed viewers and changed memberships", async t => {
+    for (const reason of ["cancel", "dismissed", "account", "membership", "viewer"]) {
+        await t.test(reason, async () => {
+            const f = bulkImportFixture();
+            await f.connect();
+            const consent = Promise.withResolvers();
+            f.setApproval(consent.promise);
+            await f.press(startAllGifImports);
+            if (reason === "dismissed") f.pages.at(-1).dismiss();
+            if (reason === "account") f.place.currentUserId = "223456789012345678";
+            if (reason === "membership") f.changeMembership();
+            if (reason === "viewer") f.changeViewer();
+            consent.resolve(reason === "cancel" ? 1 : 0);
+            await f.flush();
+            assert.deepEqual(f.reads, []);
+            assert.deepEqual(f.writes, []);
+            if (reason === "membership" || reason === "viewer")
+                assert.ok(f.toasts.includes("Vos teams ont changé. Vérifiez la liste avant d’activer l’ajout."));
+            f.unload();
+        });
+    }
+});
+
+test("the team list does not offer a global native import with a read-only host", async () => {
+    const f = bulkImportFixture({ writer: false });
+    await f.connect();
+    assert.ok(!f.labels().includes(startAllGifImports));
+    assert.ok(!f.labels().includes(stopAllGifImports));
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.writes, []);
+    f.unload();
+});
+
 test("cancellation, a changed foreground, revoked Cloud access, and mismatched scopes never redeem the returned code", async () => {
     for (const outcome of ["cancel", "switch", "native-moved", "stopped", "wrong-scope"]) {
         const received = Promise.withResolvers();
@@ -2396,6 +2514,24 @@ test("a chosen native favorites import continues after reload with the same sign
     await stopped.resume();
     assert.deepEqual(stopped.writes, [gifUrl, next.url]);
     stopped.unload();
+});
+
+test("global native import can remember the confirmed teams and removes that consent when stopped", async () => {
+    const initial = rememberedImportFixture({ rows: [gif] });
+    await initial.connect();
+    await initial.press(startAllGifImports);
+    const consentKey = "gifTeamsImportConsent.v1." + account;
+    assert.deepEqual(initial.values.get(consentKey).map(entry => entry.record.teamId), [teamId]);
+    assert.deepEqual(initial.writes, [gifUrl]);
+    initial.unload();
+
+    const restart = rememberedImportFixture({ ...initial, rows: [gif] });
+    await restart.resume();
+    await restart.open();
+    await restart.press(stopAllGifImports);
+    assert.ok(!restart.values.has(consentKey));
+    assert.deepEqual(restart.writes, [gifUrl]);
+    restart.unload();
 });
 
 test("does not restore native favorites from a session-only choice or a changed viewer, and clears stored import after Cloud revocation", async t => {

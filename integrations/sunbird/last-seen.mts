@@ -12,10 +12,20 @@ import { isSnowflake } from "./portable-settings.mjs";
 
 type Language = "en" | "fr";
 type Place = { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
-type Message = { id?: unknown; guild_id?: unknown; channel_id?: unknown; author?: { id?: unknown; bot?: unknown; }; };
+type User = { id?: unknown; bot?: unknown; };
+type ChannelEvent = { guild_id?: unknown; channel_id?: unknown; };
+type Message = ChannelEvent & { id?: unknown; author?: User; };
+type MemberEvent = ChannelEvent & { user_id?: unknown; member?: { user?: User; }; };
+type Typing = MemberEvent & { timestamp?: unknown; };
+type Reaction = MemberEvent & { message_id?: unknown; };
+type Presence = { guild_id?: unknown; user?: User; status?: unknown; };
+type Status = "online" | "idle" | "dnd" | "offline";
+type Activity = { at: number; kind?: "typing" | "reaction" | "presence"; };
 type Profile = { userId?: string | null; currentUserId?: string | null; };
-type Entry = { user: string; at: number; };
-type Book = { account: string; entries: Map<string, number>; };
+type Entry = { user: string; } & Activity;
+type Book = { account: string; entries: Map<string, Activity>; };
+type PresenceChange = { user: string; status: Status; at: number; };
+type Pending = { presence?: PresenceChange; queued?: PresenceChange; };
 type Preferences = { enabled?: boolean; language?: Language; };
 
 interface Host {
@@ -24,8 +34,8 @@ interface Host {
         lastSeenLanguage: { type: "select"; title: string; default: Language; options: { value: Language; label: string; }[]; };
         lastSeenClear: { type: "button"; title: string; onPress(): void; };
     }): { readonly lastSeenEnabled: boolean; readonly lastSeenLanguage: Language; }; };
-    gateway?: { messageCreate?: unknown; };
-    hook?(signal: unknown, handler: { after(message: Message, ok: boolean): void; }): void;
+    gateway?: { messageCreate?: unknown; typingStart?: unknown; messageReactionAdd?: unknown; presenceUpdate?: unknown; };
+    hook?<Payload>(signal: unknown, handler: { after(payload: Payload, ok: boolean): void; }): void;
     stores?: MessageLogStores;
     storage?: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void; delete(key: string): void; };
     sleep?(milliseconds: number): Promise<void>;
@@ -41,6 +51,7 @@ interface Host {
 const storagePrefix = "midnightcord.last-seen.v1:";
 const lifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const writeIntervalMs = 60 * 1000;
+const presenceLifetimeMs = 2 * writeIntervalMs;
 const maxEntries = 128;
 const maxPending = 8;
 const visibleMessage = verifiedLogChannel + `, source AS (
@@ -63,21 +74,67 @@ SELECT CASE WHEN source.k IS NULL THEN 'absent' ELSE 'verified' END AS result
 FROM scope LEFT JOIN source ON 1 = 1 LEFT JOIN eligible ON eligible.k = source.k
 WHERE source.k IS NULL OR eligible.k IS NOT NULL LIMIT 1`;
 
+const visibleMember = verifiedLogChannel + `, member AS (
+    SELECT ${logCacheDocument} AS doc FROM members WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+), subject AS (
+    SELECT 1 FROM member WHERE ?6 <> ?1
+        AND (CAST(JSON_EXTRACT(doc, '$.user_id') AS TEXT) = ?6 OR CAST(JSON_EXTRACT(doc, '$.user.id') AS TEXT) = ?6)
+        AND COALESCE(CAST(JSON_EXTRACT(doc, '$.user_id') AS TEXT), ?6) = ?6
+        AND COALESCE(CAST(JSON_EXTRACT(doc, '$.user.id') AS TEXT), ?6) = ?6
+        AND COALESCE(CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT), ?4) = ?4
+        AND COALESCE(JSON_TYPE(doc, '$.user.bot'), 'false') = 'false'
+)`;
+const memberActivity = visibleMember + `
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM member) THEN 'absent'
+            WHEN EXISTS (SELECT 1 FROM subject) THEN 'verified' END AS result
+FROM scope LIMIT 1`;
+const reactionActivity = visibleMember + `, reaction_target AS (
+    SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?7 AND EXISTS (SELECT 1 FROM scope)
+), readable AS (
+    SELECT 1 FROM reaction_target WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?8
+        AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
+        AND COALESCE(CAST(JSON_EXTRACT(doc, '$.guild_id') AS TEXT), ?4) = ?4
+        AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+        AND (JSON_TYPE(doc, '$.flags') IS NULL OR (JSON_TYPE(doc, '$.flags') = 'integer'
+            AND JSON_EXTRACT(doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(doc, '$.flags') & ${nonVisibleLogMessageFlags}) = 0))
+)
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM member) OR NOT EXISTS (SELECT 1 FROM reaction_target) THEN 'absent'
+            WHEN EXISTS (SELECT 1 FROM subject) AND EXISTS (SELECT 1 FROM readable) THEN 'verified' END AS result
+FROM scope LIMIT 1`;
+
+const descriptionByKind = {
+    message: { fr: "message dans un salon consulté", en: "message in an open channel" },
+    typing: { fr: "saisie dans un salon consulté", en: "typing in an open channel" },
+    reaction: { fr: "réaction dans un salon consulté", en: "reaction in an open channel" },
+    presence: { fr: "statut observé sur le serveur consulté", en: "presence observed in the open server" }
+};
+const statusLabels = {
+    online: { fr: "En ligne", en: "Online" },
+    idle: { fr: "Inactif", en: "Idle" },
+    dnd: { fr: "Ne pas déranger", en: "Do Not Disturb" }
+};
+
 function usable(at: unknown, now: number): at is number {
     return typeof at === "number" && Number.isSafeInteger(at) && at <= now && at > now - lifetimeMs;
 }
 
 function readEntries(value: unknown, account: string, now: number) {
-    const entries = new Map<string, number>();
+    const entries = new Map<string, Activity>();
     if (!Array.isArray(value) || value.length > maxEntries) return entries;
     for (const entry of value as Partial<Entry>[]) {
-        if (isSnowflake(entry?.user) && entry.user !== account && usable(entry.at, now)
-            && (entries.get(entry.user) ?? 0) < entry.at) entries.set(entry.user, entry.at);
+        if (!isSnowflake(entry?.user) || entry.user === account || !usable(entry.at, now)
+            || (entries.get(entry.user)?.at ?? 0) >= entry.at) continue;
+        const { at, kind } = entry;
+        if (kind === undefined || kind === "typing" || kind === "reaction" || kind === "presence")
+            entries.set(entry.user, { at, ...(kind && { kind }) });
     }
     return entries;
 }
 
-function formatSeen(at: number, current: number, language: Language) {
+function formatSeen({ at, kind }: Activity, current: number, language: Language) {
     const date = new Date(at);
     const now = new Date(current);
     const yesterday = new Date(current);
@@ -88,8 +145,7 @@ function formatSeen(at: number, current: number, language: Language) {
     const dateText = day === now.toDateString() ? (language === "fr" ? "Aujourd’hui" : "Today")
         : day === yesterday.toDateString() ? (language === "fr" ? "Hier" : "Yesterday")
             : [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(value => String(value).padStart(2, "0")).join("-");
-    const description = language === "fr" ? " (message dans un salon consulté)" : " (message in an open channel)";
-    return dateText + separator + time + description;
+    return dateText + separator + time + " (" + descriptionByKind[kind ?? "message"][language] + ")";
 }
 
 export function registerLastSeen(host: Host, preferences: Preferences = {}, now = Date.now) {
@@ -101,7 +157,8 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     const sql = stores.sql.bind(stores);
     const currentPlace = ui.currentPlace.bind(ui);
     const wait = host.sleep?.bind(host);
-    const pending = new Map<string, symbol>();
+    const pending = new Map<string, Pending>();
+    const observedPresence = new Map<string, PresenceChange & { scope: MessageLogScope; }>();
     let active = true;
     let account: string | null | undefined;
     let book: Book | undefined;
@@ -131,6 +188,7 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
 
     function reset() {
         pending.clear();
+        observedPresence.clear();
         book = undefined;
     }
 
@@ -151,32 +209,73 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
         return loaded;
     }
 
-    async function record(scope: MessageLogScope, id: string, user: string, at: number, request: symbol) {
+    async function record(scope: MessageLogScope, user: string, activity: Activity, query: string, tail: string[], request: Pending) {
         const current = () => pending.get(user) === request && sameLogScope(scope, currentScope());
         const args = logScopeArgs(scope);
         if (!args) return;
-        args.push(logCacheKey(scope.channelId, id), id, user);
+        args.push(...tail);
         try {
-            let rows = await sql<{ result?: unknown; }>(visibleMessage, ...args);
+            let rows = await sql<{ result?: unknown; }>(query, ...args);
             if (!current()) return;
             if (wait && rows.length === 1 && rows[0].result === "absent") {
                 await wait(messageLogCacheRetryMs);
                 if (!current()) return;
-                rows = await sql(visibleMessage, ...args);
+                rows = await sql(query, ...args);
             }
             if (!current() || rows.length !== 1 || rows[0].result !== "verified") return;
             const currentTime = now();
-            if (!usable(at, currentTime)) return;
+            if (!usable(activity.at, currentTime)) return;
+            if (request.presence) {
+                observedPresence.delete(user);
+                observedPresence.set(user, { ...request.presence, scope });
+                if (observedPresence.size > maxEntries) {
+                    const oldest = observedPresence.keys().next().value;
+                    if (oldest !== undefined) observedPresence.delete(oldest);
+                }
+            }
             const observed = new Map(entries(scope.accountId, currentTime));
-            observed.set(user, at);
-            const data = [...observed].filter(([, time]) => usable(time, currentTime))
-                .sort((left, right) => right[1] - left[1]).slice(0, maxEntries);
+            if ((observed.get(user)?.at ?? 0) >= activity.at) return;
+            observed.set(user, activity);
+            const data = [...observed].filter(([, value]) => usable(value.at, currentTime))
+                .sort((left, right) => right[1].at - left[1].at).slice(0, maxEntries);
             if (!current()) return;
-            storage?.set(storagePrefix + scope.accountId, data.map(([user, at]) => ({ user, at })));
+            storage?.set(storagePrefix + scope.accountId, data.map(([user, value]) => ({ user, ...value })));
             book = { account: scope.accountId, entries: new Map(data) };
         } catch { } finally {
-            if (pending.get(user) === request) pending.delete(user);
+            if (pending.get(user) === request) {
+                pending.delete(user);
+                if (request.queued && sameLogScope(scope, currentScope())) queuePresence(scope, request.queued);
+            }
         }
+    }
+
+    function schedule(scope: MessageLogScope, user: string, activity: Activity, query: string, tail: string[], presence?: PresenceChange) {
+        const waiting = pending.get(user);
+        if (waiting) {
+            if (presence) waiting.queued = presence;
+            return;
+        }
+        if (pending.size >= maxPending) return;
+        try {
+            const old = entries(scope.accountId, activity.at).get(user);
+            if (!presence && old && activity.at - old.at < writeIntervalMs) return;
+        } catch { return; }
+        const request: Pending = { presence };
+        pending.set(user, request);
+        void record(scope, user, activity, query, tail, request);
+    }
+
+    function queuePresence(scope: MessageLogScope, change: PresenceChange) {
+        const previous = observedPresence.get(change.user);
+        if (previous?.status === change.status && sameLogScope(previous.scope, scope) && change.at - previous.at < writeIntervalMs) return;
+        schedule(scope, change.user, { at: change.at, kind: "presence" }, memberActivity,
+            [logCacheKey(scope.guildId, change.user), change.user], change);
+    }
+
+    function eventScope(event: ChannelEvent | undefined, user: unknown) {
+        const scope = currentScope();
+        if (scope && isSnowflake(user) && user !== scope.accountId && event?.guild_id === scope.guildId && event?.channel_id === scope.channelId)
+            return { scope, user };
     }
 
     const removeSection = ui.addProfileSection({
@@ -186,35 +285,66 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
             if (!selected || (currentUserId != null && currentUserId !== selected.currentUserId)
                 || !isSnowflake(userId) || userId === selected.currentUserId) return null;
             const current = now();
+            const language = settings.lastSeenLanguage === "fr" ? "fr" : "en";
             try {
-                const at = entries(selected.currentUserId, current).get(userId);
-                return usable(at, current) ? formatSeen(at, current, settings.lastSeenLanguage === "fr" ? "fr" : "en") : null;
+                const presence = observedPresence.get(userId);
+                if (!pending.get(userId)?.presence && !pending.get(userId)?.queued && presence && presence.status !== "offline"
+                    && sameLogScope(presence.scope, currentScope()) && current >= presence.at && current - presence.at < presenceLifetimeMs)
+                    return statusLabels[presence.status][language] + " (" + descriptionByKind.presence[language] + ")";
+                const found = entries(selected.currentUserId, current).get(userId);
+                return found && usable(found.at, current) ? formatSeen(found, current, language) : null;
             } catch { return null; }
         }
     });
-    host.hook(gateway.messageCreate, {
+    host.hook<Message>(gateway.messageCreate, {
         after(message, ok) {
-            if (ok !== true || pending.size >= maxPending) return;
-            const scope = currentScope();
-            const user = message?.author?.id;
-            if (!scope || !isSnowflake(message?.id) || !isSnowflake(user) || user === scope.accountId || message.author?.bot === true
-                || message.guild_id !== scope.guildId || message.channel_id !== scope.channelId || pending.has(user)) return;
-            const at = now();
-            try {
-                const old = entries(scope.accountId, at).get(user);
-                if (old !== undefined && at - old < writeIntervalMs) return;
-            } catch { return; }
-            const request = Symbol();
-            pending.set(user, request);
-            void record(scope, message.id, user, at, request);
+            if (ok !== true || !isSnowflake(message?.id) || message.author?.bot === true) return;
+            const selected = eventScope(message, message.author?.id);
+            if (selected) schedule(selected.scope, selected.user, { at: now() }, visibleMessage,
+                [logCacheKey(selected.scope.channelId, message.id), message.id, selected.user]);
         }
+    });
+
+    function hookIfAvailable<Payload>(signal: unknown, after: (payload: Payload) => void) {
+        if (signal == null) return;
+        try { host.hook?.<Payload>(signal, { after(payload, ok) { if (ok === true) after(payload); } }); } catch { }
+    }
+
+    function memberScope(event: MemberEvent) {
+        const selected = eventScope(event, event?.user_id);
+        const identity = event?.member?.user;
+        if (selected && (identity == null || (identity.id === selected.user && identity.bot !== true))) return selected;
+    }
+
+    hookIfAvailable<Typing>(gateway.typingStart, event => {
+        const selected = memberScope(event);
+        const at = now();
+        if (!selected || typeof event.timestamp !== "number" || !Number.isSafeInteger(event.timestamp)
+            || Math.abs(at - event.timestamp * 1000) > writeIntervalMs) return;
+        schedule(selected.scope, selected.user, { at, kind: "typing" }, memberActivity,
+            [logCacheKey(selected.scope.guildId, selected.user), selected.user]);
+    });
+    hookIfAvailable<Reaction>(gateway.messageReactionAdd, event => {
+        const selected = memberScope(event);
+        if (!selected || !isSnowflake(event.message_id)) return;
+        schedule(selected.scope, selected.user, { at: now(), kind: "reaction" }, reactionActivity,
+            [logCacheKey(selected.scope.guildId, selected.user), selected.user,
+                logCacheKey(selected.scope.channelId, event.message_id), event.message_id]);
+    });
+    hookIfAvailable<Presence>(gateway.presenceUpdate, event => {
+        const scope = currentScope();
+        const user = event?.user?.id;
+        const status = event?.status;
+        if (scope && event.guild_id === scope.guildId && isSnowflake(user) && user !== scope.accountId && event.user?.bot !== true
+            && (status === "online" || status === "idle" || status === "dnd" || status === "offline"))
+            queuePresence(scope, { user, status, at: now() });
     });
     host.onAccountSwitch(next => { account = next; reset(); });
     host.onUnload(() => { active = false; reset(); removeSection(); });
 
     return {
         title: "Dernière activité visible",
-        description: "Affiche sur les profils l’heure d’un message récent vérifié dans un salon consulté.",
+        description: "Affiche sur les profils les dernières activités vérifiées dans les salons consultés.",
         buttons: [{ label: "Effacer mes dernières activités observées", onPress: clear }]
     };
 }

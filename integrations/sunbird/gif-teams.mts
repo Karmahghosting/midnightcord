@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
+import type { GifInput, GifPage, TeamDetail, TeamSummary } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
 import {
@@ -1405,7 +1405,27 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             const sections: Section[] = teams.length
                 ? buttonList("Mes teams", teams.map(team => ({ label: team.name, onPress: () => showTeam(team.id, viewerId) })))
                 : [{ type: "text", text: "Vous n’avez pas de team GIF pour le moment." }];
-            const accountId = session?.accountId;
+            const linked = session;
+            const accountId = linked?.accountId;
+            if (linked && accountId && nativeImportAccount(linked) === accountId && nativeImport) {
+                const enabled = new Set(savedImports(linked, accountId).filter(receipt => receipt.viewerId === viewerId).map(receipt => receipt.teamId));
+                const remaining = teams.filter(team => !enabled.has(team.id) && !nativeImport.isEnabled(team.id));
+                const options: Button[] = [];
+                if (remaining.length) options.push({
+                    label: "Activer l’ajout aux favoris pour toutes mes teams",
+                    onPress() { void startAllNativeImports(linked, accountId, viewerId, remaining); }
+                });
+                if (enabled.size || nativeImport.isEnabled()) options.push({
+                    label: "Arrêter l’ajout aux favoris pour toutes mes teams",
+                    onPress() {
+                        if (nativeImportAccount(linked) !== accountId || !displayedView || displayedView !== view || teamAction) return;
+                        nativeImport.stop();
+                        forgetImport(accountId);
+                        showTeamList();
+                    }
+                });
+                if (options.length) sections.push({ type: "buttons", title: "GIF reçus dans les favoris Discord", buttons: options });
+            }
             if (accountId && supportsNativeForms() && typeof host.ui.showSheet === "function"
                 && currentAccount() === accountId && sunbirdGifTeamsAccess(getCredential()) >= 2) {
                 sections.push({ type: "buttons", buttons: [
@@ -1417,8 +1437,63 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 label: session?.link.resumeScope ? "Dissocier Teams GIF" : "Dissocier cette session",
                 onPress() { disconnect(session?.accountId); }
             }, ...folderButtons(session?.accountId ?? backpackAccount)] });
-            return { title, sections };
+            return { title, sections, onClose() { view++; closePage(); } };
         });
+    }
+
+    async function startAllNativeImports(linked: BoundSession, accountId: string, viewerId: string, teams: readonly TeamSummary[]) {
+        const selectedView = displayedView;
+        const showSheet = host.ui.showSheet?.bind(host.ui);
+        const selected = new Set(teams.map(team => team.id));
+        if (!nativeImport || !showSheet || !selectedView || selectedView !== view || teamAction
+            || nativeImportAccount(linked) !== accountId || !selected.size || selected.size !== teams.length) return;
+        const ticket = {};
+        teamAction = ticket;
+        const isCurrent = () => nativeImportAccount(linked) === accountId && selectedView === view
+            && selectedView === displayedView && teamAction === ticket;
+        const authority = importAuthority(linked, accountId);
+        try {
+            const choice = await showSheet({
+                title: "Ajouter les GIF reçus aux favoris Discord",
+                text: "Les GIF reçus dans les équipes suivantes seront ajoutés aux favoris de ce compte Discord.\n\n"
+                    + teams.map(({ name }) => "• " + name.replace(/\p{Bidi_Control}/gu, "")).join("\n")
+                    + "\n\nL’arrêt de l’ajout conserve vos favoris existants.",
+                options: authority ? ["Activer pour cette session", "Activer et reprendre sur ce PC", "Annuler"]
+                    : ["Activer l’ajout automatique", "Annuler"]
+            });
+            if ((choice !== 0 && !(choice === 1 && authority)) || !isCurrent()) return;
+            const current = await client.listTeams();
+            if (!isCurrent()) return;
+            if (current.viewerId !== viewerId || teams.some(team => !current.teams.some(item => item.id === team.id && item.name === team.name))) {
+                toast("Vos teams ont changé. Vérifiez la liste avant d’activer l’ajout.");
+                showTeamList();
+                return;
+            }
+            const existing = new Set(savedImports(linked, accountId).filter(receipt => receipt.viewerId === viewerId).map(receipt => receipt.teamId));
+            let failedToRemember = false;
+            for (const teamId of selected) {
+                if (!isCurrent()) return;
+                if (nativeImport.isEnabled(teamId) || existing.has(teamId)) continue;
+                let remembered = false;
+                if (choice === 1 && authority) {
+                    try { remembered = importConsent?.remember(accountId, authority.cloud, { teamId, viewerId, scope: authority.scope }) === true; }
+                    catch { }
+                    failedToRemember ||= !remembered;
+                }
+                if ((!isCurrent() || !startNativeImport(linked, { accountId, teamId, viewerId }, undefined, remembered)) && remembered) {
+                    forgetImport(accountId, teamId);
+                }
+            }
+            if (!isCurrent()) return;
+            if (failedToRemember) toast("Certaines autorisations n’ont pu être enregistrées que pour cette session.");
+            showTeamList();
+        } catch (error) {
+            if (!isCurrent()) return;
+            if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
+            toast("Impossible d’activer l’ajout automatique de ces GIF aux favoris Discord.");
+        } finally {
+            if (teamAction === ticket) teamAction = null;
+        }
     }
 
     async function copyReceivedCollection(teamId: string, viewerId: string, memberId: string) {

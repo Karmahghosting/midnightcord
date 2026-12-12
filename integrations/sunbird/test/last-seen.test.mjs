@@ -22,10 +22,12 @@ const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "
 function fixture(t, preferences) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
-    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB);");
+    db.exec(`CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);
+        CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB);`);
     const put = (table, key, value) => db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)").run(key, JSON.stringify(value));
-    const store = new Map(), queries = [], toasts = [], controls = {};
-    let schema, profile, hook, changedAccount, unload, beforeQuery, onWait, removed = 0;
+    const store = new Map(), queries = [], toasts = [], controls = {}, hooks = new Map();
+    const gateway = Object.fromEntries(["messageCreate", "typingStart", "messageReactionAdd", "presenceUpdate"].map(key => [key, key]));
+    let schema, profile, changedAccount, unload, beforeQuery, onWait, removed = 0;
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let clock = new Date(2026, 11, 12, 12, 34, 56).getTime();
     put("meta", "me", { id: account });
@@ -36,8 +38,8 @@ function fixture(t, preferences) {
             for (const [k, item] of Object.entries(spec)) controls[k] = item.default;
             return controls;
         } },
-        gateway: { messageCreate: "messageCreate" },
-        hook(signal, handler) { assert.equal(signal, "messageCreate"); hook = handler; },
+        gateway,
+        hook(signal, handler) { assert.ok(Object.hasOwn(gateway, signal)); hooks.set(signal, handler); },
         stores: { async sql(query, ...args) {
             queries.push(args);
             await beforeQuery?.();
@@ -56,10 +58,12 @@ function fixture(t, preferences) {
     return {
         registered, schema, profile, store, queries, toasts, get clock() { return clock; }, get removed() { return removed; },
         owner(id) { put("meta", "me", { id }); },
+        member(fields = {}) { put("members", key(guild, author), { guild_id: guild, user: { id: author }, ...fields }); },
         message(fields = {}) { put("messages", key(channel, messageId), { ...message, ...fields }); },
         channel(fields) { put("channels", key(guild, channel), { id: channel, guild_id: guild, type: 0, ...fields }); },
         seen(context = { userId: author, currentUserId: account }) { return profile.render(context); },
-        receive(event = message, ok = true) { hook.after(event, ok); },
+        receive(event = message, ok = true) { hooks.get("messageCreate").after(event, ok); },
+        event(signal, fields, ok = true) { hooks.get(signal).after(fields, ok); },
         select(value) { place = value; },
         account(id) { place = { ...place, currentUserId: id }; changedAccount(id); },
         advance(ms) { clock += ms; },
@@ -191,4 +195,84 @@ test("LastSeen isolates saved data across accounts and expires timestamps after 
     f.account(account);
     f.advance(week);
     assert.equal(f.seen(), null);
+});
+
+test("LastSeen recognises typing only for a recent event from a verified member of the open channel", async t => {
+    const f = fixture(t, { enabled: true, language: "fr" });
+    const typing = { channel_id: channel, guild_id: guild, user_id: author, timestamp: Math.floor(f.clock / 1000) };
+    f.event("typingStart", { ...typing, channel_id: second });
+    f.event("typingStart", { ...typing, timestamp: typing.timestamp - 61 });
+    f.event("typingStart", { ...typing, member: { user: { id: second } } });
+    f.event("typingStart", typing, false);
+    assert.deepEqual(f.queries, []);
+    f.member({ user_id: second });
+    f.event("typingStart", typing);
+    await tick();
+    assert.equal(f.seen(), null);
+    f.member();
+    f.event("typingStart", typing);
+    await tick();
+    assert.deepEqual(f.store.get(storageKey), [{ user: author, kind: "typing", at: f.clock }]);
+    assert.equal(f.seen(), "Aujourd’hui à 12:34:56 (saisie dans un salon consulté)");
+});
+
+test("LastSeen includes a verified reaction to a readable message and drops inaccessible reaction targets", async t => {
+    const f = fixture(t, { enabled: true });
+    const reaction = { channel_id: channel, guild_id: guild, user_id: author, message_id: messageId };
+    f.member();
+    f.message({ author: { id: second }, flags: 1 << 6 });
+    f.event("messageReactionAdd", reaction);
+    await tick();
+    assert.equal(f.seen(), null);
+    f.message({ author: { id: second }, redacted: true });
+    f.event("messageReactionAdd", reaction);
+    await tick();
+    assert.equal(f.seen(), null);
+    f.message({ author: { id: second } });
+    f.event("messageReactionAdd", reaction);
+    await tick();
+    assert.deepEqual(f.store.get(storageKey), [{ user: author, kind: "reaction", at: f.clock }]);
+    assert.equal(f.seen(), "Today at 12:34:56 (reaction in an open channel)");
+});
+
+test("LastSeen shows only recently verified status in the viewed place and never stores the live status", async t => {
+    const f = fixture(t, { enabled: true });
+    const presence = { guild_id: guild, user: { id: author }, status: "online" };
+    f.event("presenceUpdate", { ...presence, status: "invisible" });
+    f.event("presenceUpdate", { ...presence, guild_id: second });
+    assert.deepEqual(f.queries, []);
+    f.member();
+    f.event("presenceUpdate", presence);
+    await tick();
+    assert.equal(f.seen(), "Online (presence observed in the open server)");
+    assert.deepEqual(f.store.get(storageKey), [{ user: author, kind: "presence", at: f.clock }]);
+    f.select({ currentUserId: account, channelId: second, guildId: guild });
+    assert.equal(f.seen(), "Today at 12:34:56 (presence observed in the open server)");
+    f.select({ currentUserId: account, channelId: channel, guildId: guild });
+    f.advance(2 * minute);
+    assert.equal(f.seen(), "Today at 12:34:56 (presence observed in the open server)");
+    f.event("presenceUpdate", { ...presence, status: "dnd" });
+    await tick();
+    assert.equal(f.seen(), "Do Not Disturb (presence observed in the open server)");
+    f.advance(1000);
+    f.event("presenceUpdate", { ...presence, status: "offline" });
+    await tick();
+    assert.equal(f.seen(), "Today at 12:36:57 (presence observed in the open server)");
+});
+
+test("LastSeen applies the latest queued presence when rapid updates arrive during cache verification", async t => {
+    const f = fixture(t, { enabled: true });
+    const presence = { guild_id: guild, user: { id: author } };
+    f.member();
+    const held = Promise.withResolvers();
+    f.afterQuery(() => held.promise);
+    f.event("presenceUpdate", { ...presence, status: "online" });
+    f.event("presenceUpdate", { ...presence, status: "idle" });
+    f.advance(1000);
+    f.event("presenceUpdate", { ...presence, status: "offline" });
+    assert.equal(f.queries.length, 1);
+    held.resolve();
+    await tick();
+    assert.equal(f.queries.length, 2);
+    assert.equal(f.seen(), "Today at 12:34:57 (presence observed in the open server)");
 });

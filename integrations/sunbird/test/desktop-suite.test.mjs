@@ -94,7 +94,8 @@ async function startFixture(entry, {
             ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
             ...(logEvents && {
                 guildMemberAdd: "guildMemberAdd", guildMemberRemove: "guildMemberRemove",
-                relationshipAdd: "relationshipAdd", relationshipRemove: "relationshipRemove", relationshipUpdate: "relationshipUpdate"
+                relationshipAdd: "relationshipAdd", relationshipRemove: "relationshipRemove", relationshipUpdate: "relationshipUpdate",
+                ...(voiceUpdates && { ready: "ready" })
             })
         },
         on(signal, listener) {
@@ -180,13 +181,16 @@ test("the built desktop bundle exposes the native event journals and restores La
     const stock = await startFixture("desktop-suite-entry.mjs");
     assert.equal(stock.descriptor.eventLogsMembersEnabled, undefined);
     assert.equal(stock.descriptor.eventLogsRelationshipsEnabled, undefined);
+    assert.equal(stock.descriptor.eventLogsVoiceEnabled, undefined);
     assert.equal(stock.descriptor.lastSeenEnabled, undefined);
     const storage = new Map();
-    const f = await startFixture("desktop-suite-entry.mjs", { storage, cacheUi: true, profileSections: true, logEvents: true });
+    const f = await startFixture("desktop-suite-entry.mjs", { storage, cacheUi: true, profileSections: true, logEvents: true, voiceUpdates: true });
     assert.equal(f.descriptor.eventLogsMembersEnabled.default, false);
     assert.equal(f.descriptor.eventLogsRelationshipsEnabled.default, false);
+    assert.equal(f.descriptor.eventLogsVoiceEnabled.default, false);
     assert.ok(f.descriptor.eventLogsMembersOpen.title.includes("arrivées"));
     assert.ok(f.descriptor.eventLogsRelationshipsOpen.title.includes("relations"));
+    assert.equal(f.descriptor.eventLogsVoiceOpen.title, "Journal de mon appel vocal");
     assert.equal(f.descriptor.lastSeenEnabled.default, false);
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account, channelId: "223456789012345678",
@@ -200,6 +204,31 @@ test("the built desktop bundle exposes the native event journals and restores La
         ?.render({ currentUserId: account, userId: "523456789012345678" }), null);
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
+});
+
+test("the built desktop bundle restores FastPing and inserts a mention through the scoped native draft API", async () => {
+    const changes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativePageInput: true,
+        replyDrafts: { async insertComposerForForeground(change) { changes.push({ ...change }); return true; } }
+    });
+    assert.equal(f.descriptor.fastPingEnabled.default, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
+            plugins: { FastPing: { enabled: true, trailingSpace: false } }
+        })) } }, reply() {}
+    });
+    assert.equal(f.values.fastPingEnabled, true);
+    assert.equal(f.values.fastPingTrailingSpace, false);
+    f.descriptor.fastPingOpen.onPress();
+    const input = f.privatePages.at(-1).sections.find(section => section.type === "input");
+    input.onSubmit("523456789012345678");
+    const insert = f.privatePages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => /^Insérer/.test(button.label));
+    assert.deepEqual(changes, []);
+    insert.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(changes, [{ accountId: account, channelId: "223456789012345678", text: "<@523456789012345678>" }]);
 });
 
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
