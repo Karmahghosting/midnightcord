@@ -30,6 +30,9 @@ const lifetimeMs = 30 * 60_000;
 const pollMs = 60_000;
 const maxKeyFileBytes = 64;
 const startupRetryMs = [1_000, 3_000, 10_000, 20_000, 30_000];
+const settingsOnlyMode: Partial<Record<SunbirdCloudMode, SunbirdCloudMode>> = {
+    css: "receive", writeCss: "write", pushCss: "push"
+};
 
 type CloudSession = ReturnType<typeof createSunbirdCloudCrypto>;
 type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
@@ -287,7 +290,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
         };
         started.settingsCheckpoint = syncCheckpoint(started, "settings", fresh);
-        if (rememberedProfile?.mode === "pushCss" || rememberedProfile?.mode === "writeCss") {
+        if (started.css && (rememberedProfile?.mode === "pushCss" || rememberedProfile?.mode === "writeCss")) {
             started.cssCheckpoint = syncCheckpoint(started, "quickCss", fresh);
         }
         session = started;
@@ -325,8 +328,11 @@ export function registerSunbirdCloudDirect<Baseline>(
             const profile = remembered.read(accountId);
             if (!profile) return;
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
-            const settings = capture(isUploadOnly(profile.mode), accountId);
-            const options = await prepareMode(profile.mode, css);
+            // A host can lose QuickCSS support after a client upgrade. Resume the
+            // same settings direction without changing the saved authorization.
+            const mode = css ? profile.mode : settingsOnlyMode[profile.mode] ?? profile.mode;
+            const settings = capture(isUploadOnly(mode), accountId);
+            const options = await prepareMode(mode, css);
             if (!canContinue(current)) return;
             if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
             const cloudKey = await remembered.unlock(accountId, profile, () => canContinue(current));
@@ -335,7 +341,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             const latest = remembered.read(accountId);
             if (latest?.mode !== profile.mode || latest.protectedKey !== profile.protectedKey) return;
             current.crypto = createSunbirdCloudCrypto(cloudKey);
-            startSession(current, settings, options, true, latest, false);
+            const started = startSession(current, settings, options, true, latest, false);
+            if (started && isCurrent(started) && mode !== profile.mode) {
+                status("Les réglages Cloud reprennent. La synchronisation du QuickCSS nécessite une version compatible de Sunbird.");
+            }
         } catch {
             if (canContinue(current)) status("La synchronisation Cloud enregistrée n’a pas pu reprendre sur ce compte.");
         } finally {

@@ -4,9 +4,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
+import { createSunbirdCloudCrypto } from "../cloud-crypto.mts";
 import { createSunbirdNativeCloud } from "../cloud-native-entropy.mts";
 import { createSunbirdRememberedCloud } from "../cloud-remembered.mts";
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
+import { createUploadCheckpoint } from "../cloud-upload-checkpoint.mts";
+import { tagField } from "../custom-command-tags.mts";
+import { portableSettingFields } from "../portable-settings.mjs";
+import { textRuleFields } from "../text-replace-rule-settings.mts";
 
 const owner = "123456789012345678";
 const other = "223456789012345678";
@@ -189,7 +194,7 @@ test("a delayed checkpoint cannot mutate a replaced profile or a different activ
     assert.deepEqual(remembered.read(owner), replacement);
 });
 
-function fixture(storage, firstAccount = owner, loadGate) {
+function fixture(storage, firstAccount = owner, loadGate, { signedMode = "receive", themes, remote = entry, includeQuickCss = false } = {}) {
     const commands = new Map();
     const requests = [];
     const nativeCalls = [];
@@ -218,10 +223,9 @@ function fixture(storage, firstAccount = owner, loadGate) {
                 return blob;
             }
             if (name === "midnightcord_cloud_unprotect") {
-                if (argument === owner + ":write:" + blob) return undefined;
-                assert.equal(argument, owner + ":receive:" + blob);
                 assert.equal(activeAccount, owner);
-                return cloudKey;
+                if (argument === owner + ":" + signedMode + ":" + blob) return cloudKey;
+                return undefined;
             }
             assert.fail("A read-only session makes no nonce calls.");
         }
@@ -229,7 +233,7 @@ function fixture(storage, firstAccount = owner, loadGate) {
     const definitions = { unitConverterUnits: { title: "Unités" } };
     const settings = { get unitConverterUnits() { return units; }, set unitConverterUnits(value) { units = value; } };
     const module = registerCloudSettingsImport({
-        storage,
+        storage, themes,
         discord: { async me() { usedCachedIdentity++; return { id: activeAccount }; } },
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
@@ -248,7 +252,9 @@ function fixture(storage, firstAccount = owner, loadGate) {
             assert.equal(init.headers.Authorization, authorization);
             assert.equal(activeAccount, owner);
             requests.push(route.pathname);
-            const response = route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload;
+            const response = route.pathname === manifestPath ? {
+                schema: 1, entries: [remote, ...(includeQuickCss ? [{ ...remote, key: "quickCss" }] : [])]
+            } : { ...payload, entry: remote };
             assert.ok([manifestPath, itemPath].includes(route.pathname));
             return { status: 200, ok: true, text: () => JSON.stringify(response) };
         },
@@ -257,7 +263,7 @@ function fixture(storage, firstAccount = owner, loadGate) {
         onUnload(listener) { unload = listener; }
     }, definitions, settings, nativeCloud);
     return {
-        requests, nativeCalls, prompts, toasts, settings, libraryLoading: libraryLoading.promise,
+        requests, nativeCalls, prompts, toasts, settings, gifTeamsAccess: module.gifTeamsCloudAccess, libraryLoading: libraryLoading.promise,
         methods: () => [usedCachedIdentity, loadCount],
         start(data = Buffer.from(cloudKey)) {
             return commands.get(startCommand).execute("", { currentUserId: activeAccount, options: { fichier: { data } } });
@@ -309,6 +315,63 @@ test("a protected profile resumes only for its owner and explicit stop forgets o
     assert.ok([...first.toasts, ...second.toasts].every(value => !value.includes(cloudKey) && !value.includes(authorization)));
     second.unload();
 });
+
+for (const mode of ["css", "writeCss", "pushCss"]) {
+    test(`a saved ${mode} profile resumes its settings direction and Teams access without QuickCSS support`, async t => {
+        const crypto = createSunbirdCloudCrypto(cloudKey);
+        t.after(crypto.close);
+        const binding = { accountId: owner, mode, protectedKey: blob };
+        const before = { mode, protectedKey: blob };
+        const expectedRemote = { ...entry, version: 2, etag: '"2-' + checksum + '"' };
+        let settingsCodec;
+        if (mode !== "css") {
+            settingsCodec = createUploadCheckpoint(crypto, binding);
+            const older = '"1-' + "A".repeat(43) + '"';
+            const cssCodec = createUploadCheckpoint(crypto, { ...binding, item: "quickCss" });
+            const previousCss = cssCodec.fingerprint("quickCss", ".local-initial{}");
+            const previous = settingsCodec.fingerprint("unitConverterUnits", "imperial");
+            // Exercise the same compact receipt that a full desktop suite can write, then
+            // resume under the original protected mode even though QuickCSS is absent.
+            const fields = mode === "writeCss" ? Object.fromEntries([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => [
+                key, { local: settingsCodec.fingerprint(key, true), remote: settingsCodec.fingerprint(key, null), conflict: true }
+            ])) : {};
+            fields.unitConverterUnits = { local: previous, remote: previous };
+            before.checkpoints = {
+                settings: settingsCodec.encode({ etag: older, fields }),
+                quickCss: cssCodec.encode({ etag: older, fields: { quickCss: { local: previousCss, remote: previousCss } } })
+            };
+            assert.equal(JSON.parse(before.checkpoints.settings).version, mode === "writeCss" ? 2 : 1);
+        }
+
+        const storage = memory([[profileKey(owner), before]]);
+        const f = fixture(storage, owner, undefined, {
+            signedMode: mode, remote: expectedRemote, includeQuickCss: true,
+            themes: mode === "pushCss" ? undefined : { supported: () => true, quickCss: () => assert.fail("requires a QuickCSS setter") }
+        });
+        t.after(f.unload);
+        await pause();
+        assert.deepEqual(f.prompts, []);
+        assert.deepEqual(f.nativeCalls, ["midnightcord_cloud_unprotect"]);
+        assert.deepEqual(f.requests, [manifestPath, itemPath]);
+        assert.equal(f.settings.unitConverterUnits, mode === "pushCss" ? "imperial" : "metric");
+        const teams = f.gifTeamsAccess.get(owner);
+        assert.equal(teams?.persistent, true);
+        assert.equal(teams.authorization(), crypto.getGifTeamsAuthorization(owner));
+        assert.equal(teams.signConsent("read"), crypto.signGifTeamsConsent(owner, "read"));
+        assert.equal(f.gifTeamsAccess.get(other), undefined);
+        assert.match(f.toasts.at(-1), /La synchronisation du QuickCSS nécessite/);
+
+        const saved = storage.get(profileKey(owner));
+        assert.equal(saved.mode, mode);
+        assert.equal(saved.protectedKey, blob);
+        if (settingsCodec) {
+            assert.equal(saved.checkpoints.quickCss, before.checkpoints.quickCss);
+            assert.equal(settingsCodec.decode(saved.checkpoints.settings)?.etag, expectedRemote.etag);
+        } else {
+            assert.deepEqual(saved, before);
+        }
+    });
+}
 
 test("switching accounts while the native library is loading prevents key access and Cloud requests", async () => {
     const storage = memory([[profileKey(owner), { mode: "receive", protectedKey: blob }]]);
