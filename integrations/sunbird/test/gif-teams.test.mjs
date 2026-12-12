@@ -1689,6 +1689,134 @@ test("browses teams, filters a member, pages the list and only copies on explici
     assert.ok(f.calls.every(call => call.url.startsWith(base)));
 });
 
+function receivedSearchFixture(picker, confirm) {
+    const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
+    const moon = { ...gif, memberId: sender.id, displayName: sender.displayName,
+        title: "Lune", url: "https://tenor.com/view/moon-rising" };
+    const cream = { ...gif, title: "Crème" };
+    const followup = { ...gif, title: "Suivant" };
+    const f = fixture(path => {
+        if (path === base + "/" + teamId) return response({ ...summary, memberCount: 2, ownerId: memberId, members: [member, sender] });
+        if (!path.startsWith(base + "/" + teamId + "/gifs?")) return;
+        const request = new URL(path);
+        const picked = request.searchParams.get("member");
+        const offset = Number(request.searchParams.get("offset"));
+        if (picked) {
+            assert.equal(picked, sender.id);
+            return response({ items: [moon], total: 1, offset, nextOffset: null });
+        }
+        return offset === 0 ? response({ items: [cream, moon], total: 3, offset: 0, nextOffset: 2 })
+            : response({ items: [followup], total: 3, offset: 2, nextOffset: null });
+    }, confirm, undefined, picker, undefined, undefined, {
+        nativeCommands: true, revocablePages: true, nativePageInput: true, nativePageClose: true, nativePageImages: true
+    });
+    const search = () => f.pages.at(-1).spec.sections.find(section => section.type === "input");
+    const labels = () => f.pages.at(-1).spec.sections.flatMap(section => section.buttons?.map(button => button.label) ?? []);
+    return {
+        ...f, search, labels,
+        async filter(text) { search().onSubmit(text); await f.flush(); },
+        async team() { await f.execute(); await f.open(); await f.press(name); },
+        async browse() { await this.team(); await f.press("Tous les GIF · 2"); }
+    };
+}
+
+test("searches the loaded GIF page by title, member and original URL without loading any other data", async () => {
+    const f = receivedSearchFixture();
+    await f.browse();
+    const start = f.calls.length;
+    assert.equal(f.search().label, "Rechercher dans cette page");
+    await f.filter("creme");
+    assert.ok(f.labels().includes(`Crème · ${displayName}`));
+    assert.ok(!f.labels().includes("Lune · Roxas"));
+    await f.filter("roxas");
+    assert.ok(f.labels().includes("Lune · Roxas"));
+    await f.filter("moon-rising");
+    assert.ok(f.labels().includes("Lune · Roxas"));
+    assert.equal(f.calls.length, start, "text filtering never sends another request");
+    await f.press("Lune · Roxas");
+    await f.press("Revenir aux GIF");
+    assert.equal(f.search().initial, "moon-rising");
+    assert.equal(f.calls.length, start + 1, "returning from preview rechecks the original page");
+    await f.filter("absent");
+    assert.ok(f.pages.at(-1).spec.sections.some(section => section.text === "Aucun GIF ne correspond à cette recherche sur cette page."));
+    const invalid = f.search();
+    invalid.onSubmit("deux\nlignes");
+    invalid.onSubmit("a".repeat(129));
+    await f.flush();
+    assert.equal(f.search().initial, "absent");
+    assert.equal(f.toasts.length, 2);
+    await f.filter("");
+    assert.ok(f.labels().includes("Lune · Roxas"));
+    await f.filter("absent");
+    await f.press("Page suivante");
+    assert.equal(f.search().initial, "");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=2&limit=12`);
+    assert.ok(f.labels().includes(`Suivant · ${displayName}`));
+    await f.press("Page précédente");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12`);
+    f.unload();
+});
+
+test("switches the author within the shared GIF list and resets the page and search", async () => {
+    const selected = [2, 0];
+    const f = receivedSearchFixture(async sheet => {
+        assert.equal(sheet.title, "Membre de la team");
+        assert.deepEqual(sheet.options, ["Tous les membres", "Léon · 2 GIF", "Roxas · 1 GIF"]);
+        return selected.shift();
+    });
+    await f.browse();
+    await f.filter("creme");
+    await f.press("Filtrer par membre");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12&member=${"R".repeat(24)}`);
+    assert.equal(f.search().initial, "");
+    assert.equal(f.pages.at(-1).spec.title, "Roxas");
+    assert.ok(f.labels().includes("Lune · Roxas"));
+    await f.press("Filtrer par membre");
+    assert.equal(f.pages.at(-1).spec.title, name);
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12`);
+    f.unload();
+});
+
+test("drops a pending member choice and stale text input after dismissal, navigation or an account switch", async t => {
+    for (const [label, invalidate] of [
+        ["dismissal", async f => f.pages.at(-1).dismiss()],
+        ["new page", f => f.press("Page suivante")],
+        ["foreground before account notification", async f => { f.place.currentUserId = "234567890123456789"; }],
+        ["account", async f => f.switchAccount("234567890123456789")]
+    ]) await t.test(label, async () => {
+        const selection = Promise.withResolvers();
+        const f = receivedSearchFixture(() => selection.promise);
+        await f.browse();
+        const staleSearch = f.search();
+        await f.press("Filtrer par membre");
+        await invalidate(f);
+        const reads = f.calls.length;
+        const pages = f.pages.length;
+        staleSearch.onSubmit("roxas");
+        selection.resolve(2);
+        await f.flush();
+        assert.equal(f.calls.length, reads);
+        assert.equal(f.pages.length, pages);
+        f.unload();
+    });
+});
+
+test("keeps the received-member export scoped while filtering the loaded collection", async () => {
+    const f = receivedSearchFixture(undefined, async () => 0);
+    await f.team();
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    assert.ok(!f.labels().includes("Filtrer par membre"));
+    await f.filter("introuvable");
+    assert.ok(!f.labels().includes("Lune · Roxas"));
+    assert.ok(!f.labels().includes("Filtrer par membre"));
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12&member=${"R".repeat(24)}`);
+    await f.press("Copier les liens de cette collection");
+    assert.deepEqual(f.copied, ["https://tenor.com/view/moon-rising"]);
+    assert.ok(f.calls.filter(call => call.url.includes("/gifs?")).every(call => call.url.endsWith("&member=" + "R".repeat(24))));
+    f.unload();
+});
+
 test("lets the user copy the shared page or direct media address without loading either resource", async () => {
     const choices = [0, 1, -1];
     const src = `${gif.src}?quality=medium`;

@@ -245,6 +245,97 @@ test("the content accessory shows verified old edits only for the message in the
     assert.equal(await f.renderInline(), undefined);
 });
 
+test("the native message menu toggles a single retained edit and refreshes the same live filter", async t => {
+    const archive = new Map(), f = fixture({ inlineEdits: true }, archive);
+    t.after(f.unload);
+    await f.start();
+    const other = "623456789012345678";
+    for (const [messageId, before, after] of [
+        [id, "Avant la retouche", "Après la retouche"],
+        [other, "Un mot", "Un autre mot"]
+    ]) {
+        f.makeRecord(before, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(after, edited, messageId);
+        f.emit("edit", { id: messageId, edited_timestamp: edited });
+        await f.tick();
+    }
+    const hide = f.actions.get("Masquer les différences de ce message");
+    const show = f.actions.get("Afficher les différences de ce message");
+    const context = f.messageContext();
+    assert.equal(hide.visible(context), false);
+    f.setDiffs(true);
+    assert.equal(show.visible(context), false);
+    const untracked = "723456789012345678";
+    assert.equal(hide.visible(f.messageContext(untracked)), false);
+    assert.equal(hide.visible({ ...context, currentUserId: untracked }), false);
+    assert.equal(hide.visible({ ...context, message: { ...context.message, author: { id: untracked } } }), false);
+    f.openInSettings();
+    f.pages.at(-1).sections.find(section => section.type === "input").onSubmit("retouche");
+    const shown = f.pages.at(-1);
+    assert.ok(shown.sections.some(section => section.title?.startsWith("Différence")));
+    assert.equal(hide.visible(context), true);
+    const reads = f.reads.length;
+    hide.onPress(context);
+    await f.tick();
+    assert.equal(f.reads.length, reads, "the menu does not reread message bodies");
+    assert.equal(f.inlineUpdates.at(-1), id);
+    assert.equal(shown.revoked, true);
+    assert.ok(f.pages.at(-1).sections.some(section => section.title === "Avant" && section.text === "Avant la retouche"));
+    assert.ok(!f.pages.at(-1).sections.some(section => section.text?.includes("Un mot")));
+    assert.match(await f.renderInline(), /Version précédente.*\nAvant la retouche/u);
+    assert.match(await f.renderInline({ messageId: other }), /\[\+autre \+\]/u);
+    assert.equal(hide.visible(context), false);
+    assert.equal(show.visible(context), true);
+    show.onPress(context);
+    await f.tick();
+    assert.ok(f.pages.at(-1).sections.some(section => section.title?.startsWith("Différence")));
+    assert.match(await f.renderInline(), /\[-vant-\].*\[\+près\+\]/u);
+    assert.equal(archive.size, 0);
+});
+
+test("a deferred native diff choice expires after an account, room, cache, version or diff settings change", async t => {
+    for (const invalidated of ["account", "channel", "cache", "version", "settings"]) {
+        const f = fixture({ inlineEdits: true, showEditDiffs: true });
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Avant la retouche");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("Après la retouche", edited);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.openInSettings();
+        const page = f.pages.at(-1);
+        const hide = f.actions.get("Masquer les différences de ce message");
+        const context = f.messageContext();
+        assert.equal(hide.visible(context), true);
+        const verify = Promise.withResolvers();
+        f.scopeBarrier(verify.promise);
+        hide.onPress(context);
+        if (invalidated === "account") f.switchTo("923456789012345678");
+        if (invalidated === "channel") f.navigate("923456789012345678");
+        if (invalidated === "cache") f.setCacheAvailable(false);
+        if (invalidated === "version") {
+            f.makeRecord("Toute dernière retouche", later);
+            f.emit("edit", { edited_timestamp: later });
+        }
+        if (invalidated === "settings") {
+            f.setDiffs(false);
+            f.setDiffs(true);
+        }
+        await f.tick();
+        const updates = f.inlineUpdates.length;
+        verify.resolve();
+        await f.tick();
+        assert.equal(f.inlineUpdates.length, updates, invalidated);
+        assert.equal(f.pages.at(-1), page, invalidated);
+        const show = f.actions.get("Afficher les différences de ce message");
+        assert.equal(show.visible(context), false, invalidated);
+    }
+});
+
 test("an inline render clears on deletion even when the journal queue is full", { timeout: 5_000 }, async t => {
     const f = fixture({ inlineEdits: true });
     t.after(f.unload);

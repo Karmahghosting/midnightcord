@@ -35,7 +35,9 @@ export function isMessageLoggerHistoryKind(value: unknown): value is MessageLogg
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
 type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; };
-type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
+type MessageLoggerDiffOptions = {
+    showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>;
+};
 type SearchScope = Pick<MessageLogScope, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
@@ -75,6 +77,7 @@ function dateLabel(timestamp: number) {
 
 function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogTextSection[] | undefined {
     if (options.showEditDiffs !== true || entry.kind !== "edit" || entry.after === undefined || entry.before === entry.after
+        || (entry.messageId !== undefined && options.disabledDiffs?.has(entry.messageId))
         || entry.before === messageLoggerRedactedText || entry.after === messageLoggerRedactedText
         || existingMarkers.test(entry.before) || existingMarkers.test(entry.after)) return;
     const parts = messageLoggerTextDiff(entry.before, entry.after);

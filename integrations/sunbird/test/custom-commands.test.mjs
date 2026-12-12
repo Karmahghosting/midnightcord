@@ -14,7 +14,7 @@ const secondAccount = "234567890123456789";
 
 function fixture({
     enabled = true, canCopy = true, stored = new Map(), migration = false, composer = false, reserved = [],
-    native = false, withCommands = true, chooseLocalFile
+    native = false, withCommands = true, chooseLocalFile, insertComposer
 } = {}) {
     let command, switchAccount, unload, changeSetting, launcher;
     const commands = new Map(reserved.map(name => [name, { name, external: true }]));
@@ -23,6 +23,7 @@ function fixture({
     const copied = [];
     const opened = [];
     const pages = [];
+    const insertions = [];
     const notices = [];
     const place = { currentUserId: firstAccount, channelId: "323456789012345678" };
     const module = registerCustomCommands({
@@ -56,6 +57,12 @@ function fixture({
                 supportsRevocablePageInput: true,
                 supportsRevocablePageOnClose: true,
                 chooseLocalFile,
+                ...(insertComposer && {
+                    insertComposerForForeground(options) {
+                        insertions.push(options);
+                        return insertComposer(options);
+                    }
+                }),
                 openRevocablePage(spec) {
                     const page = {
                         ...spec, revoked: false,
@@ -79,7 +86,7 @@ function fixture({
         onUnload(listener) { unload = listener; }
     }, { enabled });
     return {
-        command, commands, module, settings, state, stored, copied, switchAccount, unload, place, opened, pages, notices, launcher,
+        command, commands, module, settings, state, stored, copied, switchAccount, unload, place, opened, pages, insertions, notices, launcher,
         press(label) {
             const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
             assert.ok(button, label);
@@ -562,4 +569,124 @@ test("dismissal, option changes, stale templates and account switches invalidate
     withoutCopy.launcher.onPress();
     withoutCopy.press("direct");
     assert.equal(withoutCopy.pages.at(-1).sections[1].buttons.some(button => button.label === "Utiliser le modèle"), false);
+});
+
+test("inserts the confirmed model into the same native draft once without requiring Clipboard access", async () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    const completion = Promise.withResolvers();
+    let preview;
+    const f = fixture({ native: true, withCommands: false, canCopy: false, insertComposer() {
+        assert.equal(preview.revoked, true);
+        return completion.promise;
+    },
+        stored: new Map([[key, [{ name: "direct", body: "Salut {{nom}} !\nMessage à relire" }]]]) });
+    f.launcher.onPress();
+    f.press("direct");
+    f.press("Utiliser le modèle");
+    f.field("nom").onSubmit("Élodie");
+    preview = f.pages.at(-1);
+    assert.equal(preview.sections[0].text, "Salut Élodie !\nMessage à relire");
+    assert.deepEqual(f.insertions, []);
+    f.press("Insérer dans le brouillon");
+    f.press("Insérer dans le brouillon");
+    assert.deepEqual(f.insertions, [{
+        accountId: firstAccount, channelId: f.place.channelId, text: "Salut Élodie !\nMessage à relire"
+    }]);
+    assert.equal(f.pages.at(-1), preview);
+    assert.equal(preview.revoked, true);
+    completion.resolve(true);
+    await setImmediate();
+    assert.equal(preview.revoked, true);
+    assert.match(f.notices.at(-1), /inséré dans le brouillon/u);
+    assert.deepEqual(f.copied, []);
+    assert.equal(f.commands.size, 0);
+    assert.equal(f.state.writes, 0);
+});
+
+test("rejects insertion when the preview, template version, foreground account or origin channel is stale", async () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    for (const change of [
+        f => { f.place.channelId = "423456789012345678"; },
+        f => { f.place.currentUserId = secondAccount; },
+        f => f.pages.at(-1).dismiss(),
+        f => f.stored.set(key, [{ name: "direct", body: "Texte révisé." }])
+    ]) {
+        const f = fixture({ native: true, insertComposer: async () => true,
+            stored: new Map([[key, [{ name: "direct", body: "Relire avant envoi." }]]]) });
+        f.launcher.onPress();
+        f.press("direct");
+        f.press("Utiliser le modèle");
+        const button = f.pages.at(-1).sections[1].buttons.find(entry => entry.label === "Insérer dans le brouillon");
+        assert.ok(button);
+        change(f);
+        button.onPress();
+        await setImmediate();
+        assert.deepEqual(f.insertions, []);
+    }
+});
+
+test("keeps the preview and copy available if the native composer rejects the insertion", async () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    for (const [insertComposer, notice] of [
+        [async () => false, /n’a pas confirmé/u],
+        [async () => { throw new Error("composer unavailable"); }, /Impossible d’insérer/u]
+    ]) {
+        const f = fixture({ native: true, insertComposer,
+            stored: new Map([[key, [{ name: "direct", body: "À relire {{nom}}." }]]]) });
+        f.launcher.onPress();
+        f.press("direct");
+        f.press("Utiliser le modèle");
+        f.field("nom").onSubmit("Élodie");
+        const preview = f.pages.at(-1);
+        f.press("Insérer dans le brouillon");
+        assert.equal(preview.revoked, true);
+        await setImmediate();
+        assert.notEqual(f.pages.at(-1), preview);
+        assert.equal(f.pages.at(-1).title, preview.title);
+        assert.equal(f.pages.at(-1).sections[0].text, preview.sections[0].text);
+        assert.match(f.notices.at(-1), notice);
+        f.press("Copier le texte");
+        assert.deepEqual(f.copied, ["À relire Élodie."]);
+    }
+});
+
+test("composer failure cannot replace a reopened manager or restore a preview across a scope change", async () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    for (const change of [
+        f => f.launcher.onPress(),
+        f => { f.place.channelId = "423456789012345678"; },
+        f => { f.place.currentUserId = secondAccount; f.switchAccount(secondAccount); },
+        f => { f.setEnabled(false); f.setEnabled(true); },
+        f => { f.stored.set(key, [{ name: "direct", body: "Modèle remplacé." }]); }
+    ]) {
+        const completion = Promise.withResolvers();
+        const f = fixture({ native: true, insertComposer: () => completion.promise,
+            stored: new Map([[key, [{ name: "direct", body: "À relire." }]]]) });
+        f.launcher.onPress();
+        f.press("direct");
+        f.press("Utiliser le modèle");
+        f.press("Insérer dans le brouillon");
+        change(f);
+        const last = f.pages.at(-1);
+        completion.resolve(false);
+        await setImmediate();
+        assert.equal(f.pages.at(-1), last);
+        assert.equal(f.insertions.length, 1);
+    }
+});
+
+test("hides insertion for oversized Unicode results or an unverified origin channel", () => {
+    const key = "midnightcord.tags.v1:" + firstAccount;
+    for (const [body, missingChannel] of [["界".repeat(1500), false], ["Relire avant envoi.", true]]) {
+        const f = fixture({ native: true, insertComposer: async () => true,
+            stored: new Map([[key, [{ name: "direct", body }]]]) });
+        if (missingChannel) f.place.channelId = null;
+        f.launcher.onPress();
+        f.press("direct");
+        f.press("Utiliser le modèle");
+        const preview = f.pages.at(-1);
+        assert.equal(preview.sections[0].text, body);
+        assert.equal(preview.sections[1].buttons.some(button => button.label === "Insérer dans le brouillon"), false);
+        assert.equal(preview.sections[1].buttons.some(button => button.label === "Copier le texte"), true);
+    }
 });

@@ -121,11 +121,12 @@ test("rejects malformed or oversized queries and discards stale clipboard reques
 });
 
 
-function nativeFixture({ enabled = true, nativeClose = true } = {}) {
+function nativeFixture({ enabled = true, nativeClose = true, draft = false, insert = async () => true } = {}) {
     const place = { currentUserId: firstAccount };
     const settings = {};
     const pages = [];
     const copied = [];
+    const inserted = [];
     const notices = [];
     let schema, switched, cleanup;
     const host = {
@@ -144,6 +145,11 @@ function nativeFixture({ enabled = true, nativeClose = true } = {}) {
                 return page;
             },
             copy: value => copied.push(value),
+            ...(draft && { async insertComposerForForeground(options) {
+                assert.equal(pages.at(-1).revoked, true, "return to the composer before inserting");
+                inserted.push(options);
+                return insert();
+            } }),
             toast: value => notices.push(value),
             openUrl() { assert.fail("Preparing a link must not open it"); }
         },
@@ -153,7 +159,7 @@ function nativeFixture({ enabled = true, nativeClose = true } = {}) {
     };
     const module = registerGoogleThat(host, { enabled, defaultEngine: "DuckDuckGo" });
     return {
-        module, pages, copied, notices, place,
+        module, pages, copied, inserted, notices, place,
         get schema() { return schema; },
         input() { return pages.at(-1).sections.find(section => section.type === "input"); },
         buttons() { return pages.at(-1).sections.find(section => section.type === "buttons").buttons; },
@@ -162,6 +168,72 @@ function nativeFixture({ enabled = true, nativeClose = true } = {}) {
         unload() { cleanup(); }
     };
 }
+
+test("uses a custom search prefix and rejects ambiguous or unsafe destination syntax", async () => {
+    const base = "https://search.example.invalid:9443/chercher?lang=fr&q=";
+    const { run, settings, previews } = fixture();
+    settings.googleThatCustomEngineUrl = base;
+    await run("été & train");
+    assert.equal(previews.at(-1).text, base + "%C3%A9t%C3%A9%20%26%20train");
+    for (const invalid of ["javascript:alert(1)", "//search.example.invalid/?q=", "https://example.invalid",
+        "https://me:password@search.example.invalid/?q=", "https://example.invalid/?q=\n", "https://example.invalid:99999/?q=",
+        "https://example.invalid/?q=%tf", "https://example.invalid/?q=)>", "https://example.invalid/#?q=", "https://example.invalid/abcd" + "x".repeat(513)]) {
+        settings.googleThatCustomEngineUrl = invalid;
+        assert.match((await run("test"))[0], /moteur personnalisé/);
+    }
+    assert.equal(previews.length, 1);
+    settings.googleThatCustomEngineUrl = "";
+    await run("restore");
+    assert.equal(previews.at(-1).text, "https://www.google.com/search?q=restore");
+});
+
+test("fills only the explicitly selected native draft in the same account and channel", async () => {
+    const f = nativeFixture({ draft: true });
+    const channelId = f.place.channelId = "345678901234567890";
+    f.change("googleThatCustomEngineUrl", "https://search.example.invalid/?q=");
+    f.change("googleThatFormat", "hyperlink-no-embed");
+    f.schema.googleThatOpen.onPress();
+    f.input().onSubmit("audio [labo]");
+    const link = f.pages.at(-1).sections[0].text;
+    const action = f.buttons().find(button => button.label === "Insérer dans le brouillon");
+    assert.deepEqual(f.inserted, []);
+    assert.equal(link, "[audio \\[labo\\]](<https://search.example.invalid/?q=audio%20%5Blabo%5D>)");
+    action.onPress();
+    action.onPress();
+    await Promise.resolve();
+    assert.deepEqual(f.inserted, [{ accountId: firstAccount, channelId, text: link }]);
+    assert.deepEqual(f.copied, []);
+});
+
+test("keeps copy available after a native refusal and revokes stale draft actions", async () => {
+    const channelId = "345678901234567890";
+    const show = f => {
+        f.place.channelId = channelId;
+        f.schema.googleThatOpen.onPress();
+        f.input().onSubmit("audio");
+        return f.buttons().find(button => button.label === "Insérer dans le brouillon");
+    };
+    const f = nativeFixture({ draft: true, insert: async () => false });
+    show(f).onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.notices.at(-1), "Impossible d’insérer le lien dans le brouillon.");
+    f.buttons().find(button => button.label === "Copier le lien").onPress();
+    assert.deepEqual(f.copied, ["https://duckduckgo.com/?q=audio"]);
+
+    for (const change of [
+        view => { view.place.channelId = "456789012345678901"; },
+        view => view.switchTo(secondAccount),
+        view => view.change("googleThatCustomEngineUrl", "https://search.example.invalid/?q="),
+        view => view.pages.at(-1).onClose(),
+        view => view.unload()
+    ]) {
+        const view = nativeFixture({ draft: true });
+        const action = show(view);
+        change(view);
+        action.onPress();
+        assert.deepEqual(view.inserted, []);
+    }
+});
 
 test("opens an account-scoped link generator from Settings and Backpack without commands", () => {
     const f = nativeFixture({ enabled: false });

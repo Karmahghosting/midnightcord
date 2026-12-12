@@ -61,6 +61,7 @@ type Journal = {
     until: number;
     tracked: Map<string, Tracked>;
     events: MessageLogEntry[];
+    disabledDiffs: Set<string>;
     pending: JournalEvent[];
     processing: boolean;
     reading?: JournalRead;
@@ -212,12 +213,14 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let authorMenuSelection: AuthorHistorySelection | undefined;
     let authorMenuRequest: object | undefined;
     let page: { revoke(): void; } | undefined;
+    let refreshLiveView: ((expected: Journal) => void) | undefined;
     let exclusionPage: { revoke(): void; } | undefined;
     let exclusionView = 0;
     let exclusionMenuRevision = {};
     let view = 0;
     let inlineAccessory: InlineAccessory | undefined;
     let inlineScopeCheck: object | undefined;
+    let diffSettingsRevision = {};
     const settings = host.settings.define({
         messageLoggerEnabled: {
             type: "switch", title: "Autoriser un journal local des messages", default: preferences.enabled === true, onChange: stop
@@ -385,6 +388,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         authorMenuRequest = undefined;
         liveEraseOperation = undefined;
         page = undefined;
+        refreshLiveView = undefined;
     }
 
     function close() {
@@ -408,6 +412,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             previous.inlineDeleted.clear();
             previous.pending.length = 0;
             previous.events.length = 0;
+            previous.disabledDiffs.clear();
         }
         close();
     }
@@ -455,6 +460,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     }
 
     function refreshDiffs() {
+        diffSettingsRevision = {};
         close();
         redrawInline();
     }
@@ -506,7 +512,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const text = tracked.webhookId && witness.content.includes(tracked.webhookId) ? messageLoggerRedactedText : safeText(witness.content);
             if (text !== tracked.text) return;
             return messageLoggerInlineHistory(expected.events.filter(editOfMessage), {
-                showEditDiffs: settings.messageLoggerShowEditDiffs, separatedDiffs: settings.messageLoggerSeparatedDiffs
+                showEditDiffs: settings.messageLoggerShowEditDiffs,
+                separatedDiffs: settings.messageLoggerSeparatedDiffs,
+                disabledDiffs: expected.disabledDiffs
             });
         });
     }
@@ -547,7 +555,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent);
             };
             const diffOptions = {
-                showEditDiffs: settings.messageLoggerShowEditDiffs, separatedDiffs: settings.messageLoggerSeparatedDiffs
+                showEditDiffs: settings.messageLoggerShowEditDiffs,
+                separatedDiffs: settings.messageLoggerSeparatedDiffs,
+                disabledDiffs: live && new Set(live.disabledDiffs)
             };
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 ...diffOptions,
@@ -604,8 +614,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 label: archiveExportTitle, onPress() { void exportSavedSnapshot(stored, isCurrent); }
             }] });
             const shown = open(spec);
-            if (view === generation && stillOpen()) page = shown;
-            else shown.revoke();
+            if (view === generation && stillOpen()) {
+                page = shown;
+                if (live && ui.supportsRevocablePageOnClose === true) {
+                    refreshLiveView = expected => { if (live === expected) refresh(position); };
+                }
+            } else shown.revoke();
         } catch { }
     }
 
@@ -1005,7 +1019,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const next: Journal = {
                 scope, excludedAuthors: users.ids, excludedChannels, ignoreBots, ignoreWebhooks, cacheLimit, until: Date.now() + lifetime,
                 detectGhostPings, indexMedia, metadataUpdates: new Map(), inlineDeleted: new Set(),
-                tracked: new Map(), events: [], pending: [], processing: false, revision: 0
+                tracked: new Map(), events: [], disabledDiffs: new Set(), pending: [], processing: false, revision: 0
             };
             journal = next;
             syncInline();
@@ -1114,6 +1128,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     function append(expected: Journal, entry: MessageLogEntry) {
         expected.events.unshift(entry);
         const evicted = expected.events.length > maxEntries ? expected.events.pop() : undefined;
+        if (evicted?.kind === "edit" && expected.disabledDiffs.has(evicted.messageId)
+            && !expected.events.some(row => row.kind === "edit" && row.messageId === evicted.messageId)) {
+            expected.disabledDiffs.delete(evicted.messageId);
+        }
         if (settings.messageLoggerInlineEdits) {
             if (entry.kind === "edit") redrawInline(entry.messageId);
             if (evicted?.kind === "edit" && evicted.messageId !== entry.messageId) redrawInline(evicted.messageId);
@@ -1256,6 +1274,52 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return expected.events.some(entry => entry.messageId === id);
     }
 
+    function selectMessageDiff(context: MessageContext, disabled: boolean) {
+        if (!settings.messageLoggerShowEditDiffs) return;
+        const found = messageInScope(context);
+        if (!found) return;
+        const { expected, messageId, origin } = found;
+        if (expected.disabledDiffs.has(messageId) === disabled || expected.inlineDeleted.has(messageId)
+            || (settings.messageLoggerIgnoreSelfEdits && origin.author === expected.scope.accountId)) return;
+        const tracked = expected.tracked.get(messageId);
+        const version = tracked?.metadataRevision;
+        if (!tracked || !version || version !== expected.metadataUpdates.get(messageId)
+            || tracked.author !== origin.author || tracked.webhookId !== origin.webhookId
+            || !expected.events.some(entry => entry.kind === "edit" && entry.messageId === messageId
+                && entry.authorId === (origin.webhookId ? undefined : origin.author))) return;
+        return { expected, messageId, version, settingsRevision: diffSettingsRevision };
+    }
+
+    function messageDiffAction(disabled: boolean) {
+        let selection: ReturnType<typeof selectMessageDiff>;
+        return ui.addMessageAction?.({
+            label: disabled ? "Masquer les différences de ce message" : "Afficher les différences de ce message",
+            visible(context) {
+                selection = selectMessageDiff(context, disabled);
+                return selection !== undefined;
+            },
+            onPress(context) {
+                const choice = selection;
+                selection = undefined;
+                if (!choice) return;
+                const { expected, messageId, version, settingsRevision } = choice;
+                const stillSelected = () => {
+                    const target = selectMessageDiff(context, disabled);
+                    return target?.expected === expected && target.messageId === messageId
+                        && target.version === version && target.settingsRevision === settingsRevision;
+                };
+                if (!stillSelected()) return;
+                void verifyMessageLoggerCapture(cache, expected.scope, expected.excludedChannels).then(allowed => {
+                    if (allowed !== "verified" || !stillSelected()) return;
+                    if (disabled) expected.disabledDiffs.add(messageId);
+                    else expected.disabledDiffs.delete(messageId);
+                    redrawInline(messageId);
+                    refreshLiveView?.(expected);
+                });
+            }
+        });
+    }
+
     function discardCaptures(expected: Journal, ids: ReadonlySet<string>) {
         expected.pending = expected.pending.filter(event => !ids.has(event.id));
         if (expected.reading && ids.has(expected.reading.event.id)) expected.reading.revoked = true;
@@ -1269,6 +1333,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     function discardLiveMessages(expected: Journal, ids: ReadonlySet<string>) {
         expected.revision++;
         expected.events = expected.events.filter(entry => !ids.has(entry.messageId));
+        for (const id of ids) expected.disabledDiffs.delete(id);
         discardCaptures(expected, ids);
     }
 
@@ -1397,6 +1462,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 }
             }
         }),
+        messageDiffAction(true),
+        messageDiffAction(false),
         ui.addMessageAction?.({
             label: "Effacer l’historique de ce message",
             visible(context) {

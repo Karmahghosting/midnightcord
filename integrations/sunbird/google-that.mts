@@ -4,9 +4,11 @@
  */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Select = { type: "select"; title: string; default: string; options: { value: string; label: string; }[]; onChange(): void; };
+type Text = { type: "text"; title: string; default: string; maxLength: number; onChange(): void; };
 type Button = { label: string; onPress(): void; };
 type Section =
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; }
@@ -14,6 +16,7 @@ type Section =
     | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
 type Preparation = { query: string; link: string; } | { error: string; };
+type DraftPlace = { accountId: string; channelId: string; };
 
 interface CommandContext {
     currentUserId?: string | null;
@@ -28,11 +31,13 @@ interface Host {
             googleThatEnabled: Switch;
             googleThatEngine: Select;
             googleThatFormat: Select;
+            googleThatCustomEngineUrl: Text;
             googleThatOpen?: { type: "button"; title: string; onPress(): void; };
         }): {
             readonly googleThatEnabled: boolean;
             readonly googleThatEngine: string;
             readonly googleThatFormat: string;
+            readonly googleThatCustomEngineUrl: string;
         };
     };
     commands?: {
@@ -47,6 +52,7 @@ interface Host {
         showSheet?(options: { title: string; text: string; monospace: boolean; options: string[]; }): Promise<number>;
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        insertComposerForForeground?(options: DraftPlace & { text: string; }): Promise<boolean>;
         supportsRevocablePageInput?: true;
         supportsRevocablePageOnClose?: true;
         copy?(text: string): void;
@@ -58,9 +64,11 @@ interface Host {
 
 const maxQuery = 256;
 const maxPreview = 2_000;
+const maxEngineUrl = 512;
 const openLabel = "Préparer un lien de recherche";
 const previewTitle = "Lien de recherche";
 const copyLabel = "Copier le lien";
+const insertLabel = "Insérer dans le brouillon";
 const copied = "Lien de recherche copié.";
 const unavailable = "Impossible de préparer le lien de recherche.";
 const searchEngines = {
@@ -75,9 +83,22 @@ const searchEngines = {
     AOL: "https://search.aol.com/aol/search?q=",
     LetMeGoogleThatForYou: "https://letmegooglethat.com/?q="
 };
+const domainLabel = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
+const host = `(?:${domainLabel}(?:\\.${domainLabel})*|\\[[A-Fa-f0-9:.]+\\])`;
+const searchPrefix = new RegExp(
+    `^https?://${host}(?::([0-9]{1,5}))?[/?][A-Za-z0-9%._~!$&'*+,;=:@/?-]*$(?![\\s\\S])`, "i"
+);
 
-function searchLink(query: string, engine: string, format: string) {
-    const base = Object.hasOwn(searchEngines, engine) ? searchEngines[engine as keyof typeof searchEngines] : searchEngines.Google;
+function isValidEngineUrl(value: string) {
+    if (value === "") return true;
+    if (typeof value !== "string" || value.length > maxEngineUrl || /%(?![\da-f]{2})/i.test(value)) return false;
+    const match = searchPrefix.exec(value);
+    if (!match) return false;
+    const port = match[1] === undefined ? 443 : Number(match[1]);
+    return port > 0 && port <= 65_535;
+}
+
+function searchLink(query: string, base: string, format: string) {
     const encoded = encodeURIComponent(query).replace(/[!'()*]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase());
     const url = base + encoded;
     if (format === "url") return url;
@@ -88,13 +109,17 @@ function searchLink(query: string, engine: string, format: string) {
     return url;
 }
 
-function prepare(raw: unknown, engine: string, format: string): Preparation {
+function prepare(raw: unknown, engine: string, format: string, customEngine: string): Preparation {
     if (typeof raw !== "string" || !raw.trim() || raw.length > maxQuery || /[\u0000-\u001f\u007f]/.test(raw)) {
         return { error: "Entre un texte de recherche sur une ligne, avec 256 caractères au maximum." };
     }
+    if (!isValidEngineUrl(customEngine)) {
+        return { error: "Vérifie l’adresse du moteur personnalisé dans les réglages GoogleThat." };
+    }
     const query = raw.trim();
     try {
-        const link = searchLink(query, engine, format);
+        const preset = Object.hasOwn(searchEngines, engine) ? searchEngines[engine as keyof typeof searchEngines] : searchEngines.Google;
+        const link = searchLink(query, customEngine || preset, format);
         if (link.length <= maxPreview) return { query, link };
         return { error: "Le lien de recherche est trop long." };
     } catch { return { error: "Le texte de recherche est invalide." }; }
@@ -110,6 +135,7 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
         && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function" ? ui.openRevocablePage.bind(ui) : undefined;
     if (!register && !open) return;
     const copy = ui.copy.bind(ui);
+    const insert = open && typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
     const place = { currentPlace: ui.currentPlace?.bind(ui) };
     const toast = ui.toast?.bind(ui);
     let active = true;
@@ -138,6 +164,9 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
             default: preferences.defaultEngine && Object.hasOwn(searchEngines, preferences.defaultEngine) ? preferences.defaultEngine : "Google",
             options: Object.keys(searchEngines).map(engine => ({ value: engine, label: engine })), onChange: invalidate
         },
+        googleThatCustomEngineUrl: {
+            type: "text", title: "Adresse du moteur personnalisé", default: "", maxLength: maxEngineUrl, onChange: invalidate
+        },
         googleThatFormat: {
             type: "select", title: "Format du lien", default: "url",
             options: [
@@ -159,6 +188,16 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
         if (!enabled()) return;
         const account = resolveSunbirdCommandAccount(place, {});
         if (account && (expectedAccount === undefined || account === expectedAccount)) return account;
+    }
+
+    function draftPlace(accountId: string): DraftPlace | undefined {
+        if (!insert || foreground() !== accountId) return;
+        try {
+            const current = place.currentPlace?.();
+            if (current?.currentUserId === accountId && isSnowflake(current.channelId)) {
+                return { accountId, channelId: current.channelId };
+            }
+        } catch { }
     }
 
     function showPage(account: string, title: string, content: (current: () => boolean) => Section[]) {
@@ -193,23 +232,23 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
         if (!active) return;
         if (!enabled()) return notice("Active GoogleThat dans les réglages Midnightcord.");
         const account = foreground();
-        if (account) showInput(account);
+        if (account) showInput(account, "", draftPlace(account));
         else notice("Compte Discord actif indisponible.");
     }
 
-    function showInput(account: string, initial = "") {
+    function showInput(account: string, initial: string, draft?: DraftPlace) {
         showPage(account, openLabel, current => [{
             type: "input", label: "Texte à rechercher", initial, maxLength: maxQuery,
             onSubmit(raw) {
                 if (!current()) return;
-                const result = prepare(raw, settings.googleThatEngine, settings.googleThatFormat);
+                const result = prepare(raw, settings.googleThatEngine, settings.googleThatFormat, settings.googleThatCustomEngineUrl);
                 if ("error" in result) return notice(result.error);
-                showPreview(account, result.query, result.link);
+                showPreview(account, result.query, result.link, draft);
             }
         }]);
     }
 
-    function showPreview(account: string, query: string, link: string) {
+    function showPreview(account: string, query: string, link: string, draft?: DraftPlace) {
         showPage(account, previewTitle, current => [
             { type: "code", text: link, monospace: true },
             { type: "buttons", buttons: [
@@ -217,9 +256,27 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
                     if (!current()) return;
                     try { copy(link); notice(copied); } catch { notice("Impossible de copier le lien."); }
                 } },
-                { label: "Modifier la recherche", onPress() { if (current()) showInput(account, query); } }
+                ...(draft && draftPlace(account)?.channelId === draft.channelId ? [{
+                    label: insertLabel,
+                    onPress() { if (current()) void insertLink(draft, query, link); }
+                }] : []),
+                { label: "Modifier la recherche", onPress() { if (current()) showInput(account, query, draft); } }
             ] }
         ]);
+    }
+
+    async function insertLink(draft: DraftPlace, query: string, link: string) {
+        if (!insert || draftPlace(draft.accountId)?.channelId !== draft.channelId) return;
+        const startedIn = ++generation;
+        closeView();
+        const current = () => generation === startedIn && !view && draftPlace(draft.accountId)?.channelId === draft.channelId;
+        if (!current()) return;
+        let inserted = false;
+        try { inserted = await insert({ ...draft, text: link }); } catch { }
+        if (!inserted && current()) {
+            showPreview(draft.accountId, query, link, draft);
+            notice("Impossible d’insérer le lien dans le brouillon.");
+        }
     }
 
     const unregister = register?.({
@@ -234,7 +291,7 @@ export function registerGoogleThat(host: Host, preferences: { enabled?: boolean;
                 context.reply("Active GoogleThat dans les réglages Midnightcord pour préparer tes recherches.");
                 return;
             }
-            const result = prepare(context.options?.query, settings.googleThatEngine, settings.googleThatFormat);
+            const result = prepare(context.options?.query, settings.googleThatEngine, settings.googleThatFormat, settings.googleThatCustomEngineUrl);
             if ("error" in result) { context.reply(result.error); return; }
 
             const startedIn = generation;

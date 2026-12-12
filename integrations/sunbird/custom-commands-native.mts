@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { maxBody, maxName, maxParameter, parseTemplate, renderTag, tagParameters, type Tag } from "./custom-command-tags.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 type Page = { revoke(): void; };
 type Button = { label: string; onPress(): void; danger?: boolean; };
+type DraftPlace = { accountId: string; channelId: string; };
 type Section =
     | { type: "text"; text: string; }
     | { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; }
@@ -13,6 +16,8 @@ export interface CustomCommandsNativeUi {
     supportsRevocablePageInput?: true;
     supportsRevocablePageOnClose?: true;
     openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
+    currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
+    insertComposerForForeground?(options: DraftPlace & { text: string; }): Promise<boolean>;
     copy?(text: string): void;
     chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
     toast?(message: string): void;
@@ -35,6 +40,7 @@ interface Services {
 const label = "Gérer mes modèles";
 const pageSize = 8;
 const inputLength = 1_024;
+const maxComposerBytes = 4_096;
 const unsupportedInput = /[\p{Cc}\uD800-\uDFFF\u2028\u2029]/u;
 
 function displayBody(body: string) {
@@ -47,10 +53,20 @@ function splitBody(text: string): [string, string] {
     return [text.slice(0, split), text.slice(split)];
 }
 
+function fitsComposer(text: string) {
+    if (/\0|[\uD800-\uDFFF]/u.test(text)) return false;
+    const bytes = encodeSunbirdText(text, maxComposerBytes);
+    if (!bytes?.length) return false;
+    bytes.fill(0);
+    return true;
+}
+
 export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services: Services) {
     if (ui.supportsRevocablePageInput !== true || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
     const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
+    const insert = ui.supportsRevocablePageOnClose === true && typeof ui.insertComposerForForeground === "function"
+        ? ui.insertComposerForForeground.bind(ui) : undefined;
     let view: { page?: Page; } | undefined;
     const report = (text: string) => { try { ui.toast?.(text.replaceAll("`", "")); } catch { } };
 
@@ -60,12 +76,23 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
         try { page?.revoke(); } catch { }
     }
 
+    function draftPlace(accountId: string): DraftPlace | undefined {
+        try {
+            const current = ui.currentPlace?.();
+            if (current?.currentUserId === accountId && isSnowflake(current.channelId)) {
+                return { accountId, channelId: current.channelId };
+            }
+        } catch { }
+    }
+
     function openManager() {
         if (!services.active()) return;
         if (!services.enabled()) return report("Active CustomCommands dans les réglages Midnightcord.");
         const foreground = services.foreground();
         if (!foreground) return report("Le compte Discord actif n’a pas pu être identifié.");
         const account: string = foreground;
+        const composer = insert ? draftPlace(account) : undefined;
+        const sameComposer = () => composer !== undefined && draftPlace(account)?.channelId === composer.channelId;
         invalidate();
         const activeScope = () => services.enabled() && services.foreground() === account;
 
@@ -136,7 +163,7 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
             show(selected.name, guard => [
                 { type: "text", text: displayBody(selected.body) },
                 { type: "buttons", buttons: [
-                    ...(copy ? [{ label: "Utiliser le modèle", onPress: guard(() => useModel(offset, selected, copy)) }] : []),
+                    ...(copy || sameComposer() ? [{ label: "Utiliser le modèle", onPress: guard(() => useModel(offset, selected)) }] : []),
                     { label: "Modifier le modèle", onPress: guard(() => editor(offset, selected)) },
                     { label: "Supprimer le modèle…", onPress: guard(() => confirmDelete(offset, selected)), danger: true },
                     { label: "Retour aux modèles", onPress: guard(() => list(offset)) }
@@ -144,15 +171,16 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
             ]);
         }
 
-        function useModel(offset: number, tag: Tag, copyResult: (text: string) => void) {
+        function useModel(offset: number, tag: Tag) {
             const placeholders = parseTemplate(tag.body);
             if (!placeholders) return;
             const parameters = [...tagParameters(placeholders)];
             const values = new Map<string, string>();
 
             const back = () => detail(tag.name, offset);
+            const matchesStored = () => services.list(account).some(current => current.name === tag.name && current.body === tag.body);
             function stillStored() {
-                if (services.list(account).some(current => current.name === tag.name && current.body === tag.body)) return true;
+                if (matchesStored()) return true;
                 report("Ce modèle a changé. Rouvre-le avant de l’utiliser.");
                 back();
                 return false;
@@ -184,20 +212,67 @@ export function createNativeCustomCommands(ui: CustomCommandsNativeUi, services:
                 ]);
             }
 
+            async function insertPreview(text: string, current: Current) {
+                const previous = view;
+                if (!insert || !composer || !previous?.page || !current()) return;
+                if (!sameComposer()) return report("Le salon a changé. Rouvre le modèle depuis le composeur voulu.");
+                const pending = {};
+                view = pending;
+                const stillPending = () => view === pending && activeScope() && sameComposer();
+                // The native composer must be visible to apply its queued insertion.
+                try { previous.page.revoke(); }
+                catch {
+                    if (stillPending()) {
+                        view = previous;
+                        report("Impossible de fermer l’aperçu pour revenir au composeur.");
+                    }
+                    return;
+                }
+                if (!stillPending()) {
+                    if (view === pending) invalidate();
+                    return;
+                }
+                let result: "inserted" | "rejected" | "failed";
+                try {
+                    result = await insert({ ...composer, text }) ? "inserted" : "rejected";
+                } catch { result = "failed"; }
+                if (!stillPending()) {
+                    if (view === pending) invalidate();
+                    return;
+                }
+                if (result === "inserted") {
+                    invalidate();
+                    report("Modèle inséré dans le brouillon.");
+                    return;
+                }
+                try {
+                    if (matchesStored()) preview();
+                    else invalidate();
+                } catch { invalidate(); }
+                report(result === "failed" ? "Impossible d’insérer le modèle dans ce brouillon."
+                    : "Le composeur n’a pas confirmé l’insertion.");
+            }
+
             const preview = () => {
                 const result = renderTag(tag, placeholders, values);
-                show("Aperçu de " + tag.name, guard => {
+                show("Aperçu de " + tag.name, (guard, current) => {
                     const buttons: Button[] = [];
-                    if ("preview" in result) buttons.push({
-                        label: "Copier le texte",
-                        onPress: guard(() => {
-                            if (!stillStored()) return;
-                            try {
-                                copyResult(result.preview);
-                                report("Texte copié. Tu peux le coller dans le composeur.");
-                            } catch { report("Impossible de copier le texte."); }
-                        })
-                    });
+                    if ("preview" in result) {
+                        if (sameComposer() && fitsComposer(result.preview)) buttons.push({
+                            label: "Insérer dans le brouillon",
+                            onPress: guard(() => { if (stillStored()) void insertPreview(result.preview, current); })
+                        });
+                        if (copy) buttons.push({
+                            label: "Copier le texte",
+                            onPress: guard(() => {
+                                if (!stillStored()) return;
+                                try {
+                                    copy(result.preview);
+                                    report("Texte copié. Tu peux le coller dans le composeur.");
+                                } catch { report("Impossible de copier le texte."); }
+                            })
+                        });
+                    }
                     if (parameters.length) buttons.push({
                         label: "Retour aux paramètres", onPress: guard(() => step(parameters.length - 1))
                     });

@@ -26,6 +26,22 @@ test("live text exports use the visible journal projection including truncation 
     assert.doesNotMatch(text, /Hors aperçu|123456789012345678/);
 });
 
+test("the session's per-message diff choice affects only that row in the journal and its text export", () => {
+    const otherId = "623456789012345678";
+    const source = [{ ...edit, before: "Carte bleue", after: "Carte verte" },
+        { ...edit, messageId: otherId, before: "Un mot", after: "Un autre mot" }];
+    const options = { showEditDiffs: true, disabledDiffs: new Set([messageId]) };
+    const { sections } = messageLoggerHistoryPage(source, 0, assert.fail, options);
+    assert.deepEqual(sections.filter(section => section.title !== "Message modifié").map(section => [section.title, section.text]), [
+        ["Avant", "Carte bleue"],
+        ["Après", "Carte verte"],
+        ["Différence (− retiré, + ajouté)", "Un [+autre +]mot"]
+    ]);
+    const text = messageLoggerLiveExportText(source, options);
+    assert.match(text, /Avant\r\n  Carte bleue\r\nAprès\r\n  Carte verte/);
+    assert.match(text, /Un \[\+autre \+\]mot/);
+});
+
 test("the native live export action passes all rows matching the journal filter, not just its page", () => {
     const source = Array.from({ length: 8 }, (_, index) => ({
         ...edit,
