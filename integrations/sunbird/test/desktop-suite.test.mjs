@@ -12,7 +12,7 @@ import { build } from "esbuild";
 const account = "123456789012345678";
 
 async function startFixture(entry, {
-    native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion,
+    native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, initialSettings = {}
@@ -148,7 +148,7 @@ async function startFixture(entry, {
             ...(chooseLocalFile && { chooseLocalFile }),
             ...(chooseLocalFiles && { chooseLocalFiles }),
             ...(nativePageInput && { supportsRevocablePageInput: true }),
-            offerFileDownload() { assert.fail("Restoring settings must not export GIF favorites"); },
+            offerFileDownload: saveLocalFile ?? (() => assert.fail("Unexpected file export")),
             openUrl() { assert.fail("The fixture must not open a URL"); },
             notify() { assert.fail("The fixture has no gateway messages"); },
             toast() {},
@@ -187,6 +187,34 @@ test("desktop OpenInApp registers a native Spotify action only with the host's S
     const older = await startFixture("desktop-suite-entry.mjs", { cacheUi: true });
     assert.equal(older.descriptor.openInAppEnabled, undefined);
     assert.ok(older.messageActions.every(entry => entry.label !== "Ouvrir dans Spotify"));
+});
+
+test("Vencord migration is reachable in native settings and in Backpack", async () => {
+    const files = [], backups = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        initialSettings: { unitConverterUnits: "metric" },
+        async chooseLocalFiles(options) {
+            files.push({ ...options });
+            return [{ filename: "settings.json", data: Uint8Array.from(Buffer.from(
+                '{"plugins":{"UnitConverter":{"myUnits":"imperial"}}}'
+            )) }];
+        },
+        async saveLocalFile(file) {
+            backups.push(JSON.parse(Buffer.from(file.data).toString("utf8")));
+            return "saved";
+        }
+    });
+    const setting = f.descriptor.midnightcordVencordMigration;
+    assert.equal(setting.title, "Migrer depuis Vencord");
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    assert.ok(f.pages.at(-1).sections.flatMap(section => section.buttons ?? [])
+        .some(button => button.label === setting.title));
+    setting.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(files.length, 1);
+    assert.equal(backups.length, 1);
+    assert.equal(backups[0].settings.plugins.UnitConverter.myUnits, "metric");
+    assert.equal(f.values.unitConverterUnits, "imperial");
 });
 
 test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {

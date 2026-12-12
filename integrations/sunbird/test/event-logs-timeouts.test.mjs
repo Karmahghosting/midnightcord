@@ -16,7 +16,7 @@ const first = "2026-12-12T10:05:00.123400+00:00";
 const second = "2026-12-12T10:15:00Z";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 
-function fixture(t) {
+function fixture(t, { saveFiles = false, pageOnClose = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -30,10 +30,10 @@ function fixture(t) {
         put[table] = (id, value) => insert.run(id, Buffer.from(JSON.stringify(value)));
     }
     const place = { currentUserId: account, channelId: channel, guildId: guild };
-    const queries = [], pages = [], toasts = [], questions = [], waits = [];
+    const queries = [], pages = [], toasts = [], questions = [], waits = [], downloads = [];
     const settings = {};
     const gateway = { guildMemberUpdate: {} };
-    let schema, observe, switchAccount, unload, pauseSql, resumeRetry, pauseConsent;
+    let schema, observe, switchAccount, unload, pauseSql, resumeRetry, pauseConsent, pauseSave;
     let clock = startAt;
     const host = {
         gateway,
@@ -63,7 +63,21 @@ function fixture(t) {
         },
         ui: {
             currentPlace: () => ({ ...place }),
-            showSheet(sheet) { questions.push(sheet); return pauseConsent ?? Promise.resolve(0); },
+            showSheet(sheet) {
+                questions.push(sheet);
+                const gate = pauseConsent;
+                pauseConsent = undefined;
+                return gate ?? Promise.resolve(0);
+            },
+            ...(pageOnClose && { supportsRevocablePageOnClose: true }),
+            ...(saveFiles && {
+                offerFileDownload({ filename, data }) {
+                    downloads.push({ filename, payload: data, copy: Buffer.from(data) });
+                    const gate = pauseSave;
+                    pauseSave = undefined;
+                    return gate ?? Promise.resolve("saved");
+                }
+            }),
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false };
                 pages.push(shown);
@@ -91,7 +105,7 @@ function fixture(t) {
     member();
     t.after(() => unload());
     return {
-        module, schema, settings, pages, queries, questions, toasts, waits, owner, member, setChannel, place,
+        module, schema, settings, pages, queries, questions, toasts, waits, downloads, owner, member, setChannel, place,
         tick: () => new Promise(resolve => setImmediate(resolve)),
         enable(value = true) { settings.eventLogsTimeoutsEnabled = value; schema.eventLogsTimeoutsEnabled.onChange(); },
         open() { schema.eventLogsTimeoutsOpen.onPress(); },
@@ -103,6 +117,7 @@ function fixture(t) {
         switchTo(id) { place.currentUserId = id; switchAccount(id); },
         pauseNextSql() { const gate = Promise.withResolvers(); pauseSql = gate.promise; return gate; },
         pauseApproval() { const gate = Promise.withResolvers(); pauseConsent = gate.promise; return gate; },
+        pauseSave() { const gate = Promise.withResolvers(); pauseSave = gate.promise; return gate; },
         last() { return pages.at(-1); },
         click(label) {
             const button = pages.at(-1).sections.flatMap(row => row.buttons ?? []).find(row => row.label === label);
@@ -254,4 +269,133 @@ test("paginates observed changes and expires the open native page on navigation"
     f.waits[0].resolve();
     await f.tick();
     assert.equal(page.revoked, true);
+});
+
+test("preserves independently witnessed transitions when a later timeout arrives during a cache read", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.open();
+    await f.tick();
+    const gate = f.pauseNextSql();
+    f.member(first);
+    f.event(first);
+    f.setTime(startAt + 500);
+    f.member(second);
+    f.event(second);
+    gate.resolve();
+    await f.tick();
+    f.click("Actualiser");
+    assert.deepEqual(f.last().sections.slice(0, 2).map(row => row.title), [
+        "Échéance de l’exclusion modifiée", "Exclusion temporaire appliquée"
+    ]);
+    assert.ok(f.last().sections[1].text.includes("10:05:00 UTC"));
+    assert.ok(f.last().sections[0].text.includes("10:15:00 UTC"));
+});
+
+test("rebases after a lost timeout value or ambiguous repeated deadline without inventing a transition", async t => {
+    for (const repeated of [false, true]) {
+        const f = fixture(t);
+        f.enable();
+        f.open();
+        await f.tick();
+        const gate = f.pauseNextSql();
+        f.member(first);
+        f.event(first);
+        f.member(second);
+        f.event(second);
+        const latest = repeated ? first : "2026-12-12T10:20:00Z";
+        f.member(latest);
+        f.event(latest);
+        gate.resolve();
+        await f.tick();
+        f.member(null);
+        f.event(null);
+        await f.tick();
+        f.click("Actualiser");
+        assert.deepEqual(f.last().sections.filter(row => row.type === "text").map(row => row.title),
+            repeated ? ["Exclusion temporaire levée"] : ["Exclusion temporaire levée", "Exclusion temporaire appliquée"]);
+        assert.doesNotMatch(JSON.stringify(f.last().sections), /10:15:00 UTC|10:20:00 UTC/);
+    }
+});
+
+test("overload drops uncertain intermediate values and resumes from a verified last deadline", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.open();
+    await f.tick();
+    const gate = f.pauseNextSql();
+    f.member(first);
+    f.event(first);
+    for (let minute = 6; minute <= 14; minute++) {
+        const current = new Date(startAt + minute * 60_000).toISOString();
+        f.member(current);
+        f.event(current);
+    }
+    gate.resolve();
+    await f.tick();
+    f.click("Actualiser");
+    assert.match(f.last().sections[0].text, /Aucun changement confirmé/);
+    f.member(null);
+    f.event(null);
+    await f.tick();
+    f.click("Actualiser");
+    assert.equal(f.last().sections[0].title, "Exclusion temporaire levée");
+});
+
+test("exports an explicitly approved local snapshot of timeout types, times and deadlines", async t => {
+    const f = fixture(t, { saveFiles: true });
+    f.enable();
+    f.open();
+    await f.tick();
+    assert.ok(!f.last().sections.flatMap(row => row.buttons ?? []).some(button => button.label === "Exporter mes exclusions temporaires"));
+    f.member(first);
+    f.event(first);
+    await f.tick();
+    f.click("Actualiser");
+    const consent = f.pauseApproval();
+    f.click("Exporter mes exclusions temporaires");
+    await f.tick();
+    assert.equal(f.downloads.length, 0);
+    assert.equal(f.questions.at(-1).title, "Exporter mes exclusions temporaires");
+    f.setTime(startAt + 2_000);
+    f.member(second);
+    f.event(second);
+    await f.tick();
+    consent.resolve(0);
+    await f.tick();
+    const [download] = f.downloads;
+    assert.equal(download.filename, "midnightcord_exclusions_2026-12-12.txt");
+    assert.equal(download.copy.toString("utf8"), "2026-12-12T10:00:00.000Z\tExclusion temporaire appliquée\tÉchéance 2026-12-12T10:05:00.123Z\r\n");
+    assert.ok(download.payload.every(byte => byte === 0));
+    assert.doesNotMatch(download.copy.toString(), new RegExp([account, guild, channel, "never projected", "10:15:00"].join("|")));
+    assert.match(f.toasts.at(-1), /exporté/);
+});
+
+test("denies exporting stale native views or unmatched rooms and ignores a picker result after switching account", async t => {
+    for (const invalidated of ["cancel", "closed", "cache", "account", "picker"]) {
+        const f = fixture(t, { saveFiles: true, pageOnClose: true });
+        f.enable();
+        f.open();
+        await f.tick();
+        f.member(first);
+        f.event(first);
+        await f.tick();
+        f.click("Actualiser");
+        const gate = f.pauseApproval();
+        f.click("Exporter mes exclusions temporaires");
+        await f.tick();
+        if (invalidated === "closed") f.last().onClose();
+        if (invalidated === "cache") f.setChannel({ nsfw: true });
+        if (invalidated === "account") f.switchTo(other);
+        const picker = invalidated === "picker" && f.pauseSave();
+        gate.resolve(invalidated === "cancel" ? 1 : 0);
+        await f.tick();
+        if (picker) {
+            assert.equal(f.downloads.length, 1);
+            f.switchTo(other);
+            picker.resolve("saved");
+            await f.tick();
+        } else assert.equal(f.downloads.length, 0);
+        assert.ok(!f.toasts.some(toast => toast.includes("exporté")));
+    }
 });

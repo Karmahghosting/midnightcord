@@ -1,6 +1,7 @@
 /* Midnightcord port of the EventLogs temporary-exclusion log. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import {
     logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, sameLogScope,
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
@@ -17,6 +18,7 @@ type MemberUpdate = {
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
     settings: { define(schema: {
@@ -30,7 +32,9 @@ interface Host {
     ui: {
         currentPlace?(): Place;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
@@ -45,13 +49,16 @@ type Journal = {
     expires: number;
     currentTimeout: Timeout | undefined;
     entries: Entry[];
-    pending?: Observation;
+    pending: Observation[];
     reading: boolean;
+    revision: number;
 };
 
 const title = "Journal de mes exclusions temporaires";
+const exportTitle = "Exporter mes exclusions temporaires";
 const lifetime = 30 * 60_000;
 const maxEntries = 24;
+const maxPending = 8;
 const pageSize = 6;
 const timestampPattern = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/;
 
@@ -109,6 +116,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
+    const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const wait = host.sleep.bind(host);
     const currentStores = stores;
     let active = true;
@@ -117,6 +125,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
     let consent: object | undefined;
     let page: Page | undefined;
     let view: object | undefined;
+    let exportInFlight = false;
 
     try { host.hook(gateway.guildMemberUpdate, { after: observe }); }
     catch { return; }
@@ -148,7 +157,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         const previous = journal;
         journal = undefined;
         if (previous) {
-            previous.pending = undefined;
+            previous.pending.length = 0;
             previous.entries.length = 0;
         }
         close();
@@ -176,15 +185,49 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         } catch { }
     }
 
+    async function exportTimeouts(expected: Journal, entries: readonly Entry[], stillShown: () => boolean) {
+        if (!offer || exportInFlight || !entries.length || !stillShown()) return;
+        const verified = async () => stillShown() && await verifyMessageLogScope(currentStores, expected.scope) && stillShown();
+        const notify = (message: string) => { if (stillShown()) ui.toast?.(message); };
+        exportInFlight = true;
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await verified()) return notify("Ce salon n’est plus disponible pour l’export.");
+            const choice = await confirm({
+                title: exportTitle,
+                text: "Enregistrer les heures, les types et les échéances déjà consignés dans un fichier texte local ?",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            const lines = entries.map(({ at, kind, until }) =>
+                new Date(at).toISOString() + "\t" + labels[kind] + (until === null ? "" : "\tÉchéance " + new Date(until).toISOString()));
+            bytes = encodeSunbirdText(lines.join("\r\n") + "\r\n", 4_096);
+            if (!bytes) return notify("Impossible de préparer le journal à exporter.");
+            const date = new Date(now()).toISOString().slice(0, 10);
+            const pending = offer({ filename: `midnightcord_exclusions_${date}.txt`, data: bytes });
+            bytes.fill(0);
+            bytes = undefined;
+            const result = await pending;
+            if (result === "saved") notify("Journal des exclusions exporté.");
+            else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
+            else if (result !== "cancelled") notify("Impossible d’enregistrer le journal avec le sélecteur Sunbird.");
+        } catch { notify("Impossible d’exporter le journal des exclusions."); }
+        finally {
+            bytes?.fill(0);
+            exportInFlight = false;
+        }
+    }
+
     function show(expected: Journal, requestedPage = 0) {
         if (!current(expected)) return;
         close();
         const generation = view = {};
         const stillShown = () => generation === view && current(expected);
-        const last = Math.max(0, Math.ceil(expected.entries.length / pageSize) - 1);
+        const entries = expected.entries.slice();
+        const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(requestedPage, last);
         const offset = position * pageSize;
-        const sections: Section[] = expected.entries.slice(offset, offset + pageSize).map(entry => ({
+        const sections: Section[] = entries.slice(offset, offset + pageSize).map(entry => ({
             type: "text",
             title: labels[entry.kind],
             text: utc(entry.at) + (entry.until !== null ? "\nÉchéance · " + utc(entry.until) : "")
@@ -194,10 +237,19 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         const actions: Button[] = [{ label: "Actualiser", onPress() { navigate(0); } }];
         if (position > 0) actions.push({ label: "Plus récents", onPress() { navigate(position - 1); } });
         if (position < last) actions.push({ label: "Plus anciens", onPress() { navigate(position + 1); } });
+        if (offer && entries.length) actions.push({ label: exportTitle, onPress() { void exportTimeouts(expected, entries, stillShown); } });
         actions.push({ label: "Arrêter et effacer", onPress() { if (stillShown()) stop(); } });
         sections.push({ type: "buttons", buttons: actions });
         try {
-            const shown = open({ title, sections });
+            const shown = open({
+                title, sections,
+                ...(ui.supportsRevocablePageOnClose === true && { onClose() {
+                    if (generation === view) {
+                        page = undefined;
+                        view = undefined;
+                    }
+                } })
+            });
             if (stillShown()) page = shown;
             else shown.revoke();
         } catch { }
@@ -234,7 +286,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
                 ui.toast?.("Sunbird ne peut pas vérifier l’état de ton compte dans ce serveur.");
                 return;
             }
-            const next: Journal = { scope, currentTimeout, expires: now() + lifetime, entries: [], reading: false };
+            const next: Journal = { scope, currentTimeout, expires: now() + lifetime, entries: [], pending: [], reading: false, revision: 0 };
             journal = next;
             show(next);
             void watch(next);
@@ -247,21 +299,24 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         expected.reading = true;
         try {
             while (current(expected)) {
-                const change = expected.pending;
+                const change = expected.pending.shift();
                 if (!change) return;
-                expected.pending = undefined;
+                if (change.until === expected.currentTimeout) continue;
+                const revision = expected.revision;
                 let witness = await readTimeout(expected.scope);
                 if (!current(expected)) return;
-                if (expected.pending) continue;
-                if (witness !== change.until) {
+                if (expected.revision !== revision) continue;
+                // Keep a witnessed transition even if a newer event arrived while the SQL result was pending.
+                if (witness !== change.until && expected.pending.length === 0) {
                     await wait(messageLogCacheRetryMs);
                     if (!current(expected)) return;
-                    if (expected.pending) continue;
-                    witness = await readTimeout(expected.scope);
+                    if (expected.revision !== revision) continue;
+                    if (expected.pending.length === 0) witness = await readTimeout(expected.scope);
                     if (!current(expected)) return;
-                    if (expected.pending) continue;
+                    if (expected.revision !== revision) continue;
                 }
-                if (witness !== change.until) {
+                const repeatedAfterDifferentValue = expected.pending.some((next, index) => index > 0 && next.until === change.until);
+                if (witness !== change.until || repeatedAfterDifferentValue) {
                     expected.currentTimeout = undefined;
                     continue;
                 }
@@ -286,7 +341,14 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         if ((actor ?? member) !== accountId || (member != null && member !== accountId)) return;
         const until = decodeTimeout(payload.communication_disabled_until);
         if (until === undefined || (!expected.reading && until === expected.currentTimeout)) return;
-        expected.pending = { until, at: now() };
+        if (expected.pending.at(-1)?.until === until) return;
+        if (expected.pending.length >= maxPending) {
+            // A burst can outpace the cache. Re-establish the baseline after dropping gaps.
+            expected.currentTimeout = undefined;
+            expected.pending.length = 0;
+            expected.revision++;
+        }
+        expected.pending.push({ until, at: now() });
         void drain(expected);
     }
 

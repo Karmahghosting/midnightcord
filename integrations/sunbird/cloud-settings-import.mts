@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
-import { maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss } from "./cloud-file-quickcss.mjs";
+import {
+    maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss, readVencordInstallationFiles,
+    type VencordSettingsFile
+} from "./cloud-file-quickcss.mjs";
 import { prepareVencordThemeImport, readVencordExportThemeSelection, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
 import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
@@ -45,6 +48,9 @@ interface CommandContext {
     options?: Record<string, unknown>;
     reply(text: string): string;
 }
+type SaveRecovery = (file: { filename: string; data: Uint8Array; }) => Promise<
+    "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed"
+>;
 interface Host {
     commands: {
         register(command: {
@@ -72,6 +78,8 @@ interface Host {
         toast?(text: string): void;
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
         chooseLocalFile?: Parameters<typeof registerSunbirdCloudDirect>[0]["ui"]["chooseLocalFile"];
+        chooseLocalFiles?(options: { maxBytes: number; maxFiles: number; }): Promise<VencordSettingsFile[] | null>;
+        offerFileDownload?: SaveRecovery;
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
     };
 }
@@ -134,6 +142,28 @@ export function registerCloudSettingsImport(
     function readLocalSetting(key: string, accountId?: string) {
         if (key === tagField.key) return accountId && isActiveAccount(accountId) ? tagSettings?.read(accountId) : undefined;
         return sharedSettingTitles.has(key) ? readOnlySettings[key]?.read() : settings[key] ?? readOnlySettings[key]?.read();
+    }
+
+    function exportLocalSettings(accountId: string | null) {
+        const plugins: Preferences = {};
+        for (const field of portableSettingFields) {
+            const { plugin, key } = field;
+            const value = backupValue(field, readLocalSetting(key));
+            if (value !== undefined) writePortableSetting(plugins[plugin] ??= {}, field, value);
+        }
+        const textReplace: Record<string, unknown> = { ...plugins.TextReplace };
+        for (const { option, key } of textRuleFields) {
+            const rules = readNativeTextReplaceRules(readLocalSetting(key), option);
+            if (rules) textReplace[option] = rules.rows;
+        }
+        const models = readNativeTagSettings(readLocalSetting(tagField.key, accountId ?? undefined));
+        return {
+            plugins: {
+                ...plugins,
+                ...(Object.keys(textReplace).length && { TextReplace: textReplace }),
+                ...(models && { CustomCommands: { ...plugins.CustomCommands, tagsList: classicTagList(models.tags) } })
+            }
+        };
     }
 
     function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = [],
@@ -587,7 +617,6 @@ export function registerCloudSettingsImport(
 
     async function restoreExport(data: unknown, accountId: string | null, active: () => boolean, reply: (message: string) => void, owned = false) {
         let exportData: unknown;
-        let preferences: Preferences;
         try {
             if (!active()) return;
             if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > maxVencordExportBytes) {
@@ -595,17 +624,24 @@ export function registerCloudSettingsImport(
             }
             const text = decodeSunbirdCloudText(data).replace(/^\uFEFF/, "");
             exportData = JSON.parse(text);
-            preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true });
         } catch {
             if (active()) reply("Le fichier de réglages est illisible.");
             return;
         } finally {
             if (owned && data instanceof Uint8Array) data.fill(0);
         }
+        return restoreSettings(exportData, accountId, active, reply);
+    }
 
+    async function restoreSettings(exportData: unknown, accountId: string | null, active: () => boolean,
+        reply: (message: string) => void, saveRecovery?: SaveRecovery) {
         if (!active()) return;
+        let preferences: Preferences;
+        try { preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
+        catch { return reply("Le fichier de réglages est illisible."); }
+
         const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
-        const wasmPlans = wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+        const wasmPlans = !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
         const proposed = plan(preferences, wasmPlans, readTextReplaceFileSettings(exportData), accountId ?? undefined);
@@ -620,7 +656,7 @@ export function registerCloudSettingsImport(
         if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
         if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
         const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
-        const themeSelection = readVencordExportThemeSelection(exportData);
+        const themeSelection = saveRecovery ? undefined : readVencordExportThemeSelection(exportData);
         const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
         const theme = themePlan?.kind === "ready" ? themePlan : undefined;
         const settingsPreview = previewPlan(proposed).trim();
@@ -636,8 +672,9 @@ export function registerCloudSettingsImport(
         for (const wasm of wasmPlans) actions.push({ label: wasm.label, wasm });
         if (!active()) return;
         const selected = actions[await host.ui.showSheet({
-            title,
-            text: [notes, css?.preview].filter(Boolean).join("\n\n"),
+            title: saveRecovery ? "Migration Vencord" : title,
+            text: [saveRecovery && "Enregistre une copie locale de récupération avant d’appliquer les réglages sélectionnés.",
+                notes, css?.preview].filter(Boolean).join("\n\n"),
             options: [...actions.map(({ label }) => label), "Annuler"]
         })];
         if (!active() || !selected) return;
@@ -654,6 +691,27 @@ export function registerCloudSettingsImport(
             return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
         }
         if (!active()) return;
+
+        if (saveRecovery) {
+            if (selected.css && !css?.isUnchanged()) return reply("Le QuickCSS a changé pendant l’aperçu. Relance la migration.");
+            const quickCss = selected.css ? host.themes?.quickCss?.() : undefined;
+            if (selected.css && typeof quickCss !== "string") return reply("Impossible de sauvegarder le QuickCSS actuel.");
+            const backup = {
+                settings: selected.settings ? exportLocalSettings(accountId) : { plugins: {} },
+                ...(quickCss !== undefined && { quickCss })
+            };
+            const bytes = encodeSunbirdText(JSON.stringify(backup, null, 2), maxVencordExportBytes);
+            if (!bytes) return reply("La copie de récupération dépasse 8 Mio.");
+            try {
+                if (!active()) return;
+                const outcome = await saveRecovery({ filename: "midnightcord-avant-migration-vencord.json", data: bytes });
+                if (!active() || outcome === "cancelled") return;
+                if (outcome !== "saved") return reply("Impossible d’enregistrer la copie de récupération.");
+            } finally { bytes.fill(0); }
+            if (selected.settings && !settingsUnchanged()) {
+                return reply("Les réglages ont changé pendant l’enregistrement de la copie. Relance la migration.");
+            }
+        }
 
         if (selected.css && css) {
             const outcome = css.apply();
@@ -705,6 +763,37 @@ export function registerCloudSettingsImport(
         }
     };
 
+    const selectVencordFiles = typeof host.ui.currentPlace === "function" && host.ui.chooseLocalFiles?.bind(host.ui);
+    const saveRecovery = host.ui.offerFileDownload?.bind(host.ui);
+    const migrateVencord = selectVencordFiles && saveRecovery ? async function () {
+        const reply = (message: string) => {
+            try { host.ui.toast?.(message); } catch { }
+        };
+        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Réessaie depuis le compte actif.");
+        if (!restore) return;
+        try {
+            const picked = await host.ui.showSheet({ title: "Migration Vencord",
+                text: "Sélectionne settings.json et, si tu veux importer ton QuickCSS, quickCss.css dans le dossier settings de Vencord.",
+                options: ["Choisir les fichiers", "Annuler"] });
+            if (!restore.active() || picked !== 0) return;
+            const files = await selectVencordFiles({ maxFiles: 2, maxBytes: maxVencordExportBytes });
+            if (!files) return;
+            let source: unknown;
+            try {
+                if (!restore.active()) return;
+                source = readVencordInstallationFiles(files);
+            } catch {
+                return reply("Sélectionne des fichiers settings.json et quickCss.css valides (8 Mio au total, 256 Kio pour le QuickCSS).");
+            } finally {
+                for (const file of files) if (file?.data instanceof Uint8Array) file.data.fill(0);
+            }
+            await restoreSettings(source, accountId, restore.active, reply, saveRecovery);
+        } catch {
+            if (restore.active()) reply("Impossible de terminer la migration Vencord.");
+        } finally { restore.finish(); }
+    } : undefined;
+
     host.commands.register({
         name: "midnightcord-restaurer",
         description: "Restaurer des réglages, du QuickCSS ou un thème déjà installé depuis un export JSON",
@@ -734,6 +823,7 @@ export function registerCloudSettingsImport(
         description: importExport ? "Sélectionne Importer un export dans les paramètres Midnightcord pour restaurer un export JSON."
             : "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
         importExport,
+        migrateVencord,
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         openCloudSettings: direct?.openNativeSettings,
         readThemeSelection: direct?.readThemeSelection,
@@ -742,30 +832,12 @@ export function registerCloudSettingsImport(
                 label: "Copier mes réglages",
                 onPress() {
                     if (unloaded) return;
-                    const plugins: Preferences = {};
-                    for (const field of portableSettingFields) {
-                        const { plugin, key } = field;
-                        const value = backupValue(field, readLocalSetting(key));
-                        if (value !== undefined) {
-                            writePortableSetting(plugins[plugin] ??= {}, field, value);
-                        }
-                    }
-                    const textReplace: Record<string, unknown> = { ...plugins.TextReplace };
-                    for (const { option, key } of textRuleFields) {
-                        const rules = readNativeTextReplaceRules(readLocalSetting(key), option);
-                        if (rules) textReplace[option] = rules.rows;
-                    }
                     const accountId = resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
-                    const models = readNativeTagSettings(readLocalSetting(tagField.key, accountId ?? undefined));
-                    const exported = {
-                        ...plugins,
-                        ...(Object.keys(textReplace).length && { TextReplace: textReplace }),
-                        ...(models && { CustomCommands: { ...plugins.CustomCommands, tagsList: classicTagList(models.tags) } })
-                    };
-                    host.ui.copy(JSON.stringify({ plugins: exported }, null, 2));
+                    host.ui.copy(JSON.stringify(exportLocalSettings(accountId), null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }
-            }, ...(sync ? [sync.stopButton] : []), ...(direct ? [
+            }, ...(migrateVencord ? [{ label: "Migrer depuis Vencord", onPress: migrateVencord }] : []),
+            ...(sync ? [sync.stopButton] : []), ...(direct ? [
                 { label: "Configurer le Cloud", onPress: direct.openSetup }, ...direct.manualButtons,
                 direct.historyButton, ...direct.manageButtons, direct.stopButton
             ] : [])];

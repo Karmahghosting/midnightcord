@@ -104,6 +104,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let openModuleSettings;
     let openCloudSettings;
     let importExport;
+    let migrateVencord;
     let openGifTeams;
     let commandPalette;
     const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
@@ -124,6 +125,13 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             midnightcordImportExport: {
                 type: "button", title: "Importer un export",
                 onPress() { void importExport?.(); }
+            }
+        }),
+        ...(canRegisterCloud && typeof host.ui.chooseLocalFiles === "function" && typeof host.ui.offerFileDownload === "function"
+            && typeof host.ui.currentPlace === "function" && {
+            midnightcordVencordMigration: {
+                type: "button", title: "Migrer depuis Vencord",
+                onPress() { void migrateVencord?.(); }
             }
         }),
         ...(canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
@@ -471,6 +479,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         openCloudSettings = cloud.openCloudSettings;
         importExport = cloud.importExport;
+        migrateVencord = cloud.migrateVencord;
         readCloudThemeSelection = cloud.readThemeSelection;
         addModule(cloud);
     }

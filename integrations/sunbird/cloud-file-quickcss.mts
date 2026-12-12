@@ -4,6 +4,7 @@
  */
 
 import * as migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
+import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 import { maxSunbirdCloudQuickCssBytes } from "./cloud-json-client.mjs";
 
@@ -32,6 +33,31 @@ function normalizeCss(value: string) {
 export function readVencordExportQuickCss(data: unknown): string | undefined {
     if (data === null || typeof data !== "object" || !Object.hasOwn(data, "quickCss")) return;
     return normalizeCss(parseBackupObject(data).quickCss);
+}
+
+export type VencordSettingsFile = { filename: string; data: Uint8Array; };
+
+export function readVencordInstallationFiles(files: readonly VencordSettingsFile[]) {
+    if (!Array.isArray(files) || files.length < 1 || files.length > 2) throw new Error("Fichiers Vencord invalides.");
+    let configuration: Uint8Array | undefined;
+    let stylesheet: Uint8Array | undefined;
+    let total = 0;
+    for (const { filename, data } of files) {
+        if (typeof filename !== "string" || !(data instanceof Uint8Array)) throw new Error("Fichier Vencord illisible.");
+        total += data.byteLength;
+        if (total > maxVencordExportBytes) throw new Error("Les fichiers Vencord dépassent 8 Mio.");
+        const name = filename.toLowerCase();
+        if (name === "settings.json" && !configuration && data.byteLength) configuration = data;
+        else if (name === "quickcss.css" && !stylesheet && data.byteLength <= maxSunbirdCloudQuickCssBytes) stylesheet = data;
+        else throw new Error("Sélectionne settings.json et, si tu le souhaites, quickCss.css.");
+    }
+    if (!configuration) throw new Error("Le fichier settings.json est requis.");
+
+    const source = JSON.parse(decodeSunbirdCloudText(configuration).replace(/^\uFEFF/, ""));
+    const { settings } = parseBackupObject(source);
+    if (!stylesheet) return source;
+    if (Object.hasOwn(source, "quickCss")) throw new Error("Deux feuilles QuickCSS ont été sélectionnées.");
+    return { settings, quickCss: normalizeCss(decodeSunbirdCloudText(stylesheet)) };
 }
 
 type ApplyOutcome = "applied" | "stale" | "failed";

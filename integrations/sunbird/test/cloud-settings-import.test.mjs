@@ -13,7 +13,8 @@ const privateFixture = "fixture-sensitive-content";
 
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
-    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile
+    failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile,
+    chooseLocalFiles, offerFileDownload
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -87,6 +88,8 @@ function fixture({
         ui: {
             ...(foregroundAccount !== undefined && { currentPlace: () => ({ currentUserId: foreground }) }),
             chooseLocalFile,
+            chooseLocalFiles,
+            offerFileDownload,
             toast: message => toasts.push(message),
             copy(text) { copied.push(JSON.parse(text)); },
             showSheet: sheet => new Promise(resolve => sheets.push({ ...sheet, resolve }))
@@ -101,6 +104,7 @@ function fixture({
         command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, unload, copied, theme, toasts,
         setForeground(userId) { foreground = userId; },
         importExport: module.importExport,
+        migrateVencord: module.migrateVencord,
         exportSettings: module.buttons[0].onPress
     };
 }
@@ -180,6 +184,100 @@ test("the native selector and attachment consume one restore slot, and picker ca
     f.sheets[0].resolve(1);
     await legacy;
     assert.equal(f.values.unitConverterUnits, "imperial");
+});
+
+test("migrates selected Vencord installation files after saving a recoverable local snapshot", async () => {
+    const raw = Buffer.from(JSON.stringify({ plugins: {
+        UnitConverter: { myUnits: "metric" }, Unlisted: { secret: privateFixture }
+    } }));
+    const css = Buffer.from(".nouveau {}");
+    const requests = [], recoveries = [];
+    const completed = Promise.withResolvers();
+    const f = fixture({ foregroundAccount: account, quickCss: ".ancien {}",
+        async chooseLocalFiles(options) {
+            requests.push(options);
+            return [{ filename: "Settings.json", data: raw }, { filename: "quickCss.css", data: css }];
+        },
+        offerFileDownload(file) {
+            recoveries.push({ ...file, source: JSON.parse(Buffer.from(file.data).toString("utf8")) });
+            return completed.promise;
+        }
+    });
+    const running = f.migrateVencord();
+    assert.match(f.sheets[0].text, /settings\.json.*quickCss\.css/);
+    f.sheets[0].resolve(0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{ maxFiles: 2, maxBytes: maxVencordExportBytes }]);
+    assert.ok(raw.every(byte => byte === 0) && css.every(byte => byte === 0));
+    assert.match(f.sheets[1].text, /copie locale de récupération/);
+    assert.doesNotMatch(f.sheets[1].text, new RegExp(privateFixture));
+    f.sheets[1].resolve(f.sheets[1].options.indexOf("Importer les réglages et le QuickCSS"));
+    await Promise.resolve();
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, ".ancien {}");
+    const [{ filename, source, data }] = recoveries;
+    assert.equal(filename, "midnightcord-avant-migration-vencord.json");
+    assert.equal(source.settings.plugins.UnitConverter.myUnits, "imperial");
+    assert.equal(source.quickCss, ".ancien {}");
+    assert.equal(source.settings.plugins.Unlisted, undefined);
+    completed.resolve("saved");
+    await running;
+    assert.ok(data.every(byte => byte === 0));
+    assert.equal(f.values.unitConverterUnits, "metric");
+    assert.equal(f.theme.css, ".nouveau {}");
+    const recovering = f.run(JSON.stringify(source));
+    f.sheets[2].resolve(f.sheets[2].options.indexOf("Importer les réglages et le QuickCSS"));
+    await recovering;
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.equal(f.theme.css, ".ancien {}");
+});
+
+test("cancels the migration on a missing recovery, a stale setting or a switched foreground account", async () => {
+    for (const result of ["exists", "cancelled", "changed", "account"]) {
+        const open = Promise.withResolvers();
+        const f = fixture({ foregroundAccount: account,
+            async chooseLocalFiles() {
+                return [{ filename: "settings.json", data: Buffer.from('{"plugins":{"UnitConverter":{"myUnits":"metric"}}}') }];
+            },
+            offerFileDownload() { return open.promise; }
+        });
+        const running = f.migrateVencord();
+        f.sheets[0].resolve(0);
+        await new Promise(resolve => setImmediate(resolve));
+        f.sheets[1].resolve(0);
+        await Promise.resolve();
+        if (result === "changed") f.values.unitConverterUnits = "si";
+        if (result === "account") f.setForeground(otherAccount);
+        open.resolve(result === "changed" || result === "account" ? "saved" : result);
+        await running;
+        assert.equal(f.values.unitConverterUnits, result === "changed" ? "si" : "imperial");
+        assert.deepEqual(f.callbacks, []);
+        if (result === "exists") assert.match(f.toasts.at(-1), /Impossible d’enregistrer/);
+        if (result === "changed") assert.match(f.toasts.at(-1), /ont changé/);
+    }
+});
+
+test("requires both native pickers and rejects extra or duplicate source files before preview", async () => {
+    const profiles = [() => fixture({ foregroundAccount: account, chooseLocalFiles() {} }),
+        () => fixture({ foregroundAccount: account, offerFileDownload() {} })];
+    for (const create of profiles) assert.equal(create().migrateVencord, undefined);
+    const inputs = [
+        ["quickCss.css"], ["settings.json", "Settings.json"], ["settings.json", "../quickCss.css"],
+        ["settings.json", "extra.css"], ["settings.json", "quickCss.css", "extra.css"]
+    ];
+    for (const names of inputs) {
+        const files = names.map(filename => ({ filename, data: Buffer.from('{"plugins":{}}') }));
+        const f = fixture({ foregroundAccount: account,
+            async chooseLocalFiles() { return files; },
+            async offerFileDownload() { assert.fail("Invalid sources must never open the recovery picker"); }
+        });
+        const running = f.migrateVencord();
+        f.sheets[0].resolve(0);
+        await running;
+        assert.equal(f.sheets.length, 1);
+        assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
+        assert.match(f.toasts.at(-1), /fichiers settings\.json et quickCss\.css valides/);
+    }
 });
 
 test("the picker wipes stale input and rejects a foreground change during confirmation", async () => {
