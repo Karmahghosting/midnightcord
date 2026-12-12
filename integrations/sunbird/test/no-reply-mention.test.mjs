@@ -103,6 +103,24 @@ test("supports exact listed-account rules, the inverted Shift behavior, and excl
     assert.deepEqual(f.queries, []);
 });
 
+test("the shortcut reads the same account and role rules without opening a draft of its own", async t => {
+    const f = setup(t, { roleList: role });
+    const scope = { accountId: owner, channelId: channel, guildId: guild };
+    const { defaultMention } = f.result;
+    assert.equal(await defaultMention(scope, author), undefined);
+    f.change("noReplyMentionEnabled", true);
+    assert.equal(await defaultMention(scope, author), true);
+    assert.deepEqual(f.queries[0], [owner, logCacheKey(guild, channel), channel, guild, logCacheKey(guild, author), author, JSON.stringify([role])]);
+    f.setMember({ user_id: author, guild_id: "999999999999999999", roles: [role] });
+    assert.equal(await defaultMention(scope, author), false);
+    f.change("noReplyMentionUserList", author);
+    assert.equal(await defaultMention(scope, author), true);
+    assert.equal(await defaultMention({ ...scope, guildId: null }, author), undefined);
+    assert.equal(await defaultMention(scope, owner), false);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.reads, []);
+});
+
 test("uses one projected role match from the clicked author's exact active-guild membership", async t => {
     const f = setup(t, { enabled: true, roleList: role });
     await f.openAndPress();

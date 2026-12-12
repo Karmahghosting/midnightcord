@@ -5,7 +5,7 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
-import { recentReplyIds, type QuickReplyScope } from "./quick-reply-cache.mts";
+import { recentReplyTargets, type QuickReplyScope, type QuickReplyTarget } from "./quick-reply-cache.mts";
 import type { MessageLogStores } from "./message-log-cache-scope.mts";
 
 type Mention = "0" | "1" | "2";
@@ -15,6 +15,7 @@ type DraftChange = DraftScope & { expectedMessageId: string | null; messageId: s
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Session = { scope: QuickReplyScope; directions: Direction[]; };
 type ShortcutRegistration = { handles: (() => void)[]; };
+type DefaultMention = (scope: QuickReplyScope, author: string) => Promise<boolean | undefined>;
 
 interface Host {
     settings: { define(schema: {
@@ -47,11 +48,11 @@ function sameScope(first: QuickReplyScope, second: QuickReplyScope | undefined) 
     return first.accountId === second?.accountId && first.channelId === second.channelId && first.guildId === second.guildId;
 }
 
-function adjacent(ids: readonly string[], anchor: string | null, direction: Direction) {
-    const index = anchor === null ? -1 : ids.indexOf(anchor);
-    if (index === -1) return ids[0] ?? null;
+function adjacent(targets: readonly QuickReplyTarget[], anchor: string | null, direction: Direction) {
+    const index = anchor === null ? -1 : targets.findIndex(target => target.id === anchor);
+    if (index === -1) return targets[0];
     const offset = direction === "up" ? 1 : -1;
-    return ids[index + offset] ?? null;
+    return targets[index + offset];
 }
 
 function mentionSetting(value: unknown): Mention {
@@ -60,7 +61,10 @@ function mentionSetting(value: unknown): Mention {
     return "2";
 }
 
-export function registerQuickReply(host: Host, defaults: { enabled?: boolean; ignoreBlockedAndIgnored?: boolean; shouldMention?: number; } = {}) {
+export function registerQuickReply(
+    host: Host, defaults: { enabled?: boolean; ignoreBlockedAndIgnored?: boolean; shouldMention?: number; } = {},
+    defaultMention?: DefaultMention
+) {
     const { ui, stores } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addShortcut !== "function"
         || typeof ui.replyDraftForForeground !== "function" || typeof ui.setReplyDraftForForeground !== "function"
@@ -83,7 +87,7 @@ export function registerQuickReply(host: Host, defaults: { enabled?: boolean; ig
         quickReplyShouldMention: {
             type: "select", title: "Mention dans la réponse", default: mentionSetting(defaults.shouldMention),
             options: [
-                { label: "Par défaut dans Discord", value: "2" },
+                { label: defaultMention ? "Suivre NoReplyMention si le module est actif" : "Par défaut dans Discord", value: "2" },
                 { label: "Activée", value: "1" },
                 { label: "Désactivée", value: "0" }
             ], onChange: cancel
@@ -111,13 +115,22 @@ export function registerQuickReply(host: Host, defaults: { enabled?: boolean; ig
                 const direction = session.directions.shift()!;
                 const expectedMessageId = await readDraft(draftScope);
                 if (!current() || (expectedMessageId !== null && !isSnowflake(expectedMessageId))) return;
-                const recent = await recentReplyIds(store, scope, settings.quickReplyIgnoreBlockedAndIgnored !== false);
+                const recent = await recentReplyTargets(store, scope, settings.quickReplyIgnoreBlockedAndIgnored !== false);
                 if (!current() || !recent?.length) return;
-                const messageId = adjacent(recent, expectedMessageId, direction);
+                const target = adjacent(recent, expectedMessageId, direction);
+                const messageId = target?.id ?? null;
                 if (messageId === expectedMessageId) continue;
+                let mentionAuthor: boolean | undefined;
+                if (target) {
+                    if (mention !== "2") mentionAuthor = mention === "1";
+                    else if (defaultMention) {
+                        mentionAuthor = await defaultMention(scope, target.author);
+                        if (!current()) return;
+                    }
+                }
                 const written = await writeDraft({
                     ...draftScope, expectedMessageId, messageId,
-                    ...(messageId !== null && mention !== "2" && { mention: mention === "1" })
+                    ...(typeof mentionAuthor === "boolean" && { mention: mentionAuthor })
                 });
                 if (!written) return;
             }

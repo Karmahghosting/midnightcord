@@ -10,7 +10,9 @@ import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import { type QuickReplyScope, verifiedReplyChannel } from "./quick-reply-cache.mts";
 
 type DraftScope = Pick<QuickReplyScope, "accountId" | "channelId">;
-type Selection = QuickReplyScope & { messageId: string; authorId: string; };
+type ReplyAuthor = QuickReplyScope & { authorId: string; };
+type Selection = ReplyAuthor & { messageId: string; };
+type Rules = { users: Set<string>; roles: Set<string>; shouldPingListed: boolean; inverseShift: boolean; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Context = Place & {
     messageId: string;
@@ -73,12 +75,15 @@ WHERE JSON_TYPE(doc) = 'object'
         OR (LENGTH(value) = 20 AND value > '18446744073709551615'))
 LIMIT 1`;
 
-function sameSelection(a: Selection, b: Selection | undefined) {
-    return a.accountId === b?.accountId && a.channelId === b.channelId && a.guildId === b.guildId
-        && a.messageId === b.messageId && a.authorId === b.authorId;
+function sameScope(a: QuickReplyScope, b: QuickReplyScope | undefined) {
+    return a.accountId === b?.accountId && a.channelId === b.channelId && a.guildId === b.guildId;
 }
 
-async function memberIsListed(stores: MessageLogStores, selection: Selection, guild: string, roles: ReadonlySet<string>) {
+function sameSelection(a: Selection, b: Selection | undefined) {
+    return b !== undefined && sameScope(a, b) && a.messageId === b.messageId && a.authorId === b.authorId;
+}
+
+async function memberIsListed(stores: MessageLogStores, selection: ReplyAuthor, guild: string, roles: ReadonlySet<string>) {
     const { accountId, channelId, authorId } = selection;
     const rows = await stores.sql<{ listed: unknown; }>(roleMembershipQuery, accountId, logCacheKey(guild, channelId),
         channelId, guild, logCacheKey(guild, authorId), authorId, JSON.stringify([...roles]));
@@ -151,31 +156,54 @@ export function registerNoReplyMention(host: Host, defaults: Preferences = {}) {
 
     function notify(text: string) { try { ui.toast?.(text); } catch { } }
 
+    function readRules(): Rules | undefined {
+        const users = parseReplyMentionIds(settings.noReplyMentionUserList);
+        const roles = parseReplyMentionIds(settings.noReplyMentionRoleList);
+        if (users && roles) return {
+            users, roles, shouldPingListed: settings.noReplyMentionShouldPingListed !== false,
+            inverseShift: settings.noReplyMentionInverseShiftReply === true
+        };
+    }
+
+    async function evaluateMention(author: ReplyAuthor, rules: Rules, shift: boolean) {
+        const { accountId, guildId, authorId } = author;
+        if (authorId === accountId) return false;
+        let listed = rules.users.has(authorId);
+        if (guildId && rules.roles.size && !listed) {
+            const matched = await memberIsListed(cache, author, guildId, rules.roles);
+            if (matched === undefined) return;
+            listed = matched;
+        }
+        const permitted = rules.shouldPingListed === listed;
+        return rules.inverseShift ? shift !== permitted : !shift && permitted;
+    }
+
+    async function defaultMention(scope: QuickReplyScope, authorId: string) {
+        if (!sameScope(scope, foreground()) || !isSnowflake(authorId)) return;
+        const ticket = revision;
+        const rules = readRules();
+        if (!rules) return false;
+        try {
+            const mention = await evaluateMention({ ...scope, authorId }, rules, false);
+            return revision === ticket && sameScope(scope, foreground()) && mention === true;
+        } catch { return false; }
+    }
+
     async function apply(selection: Selection, context: Context, shift: boolean) {
         const ticket = revision;
         const current = () => revision === ticket && sameSelection(selection, selected(context));
-        const users = parseReplyMentionIds(settings.noReplyMentionUserList);
-        const roles = parseReplyMentionIds(settings.noReplyMentionRoleList);
-        if (!users || !roles) return notify("Vérifie les identifiants dans les réglages de mention.");
-        const { accountId, channelId, guildId, messageId, authorId } = selection;
+        const rules = readRules();
+        if (!rules) return notify("Vérifie les identifiants dans les réglages de mention.");
+        const { accountId, channelId, messageId } = selection;
         const scope = { accountId, channelId };
-        const shouldPingListed = settings.noReplyMentionShouldPingListed !== false;
-        const inverseShift = settings.noReplyMentionInverseShiftReply === true;
         pending = true;
         try {
             const expectedMessageId = await readDraft(scope);
             if (!current() || (expectedMessageId !== null && !isSnowflake(expectedMessageId))) return;
             if (expectedMessageId === messageId) return notify("Ce brouillon répond déjà à ce message. Utilise le réglage de mention du brouillon.");
-            let listed = users.has(authorId);
-            if (guildId && roles.size && !listed && authorId !== accountId) {
-                const matched = await memberIsListed(cache, selection, guildId, roles);
-                if (!current()) return;
-                if (matched === undefined) return notify("Impossible de vérifier les rôles de cet auteur dans ce salon.");
-                listed = matched;
-            }
-            const permitted = shouldPingListed ? listed : !listed;
-            const mention = authorId !== accountId && (inverseShift ? shift !== permitted : !shift && permitted);
+            const mention = await evaluateMention(selection, rules, shift);
             if (!current()) return;
+            if (mention === undefined) return notify("Impossible de vérifier les rôles de cet auteur dans ce salon.");
             const applied = await writeDraft({ ...scope, expectedMessageId, messageId, mention });
             if (current() && applied !== true) notify("Le brouillon a changé ou n’a pas pu être préparé.");
         } catch {
@@ -203,5 +231,5 @@ export function registerNoReplyMention(host: Host, defaults: Preferences = {}) {
     });
     host.onAccountSwitch(account => { observed = account; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); try { remove(); } catch { } });
-    return { title: "NoReplyMention", description: "Prépare une réponse native selon tes règles de mention par compte et par rôle." };
+    return { title: "NoReplyMention", description: "Prépare une réponse native selon tes règles de mention par compte et par rôle.", defaultMention };
 }

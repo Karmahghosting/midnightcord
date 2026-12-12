@@ -843,7 +843,7 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
         readStore(query, ...args) {
             assert.match(query, /FROM relationships/);
             assert.deepEqual(args.slice(0, 4), [account, guildId.padStart(20, "0") + ":" + channelId.padStart(20, "0"), channelId, guildId]);
-            return [{ id: target }];
+            return [{ id: target, author: "523456789012345678" }];
         }
     });
     assert.equal(f.shortcuts.some(shortcut => shortcut.key === "up"), false);
@@ -868,6 +868,31 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
     assert.deepEqual(changes.map(item => ({ ...item })), [
         { accountId: account, channelId, expectedMessageId: null, messageId: target, mention: false }
     ]);
+});
+
+test("the built desktop bundle passes NoReplyMention account rules to the native QuickReply shortcut", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678";
+    const messageId = "423456789012345678", targetAuthor = "523456789012345678";
+    const changes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativeShortcuts: true,
+        initialSettings: {
+            quickReplyEnabled: true, quickReplyShouldMention: "2",
+            noReplyMentionEnabled: true, noReplyMentionUserList: targetAuthor
+        },
+        replyDrafts: {
+            async replyDraftForForeground() { return null; },
+            async setReplyDraftForForeground(change) { changes.push({ ...change }); return true; }
+        },
+        readStore(query) {
+            assert.match(query, /FROM replies/u);
+            return [{ id: messageId, author: targetAuthor }];
+        }
+    });
+    f.shortcuts.find(shortcut => shortcut.key === "up").run();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(changes, [{ accountId: account, channelId, expectedMessageId: null, messageId, mention: true }]);
+    assert.deepEqual(f.queryCalls[0].slice(1, 5), [account, guildId.padStart(20, "0") + ":" + channelId.padStart(20, "0"), channelId, guildId]);
 });
 
 test("the native SaveProfile manager exposes banner export only when the byte reader advertises support", async () => {

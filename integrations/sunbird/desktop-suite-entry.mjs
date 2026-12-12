@@ -101,6 +101,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield);
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl);
+    const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
     return [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
@@ -159,8 +160,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [privacyShield?.module, "privacyShieldEnabled"],
-        [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],
-        [registerNoReplyMention(host, preferences.NoReplyMention), "noReplyMentionEnabled"],
+        [registerQuickReply(host, preferences.QuickReply, noReplyMention?.defaultMention), "quickReplyEnabled"],
+        [noReplyMention, "noReplyMentionEnabled"],
         [registerOpenInApp(host, preferences.OpenInApp), "openInAppEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],

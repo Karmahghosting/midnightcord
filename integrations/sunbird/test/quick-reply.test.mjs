@@ -16,7 +16,9 @@ const mid = index => "623456789012345" + String(index).padStart(3, "0");
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 const json = value => Buffer.from(JSON.stringify(value));
 
-function fixture(t, { enabled = true, mention = 2, exclude = true, privateChat = false, missing = false, failRegistration } = {}) {
+function fixture(t, {
+    enabled = true, mention = 2, exclude = true, privateChat = false, missing = false, failRegistration, defaultMention
+} = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); "
         + "CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE relationships(k TEXT PRIMARY KEY, v BLOB);");
@@ -67,7 +69,7 @@ function fixture(t, { enabled = true, mention = 2, exclude = true, privateChat =
         },
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload(listener) { unload = listener; }
-    }, { enabled, shouldMention: mention, ignoreBlockedAndIgnored: exclude });
+    }, { enabled, shouldMention: mention, ignoreBlockedAndIgnored: exclude }, defaultMention);
 
     return {
         module, schema, place, shortcuts, registrations, removals, reads, writes, queries, owner, room, unload,
@@ -96,6 +98,34 @@ function fixture(t, { enabled = true, mention = 2, exclude = true, privateChat =
     };
 }
 
+test("the native shortcut resolves each verified author with NoReplyMention in default mode only", async t => {
+    const evaluated = [];
+    const f = fixture(t, { async defaultMention(scope, author) { evaluated.push({ ...scope, author }); return author === peer; } });
+    f.put(mid(1));
+    f.put(mid(2), { author: { id: other } });
+    await f.press("up");
+    await f.press("up");
+    assert.deepEqual(evaluated, [
+        { accountId: account, channelId: channel, guildId: guild, author: other },
+        { accountId: account, channelId: channel, guildId: guild, author: peer }
+    ]);
+    assert.deepEqual(f.writes.map(write => [write.messageId, write.mention]), [[mid(2), false], [mid(1), true]]);
+    f.mention("0");
+    await f.press("down");
+    assert.equal(f.writes.at(-1).mention, false);
+    assert.equal(evaluated.length, 2);
+});
+
+test("a stale asynchronous default mention decision cannot change a different conversation's draft", async t => {
+    const waiting = Promise.withResolvers();
+    const f = fixture(t, { defaultMention() { return waiting.promise; } });
+    f.put(mid(2));
+    await f.press("up");
+    f.place.channelId = peer;
+    waiting.resolve(true);
+    await setImmediate();
+    assert.deepEqual(f.writes, []);
+});
 test("native Ctrl arrows navigate the live reply draft and clear at either end", async t => {
     const f = fixture(t);
     assert.equal(f.module.title, "QuickReply");

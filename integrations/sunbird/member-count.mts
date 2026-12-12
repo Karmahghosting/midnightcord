@@ -4,20 +4,22 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import { createMemberVoiceCount, type MemberVoiceCountHost } from "./member-count-voice.mts";
 
 type Tooltip = (() => void) & {
     update?(guildId?: string): void;
     isLatest?(guildId: string): boolean;
 };
 
-interface Host {
+interface Host extends MemberVoiceCountHost {
     settings: {
         define(schema: {
             memberCountEnabled?: { type: "switch"; title: string; default: boolean; onChange(): void; };
             memberCountToolTip: { type: "switch"; title: string; default: boolean; onChange(): void; };
-        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; };
+            memberCountVoiceActivity?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        }): { readonly memberCountEnabled?: boolean; readonly memberCountToolTip: boolean; readonly memberCountVoiceActivity?: boolean; };
     };
-    ui: {
+    ui: MemberVoiceCountHost["ui"] & {
         addServerTooltip?(options: { render(context: { guildId: string; }): string | undefined; }): Tooltip;
         currentPlace?(): { currentUserId: string | null; };
     };
@@ -60,7 +62,9 @@ function sameHover(left: Hover | undefined, right: Hover) {
     return left?.generation === right.generation && left.guildId === right.guildId && left.accountId === right.accountId;
 }
 
-export function registerMemberCount(host: Host, defaults: { enabled?: boolean; toolTip?: boolean; } = {}, now = Date.now, includePluginSwitch = false) {
+export function registerMemberCount(
+    host: Host, defaults: { enabled?: boolean; toolTip?: boolean; voiceActivity?: boolean; } = {}, now = Date.now, includePluginSwitch = false
+) {
     const { ui, discord } = host;
     if (typeof ui.addServerTooltip !== "function" || typeof ui.currentPlace !== "function" || typeof discord?.get !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -204,6 +208,7 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
 
     function refresh() {
         if (!active) return;
+        voiceCount?.refresh();
         if (!enabled()) {
             clearCache();
             unmount();
@@ -220,6 +225,7 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
         return settings.memberCountEnabled !== false && settings.memberCountToolTip;
     }
 
+    const voiceCount = createMemberVoiceCount(host, () => settings.memberCountEnabled !== false && settings.memberCountVoiceActivity === true);
     const settings = host.settings.define({
         ...(includePluginSwitch && { memberCountEnabled: {
             type: "switch" as const, title: "Activer MemberCount", default: defaults.enabled === true, onChange: refresh
@@ -229,7 +235,12 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
             title: "Membres et présence dans l’infobulle serveur",
             default: (includePluginSwitch || defaults.enabled !== false) && defaults.toolTip !== false,
             onChange: refresh
-        }
+        },
+        ...(voiceCount && { memberCountVoiceActivity: {
+            type: "switch" as const, title: "Participants dans les salons vocaux visibles",
+            default: (includePluginSwitch || defaults.enabled !== false) && defaults.voiceActivity !== false,
+            onChange: refresh
+        } })
     });
     host.onAccountSwitch(accountId => {
         expectedAccount = isSnowflake(accountId) ? accountId : null;
@@ -245,7 +256,8 @@ export function registerMemberCount(host: Host, defaults: { enabled?: boolean; t
     refresh();
     return {
         title: "MemberCount",
-        description: "Affiche les nombres approximatifs de membres et de personnes en ligne dans une infobulle serveur.",
+        description: voiceCount ? "Affiche les effectifs du serveur dans son infobulle et les participants dans les salons vocaux visibles."
+            : "Affiche les nombres approximatifs de membres et de personnes en ligne dans une infobulle serveur.",
         refresh
     };
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { channelTabBookmarksLabel, createChannelTabBookmarks } from "./channel-tab-bookmarks.mts";
 import { logCacheDocument, logCacheKey } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -12,12 +13,15 @@ type Tab = Channel & { pinned: boolean; };
 type Place = { account: string; channel: Channel | undefined; };
 type Row = { owner: unknown; id: unknown; guild: unknown; kind: unknown; label: unknown; };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; };
+type Section = { type: "text"; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type View = { handle?: Page; };
 type Menu = { target: string; id: string; channelId?: string; guildId?: string; currentUserId: string | null; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
-type Preferences = { enabled?: boolean; enableNumberKeySwitching?: boolean; openInNewTabAutoSwitch?: boolean; };
+type Preferences = {
+    enabled?: boolean; enableNumberKeySwitching?: boolean; openInNewTabAutoSwitch?: boolean; bookmarksIndependentFromTabs?: boolean;
+};
 
 interface Host {
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
@@ -26,14 +30,18 @@ interface Host {
         channelTabsEnabled: Switch;
         channelTabsNumberSwitching?: Switch;
         channelTabsOpenInNewTabAutoSwitch?: Switch;
+        channelTabsBookmarksIndependent?: Switch;
+        channelTabsBookmarksOpen?: { type: "button"; title: string; onPress(): void; };
         channelTabsOpen: { type: "button"; title: string; onPress(): void; };
     }): {
         readonly channelTabsEnabled: boolean;
         readonly channelTabsNumberSwitching?: boolean;
         readonly channelTabsOpenInNewTabAutoSwitch?: boolean;
+        readonly channelTabsBookmarksIndependent?: boolean;
     }; };
     ui: {
         supportsRevocablePageOnClose?: boolean;
+        supportsRevocablePageInput?: boolean;
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         addHeaderButton?(options: Button & { icon: string; }): () => void;
@@ -139,6 +147,7 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
     let view: View | undefined;
     let work: object | undefined;
     let header: (() => void) | undefined;
+    let bookmarks: ReturnType<typeof createChannelTabBookmarks> | undefined;
     const shortcuts: (() => void)[] = [];
     const settings = host.settings.define({
         channelTabsEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: refresh },
@@ -148,6 +157,13 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
         ...(ui.addMenuAction && { channelTabsOpenInNewTabAutoSwitch: {
             type: "switch", title: "Basculer vers le nouvel onglet du menu de salon", default: defaults.openInNewTabAutoSwitch !== false
         } }),
+        ...(ui.supportsRevocablePageInput === true && {
+            channelTabsBookmarksIndependent: {
+                type: "switch" as const, title: "Ouvrir les favoris sans modifier les onglets", default: defaults.bookmarksIndependentFromTabs !== false,
+                onChange() { bookmarks?.close(); }
+            },
+            channelTabsBookmarksOpen: { type: "button" as const, title: channelTabBookmarksLabel, onPress: browseBookmarks }
+        }),
         channelTabsOpen: { type: "button", title: openLabel, onPress: browse }
     });
 
@@ -174,7 +190,7 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
         try { old?.handle?.revoke(); } catch { }
     }
 
-    function invalidate() { work = undefined; revoke(); }
+    function invalidate() { work = undefined; revoke(); bookmarks?.close(); }
 
     function removeShortcuts() {
         for (const remove of shortcuts.splice(0)) { try { remove(); } catch { } }
@@ -279,7 +295,14 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
     function browse() {
         const place = foreground();
         if (!place || work) return;
+        bookmarks?.close();
         run(place, async valid => showList(place, loadTabs(place), 0, valid));
+    }
+
+    function browseBookmarks() {
+        if (!bookmarks || !foreground() || work) return;
+        revoke();
+        bookmarks.browse();
     }
 
     function show(place: Place, tabs: Tab[], names: Map<string, string>, offset: number, managed?: Tab) {
@@ -315,6 +338,9 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
             sections.push({ type: "buttons", title: label, buttons: controls });
         } else {
             const channel = place.channel;
+            if (bookmarks) sections.push({
+                type: "buttons", buttons: [action(channelTabBookmarksLabel, browseBookmarks)]
+            });
             if (channel && !tabs.some(tab => sameChannel(tab, channel))) sections.push({
                 type: "buttons", buttons: [action("Ajouter le salon ouvert", () => add(place, channel, false, opened))]
             });
@@ -353,10 +379,20 @@ export function registerChannelTabs(host: Host, defaults: Preferences = {}) {
             if (selected) add(selected.place, selected.channel, settings.channelTabsOpenInNewTabAutoSwitch === true);
         }
     });
+    if (ui.supportsRevocablePageInput === true) bookmarks = createChannelTabBookmarks({
+        foreground, samePlace, labels, read, write, open: openPage, note,
+        navigate(place, channel) {
+            if (settings.channelTabsBookmarksIndependent === false) add(place, channel, true);
+            else if (!sameChannel(place.channel, channel)) navigate(channel);
+        }
+    });
     host.onAccountSwitch(account => { trackedAccount = account; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); removeControls(); try { removeMenu?.(); } catch { } });
     return { title, description: "Épingle et retrouve les salons que tu as choisis dans Discord.",
-        get buttons() { return foreground() ? [{ label: openLabel, onPress: browse }] : []; },
+        get buttons() {
+            return foreground() ? [{ label: openLabel, onPress: browse },
+                ...(bookmarks ? [{ label: channelTabBookmarksLabel, onPress: browseBookmarks }] : [])] : [];
+        },
         refresh
     };
 }

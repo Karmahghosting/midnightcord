@@ -17,7 +17,7 @@ const third = "723456789012345679";
 const direct = "823456789012345679";
 const key = (server, channel) => (server ?? "0").padStart(20, "0") + ":" + channel.padStart(20, "0");
 
-function fixture(t, preferences = {}, storage = new Map()) {
+function fixture(t, preferences = {}, storage = new Map(), nativeInput = false) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB);");
@@ -51,6 +51,7 @@ function fixture(t, preferences = {}, storage = new Map()) {
         } },
         ui: {
             supportsRevocablePageOnClose: true,
+            ...(nativeInput && { supportsRevocablePageInput: true }),
             currentPlace: () => ({ ...place }),
             openRevocablePage(options) {
                 const page = { ...options, revoked: false, revoke() { page.revoked = true; } };
@@ -100,11 +101,15 @@ function fixture(t, preferences = {}, storage = new Map()) {
         openFromSettings: async () => { schema.channelTabsOpen.onPress(); await setImmediate(); },
         openFromBackpack: async () => { plugin.buttons[0].onPress(); await setImmediate(); },
         openFromToolbar: async () => { headers.at(-1).onPress(); await setImmediate(); },
+        hasBookmarks: () => Boolean(schema.channelTabsBookmarksOpen),
+        openBookmarks: async () => { schema.channelTabsBookmarksOpen.onPress(); await setImmediate(); },
+        submit: async text => { page().sections.find(section => section.type === "input").onSubmit(text); await setImmediate(); },
         switchTo(id) { place.currentUserId = id; owner(id); switched(id); },
         change(field, value) { settings[field] = value; schema[field].onChange?.(); },
         changeChannel(id, serverId = guild) { place.channelId = id; place.guildId = serverId; },
         delay() { let release; pending = new Promise(resolve => { release = resolve; }); return release; },
         get tabs() { return storage.get("midnightcord.channel-tabs.v1:" + place.currentUserId) ?? []; },
+        get bookmarks() { return storage.get("midnightcord.channel-tab-bookmarks.v1:" + place.currentUserId); },
         get tabsShown() { return page().sections.flatMap(row => row.title ?? []); },
         removeChannel(id, guildId = guild) { db.prepare("DELETE FROM channels WHERE k=?").run(key(guildId, id)); },
         selectButton,
@@ -137,6 +142,86 @@ test("opens an opt-in native tabs panel from settings, Backpack and the toolbar"
     f.change("channelTabsEnabled", false);
     assert.equal(f.headers[0].removed, true);
     assert.equal(f.pages[2].revoked, true);
+});
+
+test("native ChannelTabs bookmarks keep named folders and verify navigation independently from open tabs", async t => {
+    const f = fixture(t, { enabled: true }, new Map(), true);
+    await f.openFromSettings();
+    assert.ok(f.selectButton("Ouvrir les favoris de salons"));
+    await f.press("Ouvrir les favoris de salons");
+    assert.equal(f.pages[0].revoked, true);
+    await f.press("Créer un dossier de favoris");
+    await f.submit(" Illustrations ");
+    assert.equal(f.page().title, "Illustrations");
+    await f.press("Ajouter le salon ouvert aux favoris");
+    assert.deepEqual(f.bookmarks, { loose: [], folders: [{ name: "Illustrations", items: [{ channel: { id: first, guild } }] }] });
+    await f.press("Gérer le favori", "#accueil");
+    await f.press("Renommer le favori");
+    await f.submit("Entrée");
+    assert.ok(f.selectButton("Ouvrir le favori", "Entrée"));
+
+    f.changeChannel(second);
+    await f.openBookmarks();
+    await f.press("Ouvrir le dossier", "Illustrations");
+    await f.press("Ouvrir le favori", "Entrée");
+    assert.deepEqual(f.navigation, ["discord://-/channels/" + guild + "/" + first]);
+    assert.deepEqual(f.tabs, []);
+
+    f.change("channelTabsBookmarksIndependent", false);
+    await f.openBookmarks();
+    await f.press("Ouvrir le dossier", "Illustrations");
+    await f.press("Ouvrir le favori", "Entrée");
+    assert.deepEqual(f.tabs, [{ id: first, guild, pinned: false }]);
+    assert.deepEqual(f.navigation, Array(2).fill("discord://-/channels/" + guild + "/" + first));
+    f.switchTo(secondAccount);
+    await f.openBookmarks();
+    assert.equal(f.selectButton("Ouvrir le dossier", "Illustrations"), undefined);
+    assert.equal(f.bookmarks, undefined);
+});
+
+test("moves a saved bookmark, preserves folder contents on confirmed deletion, and rechecks cached visibility", async t => {
+    const f = fixture(t, { enabled: true }, new Map(), true);
+    await f.openBookmarks();
+    await f.press("Ajouter le salon ouvert aux favoris");
+    await f.press("Créer un dossier de favoris");
+    await f.submit("Communauté");
+    await f.press("Retour aux favoris");
+    await f.press("Gérer le favori", "#accueil");
+    await f.press("Communauté", "Déplacer dans un autre dossier");
+    assert.equal(f.page().title, "Communauté");
+    await f.press("Gérer le dossier");
+    await f.press("Renommer le dossier");
+    await f.submit("Serv actif");
+    await f.press("Gérer le dossier");
+    await f.press("Supprimer le dossier");
+    assert.equal(f.bookmarks.folders[0].name, "Serv actif");
+    await f.press("Confirmer la suppression du dossier");
+    assert.equal(f.page().title, "Favoris de salons");
+    assert.deepEqual(f.bookmarks, { loose: [{ channel: { id: first, guild } }], folders: [] });
+    f.channel(first, "accès caché", { flags: 1 << 17 });
+    await f.press("Ouvrir le favori", "#accueil");
+    assert.deepEqual(f.navigation, []);
+    assert.match(f.notices.at(-1), /salon n’est plus disponible/u);
+    await f.openBookmarks();
+    assert.ok(!JSON.stringify(f.page()).includes("accès caché"));
+});
+
+test("does not commit late bookmark additions after switching accounts and leaves older hosts on the tab panel", async t => {
+    const older = fixture(t, { enabled: true });
+    assert.equal(older.hasBookmarks(), false);
+    await older.openFromSettings();
+    assert.ok(!older.selectButton("Ouvrir les favoris de salons"));
+    const f = fixture(t, { enabled: true }, new Map(), true);
+    await f.openBookmarks();
+    const release = f.delay();
+    const stale = f.selectButton("Ajouter le salon ouvert aux favoris");
+    stale.onPress();
+    f.switchTo(secondAccount);
+    release();
+    await setImmediate();
+    stale.onPress();
+    assert.deepEqual([...f.storage.values()], []);
+    assert.equal(f.page().revoked, true);
 });
 
 test("adds tabs via the exact native channel menu or current channel and switches only when requested", async t => {

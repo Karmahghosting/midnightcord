@@ -4,6 +4,7 @@ import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags, type MessageL
 import { isSnowflake } from "./portable-settings.mjs";
 
 export interface QuickReplyScope { accountId: string; channelId: string; guildId: string | null; }
+export interface QuickReplyTarget { id: string; author: string; }
 
 const maxCachedMessages = 128;
 const hiddenChannel = 1 << 17;
@@ -65,21 +66,21 @@ relationship_documents AS (
     WHERE (JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') = 2)
         OR JSON_TYPE(doc, '$.user_ignored') = 'true'
 )
-SELECT id FROM replies WHERE NOT EXISTS (
+SELECT id, author FROM replies WHERE NOT EXISTS (
     SELECT 1 FROM excluded_authors WHERE excluded_authors.id = replies.author OR excluded_authors.nestedId = replies.author
 ) ORDER BY k DESC;`;
-const includeAllSql = cachedMessagesSql + "\nSELECT id FROM replies ORDER BY k DESC;";
+const includeAllSql = cachedMessagesSql + "\nSELECT id, author FROM replies ORDER BY k DESC;";
 
-export async function recentReplyIds(stores: MessageLogStores, scope: QuickReplyScope, excludeBlocked: boolean) {
+export async function recentReplyTargets(stores: MessageLogStores, scope: QuickReplyScope, excludeBlocked: boolean) {
     const { accountId, channelId, guildId } = scope;
     const prefix = channelId.padStart(20, "0") + ":";
-    const rows = await stores.sql<{ id: unknown; }>(excludeBlocked ? withoutExcludedSql : includeAllSql,
+    const rows = await stores.sql<{ id: unknown; author: unknown; }>(excludeBlocked ? withoutExcludedSql : includeAllSql,
         accountId, logCacheKey(guildId ?? "0", channelId), channelId, guildId ?? "", prefix, prefix + "~");
     if (!Array.isArray(rows) || rows.length > maxCachedMessages) return;
-    const ids = new Set<string>();
+    const targets = new Map<string, QuickReplyTarget>();
     for (const row of rows) {
-        if (!isSnowflake(row?.id) || ids.has(row.id)) return;
-        ids.add(row.id);
+        if (!isSnowflake(row?.id) || !isSnowflake(row.author) || targets.has(row.id)) return;
+        targets.set(row.id, { id: row.id, author: row.author });
     }
-    return [...ids];
+    return [...targets.values()];
 }
