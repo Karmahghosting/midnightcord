@@ -272,7 +272,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(messageColors, "messageColorsEnabled");
     const markdownTables = registerMarkdownTables(pluginHost, preferences.MarkdownTables);
     addModule(markdownTables, "markdownTablesEnabled");
-    const shikiCodeblocks = registerShikiCodeblocks(pluginHost, preferences.ShikiCodeblocks);
+    const shikiCodeblocks = registerShikiCodeblocks(pluginHost, preferences.ShikiCodeblocks, () => storedSettings?.unindentEnabled === true);
     addModule(shikiCodeblocks, "shikiCodeblocksEnabled");
     const messageLinkTooltip = registerMessageLinkTooltip(pluginHost, preferences.MessageLinkTooltip);
     addModule(messageLinkTooltip, "messageLinkTooltipEnabled");

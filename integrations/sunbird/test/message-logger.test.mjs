@@ -91,6 +91,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
+        setPageSize(value) { settings.messageLoggerPageSize = value; schema.messageLoggerPageSize.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
@@ -1461,4 +1462,75 @@ test("a partial accepted edit revokes a pending media witness before a tracked d
     assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
     f.run("afficher");
     assert.ok(f.pages.at(-1).sections.some(section => section.title === "Message supprimé"));
+});
+
+test("applies the native settings page size to live and saved filtered rows and revokes older actions", async t => {
+    const disk = new Map(), f = fixture({ pageSize: 5 }, disk);
+    t.after(f.unload);
+    assert.equal(f.settings.messageLoggerPageSize, "5");
+    await f.start();
+    for (const [index, note] of [
+        "sans adresse", "https://example.invalid/1", "https://example.invalid/2", "https://example.invalid/3",
+        "https://example.invalid/4", "https://example.invalid/5", "https://example.invalid/6"
+    ].entries()) {
+        const messageId = String(623456789012345678n + BigInt(index));
+        f.makeRecord(note, null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    const latest = () => f.pages.at(-1);
+    const notes = () => latest().sections.filter(row => row.title === "Dernier texte enregistré").map(row => row.text);
+    const setLinkFilter = () => latest().sections.find(row => row.type === "input").onSubmit("has:link");
+    const more = () => latest().sections.flatMap(row => row.buttons ?? []).find(button => button.label === "Page suivante").onPress();
+    f.run("afficher", { options: { recherche: "has:link" } });
+    assert.equal(notes().length, 5);
+    assert.ok(notes().every(note => note.startsWith("https://")));
+    more();
+    assert.deepEqual(notes(), ["https://example.invalid/1"]);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.archiveInSettings("Open");
+    await f.tick();
+    setLinkFilter();
+    assert.equal(notes().length, 5);
+    const stale = latest();
+    const previousPrompt = f.prompt;
+    f.setPageSize("10");
+    assert.equal(stale.revoked, true);
+    archiveEraseDisplayedButton(stale).onPress();
+    assert.equal(f.prompt, previousPrompt);
+    f.archiveInSettings("Open");
+    await f.tick();
+    setLinkFilter();
+    assert.equal(notes().length, 6);
+    archiveEraseDisplayedButton(latest()).onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual([...disk.values()][0].entries.map(row => row.before), ["sans adresse"]);
+});
+
+test("invalid imported and native page sizes fall back to the existing bound", async t => {
+    const f = fixture({ pageSize: 100 });
+    t.after(f.unload);
+    assert.equal(f.settings.messageLoggerPageSize, "3");
+    await f.start();
+    f.setPageSize("05");
+    for (let index = 0n; index < 4n; index++) {
+        const messageId = String(623456789012345678n + index);
+        f.makeRecord("message", null, messageId);
+        f.emit("create", { id: messageId });
+        await f.tick();
+        f.makeRecord(undefined, null, messageId);
+        f.emit("delete", { id: messageId });
+        await f.tick();
+    }
+    f.run("afficher");
+    assert.equal(f.pages.at(-1).sections[0].text, "Page 1 sur 2");
 });

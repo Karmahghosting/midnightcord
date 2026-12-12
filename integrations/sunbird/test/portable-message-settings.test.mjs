@@ -272,6 +272,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         PolishWording: Array(5).fill("a".repeat(24)).join(", "),
         CustomTimestamps: "時".repeat(80),
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
+        NoReplyMention: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         Quoter: "時".repeat(32),
         AnonymiseFileNames: "時".repeat(64),
         AutoZipper: Array(28).fill("." + "時".repeat(16)).join(","),
@@ -291,6 +292,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "betterSessionsCheckInterval") value = 1440;
         else if (field.key === "ghostedMaxInactiveTimeMs") value = Math.max(...ghostedAgeChoices.map(({ value }) => value));
         else if (field.key === "quickReplyShouldMention") value = 2;
+        else if (field.key === "messageLoggerPageSize") value = 20;
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;

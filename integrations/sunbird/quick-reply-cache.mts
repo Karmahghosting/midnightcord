@@ -8,7 +8,7 @@ export interface QuickReplyScope { accountId: string; channelId: string; guildId
 const maxCachedMessages = 128;
 const hiddenChannel = 1 << 17;
 
-const cachedMessagesSql = `
+export const verifiedReplyChannel = `
 WITH account AS (
     SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
 ), channel AS (
@@ -26,7 +26,9 @@ WITH account AS (
         AND ((?4 = '' AND JSON_EXTRACT(channel.doc, '$.type') IN (1, 3) AND JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL)
             OR (?4 <> '' AND JSON_EXTRACT(channel.doc, '$.type') IN (0, 2, 5, 10, 11, 12, 13)
                 AND COALESCE(JSON_EXTRACT(channel.doc, '$.guild_id'), ?4) = ?4))
-), recent AS MATERIALIZED (
+)`;
+
+const cachedMessagesSql = verifiedReplyChannel + `, recent AS MATERIALIZED (
     SELECT k, ${logCacheDocument} AS doc
     FROM messages WHERE k >= ?5 AND k < ?6 AND EXISTS (SELECT 1 FROM scope)
     ORDER BY k DESC LIMIT ${maxCachedMessages}

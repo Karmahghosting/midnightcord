@@ -9,6 +9,7 @@ import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterBlockedUsers } from "./better-blocked-users.mts";
 import { registerBetterInvites } from "./better-invites.mts";
+import { registerBetterRoleDot } from "./better-role-dot.mts";
 import { registerBetterRoleContext } from "./better-role-context.mts";
 import { registerBetterSessions } from "./better-sessions.mts";
 import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
@@ -44,6 +45,7 @@ import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
+import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerQuickReply } from "./quick-reply.mts";
 import { registerQuoter } from "./quoter.mts";
 import { registerReviewDb } from "./review-db.mts";
@@ -83,6 +85,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerBetterBlockedUsers(host, preferences.BetterBlockedUsers), "betterBlockedUsersEnabled"],
         [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
         [registerBetterRoleContext(host, preferences.BetterRoleContext), "betterRoleContextEnabled"],
+        [registerBetterRoleDot(host, preferences.BetterRoleDot), "betterRoleDotEnabled"],
         [registerBetterSessions(host, preferences.BetterSessions), "betterSessionsEnabled"],
         [registerBiggerStreamPreview(host, preferences.BiggerStreamPreview), "biggerStreamPreviewEnabled"],
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
@@ -107,7 +110,11 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
-        [registerMessageLogger(host, { ...preferences.MessageLogger, sortNewest: preferences.MessageLoggerEnhanced?.sortNewest }), "messageLoggerEnabled"],
+        [registerMessageLogger(host, {
+            ...preferences.MessageLogger,
+            sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
+            pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
+        }), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
@@ -117,6 +124,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuickReply(host, preferences.QuickReply), "quickReplyEnabled"],
+        [registerNoReplyMention(host, preferences.NoReplyMention), "noReplyMentionEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],

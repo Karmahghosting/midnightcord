@@ -3,10 +3,27 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-interface MessageContext {
-    messageId: string;
+import { unindentCodeBody } from "./outgoing-text.mts";
+import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
+
+interface Place {
     currentUserId?: string | null;
-    message?: { id: string; content: string; };
+    channelId?: string | null;
+    guildId?: string | null;
+}
+
+interface MessageContext extends Place {
+    messageId: string;
+    message?: {
+        id: string;
+        content: string;
+        channel_id?: string;
+        guild_id?: string | null;
+        flags?: number;
+        deleted?: boolean;
+        deleted_at?: string | null;
+        redacted?: boolean;
+    };
 }
 interface Host {
     settings: {
@@ -15,6 +32,7 @@ interface Host {
         }): { readonly shikiCodeblocksEnabled: boolean; };
     };
     ui: {
+        currentPlace?(): Place;
         addMessageAction?(action: {
             label: string;
             visible(context: MessageContext): boolean;
@@ -66,7 +84,7 @@ function extractCodeBlocks(content: string, limit = maxBlocks) {
     return blocks;
 }
 
-export function registerShikiCodeblocks(host: Host, preferences: { enabled?: boolean; } = {}) {
+export function registerShikiCodeblocks(host: Host, preferences: { enabled?: boolean; } = {}, readUnindent = () => false) {
     const { ui } = host;
     if (typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.copy !== "function") return;
@@ -88,8 +106,19 @@ export function registerShikiCodeblocks(host: Host, preferences: { enabled?: boo
         if (!active || openedIn !== generation || settings.shikiCodeblocksEnabled !== true
             || (currentUserId !== undefined && context.currentUserId !== currentUserId)) return;
         const { message, messageId } = context;
-        if (isSnowflake(messageId) && message?.id === messageId
-            && typeof message.content === "string" && message.content.length <= maxMessage) return message.content;
+        if (!isSnowflake(messageId) || message?.id !== messageId || typeof message.content !== "string"
+            || message.content.length > maxMessage || !hasVisibleMessageFlags(message.flags)
+            || message.deleted || message.redacted || message.deleted_at != null) return;
+        if (ui.currentPlace) {
+            if (!isSnowflake(context.currentUserId) || !isSnowflake(context.channelId) || message.channel_id !== context.channelId) return;
+            try {
+                const place = ui.currentPlace();
+                if (context.currentUserId !== place.currentUserId || context.channelId !== place.channelId
+                    || (context.guildId != null && context.guildId !== place.guildId)
+                    || (message.guild_id != null && message.guild_id !== place.guildId)) return;
+            } catch { return; }
+        }
+        return message.content;
     }
 
     async function openCodeBlocks(context: MessageContext, content: string, openedIn: number) {
@@ -100,13 +129,18 @@ export function registerShikiCodeblocks(host: Host, preferences: { enabled?: boo
             options: blocks.map((block, index) => `Bloc ${index + 1}${block.language ? " · " + block.language : ""}`)
         });
         const block = Number.isInteger(index) && index >= 0 ? blocks[index] : undefined;
-        if (!block || selectedContent(context, openedIn) === undefined) return;
+        if (!block || selectedContent(context, openedIn) !== content) return;
+        const display = ui.currentPlace && readUnindent() === true ? unindentCodeBody(block.text) : block.text;
+        const normalized = display !== block.text;
         const choice = await showSheet({
             title: block.language ? `Bloc de code · ${block.language}` : "Bloc de code",
-            text: block.text, monospace: true, highlight: true, options: ["Copier le code"]
+            text: display, monospace: true, highlight: true,
+            options: normalized ? ["Copier le code désindenté", "Copier le code original"] : ["Copier le code"]
         });
-        if (choice !== 0 || selectedContent(context, openedIn) === undefined) return;
-        copy(block.text);
+        if (selectedContent(context, openedIn) !== content) return;
+        if (choice === 0 && (!normalized || readUnindent() === true)) copy(display);
+        else if (choice === 1 && normalized) copy(block.text);
+        else return;
         ui.toast?.("Code copié.");
     }
 

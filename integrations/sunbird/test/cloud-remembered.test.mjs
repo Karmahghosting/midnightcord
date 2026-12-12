@@ -361,7 +361,7 @@ for (const mode of ["css", "writeCss", "pushCss"]) {
                 settings: settingsCodec.encode({ etag: older, fields }),
                 quickCss: cssCodec.encode({ etag: older, fields: { quickCss: { local: previousCss, remote: previousCss } } })
             };
-            assert.equal(JSON.parse(before.checkpoints.settings).version, mode === "writeCss" ? 2 : 1);
+            assert.equal(JSON.parse(before.checkpoints.settings).version, mode === "writeCss" ? 3 : 1);
         }
 
         const storage = memory([[profileKey(owner), before]]);

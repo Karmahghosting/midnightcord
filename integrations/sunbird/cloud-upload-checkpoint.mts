@@ -34,6 +34,9 @@ export interface UploadCheckpointSnapshot {
 
 const legacyVersion = 1;
 const compactVersion = 2;
+const denseVersion = 3;
+type CheckpointVersion = typeof legacyVersion | typeof compactVersion | typeof denseVersion;
+const fingerprintLength = 43;
 const maxCheckpointLength = 32 * 1024;
 const maxValueLength = 256 * 1024;
 const settingsKeys = new Set([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => key));
@@ -44,7 +47,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isProof(value: unknown): value is string {
-    return typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+    return typeof value === "string" && value.length === fingerprintLength && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
 }
 
 function equalProofs(first: string, second: string) {
@@ -84,13 +87,36 @@ function packFields(fields: UploadCheckpointSnapshot["fields"]) {
         [key, conflict ? [local, remote, true] : [local, remote]]));
 }
 
-function unpackFields(fields: unknown, allowed: ReadonlySet<string>) {
+function packDenseFields(fields: UploadCheckpointSnapshot["fields"]) {
+    return Object.fromEntries(Object.entries(fields).map(([key, { local, remote, conflict }]) =>
+        [key, local + (local === remote ? "" : remote) + (conflict ? "!" : "")]));
+}
+
+function unpackDenseField(field: unknown): UploadCheckpointField | undefined {
+    if (typeof field !== "string") return;
+    const conflict = field.endsWith("!");
+    const end = field.length - Number(conflict);
+    if (end !== fingerprintLength && end !== 2 * fingerprintLength) return;
+    const local = field.slice(0, fingerprintLength);
+    const remote = end === fingerprintLength ? local : field.slice(fingerprintLength, end);
+    if (!isProof(local) || !isProof(remote)) return;
+    return conflict ? { local, remote, conflict: true } : { local, remote };
+}
+
+function unpackFields(fields: unknown, allowed: ReadonlySet<string>, version: typeof compactVersion | typeof denseVersion) {
     if (!isRecord(fields)) return;
     const entries = Object.entries(fields);
     if (entries.length > allowed.size) return;
     const unpacked: Record<string, unknown> = {};
     for (const [key, field] of entries) {
-        if (!allowed.has(key) || !Array.isArray(field) || (field.length !== 2 && !(field.length === 3 && field[2] === true))) return;
+        if (!allowed.has(key)) return;
+        if (version === denseVersion) {
+            const unpackedField = unpackDenseField(field);
+            if (!unpackedField) return;
+            unpacked[key] = unpackedField;
+            continue;
+        }
+        if (!Array.isArray(field) || (field.length !== 2 && !(field.length === 3 && field[2] === true))) return;
         const [local, remote, conflict] = field;
         unpacked[key] = conflict === true ? { local, remote, conflict } : { local, remote };
     }
@@ -117,8 +143,10 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
         return cloudCrypto.signUploadCheckpoint(kind + ":" + scope + ":" + payload);
     }
 
-    function canonical(snapshot: UploadCheckpointSnapshot, version: typeof legacyVersion | typeof compactVersion) {
-        return { version, etag: snapshot.etag, fields: version === compactVersion ? packFields(snapshot.fields) : snapshot.fields };
+    function canonical(snapshot: UploadCheckpointSnapshot, version: CheckpointVersion) {
+        const fields = version === legacyVersion ? snapshot.fields
+            : version === compactVersion ? packFields(snapshot.fields) : packDenseFields(snapshot.fields);
+        return { version, etag: snapshot.etag, fields };
     }
 
     function encodeRecord(record: ReturnType<typeof canonical>) {
@@ -141,8 +169,10 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
             const legacy = encodeRecord(canonical(normalized, legacyVersion));
             if (legacy.length <= maxCheckpointLength) return legacy;
             const compact = encodeRecord(canonical(normalized, compactVersion));
-            if (compact.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
-            return compact;
+            if (compact.length <= maxCheckpointLength) return compact;
+            const dense = encodeRecord(canonical(normalized, denseVersion));
+            if (dense.length > maxCheckpointLength) throw new Error("Point de reprise Cloud trop volumineux.");
+            return dense;
         },
         decode(stored: unknown): UploadCheckpointSnapshot | null {
             if (typeof stored !== "string" || stored.length > maxCheckpointLength) return null;
@@ -150,8 +180,8 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
                 const value: unknown = JSON.parse(stored);
                 if (!isRecord(value) || !isProof(value.proof)) return null;
                 const { etag, fields, proof, version } = value;
-                if (version !== legacyVersion && version !== compactVersion) return null;
-                const normalized = readSnapshot({ etag, fields: version === compactVersion ? unpackFields(fields, allowed) : fields }, allowed);
+                if (version !== legacyVersion && version !== compactVersion && version !== denseVersion) return null;
+                const normalized = readSnapshot({ etag, fields: version === legacyVersion ? fields : unpackFields(fields, allowed, version) }, allowed);
                 if (!normalized) return null;
                 const record = canonical(normalized, version);
                 if (JSON.stringify({ ...record, proof }) !== stored) return null;

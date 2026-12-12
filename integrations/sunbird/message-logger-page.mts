@@ -3,6 +3,7 @@
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
 import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
+import { isMessageLoggerPageSize, messageLoggerPageSizes } from "./message-logger-options.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export type MessageLogEntry = {
@@ -31,17 +32,18 @@ export type MessageLoggerHistoryFilter = { kind: MessageLoggerHistoryKind; query
 export function isMessageLoggerHistoryKind(value: unknown): value is MessageLoggerHistoryKind {
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
-export type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
+type MessageLoggerDiffOptions = { showEditDiffs?: boolean; separatedDiffs?: boolean; };
+type MessageLoggerPageOptions = MessageLoggerDiffOptions & { pageSize?: number; };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
 export const messageLoggerMaxQueryLength = 120;
 export const messageLoggerRedactedText = "[texte sensible masqué]";
 
 const title = "Historique des messages";
-const pageSize = 3;
 const maximumPreview = maximumMessageLoggerDiffText;
 const maximumMarkers = 64;
 const existingMarkers = /\[[+-]|[+-]\]/u;
+const webLink = /(?:^|[\s([<])(?:https?:\/\/|www\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?(?=$|[/?#\s)>\]]|[.,!;:](?:$|\s))/i;
 
 function preview(text: string) {
     if (!text.length) return "Aucun texte.";
@@ -88,11 +90,12 @@ export function messageLoggerHistoryPage(
     entries: readonly MessageLogEntry[],
     page: number,
     navigate: (nextPage: number) => void,
-    diffOptions: MessageLoggerDiffOptions = {},
+    options: MessageLoggerPageOptions = {},
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
     if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
+    const pageSize = isMessageLoggerPageSize(options.pageSize) ? options.pageSize : messageLoggerPageSizes[0];
     const lastPage = Math.ceil(entries.length / pageSize) - 1;
     const current = Math.min(lastPage, Math.max(0, Number.isFinite(page) ? Math.trunc(page) : 0));
     const start = current * pageSize;
@@ -106,7 +109,7 @@ export function messageLoggerHistoryPage(
         if (!edit && entry.ghostPing === "direct") label = "Mention directe supprimée";
         if (!edit && entry.ghostPing === "general") label = "Mention générale supprimée";
         sections.push({ type: "text", title: label, text: dateLabel(entry.timestamp) });
-        const differences = diffSections(entry, diffOptions);
+        const differences = diffSections(entry, options);
         if (differences) {
             sections.push(...differences);
         } else {
@@ -155,6 +158,10 @@ function parseSearch(input: unknown) {
         if (!operator) { words.push(word); continue; }
         const [, field, value] = operator;
         if (field === "has") {
+            if (value === "link") {
+                filters.push(entry => retainedLink(entry.before) || (entry.kind === "edit" && retainedLink(entry.after)));
+                continue;
+            }
             if (!Object.hasOwn(messageLogMediaKinds, value)) return;
             const bit = messageLogMediaKinds[value as keyof typeof messageLogMediaKinds];
             filters.push(entry => ((messageLogMediaMask(entry.media) ?? 0) & bit) !== 0);
@@ -176,6 +183,10 @@ function parseSearch(input: unknown) {
     return { query, text: filters.length ? words.join(" ") : query, filters };
 }
 
+function retainedLink(text: string | undefined) {
+    return text !== undefined && text !== messageLoggerRedactedText && webLink.test(text);
+}
+
 function matchesRetainedText(text: string | undefined, query: string) {
     return text !== undefined && text !== messageLoggerRedactedText && foldText(text).includes(query);
 }
@@ -185,7 +196,7 @@ export function filteredMessageLoggerHistoryPage(
     filter: MessageLoggerHistoryFilter,
     page: number,
     navigate: (nextPage: number) => void,
-    diffOptions: MessageLoggerDiffOptions = {},
+    options: MessageLoggerPageOptions = {},
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
@@ -194,12 +205,12 @@ export function filteredMessageLoggerHistoryPage(
     if (!search || !isMessageLoggerHistoryKind(kind)) {
         return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
     }
-    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, diffOptions, eraseMessage, eraseDisplayed);
+    if (kind === "all" && !search.query) return messageLoggerHistoryPage(entries, page, navigate, options, eraseMessage, eraseDisplayed);
     const { filters, text } = search;
     const matches = entries.filter(entry => (kind === "all" || entry.kind === kind
         || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
         && filters.every(matchesFilter => matchesFilter(entry))
         && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
     if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
-    return messageLoggerHistoryPage(matches, page, navigate, diffOptions, eraseMessage, eraseDisplayed);
+    return messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);
 }

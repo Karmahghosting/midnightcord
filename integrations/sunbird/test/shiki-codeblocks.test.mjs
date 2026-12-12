@@ -12,14 +12,18 @@ import { registerShikiCodeblocks } from "../shiki-codeblocks.mts";
 const messageId = "123456789012345678";
 const firstAccount = "234567890123456789";
 const secondAccount = "345678901234567890";
+const channelId = "456789012345678901";
+const secondChannel = "567890123456789012";
+const guildId = "678901234567890123";
 const fence = "`".repeat(3);
 
 function context(content, currentUserId = firstAccount) {
-    return { messageId, currentUserId, message: { id: messageId, content } };
+    return { messageId, currentUserId, channelId, guildId, message: { id: messageId, channel_id: channelId, guild_id: guildId, content } };
 }
 
-function fixture({ enabled = true, choose = () => -1, show = () => -1 } = {}) {
+function fixture({ enabled = true, unindent = false, scoped = true, choose = () => -1, show = () => -1 } = {}) {
     let action, switchAccount, unload, setting;
+    let place = { currentUserId: firstAccount, guildId, channelId };
     let removed = 0;
     const settings = { shikiCodeblocksEnabled: false };
     const choices = [];
@@ -34,6 +38,7 @@ function fixture({ enabled = true, choose = () => -1, show = () => -1 } = {}) {
             }
         },
         ui: {
+            ...(scoped && { currentPlace: () => place }),
             addMessageAction(options) {
                 action = options;
                 return () => { removed++; };
@@ -44,10 +49,12 @@ function fixture({ enabled = true, choose = () => -1, show = () => -1 } = {}) {
         },
         onAccountSwitch(handler) { switchAccount = handler; },
         onUnload(handler) { unload = handler; }
-    }, { enabled });
+    }, { enabled }, () => unindent);
     return {
         module, action, setting, choices, sheets, copied, switchAccount, unload,
         removed: () => removed,
+        setPlace(value) { place = { ...place, ...value }; },
+        setUnindent(value) { unindent = value; },
         toggle(value) { settings.shikiCodeblocksEnabled = value; setting.onChange(value); },
         async press(message) { action.onPress(message); await setImmediate(); }
     };
@@ -122,4 +129,60 @@ test("blocks account changes, unloads and disable-reenable from applying a stale
     view.unload();
     view.unload();
     assert.equal(view.removed(), 1);
+});
+
+test("uses the current Unindent setting to preview and copy received code while offering original bytes", async () => {
+    const source = "\tif (x) {\r\n\t\treturn x || y;\r\n\t}\r\n";
+    const expected = "if (x) {\r\n    return x || y;\r\n}\r\n";
+    const message = context(fence + "js\r\n" + source + fence);
+    let choice = 0;
+    const view = fixture({ show: () => choice });
+    assert.equal(view.action.visible(message), true);
+    await view.press(message);
+    view.setUnindent(true);
+    await view.press(message);
+    choice = 1;
+    await view.press(message);
+    assert.deepEqual(view.sheets.map(({ text }) => text), [source, expected, expected]);
+    assert.deepEqual(view.sheets.map(({ options }) => options), [
+        ["Copier le code"],
+        ["Copier le code désindenté", "Copier le code original"],
+        ["Copier le code désindenté", "Copier le code original"]
+    ]);
+    assert.deepEqual(view.copied, [source, expected, source]);
+    const oldHost = fixture({ unindent: true, scoped: false, show: () => 0 });
+    await oldHost.press(message);
+    assert.deepEqual(oldHost.copied, [source]);
+});
+
+test("rechecks the foreground, content and Unindent toggle before copying from a pending preview", async () => {
+    for (const change of [
+        view => view.setPlace({ channelId: secondChannel }),
+        view => view.setPlace({ currentUserId: secondAccount }),
+        view => view.setPlace({ guildId: null }),
+        view => view.setUnindent(false),
+        (_, message) => { message.message.content = "edited message"; }
+    ]) {
+        let resume;
+        const view = fixture({ unindent: true, show: () => new Promise(resolve => { resume = resolve; }) });
+        const message = context(fence + "\n  code\n" + fence);
+        const pending = view.press(message);
+        assert.equal(view.sheets[0].text, "code\n");
+        change(view, message);
+        resume(0);
+        await pending;
+        assert.deepEqual(view.copied, []);
+    }
+});
+
+test("ignores hidden messages and a forged channel before opening the sheet", async () => {
+    const view = fixture({ unindent: true });
+    const text = fence + "\n  code\n" + fence;
+    for (const overrides of [{ flags: 1 << 6 }, { deleted: true }, { channel_id: secondChannel }]) {
+        const message = context(text);
+        Object.assign(message.message, overrides);
+        assert.equal(view.action.visible(message), false);
+        await view.press(message);
+    }
+    assert.deepEqual(view.sheets, []);
 });

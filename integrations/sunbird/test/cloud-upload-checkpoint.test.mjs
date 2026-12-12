@@ -190,14 +190,33 @@ test("the complete known native settings catalog fits the bound without plaintex
     const fields = Object.fromEntries([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => [
         key, { local: codec.fingerprint(key, unique), remote: codec.fingerprint(key, null), conflict: true }
     ]));
+    const kept = fields.betterRoleDotEnabled.local;
+    fields.betterRoleDotEnabled = { local: kept, remote: kept, conflict: true };
     const encoded = codec.encode({ etag, fields });
     assert.ok(encoded.length < 32 * 1024);
     assert.ok(!encoded.includes(unique));
     const compact = JSON.parse(encoded);
-    assert.equal(compact.version, 2);
-    assert.deepEqual(compact.fields.unindentEnabled, [fields.unindentEnabled.local, fields.unindentEnabled.remote, true]);
+    assert.equal(compact.version, 3);
+    assert.equal(compact.fields.unindentEnabled, fields.unindentEnabled.local + fields.unindentEnabled.remote + "!");
+    assert.equal(compact.fields.betterRoleDotEnabled, kept + "!");
     assert.deepEqual(codec.decode(encoded), { etag, fields });
     assert.equal(codec.encode({ etag, fields: Object.fromEntries(Object.entries(fields).reverse()) }), encoded);
-    compact.fields.unindentEnabled[2] = false;
+    compact.fields.unindentEnabled = compact.fields.unindentEnabled.slice(0, -1);
+    assert.equal(codec.decode(JSON.stringify(compact)), null);
+});
+
+test("older compact receipts remain authenticated and decodable", t => {
+    const { codec } = fixture(t);
+    const keys = [...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => key).slice(0, 250);
+    const fields = Object.fromEntries(keys.map(key => [
+        key, { local: codec.fingerprint(key, true), remote: codec.fingerprint(key, null), conflict: true }
+    ]));
+    const encoded = codec.encode({ etag, fields });
+    const compact = JSON.parse(encoded);
+    assert.equal(compact.version, 2);
+    const [key] = keys;
+    assert.deepEqual(compact.fields[key], [fields[key].local, fields[key].remote, true]);
+    assert.deepEqual(codec.decode(encoded), { etag, fields });
+    compact.fields[key][2] = false;
     assert.equal(codec.decode(JSON.stringify(compact)), null);
 });

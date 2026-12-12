@@ -4,6 +4,7 @@ import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeF
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { isGhostedAge } from "./ghosted-options.mjs";
+import { isMessageLoggerPageSize } from "./message-logger-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
@@ -57,6 +58,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     QuickReply: "quickReplyEnabled",
+    NoReplyMention: "noReplyMentionEnabled",
     CopyFileContents: "copyFileContentsEnabled",
     CopyProfileColors: "copyProfileColorsEnabled",
     DownloadAllAttachments: "downloadAllAttachmentsEnabled",
@@ -104,6 +106,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     BetterGifAltText: "betterGifAltTextEnabled",
     BetterInvites: "betterInvitesEnabled",
     BetterBlockedUsers: "betterBlockedUsersEnabled",
+    BetterRoleDot: "betterRoleDotEnabled",
     BetterRoleContext: "betterRoleContextEnabled",
     BetterSessions: "betterSessionsEnabled",
     GameActivityToggle: "gameActivityToggleEnabled",
@@ -201,6 +204,18 @@ export function isSnowflake(value) {
         && (value.length < 20 || value <= "18446744073709551615");
 }
 
+/** @param {unknown} value @returns {Set<string> | undefined} */
+export function parseReplyMentionIds(value) {
+    if (typeof value !== "string" || value.length > 1024 || /[^\d, \t\r\n]/.test(value)) return;
+    const ids = value.split(/[, \t\r\n]+/).filter(Boolean);
+    if (ids.length <= 48 && ids.every(isSnowflake)) return new Set(ids);
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isPortableReplyMentionIds(value) {
+    return parseReplyMentionIds(value) !== undefined;
+}
+
 /** @param {unknown} value @returns {value is string} */
 export function isPortableMessageNotifierUsers(value) {
     if (typeof value !== "string" || value.length > 704 || /[^\d, ]/.test(value)) return false;
@@ -265,6 +280,12 @@ export const portableSettingFields = [
     { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
     { plugin: "MessageLogger", option: "separatedDiffs", key: "messageLoggerSeparatedDiffs" },
     { plugin: "MessageLoggerEnhanced", option: "sortNewest", key: "messageLoggerSortNewest" },
+    { plugin: "MessageLoggerEnhanced", option: "messagesToDisplayAtOnceInLogs", key: "messageLoggerPageSize",
+        validateNumber: isMessageLoggerPageSize, nativeNumericSelect: true },
+    { plugin: "NoReplyMention", option: "userList", key: "noReplyMentionUserList", validateText: isPortableReplyMentionIds },
+    { plugin: "NoReplyMention", option: "roleList", key: "noReplyMentionRoleList", validateText: isPortableReplyMentionIds },
+    { plugin: "NoReplyMention", option: "shouldPingListed", key: "noReplyMentionShouldPingListed" },
+    { plugin: "NoReplyMention", option: "inverseShiftReply", key: "noReplyMentionInverseShiftReply" },
     { plugin: "QuickReply", option: "ignoreBlockedAndIgnored", key: "quickReplyIgnoreBlockedAndIgnored" },
     { plugin: "QuickReply", option: "shouldMention", key: "quickReplyShouldMention",
         validateNumber: value => Number.isInteger(value) && value >= 0 && value <= 2, nativeNumericSelect: true },

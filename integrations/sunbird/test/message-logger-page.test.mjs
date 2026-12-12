@@ -303,3 +303,41 @@ test("media searches compose with status and retained text and never guess from 
         assert.equal(search(invalid)[0].text, "Le filtre du journal est invalide.");
     }
 });
+
+test("bounds user page sizes and archives only the exact filtered rows of the page", () => {
+    const source = Array.from({ length: 11 }, (_, i) => ({
+        ...edit,
+        messageId: String(623456789012345678n + BigInt(i)),
+        before: `Groupe ${i % 2 ? "hors filtre" : "choisi"} ${i}`
+    }));
+    const selections = [];
+    const shown = filteredMessageLoggerHistoryPage(source, { kind: "edit", query: "choisi" }, 0, assert.fail, { pageSize: 5 },
+        assert.fail, values => selections.push(values));
+    assert.equal(shown.sections[0].text, "Page 1 sur 2");
+    assert.deepEqual(shown.sections.filter(section => section.title === "Avant").map(row => row.text),
+        ["Groupe choisi 0", "Groupe choisi 2", "Groupe choisi 4", "Groupe choisi 6", "Groupe choisi 8"]);
+    shown.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Effacer les messages affichés").onPress();
+    assert.deepEqual(selections, [[source[0].messageId, source[2].messageId, source[4].messageId, source[6].messageId, source[8].messageId]]);
+    for (const bad of [0, -2, 100, Infinity, "5"]) {
+        const defaultPage = messageLoggerHistoryPage(source, 0, assert.fail, { pageSize: bad });
+        assert.equal(defaultPage.sections[0].text, "Page 1 sur 4");
+        assert.equal(defaultPage.sections.filter(row => row.title === "Avant").length, 3);
+    }
+});
+
+test("has:link checks retained visible HTTP and web text without reading hidden previews", () => {
+    const source = [
+        { ...edit, before: "texte", after: "Guide [abordé](HTTPS://example.invalid/guide)" },
+        { ...edit, before: "Guide www.example.invalid.", after: "texte" },
+        { ...edit, before: "fichier.png /docs/a", after: "ftp://example.invalid/a" },
+        { ...edit, before: "https://foo@example.invalid", after: "https:///example.invalid" },
+        { ...edit, before: messageLoggerRedactedText, after: messageLoggerRedactedText, media: 8 },
+        { ...edit, kind: "delete", before: "aucun lien mémorisé", after: "https://example.invalid/ignored" }
+    ];
+    const search = (query, kind = "all") => filteredMessageLoggerHistoryPage(source, { kind, query }, 0, assert.fail).sections;
+    assert.equal(normalizeMessageLoggerQuery("has:LINK guide"), "has:link guide");
+    assert.deepEqual(search("has:link guide").filter(row => row.title === "Avant").map(row => row.text),
+        ["texte", "Guide www.example.invalid."]);
+    assert.equal(search("has:link", "delete")[0].text, "Aucun message ne correspond au filtre.");
+    assert.equal(search("has:embed has:link")[0].text, "Aucun message ne correspond au filtre.");
+});

@@ -11,6 +11,7 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
+import { isMessageLoggerPageSize, messageLoggerPageSizes } from "./message-logger-options.mjs";
 import {
     filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerMaxQueryLength,
     messageLoggerRedactedText, normalizeMessageLoggerQuery,
@@ -58,11 +59,12 @@ type CommandOption = { name: string; description: string; type: "text"; maxLengt
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
     "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreSelf" | "ignoreSelfEdits" | "showEditDiffs" | "separatedDiffs" | "sortNewest", boolean
->> & Partial<Record<MessageLoggerExclusionKey, string>>;
+>> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; };
 type SettingKey = "messageLoggerEnabled" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
     | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
+type Select = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting = "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions";
 type ArchiveAction = "save" | "open" | "erase";
@@ -73,8 +75,9 @@ type HistoryPage = {
 };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch> & Record<"messageLoggerOpen" | "messageLoggerClear", SettingButton>
-        & Partial<Record<LocalSetting, SettingButton>>):
-        Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean>> & { messageLoggerSortNewest: boolean; }; };
+        & Partial<Record<LocalSetting, SettingButton>> & { messageLoggerPageSize: Select; }):
+        Readonly<Record<Exclude<SettingKey, "messageLoggerSortNewest">, boolean> & { messageLoggerPageSize: string; }>
+        & { messageLoggerSortNewest: boolean; }; };
     commands?: { register(command: {
         name: string; description: string; subcommands: { name: string; description: string; options?: CommandOption[]; }[];
         execute(args: string, context: Context): void;
@@ -169,6 +172,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         messageLoggerSortNewest: {
             type: "switch", title: "Afficher les événements les plus récents d’abord", default: preferences.sortNewest !== false, onChange: close
+        },
+        messageLoggerPageSize: {
+            type: "select", title: "Événements par page dans le journal",
+            default: String(isMessageLoggerPageSize(preferences.pageSize) ? preferences.pageSize : messageLoggerPageSizes[0]),
+            options: messageLoggerPageSizes.map(size => ({ label: String(size), value: String(size) })), onChange: close
         },
         ...(canStoreExclusions && ui.supportsRevocablePageInput === true && {
             messageLoggerEditExclusions: { type: "button" as const, title: exclusionsTitle, onPress: openExclusions }
@@ -335,14 +343,15 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             entries.sort(newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
             const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                 showEditDiffs: settings.messageLoggerShowEditDiffs,
-                separatedDiffs: settings.messageLoggerSeparatedDiffs
+                separatedDiffs: settings.messageLoggerSeparatedDiffs,
+                pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize)
             },
             stored && (messageId => { void eraseSavedMessages(stored, [messageId], position, selection, isCurrent); }),
             stored && (messageIds => { void eraseSavedMessages(stored, messageIds, position, selection, isCurrent); }));
             const spec: HistoryPage = { ...rendered, ...(stored && { title: "Historique enregistré de ce salon" }) };
             if (ui.supportsRevocablePageInput === true) spec.sections.push({
                 type: "text", text: "Filtre par auteur (from:ID), message (message:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) "
-                    + "ou média (has:attachment, has:image, has:video, has:embed)."
+                    + "ou contenu (has:attachment, has:image, has:video, has:embed, has:link)."
             }, {
                 type: "input", label: "Rechercher dans le journal", maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {

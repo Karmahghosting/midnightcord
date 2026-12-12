@@ -60,18 +60,22 @@ function isSnowflake(value: unknown): value is string {
     return typeof value === "string" && /^\d{17,20}$/.test(value);
 }
 
+export function unindentCodeBody(text: string) {
+    const body = text.replace(/\t/g, "    ");
+    const linesWithText = body.match(/^ *(?=\S)/gm);
+    const indent = linesWithText?.reduce((minimum, spaces) => Math.min(minimum, spaces.length), Infinity) ?? 0;
+    return indent
+        ? body.replace(/^ +/gm, spaces => spaces.length >= indent ? spaces.slice(indent) : spaces)
+        : body;
+}
+
 function unindentCode(text: string) {
     const firstBreak = text.indexOf("\n");
     const lastBreak = text.lastIndexOf("\n");
     const closingPadding = text.slice(lastBreak + 1);
     if (firstBreak === -1 || !/^[ \t]*$/.test(closingPadding)) return text;
 
-    const body = text.slice(firstBreak + 1, lastBreak + 1).replace(/\t/g, "    ");
-    const linesWithText = body.match(/^ *(?=\S)/gm);
-    const indent = linesWithText?.reduce((minimum, spaces) => Math.min(minimum, spaces.length), Infinity) ?? 0;
-    const trimmed = indent
-        ? body.replace(/^ +/gm, spaces => spaces.length >= indent ? spaces.slice(indent) : spaces)
-        : body;
+    const trimmed = unindentCodeBody(text.slice(firstBreak + 1, lastBreak + 1));
     return text.slice(0, firstBreak + 1) + trimmed + closingPadding;
 }
 
