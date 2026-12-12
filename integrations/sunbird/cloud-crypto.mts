@@ -88,18 +88,23 @@ export function decodeSunbirdCloudText(bytes: Uint8Array) {
     return chunks.join("");
 }
 
-function encodePlaintext(text: string) {
-    if (text.length > maxPlaintextBytes) throw new Error("La sauvegarde Cloud dépasse la taille maximale.");
-    if (typeof TextEncoder === "function") return new TextEncoder().encode(text);
+export function encodeSunbirdText(text: string, maxBytes: number) {
+    if (text.length > maxBytes) return;
+    if (typeof TextEncoder === "function") {
+        const bytes = new TextEncoder().encode(text);
+        if (bytes.length <= maxBytes) return bytes;
+        bytes.fill(0);
+        return;
+    }
 
     // QuickJS only guarantees the ECMAScript URI codecs.
     const encoded = encodeURIComponent(text);
-    const bytes = new Uint8Array(Math.min(encoded.length, maxPlaintextBytes));
+    const bytes = new Uint8Array(Math.min(encoded.length, maxBytes));
     let length = 0;
     for (let index = 0; index < encoded.length; index++) {
         if (length === bytes.length) {
             bytes.fill(0);
-            throw new Error("La sauvegarde Cloud dépasse la taille maximale.");
+            return;
         }
         if (encoded[index] === "%") {
             bytes[length++] = Number.parseInt(encoded.slice(index + 1, index + 3), 16);
@@ -109,6 +114,12 @@ function encodePlaintext(text: string) {
         }
     }
     return bytes.subarray(0, length);
+}
+
+function encodePlaintext(text: string) {
+    const bytes = encodeSunbirdText(text, maxPlaintextBytes);
+    if (!bytes) throw new Error("La sauvegarde Cloud dépasse la taille maximale.");
+    return bytes;
 }
 
 function signGifTeamsRecord(encryptionKey: Uint8Array, info: Uint8Array, message: string) {
@@ -215,7 +226,6 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
             if (!authorization) throw new Error("Session Cloud fermée.");
             const plaintext = encodePlaintext(text);
             try {
-                if (plaintext.length > maxPlaintextBytes) throw new Error("La sauvegarde Cloud dépasse la taille maximale.");
                 const nonce = nonceSource();
                 if (!(nonce instanceof Uint8Array) || nonce.length !== ivLength || nonce.every(byte => byte === 0)) {
                     throw new Error("La source d’aléa Cloud est indisponible.");

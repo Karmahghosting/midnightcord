@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
 import { profileExportBytes, profileFieldLabels, safeProfileName, usableProfile, validateStoredProfile, type ProfileFields } from "./save-profile-fields.mts";
 
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
@@ -13,7 +14,9 @@ export interface ProfilePresetHost {
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui: {
         supportsRevocablePageInput?: true;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): { revoke(): void; };
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): { revoke(): void; };
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         toast?(text: string): void;
     };
 }
@@ -54,11 +57,50 @@ function timestamp(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value < maxDate;
 }
 
+function exportTimestamp(value: unknown) {
+    if (typeof value !== "string" || value.length !== 24) return;
+    const time = Date.parse(value);
+    if (timestamp(time) && new Date(time).toISOString() === value) return time;
+}
+
+function readProfileExport(file: Uint8Array, accountId: string): Preset | undefined {
+    if (!file.length || file.length > wireLimit) return;
+    let data: unknown;
+    try { data = JSON.parse(decodeSunbirdCloudText(file)); } catch { return; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const raw = data as Record<string, unknown>;
+    if (raw.version !== 1 || raw.accountId !== accountId) return;
+    const named = raw.source === "sunbird-profile-preset";
+    if (!named && raw.source !== "sunbird-current-user-cache") return;
+    const fields = ["version", "source", "accountId", "exportedAt", "profile"];
+    if (named) fields.push("name", "savedAt");
+    const keys = Object.keys(raw);
+    if (keys.length !== fields.length || keys.some(key => !fields.includes(key))) return;
+    const exportedAt = exportTimestamp(raw.exportedAt);
+    const savedAt = named ? exportTimestamp(raw.savedAt) : exportedAt;
+    const name = named ? presetName(raw.name) : "Profil importé";
+    const profile = validateStoredProfile(raw.profile);
+    if (exportedAt && savedAt && name && profile && (!named || name === raw.name)) return { name, savedAt, profile };
+}
+
 function formatField(field: keyof ProfileFields, value: ProfileFields[keyof ProfileFields]) {
     if (value === undefined) return "Indisponible";
     if (value === null) return "Absent";
     if (field === "accentColor" && typeof value === "number") return "#" + value.toString(16).padStart(6, "0").toUpperCase();
     return String(value);
+}
+
+function profileSections(profile: ProfileFields, comparison?: ProfileFields): Section[] {
+    const sections: Section[] = [];
+    for (const field of Object.keys(profileFieldLabels) as (keyof ProfileFields)[]) {
+        const before = profile[field];
+        const after = comparison?.[field];
+        if (before === undefined && after === undefined) continue;
+        const text = comparison ? "Sauvegarde · " + formatField(field, before) + "\nProfil actuel · " + formatField(field, after)
+            : formatField(field, before);
+        sections.push({ type: "text", title: profileFieldLabels[field], text });
+    }
+    return sections;
 }
 
 export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: Dependencies) {
@@ -67,13 +109,14 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
         || typeof storage?.get !== "function" || typeof storage.set !== "function") return;
     const store = storage;
     const open = ui.openRevocablePage.bind(ui);
+    const choose = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const { foreground, cacheProfile, confirm, offer, now } = dependencies;
     let session: Session | undefined;
     let view: object | undefined;
     let operation: object | undefined;
     let page: ReturnType<typeof open> | undefined;
-    let saving = false;
+    let fileDialogOpen = false;
 
     function notify(text: string) {
         try { ui.toast?.(text); } catch { }
@@ -148,7 +191,12 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
         close();
         const ticket = view = {};
         const valid = () => view === ticket && live(expected);
-        const shown = open({ title, sections: build(valid) });
+        const shown = open({
+            title, sections: build(valid),
+            ...(ui.supportsRevocablePageOnClose === true && { onClose() {
+                if (view === ticket && session === expected) revoke();
+            } })
+        });
         if (valid()) page = shown;
         else shown.revoke();
     }
@@ -205,6 +253,25 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
             }));
             if (buttons.length) sections.push({ type: "buttons", buttons });
             const navigation: Button[] = [];
+            if (choose) navigation.push({ label: "Importer un profil", onPress() {
+                void run(expected, valid, async current => {
+                    if (fileDialogOpen) return;
+                    fileDialogOpen = true;
+                    let file: Uint8Array | null = null;
+                    let imported: Preset | undefined;
+                    try {
+                        file = await choose({ maxBytes: wireLimit });
+                        if (!file || !current()) return;
+                        imported = readProfileExport(file, expected.accountId);
+                    } finally {
+                        file?.fill(0);
+                        fileDialogOpen = false;
+                    }
+                    if (!imported) return notify("Ce fichier doit être une sauvegarde Sunbird valide de ton compte Discord actif.");
+                    if (!await verified(expected, current) || !current() || !sameSnapshot(expected, snapshot, position)) return;
+                    reviewImport(expected, snapshot, imported, position);
+                });
+            } });
             const flip = (next: number) => navigate(valid, () => showList(expected, read(expected.accountId), next));
             if (position > 0) navigation.push({ label: "Page précédente", onPress() { flip(position - 1); } });
             if (position < last) navigation.push({ label: "Page suivante", onPress() { flip(position + 1); } });
@@ -213,19 +280,44 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
         });
     }
 
+    function reviewImport(expected: Session, snapshot: Snapshot, imported: Preset, position: number) {
+        present(expected, valid => [
+            { type: "text", title: "Importer un profil", text: "Vérifie les champs avant d’ajouter ce profil à tes sauvegardes sur cet appareil." },
+            ...profileSections(imported.profile),
+            { type: "input", label: "Enregistrer l’importation sous ce nom", initial: imported.name, maxLength: nameLimit, onSubmit(text) {
+                void run(expected, valid, async current => {
+                    const name = presetName(text);
+                    if (!name) return notify("Saisis un nom de 1 à 64 caractères pour cette sauvegarde.");
+                    if (!sameSnapshot(expected, snapshot, position)) return;
+                    const existing = snapshot.presets.find(preset => nameKey(preset.name) === nameKey(name));
+                    if (existing) {
+                        const choice = await confirm({
+                            title, text: "Remplacer la sauvegarde locale « " + existing.name + " » par le profil importé ?",
+                            options: ["Remplacer la sauvegarde", "Annuler"]
+                        });
+                        if (choice !== 0 || !current()) return;
+                    } else if (snapshot.presets.length >= presetLimit) {
+                        return notify("Supprime un profil avant d’en enregistrer un nouveau.");
+                    }
+                    if (!await verified(expected, current) || !current()) return;
+                    const preset = { ...imported, name };
+                    const next = existing ? snapshot.presets.map(other => other === existing ? preset : other)
+                        : [preset, ...snapshot.presets];
+                    if (write(expected, snapshot, next, existing ? position : 0)) notify("Profil importé.");
+                });
+            } },
+            { type: "buttons", buttons: [{ label: "Retour aux profils", onPress() {
+                navigate(valid, () => showList(expected, read(expected.accountId), position));
+            } }] }
+        ]);
+    }
+
     function details(expected: Session, snapshot: Snapshot, preset: Preset, position: number, comparison?: ProfileFields) {
         present(expected, valid => {
             const sections: Section[] = [
-                { type: "text", title: preset.name, text: "Enregistré le " + new Date(preset.savedAt).toISOString().slice(0, 10) + " (UTC)" }
+                { type: "text", title: preset.name, text: "Enregistré le " + new Date(preset.savedAt).toISOString().slice(0, 10) + " (UTC)" },
+                ...profileSections(preset.profile, comparison)
             ];
-            for (const field of Object.keys(profileFieldLabels) as (keyof ProfileFields)[]) {
-                const before = preset.profile[field];
-                const after = comparison?.[field];
-                if (before === undefined && after === undefined) continue;
-                const text = comparison ? "Sauvegarde · " + formatField(field, before) + "\nProfil actuel · " + formatField(field, after)
-                    : formatField(field, before);
-                sections.push({ type: "text", title: profileFieldLabels[field], text });
-            }
             const list = () => showList(expected, read(expected.accountId), position);
             sections.push({ type: "input", label: "Renommer le profil", initial: preset.name, maxLength: nameLimit, onSubmit(text) {
                 void run(expected, valid, async current => {
@@ -250,11 +342,11 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
                 } },
                 ...(offer ? [{ label: "Exporter le JSON", onPress() {
                     void run(expected, valid, async current => {
-                        if (saving || !await verified(expected, current) || !current() || !sameSnapshot(expected, snapshot, position)) return;
+                        if (fileDialogOpen || !await verified(expected, current) || !current() || !sameSnapshot(expected, snapshot, position)) return;
                         const exportedAt = new Date(now()).toISOString();
                         const bytes = profileExportBytes({ version: 1, source: "sunbird-profile-preset", accountId: expected.accountId,
                             name: preset.name, savedAt: new Date(preset.savedAt).toISOString(), exportedAt, profile: preset.profile });
-                        saving = true;
+                        fileDialogOpen = true;
                         try {
                             const result = await offer({ filename: "midnightcord-profil-" + exportedAt.slice(0, 10) + ".json", data: bytes });
                             if (!current() || result === "cancelled") return;
@@ -263,7 +355,7 @@ export function createSaveProfilePresets(host: ProfilePresetHost, dependencies: 
                             else notify("Impossible d’enregistrer la sauvegarde avec le sélecteur Sunbird.");
                         } finally {
                             bytes.fill(0);
-                            saving = false;
+                            fileDialogOpen = false;
                         }
                     });
                 } }] : []),

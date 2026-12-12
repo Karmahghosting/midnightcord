@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
+import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mjs";
 import { decryptMessageBytes, encryptMessageBytes, type EncryptedMessageCrypto, parseEncryptedMessage } from "./encrypted-message-codec.mts";
 import { defaultEncryptedMessageIterations, encryptedMessageIterations, isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { maxLocalPassphraseFileBytes, takeLocalPassphrase, takeLocalPassphraseBytes } from "./local-passphrase.mts";
@@ -21,7 +21,11 @@ type IterationSelect = { type: "select"; title: string; default: string; options
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type FileAction = "ouvrir" | "chiffrer";
 type Page = { revoke(): void; };
-type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
+type Button = { label: string; onPress(): void; };
+type Section =
+    | { type: "text"; text: string; }
+    | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; };
 type Unregister = (() => void) | void;
 interface Host {
     settings: {
@@ -32,6 +36,7 @@ interface Host {
             encryptedMessageAcceptLegacy: Switch;
             encryptedMessageOpenSession?: SettingButton;
             encryptedMessageEncryptFile?: SettingButton;
+            encryptedMessageCompose?: SettingButton;
             encryptedMessageCloseSession: SettingButton;
         }): {
             readonly encryptedMessageEnabled: boolean;
@@ -52,7 +57,9 @@ interface Host {
         currentPlace?(): Context;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         addMessageAction(options: { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; }): Unregister;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         copy?(text: string): void;
         toast?(message: string): void;
     };
@@ -72,6 +79,8 @@ interface Preferences { enabled?: boolean; pbkdf2Iterations?: number; urlSafeBas
 const commandName = "midnightcord-message-secret";
 const sessionMs = 10 * 60_000;
 const pageMs = 30_000;
+const composePageMs = 2 * 60_000;
+const composeMaxLength = 1024;
 const maxArmedChannels = 8;
 const maxMessageBytes = 1400;
 const maxMessageFileBytes = maxMessageBytes + 3;
@@ -125,6 +134,9 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
     let account: string | null | undefined;
     let view: { guard: ChannelGuard; page: Page; } | undefined;
     let picker: { scope: Scope; } | undefined;
+    const compose = ui.supportsRevocablePageInput === true
+        ? { label: "Composer un message chiffré", onPress: openComposer }
+        : undefined;
     const settings = host.settings.define({
         encryptedMessageEnabled: { type: "switch", title: "Messages chiffrés", default: defaults.enabled === true, onChange: reset },
         encryptedMessageIterations: {
@@ -146,6 +158,7 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
                 type: "button" as const, title: "Chiffrer un fichier texte pour le salon actif", onPress() { void selectFile("chiffrer"); }
             }
         }),
+        ...(compose && { encryptedMessageCompose: { type: "button", title: compose.label, onPress: compose.onPress } }),
         encryptedMessageCloseSession: {
             type: "button", title: "Fermer la session de chiffrement dans le salon actif",
             onPress() {
@@ -195,15 +208,52 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
         return lease;
     }
 
-    function present(guard: ChannelGuard, lease: Lease, title: string, sections: Section[]) {
+    function present(guard: ChannelGuard, lease: Lease, title: string, sections: Section[], duration = pageMs) {
         if (!isHere(guard) || currentLease(guard) !== lease) return;
         clearPage();
-        const page = open({ title, sections });
-        if (!isHere(guard) || currentLease(guard) !== lease) { page.revoke(); return; }
-        const displayed = view = { guard, page };
-        const expire = () => { if (view === displayed) clearPage(); };
-        void wait(pageMs).then(expire, expire);
+        let displayed: typeof view;
+        let dismissed = false;
+        const expire = () => { if (displayed && view === displayed) clearPage(); };
+        const page = open({
+            title, sections,
+            ...(ui.supportsRevocablePageOnClose === true && { onClose() { dismissed = true; expire(); } })
+        });
+        if (dismissed || !isHere(guard) || currentLease(guard) !== lease) { page.revoke(); return; }
+        displayed = view = { guard, page };
+        void wait(duration).then(expire, expire);
         return displayed;
+    }
+
+    function openComposer() {
+        if (!enabled()) return;
+        const scope = scopeFrom(getPlace());
+        if (!scope || !isHere(scope)) { notify("Ouvre le salon dans lequel tu veux préparer ton message."); return; }
+        const guard = getGuard(scope);
+        const lease = guard && currentLease(guard);
+        if (!guard || !lease) { notify("Ouvre d’abord une session de chiffrement dans ce salon."); return; }
+        let page: typeof view;
+        try {
+            page = present(guard, lease, "Composer un message chiffré", [
+                { type: "text", text: "Saisis ton texte sur une seule ligne. Tu pourras copier le résultat chiffré pour l’envoyer." },
+                { type: "input", label: "Saisir le texte à chiffrer", maxLength: composeMaxLength, onSubmit(text) {
+                    if (!page || view !== page) return;
+                    if (!isHere(guard) || currentLease(guard) !== lease) { clearPage(); return; }
+                    if (typeof text !== "string" || text.length > composeMaxLength || !text.trim()
+                        || /[\0\r\n\u0085\u2028\u2029\uD800-\uDFFF]/u.test(text)) {
+                        notify("Saisis une seule ligne de texte ou choisis un fichier texte.");
+                        return;
+                    }
+                    const bytes = encodeSunbirdText(text, maxMessageBytes);
+                    if (!bytes) {
+                        notify("Le texte dépasse 1 400 octets. Raccourcis-le et réessaie.");
+                        return;
+                    }
+                    try { prepareMessage(guard, lease, bytes); }
+                    catch { if (isHere(scope)) notify("Impossible de chiffrer le texte."); }
+                    finally { bytes.fill(0); }
+                } }
+            ], composePageMs);
+        } catch { if (isHere(scope)) notify("Impossible d’ouvrir la saisie du message chiffré."); }
     }
 
     function prepareMessage(guard: ChannelGuard, lease: Lease, plaintext: Uint8Array) {
@@ -330,7 +380,8 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
             data = await chooseFile({ maxBytes: operation === "ouvrir" ? maxLocalPassphraseFileBytes : maxMessageFileBytes });
             if (data === null || !stillSelected()) return;
             if (operation === "ouvrir") {
-                await openSession(scope, takeLocalPassphraseBytes(data), notify, "Utilise « Chiffrer un fichier texte pour le salon actif » dans les paramètres.");
+                const action = compose?.label ?? "Chiffrer un fichier texte pour le salon actif";
+                await openSession(scope, takeLocalPassphraseBytes(data), notify, `Utilise « ${action} » dans les paramètres.`);
             } else {
                 encryptFile(scope, takeLocalMessageBytes(data), notify, lease);
             }
@@ -390,7 +441,10 @@ export function registerEncryptedMessage(host: Host, prepareCrypto: () => Promis
 
     return {
         title: "EncryptedMessage",
-        description: "Prépare des messages chiffrés depuis un fichier local et les déchiffre depuis le menu d’un message.",
-        enabledSetting: "encryptedMessageEnabled"
+        description: compose
+            ? "Prépare des messages chiffrés depuis la saisie native ou un fichier local. Déchiffre-les depuis le menu d’un message."
+            : "Prépare des messages chiffrés depuis un fichier local et les déchiffre depuis le menu d’un message.",
+        enabledSetting: "encryptedMessageEnabled",
+        ...(compose && { buttons: [compose] })
     };
 }

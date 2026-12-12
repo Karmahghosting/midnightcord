@@ -23,6 +23,7 @@ import { startMidnightcord } from "./index.mjs";
 import { registerJumpTo } from "./jump-to.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerMemberCount } from "./member-count.mts";
+import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
@@ -37,6 +38,7 @@ import { registerReviewDb } from "./review-db.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
+import { registerServerSearch } from "./server-search.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
@@ -77,6 +79,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
+        [registerMessageLinkEmbeds(host, preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [registerMessageLogger(host, preferences.MessageLogger), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
@@ -91,6 +94,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
+        [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
         [registerTimezones(host, moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],

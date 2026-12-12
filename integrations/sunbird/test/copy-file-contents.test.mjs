@@ -22,8 +22,11 @@ const attachmentData = new TextEncoder().encode(attachmentText);
 const signature = `?is=123&hm=${"b".repeat(64)}&ex=abc`;
 const address = `https://cdn.discordapp.com/attachments/${channelId}/${attachmentId}/Mon%20fichier.txt${signature}`;
 
-function fixture(defaults, { platform = "windows", choices = [], initialPlace, revocable = false, responses, chooser = true } = {}) {
-    let definition;
+function fixture(defaults, {
+    platform = "windows", choices = [], initialPlace, revocable = false, responses, chooser = true,
+    pickLocal, commands = true, nativeClose = false
+} = {}) {
+    let definition, openLocal;
     let command;
     let action;
     let cleanup;
@@ -37,6 +40,7 @@ function fixture(defaults, { platform = "windows", choices = [], initialPlace, r
     const fetches = [];
     const pages = [];
     const pickers = [];
+    const localPickers = [];
     const toasts = [];
     const module = registerCopyFileContents({
         platform,
@@ -45,22 +49,25 @@ function fixture(defaults, { platform = "windows", choices = [], initialPlace, r
             return Promise.resolve(responses.shift());
         } : undefined,
         settings: {
-            define({ copyFileContentsEnabled }) {
+            define({ copyFileContentsEnabled, copyFileContentsOpen }) {
                 definition = copyFileContentsEnabled;
+                openLocal = copyFileContentsOpen;
                 stored.copyFileContentsEnabled = definition.default;
                 return stored;
             }
         },
-        commands: {
+        ...(commands && { commands: {
             register(value) {
                 assert.equal(command, undefined);
                 command = value;
                 registrations++;
                 return () => { command = undefined; };
             }
-        },
+        } }),
         ui: {
             ...(initialPlace && { currentPlace() { return currentPlace; } }),
+            ...(nativeClose && { supportsRevocablePageOnClose: true }),
+            ...(pickLocal && { chooseLocalFiles(options) { localPickers.push(options); return pickLocal(); } }),
             addMessageAction(value) {
                 action = value;
                 return () => { action = undefined; };
@@ -85,7 +92,7 @@ function fixture(defaults, { platform = "windows", choices = [], initialPlace, r
         onUnload(handler) { cleanup = handler; }
     }, defaults);
     return {
-        module, sheets, replies, copied, fetches, pages, pickers, toasts,
+        module, sheets, replies, copied, fetches, pages, pickers, localPickers, toasts, openLocal,
         get action() { return action; },
         get command() { return command; },
         get registrations() { return registrations; },
@@ -317,4 +324,100 @@ test("the native local-file command resolves a null account and revokes its prev
     await tool.execute(data, null, channelId);
     assert.equal(tool.pages.length, 1);
     assert.deepEqual(tool.copied, ["un texte local"]);
+});
+
+test("native settings and Backpack preview one selected text file without a command or network request", async () => {
+    const text = "Équipe 👋\r\n**brut** <@123>\n\tfin\n";
+    const first = new TextEncoder().encode("\uFEFF" + text);
+    const second = Uint8Array.from(first);
+    const files = [
+        [{ filename: "Notes personnelles.log", data: first }],
+        [{ filename: "C:\\private-folder\\notes.log", data: second }]
+    ];
+    const tool = fixture({}, {
+        initialPlace: place, revocable: true, nativeClose: true, commands: false, responses: [],
+        pickLocal: async () => files.shift()
+    });
+    const action = tool.module.buttons[0];
+    assert.equal(tool.command, undefined);
+    assert.equal(action.label, "Prévisualiser un fichier texte local");
+    assert.equal(tool.openLocal.title, action.label);
+    tool.openLocal.onPress();
+    assert.match(tool.toasts.at(-1), /Active la copie/u);
+    assert.deepEqual(tool.localPickers, []);
+    tool.set(true);
+
+    tool.openLocal.onPress();
+    await setImmediate();
+    assert.deepEqual(tool.localPickers, [{ maxBytes: 24 * 1024, maxFiles: 1 }]);
+    assert.deepEqual(tool.pages[0].sections[0], { type: "text", title: "Notes personnelles.log", text });
+    assert.ok(first.every(byte => byte === 0));
+    assert.deepEqual(tool.copied, []);
+    const original = previewButton(tool.pages[0], "Copier le texte");
+    original.onPress();
+    assert.deepEqual(tool.copied, [text]);
+    tool.pages[0].onClose();
+    original.onPress();
+    assert.deepEqual(tool.copied, [text]);
+
+    action.onPress();
+    await setImmediate();
+    assert.deepEqual(tool.pages[1].sections[0], { type: "text", text });
+    assert.ok(second.every(byte => byte === 0));
+    assert.deepEqual(tool.fetches, []);
+    assert.deepEqual(tool.copied, [text]);
+});
+
+test("the native picker rejects oversized, empty, binary, malformed and multiple files and wipes their bytes", async () => {
+    const oversized = new Uint8Array(24 * 1024 + 1).fill(65);
+    const empty = new Uint8Array();
+    const binary = new Uint8Array([0x41, 0, 0x42]);
+    const malformed = new Uint8Array([0xc3, 0x28]);
+    const one = Uint8Array.from(attachmentData), two = Uint8Array.from(attachmentData);
+    const outcomes = [
+        [null, undefined],
+        [[{ filename: "oversized.txt", data: oversized }], /24 Kio/u],
+        [[{ filename: "empty.txt", data: empty }], /aucun texte/u],
+        [[{ filename: "binary.txt", data: binary }], /UTF-8/u],
+        [[{ filename: "invalid.txt", data: malformed }], /UTF-8/u],
+        [[{ filename: "one.txt", data: one }, { filename: "two.txt", data: two }], /un seul fichier/u]
+    ];
+    let index = 0;
+    const tool = fixture({ enabled: true }, { initialPlace: place, revocable: true, pickLocal: async () => outcomes[index++][0] });
+    for (const [, expected] of outcomes) {
+        tool.module.buttons[0].onPress();
+        await setImmediate();
+        if (expected) assert.match(tool.toasts.at(-1), expected);
+        else assert.deepEqual(tool.toasts, []);
+    }
+    assert.ok([oversized, empty, binary, malformed, one, two].every(data => data.every(byte => byte === 0)));
+    assert.deepEqual(tool.pages, []);
+    assert.deepEqual(tool.copied, []);
+});
+
+test("local file bytes arriving after account changes, disable or unload cannot create a preview", async () => {
+    for (const cause of ["account", "disable", "unload"]) {
+        const deferred = Promise.withResolvers();
+        const bytes = Uint8Array.from(attachmentData);
+        const tool = fixture({ enabled: true }, { initialPlace: place, revocable: true, pickLocal: () => deferred.promise });
+        tool.openLocal.onPress();
+        tool.module.buttons[0].onPress();
+        assert.equal(tool.localPickers.length, 1);
+        assert.match(tool.toasts[0], /déjà ouvert/u);
+        if (cause === "account") {
+            tool.setPlace({ ...place, currentUserId: secondAccount });
+            tool.switchAccount(secondAccount);
+            tool.setPlace(place);
+            tool.switchAccount(firstAccount);
+        } else if (cause === "disable") {
+            tool.set(false);
+            tool.set(true);
+        } else tool.unload();
+        deferred.resolve([{ filename: "local.txt", data: bytes }]);
+        await setImmediate();
+        assert.ok(bytes.every(byte => byte === 0));
+        assert.deepEqual(tool.pages, []);
+        assert.deepEqual(tool.copied, []);
+        assert.deepEqual(tool.fetches, []);
+    }
 });

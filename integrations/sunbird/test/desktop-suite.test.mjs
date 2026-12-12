@@ -11,7 +11,7 @@ import { build } from "esbuild";
 
 const account = "123456789012345678";
 
-async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, initialSettings = {} } = {}) {
+async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, storage, installedVersion, requestSidecarRead, requestSidecarWrite, spotify, nativeMedia, supportsFetchBytesUserAgent, nativePageInput, onSend, cacheUi, readStore, initialSettings = {} } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
@@ -34,6 +34,8 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
     const pages = [];
     const privatePages = [];
     const messageActions = [];
+    const messageAccessories = [];
+    const serverListButtons = [];
     const menuActions = [];
     const profileTabs = [];
     const clipboard = [];
@@ -75,10 +77,10 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         commands: { register(command) { commands.set(command.name, command); } },
         onAccountSwitch() {},
         onUnload() {},
-        gateway: { messageCreate: {} },
+        gateway: { messageCreate: {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }) },
         on() {},
         sleep() { return new Promise(() => {}); },
-        stores: { async sql(...args) { queryCalls.push(args); return []; } },
+        stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
             async me() { return { id: account }; },
             async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
@@ -87,6 +89,17 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         ui: {
             addComposerButton(options) { composer.push(options); return () => {}; },
             addMessageAction(options) { messageActions.push(options); return () => {}; },
+            ...(cacheUi && {
+                supportsRevocablePageOnClose: true,
+                addMessageAccessory(options) {
+                    messageAccessories.push(options);
+                    return Object.assign(() => { messageAccessories.splice(messageAccessories.indexOf(options), 1); }, { update() {} });
+                },
+                addServerListButton(options) {
+                    serverListButtons.push(options);
+                    return () => { serverListButtons.splice(serverListButtons.indexOf(options), 1); };
+                }
+            }),
             addMenuAction(options) { menuActions.push(options); return () => {}; },
             addProfileTab(options) { profileTabs.push(options); return () => {}; },
             addUserPanel() { assert.fail("Restoring a music option must not attach a player"); },
@@ -114,8 +127,43 @@ async function startFixture(entry, { native = false, fetch, fetchBytes, fetchLoo
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { descriptor, commands, values, composer, pages, privatePages, messageActions, menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls };
+    return { descriptor, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
+        menuActions, profileTabs, clipboard, copies, sheets, registered, queryCalls };
 }
+
+test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        nativePageInput: true,
+        readStore(query, owner) {
+            assert.match(query, /FROM guilds/);
+            assert.equal(owner, account);
+            return [{ account, id: null, name: null }, { account: null, id: "323456789012345678", name: "Mon serveur" }];
+        }
+    });
+    assert.equal(f.descriptor.messageLinkEmbedsEnabled.type, "switch");
+    assert.equal(f.descriptor.serverSearchEnabled.type, "switch");
+    assert.equal(f.descriptor.serverSearchOpen.type, "button");
+    assert.ok(f.messageAccessories.some(accessory => accessory.placement === "content"));
+    assert.deepEqual(f.serverListButtons, []);
+    assert.deepEqual(f.queryCalls, []);
+
+    f.values.serverSearchEnabled = true;
+    f.descriptor.serverSearchEnabled.onChange(true);
+    assert.equal(f.serverListButtons[0].label, "Rechercher un serveur");
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    const backpack = f.pages.at(-1);
+    backpack.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Rechercher un serveur").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    const search = f.privatePages.at(-1);
+    assert.equal(search.title, "Rechercher un serveur");
+    assert.ok(search.sections.some(section => section.buttons?.[0]?.label === "Mon serveur"));
+    assert.equal(f.queryCalls.length, 1);
+
+    f.values.serverSearchEnabled = false;
+    f.descriptor.serverSearchEnabled.onChange(false);
+    assert.deepEqual(f.serverListButtons, []);
+});
 
 test("Cloud is reachable from native settings and discovers the local picker when supported", async () => {
     const unavailable = await startFixture("desktop-suite-entry.mjs");

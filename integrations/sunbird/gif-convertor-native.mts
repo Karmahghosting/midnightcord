@@ -22,6 +22,7 @@ export interface GifConvertorNativeUi {
     openRevocablePage?(page: { title: string; sections: Section[]; }): Page;
     choose?(sheet: { title: string; options: string[]; }): Promise<number>;
     chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+    chooseLocalFiles?(options: { maxBytes: number; maxFiles: number; }): Promise<Input[] | null>;
     addMessageAction?(options: {
         label: string;
         visible(context: MessageContext): boolean;
@@ -44,6 +45,13 @@ type View = { page?: Page; frame?: object; forgetCode(): void; };
 
 const localLabel = "Convertir un fichier local en GIF";
 const attachmentExtension = /\.(?:png|jpe?g|webp|mp4|webm)(?![\s\S])/i;
+const unsafeFilename = /[<>:"/\\|?*\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
+const reservedFilename = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\s*\.|$)/i;
+
+function isLocalBasename(name: unknown): name is string {
+    return typeof name === "string" && name.length > 0 && name.length <= 255 && name === name.trim()
+        && !name.endsWith(".") && !unsafeFilename.test(name) && !reservedFilename.test(name);
+}
 
 function visibleFiles({ channelId, messageId, message }: MessageContext) {
     if (!isSnowflake(channelId) || !isSnowflake(messageId) || message?.id !== messageId || message.channel_id !== channelId
@@ -63,10 +71,11 @@ export function createNativeGifConvertor(host: Host, enabled: Current, accountIs
     if (ui?.supportsRevocablePageInput !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
-    const chooseFile = ui.chooseLocalFile?.bind(ui);
+    const chooseFile = typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    const chooseNamedFile = typeof ui.chooseLocalFiles === "function" ? ui.chooseLocalFiles.bind(ui) : undefined;
     const choose = ui.choose?.bind(ui);
     const fetch = ui.addMessageAction && host.fetchBytes?.bind(host);
-    if (!chooseFile && !fetch) return;
+    if (!chooseNamedFile && !chooseFile && !fetch) return;
 
     let view: View | undefined;
     let running = false;
@@ -91,6 +100,24 @@ export function createNativeGifConvertor(host: Host, enabled: Current, accountIs
             previous.forgetCode();
             close(previous);
         }
+    }
+
+    async function loadLocal(current: Current): Promise<Input | undefined> {
+        if (!chooseNamedFile) {
+            const data = await chooseFile?.({ maxBytes: maxGifConversionBytes });
+            if (data instanceof Uint8Array) return { filename: "fichier", data };
+            return;
+        }
+
+        const selected = await chooseNamedFile({ maxBytes: maxGifConversionBytes, maxFiles: 1 });
+        if (selected === null) return;
+        if (!Array.isArray(selected)) throw new Error();
+        const file = selected.length === 1 ? selected[0] : undefined;
+        const valid = file?.data instanceof Uint8Array && isLocalBasename(file.filename);
+        const stillHere = current();
+        if (stillHere && valid) return { filename: file.filename, data: file.data };
+        for (const item of selected) if (item?.data instanceof Uint8Array) item.data.fill(0);
+        if (stillHere) throw new Error();
     }
 
     function prompt(stillHere: Current, load: Load, submitLabel: string) {
@@ -170,13 +197,10 @@ export function createNativeGifConvertor(host: Host, enabled: Current, accountIs
     return {
         label: localLabel,
         isRunning: () => running,
-        openFile: chooseFile && (() => {
+        openFile: (chooseNamedFile || chooseFile) && (() => {
             const account = accountFor();
             if (!account) return report("Compte Discord actif indisponible.");
-            prompt(() => accountFor() === account, async () => {
-                const data = await chooseFile({ maxBytes: maxGifConversionBytes });
-                if (data instanceof Uint8Array) return { filename: "fichier", data };
-            }, "Choisir le fichier…");
+            prompt(() => accountFor() === account, loadLocal, "Choisir le fichier…");
         }),
         registerMessageAction() {
             if (!fetch) return;

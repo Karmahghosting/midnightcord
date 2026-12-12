@@ -21,7 +21,7 @@ const crypto = {
     deriveKey: (secret, salt, iterations) => pbkdf2Sync(secret, salt, iterations, 32, "sha256")
 };
 
-function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true } = {}) {
+function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands = true, nativeInput, nativeClose } = {}) {
     let place = { channelId: channel, currentUserId: account };
     let command, action, changeAccount, unload, schema;
     const prefs = {};
@@ -42,6 +42,8 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
         ui: {
             currentPlace: () => place,
             chooseLocalFile,
+            ...(nativeInput && { supportsRevocablePageInput: true }),
+            ...(nativeClose && { supportsRevocablePageOnClose: true }),
             addMessageAction(value) { action = value; registrations++; return () => { registrations--; }; },
             openRevocablePage(options) {
                 const page = { options, revoked: false, revoke() { this.revoked = true; } };
@@ -59,12 +61,13 @@ function fixture(prepareCrypto = async () => crypto, { chooseLocalFile, commands
         onAccountSwitch(handler) { changeAccount = handler; },
         onUnload(handler) { unload = handler; }
     };
-    assert.ok(registerEncryptedMessage(host, prepareCrypto));
+    const module = registerEncryptedMessage(host, prepareCrypto);
+    assert.ok(module);
     function file(text, filename = "texte.txt") {
         return { filename, data: typeof text === "string" ? encoder.encode(text) : text };
     }
     return {
-        pages, copied, replies, toasts, timers, file, action, unload,
+        pages, copied, replies, toasts, timers, file, action, unload, module, schema,
         setPlace(next) { place = { ...place, ...next }; },
         switchAccount(next) { place = { ...place, currentUserId: next }; changeAccount(next); },
         toggle(value) { prefs.encryptedMessageEnabled = value; schema.encryptedMessageEnabled.onChange(); },
@@ -142,6 +145,93 @@ test("native settings can open, encrypt, copy, decrypt and close without a comma
     assert.equal(f.action.visible(message), false);
     copy();
     assert.equal(f.copied.length, 1);
+});
+
+test("the native compose action accepts one Unicode line and copies only a Classic ciphertext on request", async () => {
+    const key = encoder.encode(password);
+    const f = fixture(undefined, { commands: false, nativeInput: true, async chooseLocalFile() { return key; } });
+    const text = "Bonjour 😀 —   **texte littéral**   ";
+    const compose = f.module.buttons.find(button => button.label === "Composer un message chiffré");
+    assert.equal(f.schema.encryptedMessageCompose.onPress, compose.onPress);
+    compose.onPress();
+    assert.match(f.toasts.at(-1), /Ouvre d’abord/);
+    assert.deepEqual(f.pages, []);
+    await f.setting("OpenSession");
+    assert.match(f.toasts.at(-1), /Composer un message chiffré/);
+    compose.onPress();
+    const [page] = f.pages;
+    const input = page.options.sections.find(section => section.type === "input");
+    assert.equal(input.maxLength, 1024);
+    assert.equal(input.initial, undefined);
+    for (const invalid of ["   ", "a\u0000b", "a\nb", "a\u2028b", "\uD800", "A".repeat(1025), "😀".repeat(351)]) {
+        input.onSubmit(invalid);
+        assert.equal(f.pages.length, 1);
+    }
+    assert.match(f.toasts.at(-1), /1 400 octets/);
+
+    const webEncoder = globalThis.TextEncoder;
+    try {
+        globalThis.TextEncoder = undefined;
+        input.onSubmit(text);
+    } finally { globalThis.TextEncoder = webEncoder; }
+    assert.equal(page.revoked, true);
+    assert.deepEqual(f.copied, []);
+    assert.doesNotMatch(JSON.stringify(f.pages[1].options), /Bonjour|décembre/);
+    f.pages[1].options.sections[1].buttons[0].onPress();
+    assert.match(f.copied[0], /^SC:[\w-]+:SC$/);
+    assert.equal(decoder.decode(decryptMessageBytes(crypto, encoder.encode(password), f.copied[0])), text);
+    input.onSubmit("Ancien champ");
+    assert.equal(f.pages.length, 2);
+});
+
+test("dismissing or timing out the native composer revokes the old input callback", async () => {
+    const f = fixture(undefined, { nativeInput: true, nativeClose: true });
+    await f.command("ouvrir", f.file(password));
+    await f.setting("Compose");
+    const [first] = f.pages;
+    const input = page => page.options.sections.find(section => section.type === "input");
+    first.options.onClose();
+    assert.equal(first.revoked, true);
+
+    await f.setting("Compose");
+    const current = f.pages[1];
+    first.options.onClose();
+    first.options.sections[1].onSubmit("ne doit pas être chiffré");
+    assert.equal(current.revoked, false);
+    assert.equal(f.pages.length, 2);
+    const timers = f.timers.filter(timer => timer.ms === 120_000);
+    timers[0].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(current.revoked, false);
+    timers[1].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(current.revoked, true);
+    input(current).onSubmit("trop tard");
+    assert.equal(f.pages.length, 2);
+    assert.deepEqual(f.copied, []);
+});
+
+test("changing native account or leaving the salon invalidates the current composer", async () => {
+    const f = fixture(undefined, { nativeInput: true });
+    await f.command("ouvrir", f.file(password));
+    await f.setting("Compose");
+    const [first] = f.pages;
+    f.setPlace({ channelId: otherChannel });
+    first.options.sections[1].onSubmit("ailleurs");
+    assert.equal(first.revoked, true);
+    f.setPlace({ channelId: channel });
+
+    await f.setting("Compose");
+    const next = f.pages[1];
+    f.switchAccount(otherAccount);
+    f.switchAccount(account);
+    assert.equal(next.revoked, true);
+    next.options.sections[1].onSubmit("ancienne session");
+    assert.equal(f.pages.length, 2);
+    assert.deepEqual(f.copied, []);
+    const olderHost = fixture();
+    assert.equal(olderHost.schema.encryptedMessageCompose, undefined);
+    assert.equal(olderHost.module.buttons, undefined);
 });
 
 test("rejects stale native file picks and clears their bytes across account and session changes", async t => {

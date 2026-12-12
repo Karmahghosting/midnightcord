@@ -162,7 +162,7 @@ function message(attachments, flags = 0) {
     return { currentUserId: userId, channelId, messageId, message: { id: messageId, channel_id: channelId, attachments, flags } };
 }
 
-async function nativeFixture(t, { picker, select, fetchBytes, ...options } = {}) {
+async function nativeFixture(t, { picker, namedPicker, select, fetchBytes, ...options } = {}) {
     const place = { currentUserId: userId, channelId };
     const pages = [];
     const notices = [];
@@ -173,6 +173,7 @@ async function nativeFixture(t, { picker, select, fetchBytes, ...options } = {})
             supportsRevocablePageInput: true,
             currentPlace: () => ({ ...place }),
             chooseLocalFile: picker,
+            chooseLocalFiles: namedPicker,
             choose: select,
             toast: value => notices.push(value),
             openRevocablePage(page) {
@@ -228,6 +229,77 @@ test("native GifConvertor uses its settings and Backpack button without command 
     assert.deepEqual(f.requests.map(({ method }) => method), ["POST", "GET", "GET", "DELETE"]);
     assert.ok(bytes.every(byte => byte === 0));
     assert.doesNotMatch(JSON.stringify(f.pages), /mcg1\./);
+});
+
+test("the named native picker preserves the selected basename and validates content independently of its suffix", async t => {
+    const bytes = Uint8Array.from(source);
+    const downloads = [];
+    let picked = 0;
+    const f = await nativeFixture(t, {
+        folder: false, commands: false,
+        picker() { assert.fail("the bytes-only fallback must not open when the named picker is available"); },
+        async namedPicker(options) {
+            picked++;
+            assert.deepEqual(options, { maxBytes: maxGifConversionBytes, maxFiles: 1 });
+            return [{ filename: "Nuit étoilée 🌙.bin", data: bytes }];
+        },
+        async download(file) { downloads.push({ ...file, data: file.data.slice() }); return "saved"; }
+    });
+    f.place.channelId = null;
+    f.schema.gifConvertorOpen.onPress();
+    f.input().onSubmit(f.companion.code);
+    f.press("Choisir le fichier…");
+    await f.complete();
+    assert.equal(picked, 1);
+    assert.deepEqual(downloads, [{ filename: "Nuit étoilée 🌙-converti.gif", data: Uint8Array.from(encoded) }]);
+    assert.match(f.sheets[0].text, /^Nuit étoilée 🌙-converti\.gif\n/);
+    assert.ok(bytes.every(value => !value));
+});
+
+test("named native picker cancellation, unsafe names, unexpected counts and invalid media never save", async t => {
+    for (const mode of ["cancel", "path", "reserved", "bidi", "count", "content", "limit"]) await t.test(mode, async sub => {
+        const bytes = mode === "limit" ? new Uint8Array(maxGifConversionBytes + 1).fill(1)
+            : mode === "content" ? Uint8Array.of(1, 2, 3) : Uint8Array.from(source);
+        const filename = mode === "path" ? "../fichier.png" : mode === "bidi" ? "fichier\u202e.png"
+            : mode === "reserved" ? "CON.png" : "fichier.png";
+        const second = Uint8Array.from(source);
+        const f = await nativeFixture(sub, {
+            picker() { assert.fail("a cancelled or invalid named selection must not open the fallback"); },
+            namedPicker() {
+                if (mode === "cancel") return null;
+                return [{ filename, data: bytes }, ...(mode === "count" ? [{ filename: "autre.png", data: second }] : [])];
+            },
+            async download() { assert.fail("no invalid selection may open a save"); }
+        });
+        f.schema.gifConvertorOpen.onPress();
+        f.input().onSubmit(f.companion.code);
+        f.press("Choisir le fichier…");
+        await f.complete();
+        assert.deepEqual(f.requests, []);
+        if (mode === "cancel") assert.deepEqual(f.notices, []);
+        else assert.ok(bytes.every(value => !value));
+        if (mode === "count") assert.ok(second.every(value => !value));
+    });
+});
+
+test("a named picker retains the operation lock and erases a selection returned after an account switch", async t => {
+    const deferred = Promise.withResolvers();
+    const data = Uint8Array.from(source);
+    const f = await nativeFixture(t, { namedPicker: () => deferred.promise });
+    f.schema.gifConvertorOpen.onPress();
+    f.input().onSubmit(f.companion.code);
+    f.press("Choisir le fichier…");
+    await f.run();
+    assert.match(f.replies.at(-1), /déjà en cours/);
+    f.place.currentUserId = otherId;
+    f.switchAccount(otherId);
+    f.schema.gifConvertorOpen.onPress();
+    assert.match(f.notices.at(-1), /déjà en cours/);
+    deferred.resolve([{ filename: "Capture.png", data }]);
+    await f.complete();
+    await setTimeout(0);
+    assert.deepEqual(f.requests, []);
+    assert.ok(data.every(value => !value));
 });
 
 test("native message conversion reads only the visible attachment selected from the current channel", async t => {

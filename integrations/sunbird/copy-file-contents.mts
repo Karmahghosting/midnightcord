@@ -9,6 +9,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment, originalUrl } from "./uncompressed-images.mts";
 
 const maxBytes = 24 * 1024;
+const localLabel = "Prévisualiser un fichier texte local";
 const maxAttachments = 25;
 const binaryControls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 const escapedBytes = Array.from({ length: 256 }, (_, byte) => "%" + byte.toString(16).padStart(2, "0"));
@@ -31,13 +32,16 @@ interface MessageContext extends Place {
 interface Button { label: string; onPress(): void; }
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 interface RevocablePage { revoke(): void; }
+interface LocalFile { filename: string; data: Uint8Array; }
 
 interface Host {
     platform?: string;
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ readonly status: number; readonly body: Uint8Array; }>;
     settings: {
-        define(schema: { copyFileContentsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
-        { readonly copyFileContentsEnabled: boolean; };
+        define(schema: {
+            copyFileContentsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+            copyFileContentsOpen?: { type: "button"; title: string; onPress(): void; };
+        }): { readonly copyFileContentsEnabled: boolean; };
     };
     commands?: {
         register(command: {
@@ -49,13 +53,15 @@ interface Host {
     };
     ui: {
         currentPlace?(): Place;
+        supportsRevocablePageOnClose?: true;
         addMessageAction?(options: {
             label: string;
             visible(context: MessageContext): boolean;
             onPress(context: MessageContext): void;
         }): () => void;
         choose?(options: { title: string; options: string[]; }): Promise<number>;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): RevocablePage;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): RevocablePage;
+        chooseLocalFiles?(options: { maxBytes: number; maxFiles: 1; }): Promise<LocalFile[] | null>;
         showSheet?(options: { title: string; text: string; monospace: boolean; highlight: boolean; options: string[]; }): Promise<number>;
         copy?(text: string): void;
         toast?(text: string): void;
@@ -76,6 +82,35 @@ function fileText(data: Uint8Array) {
     const text = decodeText(data);
     if (binaryControls.test(text)) throw new Error("Invalid file text");
     return text;
+}
+
+function bytesOf(file: unknown) {
+    if (file && typeof file === "object" && "data" in file) return file.data;
+}
+
+function readLocalText(data: unknown, report: (message: string) => void) {
+    if (!(data instanceof Uint8Array)) {
+        report("Choisis un fichier texte local.");
+        return;
+    }
+    if (data.byteLength > maxBytes) {
+        report("L’aperçu accepte les fichiers de 24 Kio au maximum.");
+        return;
+    }
+    try {
+        const text = fileText(data);
+        if (text) return text;
+    } catch {
+        report("Ce fichier ne contient pas de texte UTF-8 lisible.");
+        return;
+    }
+    report("Ce fichier ne contient aucun texte.");
+}
+
+function localFilename(value: unknown) {
+    if (typeof value !== "string" || !value || value.length > 255 || value === "." || value === ".."
+        || /[\\/:*?"<>|\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value)) return;
+    return value;
 }
 
 function isTextAttachment({ content_type: mime, filename }: TextAttachment) {
@@ -110,7 +145,9 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
     const fetchBytes = typeof host.fetchBytes === "function" && typeof ui.currentPlace === "function"
         && open && typeof ui.addMessageAction === "function" && typeof host.onAccountSwitch === "function"
         ? host.fetchBytes.bind(host) : undefined;
-    if (!register && !fetchBytes) return;
+    const pick = open && typeof ui.currentPlace === "function" && typeof ui.chooseLocalFiles === "function"
+        && typeof host.onAccountSwitch === "function" ? ui.chooseLocalFiles.bind(ui) : undefined;
+    if (!register && !fetchBytes && !pick) return;
     const choose = typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
     const copy = ui.copy.bind(ui);
     let active = true;
@@ -118,6 +155,7 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
     let previewRevision = 0;
     let page: RevocablePage | undefined;
     let download: object | undefined;
+    let picking = false;
     let unregister: (() => void) | undefined;
 
     function removeCommand() {
@@ -126,10 +164,12 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
         remove?.();
     }
 
+    const localAction = { label: localLabel, onPress() { void inspectLocalFile(); } };
     const settings = host.settings.define({
         copyFileContentsEnabled: {
             type: "switch", title: "Activer la copie des fichiers texte", default: defaults.enabled === true, onChange: refresh
-        }
+        },
+        ...(pick && { copyFileContentsOpen: { type: "button", title: localLabel, onPress: localAction.onPress } })
     });
 
     function canUse(account: string | null): account is string {
@@ -157,8 +197,10 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
 
     function showPreview(text: string, revision: number, valid: () => boolean, report: (message: string) => void, filename?: string) {
         if (!open || !valid()) return;
+        const dismiss = () => { if (revision === previewRevision) invalidatePreview(); };
         const preview = open({
             title: "Contenu du fichier texte",
+            ...(ui.supportsRevocablePageOnClose === true && { onClose: dismiss }),
             sections: [
                 { type: "text", ...(filename && { title: filename }), text },
                 { type: "buttons", buttons: [
@@ -166,7 +208,7 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
                         if (valid()) copyText(text, report);
                         else if (revision === previewRevision) invalidatePreview();
                     } },
-                    { label: "Fermer", onPress() { if (revision === previewRevision) invalidatePreview(); } }
+                    { label: "Fermer", onPress: dismiss }
                 ] }
             ]
         });
@@ -177,32 +219,13 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
     async function inspect(_args: string, context: CommandContext) {
         const account = resolveSunbirdCommandAccount(ui, context);
         if (!canUse(account)) return;
-        const file = context.options?.fichier;
-        if (!file || typeof file !== "object" || !("data" in file) || !(file.data instanceof Uint8Array)) {
-            context.reply("Choisis un fichier texte local.");
-            return;
-        }
-        if (file.data.byteLength > maxBytes) {
-            context.reply("L’aperçu accepte les fichiers de 24 Kio au maximum.");
-            return;
-        }
-
-        let text: string;
-        try {
-            text = fileText(file.data);
-        } catch {
-            context.reply("Ce fichier ne contient pas de texte UTF-8 lisible.");
-            return;
-        }
-        if (!text) {
-            context.reply("Ce fichier ne contient aucun texte.");
-            return;
-        }
+        const report = (message: string) => context.reply(message);
+        const text = readLocalText(bytesOf(context.options?.fichier), report);
+        if (text === undefined) return;
 
         invalidatePreview();
         const revision = previewRevision;
         const valid = () => previewRevision === revision && canUse(account) && resolveSunbirdCommandAccount(ui, context) === account;
-        const report = (message: string) => context.reply(message);
         try {
             if (open) showPreview(text, revision, valid, report);
             else if (showSheet) {
@@ -218,6 +241,46 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
         } catch {
             if (valid()) report("L’aperçu du fichier n’a pas pu s’ouvrir.");
         }
+    }
+
+    async function inspectLocalFile() {
+        if (!active || !pick) return;
+        if (settings.copyFileContentsEnabled !== true) return toast("Active la copie des fichiers texte dans les réglages Midnightcord.");
+        const account = resolveSunbirdCommandAccount(ui, {});
+        if (!canUse(account)) return toast("Compte Discord actif indisponible.");
+        if (picking) return toast("Un sélecteur de fichiers est déjà ouvert.");
+        invalidatePreview();
+        const revision = previewRevision;
+        const valid = () => previewRevision === revision && canUse(account)
+            && resolveSunbirdCommandAccount(ui, { currentUserId: account }) === account;
+        if (!valid()) return;
+        let files: LocalFile[] | null | undefined;
+        let text: string | undefined;
+        let filename: string | undefined;
+        picking = true;
+        try {
+            files = await pick({ maxBytes, maxFiles: 1 });
+            if (!valid() || files === null) return;
+            if (!Array.isArray(files) || files.length !== 1) return toast("Choisis un seul fichier texte local.");
+            text = readLocalText(bytesOf(files[0]), toast);
+            filename = localFilename(files[0]?.filename);
+        } catch {
+            if (valid()) toast("Impossible de lire le fichier sélectionné. Choisis un fichier texte de 24 Kio au maximum.");
+            return;
+        } finally {
+            if (Array.isArray(files)) {
+                for (const file of files) {
+                    try {
+                        const data = bytesOf(file);
+                        if (data instanceof Uint8Array) data.fill(0);
+                    } catch { }
+                }
+            }
+            picking = false;
+        }
+        if (text === undefined || !valid()) return;
+        try { showPreview(text, revision, valid, toast, filename); }
+        catch { if (valid()) toast("L’aperçu du fichier n’a pas pu s’ouvrir."); }
     }
 
     function messageAccount(context: MessageContext) {
@@ -296,9 +359,11 @@ export function registerCopyFileContents(host: Host, defaults: { enabled?: boole
     });
     return {
         title: "Copier le contenu d’un fichier",
-        description: fetchBytes
+        description: pick ? "Prévisualise le texte d’un fichier local avant de le copier."
+            : fetchBytes
             ? "Prévisualise et copie le texte d’une pièce jointe Discord depuis le menu du message."
             : "Avec /midnightcord-copier-fichier, choisis et prévisualise un fichier texte de cet appareil avant de le copier.",
-        refresh
+        refresh,
+        ...(pick && { buttons: [localAction] })
     };
 }
