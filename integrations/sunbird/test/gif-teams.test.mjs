@@ -45,7 +45,7 @@ function response(data, status = 200) {
 }
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
-    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, nativePageInput = false
+    discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, nativePageInput = false, nativePageImages = false
 } = {}) {
     const calls = [];
     const pages = [];
@@ -81,6 +81,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
             choose,
             chooseLocalFile,
             ...(nativePageInput && { supportsRevocablePageInput: true }),
+            ...(nativePageImages && { supportsPageImages: true }),
             openPage: spec => openNativePage(spec, false),
             ...(revocablePages && { openRevocablePage: spec => openNativePage(spec, true) }),
             copy(url) { copied.push(url); },
@@ -2008,6 +2009,59 @@ test("does not restore native favorites from a session-only choice or a changed 
             assert.deepEqual(restart.writes, []);
             assert.ok(!restart.values.has("gifTeamsImportConsent.v1." + account));
             restart.unload();
+        });
+    }
+});
+
+test("a native page can preview an explicitly selected FxTwitter WebP and return to the same GIF list", async () => {
+    const url = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
+    const webp = { ...gif, url, src: "", width: 640, height: 360 };
+    const f = fixture(path => path.startsWith(base + "/" + teamId + "/gifs?")
+        ? response({ items: [webp], total: 1, offset: 0, nextOffset: null }) : undefined,
+    async () => 0, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, revocablePages: true, nativePageImages: true
+    });
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    assert.ok(f.pages.at(-1).spec.sections.every(section => section.type !== "image"));
+    const before = f.calls.length;
+    await f.press("Exemple · Léon");
+    assert.deepEqual(f.pages.at(-1).spec.sections[0], { type: "image", width: 320, height: 180, url });
+    assert.equal(f.calls.length, before);
+    assert.deepEqual(f.copied, []);
+
+    const preview = f.pages.at(-1);
+    const copy = f.button("Copier le lien");
+    await f.press("Revenir aux GIF");
+    assert.equal(preview.revoked, true);
+    copy.onPress();
+    assert.deepEqual(f.copied, []);
+    await f.press("Exemple · Léon");
+    const another = f.pages.at(-1);
+    f.switchAccount("223456789012345678");
+    assert.equal(another.revoked, true);
+    assert.deepEqual(f.copied, []);
+});
+
+test("stock, video and oversized GIF rows keep the original copy action without opening an image", async t => {
+    for (const [label, nativePageImages, media] of [
+        ["stock", false, gif],
+        ["video", true, { ...gif, src: "https://media.tenor.com/exemple.mp4", format: 2 }],
+        ["oversized", true, { ...gif, width: 4_096, height: 4_096 }]
+    ]) {
+        await t.test(label, async () => {
+            const f = fixture(path => path.startsWith(base + "/" + teamId + "/gifs?")
+                ? response({ items: [media], total: 1, offset: 0, nextOffset: null }) : undefined, async () => 0,
+            undefined, undefined, undefined, undefined, { nativeCommands: true, revocablePages: true, nativePageImages });
+            await f.execute();
+            await f.open();
+            await f.press(name);
+            await f.press("Tous les GIF · 2");
+            await f.press("Exemple · Léon");
+            assert.ok(f.pages.every(page => page.spec.sections.every(section => section.type !== "image")));
+            assert.deepEqual(f.copied, [gifUrl]);
         });
     }
 });

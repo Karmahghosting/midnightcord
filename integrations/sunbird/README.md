@@ -15,6 +15,7 @@ Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la
 ## Profils, messages et apparence
 
 - **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. ShowID affiche aussi l’identifiant dans l’onglet principal du profil quand le SDK le fournit.
+- **ForceOwnerCrown** identifie le propriétaire du serveur par une couronne sur ses messages, à partir du cache local du compte actif. Son emplacement dépend du rendu natif de l’hôte.
 - **MutualGroupDMs** ajoute l’onglet **Groupes en commun** au profil. Son bouton ouvre les groupes de DM partagés visibles dans le cache du compte actif. La copie du lien vérifie à nouveau le groupe.
 - **ReviewDB** ouvre les avis publics du profil sélectionné depuis le panneau natif proposé par Sunbird. Après confirmation, ReviewDB reçoit l’identifiant Discord de ce profil. Les avis s’affichent sans enregistrement local. La connexion, la publication, les votes et les réponses restent à porter. [Conditions de ReviewDB](https://github.com/StupidityDB/Legal/blob/master/TERMS_OF_SERVICE.md)
 - **Expressions du message** reprend la sélection d’ExpressionCloner. Active le module dans les paramètres, puis ouvre son entrée dans le menu d’un message pour lister les émojis personnalisés visibles, les réactions et les stickers. La vue permet de copier le lien de l’élément ou de l’ouvrir dans le navigateur. Le menu du sélecteur d’expressions et l’import dans un serveur restent à porter.
@@ -97,7 +98,7 @@ Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du clie
 
 ### Étiquettes et fuseaux horaires
 
-**FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur et de les retrouver via `/midnightcord-etiquettes`. Les étiquettes sont locales et séparées par compte.
+**FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur. **Gérer les étiquettes de contacts**, dans les réglages Midnightcord ou Backpack, permet de créer, renommer et supprimer des étiquettes, de modifier les contacts d’une liste et de rechercher par étiquette. Les fonctions de saisie nécessitent un SDK qui fournit des pages révocables avec champs natifs. Les étiquettes sont locales et séparées par compte. `/midnightcord-etiquettes` reste disponible.
 
 **Timezones** permet d’attribuer un fuseau IANA depuis le menu utilisateur et d’afficher l’heure locale de l’auteur à la date d’envoi d’un message. Les associations restent locales, séparées par compte.
 
@@ -137,7 +138,7 @@ Active **ImageOptimizer** dans les réglages Midnightcord et démarre le compagn
 
     node --import tsx integrations/sunbird/image-optimizer-companion.mjs "<dossier-de-sortie>"
 
-Choisis un fichier local avec **/midnightcord-optimiser-image** et saisis le code temporaire. Tu peux régler la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Sous Windows, le SDK Sunbird candidat permet de choisir la destination dans un dialogue natif pour les copies allant jusqu’à 8 Mio. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
+Choisis **Optimiser une image locale** dans les réglages Midnightcord ou Backpack avec un sélecteur natif compatible. Depuis un message, **Optimiser une copie de l’image** lit la pièce jointe visible que tu choisis si le SDK fournit le téléchargement CDN borné. Les entrées natives acceptent 8 Mio. La commande locale **/midnightcord-optimiser-image** reste disponible et accepte jusqu’à 20 Mio. Saisis le code temporaire du compagnon, puis règle la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Sous Windows, le SDK Sunbird candidat permet de choisir la destination dans un dialogue natif pour les copies allant jusqu’à 8 Mio. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
 
 Le fichier doit être statique et respecter les limites de 20 Mio et 16 mégapixels. La taille de sortie est limitée à 4 096 px sur le côté le plus long.
 
@@ -372,7 +373,7 @@ Avec l’API Cloud mise à niveau, `corepack pnpm buildSunbird --cloud-key-stdin
 
 Ajoute `--teams-membership` à cette commande de génération pour autoriser aussi la création et l’adhésion. Une fois associé, choisis **Créer une team** ou **Rejoindre une team** dans Teams GIF, saisis ton pseudo, puis confirme. Les commandes locales `/midnightcord-team-creer` et `/midnightcord-team-rejoindre` restent disponibles si le SDK ne fournit pas les champs de saisie natifs. Avec `--teams-invitations`, le propriétaire peut aussi créer et révoquer les invitations depuis la page de sa team. La session lie les actions au compte Discord qui a saisi le code.
 
-La rubrique **GIF reçus** liste les collections des autres membres par dernière mise à jour. Elle ouvre chaque collection directement et permet de revenir aux pages déjà parcourues. **Copier les liens de cette collection** copie les liens publics du membre sélectionné au format texte SaveFavoriteGIFs, après confirmation. Ce format est accepté par l’import Teams GIF.
+La rubrique **GIF reçus** liste les collections des autres membres par dernière mise à jour. Elle ouvre chaque collection directement et permet de revenir aux pages déjà parcourues. Si le SDK prend en charge les images dans les pages révocables, sélectionne un GIF partagé pour afficher son aperçu quand un fichier image direct est disponible, dont les WebP de FxTwitter. **Copier les liens de cette collection** copie les liens publics du membre sélectionné au format texte SaveFavoriteGIFs, après confirmation. Ce format est accepté par l’import Teams GIF.
 
 Avec `--teams-sharing`, ouvre la team depuis **Paramètres → Sunbird → Midnightcord → Teams GIF**, puis choisis **Partager un fichier de GIF** si Sunbird fournit le sélecteur de fichiers natif. Sélectionne un export texte **SaveFavoriteGIFs** ou un export JSON **GifCollections** et choisis le dossier à publier dans le cas du JSON. Après confirmation, seuls les liens publics et les métadonnées d’aperçu de la sélection sont envoyés. La commande locale `/midnightcord-team-partager` reste disponible. Le bouton **Désactiver mon partage** retire ta collection de la team après confirmation. Chaque mise à jour vérifie la révision actuelle pour préserver les modifications faites sur un autre appareil.
 

@@ -6,7 +6,7 @@
 import type { GifInput, GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mjs";
-import { maxSunbirdGifFolderExportBytes, readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
+import { maxSunbirdGifFolderExportBytes, normalizeSunbirdGifRows, readSunbirdGifFolderExport, SunbirdGifFolderImportError } from "./gif-folder-import.mjs";
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection, readSunbirdGifTeamInvitation, readSunbirdGifTeamsText, sunbirdGifTeamsAccess, SunbirdGifTeamsError } from "./gif-teams-client.mjs";
 import {
     createSunbirdGifImportConsent, createSunbirdGifPublicationConsent, createSunbirdGifTeamsConsent, sameSunbirdGifPublication, sunbirdGifTeamsScopes,
@@ -32,7 +32,8 @@ interface Button {
 }
 
 type InputSection = { type: "input"; label: string; maxLength: number; initial?: string; onSubmit(text: string): void; };
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; } | InputSection;
+type ImageSection = { type: "image"; url: string; width: number; height: number; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; } | InputSection | ImageSection;
 interface Page { title: string; sections: Section[]; }
 interface PageHandle { close(): void; revoke?(): void; }
 interface CommandContext { currentUserId?: string | null; channelId?: string | null; options?: Record<string, unknown>; reply(text: string): string; }
@@ -65,6 +66,7 @@ interface Host {
         openPage(page: Page): PageHandle;
         openRevocablePage?(page: Page): PageHandle & { revoke(): void; };
         supportsRevocablePageInput?: true;
+        supportsPageImages?: true;
         choose?(sheet: { title: string; options: string[]; }): Promise<number>;
         showSheet?(sheet: { title: string; text: string; options: string[]; monospace?: boolean; }): Promise<number>;
         copy(text: string): void;
@@ -1111,7 +1113,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const spec: Page = {
             title: page.title,
             sections: page.sections.map(section => {
-                if (section.type === "text") return section;
+                if (section.type === "text" || section.type === "image") return section;
                 if (section.type === "input") return {
                     ...section,
                     onSubmit(text) { if (canInteract()) section.onSubmit(text); }
@@ -1490,9 +1492,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try { host.ui.copy(url); host.ui.toast("Lien du GIF copié."); } catch { }
     }
 
-    async function chooseGifLink(gif: GifPage["items"][number]) {
+    async function chooseGifLink(gif: GifPage["items"][number], current = () => true) {
         const credential = getCredential();
-        if (!credential) return;
+        if (!credential || !current()) return;
         const hasDirectMedia = gif.src !== gif.url && /\.(?:gif|webp|avif|png|jpe?g|mp4|webm)$/i.test(gif.src.split("?", 1)[0]);
         if (!host.ui.showSheet || !hasDirectMedia) {
             copyGifLink(gif.url);
@@ -1508,9 +1510,44 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 options: ["Copier le lien d’origine", "Copier le lien du média"]
             });
         } catch { return; }
-        if (!active || displayedView !== previousView || getCredential() !== credential) return;
+        if (!active || displayedView !== previousView || getCredential() !== credential || !current()) return;
         if (selection === 0) copyGifLink(gif.url);
         if (selection === 1) copyGifLink(gif.src);
+    }
+
+    function previewImage(gif: GifPage["items"][number]): ImageSection | undefined {
+        const direct = normalizeSunbirdGifRows([gif]).gifs[0]?.src;
+        const fallback = normalizeSunbirdGifRows([{ ...gif, src: "" }]).gifs[0]?.src;
+        const url = [direct, fallback].find(item => item && /\.(?:gif|webp|png|jpe?g|avif)$/i.test(item.split("?", 1)[0]));
+        if (!url) return;
+        const width = gif.width || 320;
+        const height = gif.height || 180;
+        if (width * height > 8_000_000) return;
+        const scale = Math.min(1, 320 / width, 240 / height);
+        return { type: "image", url, width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+    }
+
+    function showGifPreview(gif: GifPage["items"][number], image: ImageSection, back: () => void) {
+        const linked = session;
+        const accountId = linked?.accountId;
+        if (!accountId || currentAccount() !== accountId || displayedView !== view) return;
+        const token = getCredential();
+        if (!token || session !== linked) return;
+        const expectedView = ++view;
+        const current = () => active && getCredential() === token && session === linked && currentAccount() === accountId;
+        try {
+            present({
+                title: gif.title || "GIF partagé",
+                sections: [image, { type: "buttons", buttons: [
+                    { label: "Copier le lien", onPress() { void chooseGifLink(gif, current); } },
+                    { label: "Revenir aux GIF", onPress: back }
+                ] }]
+            }, expectedView, current);
+        } catch {
+            if (!current()) return;
+            toast("Impossible d’afficher l’aperçu de ce GIF.");
+            back();
+        }
     }
 
     function showGifs(teamId: string, pageTitle: string, offset: number, back: () => void, memberId?: string,
@@ -1531,10 +1568,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             });
             const sections: Section[] = [{ type: "buttons", buttons: navigation }];
             if (!result.items.length) sections.push({ type: "text", text: "Aucun GIF partagé sur cette page." });
-            else sections.push(...buttonList("Copier un lien de GIF", result.items.map((gif, index) => ({
-                label: `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`,
-                onPress() { void chooseGifLink(gif); }
-            }))));
+            else {
+                const supportsImages = host.ui.supportsPageImages === true && typeof host.ui.openRevocablePage === "function"
+                    && Boolean(session?.accountId && currentAccount() === session.accountId);
+                const reopen = () => showGifs(teamId, pageTitle, offset, back, memberId, history, exportCollection);
+                sections.push(...buttonList(supportsImages ? "GIF partagés" : "Copier un lien de GIF", result.items.map((gif, index) => {
+                    const image = supportsImages ? previewImage(gif) : undefined;
+                    return {
+                        label: `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`,
+                        onPress() { if (image) showGifPreview(gif, image, reopen); else void chooseGifLink(gif); }
+                    };
+                })));
+            }
             return { title: pageTitle, sections };
         });
     }
