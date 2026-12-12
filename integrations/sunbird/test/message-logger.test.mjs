@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { registerMessageLogger } from "../message-logger.mts";
+import preferencesModule from "../preferences.ts";
 
 const account = "123456789012345678";
 const guild = "223456789012345678";
@@ -13,16 +14,17 @@ const id = "523456789012345678";
 const edited = "2026-12-12T10:00:00.000Z";
 const later = "2026-12-12T11:00:00.000Z";
 
-function fixture() {
-    const hooks = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = { messageLoggerEnabled: false };
+function fixture(preferences) {
+    const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
+    const settings = {};
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, onChange, command, prompt, wake, readBarrier;
     const module = registerMessageLogger({
         gateway: { messageCreate: "create", messageUpdate: "edit", messageDelete: "delete", messageDeleteBulk: "bulk" },
         hook(signal, handler) { hooks.set(signal, handler.after); },
         settings: { define(schema) {
-            assert.equal(schema.messageLoggerEnabled.default, false);
+            assert.equal(schema.messageLoggerEnabled.default, preferences?.enabled === true);
+            for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
             onChange = schema.messageLoggerEnabled.onChange;
             return settings;
         } },
@@ -35,6 +37,7 @@ function fixture() {
         } },
         ui: {
             currentPlace: () => ({ ...place }),
+            addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             showSheet(sheet) { const choice = Promise.withResolvers(); prompt = { sheet, decide: choice.resolve }; return choice.promise; },
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false, revoke() { this.revoked = true; } };
@@ -46,19 +49,25 @@ function fixture() {
         sleep() { const later = Promise.withResolvers(); wake = later.resolve; return later.promise; },
         onAccountSwitch(listener) { onSwitch = listener; },
         onUnload(listener) { onUnload = listener; }
-    });
+    }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, pages, replies, reads, notices, tick,
+        module, actions, pages, replies, reads, notices, settings, tick,
+        messageContext(messageId = id) {
+            return {
+                ...place, currentUserId: null, messageId,
+                message: { id: messageId, type: 0, channel_id: channel, guild_id: guild, author: { id: author } }
+            };
+        },
         get prompt() { return prompt; },
         setEnabled(value) { settings.messageLoggerEnabled = value; onChange(); },
         switchTo(next) { place.currentUserId = next; onSwitch(next); },
         navigate(next) { place.channelId = next; wake?.(); },
         barrier(next) { readBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId: author, content, editedTimestamp: stamp });
+            else records.set(messageId, { state: "present", authorId, content, editedTimestamp: stamp });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -129,6 +138,135 @@ test("shows witnessed edits and bulk deletes and masks recognized secret text", 
         ["[texte sensible masqué]", "Version modifiée", "[texte sensible masqué]", "Version initiale", "Version modifiée"]);
     assert.ok(!JSON.stringify(sections).includes("ghp_"));
     assert.equal(f.pages[0].revoked, true);
+});
+
+test("tracks an explicitly chosen visible message and opens and erases just its own history", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    const other = "823456789012345678";
+    const context = f.messageContext();
+    const watch = f.actions.get("Suivre ce message dans le journal");
+    const history = f.actions.get("Historique de ce message");
+    const erase = f.actions.get("Effacer l’historique de ce message");
+    assert.equal(watch.visible(context), true);
+    assert.equal(history.visible(context), false);
+    assert.equal(watch.visible({ ...context, currentUserId: other }), false);
+    assert.equal(watch.visible({ ...context, message: { ...context.message, flags: 64 } }), false);
+    f.makeRecord("Ancien message visible", edited);
+    watch.onPress(context);
+    await f.tick();
+    assert.equal(f.notices.at(-1), "Ce message est suivi pendant la session du journal.");
+    assert.equal(watch.visible(context), false);
+    f.makeRecord("Message suivi modifié", later);
+    f.emit("edit", { edited_timestamp: later });
+    await f.tick();
+    f.makeRecord("Autre texte", null, other);
+    f.emit("create", { id: other });
+    await f.tick();
+    f.makeRecord(undefined, null, other);
+    f.emit("delete", { id: other });
+    await f.tick();
+
+    assert.equal(history.visible(context), true);
+    history.onPress(context);
+    const messagePage = f.pages.at(-1);
+    assert.match(JSON.stringify(messagePage.sections), /Ancien message visible/);
+    assert.doesNotMatch(JSON.stringify(messagePage.sections), /Autre texte/);
+
+    const barrier = Promise.withResolvers();
+    f.barrier(barrier.promise);
+    const nextEdit = "2026-12-12T12:00:00.000Z";
+    f.makeRecord("Ce texte arrive après effacement", nextEdit);
+    f.emit("edit", { edited_timestamp: nextEdit });
+    erase.onPress(context);
+    barrier.resolve();
+    await f.tick();
+    assert.equal(messagePage.revoked, true);
+    assert.equal(history.visible(context), false);
+    assert.equal(watch.visible(context), true);
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Autre texte/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /effacement|Ancien message visible/);
+});
+
+test("supports local type and literal text filters in the journal command and its navigation buttons", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Ancien");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Réunion demain", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.run("afficher", { options: { type: "edit", recherche: "RÉUNION" } });
+    const first = f.pages.at(-1);
+    assert.match(JSON.stringify(first.sections), /Message modifié/);
+    assert.doesNotMatch(JSON.stringify(first.sections), /Message supprimé|RÉUNION/);
+    const button = first.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Suppressions");
+    button.onPress();
+    const second = f.pages.at(-1);
+    assert.match(JSON.stringify(second.sections), /Message supprimé/);
+    assert.doesNotMatch(JSON.stringify(second.sections), /Message modifié/);
+    button.onPress();
+    assert.equal(f.pages.at(-1), second);
+
+    f.run("afficher", { options: { type: "unknown" } });
+    assert.match(f.replies.at(-1), /filtre est indisponible/);
+    f.run("afficher", { options: { recherche: "a".repeat(121) } });
+    assert.match(f.replies.at(-1), /filtre est indisponible/);
+});
+
+test("restores Classic capture filters while retaining a valid deletion baseline for ignored edits", async t => {
+    const selected = { enabled: true, logEdits: true, logDeletes: true, ignoreSelfEdits: true };
+    const imported = preferencesModule.readSunbirdPreferencesFromObject({
+        plugins: { MessageLogger: { ...selected, alwaysLogDirectMessages: true, saveMessages: true } }
+    }, { preserveMissing: true });
+    assert.deepEqual(imported.MessageLogger, selected);
+    const f = fixture(imported.MessageLogger);
+    t.after(f.unload);
+    f.makeRecord("Avant la session", null, id, account);
+    f.emit("create", { author: { id: account } });
+    assert.equal(f.reads.length, 0, "an imported enabled flag does not start capture");
+    f.run("demarrer");
+    f.prompt.decide(0);
+    await f.tick();
+    f.emit("create", { author: { id: account } });
+    await f.tick();
+    f.makeRecord("Dernière version", edited, id, account);
+    f.emit("edit", { author: { id: account }, edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1).sections), /Dernière version/);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Message modifié|Avant la session/);
+
+    f.settings.messageLoggerIgnoreSelf = true;
+    f.makeRecord("Message exclu", null, id, account);
+    const before = f.reads.length;
+    f.emit("create", { author: { id: account } });
+    await f.tick();
+    assert.equal(f.reads.length, before);
+    f.settings.messageLoggerLogDeletes = false;
+    f.settings.messageLoggerLogEdits = false;
+    f.makeRecord("Autre texte");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Autre texte modifié", later);
+    f.emit("edit", { edited_timestamp: later });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.run("afficher");
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Autre texte/);
 });
 
 test("drops an outdated baseline when an intervening edit cannot be verified in the cache", async t => {

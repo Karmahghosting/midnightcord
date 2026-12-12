@@ -10,6 +10,11 @@ export type MessageLogEntry = {
 
 type Button = { label: string; onPress(): void; };
 export type MessageLogSection = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+export type MessageLoggerHistoryFilter = { kind: "all" | MessageLogEntry["kind"]; query?: string; };
+type HistoryPage = { title: string; sections: MessageLogSection[]; };
+
+export const messageLoggerMaxQueryLength = 120;
+export const messageLoggerRedactedText = "[texte sensible masqué]";
 
 const title = "Historique des messages";
 const pageSize = 3;
@@ -32,10 +37,7 @@ function dateLabel(timestamp: number) {
         + `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}:${two(date.getUTCSeconds())} UTC`;
 }
 
-export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], page: number, navigate: (nextPage: number) => void): {
-    title: string;
-    sections: MessageLogSection[];
-} {
+export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], page: number, navigate: (nextPage: number) => void): HistoryPage {
     if (!entries.length) return { title, sections: [{ type: "text", text: "Aucune modification ni suppression enregistrée." }] };
     const lastPage = Math.ceil(entries.length / pageSize) - 1;
     const current = Math.min(lastPage, Math.max(0, Number.isFinite(page) ? Math.trunc(page) : 0));
@@ -56,4 +58,37 @@ export function messageLoggerHistoryPage(entries: readonly MessageLogEntry[], pa
     if (current < lastPage) buttons.push({ label: "Page suivante", onPress() { navigate(current + 1); } });
     if (buttons.length) sections.push({ type: "buttons", buttons });
     return { title, sections };
+}
+
+function foldText(value: string) {
+    return value.normalize("NFC").toLowerCase().normalize("NFC");
+}
+
+export function normalizeMessageLoggerQuery(value: unknown): string | undefined {
+    if (typeof value !== "string" || value.length > messageLoggerMaxQueryLength
+        || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(value)) return;
+    const text = foldText(value.trim());
+    if (text.length <= messageLoggerMaxQueryLength) return text;
+}
+
+function matchesRetainedText(text: string | undefined, query: string) {
+    return text !== undefined && text !== messageLoggerRedactedText && foldText(text).includes(query);
+}
+
+export function filteredMessageLoggerHistoryPage(
+    entries: readonly MessageLogEntry[],
+    filter: MessageLoggerHistoryFilter,
+    page: number,
+    navigate: (nextPage: number) => void
+): HistoryPage {
+    const { kind } = filter;
+    const query = normalizeMessageLoggerQuery(filter.query === undefined ? "" : filter.query);
+    if (query === undefined || (kind !== "all" && kind !== "edit" && kind !== "delete")) {
+        return { title, sections: [{ type: "text", text: "Le filtre du journal est invalide." }] };
+    }
+    if (kind === "all" && !query) return messageLoggerHistoryPage(entries, page, navigate);
+    const matches = entries.filter(entry => (kind === "all" || entry.kind === kind)
+        && (!query || matchesRetainedText(entry.before, query) || (entry.kind === "edit" && matchesRetainedText(entry.after, query))));
+    if (!matches.length) return { title, sections: [{ type: "text", text: "Aucun message ne correspond au filtre." }] };
+    return messageLoggerHistoryPage(matches, page, navigate);
 }

@@ -27,6 +27,7 @@ export function isWithinPortableSettingsLimit(text) {
 const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     NormalizeMessageLinks: "normalizeMessageLinksEnabled",
     MessageReminders: "messageRemindersEnabled",
+    MessageLogger: "messageLoggerEnabled",
     MemberCount: "memberCountEnabled",
     ChannelBadges: "channelBadgesEnabled",
     MessageNotifier: "messageNotifierEnabled",
@@ -231,6 +232,10 @@ export const portableSettingFields = [
     { plugin: "PolishWording", option: "fixPunctuation", key: "polishWordingFixPunctuation" },
     { plugin: "ToneIndicators", option: "prefix", key: "toneIndicatorsPrefix", validateText: isPortableToneIndicatorPrefix },
     { plugin: "WriteUpperCase", option: "blockedWords", key: "writeUpperCaseBlockedWords", validateText: isPortableUpperCaseBlockedWords },
+    { plugin: "MessageLogger", option: "logEdits", key: "messageLoggerLogEdits" },
+    { plugin: "MessageLogger", option: "logDeletes", key: "messageLoggerLogDeletes" },
+    { plugin: "MessageLogger", option: "ignoreSelf", key: "messageLoggerIgnoreSelf" },
+    { plugin: "MessageLogger", option: "ignoreSelfEdits", key: "messageLoggerIgnoreSelfEdits" },
     { plugin: "MessageNotifier", option: "users", key: "messageNotifierUsers", validateText: isPortableMessageNotifierUsers },
     { plugin: "MemberCount", option: "toolTip", key: "memberCountToolTip" },
     { plugin: "ChannelBadges", option: "oneBadgePerChannel", key: "channelBadgesOneBadgePerChannel" },

@@ -1,0 +1,279 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { registerEventLogsMentions } from "../event-logs-mentions.mts";
+
+const account = "123456789012345678";
+const another = "223456789012345678";
+const guild = "323456789012345678";
+const channel = "423456789012345678";
+const peer = "523456789012345678";
+const message = "623456789012345678";
+const otherChannel = "723456789012345678";
+const privateFixture = "Test body must never be shown or copied";
+const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
+
+function deferred() {
+    let resolve;
+    const promise = new Promise(settle => { resolve = settle; });
+    return { promise, resolve };
+}
+
+function fixture(t) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec(
+        "CREATE TABLE meta(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+        + "CREATE TABLE channels(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+        + "CREATE TABLE messages(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;"
+    );
+    const put = Object.fromEntries(["meta", "channels", "messages"].map(name =>
+        [name, db.prepare("INSERT OR REPLACE INTO " + name + "(k,v) VALUES (?,?)")]));
+    const encode = obj => Buffer.from(JSON.stringify(obj));
+    const place = { currentUserId: account, channelId: channel, guildId: guild };
+    const queries = [];
+    const pages = [];
+    const copies = [];
+    const toasts = [];
+    const replies = [];
+    const sheets = [];
+    const sleeps = [];
+    const gateway = { messageCreate: {} };
+    let schema, command, afterCreate, switched, unloaded;
+    let removed = 0;
+    let nextSqlGate, nextSheetGate;
+    const settings = {};
+    const host = {
+        gateway,
+        hook(point, listeners) {
+            assert.equal(point, gateway.messageCreate);
+            assert.deepEqual(Object.keys(listeners), ["after"]);
+            afterCreate = listeners.after;
+        },
+        settings: { define(spec) {
+            schema = spec.eventLogsMentionsEnabled;
+            settings.eventLogsMentionsEnabled = schema.default;
+            return settings;
+        } },
+        commands: { register(spec) { command = spec; return () => { removed++; }; } },
+        stores: { async sql(query, ...args) {
+            const rows = db.prepare(query).all(...args).map(row => ({ ...row }));
+            queries.push({ args, rows });
+            const gate = nextSqlGate;
+            nextSqlGate = undefined;
+            if (gate) await gate;
+            return rows;
+        } },
+        sleep(ms) {
+            assert.equal(ms > 0 && ms <= 1000, true);
+            const wait = deferred();
+            sleeps.push(wait);
+            return wait.promise;
+        },
+        onAccountSwitch(fn) { switched = fn; },
+        onUnload(fn) { unloaded = fn; },
+        ui: {
+            currentPlace: () => ({ ...place }),
+            async showSheet(spec) {
+                sheets.push(spec);
+                const gate = nextSheetGate;
+                nextSheetGate = undefined;
+                return gate ? await gate : 0;
+            },
+            openRevocablePage(spec) {
+                const shown = { ...spec, revoked: false };
+                pages.push(shown);
+                return { revoke() { shown.revoked = true; } };
+            },
+            copy(text) { copies.push(text); },
+            toast(text) { toasts.push(text); }
+        }
+    };
+    const descriptor = registerEventLogsMentions(host);
+    const flush = async () => { await new Promise(resolve => setImmediate(resolve)); };
+    function run(action, fields = {}) {
+        assert.equal(command.name, "midnightcord-mentions");
+        command.execute("", {
+            channelId: channel, guildId: guild, currentUserId: null, subcommand: [action], reply(text) { replies.push(text); }, ...fields
+        });
+    }
+    function owner(id = account) { put.meta.run("me", encode({ id })); }
+    function setChannel(fields = {}) { put.channels.run(key(guild, channel), encode({ id: channel, guild_id: guild, type: 0, ...fields })); }
+    function event(id = message, fields = {}) {
+        return { id, channel_id: channel, guild_id: guild, author: { id: peer }, mentions: [{ id: account }], ...fields };
+    }
+    function cache(eventOptions = event(), fields = {}) {
+        put.messages.run(key(channel, eventOptions.id), encode({ type: 0, content: privateFixture, ...eventOptions, ...fields }));
+    }
+    owner();
+    setChannel();
+    return {
+        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, descriptor, run, flush, owner, setChannel, event, cache,
+        push(eventOptions = event(), ok = true) { afterCreate(eventOptions, ok); },
+        set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.onChange(); },
+        switchTo(id) { place.currentUserId = id; switched(id); },
+        unload() { unloaded(); },
+        removed: () => removed,
+        last: () => pages.at(-1),
+        click(label, page = pages.at(-1)) {
+            const button = page.sections.flatMap(section => section.buttons ?? []).find(item => item.label === label);
+            assert.ok(button, "Missing " + label);
+            button.onPress();
+        },
+        pauseNextRead() { const gate = deferred(); nextSqlGate = gate.promise; return gate; },
+        pauseConsent() { const gate = deferred(); nextSheetGate = gate.promise; return gate; }
+    };
+}
+
+test("logs only a positively matched and explicitly approved direct mention and copies its scoped source", async t => {
+    const f = fixture(t);
+    const m = f.event(message, { author: { id: peer, displayName: privateFixture } });
+    Object.defineProperty(m, "content", { get() { assert.fail("Gateway content was consulted"); } });
+    f.cache(f.event());
+    f.push(m);
+    f.run("demarrer");
+    await f.flush();
+    assert.equal(f.sheets.length, 0);
+    assert.equal(f.queries.length, 0);
+    f.set(true);
+    f.run("demarrer", { currentUserId: another });
+    assert.equal(f.queries.length, 0);
+
+    f.run("demarrer");
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+    const initial = f.last();
+    f.push(m);
+    f.push(m);
+    await f.flush();
+    assert.equal(f.queries.length, 2);
+    assert.deepEqual(f.queries[1], {
+        args: [account, key(guild, channel), channel, guild, key(channel, message), message, peer],
+        rows: [{ result: "verified" }]
+    });
+    f.click("Actualiser");
+    assert.equal(initial.revoked, true);
+    assert.match(f.last().sections[0].text, /^Mention directe/);
+    assert.equal(f.last().sections.filter(row => row.text?.includes(privateFixture)).length, 0);
+    f.click("Copier le lien");
+    await f.flush();
+    assert.deepEqual(f.copies, ["https://discord.com/channels/" + guild + "/" + channel + "/" + message]);
+    assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }]);
+});
+
+test("rejects unsuccessful events, inactive channels and claims that don't match the foreground cache", async t => {
+    const f = fixture(t);
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push(f.event(), false);
+    f.push(f.event(message, { channel_id: otherChannel }));
+    f.push(f.event(message, { guild_id: undefined }));
+    f.push(f.event(message, { author: { id: account } }));
+    f.push(f.event(message, { mentions: [{ id: another }], mention_everyone: true }));
+    assert.equal(f.queries.length, 1);
+
+    for (const fields of [
+        { mentions: [{ id: another }] }, { flags: 1 << 6 }, { deleted: true },
+        { id: otherChannel }, { channel_id: otherChannel }, { author: { id: another } }
+    ]) {
+        f.cache(f.event(), fields);
+        f.push();
+        await f.flush();
+        assert.deepEqual(f.queries.at(-1).rows, []);
+    }
+    f.owner(another);
+    f.cache();
+    f.push();
+    await f.flush();
+    assert.deepEqual(f.queries.at(-1).rows, []);
+    f.run("afficher");
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+});
+
+test("revokes consent and pending copy when account or channel changes, or the source disappears", async t => {
+    const f = fixture(t);
+    f.set(true);
+    const pending = f.pauseConsent();
+    f.run("demarrer");
+    await f.flush();
+    f.switchTo(another);
+    f.switchTo(account);
+    pending.resolve(0);
+    await f.flush();
+    assert.equal(f.pages.length, 0);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    const page = f.last();
+
+    f.cache(f.event(), { mentions: [] });
+    f.click("Copier le lien");
+    await f.flush();
+    assert.deepEqual(f.copies, []);
+    assert.match(f.toasts.at(-1), /n’est plus disponible/);
+    f.cache();
+    const read = f.pauseNextRead();
+    const previousCount = f.queries.length;
+    f.click("Copier le lien", page);
+    f.click("Copier le lien", page);
+    assert.equal(f.queries.length, previousCount + 1);
+    f.place.channelId = otherChannel;
+    f.sleeps.shift().resolve();
+    await f.flush();
+    f.place.channelId = channel;
+    read.resolve();
+    await f.flush();
+    f.click("Copier le lien", page);
+    await f.flush();
+    assert.deepEqual(f.copies, []);
+    assert.equal(page.revoked, true);
+    f.run("afficher");
+    assert.match(f.replies.at(-1), /Démarre le journal/);
+});
+
+test("requires a standard cache-verified guild text channel and disposes settings, pages and pending events", async t => {
+    const f = fixture(t);
+    f.set(true);
+    for (const channelFields of [{ type: 11 }, { nsfw: true }, { guild_id: another }]) {
+        f.setChannel(channelFields);
+        f.run("demarrer");
+        await f.flush();
+    }
+    assert.equal(f.sheets.length, 0);
+    f.setChannel();
+    const cancelChoice = f.pauseConsent();
+    f.run("demarrer");
+    await f.flush();
+    cancelChoice.resolve(1);
+    await f.flush();
+    assert.equal(f.pages.length, 0);
+
+    f.run("demarrer");
+    await f.flush();
+    const oldPage = f.last();
+    const read = f.pauseNextRead();
+    f.cache();
+    f.push();
+    f.run("effacer");
+    assert.match(f.replies.at(-1), /effacé/);
+    assert.equal(oldPage.revoked, true);
+    f.run("demarrer");
+    await f.flush();
+    read.resolve();
+    await f.flush();
+    f.run("afficher");
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+    f.set(false);
+    assert.equal(f.last().revoked, true);
+    f.unload();
+    assert.equal(f.removed(), 1);
+});

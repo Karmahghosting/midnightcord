@@ -10,6 +10,7 @@ import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
+import { registerEventLogsMentions } from "./event-logs-mentions.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
 import { registerFindReply } from "./find-reply.mts";
@@ -59,6 +60,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerChannelBadges(host, preferences.ChannelBadges), "channelBadgesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
+        [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
@@ -68,7 +70,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
         [registerKeywordNotify(host, preferences.KeywordNotify), "keywordNotifyEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
-        [registerMessageLogger(host), "messageLoggerEnabled"],
+        [registerMessageLogger(host, preferences.MessageLogger), "messageLoggerEnabled"],
         [registerMessageNotifier(host, preferences.MessageNotifier), "messageNotifierEnabled"],
         [registerMidnightcordAI(host, preferences.MidnightcordAI), "midnightcordAIEnabled"],
         [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
