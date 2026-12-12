@@ -1,0 +1,189 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
+
+type Kind = "theme" | "snippet";
+type Filter = "all" | Kind;
+type Theme = { id: string; name: string; kind: Kind; description: string; authors: string[]; tags: string[]; releasedAt: number; };
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
+export interface ThemeCatalogueHost {
+    fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
+    ui: {
+        openRevocablePage?(options: { title: string; sections: Section[]; }): { revoke(): void; };
+        supportsRevocablePageInput?: true;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
+        openUrl?(url: string): void;
+        toast?(text: string): void;
+    };
+}
+
+const origin = "https://themes.equicord.org";
+const maxCatalogueBytes = 8 * 1024 * 1024;
+const maxCssBytes = 1024 * 1024;
+const pageSize = 6;
+const maxQuery = 80;
+const categories: [string, Filter][] = [["Tout", "all"], ["Thèmes", "theme"], ["Extraits CSS", "snippet"]];
+
+function fields(value: unknown) {
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function displayText(value: unknown, limit: number) {
+    return typeof value === "string" ? value.slice(0, limit)
+        .replace(/[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/gu, " ").trim() : "";
+}
+
+function readCatalogue(bytes: Uint8Array) {
+    const body: unknown = JSON.parse(decodeSunbirdCloudText(bytes).replace(/^\uFEFF/, ""));
+    const mapped = fields(body);
+    const entries = Array.isArray(body) ? body : mapped && Object.values(mapped);
+    if (!entries || entries.length > 2_000) throw new Error();
+    const catalogue = new Map<string, Theme>();
+    for (const row of entries) {
+        const data = fields(row);
+        if (!data) continue;
+        const id = typeof data.id === "number" && Number.isSafeInteger(data.id) ? String(data.id) : data.id;
+        const name = displayText(data.name, 100);
+        const kind = data.type;
+        if (typeof id !== "string" || !/^[1-9]\d{0,14}$/.test(id) || !name || catalogue.has(id)
+            || (kind !== "theme" && kind !== "snippet")) continue;
+        const sources = Array.isArray(data.author) ? data.author.slice(0, 5) : [data.author];
+        const authors = sources.map(source => {
+            const author = fields(source);
+            return displayText(author?.discord_name, 60) || displayText(author?.github_name, 60);
+        }).filter(Boolean);
+        const tags = Array.isArray(data.tags) ? data.tags.slice(0, 16).map(tag => displayText(tag, 30)).filter(Boolean) : [];
+        const date = typeof data.release_date === "string" && data.release_date.length <= 35 ? Date.parse(data.release_date) : NaN;
+        catalogue.set(id, { id, name, kind, description: displayText(data.description, 420), authors, tags, releasedAt: Number.isFinite(date) ? date : 0 });
+    }
+    if (entries.length && !catalogue.size) throw new Error();
+    return [...catalogue.values()].sort((left, right) => right.releasedAt - left.releasedAt || left.name.localeCompare(right.name));
+}
+
+function fold(value: string) {
+    return value.normalize("NFC").toLowerCase();
+}
+
+export function createSunbirdThemeCatalogue(host: ThemeCatalogueHost, enabled: () => boolean) {
+    const { ui } = host;
+    if (typeof host.fetchBytes !== "function" || typeof ui.openRevocablePage !== "function") return;
+    const fetch = host.fetchBytes.bind(host);
+    const open = ui.openRevocablePage.bind(ui);
+    const offer = ui.offerFileDownload?.bind(ui);
+    let currentSession: object | undefined;
+    let page: { revoke(): void; } | undefined;
+    let view = 0;
+    let loading = false;
+
+    function clearPage() {
+        view++;
+        const previous = page;
+        page = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    function close() {
+        currentSession = undefined;
+        loading = false;
+        clearPage();
+    }
+
+    async function openCatalogue() {
+        if (!enabled() || loading) return;
+        close();
+        const session = currentSession = {};
+        const current = () => currentSession === session && enabled();
+        let pendingDownload = false;
+        loading = true;
+        try {
+            const { status, body } = await fetch(origin + "/api/themes", { maxBytes: maxCatalogueBytes });
+            if (!current()) return;
+            if (status !== 200 || !(body instanceof Uint8Array) || !body.length || body.length > maxCatalogueBytes) throw new Error();
+            const catalogue = readCatalogue(body);
+            showList("", "all", 0);
+
+            function show(build: (valid: () => boolean) => { title: string; sections: Section[]; }) {
+                if (!current()) return;
+                clearPage();
+                const expected = view;
+                const visible = () => current() && view === expected;
+                try {
+                    const shown = open(build(visible));
+                    if (visible()) page = shown;
+                    else shown.revoke();
+                } catch { if (visible()) ui.toast?.("Impossible d’afficher le catalogue de thèmes."); }
+            }
+
+            function showList(query: string, kind: Filter, requested: number) {
+                const key = fold(query);
+                const matches = catalogue.filter(theme => (kind === "all" || kind === theme.kind) && (!key
+                    || [theme.name, theme.description, ...theme.authors, ...theme.tags].some(text => fold(text).includes(key))));
+                const index = Math.min(requested, Math.floor(Math.max(0, matches.length - 1) / pageSize));
+                show(visible => {
+                    const sections: Section[] = [];
+                    if (ui.supportsRevocablePageInput === true) sections.push({
+                        type: "input", label: "Rechercher un thème ou un extrait CSS", initial: query, maxLength: maxQuery,
+                        onSubmit(value) {
+                            if (visible() && typeof value === "string" && value.length <= maxQuery) showList(displayText(value, maxQuery), kind, 0);
+                        }
+                    });
+                    sections.push({ type: "buttons", buttons: categories.map(([label, filter]) => ({
+                        label, onPress() { if (visible()) showList(query, filter, 0); }
+                    })) });
+                    if (!matches.length) sections.push({ type: "text", text: "Aucun résultat." });
+                    const detailReturn = () => showList(query, kind, index);
+                    for (const theme of matches.slice(index * pageSize, (index + 1) * pageSize)) {
+                        sections.push({ type: "buttons", buttons: [{
+                            label: theme.name, onPress() { if (visible()) detail(theme, detailReturn); }
+                        }] });
+                    }
+                    const navigation: Button[] = [];
+                    if (index > 0) navigation.push({ label: "Page précédente", onPress() { if (visible()) showList(query, kind, index - 1); } });
+                    if ((index + 1) * pageSize < matches.length) navigation.push({ label: "Page suivante", onPress() { if (visible()) showList(query, kind, index + 1); } });
+                    if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
+                    return { title: "Catalogue de thèmes Equicord", sections };
+                });
+            }
+
+            function detail(theme: Theme, back: () => void) {
+                show(visible => {
+                    const sections: Section[] = [];
+                    if (theme.description) sections.push({ type: "text", text: theme.description });
+                    if (theme.authors.length) sections.push({ type: "text", title: "Création", text: theme.authors.join(", ") });
+                    if (theme.tags.length) sections.push({ type: "text", title: "Tags", text: theme.tags.join(", ") });
+                    const buttons: Button[] = [{ label: "Retour au catalogue", onPress() { if (visible()) back(); } }];
+                    if (ui.openUrl) buttons.unshift({ label: "Voir la fiche en ligne", onPress() {
+                        if (visible()) ui.openUrl?.(origin + "/theme/" + theme.id);
+                    } });
+                    if (offer) buttons.unshift({ label: "Enregistrer le CSS", onPress() {
+                        if (visible()) void download(theme.id, visible);
+                    } });
+                    sections.push({ type: "buttons", buttons });
+                    return { title: theme.name, sections };
+                });
+            }
+
+            async function download(id: string, visible: () => boolean) {
+                if (!offer || pendingDownload || !visible()) return;
+                pendingDownload = true;
+                try {
+                    const { status, body } = await fetch(origin + "/api/download/" + id, { maxBytes: maxCssBytes });
+                    if (!visible()) return;
+                    if (status !== 200 || !(body instanceof Uint8Array) || !body.length || body.length > maxCssBytes) throw new Error();
+                    const text = decodeSunbirdCloudText(body).trim();
+                    if (!text || text.includes("\0") || text.startsWith("<")) throw new Error();
+                    const result = await offer({ filename: "equicord-" + id + ".theme.css", data: body });
+                    if (!visible() || result === "cancelled") return;
+                    ui.toast?.(result === "saved" ? "Fichier CSS enregistré." : "Impossible d’enregistrer le fichier CSS.");
+                } catch { if (visible()) ui.toast?.("Impossible de télécharger le fichier CSS."); }
+                finally { pendingDownload = false; }
+            }
+        } catch { if (current()) ui.toast?.("Le catalogue de thèmes Equicord est indisponible."); }
+        finally { if (currentSession === session) loading = false; }
+    }
+
+    return { openCatalogue, close };
+}

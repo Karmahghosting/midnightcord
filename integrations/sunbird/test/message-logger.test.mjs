@@ -23,7 +23,7 @@ const archiveExportButton = page => page.sections.flatMap(section => section.but
 
 function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload) {
     const hooks = new Map(), actions = new Map(), pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = {};
+    const settings = {}, botPolicies = [];
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry;
     let cacheAvailable = true;
@@ -44,12 +44,13 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             return settings;
         } },
         commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
-        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels) {
+        stores: { async sql(_query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots) {
             if (messageId === undefined) {
                 if (scopeReadBarrier) await scopeReadBarrier;
                 return cacheAvailable ? [{ result: cacheMessage && categoryExcluded ? "excluded" : "verified" }] : [];
             }
             reads.push({ cacheChannel, cacheMessage, user, selectedChannel, selectedGuild, messageId });
+            botPolicies.push(allowBots);
             const snapshot = records.get(messageId) ?? { state: "absent" };
             if (readBarrier) await readBarrier;
             return categoryExcluded && excludedChannels !== "[]" ? [{ state: "excluded" }] : [snapshot];
@@ -78,7 +79,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, pages, replies, reads, notices, settings, tick,
+        module, actions, pages, replies, reads, notices, settings, botPolicies, tick,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -87,6 +88,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         },
         get prompt() { return prompt; },
         setEnabled(value) { settings.messageLoggerEnabled = value; schema.messageLoggerEnabled.onChange(); },
+        setIgnoreBots(value) { settings.messageLoggerIgnoreBots = value; schema.messageLoggerIgnoreBots.onChange(); },
         openInSettings() { schema.messageLoggerOpen.onPress(); },
         clearInSettings() { schema.messageLoggerClear.onPress(); },
         editExclusionsInSettings() { schema.messageLoggerEditExclusions.onPress(); },
@@ -103,9 +105,9 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id, authorId = author) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId, content, editedTimestamp: stamp });
+            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -897,6 +899,116 @@ test("only reads explicitly imported Classic author, channel and guild exclusion
     } });
     assert.throws(() => readSunbirdPreferencesFromObject({ plugins: { MessageLogger: { ignoreUsers: "invalide" } } },
         { includeLocalLoggerExclusions: true }), /Liste d’exclusions MessageLogger invalide/);
+});
+
+test("keeps historical Rust bot exclusion and skips known bot events and watch actions before lookup", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    await f.start();
+    assert.equal(f.settings.messageLoggerIgnoreBots, true);
+    const bot = { id: author, bot: true };
+    const watch = f.actions.get("Suivre ce message dans le journal");
+    const context = f.messageContext();
+    context.message.author = bot;
+    assert.equal(watch.visible(context), false);
+    watch.onPress(context);
+    f.makeRecord("Bot ignoré", null, id, author, 1);
+    f.emit("create", { author: bot });
+    f.emit("edit", { author: bot, edited_timestamp: edited });
+    await f.tick();
+    assert.deepEqual(f.reads, []);
+
+    // A gateway omitting the bot marker still has to pass the cache policy.
+    f.emit("create");
+    await f.tick();
+    assert.deepEqual(f.botPolicies, ["0"]);
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.openInSettings();
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1)), /Bot ignoré/);
+});
+
+test("imports and exports the Classic bot preference and logs only ordinary witnessed bot versions", async t => {
+    const { readSunbirdPreferencesFromObject, mergeSunbirdPreferences } = preferencesModule;
+    const source = { plugins: { MessageLogger: { ignoreBots: false } } };
+    const imported = readSunbirdPreferencesFromObject(source, { preserveMissing: true });
+    assert.deepEqual(imported, source.plugins);
+    const exported = { MessageLogger: { ignoreBots: true, logEdits: true } };
+    assert.equal(mergeSunbirdPreferences(exported, imported), 1);
+    assert.deepEqual(exported, { MessageLogger: { ignoreBots: false, logEdits: true } });
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: { MessageLogger: { ignoreBots: "false" } } }), {});
+
+    const f = fixture(imported.MessageLogger);
+    t.after(f.unload);
+    await f.start();
+    assert.equal(f.settings.messageLoggerIgnoreBots, false);
+    const bot = { id: author, bot: true };
+    const watch = f.actions.get("Suivre ce message dans le journal");
+    const context = f.messageContext();
+    for (const fields of [{ flags: 64 }, { webhook_id: id }, { type: 7 }, { redacted: true }, { author: { ...bot, system: true } }]) {
+        assert.equal(watch.visible({ ...context, message: { ...context.message, author: bot, ...fields } }), false);
+    }
+    context.message.author = bot;
+    assert.equal(watch.visible(context), true);
+    f.makeRecord("Bot après consentement", null, id, author, 1);
+    watch.onPress(context);
+    await f.tick();
+    f.makeRecord("Bot modifié", edited, id, author, 1);
+    f.emit("edit", { author: bot, edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    assert.deepEqual(f.botPolicies, ["1", "1", "1"]);
+    f.openInSettings();
+    const rendered = JSON.stringify(f.pages.at(-1));
+    assert.match(rendered, /Message modifié.*Bot après consentement.*Bot modifié/);
+    assert.match(rendered, /Message supprimé/);
+});
+
+test("discards conflicting author markers and clears bot history and pending reads when the policy changes", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setIgnoreBots(false);
+    await f.start();
+    const bot = { id: author, bot: true };
+    f.makeRecord("Contradiction du cache", null, id, author, 0);
+    f.emit("create", { author: bot });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.makeRecord("Bot admissible", null, id, author, 1);
+    f.emit("create", { author: { ...bot, bot: 1 } });
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.emit("create", { author: bot });
+    await f.tick();
+
+    const pending = Promise.withResolvers();
+    f.barrier(pending.promise);
+    f.makeRecord("Bot en attente", edited, id, author, 1);
+    f.emit("edit", { author: bot, edited_timestamp: edited });
+    await f.tick();
+    const original = f.pages.at(-1);
+    // Also cover a programmatic setting assignment without a callback.
+    f.settings.messageLoggerIgnoreBots = true;
+    pending.resolve();
+    await f.tick();
+    assert.ok(original.revoked);
+    f.barrier(undefined);
+    f.setIgnoreBots(false);
+    await f.start();
+    f.makeRecord(undefined);
+    const readsBeforeDelete = f.reads.length;
+    f.emit("delete");
+    await f.tick();
+    assert.equal(f.reads.length, readsBeforeDelete);
+    f.openInSettings();
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1)), /Contradiction du cache|Bot admissible|Bot en attente/);
 });
 
 test("restores Classic capture filters while retaining a valid deletion baseline for ignored edits", async t => {

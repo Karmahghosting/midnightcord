@@ -15,7 +15,7 @@ const now = () => Date.UTC(2026, 11, 11);
 
 function fixture({
     defaults = { enabled: true }, read = async () => [{ url: cat }],
-    download = async () => "saved", platform = "windows", nativeSave = true
+    download = async () => "saved", platform = "windows", nativeSave = true, nativeToast = true, commandApi = true
 } = {}) {
     let command, accountSwitch, unload, schema, removed = false;
     const accounts = { foreground: owner, native: owner };
@@ -28,10 +28,10 @@ function fixture({
             for (const [k, field] of Object.entries(spec)) settings[k] = field.default;
             return settings;
         } },
-        commands: { register(spec) { command = spec; return () => { removed = true; }; } },
+        commands: commandApi ? { register(spec) { command = spec; return () => { removed = true; }; } } : undefined,
         ui: {
             currentPlace: () => ({ currentUserId: accounts.foreground }),
-            toast: value => toasts.push(value),
+            ...(nativeToast && { toast: value => toasts.push(value) }),
             ...(nativeSave && { async offerFileDownload(file) {
                 offers.push({ ...file, snapshot: file.data.slice() });
                 return await download(file);
@@ -47,6 +47,7 @@ function fixture({
     const module = registerSaveFavoriteGifs(host, defaults, now);
     return {
         module, command, accounts, replies, toasts, reads, offers, settings,
+        exportSetting: schema?.saveFavoriteGifsExport,
         get removed() { return removed; },
         set(key, value) { settings[key] = value; schema[key].onChange?.(); },
         switchTo(id) { accountSwitch(id); accounts.foreground = accounts.native = id; },
@@ -99,6 +100,42 @@ test("only registers on a supported host and only reads the foreground account a
     assert.deepEqual(f.reads, ["me"]);
     assert.deepEqual(f.offers, []);
     assert.deepEqual(f.replies, ["Impossible d’exporter les GIF favoris."]);
+});
+
+test("exports from native settings without commands or a Backpack shortcut", async () => {
+    const f = fixture({ commandApi: false, defaults: { enabled: false, showToolboxButton: false } });
+    assert.ok(f.module);
+    assert.equal(f.command, undefined);
+    assert.equal(f.module.buttons, undefined);
+    assert.equal(f.exportSetting.type, "button");
+    f.exportSetting.onPress();
+    assert.match(f.toasts.at(-1), /Active l’export/);
+    assert.deepEqual(f.reads, []);
+
+    f.set("saveFavoriteGifsEnabled", true);
+    f.accounts.foreground = null;
+    f.exportSetting.onPress();
+    assert.match(f.toasts.at(-1), /compte Discord actif est indisponible/);
+    assert.deepEqual(f.reads, []);
+
+    f.accounts.foreground = owner;
+    f.exportSetting.onPress();
+    await setImmediate();
+    assert.equal(f.module.buttons, undefined);
+    assert.equal(f.offers[0].filename, "favorite-gifs-2026-12-11.txt");
+    assert.equal(new TextDecoder().decode(f.offers[0].snapshot), cat);
+    assert.ok(f.offers[0].data.every(byte => byte === 0));
+    assert.deepEqual(f.reads, ["me", "favorites", "me"]);
+    assert.equal(f.toasts.at(-1), "1 GIF favori exporté.");
+});
+
+test("keeps the existing command and hides the settings export on a host without native status feedback", async () => {
+    const f = fixture({ nativeToast: false });
+    assert.equal(f.exportSetting, undefined);
+    assert.equal(f.module.buttons, undefined);
+    await f.execute();
+    assert.equal(f.replies.at(-1), "1 GIF favori exporté.");
+    assert.equal(fixture({ commandApi: false, nativeToast: false }).module, undefined);
 });
 
 test("abandons pending reads when switching account, disabling the module or unloading it", async () => {
@@ -160,12 +197,14 @@ test("Backpack honors the shortcut setting and a second action cannot start a se
     const [button] = f.module.buttons;
     button.onPress();
     await setImmediate();
+    f.exportSetting.onPress();
     await f.execute();
     assert.deepEqual(f.replies, ["Un export de GIF est déjà en cours."]);
+    assert.deepEqual(f.toasts, ["Un export de GIF est déjà en cours."]);
     assert.equal(f.offers.length, 1);
     finish("saved");
     await setImmediate();
-    assert.deepEqual(f.toasts, ["1 GIF favori exporté."]);
+    assert.deepEqual(f.toasts, ["Un export de GIF est déjà en cours.", "1 GIF favori exporté."]);
     f.set("saveFavoriteGifsShowToolboxButton", false);
     button.onPress();
     await setImmediate();

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { createSunbirdThemeCatalogue, type ThemeCatalogueHost } from "./theme-library-catalogue.mts";
+
 interface InstalledTheme {
     id: string;
     name: string;
@@ -13,10 +15,13 @@ interface Button { label: string; onPress(): void; }
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 interface Page { close(): void; }
 
-interface Host {
+interface SettingButton { type: "button"; title: string; onPress(): void; }
+interface Host extends ThemeCatalogueHost {
     settings: {
         define(schema: {
             themeLibraryEnabled: { type: "switch"; title: string; default: boolean; onChange(value: boolean): void; };
+            themeLibraryInstalled: SettingButton;
+            themeLibraryOnline?: SettingButton;
         }): { readonly themeLibraryEnabled: boolean; };
     };
     themes?: {
@@ -25,7 +30,7 @@ interface Host {
         apply(id: string): void;
         openThemesDir?(): void;
     };
-    ui: {
+    ui: ThemeCatalogueHost["ui"] & {
         openPage?(options: { title: string; sections: Section[]; }): Page;
         toast?(text: string): void;
     };
@@ -66,17 +71,34 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
     let active = true;
     let opened: { ticket: object; page: Page; } | undefined;
 
-    function dismiss() {
+    function closeInstalled() {
         const previous = opened;
         opened = undefined;
         previous?.page.close();
     }
 
+    const catalogue = createSunbirdThemeCatalogue(host, () => active && settings.themeLibraryEnabled);
+    function dismiss() {
+        catalogue?.close();
+        closeInstalled();
+    }
+
+    function browseOnline() {
+        if (!active) return;
+        if (!settings.themeLibraryEnabled) return ui.toast?.("Active la bibliothèque des thèmes dans les réglages de Midnightcord.");
+        closeInstalled();
+        void catalogue?.openCatalogue();
+    }
+
     const settings = host.settings.define({
         themeLibraryEnabled: {
-            type: "switch", title: "Afficher la bibliothèque des thèmes installés", default: preferences.enabled === true,
+            type: "switch", title: "Activer la bibliothèque de thèmes", default: preferences.enabled === true,
             onChange(enabled) { if (!enabled) dismiss(); }
-        }
+        },
+        themeLibraryInstalled: { type: "button", title: "Voir les thèmes installés", onPress() { browse(); } },
+        ...(catalogue && {
+            themeLibraryOnline: { type: "button" as const, title: "Catalogue de thèmes Equicord", onPress: browseOnline }
+        })
     });
 
     function available() {
@@ -156,9 +178,11 @@ export function registerThemeLibrary(host: Host, preferences: { enabled?: boolea
     });
     return {
         title: "Bibliothèque de thèmes",
-        description: "Parcours et active les thèmes déjà installés dans Sunbird.",
+        description: catalogue ? "Parcours les thèmes Equicord et les thèmes installés dans Sunbird."
+            : "Parcours et active les thèmes déjà installés dans Sunbird.",
         get buttons() {
             const buttons: Button[] = [{ label: "Voir les thèmes installés", onPress: () => browse() }];
+            if (catalogue) buttons.push({ label: "Catalogue de thèmes Equicord", onPress: browseOnline });
             if (settings.themeLibraryEnabled && readCloudSelection?.()?.length) {
                 buttons.push({ label: "Voir mes thèmes Cloud", onPress: () => browse(0, true) });
             }

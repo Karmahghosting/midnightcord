@@ -66,12 +66,12 @@ test("reads only the exact padded, account-bound text snapshot from native-shape
         attachments: [{ url: "https://example.invalid/fixture-do-not-select" }],
         embeds: [{ description: "fixture-do-not-select" }]
     });
-    const expected = { state: "present", authorId, editedTimestamp, content: "édité 🎨\ntexte" };
+    const expected = { state: "present", authorId, bot: false, editedTimestamp, content: "édité 🎨\ntexte" };
     assert.deepEqual(await f.read(scope, messageId), expected);
-    assert.deepEqual(f.rows(), [expected]);
+    assert.deepEqual(f.rows(), [{ ...expected, bot: 0 }]);
     assert.equal(f.calls(), 1);
     f.message({ content: "", edited_timestamp: undefined });
-    assert.deepEqual(await f.read(scope, messageId), { state: "present", authorId, editedTimestamp: null, content: "" });
+    assert.deepEqual(await f.read(scope, messageId), { state: "present", authorId, bot: false, editedTimestamp: null, content: "" });
 });
 
 test("only a missing exact key after proving the cache owner and guild text channel reports absence", async t => {
@@ -139,6 +139,35 @@ test("disallowed content, inconsistent identities and invalid texts never become
     assert.equal((await f.read(scope, messageId)).content.length, 8000);
 });
 
+test("admits only boolean bot witnesses on opt-in and keeps hidden or malformed messages excluded", async t => {
+    const f = fixture(t);
+    const bot = { id: authorId, bot: true };
+    f.message({ author: bot });
+    assert.equal(await f.read(scope, messageId), undefined);
+    assert.deepEqual(f.rows(), [{ state: "unproven", authorId: null, bot: null, content: null, editedTimestamp: null }]);
+    assert.deepEqual(await f.read(scope, messageId, [], true), {
+        state: "present", authorId, bot: true, editedTimestamp: null, content: "Bonjour"
+    });
+    for (const fields of [
+        { author: { ...bot, system: true } }, { type: 7 }, { type: "19" },
+        { webhook_id: differentId }, { flags: 1 << 6 }, { flags: 1 << 7 }, { flags: 1 << 14 }, { flags: 1 << 15 },
+        { redacted: true }, { deleted: true }, { guild_id: differentId }, { channel_id: differentId },
+        ...[null, 1, 0, "true", [], {}].map(value => ({ author: { id: authorId, bot: value } }))
+    ]) {
+        f.message({ author: bot, ...fields });
+        assert.equal(await f.read(scope, messageId, [], true), undefined, JSON.stringify(fields));
+        assert.equal(f.rows()?.[0]?.content, null);
+    }
+    for (const value of [false, undefined]) {
+        f.message({ author: { id: authorId, bot: value } });
+        assert.equal((await f.read(scope, messageId)).bot, false);
+        assert.equal((await f.read(scope, messageId, [], true)).bot, false);
+    }
+    f.message({ author: bot });
+    assert.equal(await f.read({ ...scope, accountId: differentId }, messageId, [], true), undefined);
+    assert.equal(await f.read({ ...scope, channelId: differentId }, messageId, [], true), undefined);
+});
+
 test("excludes exact channel parents in the same SQLite snapshot as the message without reading its content", async t => {
     const f = fixture(t);
     const categoryId = "723456789012345678";
@@ -146,7 +175,7 @@ test("excludes exact channel parents in the same SQLite snapshot as the message 
     f.channel({ parent_id: categoryId });
     assert.equal(await f.canCapture(scope, [categoryId]), "excluded");
     assert.deepEqual(await f.read(scope, messageId, [categoryId]), { state: "excluded" });
-    assert.deepEqual(f.rows(), [{ state: "excluded", authorId: null, content: null, editedTimestamp: null }]);
+    assert.deepEqual(f.rows(), [{ state: "excluded", authorId: null, bot: null, content: null, editedTimestamp: null }]);
     assert.deepEqual(await f.read(scope, differentId, [categoryId]), { state: "excluded" });
     assert.equal(await f.canCapture(scope, [differentId]), "verified");
     assert.equal((await f.read(scope, messageId, [differentId])).state, "present");

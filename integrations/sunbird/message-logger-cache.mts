@@ -6,9 +6,9 @@ import {
 } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Present = { state: "present"; authorId: string; content: string; editedTimestamp: string | null; };
+type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; };
 type Snapshot = { state: "absent" | "excluded"; } | Present;
-type Row = { state: unknown; authorId: unknown; content: unknown; editedTimestamp: unknown; };
+type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; };
 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
@@ -32,6 +32,7 @@ const snapshotSql = permittedLogChannel("?7") + `, message AS (
   SELECT k, ${logCacheDocument} AS doc FROM messages WHERE k = ?5 AND EXISTS (SELECT 1 FROM capture_scope)
 ), eligible AS (
   SELECT k, CAST(JSON_EXTRACT(doc, '$.author.id') AS TEXT) AS authorId,
+    CASE JSON_TYPE(doc, '$.author.bot') WHEN 'true' THEN 1 ELSE 0 END AS bot,
     JSON_EXTRACT(doc, '$.content') AS content, JSON_EXTRACT(doc, '$.edited_timestamp') AS editedTimestamp
   FROM message WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?6
     AND CAST(JSON_EXTRACT(doc, '$.channel_id') AS TEXT) = ?3
@@ -42,7 +43,8 @@ const snapshotSql = permittedLogChannel("?7") + `, message AS (
     AND LENGTH(CAST(authorId AS BLOB)) BETWEEN 17 AND 20
     AND INSTR(CAST(authorId AS BLOB), X'00') = 0 AND authorId NOT GLOB '*[^0-9]*'
     AND authorId NOT GLOB '0*' AND (LENGTH(authorId) < 20 OR authorId <= '18446744073709551615')
-    AND COALESCE(JSON_TYPE(doc, '$.author.bot'), 'false') = 'false'
+    AND (COALESCE(JSON_TYPE(doc, '$.author.bot'), 'false') = 'false'
+      OR (?8 = '1' AND JSON_TYPE(doc, '$.author.bot') = 'true'))
     AND COALESCE(JSON_TYPE(doc, '$.author.system'), 'false') = 'false'
     AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
@@ -60,7 +62,7 @@ const snapshotSql = permittedLogChannel("?7") + `, message AS (
 )
 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM capture_scope) THEN 'excluded'
   WHEN m.k IS NULL THEN 'absent' WHEN e.k IS NOT NULL THEN 'present' ELSE 'unproven' END AS state,
-  e.authorId, e.content, e.editedTimestamp
+  e.authorId, e.bot, e.content, e.editedTimestamp
 FROM scope LEFT JOIN message m ON 1 = 1 LEFT JOIN eligible e ON e.k = m.k LIMIT 1
 `;
 
@@ -88,19 +90,23 @@ export async function verifyMessageLoggerCapture(stores: MessageLogStores, scope
 }
 
 export function createMessageLoggerCache(stores: MessageLogStores) {
-    return async function readMessage(scope: MessageLogScope, id: string, excludedChannels: readonly string[] = []): Promise<Snapshot | undefined> {
+    return async function readMessage(
+        scope: MessageLogScope, id: string, excludedChannels: readonly string[] = [], allowBots = false
+    ): Promise<Snapshot | undefined> {
         const args = logScopeArgs(scope);
         if (!args || !isSnowflake(id)) return;
         try {
-            const rows = await stores.sql<Row>(snapshotSql, ...args, logCacheKey(scope.channelId, id), id, JSON.stringify(excludedChannels));
+            const rows = await stores.sql<Row>(snapshotSql, ...args, logCacheKey(scope.channelId, id), id,
+                JSON.stringify(excludedChannels), allowBots === true ? "1" : "0");
             if (rows.length !== 1) return;
             const row = rows[0];
             if (row.state === "absent" || row.state === "excluded") return { state: row.state };
-            if (row.state !== "present" || !isSnowflake(row.authorId) || typeof row.content !== "string"
+            if (row.state !== "present" || !isSnowflake(row.authorId) || (row.bot !== 0 && (row.bot !== 1 || allowBots !== true))
+                || typeof row.content !== "string"
                 || row.content.length > maxContentUnits || row.content.includes("||")
                 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\p{Bidi_Control}\p{Surrogate}]/u.test(row.content)
                 || (row.editedTimestamp !== null && !knownTimestamp(row.editedTimestamp))) return;
-            return { state: "present", authorId: row.authorId, content: row.content, editedTimestamp: row.editedTimestamp };
+            return { state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp };
         } catch { }
     };
 }

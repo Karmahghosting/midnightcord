@@ -21,6 +21,7 @@ interface Host {
         define(schema: {
             saveFavoriteGifsEnabled: Switch;
             saveFavoriteGifsShowToolboxButton: Switch;
+            saveFavoriteGifsExport?: { type: "button"; title: string; onPress(): void; };
         }): { readonly saveFavoriteGifsEnabled: boolean; readonly saveFavoriteGifsShowToolboxButton: boolean; };
     };
     commands?: {
@@ -56,25 +57,35 @@ function exportBytes(gifs: readonly { url: string; }[]) {
 
 export function registerSaveFavoriteGifs(host: Host, defaults: { enabled?: boolean; showToolboxButton?: boolean; } = {}, now = Date.now) {
     const { ui, discord, commands } = host;
+    const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
+    const toast = typeof ui.toast === "function" ? ui.toast.bind(ui) : undefined;
     if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
-        || typeof ui.offerFileDownload !== "function" || typeof commands?.register !== "function"
+        || typeof ui.offerFileDownload !== "function" || (!registerCommand && !toast)
         || typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
     const currentPlace = ui.currentPlace.bind(ui);
     const offer = ui.offerFileDownload.bind(ui);
-    const toast = ui.toast?.bind(ui);
     let active = true;
     let account: string | null | undefined;
     let pending: object | undefined;
+    const exportFromNative = toast && function () {
+        if (!active) return;
+        const id = foreground();
+        if (id) void save(id, toast);
+        else toast("Le compte Discord actif est indisponible.");
+    };
     const settings = host.settings.define({
         saveFavoriteGifsEnabled: {
-            type: "switch", title: "Exporter les GIF favoris", default: defaults.enabled === true,
+            type: "switch", title: "Autoriser l’export des GIF favoris", default: defaults.enabled === true,
             onChange() { pending = undefined; }
         },
         saveFavoriteGifsShowToolboxButton: {
             type: "switch", title: "Afficher le bouton d’export dans Backpack", default: defaults.showToolboxButton !== false
-        }
+        },
+        ...(exportFromNative && {
+            saveFavoriteGifsExport: { type: "button" as const, title: "Exporter mes GIF favoris", onPress: exportFromNative }
+        })
     });
 
     function foreground() {
@@ -137,7 +148,7 @@ export function registerSaveFavoriteGifs(host: Host, defaults: { enabled?: boole
         }
     }
 
-    const removeCommand = commands.register({
+    const removeCommand = registerCommand?.({
         name: "midnightcord-exporter-gifs",
         description: "Enregistre tes GIF favoris dans un fichier texte.",
         execute(_text, context) {
@@ -158,11 +169,11 @@ export function registerSaveFavoriteGifs(host: Host, defaults: { enabled?: boole
         title: "Exporter les GIF favoris",
         description: "Enregistre la liste de tes favoris Discord dans un fichier texte.",
         get buttons() {
-            if (settings.saveFavoriteGifsEnabled !== true || !settings.saveFavoriteGifsShowToolboxButton || !toast) return;
+            if (settings.saveFavoriteGifsEnabled !== true || !settings.saveFavoriteGifsShowToolboxButton || !exportFromNative) return;
             return [{
                 label: "Exporter mes GIF favoris",
                 onPress() {
-                    if (settings.saveFavoriteGifsShowToolboxButton) void save(foreground(), toast);
+                    if (settings.saveFavoriteGifsShowToolboxButton) exportFromNative();
                 }
             }];
         }

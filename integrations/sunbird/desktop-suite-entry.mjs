@@ -32,6 +32,7 @@ import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerQuoter } from "./quoter.mts";
+import { registerReviewDb } from "./review-db.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
 import { registerSaveProfile } from "./save-profile.mts";
 import { registerSaveVideos } from "./save-videos.mts";
@@ -84,6 +85,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions) {
         [registerPingNotifications(host, preferences.PingNotifications), "pingNotificationsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
+        [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],
         [registerSaveProfile(host, preferences.SaveProfile), "saveProfileEnabled"],
         [registerSaveVideos(host, preferences.SaveVideos), "saveVideosEnabled"],
