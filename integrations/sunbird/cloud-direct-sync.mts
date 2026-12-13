@@ -43,6 +43,7 @@ type CloudSession = ReturnType<typeof createSunbirdCloudCrypto>;
 type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
 type DirectMode = SunbirdCloudMode | "manual";
 type AutomaticCheck = "synced" | "empty" | "retry";
+type ResumeResult = "waiting" | "settled";
 interface PendingWrite {
     plugins: SunbirdPreferences;
     canSend?(): boolean;
@@ -112,6 +113,10 @@ function sameRememberedAssociation(expected: SunbirdCloudProfile, profile: Sunbi
     return profile?.mode === expected.mode && profile.protectedKey === expected.protectedKey;
 }
 
+function sameResumeProfile(expected: SunbirdCloudProfile, profile: SunbirdCloudProfile | undefined): profile is SunbirdCloudProfile {
+    return sameRememberedAssociation(expected, profile) && profile.paused === expected.paused;
+}
+
 export function registerSunbirdCloudDirect<Baseline>(
     host: Host,
     canPair: (userId: string | null) => boolean,
@@ -154,6 +159,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
     interface Pairing { accountId: string; crypto?: CloudSession; isForeground?(): boolean; }
     interface ResumeSelection { profile: SunbirdCloudProfile; isForeground(): boolean; }
+    interface StartupResume { profile: SunbirdCloudProfile; isCurrent(): boolean; }
     let pairing: Pairing | undefined;
     let session: Session | undefined;
     let knownAccount: string | undefined;
@@ -376,56 +382,69 @@ export function registerSunbirdCloudDirect<Baseline>(
         finally { current.actionOpen = false; }
     }
 
-    async function resume(accountId: string, selection?: ResumeSelection) {
-        if (!remembered || !isCloudAccountId(accountId) || !canUseAccount(accountId) || selection?.isForeground() === false) return;
+    async function resume(accountId: string, selection?: ResumeSelection, automatic?: StartupResume): Promise<ResumeResult> {
+        if (!remembered || !isCloudAccountId(accountId)) return "settled";
+        const isForeground = selection?.isForeground ?? automatic?.isCurrent;
+        if (!canUseAccount(accountId) || isForeground?.() === false || (!selection && setup)) return "waiting";
         knownAccount = accountId;
-        if (isActive() || !canBegin()) return;
+        if (isActive()) return "settled";
+        if (!canBegin()) return "waiting";
         if (selection) startup = undefined;
 
-        const current: Pairing = { accountId, isForeground: selection?.isForeground };
+        const current: Pairing = { accountId, isForeground };
         pairing = current;
+        const expected = selection?.profile ?? automatic?.profile;
+        let profile: SunbirdCloudProfile | undefined;
         try {
-            const profile = remembered.read(accountId);
-            if (selection && (!sameRememberedAssociation(selection.profile, profile) || profile.paused !== selection.profile.paused)) {
-                if (canContinue(current)) status("L’association Cloud a changé. Rouvre les réglages Cloud.");
-                return;
+            profile = remembered.read(accountId);
+            if (expected && !sameResumeProfile(expected, profile)) {
+                if (selection && canContinue(current)) status("L’association Cloud a changé. Rouvre les réglages Cloud.");
+                return "settled";
             }
-            if (!profile || (profile.paused && !selection)) return;
+            if (!profile || (profile.paused && !selection)) return "settled";
+            const original = profile;
+            const sameProfile = () => sameResumeProfile(original, remembered.read(accountId));
+            const cachedAccountMatches = async () => {
+                try { return await remembered.currentAccount() === accountId; } catch { return false; }
+            };
             const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: profile.mode === "pushCss" });
             if (profile.mode === "cssOnly" && !css) {
                 if (selection && canContinue(current)) status("La réception du QuickCSS nécessite une version compatible de Sunbird.");
-                return;
+                return "settled";
             }
             // A host can lose QuickCSS support after a client upgrade. Resume the
             // same settings direction without changing the saved authorization.
             const mode = css ? profile.mode : settingsOnlyMode[profile.mode] ?? profile.mode;
             const settings = mode === "cssOnly" ? undefined : { baseline: capture(isUploadOnly(mode), accountId) };
             const options = await prepareMode(mode, css);
-            if (!canContinue(current)) return;
-            const canUnlock = () => {
-                if (!canContinue(current)) return false;
-                const latest = remembered.read(accountId);
-                return sameRememberedAssociation(profile, latest) && latest.paused === profile.paused;
-            };
-            if (await remembered.currentAccount() !== accountId || !canUnlock()) return;
+            if (!canContinue(current) || !await cachedAccountMatches() || !canContinue(current)) return "waiting";
+            if (!sameProfile()) return "settled";
+            const canUnlock = () => canContinue(current) && sameProfile();
             const cloudKey = await remembered.unlock(accountId, profile, canUnlock);
-            if (!canContinue(current)) return;
-            if (await remembered.currentAccount() !== accountId || !canContinue(current)) return;
+            if (!canContinue(current) || !await cachedAccountMatches() || !canContinue(current)) return "waiting";
             const latest = remembered.read(accountId);
-            if (!sameRememberedAssociation(profile, latest) || latest.paused !== profile.paused) return;
+            if (!sameResumeProfile(profile, latest)) return "settled";
             current.crypto = createSunbirdCloudCrypto(cloudKey);
             if (latest.paused && !await remembered.setPaused(accountId, latest, false, canUnlock)) {
                 if (canContinue(current)) status("La reprise de la synchronisation n’a pas pu être enregistrée.");
-                return;
+                return "settled";
             }
             const resumed = remembered.read(accountId);
-            if (!canContinue(current) || !sameRememberedAssociation(latest, resumed) || resumed.paused) return;
+            if (!canContinue(current)) return "waiting";
+            if (!sameRememberedAssociation(latest, resumed) || resumed.paused) return "settled";
             const started = startSession(current, settings, options, true, resumed, false);
-            if (started && isCurrent(started) && mode !== profile.mode) {
+            if (!started) return "waiting";
+            if (isCurrent(started) && mode !== profile.mode) {
                 status("Les réglages Cloud reprennent. La synchronisation du QuickCSS nécessite une version compatible de Sunbird.");
             }
+            return "settled";
         } catch {
-            if (canContinue(current)) status("La synchronisation Cloud enregistrée n’a pas pu reprendre sur ce compte.");
+            if (!canContinue(current)) return "waiting";
+            // A changed or paused profile is a separate user decision and must
+            // not be silently selected by a retry of the old one.
+            try { if (profile && !sameResumeProfile(profile, remembered.read(accountId))) return "settled"; } catch { }
+            status("La synchronisation Cloud enregistrée n’a pas pu reprendre sur ce compte.");
+            return "settled";
         } finally {
             releasePairing(current);
         }
@@ -438,15 +457,24 @@ export function registerSunbirdCloudDirect<Baseline>(
         startup = ticket;
         try {
             if (expectedAccount === undefined ? !remembered.anyConfigured() : !remembered.read(expectedAccount)) return;
+            let target: { accountId: string; profile: SunbirdCloudProfile; } | undefined;
             for (const delay of [0, ...startupRetryMs]) {
                 if (delay) await host.sleep(delay);
                 if (startup !== ticket || isActive()) return;
+                if (target && !sameResumeProfile(target.profile, remembered.read(target.accountId))) return;
+                if (setup) continue;
                 let accountId: string | undefined;
                 try { accountId = await remembered.currentAccount(); } catch { }
                 if (startup !== ticket || isActive()) return;
-                if (accountId && (expectedAccount === undefined || accountId === expectedAccount) && canUseAccount(accountId)) {
-                    await resume(accountId);
-                    return;
+                const expected = target?.accountId ?? expectedAccount;
+                if (accountId && (expected === undefined || accountId === expected) && canUseAccount(accountId)) {
+                    if (!target) {
+                        const profile = remembered.read(accountId);
+                        if (!profile || profile.paused) return;
+                        target = { accountId, profile };
+                    }
+                    const result = await resume(accountId, undefined, { profile: target.profile, isCurrent: () => startup === ticket });
+                    if (result === "settled") return;
                 }
             }
         } catch { }
@@ -1260,6 +1288,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (!accountId || !canPair(accountId)) return status("Compte Discord indisponible.");
         if (!isActive()) return openSetup(accountId);
         const current = session;
+        if (!current && pairing?.accountId === accountId) return status("Vérification de l’association Cloud en cours.");
         if (!current || current.accountId !== accountId || current.actionOpen) return;
 
         const active = () => isCurrent(current) && isSessionForeground(current);

@@ -467,7 +467,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
             toast: value => toasts.push(value),
             copy: () => assert.fail("Retrying Cloud must not expose the recovery key")
         }
-    }, id => id === activeAccount, () => true, () => ({}), () => undefined);
+    }, id => id === activeAccount, identity.canBegin ?? (() => true), () => ({}), () => undefined);
     t.after(() => { direct.stop(); crypto.close(); });
     return {
         direct, crypto, stored, storage, prompts, toasts, accesses, requests,
@@ -502,6 +502,138 @@ test("a saved Cloud profile waits for both native account views after the switch
     assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
     assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
     assert.ok(f.direct.gifTeamsCloudAccess.get(owner)?.persistent);
+});
+
+test("Cloud startup retries when native readiness drops after the first matching account", async t => {
+    for (const phase of ["foreground", "cache before unlock", "cache after unlock", "busy controller"]) {
+        await t.test(phase, async t => {
+            let foreground = owner;
+            let lookups = 0;
+            let preparations = 0;
+            let ready = phase !== "busy controller";
+            const delays = [], resumed = [];
+            const f = nativeRecovery(t, async () => {
+                if (++preparations === 1 && phase === "foreground") foreground = undefined;
+            }, undefined, {
+                async cached() {
+                    lookups++;
+                    if (lookups === 2 && phase === "cache before unlock") throw new Error("Cache warming");
+                    if (lookups === 3 && phase === "cache after unlock") return { id: other };
+                    return { id: owner };
+                },
+                currentPlace: () => ({ currentUserId: foreground }),
+                canBegin: () => ready,
+                sleep(delay) {
+                    if (delay >= 60_000) return new Promise(() => {});
+                    delays.push(delay);
+                    assert.deepEqual(f.requests, []);
+                    assert.deepEqual(resumed, []);
+                    assert.equal(f.accesses.length, phase === "cache after unlock" ? 1 : 0);
+                    foreground = owner;
+                    ready = true;
+                    return Promise.resolve();
+                }
+            });
+            f.allowUnlock();
+            t.after(f.direct.gifTeamsCloudAccess.onSession(id => resumed.push(id)));
+            await f.direct.resumeOnStartup(owner);
+            await pause();
+
+            assert.deepEqual(delays, [1_000]);
+            assert.deepEqual(resumed, [owner]);
+            assert.equal(f.accesses.length, phase === "cache after unlock" ? 2 : 1);
+            assert.ok(f.accesses.every(access => access.accountId === owner && access.protectedKey === blob));
+            assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+            assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+            assert.deepEqual(f.toasts, []);
+        });
+    }
+});
+
+test("an open native Settings dialog defers startup recovery until the user dismisses it", async t => {
+    const timerStarted = Promise.withResolvers();
+    const timer = Promise.withResolvers();
+    const f = nativeRecovery(t, undefined, undefined, {
+        sleep(delay) {
+            if (delay >= 60_000) return new Promise(() => {});
+            timerStarted.resolve(delay);
+            return timer.promise;
+        }
+    });
+    f.allowUnlock();
+    const setup = f.direct.openNativeSettings();
+    const startup = f.direct.resumeOnStartup();
+    assert.equal(await timerStarted.promise, 1_000);
+    assert.deepEqual(f.accesses, []);
+    assert.deepEqual(f.requests, []);
+    assert.equal(f.prompts.length, 1);
+
+    f.prompts[0].choose(f.prompts[0].sheet.options.indexOf("Fermer"));
+    await setup;
+    timer.resolve();
+    await startup;
+    await pause();
+    assert.equal(f.accesses.length, 1);
+    assert.deepEqual(f.requests, [manifestPath, itemPath].map(path => ({ path, method: "GET", authorization })));
+    assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+});
+
+test("startup recovery stops when the observed protected binding is replaced, paused, or revoked", async t => {
+    for (const change of ["replaced", "paused", "stopped"]) {
+        await t.test(change, async t => {
+            let lookups = 0;
+            const delays = [];
+            const f = nativeRecovery(t, undefined, undefined, {
+                async cached() { return { id: ++lookups === 2 ? other : owner }; },
+                sleep(delay) {
+                    delays.push(delay);
+                    if (change === "replaced") f.storage.set(profileKey(owner), { ...f.stored, protectedKey: "ff" });
+                    if (change === "paused") f.storage.set(profileKey(owner), { ...f.stored, paused: true });
+                    if (change === "stopped") f.direct.stop();
+                    return Promise.resolve();
+                }
+            });
+            f.allowUnlock();
+            await f.direct.resumeOnStartup();
+            assert.deepEqual(delays, [1_000]);
+            assert.deepEqual(f.accesses, []);
+            assert.deepEqual(f.requests, []);
+            assert.deepEqual(f.toasts, []);
+            assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+        });
+    }
+});
+
+test("startup readiness retries stay pinned to the first observed account", async t => {
+    let cached = owner;
+    let foreground = owner;
+    let preparations = 0;
+    const delays = [];
+    const f = nativeRecovery(t, async () => {
+        if (++preparations === 1) foreground = undefined;
+    }, undefined, {
+        cached: async () => ({ id: cached }),
+        currentPlace: () => ({ currentUserId: foreground }),
+        sleep(delay) {
+            if (delay >= 60_000) return new Promise(() => {});
+            delays.push(delay);
+            assert.deepEqual(f.accesses, []);
+            assert.deepEqual(f.requests, []);
+            cached = foreground = delays.length === 1 ? other : owner;
+            f.setAccount(foreground);
+            return Promise.resolve();
+        }
+    });
+    const otherProfile = { mode: "receive", protectedKey: "ff" };
+    f.storage.set(profileKey(other), otherProfile);
+    f.allowUnlock();
+
+    await f.direct.resumeOnStartup();
+    await pause();
+    assert.deepEqual(delays, [1_000, 3_000]);
+    assert.deepEqual(f.accesses, [{ accountId: owner, currentMode: "write", protectedKey: blob }]);
+    assert.deepEqual(f.storage.get(profileKey(other)), otherProfile);
+    assert.equal(f.direct.gifTeamsCloudAccess.get(other), undefined);
 });
 
 test("native Cloud settings can retry an unlock without replacing the identity or its settings receipt", async t => {
