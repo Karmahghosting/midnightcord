@@ -275,7 +275,7 @@ let preferences = {};
 if (values.settings) {
     preferences = readSunbirdPreferences(await readSettingsFile(values.settings), {
         ...preferenceOptions, includeLocalLoggerExclusions: true, includeLocalLanguage: !restoreJson,
-        includeLocalRoleColor: !restoreJson
+        includeLocalRoleColor: !restoreJson, includeLocalVoiceJoin: !restoreJson
     });
 } else if (values["cloud-key-stdin"]) {
     const key = await readKeyFromPipe();

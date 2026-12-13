@@ -122,7 +122,8 @@ const fields = {
     body: ["'content', " + boundedText("source.doc", "content", 32_000)],
     translation: [
         "'content', " + boundedText("source.doc", "content", 16_000),
-        "'author', JSON_OBJECT('id', " + boundedText("source.doc", "author.id", 20) + ")"
+        "'author', JSON_OBJECT('id', " + boundedText("source.doc", "author.id", 20) +
+            ", 'bot', JSON(CASE WHEN JSON_TYPE(source.doc, '$.author.bot') = 'true' THEN 'true' ELSE 'false' END))"
     ],
     media: [
         "'content', " + boundedText("source.doc", "content", 8_000),

@@ -33,9 +33,9 @@ function context(fields = {}, overrides = {}) {
     };
 }
 
-function fixture({ enabled = false, language = "fr", selectedProvider = provider, db } = {}) {
+function fixture({ enabled = false, language = "fr", selectedProvider = provider, db, filters } = {}) {
     const place = { currentUserId: account, channelId: channel, guildId: guild };
-    const calls = [], prompts = [], redraws = [], waits = [], scopes = [];
+    const calls = [], prompts = [], redraws = [], waits = [], scopes = [], notices = [];
     const events = new Map(), switches = [], unloads = [];
     const settings = { translateReceivedEnabled: enabled, translateReceivedLanguage: language };
     let schema, accessory, removed = 0, clock = 0, connected = true, consent, holdStart, holdRead;
@@ -50,7 +50,11 @@ function fixture({ enabled = false, language = "fr", selectedProvider = provider
         async cancel(id) { calls.push(["cancel", id]); }
     };
     const host = {
-        settings: { define(spec) { schema = spec; return settings; } },
+        settings: { define(spec) {
+            schema = spec;
+            for (const [key, field] of Object.entries(spec)) if ("default" in field) settings[key] ??= field.default;
+            return settings;
+        } },
         ...(db && {
             stores: { async sql(query, ...args) {
                 return db.prepare(query).all(Object.fromEntries(args.map((value, i) => [String(i + 1), value])));
@@ -68,7 +72,8 @@ function fixture({ enabled = false, language = "fr", selectedProvider = provider
                 accessory = spec;
                 return Object.assign(() => { removed++; }, { update: id => redraws.push(id) });
             },
-            showSheet(options) { prompts.push(options); return consent?.promise ?? Promise.resolve(0); }
+            showSheet(options) { prompts.push(options); return consent?.promise ?? Promise.resolve(0); },
+            toast(text) { notices.push(text); }
         },
         sleep(ms) {
             assert.equal(ms, 1_000);
@@ -84,12 +89,13 @@ function fixture({ enabled = false, language = "fr", selectedProvider = provider
     const descriptor = registerTranslateReceived(integrated, scope => {
         scopes.push(scope);
         if (connected) return companion;
-    }, { autoTranslateReceived: enabled, receivedOutput: language }, () => clock);
+    }, { autoTranslateReceived: enabled, receivedOutput: language, filters }, () => clock);
     return {
-        place, calls, prompts, redraws, waits, scopes, descriptor, schema,
+        place, calls, prompts, redraws, waits, scopes, notices, descriptor, schema,
         get accessory() { return accessory; },
         render(ctx = context()) { return accessory.render(ctx); },
         toggle() { schema.translateReceivedSession.onPress(); },
+        setFilter(key, value) { settings[key] = value; schema[key].onChange(); },
         enable(value) { settings.translateReceivedEnabled = value; schema.translateReceivedEnabled.onChange(); },
         language(value) { settings.translateReceivedLanguage = value; schema.translateReceivedLanguage.onChange(); },
         holdConsent() { return consent = deferred(); },
@@ -251,16 +257,58 @@ test("the actual native projection hydrates the author and body from verified lo
         put("messages", logCacheKey(channel, messageId), context().message);
         const ownMessageId = "623456789012345678";
         put("messages", logCacheKey(channel, ownMessageId), context({ id: ownMessageId, author: { id: account } }).message);
-        const f = fixture({ enabled: true, db });
+        const botMessageId = "723456789012345678";
+        put("messages", logCacheKey(channel, botMessageId), context({ id: botMessageId, author: { id: author, bot: true } }).message);
+        const f = fixture({ enabled: true, db, filters: { skipBotMessages: true } });
         const native = { currentUserId: null, channelId: channel, messageId };
         assert.equal(await f.render(native), undefined);
         f.toggle();
         await flush();
         assert.equal(await f.render({ ...native, messageId: ownMessageId }), undefined);
+        assert.equal(await f.render({ ...native, messageId: botMessageId }), undefined);
         assert.deepEqual(f.calls, []);
         assert.equal(await f.render(native), undefined);
         await flush();
         assert.deepEqual(await f.render(native), { text: "Traduction · " + output });
         assert.equal(f.calls.filter(([kind]) => kind === "start").length, 1);
     } finally { db.close(); }
+});
+
+test("Classic author filters control which visible messages reach a confirmed translation session", async () => {
+    const f = fixture({ enabled: true, filters: {
+        skipOwnMessages: false, skipBotMessages: true, ignoredUsers: " " + author + " ", showIndicator: false
+    } });
+    assert.equal(f.schema.translateReceivedSkipOwn.default, false);
+    f.toggle();
+    await flush();
+    assert.equal(f.render(), undefined);
+    assert.equal(f.render(context({ author: { id: channel, bot: true } })), undefined);
+    assert.deepEqual(f.calls, []);
+    const own = context({ author: { id: account } });
+    assert.equal(f.render(own), undefined);
+    await flush();
+    assert.deepEqual(f.render(own), { text: output });
+});
+
+test("excluded scopes and invalid lists stop translation before it contacts the companion", async () => {
+    const f = fixture({ enabled: true, filters: { ignoredGuilds: guild } });
+    f.toggle();
+    assert.match(f.notices.at(-1), /exclu/);
+    f.setFilter("translateReceivedIgnoredGuilds", "");
+    f.setFilter("translateReceivedIgnoredChannels", channel);
+    f.toggle();
+    assert.match(f.notices.at(-1), /exclu/);
+    f.setFilter("translateReceivedIgnoredChannels", "invalid");
+    f.toggle();
+    assert.match(f.notices.at(-1), /identifiants/);
+    assert.deepEqual(f.scopes, []);
+    assert.deepEqual(f.prompts, []);
+    f.setFilter("translateReceivedIgnoredChannels", "");
+    const consent = f.holdConsent();
+    f.toggle();
+    f.setFilter("translateReceivedIgnoredChannels", channel);
+    consent.resolve(0);
+    await flush();
+    assert.equal(f.accessory.shouldHydrate(context()), false);
+    assert.deepEqual(f.calls, []);
 });

@@ -111,7 +111,7 @@ async function startFixture(entry, {
         gateway: {
             messageCreate: managedMessageAlerts ? "messageCreate" : {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
-            ...(visibleVoiceRows && { guildCreate: "guildCreate" }),
+            ...(visibleVoiceRows && { guildCreate: "guildCreate", guildDelete: "guildDelete" }),
             ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
             ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
             ...(logEvents && {
@@ -745,15 +745,41 @@ test("the built desktop bundle restores the incoming translation settings withou
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account, channelId: "223456789012345678",
         options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
-            plugins: { Translate: { autoTranslateReceived: true, receivedOutput: "ja" } }
+            plugins: {
+                Translate: { autoTranslateReceived: true, receivedOutput: "ja" },
+                MessageTranslate: { skipBotMessages: true, ignoredUsers: account, showIndicator: false }
+            }
         })) } }, reply() {}
     });
     assert.equal(f.values.translateReceivedEnabled, true);
     assert.equal(f.values.translateReceivedLanguage, "ja");
+    assert.equal(f.values.translateReceivedSkipBots, true);
+    assert.equal(f.values.translateReceivedIgnoredUsers, account);
+    assert.equal(f.values.translateReceivedShowIndicator, false);
     f.descriptor.translateReceivedSession.onPress();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Restauration Cloud"]);
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("voice arrival notices and invite pauses are available from the bundled native settings", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        logEvents: true, voiceUpdates: true, visibleVoiceRows: true, commandsAvailable: false,
+        initialPreferences: {
+            VoiceJoinMessages: { enabled: true, friendDirectMessagesSelf: true, allowedFriends: account },
+            PauseInvitesForever: { enabled: true }
+        },
+        scopedDiscordPatch() { assert.fail("Importing a native switch must not modify a server."); }
+    });
+    assert.equal(f.descriptor.voiceJoinMessagesEnabled.type, "switch");
+    assert.equal(f.values.voiceJoinMessagesEnabled, true);
+    assert.equal(f.values.voiceJoinMessagesSameRoom, true);
+    assert.equal(f.values.voiceJoinMessagesAllowed, account);
+    assert.equal(f.descriptor.pauseInvitesForeverEnabled.type, "switch");
+    assert.equal(f.descriptor.pauseInvitesForeverOpen.type, "button");
+    assert.equal(f.values.pauseInvitesForeverEnabled, true);
+    assert.deepEqual(f.queryCalls, []);
+    assert.deepEqual(f.sheets, []);
 });
 
 test("the built desktop bundle opens the native QuickCSS editor and applies an explicitly confirmed draft", async () => {

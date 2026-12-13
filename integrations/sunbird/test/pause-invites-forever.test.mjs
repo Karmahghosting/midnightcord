@@ -258,3 +258,19 @@ test("uses the verified ID when a guild name is unsuitable for a confirmation", 
     assert.doesNotMatch(f.decisions[0].message, /@example/);
     assert.deepEqual(f.writes, []);
 });
+
+test("the native settings button uses the same confirmation and selected server as the guild menu", async () => {
+    const f = fixture({ enabled: false });
+    f.schema.pauseInvitesForeverOpen.onPress();
+    assert.deepEqual(f.reads, []);
+    f.set(true);
+    f.controls.choose = () => 1;
+    f.schema.pauseInvitesForeverOpen.onPress();
+    await setImmediate();
+    assert.equal(f.decisions.length, 1);
+    assert.deepEqual(f.writes, []);
+    f.controls.choose = () => 0;
+    f.schema.pauseInvitesForeverOpen.onPress();
+    await setImmediate();
+    assert.deepEqual(f.writes, [{ account, path: guildPath, body: { features: [...existing, pause] } }]);
+});

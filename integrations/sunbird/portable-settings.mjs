@@ -74,6 +74,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     FavoriteGifSearch: "favoriteGifSearchEnabled",
     PreviewMessage: "previewMessageEnabled",
     PermissionsViewer: "permissionsViewerEnabled",
+    PauseInvitesForever: "pauseInvitesForeverEnabled",
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     ExpressionCloner: "expressionPreviewEnabled",
@@ -266,6 +267,25 @@ export function isPortableMessageNotifierUsers(value) {
     return ids.length <= 32 && ids.every(id => isSnowflake(id.trim()));
 }
 
+/** @param {unknown} value */
+export function parseTranslationExclusions(value) {
+    if (typeof value !== "string" || value.length > 1024 || /[^\d, \t\r\n]/.test(value)) return;
+    const ids = value.split(",").map(id => id.trim()).filter(Boolean);
+    if (ids.length <= 48 && ids.every(isSnowflake)) return new Set(ids);
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isPortableTranslationExclusions(value) { return parseTranslationExclusions(value) !== undefined; }
+
+export const maxVoiceJoinListLength = 2500;
+
+/** @param {unknown} value */
+export function parseVoiceJoinFriends(value) {
+    if (typeof value !== "string" || value.length > maxVoiceJoinListLength) return;
+    const ids = value.split(/[\s,]+/u).filter(Boolean);
+    if (ids.length <= 100 && ids.every(isSnowflake)) return new Set(ids);
+}
+
 /** @type {PortableSettingField[]} */
 export const portableSettingFields = [
     { plugin: "ClientDiagnostics", option: "sortBy", key: "clientDiagnosticsOrder", choices: portableChoices.ClientDiagnostics.sortBy },
@@ -308,7 +328,14 @@ export const portableSettingFields = [
     { plugin: "AutoCorrect", option: "aggressiveness", key: "autoCorrectAggressiveness", choices: portableChoices.AutoCorrect.aggressiveness },
     { plugin: "Translate", option: "autoTranslateReceived", key: "translateReceivedEnabled" },
     { plugin: "Translate", option: "receivedOutput", key: "translateReceivedLanguage", choices: portableChoices.Translate.receivedOutput },
+    { plugin: "MessageTranslate", option: "skipOwnMessages", key: "translateReceivedSkipOwn" },
+    { plugin: "MessageTranslate", option: "skipBotMessages", key: "translateReceivedSkipBots" },
+    { plugin: "MessageTranslate", option: "showIndicator", key: "translateReceivedShowIndicator" },
+    { plugin: "MessageTranslate", option: "ignoredUsers", key: "translateReceivedIgnoredUsers", validateText: isPortableTranslationExclusions },
+    { plugin: "MessageTranslate", option: "ignoredChannels", key: "translateReceivedIgnoredChannels", validateText: isPortableTranslationExclusions },
+    { plugin: "MessageTranslate", option: "ignoredGuilds", key: "translateReceivedIgnoredGuilds", validateText: isPortableTranslationExclusions },
     { plugin: "LastSeen", option: "language", key: "lastSeenLanguage", choices: portableChoices.LastSeen.language },
+    { plugin: "VoiceJoinMessages", option: "friendDirectMessagesSelf", key: "voiceJoinMessagesSameRoom" },
     { plugin: "FastPing", option: "trailingSpace", key: "fastPingTrailingSpace" },
     { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },
     { plugin: "ReplaceGoogleSearch", option: "replacementEngine", key: "replaceGoogleSearchEngine",

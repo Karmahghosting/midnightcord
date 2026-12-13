@@ -3,30 +3,38 @@
 
 import { aiDescriptor, aiJobPattern, aiPayload, aiRecord } from "./ai-policy.mts";
 import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
-import { isSnowflake } from "./portable-settings.mjs";
+import { isSnowflake, parseTranslationExclusions } from "./portable-settings.mjs";
 import { type TranslationCompanion, type TranslationScope, visibleTranslationText } from "./translate-message.mts";
 
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Scope = TranslationScope & { guild: string | null; };
 type Message = {
-    id?: string; channel_id?: string; guild_id?: string | null; type?: number; flags?: number; author?: { id?: string; };
+    id?: string; channel_id?: string; guild_id?: string | null; type?: number; flags?: number; author?: { id?: string; bot?: boolean; };
     content?: unknown; deleted?: unknown; redacted?: unknown; deleted_at?: unknown;
 };
 type Context = Place & { messageId: string; message?: Message; };
 type Change = { id?: unknown; ids?: unknown; channel_id?: unknown; guild_id?: unknown; };
 type Remover = (() => void) & { update?(messageId?: string): void; };
 type Item = { id: string; text: string; job?: string; companion?: TranslationCompanion; result?: string; };
+type FilterSwitch = "translateReceivedSkipOwn" | "translateReceivedSkipBots" | "translateReceivedShowIndicator";
+type FilterList = "translateReceivedIgnoredUsers" | "translateReceivedIgnoredChannels" | "translateReceivedIgnoredGuilds";
+type ClassicFilters = Partial<Record<"skipOwnMessages" | "skipBotMessages" | "showIndicator" | "ignoredUsers" | "ignoredChannels" | "ignoredGuilds", unknown>>;
+type Filters = { users: Set<string>; skipOwn: boolean; skipBots: boolean; showIndicator: boolean; };
 type Session = {
+    filters: Filters;
     scope: Scope; language: Language; model: string; connection: TranslationCompanion; expires: number; attempted: number;
     entries: Map<string, Item>; removed: Set<string>; queue: Item[]; running?: Item;
 };
-type Settings = {
+type FilterSpec<T, K extends "switch" | "text"> = { type: K; title: string; default: T; onChange(): void; };
+type Settings = Record<FilterSwitch, FilterSpec<boolean, "switch">> & Record<FilterList, FilterSpec<string, "text">> & {
     translateReceivedEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     translateReceivedLanguage: { type: "select"; title: string; default: string; options: { value: string; label: string; }[]; onChange(): void; };
     translateReceivedSession: { type: "button"; title: string; onPress(): void; };
 };
 interface Host {
-    settings: { define(schema: Settings): { readonly translateReceivedEnabled: boolean; readonly translateReceivedLanguage: string; }; };
+    settings: { define(schema: Settings): Readonly<Record<FilterSwitch, boolean> & Record<FilterList, string> & {
+        translateReceivedEnabled: boolean; translateReceivedLanguage: string;
+    }>; };
     gateway?: { messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     on?(signal: unknown, handler: (change: Change) => void): void;
     sleep?(milliseconds: number): Promise<void>;
@@ -80,7 +88,7 @@ function companionModel(companion: TranslationCompanion | undefined) {
 }
 
 export function registerTranslateReceived(host: Host, getCompanion: (scope: TranslationScope) => TranslationCompanion | undefined,
-    defaults: { autoTranslateReceived?: boolean; receivedOutput?: string; } = {}, now = Date.now) {
+    defaults: { autoTranslateReceived?: boolean; receivedOutput?: string; filters?: ClassicFilters; } = {}, now = Date.now) {
     const { ui, gateway } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addMessageAccessory !== "function" || typeof ui.showSheet !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function"
@@ -92,6 +100,13 @@ export function registerTranslateReceived(host: Host, getCompanion: (scope: Tran
     let session: Session | undefined;
     let consent: object | undefined;
     let accessory: Remover | undefined;
+    const { filters = {} } = defaults;
+    const switchFilter = (title: string, value: boolean): FilterSpec<boolean, "switch"> => ({
+        type: "switch", title, default: value, onChange: stop
+    });
+    const listFilter = (title: string, raw: unknown): FilterSpec<string, "text"> => ({
+        type: "text", title, default: typeof raw === "string" && parseTranslationExclusions(raw) ? raw : "", onChange: stop
+    });
     const settings = host.settings.define({
         translateReceivedEnabled: {
             type: "switch", title, default: defaults.autoTranslateReceived === true, onChange: stop
@@ -100,6 +115,12 @@ export function registerTranslateReceived(host: Host, getCompanion: (scope: Tran
             type: "select", title: "Langue des traductions reçues", default: languageKey(defaults.receivedOutput),
             options: Object.entries(languages).map(([value, label]) => ({ value, label })), onChange: stop
         },
+        translateReceivedSkipOwn: switchFilter("Ignorer mes messages dans la traduction", filters.skipOwnMessages !== false),
+        translateReceivedSkipBots: switchFilter("Ignorer les messages des bots dans la traduction", filters.skipBotMessages === true),
+        translateReceivedShowIndicator: switchFilter("Indiquer les messages traduits", filters.showIndicator !== false),
+        translateReceivedIgnoredUsers: listFilter("Auteurs exclus de la traduction (identifiants séparés par des virgules)", filters.ignoredUsers),
+        translateReceivedIgnoredChannels: listFilter("Salons exclus de la traduction (identifiants séparés par des virgules)", filters.ignoredChannels),
+        translateReceivedIgnoredGuilds: listFilter("Serveurs exclus de la traduction (identifiants séparés par des virgules)", filters.ignoredGuilds),
         translateReceivedSession: { type: "button", title: openLabel, onPress: toggleSession }
     });
 
@@ -148,6 +169,14 @@ export function registerTranslateReceived(host: Host, getCompanion: (scope: Tran
 
     async function authorise(scope: Scope, ticket: object) {
         try {
+            const users = parseTranslationExclusions(settings.translateReceivedIgnoredUsers);
+            const channels = parseTranslationExclusions(settings.translateReceivedIgnoredChannels);
+            const guilds = parseTranslationExclusions(settings.translateReceivedIgnoredGuilds);
+            if (!users || !channels || !guilds) return notice("Vérifie les identifiants exclus des traductions dans les réglages.");
+            if (channels.has(scope.channel) || (scope.guild !== null && guilds.has(scope.guild)))
+                return notice("Ce salon est exclu de la traduction automatique.");
+            const selectedFilters: Filters = { users, skipOwn: settings.translateReceivedSkipOwn !== false,
+                skipBots: settings.translateReceivedSkipBots === true, showIndicator: settings.translateReceivedShowIndicator !== false };
             const connection = getCompanion(scope);
             const model = companionModel(connection);
             if (!connection || !model) return notice("Connecte le compagnon Midnightcord AI à Ollama pour traduire les messages reçus.");
@@ -156,13 +185,13 @@ export function registerTranslateReceived(host: Host, getCompanion: (scope: Tran
                 title,
                 text: "Pendant dix minutes, jusqu’à 24 messages déjà visibles dans ce salon seront transmis au modèle Ollama "
                     + model + " pour être traduits en " + languages[language].toLowerCase() + ". Si ce modèle utilise le Cloud, le texte peut quitter cet appareil."
-                    + "\n\nLes traductions s’affichent sous les messages et restent en mémoire.",
+                    + "\n\nLes filtres actuels s’appliquent aux messages transmis. Les traductions restent en mémoire et s’affichent sous les messages.",
                 options: ["Activer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || consent !== ticket || !sameScope(scope, foreground()) || companionModel(connection) !== model
                 || language !== languageKey(settings.translateReceivedLanguage)) return;
             const next: Session = {
-                scope, language, model, connection, expires: now() + sessionLifetime, attempted: 0,
+                scope, language, model, connection, filters: selectedFilters, expires: now() + sessionLifetime, attempted: 0,
                 entries: new Map(), removed: new Set(), queue: []
             };
             session = next;
@@ -243,12 +272,16 @@ export function registerTranslateReceived(host: Host, getCompanion: (scope: Tran
         const { message, messageId } = context;
         const { scope } = expected;
         if (message?.id !== messageId || message.channel_id !== scope.channel || (message.guild_id != null && message.guild_id !== scope.guild)
-            || (message.type !== 0 && message.type !== 19) || !isSnowflake(message.author?.id) || message.author.id === scope.account
+            || (message.type !== 0 && message.type !== 19) || !isSnowflake(message.author?.id)
+            || (expected.filters.skipOwn && message.author.id === scope.account)
+            || (expected.filters.skipBots && message.author.bot === true) || expected.filters.users.has(message.author.id)
             || !acceptsStatusFlags(message.flags) || message.deleted || message.redacted || message.deleted_at) return;
         const source = visibleTranslationText(message.content);
         if (!source) return;
         const previous = expected.entries.get(messageId);
-        if (previous?.text === source) return previous.result ? { text: "Traduction · " + previous.result } : undefined;
+        if (previous?.text === source) {
+            return previous.result ? { text: (expected.filters.showIndicator ? "Traduction · " : "") + previous.result } : undefined;
+        }
         if (previous) drop(expected, previous);
         if (expected.queue.length >= maxQueued || expected.attempted + expected.queue.length >= maxAttempts) return;
         const item = { id: messageId, text: source };

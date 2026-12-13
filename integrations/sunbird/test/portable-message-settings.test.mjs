@@ -282,6 +282,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         PolishWording: Array(5).fill("a".repeat(24)).join(", "),
         CustomTimestamps: "時".repeat(80),
         MessageNotifier: Array(32).fill("18446744073709551615").join(", "),
+        MessageTranslate: Array(48).fill("18446744073709551615").join(",") + "\n".repeat(17),
         NoReplyMention: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         ReplyPingControl: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
         ToastNotifications: Array(48).fill("18446744073709551615").join("\n") + "\n".repeat(17),
@@ -397,4 +398,18 @@ test("round-trips the author-name format and supported switches while preserving
     assert.deepEqual(readSunbirdPreferencesFromObject({
         plugins: { ShowMeYourName: { includedNames: "{unknown}", nameSeparator: "\u202e" } }
     }, { preserveMissing: true }), {});
+});
+
+test("restores translation filters and imports the voice friend lists from local Classic backups", () => {
+    const author = "234567890123456789";
+    const recipient = "345678901234567890";
+    const translation = { skipOwnMessages: false, skipBotMessages: true, showIndicator: false, ignoredUsers: author };
+    const voice = { enabled: true, friendDirectMessages: false, friendDirectMessagesSelf: true, allowedFriends: recipient, ignoredFriends: author };
+    const backup = { plugins: { MessageTranslate: translation, VoiceJoinMessages: voice } };
+    assert.deepEqual(readSunbirdPreferencesFromObject(backup), {
+        MessageTranslate: translation, VoiceJoinMessages: { friendDirectMessagesSelf: true }
+    });
+    assert.deepEqual(readSunbirdPreferencesFromObject(backup, { includeLocalVoiceJoin: true }), {
+        MessageTranslate: translation, VoiceJoinMessages: voice
+    });
 });

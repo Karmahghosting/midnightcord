@@ -57,6 +57,7 @@ import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
+import { registerPauseInvitesForever } from "./pause-invites-forever.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
@@ -95,6 +96,7 @@ import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
 import { registerVoiceChatUtilities } from "./voice-chat-utilities.mts";
 import { registerVoiceDictation } from "./voice-dictation.mts";
+import { registerVoiceJoinMessages } from "./voice-join-messages.mts";
 import { registerWaitForSlot } from "./wait-for-slot.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
@@ -198,6 +200,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai, "midnightcordAIEnabled"],
         [musicControls, "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
+        [registerPauseInvitesForever(host, preferences.PauseInvitesForever), "pauseInvitesForeverEnabled"],
         [registerPermissionsViewer(host, { ...preferences.PermissionsViewer, enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],
         [pingNotifications, "pingNotificationsEnabled"],
@@ -229,12 +232,13 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
-            preferences.Translate), "translateReceivedEnabled"],
+            { ...preferences.Translate, filters: preferences.MessageTranslate }), "translateReceivedEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
+        [registerVoiceJoinMessages(host, preferences.VoiceJoinMessages), "voiceJoinMessagesEnabled"],
         [registerVoiceChatUtilities(host, preferences.VoiceChatUtilities), "voiceChatUtilitiesEnabled"],
         [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],
         [registerWaitForSlot(host, preferences.WaitForSlot), "waitForSlotEnabled"],

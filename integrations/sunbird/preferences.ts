@@ -7,7 +7,7 @@ import { isObject, parseBackup, parseBackupObject, type JsonObject } from "../..
 import { readMidnightcordLanguage } from "./auto-translate-midnightcord.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField } from "./custom-command-tags.mts";
 import { messageLoggerExclusionFields, parseMessageLoggerExclusions } from "./message-logger-exclusions.mts";
-import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
+import { isPortableSettingValue, parseVoiceJoinFriends, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 import { readClassicUrlPatternSetting, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 
@@ -15,6 +15,7 @@ export type SunbirdPreferenceValue = boolean | number | string;
 export type SunbirdPreferences = Record<string, Record<string, SunbirdPreferenceValue | Record<string, SunbirdPreferenceValue>>>;
 export interface SunbirdPreferenceOptions {
     preserveMissing?: boolean; includeLocalLoggerExclusions?: boolean; includeLocalLanguage?: boolean; includeLocalRoleColor?: boolean;
+    includeLocalVoiceJoin?: boolean;
 }
 
 export function includesSunbirdPreferences(preferences: SunbirdPreferences, patch: SunbirdPreferences) {
@@ -44,7 +45,8 @@ export function readSunbirdPreferencesFromObject(data: unknown, options?: Sunbir
 }
 
 function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["settings"], {
-    preserveMissing = false, includeLocalLoggerExclusions = false, includeLocalLanguage = false, includeLocalRoleColor = false
+    preserveMissing = false, includeLocalLoggerExclusions = false, includeLocalLanguage = false, includeLocalRoleColor = false,
+    includeLocalVoiceJoin = false
 }: SunbirdPreferenceOptions = {}) {
     const preferences: SunbirdPreferences = {};
 
@@ -62,6 +64,18 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
             const list = parseMessageLoggerExclusions(logSettings[key]);
             if (!list) throw new Error("Liste d’exclusions MessageLogger invalide dans l’export local.");
             (preferences.MessageLogger ??= {})[key] = list.value;
+        }
+    }
+
+    const voiceJoin = settings.plugins.VoiceJoinMessages;
+    if (includeLocalVoiceJoin && isObject(voiceJoin)) {
+        for (const key of ["enabled", "friendDirectMessages"] as const) {
+            const value = voiceJoin[key];
+            if (typeof value === "boolean") (preferences.VoiceJoinMessages ??= {})[key] = value;
+        }
+        for (const key of ["allowedFriends", "ignoredFriends"] as const) {
+            const value = voiceJoin[key];
+            if (typeof value === "string" && parseVoiceJoinFriends(value)) (preferences.VoiceJoinMessages ??= {})[key] = value;
         }
     }
 

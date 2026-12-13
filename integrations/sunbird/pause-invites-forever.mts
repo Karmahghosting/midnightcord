@@ -18,9 +18,10 @@ interface Host {
         getForForeground?(account: string, path: string): Promise<Response>;
         patchForForeground?(account: string, path: string, body: { features: string[]; }): Promise<Response>;
     };
-    settings: { define(schema: { pauseInvitesForeverEnabled: {
-        type: "switch"; title: string; default: boolean; onChange(): void;
-    }; }): { readonly pauseInvitesForeverEnabled: boolean; }; };
+    settings: { define(schema: {
+        pauseInvitesForeverEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        pauseInvitesForeverOpen: { type: "button"; title: string; onPress(): void; };
+    }): { readonly pauseInvitesForeverEnabled: boolean; }; };
     ui: {
         currentPlace?(): Place;
         addMenuAction?(options: {
@@ -81,7 +82,7 @@ function sameGuild(before: Guild, after: Guild) {
         && after.features.every(feature => before.features.includes(feature));
 }
 
-export function registerPauseInvitesForever(host: Host) {
+export function registerPauseInvitesForever(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { discord, ui } = host;
     if (typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
         || typeof ui.currentPlace !== "function" || typeof ui.addMenuAction !== "function" || typeof ui.choose !== "function"
@@ -98,8 +99,10 @@ export function registerPauseInvitesForever(host: Host) {
     let updating: Scope | undefined;
     const settings = host.settings.define({
         pauseInvitesForeverEnabled: {
-            type: "switch", default: false, title: "Pause des invitations dans le menu du serveur", onChange: invalidate
-        }
+            type: "switch", default: defaults.enabled === true,
+            title: "Pause des invitations dans le menu du serveur", onChange: invalidate
+        },
+        pauseInvitesForeverOpen: { type: "button", title: action, onPress: openFromSettings }
     });
 
     function invalidate() {
@@ -169,6 +172,18 @@ export function registerPauseInvitesForever(host: Host) {
         }
     }
 
+    function openFromSettings() {
+        const selection = place();
+        if (selection) begin(selection);
+        else notice("Active le module et ouvre le serveur concerné.");
+    }
+
+    function begin(selection: Scope) {
+        if (pending || updating) return;
+        pending = selection;
+        void apply(selection);
+    }
+
     const removeAction = ui.addMenuAction({
         target: "guild", label: action,
         visible(context) {
@@ -178,9 +193,7 @@ export function registerPauseInvitesForever(host: Host) {
         onPress(context) {
             const selection = offered;
             offered = undefined;
-            if (!selection || !sameScope(selection, picked(context)) || pending || updating) return;
-            pending = selection;
-            void apply(selection);
+            if (selection && sameScope(selection, picked(context))) begin(selection);
         }
     });
     host.onAccountSwitch(account => { trackedAccount = account; invalidate(); });
@@ -189,4 +202,9 @@ export function registerPauseInvitesForever(host: Host) {
         invalidate();
         try { removeAction(); } catch { }
     });
+    return {
+        title: "PauseInvitesForever",
+        description: "Suspend les invitations du serveur actif sans échéance après vérification des permissions et confirmation.",
+        buttons: [{ label: action, onPress: openFromSettings }]
+    };
 }
