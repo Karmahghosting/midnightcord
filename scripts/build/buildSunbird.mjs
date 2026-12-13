@@ -504,7 +504,7 @@ if (restoreJson) {
     const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
         name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
-        permissions: desktopNative ? "http messages discord-read gateway native" : "http messages discord-read gateway",
+        permissions: desktopNative ? "http messages discord-read discord-write gateway native" : "http messages discord-read discord-write gateway",
         platform: desktopNative ? "windows-x86_64" : "windows",
         description: "Midnightcord pour Sunbird · Backpack et modules de bureau avec les réglages Cloud",
         sidecarDeclarations: [],
