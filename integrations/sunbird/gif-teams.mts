@@ -367,7 +367,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const importLedger = enableNativeGifSharing ? createSunbirdNativeGifImportLedger(host.storage) : undefined;
     const nativeImport = typeof host.ui.currentPlace === "function" && typeof host.ui.showSheet === "function"
         ? createSunbirdNativeGifImport({
-            writer: host.gifFavorites, ledger: importLedger,
+            writer: host.gifFavorites, reader, ledger: importLedger,
             currentAccount, sleep: host.sleep?.bind(host), report: toast,
             onAdded: count => toast(count === 1 ? "1 GIF ajouté à vos favoris Discord." : `${count} GIF ajoutés à vos favoris Discord.`)
         })

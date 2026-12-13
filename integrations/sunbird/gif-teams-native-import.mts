@@ -5,6 +5,7 @@ import { checksumSunbirdBytes } from "./cloud-crypto.mjs";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
 import { normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
 import { SunbirdGifTeamsError } from "./gif-teams-client.mjs";
+import { maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, type SunbirdNativeGifReader } from "./gif-teams-native-favorites.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 
 type AddFavoriteResult = "added" | "already-present" | "unsupported";
@@ -128,6 +129,7 @@ export interface SunbirdNativeGifImportSession extends SunbirdNativeGifImportSel
 
 interface ImportOptions {
     writer?: Partial<SunbirdGifFavoritesHost>;
+    reader?: SunbirdNativeGifReader;
     ledger?: ReturnType<typeof createSunbirdNativeGifImportLedger>;
     currentAccount(): string | null | undefined;
     sleep?(delay: number): Promise<void>;
@@ -143,7 +145,7 @@ interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
 
 type WriteScope = Pick<SunbirdNativeGifImportSession, "accountId" | "valid" | "maySettleReceipt">;
 
-export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
+export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
     if (typeof writer?.addForForeground !== "function" || !ledger || typeof sleep !== "function") return;
     const add = writer.addForForeground.bind(writer);
     const delay = sleep;
@@ -175,13 +177,23 @@ export function createSunbirdNativeGifImport({ writer, ledger, currentAccount, s
             receipts.confirm(accountId, receipt, "unsupported");
             return "stale";
         }
-        const result = await add(accountId, gif);
+        let result: unknown;
+        try { result = await add(accountId, gif); }
+        catch { }
         const stillCurrent = isCurrent();
         if (!stillCurrent && !maySettleReceipt(selected)) return "stale";
-        // A malformed or ambiguous result cannot prove it is safe to retry the write.
-        if (result !== "added" && result !== "already-present" && result !== "unsupported") throw new Error();
-        receipts.confirm(accountId, receipt, result);
-        return stillCurrent ? result : "stale";
+        if (result === "added" || result === "already-present" || result === "unsupported") {
+            receipts.confirm(accountId, receipt, result);
+            return stillCurrent ? result : "stale";
+        }
+        if (!stillCurrent) return "stale";
+        // An ambiguous reply permits a readback only. Keep the reservation if presence cannot be verified.
+        const observed = reader && await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows);
+        if (!isCurrent()) return "stale";
+        if (!observed || !observed.gifs.some(item => item.url === gif.url)) throw new Error();
+        // Presence is proven, but authorship of the favorite is unknown. Keep it out of automatic re-sharing.
+        receipts.confirm(accountId, receipt, "added");
+        return "already-present";
     }
 
     function notify(message: string) {

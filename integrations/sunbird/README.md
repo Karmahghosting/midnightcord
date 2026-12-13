@@ -576,6 +576,8 @@ Avec le même SDK, **Mes teams** permet d’activer l’ajout aux favoris pour t
 
 Avec cette capacité d’écriture, ouvre l’aperçu d’un GIF reçu et choisis **Ajouter aux favoris Discord** pour enregistrer ce GIF seul après confirmation. L’ajout fonctionne aussi quand la synchronisation automatique est désactivée.
 
+Si un ajout ne reçoit pas de confirmation, Midnightcord peut vérifier le résultat en relisant les favoris natifs du même compte. Si le lien exact est présent, les autres ajouts continuent. Lorsque la présence reste incertaine, le même ajout est suspendu pour éviter un doublon.
+
 Après une reconnexion Cloud, Teams GIF vérifie que tu fais toujours partie de chaque team avant de reprendre l’ajout aux favoris. Si le service est temporairement indisponible ou limite les requêtes, cette vérification est relancée automatiquement pendant la même session, tant que ton choix et ton compte restent actifs.
 
 Une association Cloud déjà enregistrée repart automatiquement après une panne brève lors de son renouvellement. Tu peux garder Teams GIF fermé pendant ces tentatives. Si tu as laissé sa page d’association ouverte, la liste des teams s’affiche une fois l’accès rétabli. La publication automatique reprend aussi après une indisponibilité temporaire de la liste des teams ou d’une team enregistrée. Midnightcord revérifie l’adhésion et la version de chaque partage avant la reprise.

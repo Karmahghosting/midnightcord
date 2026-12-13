@@ -28,7 +28,7 @@ async function drain() {
     for (let index = 0; index < 36; index++) await Promise.resolve();
 }
 
-function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage, afterStore } = {}) {
+function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage, afterStore, readFavorites } = {}) {
     const calls = [];
     const counts = [];
     const messages = [];
@@ -54,6 +54,10 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     };
     const controller = createSunbirdNativeGifImport({
         writer: hostWriter, ledger, currentAccount: () => activeAccount,
+        ...(readFavorites && { reader: {
+            async me() { calls.push(["owner", activeAccount]); return { id: activeAccount }; },
+            async favoriteGifs() { calls.push(["favorites", activeAccount]); return readFavorites(); }
+        } }),
         now: () => time,
         sleep: milliseconds => {
             const until = time + milliseconds;
@@ -188,6 +192,53 @@ test("an ambiguous failure reserves the GIF against both retry and outbound forw
     await drain();
     assert.deepEqual(retry.writes(), []);
     retry.stop();
+});
+
+test("a same-account native readback confirms an ambiguous GIF and lets the remaining import continue", async t => {
+    const first = gif("confirmed-after-write");
+    const next = gif("next");
+    const f = fixture({
+        items: [first, next],
+        writer(item) {
+            if (item.url === first.url) throw new Error("Unconfirmed fixture write");
+            return "added";
+        },
+        readFavorites: () => [first]
+    });
+    t.after(f.stop);
+    assert.equal(f.start(), true);
+    await drain();
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "favorites"), [["favorites", account]]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [first.url, next.url]);
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.messages, []);
+    assert.deepEqual([...f.data.values()][0].entries.map(([, status]) => status), ["added", "added"]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first, next]), []);
+    assert.equal(f.controller.isEnabled(teamId), true);
+});
+
+test("manual readback requires the exact URL and rejects an account switch while reading favorites", async () => {
+    const first = gif("maybe-added");
+    const later = Promise.withResolvers();
+    const writer = () => Promise.reject(new Error("Unconfirmed fixture write"));
+    const mismatch = fixture({ writer, readFavorites: () => [gif("maybe-added-suffix")] });
+    await assert.rejects(mismatch.controller.addOne(mismatch.session, first));
+    assert.equal(await mismatch.controller.addOne(mismatch.session, first), "reserved");
+    assert.equal(mismatch.writes().length, 1);
+    assert.deepEqual([...mismatch.data.values()][0].entries.map(([, status]) => status), ["reserved"]);
+
+    const switched = fixture({ writer, readFavorites: () => later.promise });
+    const pending = switched.controller.addOne(switched.session, first);
+    await drain();
+    assert.match(switched.calls.at(-1)[0], /^favorites$/u);
+    switched.switchTo(otherAccount);
+    later.resolve([first]);
+    assert.equal(await pending, "stale");
+    assert.deepEqual([...switched.data.values()][0].entries.map(([, status]) => status), ["reserved"]);
+
+    const confirmed = fixture({ writer, readFavorites: () => [first] });
+    assert.equal(await confirmed.controller.addOne(confirmed.session, first), "already-present");
+    assert.deepEqual(confirmed.ledger.filterAutomatic(account, [first]), []);
 });
 
 test("transient page reads preserve the authorized cursor with a bounded delay and no duplicate native add", async () => {
