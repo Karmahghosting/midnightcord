@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { encodeSunbirdText } from "./cloud-crypto.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import {
     logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, sameLogScope,
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
@@ -332,10 +333,19 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         void verify(expected, event);
     }
 
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = journal;
+        if (!expected || expected.scope.accountId !== accountId || !current(expected)) return;
+        return makeEventTimelineSnapshot("members", [...expected.entries],
+            entry => ({ at: entry.at, title: eventLabels[entry.kind], detail: entry.label }),
+            () => current(expected), entry => expected.entries.includes(entry),
+            async entries => await verifyMessageLogScope(cache, expected.scope) ? entries : undefined);
+    };
+
     host.onAccountSwitch(next => { account = isSnowflake(next) ? next : null; stop(); });
     host.onUnload(() => { active = false; stop(); });
     return {
         title, description: "Vérifie les arrivées et départs dans le serveur actif et les affiche pendant une session locale.",
-        buttons: [{ label: title, onPress: browse }]
+        timeline, buttons: [{ label: title, onPress: browse }]
     };
 }

@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { encodeSunbirdText } from "./cloud-crypto.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import { logCacheKey, logScopeArgs, verifiedPrivateLogChannel, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
@@ -611,6 +612,18 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
             if (ok === true && call?.guild === null && update?.guild_id == null && update?.channel_id === call.channel) forgetCall();
         });
     }
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = journal;
+        if (!expected || expected.call.account !== accountId || !current(expected)) return;
+        return makeEventTimelineSnapshot("voice", [...expected.entries],
+            entry => ({ at: entry.at, title: entry.detail, detail: entry.label }),
+            () => current(expected), entry => expected.entries.includes(entry),
+            async entries => {
+                const witness = await verify(expected.call);
+                if (witness && samePrivatePeers(expected.privatePeers, witness.privatePeers)) return entries;
+            });
+    };
+
     host.onAccountSwitch(id => {
         foreground = isSnowflake(id) ? id : null;
         ready = undefined;
@@ -623,6 +636,6 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
     });
     return {
         title, description: "Affiche les changements confirmés des participants de ton appel vocal pendant une session locale.",
-        buttons: [{ label: title, onPress: browse }]
+        timeline, buttons: [{ label: title, onPress: browse }]
     };
 }

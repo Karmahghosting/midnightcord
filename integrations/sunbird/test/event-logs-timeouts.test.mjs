@@ -531,3 +531,24 @@ test("a revoked filter selection cannot change a different view, and older hosts
     assert.equal(f.last(), current);
     assert.equal(current.sections[0].title, "Exclusion temporaire appliquée");
 });
+
+test("the unified timeline displays only own timeout deadlines verified in the selected guild", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.open();
+    await f.tick();
+    f.member(first);
+    f.event(first, { user: { id: other } });
+    assert.equal(await f.module.timeline(account), undefined);
+    f.setTime(startAt + 1_000);
+    f.event(first);
+    await f.tick();
+
+    const snapshot = await f.module.timeline(account);
+    assert.deepEqual(snapshot.rows, [{
+        at: startAt + 1_000, title: "Exclusion temporaire appliquée", detail: "Jusqu’au 2026-12-12 10:05:00 UTC"
+    }]);
+    assert.equal(await snapshot.verify(), true);
+    f.setChannel({ flags: 1 << 17 });
+    assert.equal(await snapshot.verify(), false);
+});

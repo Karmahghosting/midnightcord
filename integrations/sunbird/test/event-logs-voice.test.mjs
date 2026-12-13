@@ -548,3 +548,20 @@ test("the native private call snapshot must prove the foreground user's presence
     await tick();
     assert.equal(f.pages.at(-1).revoked, true);
 });
+
+test("the unified timeline reverifies exact beneficiaries before projecting private call history", async t => {
+    const f = fixture(t, 3);
+    await f.start();
+    assert.equal(await f.module.timeline(user), undefined);
+    f.single(peer);
+    f.advance(1000);
+    f.single(peer, { self_mute: true });
+    await tick();
+
+    const snapshot = await f.module.timeline(user);
+    assert.ok(snapshot.rows.some(row => /micro/i.test(row.title)));
+    assert.equal(await snapshot.verify(), true);
+    f.setChannel({ recipients: [{ id: otherPeer }] });
+    assert.equal(await snapshot.verify(), false);
+    assert.equal(await f.module.timeline(user), undefined);
+});

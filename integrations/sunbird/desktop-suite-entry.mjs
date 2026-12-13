@@ -24,6 +24,7 @@ import { registerEventLogsMembers } from "./event-logs-members.mts";
 import { registerEventLogsRelationships } from "./event-logs-relationships.mts";
 import { registerEventLogsTimeouts } from "./event-logs-timeouts.mts";
 import { registerEventLogsVoice } from "./event-logs-voice.mts";
+import { registerEventLogsTimeline } from "./event-logs-timeline.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
@@ -107,7 +108,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl, quietHours?.allowAlert);
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
-    return [
+    const desktopTools = [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
@@ -122,11 +123,18 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
+    ];
+    const eventLogs = [
         [registerEventLogsMembers(host), "eventLogsMembersEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
         [registerEventLogsRelationships(host), "eventLogsRelationshipsEnabled"],
         [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
-        [registerEventLogsVoice(host), "eventLogsVoiceEnabled"],
+        [registerEventLogsVoice(host), "eventLogsVoiceEnabled"]
+    ];
+    return [
+        ...desktopTools,
+        ...eventLogs,
+        [registerEventLogsTimeline(host, eventLogs.flatMap(([module]) => module?.timeline ? [module.timeline] : []))],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],

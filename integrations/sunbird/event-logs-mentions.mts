@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import {
     logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, nonVisibleLogMessageFlags, sameLogScope,
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
@@ -774,6 +775,25 @@ export function registerEventLogsMentions(host: Host) {
             }
         }
     });
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = session;
+        if (!expected || expected.scope.accountId !== accountId || !current(expected)) return;
+        const entries = Array.from(expected.entries.values()).flatMap(entry => entry
+            ? [{ entry, deletedAt: entry.deletedAt }] : []);
+        return makeEventTimelineSnapshot("mentions", entries, ({ entry, deletedAt }) => ({
+            at: deletedAt ?? entry.receivedAt,
+            title: deletedAt !== undefined ? "Mention supprimée"
+                : entry.kind === "edited" ? "Mention dans un message modifié" : "Mention directe"
+        }), () => current(expected),
+        ({ entry, deletedAt }) => expected.entries.get(entry.id) === entry && entry.deletedAt === deletedAt,
+        async candidates => {
+            const live = candidates.flatMap(({ entry, deletedAt }) => deletedAt === undefined ? [entry] : []);
+            if (!live.length) return await verifyMessageLogScope(logStore, expected.scope) ? candidates : undefined;
+            const verified = await readExportWitnesses(expected.scope, live);
+            return verified && candidates.filter(({ entry, deletedAt }) => deletedAt !== undefined || verified.has(entry.id));
+        });
+    };
+
     host.onAccountSwitch(id => {
         account = isSnowflake(id) ? id : null;
         stop();
@@ -783,6 +803,6 @@ export function registerEventLogsMentions(host: Host) {
 
     return {
         title, description: "Garde les liens des mentions directes du salon actif pendant 30 minutes, après confirmation.",
-        buttons: [{ label: "Ouvrir le journal des mentions", onPress: openMentions }]
+        timeline, buttons: [{ label: "Ouvrir le journal des mentions", onPress: openMentions }]
     };
 }

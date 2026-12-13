@@ -405,6 +405,7 @@ test("the built desktop bundle exposes the native event journals and restores La
     assert.equal(stock.descriptor.eventLogsMembersEnabled, undefined);
     assert.equal(stock.descriptor.eventLogsRelationshipsEnabled, undefined);
     assert.equal(stock.descriptor.eventLogsVoiceEnabled, undefined);
+    assert.equal(stock.descriptor.eventLogsTimelineOpen, undefined);
     assert.equal(stock.descriptor.lastSeenEnabled, undefined);
     const storage = new Map();
     const f = await startFixture("desktop-suite-entry.mjs", { storage, cacheUi: true, profileSections: true, logEvents: true, voiceUpdates: true });
@@ -414,6 +415,13 @@ test("the built desktop bundle exposes the native event journals and restores La
     assert.ok(f.descriptor.eventLogsMembersOpen.title.includes("arrivées"));
     assert.ok(f.descriptor.eventLogsRelationshipsOpen.title.includes("relations"));
     assert.equal(f.descriptor.eventLogsVoiceOpen.title, "Journal de mon appel vocal");
+    assert.equal(f.descriptor.eventLogsTimelineOpen.type, "button");
+    f.descriptor.eventLogsTimelineOpen.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    const timeline = f.privatePages.at(-1);
+    assert.equal(timeline.title, "Journal des événements");
+    assert.match(timeline.sections[0].text, /^Aucun événement confirmé/u);
+    assert.equal(f.sheets.length, 0);
     assert.equal(f.descriptor.lastSeenEnabled.default, false);
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account, channelId: "223456789012345678",

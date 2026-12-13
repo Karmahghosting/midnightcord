@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { encodeSunbirdText } from "./cloud-crypto.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import {
     logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, sameLogScope,
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
@@ -410,10 +411,22 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         void drain(expected);
     }
 
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = journal;
+        if (!expected || expected.scope.accountId !== accountId || !current(expected)) return;
+        return makeEventTimelineSnapshot("timeouts", [...expected.entries],
+            entry => ({
+                at: entry.at, title: labels[entry.kind],
+                detail: entry.until === null ? undefined : "Jusqu’au " + utc(entry.until)
+            }),
+            () => current(expected), entry => expected.entries.includes(entry),
+            async entries => await verifyMessageLogScope(currentStores, expected.scope) ? entries : undefined);
+    };
+
     host.onAccountSwitch(accountId => { knownAccount = isSnowflake(accountId) ? accountId : null; stop(); });
     host.onUnload(() => { active = false; stop(); });
     return {
         title, description: "Affiche les changements confirmés de tes exclusions temporaires dans le serveur actif.",
-        buttons: [{ label: title, onPress: browse }]
+        timeline, buttons: [{ label: title, onPress: browse }]
     };
 }

@@ -429,3 +429,26 @@ test("no settings are registered without both event types and revocable pages", 
     assert.equal(registerEventLogsMembers({ gateway: { guildMemberAdd: {} }, ui: {} }), undefined);
     assert.equal(registerEventLogsMembers({ gateway: { guildMemberAdd: {}, guildMemberRemove: {} }, ui: {} }), undefined);
 });
+
+test("provides the timeline only with confirmed membership rows from the exact selected cache", async t => {
+    const f = fixture(t);
+    f.enable();
+    assert.equal(await f.module.timeline(account), undefined);
+    f.open();
+    await tick();
+    f.advance(1000);
+    f.add();
+    f.notify("joined");
+    await tick();
+
+    assert.equal(await f.module.timeline(different), undefined);
+    const snapshot = await f.module.timeline(account);
+    assert.deepEqual(snapshot.rows, [{ at: initial + 1000, title: "Arrivée confirmée", detail: "Membre de test" }]);
+    assert.deepEqual(f.reads.at(-1).args, [account, logCacheKey(guild, channel), channel, guild]);
+    assert.equal(await snapshot.verify(), true);
+    f.replaceOwner(different);
+    assert.equal(await snapshot.verify(), false);
+    assert.equal(await f.module.timeline(account), undefined);
+    f.currentPlace.channelId = different;
+    assert.equal(snapshot.current(), false);
+});

@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { logCacheDocument, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 
@@ -306,5 +307,15 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
     host.onAccountSwitch(account => { knownAccount = account; stop(); });
     const dispose = () => { active = false; stop(); };
     host.onUnload(dispose);
-    return { title, dispose, buttons: [{ label: title, onPress: browse }] };
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = journal;
+        if (!expected || expected.account !== accountId || !current(expected)) return;
+        return makeEventTimelineSnapshot("relationships", [...expected.entries],
+            entry => ({
+                at: entry.at, title: lifecycleLabels[entry.type][entry.removed ? "removed" : "added"], detail: entry.name
+            }),
+            () => current(expected), entry => expected.entries.includes(entry),
+            async entries => await ownsCache(expected.account) ? entries : undefined);
+    };
+    return { title, dispose, timeline, buttons: [{ label: title, onPress: browse }] };
 }

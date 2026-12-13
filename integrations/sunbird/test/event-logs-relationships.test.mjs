@@ -278,3 +278,24 @@ test("expiry and the settings switch stop and erase the journal", async t => {
     act(f.current(), "Arrêter et effacer");
     assert.equal(f.current().revoked, true);
 });
+
+test("the unified timeline publishes confirmed relationship summaries only for the current cache owner", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    f.change(firstContact, 1, "Mina");
+    f.fire("add", { id: firstContact, type: 1 });
+    await tick();
+
+    assert.equal(await f.plugin.timeline(secondOwner), undefined);
+    const snapshot = await f.plugin.timeline(owner);
+    assert.deepEqual(snapshot.rows, [{
+        at: Date.parse("2026-12-12T12:00:00Z"), title: "Ami ajouté", detail: "Mina"
+    }]);
+    assert.equal(await snapshot.verify(), true);
+    f.setCacheOwner(secondOwner);
+    assert.equal(await snapshot.verify(), false);
+    f.unload();
+    assert.equal(snapshot.current(), false);
+});

@@ -1275,3 +1275,37 @@ test("discards a pending verified snapshot when the observed mention was deleted
     f.click("Messages supprimés");
     assert.ok(f.last().sections.some(row => row.text === "Aucune mention supprimée dans ce salon."));
 });
+
+test("projects only cache-confirmed metadata and explicit deletion markers into the timeline", async t => {
+    const time = Date.parse("2026-01-02T03:04:05.000Z");
+    let clock = time;
+    t.mock.method(Date, "now", () => clock);
+    const f = fixture(t, { deletes: true });
+    f.set(true);
+    assert.equal(await f.descriptor.timeline(account), undefined);
+    f.run("demarrer");
+    await f.flush();
+
+    const gone = f.event("823456789012345678");
+    for (const mention of [f.event(), gone]) {
+        f.cache(mention);
+        f.push(mention);
+    }
+    await f.flush();
+    const snapshot = await f.descriptor.timeline(account);
+    assert.deepEqual(snapshot.rows, Array(2).fill({ title: "Mention directe", at: time }));
+    assert.equal(await snapshot.verify(), true);
+    assert.ok(!JSON.stringify(snapshot.rows).includes(privateFixture));
+
+    f.removeCached();
+    assert.equal(await snapshot.verify(), false);
+    const remaining = await f.descriptor.timeline(account);
+    assert.deepEqual(remaining.rows, [{ title: "Mention directe", at: time }]);
+    clock += 1000;
+    f.pushDelete(gone);
+    f.removeCached(gone.id);
+    assert.equal(remaining.current(), false);
+    assert.deepEqual((await f.descriptor.timeline(account)).rows, [{ title: "Mention supprimée", at: clock }]);
+    f.owner(another);
+    assert.equal(await f.descriptor.timeline(account), undefined);
+});
