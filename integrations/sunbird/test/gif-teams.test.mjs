@@ -2096,8 +2096,125 @@ test("stopping a share uses latest member revision and does not retry on a concu
     await f.open();
     await f.press(name);
     await f.press("Désactiver mon partage");
-    assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+    assert.deepEqual(f.calls.filter(call => call.url.endsWith("/sharing")).map(call => call.init.method), ["PUT"]);
     assert.match(f.toasts.at(-1), /a changé sur un autre appareil/);
+});
+
+test("cancelling or finding an already disabled share makes no mutation", async t => {
+    for (const alreadyOff of [false, true]) await t.test(alreadyOff ? "already off" : "cancelled", async () => {
+        let isOff = false;
+        let confirmations = 0;
+        const f = fixture(url => {
+            if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (isOff && url === `${base}/${teamId}`) return response({
+                ...summary, mode: "off", gifCount: 0, sharingRevision: 1,
+                ownerId: memberId, members: [{ ...member, mode: "off", gifCount: 0 }]
+            });
+        }, async () => {
+            confirmations++;
+            return -1;
+        });
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        isOff = alreadyOff;
+        await f.press("Désactiver mon partage");
+        assert.equal(confirmations, alreadyOff ? 0 : 1);
+        assert.deepEqual(f.calls.filter(call => call.url.endsWith("/sharing")), []);
+        if (alreadyOff) {
+            assert.equal(f.toasts.at(-1), "Ce partage est déjà désactivé.");
+            assert.ok(f.button("Tous les GIF · 0"));
+        }
+    });
+});
+
+test("disabling a share refreshes its current team after a real acknowledgement or exact off readback", async t => {
+    for (const outcome of ["acknowledged", "response lost", "invalid acknowledgement"]) await t.test(outcome, async () => {
+        let own = { mode: "manual", gifs: [gif], revision: 0 };
+        const f = fixture((url, init) => {
+            if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (url === `${base}/${teamId}`) return response({
+                ...summary, mode: own.mode, gifCount: own.gifs.length, sharingRevision: own.revision,
+                ownerId: memberId, members: [{ ...member, mode: own.mode, gifCount: own.gifs.length }]
+            });
+            if (!url.endsWith("/sharing")) return;
+            if (init.method === "GET") return response(own);
+            assert.equal(init.method, "PUT");
+            assert.deepEqual(JSON.parse(init.body), { mode: "off", gifs: [], revision: 0, displayName });
+            own = { mode: "off", gifs: [], revision: 1 };
+            if (outcome === "response lost") return response({}, 503);
+            if (outcome === "invalid acknowledgement") return response({ ...own, revision: 0 });
+            return response(own);
+        }, async sheet => {
+            assert.match(sheet.text, /actuellement seront retirés/u);
+            return 0;
+        });
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        await f.press("Désactiver mon partage");
+        const sharingRequests = f.calls.filter(call => call.url.endsWith("/sharing")).map(call => call.init.method);
+        assert.deepEqual(sharingRequests, outcome === "acknowledged" ? ["PUT"] : ["PUT", "GET"]);
+        assert.equal(f.toasts.at(-1), "Partage désactivé.");
+        assert.ok(f.button("Tous les GIF · 0"));
+        assert.ok(f.button(`${displayName} · 0`));
+        assert.equal(f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? [])
+            .some(button => button.label === "Désactiver mon partage"), false);
+    });
+});
+
+test("an ambiguous disable never replays the write or accepts a different published revision", async t => {
+    for (const [label, own] of [
+        ["unchanged", { mode: "manual", gifs: [gif], revision: 0 }],
+        ["still shared", { mode: "auto", gifs: [gif], revision: 1 }],
+        ["newer off", { mode: "off", gifs: [], revision: 2 }],
+        ["invalid off", { mode: "off", gifs: [gif], revision: 1 }]
+    ]) await t.test(label, async () => {
+        const f = fixture((url, init) => {
+            if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (url.endsWith("/sharing")) return init.method === "PUT" ? response({}, 503) : response(own);
+        }, async () => 0);
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        const page = f.pages.at(-1);
+        await f.press("Désactiver mon partage");
+        assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+        assert.equal(f.calls.filter(call => call.url.endsWith("/sharing") && call.init.method === "GET").length, 1);
+        assert.match(f.toasts.at(-1), /Impossible de confirmer/u);
+        assert.equal(f.pages.at(-1), page);
+    });
+});
+
+test("a delayed unsharing readback cannot reopen or report a stale team view", async t => {
+    for (const reason of ["account", "view closed", "unload"]) await t.test(reason, async () => {
+        const requested = Promise.withResolvers();
+        const readback = Promise.withResolvers();
+        const f = fixture((url, init) => {
+            if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+            if (url.endsWith("/sharing")) {
+                if (init.method === "PUT") return response({}, 503);
+                requested.resolve();
+                return readback.promise;
+            }
+        }, async () => 0, undefined, undefined, undefined, undefined, { nativeCommands: true, nativePageClose: true, revocablePages: true });
+        await f.execute(sharingCode);
+        await f.open();
+        await f.press(name);
+        const page = f.pages.at(-1);
+        const notices = f.toasts.length;
+        const pages = f.pages.length;
+        await f.press("Désactiver mon partage");
+        await requested.promise;
+        if (reason === "account") f.place.currentUserId = "223456789012345678";
+        else if (reason === "view closed") page.dismiss();
+        else f.unload();
+        readback.resolve(response({ mode: "off", gifs: [], revision: 1 }));
+        await f.flush();
+        assert.equal(f.calls.filter(call => call.init.method === "PUT").length, 1);
+        assert.equal(f.pages.length, pages);
+        assert.equal(f.toasts.length, notices);
+    });
 });
 
 test("owner management updates the right team and member only after confirmation", async () => {

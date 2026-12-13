@@ -1096,6 +1096,30 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
+    async function verifyDisabledSharing(teamId: string, revision: number, valid: () => boolean) {
+        try {
+            const own = await client.getOwnSharing(teamId);
+            return valid() && own.teamId === teamId && own.revision === revision + 1
+                && own.mode === "off" && own.gifs.length === 0 && own.skipped === 0;
+        } catch (error) {
+            if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") throw error;
+            return false;
+        }
+    }
+
+    async function disablePublishedSharing(teamId: string, revision: number, name: string, valid: () => boolean) {
+        try {
+            await client.replaceSharing(teamId, null, revision, name);
+        } catch (error) {
+            // A lost response can be resolved by a read. Never replay a removal or
+            // treat another device's newer revision as proof of this write.
+            if (!valid()) return false;
+            if (!(error instanceof SunbirdGifTeamsError) || (error.code !== "unavailable" && error.code !== "invalid_response")
+                || !await verifyDisabledSharing(teamId, revision, valid)) throw error;
+        }
+        return valid();
+    }
+
     async function applySharing(teamId: string, viewerId: string, selection: ShareSelection | null, valid: () => boolean,
         report: (message: string) => void, nativeVerification?: NativeShareVerification) {
         const team = await client.getTeam(teamId);
@@ -1103,7 +1127,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (nativeVerification && !nativeVerification.teamIsUnchanged(team)) return report(staleSelection);
         const member = team.members.find(item => item.id === viewerId);
         if (!member) return report("Cette team n’est plus accessible avec cette session.");
-        if (selection === null && member.mode === "off") return report("Ce partage est déjà désactivé.");
+        if (selection === null && member.mode === "off") {
+            report("Ce partage est déjà désactivé.");
+            return true;
+        }
         let prompt = "Les GIF que vous partagez actuellement seront retirés de cette team.";
         if (selection) {
             const source = nativeVerification ? `Cette sélection de ${selection.gifs.length} GIF favori${selection.gifs.length === 1 ? "" : "s"} de Discord`
@@ -1119,6 +1146,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             autoShare?.stop(teamId);
             forgetPublication(session?.accountId, teamId);
         };
+        if (selection === null) {
+            stopAutomaticSharing();
+            if (!valid() || !await disablePublishedSharing(teamId, team.sharingRevision, member.displayName, valid) || !valid()) return;
+            report("Partage désactivé.");
+            return true;
+        }
         if (nativeVerification) {
             const latestTeam = await client.getTeam(teamId);
             if (!valid()) return;
@@ -1127,10 +1160,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (!valid()) return;
             if (!confirmed) return report("Vos favoris Discord ont changé. Vérifiez à nouveau les GIF à partager.");
         } else stopAutomaticSharing();
-        const updated = await client.replaceSharing(teamId, selection?.gifs ?? null, team.sharingRevision, member.displayName);
+        const updated = await client.replaceSharing(teamId, selection.gifs, team.sharingRevision, member.displayName);
         if (!valid()) return;
         if (nativeVerification) stopAutomaticSharing();
-        report(selection ? `${updated.count} GIF publié(s) dans cette team.` : "Partage désactivé.");
+        report(`${updated.count} GIF publié(s) dans cette team.`);
         return true;
     }
 
@@ -1225,15 +1258,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    async function stopSharing(teamId: string, viewerId: string) {
+    async function stopSharing(team: TeamDetail, viewerId: string) {
         const credential = getCredential();
+        const linked = session;
         const selectedView = displayedView;
-        if (!active || sunbirdGifTeamsAccess(credential) < 4 || !selectedView || selectedView !== view || teamAction) return;
+        if (!active || !canReadTeamsView(linked) || sunbirdGifTeamsAccess(credential) < 4
+            || !selectedView || selectedView !== view || teamAction) return;
         const ticket = {};
         teamAction = ticket;
-        const valid = () => active && getCredential() === credential && selectedView === view && selectedView === displayedView && teamAction === ticket;
+        const valid = () => active && getCredential() === credential && canReadTeamsView(linked)
+            && selectedView === view && selectedView === displayedView && teamAction === ticket;
         try {
-            await applySharing(teamId, viewerId, null, valid, toast);
+            if (await applySharing(team.id, viewerId, null, valid, toast) && valid()) showTeam(team.id, viewerId, team.name);
         } catch (error) {
             if (valid()) sharingError(error, toast);
         } finally {
@@ -1968,7 +2004,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 });
                 if (team.mode !== "off") buttons.push({
                     label: "Désactiver mon partage",
-                    onPress() { void stopSharing(teamId, viewerId); }
+                    onPress() { void stopSharing(team, viewerId); }
                 });
                 if (buttons.length) sections.push({ type: "buttons", title: "Mon partage", buttons });
             }
