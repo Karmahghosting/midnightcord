@@ -19,6 +19,7 @@ import { registerChannelBadges } from "./channel-badges.mts";
 import { registerChannelTabs } from "./channel-tabs.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
+import { registerDiscordBridge } from "./discord-bridge.mts";
 import { registerDynamicIslande } from "./dynamic-islande.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
 import { registerEventLogsMembers } from "./event-logs-members.mts";
@@ -110,6 +111,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
     const voiceDictationLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION : null;
+    const discordBridgeLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     const island = registerDynamicIslande(host, preferences.DynamicIslande);
@@ -136,6 +138,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerChannelTabs(host, preferences.ChannelTabs), "channelTabsEnabled"],
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
+        [registerDiscordBridge(host, discordBridgeLibrary, preferences.DiscordBridge, privacyShield?.mayShowMessagePreviews), "discordBridgeEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [island, "dynamicIslandeEnabled"],
     ];

@@ -1,0 +1,14 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CancelIoEx
+    CloseHandle
+    CloseThreadpoolWait
+    CreateEventW
+    CreateFileW
+    CreateThreadpoolWait
+    GetLastError
+    GetOverlappedResult
+    MultiByteToWideChar
+    SetThreadpoolWait
+    WaitForSingleObject
+    WriteFile

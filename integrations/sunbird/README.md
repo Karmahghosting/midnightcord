@@ -208,6 +208,14 @@ Le panneau s’ouvre depuis les paramètres Midnightcord ou Backpack avec le SDK
 
 Le fournisseur reçoit le texte que tu saisis ou confirmes dans le menu d’un message ainsi que l’historique de cette conversation. La conservation de l’historique sur l’appareil est facultative et séparée par compte, salon et fournisseur. Le réglage de créativité peut suivre la sauvegarde Cloud. Les réponses se consultent et se copient dans le panneau Midnightcord AI.
 
+### DiscordBridge
+
+DiscordBridge fournit un serveur MCP local en lecture seule sous Windows x64. Utilise `node` comme commande du serveur MCP et le chemin absolu de `integrations/sunbird/discord-bridge-companion.mjs` comme argument. Récupère le code d’association dans le journal de démarrage du serveur MCP. Dans Discord, ouvre le salon à partager, active **DiscordBridge** dans les réglages Midnightcord, puis saisis le code dans **Associer un outil MCP à ce salon** et confirme le salon affiché.
+
+Le compagnon reçoit au plus 20 extraits du salon actif, après vérification des droits du compte. Il masque les liens, les spoilers et les secrets détectés. Les extraits transitent par un tube nommé Windows chiffré et restent en mémoire. Le partage dure au plus cinq minutes et s’arrête en quittant le salon, en changeant de compte ou depuis les réglages Midnightcord.
+
+Cette variante demande un SDK Sunbird avec consultation du salon actif, pages révocables et chargement de bibliothèques natives. Depuis PowerShell avec les outils de compilation Visual Studio x64, compile la DLL avec `./integrations/sunbird/native-discord-bridge/build.ps1 -OutputDirectory dist/sunbird/native`. Ajoute `--native-discord-bridge-library-url` à la commande de compilation de la suite de bureau avec l’URL HTTPS de cette DLL. Le bundle fixe son empreinte SHA-256 et charge la bibliothèque après confirmation de l’association.
+
 ### Traduction de messages
 
 Après avoir connecté le compagnon Ollama depuis les paramètres, active **Traduire un message avec le compagnon Ollama**, puis choisis **Traduire le message** dans le menu d’un message. Sélectionne la langue et confirme l’envoi du texte affiché au modèle Ollama configuré. Le résultat s’ouvre dans une vue privée et peut être copié. Pour une inférence hors ligne, utilise un modèle installé avec le mode local d’Ollama. [Configurer le mode local Ollama](https://docs.ollama.com/faq#how-do-i-disable-ollama-s-cloud-features)

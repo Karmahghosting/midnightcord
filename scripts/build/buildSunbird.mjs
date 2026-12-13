@@ -43,6 +43,7 @@ const { values } = parseArgs({ options: {
     "native-vc-narrator-library-url": { type: "string" },
     "native-mic-loopback-library-url": { type: "string" },
     "native-voice-dictation-library-url": { type: "string" },
+    "native-discord-bridge-library-url": { type: "string" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "wasm-voice-intent": { type: "boolean" },
@@ -69,6 +70,7 @@ if (values.help) {
     console.log("Ajoute --native-vc-narrator-library-url <https://…/Midnightcord-Native-Vc-Narrator-x64.dll> pour les annonces vocales VcNarrator.");
     console.log("Ajoute --native-mic-loopback-library-url <https://…/Midnightcord-Mic-Loopback-x64.dll> pour inclure le test du micro dans la suite de bureau.");
     console.log("Ajoute --native-voice-dictation-library-url <https://…/Midnightcord-Voice-Dictation-x64.dll> pour inclure la dictée vocale Windows.");
+    console.log("Ajoute --native-discord-bridge-library-url <https://…/Midnightcord-Discord-Bridge-x64.dll> pour inclure DiscordBridge sur Windows.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     console.log("Utilise --wasm-voice-intent pour lier CallTimer et VoiceStats à la sélection native du salon dans les SDK compatibles.");
     process.exit(0);
@@ -130,12 +132,14 @@ const streamProofFile = "Midnightcord-Native-Stream-Proof-x64.dll";
 const vcNarratorFile = "Midnightcord-Native-Vc-Narrator-x64.dll";
 const micLoopbackFile = "Midnightcord-Mic-Loopback-x64.dll";
 const voiceDictationFile = "Midnightcord-Voice-Dictation-x64.dll";
+const discordBridgeFile = "Midnightcord-Discord-Bridge-x64.dll";
 const nativeCursorsLibraryUrl = readWindowsLibraryUrl("native-cursors-library-url", cursorsFile);
 const nativeImageViewerLibraryUrl = readWindowsLibraryUrl("native-image-viewer-library-url", imageViewerFile);
 const nativeStreamProofLibraryUrl = readWindowsLibraryUrl("native-stream-proof-library-url", streamProofFile);
 const nativeVcNarratorLibraryUrl = readWindowsLibraryUrl("native-vc-narrator-library-url", vcNarratorFile);
 const nativeMicLoopbackLibraryUrl = readWindowsLibraryUrl("native-mic-loopback-library-url", micLoopbackFile);
 const nativeVoiceDictationLibraryUrl = readWindowsLibraryUrl("native-voice-dictation-library-url", voiceDictationFile);
+const nativeDiscordBridgeLibraryUrl = readWindowsLibraryUrl("native-discord-bridge-library-url", discordBridgeFile);
 if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
     throw new Error("L’option --desktop-suite pour un profil existant requiert --native-cloud-library-url.");
 }
@@ -466,13 +470,14 @@ if (restoreJson) {
         const sha256 = createHash("sha256").update(image).digest("hex");
         return { url: url.href, sha256 };
     }
-    const [nativeCursors, nativeImageViewer, nativeStreamProof, nativeVcNarrator, nativeMicLoopback, nativeVoiceDictation] = await Promise.all([
+    const [nativeCursors, nativeImageViewer, nativeStreamProof, nativeVcNarrator, nativeMicLoopback, nativeVoiceDictation, nativeDiscordBridge] = await Promise.all([
         readWindowsLibrary(nativeCursorsLibraryUrl, cursorsFile, 16 * 1024 * 1024),
         readWindowsLibrary(nativeImageViewerLibraryUrl, imageViewerFile, 8 * 1024 * 1024),
         readWindowsLibrary(nativeStreamProofLibraryUrl, streamProofFile, 8 * 1024 * 1024),
         readWindowsLibrary(nativeVcNarratorLibraryUrl, vcNarratorFile, 8 * 1024 * 1024),
         readWindowsLibrary(nativeMicLoopbackLibraryUrl, micLoopbackFile, 8 * 1024 * 1024),
-        readWindowsLibrary(nativeVoiceDictationLibraryUrl, voiceDictationFile, 8 * 1024 * 1024)
+        readWindowsLibrary(nativeVoiceDictationLibraryUrl, voiceDictationFile, 8 * 1024 * 1024),
+        readWindowsLibrary(nativeDiscordBridgeLibraryUrl, discordBridgeFile, 1024 * 1024)
     ]);
     if (nativeCursors) {
         builds.push({
@@ -495,7 +500,7 @@ if (restoreJson) {
             define: { MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator) }
         });
     }
-    const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer || nativeMicLoopback || nativeVoiceDictation);
+    const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer || nativeMicLoopback || nativeVoiceDictation || nativeDiscordBridge);
     const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
         name: values["desktop-suite"] ? "Midnightcord-CloudBidirectional.js" : "Midnightcord-DesktopSuite.js",
@@ -510,6 +515,7 @@ if (restoreJson) {
             MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER: JSON.stringify(nativeImageViewer),
             MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK: JSON.stringify(nativeMicLoopback),
             MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION: JSON.stringify(nativeVoiceDictation),
+            MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE: JSON.stringify(nativeDiscordBridge),
             MIDNIGHTCORD_SUNBIRD_CLASSIC_TRANSLATIONS: classicTranslations,
             MIDNIGHTCORD_SUNBIRD_VERSION: installedVersion
         }

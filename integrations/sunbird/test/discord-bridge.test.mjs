@@ -1,0 +1,174 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { registerDiscordBridge } from "../discord-bridge.mts";
+
+const account = "123456789012345678";
+const channel = "223456789012345678";
+const author = "323456789012345678";
+const messageId = "423456789012345678";
+const scope = { accountId: account, channelId: channel, guildId: null };
+const here = { currentUserId: account, channelId: channel };
+const code = "mcdb1." + "a".repeat(32) + "." + "b".repeat(64);
+const library = { url: "https://port-fixture.invalid/Midnightcord-Discord-Bridge-x64.dll", sha256: "a".repeat(64) };
+const proof = { verified: 1, id: null, authorId: null, content: null };
+const initialMessage = { verified: 0, id: messageId, authorId: author, content: "Bonjour du cache." };
+
+function fixture({ enabled = false, config = library, read, write } = {}) {
+    let place = here, now = 1760000000000, visible = true, onSwitch, onUnload, definitions;
+    const calls = [], loads = [], reads = [], sheets = [], notices = [], pages = [], sleeps = [];
+    const values = { discordBridgeEnabled: enabled };
+    const host = {
+        platform: "windows",
+        native: {
+            async load(...args) { loads.push(args); return 5; },
+            call(id, symbol, arg) {
+                assert.equal(id, 5);
+                assert.equal(symbol, "midnightcord_bridge_publish");
+                const [key, frame] = arg.split("\n");
+                assert.equal(key, code);
+                const parsed = JSON.parse(frame);
+                calls.push(parsed);
+                return write ? write(parsed) : "ok";
+            }
+        },
+        stores: { async sql(...args) { reads.push(args); return read ? read(...args) : [proof, initialMessage]; } },
+        settings: { define(schema) { definitions = schema; return values; } },
+        ui: {
+            currentPlace: () => place,
+            supportsRevocablePageInput: true,
+            supportsRevocablePageOnClose: true,
+            openRevocablePage(options) {
+                const page = { ...options, revoked: false };
+                pages.push(page);
+                return { revoke() { if (!page.revoked) { page.revoked = true; page.onClose(); } } };
+            },
+            showSheet(options) {
+                const choice = Promise.withResolvers();
+                sheets.push({ ...options, select: choice.resolve });
+                return choice.promise;
+            },
+            toast(message) { notices.push(message); }
+        },
+        onAccountSwitch(fn) { onSwitch = fn; },
+        onUnload(fn) { onUnload = fn; },
+        sleep(ms) { return new Promise(resolve => sleeps.push({ ms, resolve })); }
+    };
+    const registered = registerDiscordBridge(host, config, { enabled }, () => visible, () => now);
+    async function submit(value = code) {
+        pages.at(-1).sections.find(section => section.type === "input").onSubmit(value);
+        await setImmediate();
+    }
+    async function choose(value = 0) { sheets.at(-1).select(value); await setImmediate(); }
+    return {
+        registered, loads, reads, calls, sheets, notices, pages, sleeps, submit, choose, definitions, host,
+        open() { definitions.discordBridgePair.onPress(); },
+        stop() { definitions.discordBridgeStop.onPress(); },
+        toggle(value) { values.discordBridgeEnabled = value; definitions.discordBridgeEnabled.onChange(); },
+        move(next, signal = false) { place = next; if (signal) onSwitch(next.currentUserId); },
+        mask() { visible = false; },
+        unload() { onUnload(); },
+        async tick(ms = 1000) { now += ms; sleeps.shift()?.resolve(); await setImmediate(); }
+    };
+}
+
+test("native settings pair only after enablement and explicit confirmation of the foreground channel", async () => {
+    const f = fixture();
+    assert.equal(f.definitions.discordBridgeEnabled.default, false);
+    f.open();
+    assert.deepEqual(f.pages, []);
+    f.toggle(true);
+    f.open();
+    await f.submit("invalid");
+    assert.equal(f.sheets.length, 0);
+    assert.deepEqual(f.loads, []);
+    assert.deepEqual(f.reads, []);
+    await f.submit();
+    assert.equal(f.pages[0].revoked, true);
+    assert.match(f.sheets[0].text, new RegExp(channel, "u"));
+    assert.doesNotMatch(f.sheets[0].text, /mcdb1/u);
+    assert.deepEqual(f.calls, []);
+    await f.choose();
+    assert.deepEqual(f.loads, [[library.url, library.sha256]]);
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.calls[0].version, 1);
+    const { issuedAt, expiresAt, messages, version, ...recordedScope } = f.calls[0];
+    assert.deepEqual(recordedScope, scope);
+    assert.equal(version, 1);
+    assert.equal(expiresAt - issuedAt, 6000);
+    assert.deepEqual(messages, [{ id: messageId, authorId: author, text: initialMessage.content }]);
+    f.stop();
+    assert.equal(f.calls[1].expiresAt, 0);
+    assert.deepEqual(f.calls[1].messages, []);
+    assert.ok(f.calls[1].issuedAt > issuedAt);
+    await f.tick();
+    assert.equal(f.calls.length, 2);
+});
+
+test("the verified latest messages refresh only while the same scope and time window remain active", async () => {
+    let count = 0;
+    const f = fixture({ enabled: true, read: () => [proof, { ...initialMessage, content: "Dernier message " + ++count }] });
+    f.open();
+    await f.submit();
+    await f.choose();
+    await f.tick();
+    await f.tick();
+    assert.equal(f.calls.length, 1);
+    await f.tick();
+    assert.equal(f.calls[1].messages[0].text, "Dernier message 2");
+    f.move({ currentUserId: account, channelId: "523456789012345678" });
+    await f.tick();
+    assert.equal(f.calls[2].expiresAt, 0);
+    assert.equal(f.calls[2].channelId, channel);
+    assert.equal(f.reads.length, 2);
+    assert.ok(f.calls.every(frame => frame.channelId === channel));
+});
+
+test("revokes on privacy masking, expiration, unload and loss of verified cached permissions", async t => {
+    for (const reason of ["mask", "expiration", "unload", "cache"]) await t.test(reason, async () => {
+        let allowed = true;
+        const f = fixture({ enabled: true, read: () => allowed ? [proof, initialMessage] : [] });
+        f.open();
+        await f.submit();
+        await f.choose();
+        if (reason === "mask") f.mask();
+        if (reason === "unload") f.unload();
+        if (reason === "cache") allowed = false;
+        await f.tick(reason === "cache" ? 3000 : reason === "expiration" ? 5 * 60_000 : 1000);
+        assert.deepEqual(f.calls.map(frame => frame.expiresAt === 0), [false, true]);
+        assert.deepEqual(f.calls[1].messages, []);
+    });
+});
+
+test("cancellation, unsupported bundles and another account during authorization do not read or publish", async () => {
+    assert.equal(fixture({ config: null }).registered, undefined);
+    const denied = fixture({ enabled: true });
+    denied.open();
+    await denied.submit();
+    await denied.choose(1);
+    assert.deepEqual(denied.loads, []);
+    assert.deepEqual(denied.reads, []);
+    const changed = fixture({ enabled: true });
+    changed.open();
+    await changed.submit();
+    changed.move({ currentUserId: "523456789012345678", channelId: channel }, true);
+    await changed.choose();
+    assert.deepEqual(changed.loads, []);
+    assert.deepEqual(changed.calls, []);
+});
+
+test("an account switch during the cache read prevents the pending frame from leaving the plugin", async () => {
+    const pending = Promise.withResolvers();
+    const f = fixture({ enabled: true, read: () => pending.promise });
+    f.open();
+    await f.submit();
+    await f.choose();
+    assert.equal(f.reads.length, 1);
+    f.move({ currentUserId: "523456789012345678", channelId: channel }, true);
+    pending.resolve([proof, initialMessage]);
+    await setImmediate();
+    assert.deepEqual(f.calls, []);
+});

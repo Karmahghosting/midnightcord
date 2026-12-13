@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativePageInput, visibleVoiceRows = false,
+    nativeBridge, nativePageInput, visibleVoiceRows = false,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -35,6 +35,8 @@ async function startFixture(entry, {
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Mic-Loopback-x64.dll", sha256: "c".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION: nativeDictation
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Voice-Dictation-x64.dll", sha256: "d".repeat(64) }) : "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE: nativeBridge
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Discord-Bridge-x64.dll", sha256: "e".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
@@ -77,7 +79,7 @@ async function startFixture(entry, {
         ...(spotify && { spotify }),
         ...(themes && { themes }),
         ...(onSend && { messages: { onSend } }),
-        ...((native || nativeMedia || nativeMic || nativeDictation) && { native: {
+        ...((native || nativeMedia || nativeMic || nativeDictation || nativeBridge) && { native: {
             load() { assert.fail("Restoring a preference must never load a native DLL"); },
             call() { assert.fail("Restoring a preference must never call native code"); }
         } }),
@@ -571,6 +573,27 @@ test("the built desktop bundle exposes the local dictation controls when the mat
     f.values.voiceDictationEnabled = true;
     f.descriptor.voiceDictationEnabled.onChange();
     assert.equal(f.composer.some(button => button.label === "Dictée vocale"), true);
+});
+
+test("the built desktop bundle registers DiscordBridge in settings and Backpack without silently sharing a salon", async () => {
+    const options = { cacheUi: true, nativePageInput: true, initialSettings: { discordBridgeEnabled: true } };
+    const stock = await startFixture("desktop-suite-entry.mjs", options);
+    assert.equal(stock.descriptor.discordBridgeEnabled, undefined);
+    const bridge = await startFixture("desktop-suite-entry.mjs", {
+        ...options,
+        nativeBridge: true,
+        storage: new Map(),
+        readStore() { assert.fail("Opening the association page must never read the Discord cache"); }
+    });
+    assert.equal(bridge.descriptor.discordBridgeEnabled.type, "switch");
+    assert.equal(bridge.descriptor.discordBridgeStop.type, "button");
+    const pair = bridge.descriptor.discordBridgePair;
+    assert.equal(pair.type, "button");
+    pair.onPress();
+    assert.equal(bridge.privatePages.at(-1).title, pair.title);
+    assert.ok(bridge.privatePages.at(-1).sections.some(section => section.type === "input"));
+    const tools = openCompactBackpackTools(bridge);
+    assert.ok(tools.sections.some(section => section.buttons?.some(button => button.label === pair.title)));
 });
 
 test("the built desktop bundle opens Dynamic Island from its native settings and follows the current voice state", async () => {

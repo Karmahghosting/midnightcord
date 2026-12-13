@@ -59,6 +59,14 @@ test("safe text is untouched and fabricated detected secrets produce a redacted 
     assert.doesNotMatch(notices[0], /Bonjour|AbC123|aB3dE5/);
 });
 
+test("the local DiscordBridge pairing code is withheld and redacted in SecretGuard", () => {
+    const { interceptor, notices } = fixture({ enabled: true });
+    const pairing = "mcdb1." + "a".repeat(32) + "." + "b".repeat(64);
+    assert.equal(interceptor("Code : " + pairing), false);
+    assert.match(notices[0], /valeur sensible/u);
+    assert.doesNotMatch(notices[0], /mcdb1|aaaa|bbbb/u);
+});
+
 test("unsupported or overlong text is blocked, even if the notification fails", () => {
     const { interceptor, notices } = fixture({ enabled: true });
     assert.equal(interceptor(null), false);

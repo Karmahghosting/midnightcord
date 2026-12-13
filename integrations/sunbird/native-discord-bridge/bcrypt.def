@@ -1,0 +1,9 @@
+LIBRARY bcrypt.dll
+EXPORTS
+    BCryptCloseAlgorithmProvider
+    BCryptDestroyKey
+    BCryptEncrypt
+    BCryptGenerateSymmetricKey
+    BCryptGenRandom
+    BCryptOpenAlgorithmProvider
+    BCryptSetProperty
