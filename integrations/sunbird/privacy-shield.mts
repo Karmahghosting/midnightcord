@@ -210,6 +210,7 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
     host.onUnload(() => { active = false; reset(); });
     return {
         ui: messageUi,
+        mayShowMessagePreviews() { return !masked; },
         module: { title, description: "Masque les notifications de messages de Midnightcord pendant ton partage Discord." }
     };
 }

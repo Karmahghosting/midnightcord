@@ -343,6 +343,45 @@ test("the built desktop bundle suppresses only managed message banners when the 
     assert.equal(older.notifications.length, 1);
 });
 
+test("the desktop bundle opens MessagePeek from settings and keeps it hidden during a protected share", async () => {
+    const channel = "523456789012345678";
+    const author = "623456789012345678";
+    const message = "723456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        voiceUpdates: true,
+        managedMessageAlerts: true,
+        initialPreferences: { MessagePeek: { enabled: true, hideMuted: true } },
+        initialSettings: { privacyShieldEnabled: true },
+        readStore(query, owner, muted) {
+            assert.match(query, /private_channels AS MATERIALIZED/u);
+            assert.equal(owner, account);
+            assert.equal(muted, "unmuted");
+            return [
+                { owner, channel: null },
+                { owner: null, channel, message, kind: 1, conversation: "Nora", author, authorName: "Nora", body: "Salut !" }
+            ];
+        }
+    });
+    const open = async () => {
+        f.descriptor.messagePeekOpen.onPress();
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.equal(f.descriptor.messagePeekEnabled.type, "switch");
+    assert.equal(f.values.messagePeekEnabled, true);
+    assert.equal(f.values.messagePeekHideMuted, true);
+    assert.equal(f.queryCalls.length, 0);
+    const voice = { user_id: account, channel_id: channel, session_id: "fixture-voice" };
+    f.events.get("voiceStateUpdate")({ ...voice, self_stream: true }, true);
+    await open();
+    assert.equal(f.queryCalls.length, 0);
+    f.events.get("voiceStateUpdate")({ ...voice, self_stream: false }, true);
+    await open();
+    assert.equal(f.queryCalls.length, 1);
+    assert.equal(f.privatePages.at(-1).title, "Aperçu de mes messages privés");
+    assert.match(f.privatePages.at(-1).sections[0].text, /Nora · Salut !/u);
+});
+
 test("QuietHours filters native Midnightcord alerts after the user enables it in settings", async () => {
     const recipient = "423456789012345678";
     const other = "923456789012345678";

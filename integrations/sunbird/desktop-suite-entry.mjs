@@ -50,6 +50,7 @@ import { registerMemberCount } from "./member-count.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerMessagePeek } from "./message-peek.mts";
 import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
@@ -179,6 +180,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],
+        [registerMessagePeek(host, preferences.MessagePeek, privacyShield?.mayShowMessagePreviews), "messagePeekEnabled"],
         [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
         [ai, "midnightcordAIEnabled"],
         [musicControls, "musicControlsEnabled"],
