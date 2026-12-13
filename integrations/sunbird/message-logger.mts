@@ -1990,7 +1990,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const summarize = (label: "before" | "after" | "lastText", value: string) => value && messageLoggerLabel(language, label) + " · " + value;
             const detail = after === undefined ? summarize("lastText", before)
                 : [summarize("before", before), summarize("after", after)].filter(Boolean).join(" · ");
-            return { at: entry.timestamp, title: messageLoggerLabel(language, entry.kind === "edit" ? "edited" : "deleted"), detail: detail || undefined };
+            return { at: entry.timestamp, title: messageLoggerLabel(language, entry.kind === "edit" ? "edited" : "deleted"),
+                detail: detail || undefined, messageKind: entry.kind };
         }, scopeReady, mayShow, authorize, { guildId: scope.guildId });
     };
 

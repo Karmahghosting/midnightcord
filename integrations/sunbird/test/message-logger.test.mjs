@@ -3443,6 +3443,7 @@ test("projects only confirmed live message edits and deletions into the unified 
     const snapshot = await f.module.timeline(account);
     assert.equal(snapshot.category, "messages");
     assert.equal(snapshot.guildId, guild);
+    assert.deepEqual(snapshot.rows.map(row => row.messageKind), ["edit", "delete", "edit"]);
     const rows = snapshot.rows.map(({ title, detail }) => ({ title, detail }));
     assert.equal(rows[2].title, "Message modifié");
     assert.equal(rows[2].detail, "Avant · Avant [mention masquée] · Après · Après la modification");

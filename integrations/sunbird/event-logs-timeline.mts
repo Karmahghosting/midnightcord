@@ -15,7 +15,10 @@ const categories = {
     messages: "Messages"
 };
 type Category = keyof typeof categories;
-type Summary = { at: number; title: string; detail?: string; };
+type MessageKind = "edit" | "delete";
+const categoryFilters = { ...categories, edit: "Messages modifiés", delete: "Messages supprimés" };
+type CategoryFilter = keyof typeof categoryFilters;
+type Summary = { at: number; title: string; detail?: string; messageKind?: MessageKind; };
 type TimelineRow = Summary & { unread?(): boolean; markRead?(): void; };
 type ReadState<Entry> = { unread(entry: Entry): boolean; markRead(entry: Entry): void; };
 type SnapshotOptions<Entry> = { guildId?: string | null; readState?: ReadState<Entry>; };
@@ -88,7 +91,7 @@ interface Host {
 }
 
 type Period = { start: number; end: number; label: string; };
-type ViewOptions = { category?: Category; page: number; query: string; period?: Period; dateInput?: boolean; unreadOnly?: boolean; serverOnly?: boolean; };
+type ViewOptions = { category?: CategoryFilter; page: number; query: string; period?: Period; dateInput?: boolean; unreadOnly?: boolean; serverOnly?: boolean; };
 type View = ViewOptions & { scope: Scope; snapshots: Snapshot[]; opened?: Page; busy?: boolean; };
 const pageSize = 6;
 const maxQueryLength = 128;
@@ -219,7 +222,11 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         const { guildId } = expected.scope;
         const hasServerEvents = guildId !== null && expected.snapshots.some(snapshot => snapshot.guildId === guildId);
         const unread = all.filter(row => row.unread?.()).length;
-        const searched = all.filter(row => (!expected.category || expected.category === row.snapshot.category)
+        const filter = expected.category;
+        const messageKind = filter === "edit" || filter === "delete" ? filter : undefined;
+        const category = messageKind ? "messages" : filter;
+        const searched = all.filter(row => (!category || category === row.snapshot.category)
+            && (!messageKind || row.messageKind === messageKind)
             && (!expected.unreadOnly || row.unread?.())
             && (!key || [row.title, row.detail, categories[row.snapshot.category]].some(value => value && searchKey(value).includes(key))))
             .sort((left, right) => right.at - left.at);
@@ -276,10 +283,10 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
             } catch { }
             finally { expected.busy = false; }
         }
-        async function filter() {
-            const categoriesList = Object.keys(categories) as Category[];
+        async function filterCategory() {
+            const categoriesList = Object.keys(categoryFilters) as CategoryFilter[];
             const index = await pick(categoryTitle, "Choisis les événements à afficher.",
-                ["Toutes les catégories", ...categoriesList.map(category => categories[category])]);
+                ["Toutes les catégories", ...categoriesList.map(category => categoryFilters[category])]);
             if (index !== undefined) goto({ category: categoriesList[index - 1], page: 0 });
         }
         async function filterServer() {
@@ -348,8 +355,8 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         }
         const buttons: Button[] = [
             { label: "Actualiser", onPress() { goto({}); } },
-            { label: expected.category ? categoryTitle + " · " + categories[expected.category] : categoryTitle,
-                onPress() { void filter(); } },
+            { label: filter ? categoryTitle + " · " + categoryFilters[filter] : categoryTitle,
+                onPress() { void filterCategory(); } },
             ...(hasServerEvents || expected.serverOnly ? [{
                 label: expected.serverOnly ? serverTitle + " · " + activeServerLabel : serverTitle,
                 onPress() { void filterServer(); }

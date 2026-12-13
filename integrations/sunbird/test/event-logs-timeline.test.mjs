@@ -15,11 +15,11 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const exportTitle = "Exporter les événements filtrés";
 
 function source(category, list, withReadState = false, guildId) {
-    const records = list.map(([title, time, detail]) => ({ title, at: timestamp + time * 1_000, detail, unread: withReadState }));
+    const records = list.map(([title, time, detail, messageKind]) => ({ title, at: timestamp + time * 1_000, detail, messageKind, unread: withReadState }));
     const events = { active: true, cached: true, reads: 0, records };
     events.collect = async id => {
         if (id !== account || !events.active) return;
-        return makeEventTimelineSnapshot(category, [...records], ({ title, at, detail }) => ({ title, at, detail }),
+        return makeEventTimelineSnapshot(category, [...records], ({ title, at, detail, messageKind }) => ({ title, at, detail, messageKind }),
             () => events.active, row => records.includes(row), async entries => {
                 events.reads++;
                 const gate = events.nextRead;
@@ -369,6 +369,41 @@ test("filters to the Messages category and exports its displayed excerpts after 
         "2026-12-12T10:00:02.000Z\tMessages\tMessage supprimé\tDernier texte enregistré · Salut",
         "2026-12-12T10:00:01.000Z\tMessages\tMessage modifié\tAvant · Bonjour · Après · Salut"
     ]);
+});
+
+test("filters message edits and deletions by verified kind without inferring it from titles", async t => {
+    const messages = source("messages", [
+        ["Entrée du journal", 1, "Avant · Bonjour", "edit"],
+        ["Entrée du journal", 2, "Dernier texte · Bonjour", "delete"],
+        ["Autre suppression", 3, "Hors recherche", "delete"],
+        ["Message supprimé", 4, "Bonjour, type inconnu"]
+    ], false, guild);
+    const mentions = source("mentions", [["Mention supprimée", 5, "Bonjour", "delete"]], false, guild);
+    const f = fixture(t, [messages, mentions]);
+    f.open();
+    await tick();
+    async function category(label, current = "Filtrer par catégorie") {
+        const choice = Promise.withResolvers();
+        f.deferChoice(choice.promise);
+        f.press(current);
+        const index = f.prompts.at(-1).options.indexOf(label);
+        assert.ok(index >= 0, label);
+        choice.resolve(index);
+        await tick();
+    }
+    await category("Messages supprimés");
+    assert.deepEqual(f.textRows().map(row => row.title), ["Autre suppression", "Entrée du journal"]);
+    f.input().onSubmit("Bonjour");
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Entrée du journal"]);
+    f.press(exportTitle);
+    await tick();
+    assert.equal(f.downloads[0].text, "2026-12-12T10:00:02.000Z\tMessages\tEntrée du journal\tDernier texte · Bonjour\r\n");
+    await category("Messages modifiés", "Filtrer par catégorie · Messages supprimés");
+    assert.deepEqual(f.textRows().map(row => row.title), ["Entrée du journal"]);
+    assert.match(f.textRows()[0].text, /Avant · Bonjour/u);
+    await category("Messages", "Filtrer par catégorie · Messages modifiés");
+    assert.deepEqual(f.textRows().map(row => row.title), ["Message supprimé", "Entrée du journal", "Entrée du journal"]);
 });
 
 const serverFilter = "Filtrer par serveur";
