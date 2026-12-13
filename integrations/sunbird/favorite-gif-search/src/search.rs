@@ -260,6 +260,10 @@ pub fn normalized_public_url(url: &str) -> bool {
     PublicLink::parse(url).is_some_and(|link| link.url == url)
 }
 
+pub fn canonical_public_url(url: &str) -> Option<String> {
+    PublicLink::parse(url).map(|link| link.url)
+}
+
 pub fn library<R>(rows: Vec<R>, convert: impl Fn(R) -> Option<Gif>) -> Result<Vec<Gif>, LibraryError> {
     if rows.len() > MAX_ROWS { return Err(LibraryError::TooMany); }
     let had_rows = !rows.is_empty();

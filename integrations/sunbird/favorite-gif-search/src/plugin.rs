@@ -5,15 +5,16 @@
  */
 
 use super::{
-    folders::{Error as FolderError, Folder, Folders, MAX_GIFS, MAX_STORAGE_BYTES, Selection},
+    folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
+        MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
     search::{self, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use sunbird::plugin::{
     discord::{FavoritesError, favorite_gifs},
     host::current_user,
-    json::{Kind as JsonKind, Value as JsonValue},
     settings::{Choice, Kind, Select, Spec, SwitchSpec, Value, define, get},
     storage,
     types::{Icon, Place},
@@ -56,6 +57,11 @@ const SAVE_NAME: u32 = 30;
 const EDIT_SELECTION: u32 = 31;
 const SAVE_SELECTION: u32 = 32;
 const FILTER_SELECTION: u32 = 33;
+const OPEN_IMPORT: u32 = 34;
+const IMPORT_INPUT: u32 = 35;
+const READ_IMPORT: u32 = 36;
+const IMPORT_ALL: u32 = 37;
+const SAVE_IMPORT: u32 = 38;
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
 const IMAGE_PAGE_SIZE: usize = 4;
@@ -69,6 +75,7 @@ struct Page {
 
 struct Browser {
     scope: Scope,
+    library_available: bool,
     collection: Vec<Gif>,
     matches: Vec<usize>,
     term: String,
@@ -82,6 +89,7 @@ struct Browser {
     folder: Option<usize>,
     management: Option<FolderPage>,
     editor: Option<Selection>,
+    import: Option<FolderImport>,
     page: Option<Page>,
 }
 
@@ -91,6 +99,16 @@ enum FolderPage {
     AddFavorite { gif: usize, offset: usize },
     Name { rename: Option<usize>, gif: Option<usize> },
     Delete(usize),
+    ImportPaste,
+    ImportChoose(usize),
+    ImportConfirm(usize),
+}
+
+#[derive(Default)]
+struct FolderImport {
+    draft: Option<String>,
+    folders: Vec<ImportedFolder>,
+    plan: Option<FolderImportPlan>,
 }
 
 thread_local! {
@@ -118,20 +136,7 @@ fn folder_key(account: u64) -> String { format!("favorite-gif-folders:v1:{accoun
 
 fn read_folders(account: u64) -> Option<Folders> {
     let Some(raw) = storage::get(&folder_key(account)) else { return Some(Folders::default()); };
-    if raw.len() > MAX_STORAGE_BYTES { return None; }
-    let record = JsonValue::parse(&raw)?;
-    let version = record.get("version")?;
-    let rows = record.get("folders")?;
-    if record.kind() != JsonKind::Object || version.kind() != JsonKind::Number || version.unsigned() != Some(1)
-        || rows.kind() != JsonKind::Array { return None; }
-    let folders: Option<Vec<_>> = rows.items().into_iter().map(|row| {
-        let name = row.get("name")?.text()?;
-        let entries = row.get("urls")?;
-        if row.kind() != JsonKind::Object || entries.kind() != JsonKind::Array { return None; }
-        let urls: Option<Vec<_>> = entries.items().into_iter().map(|link| link.text()).collect();
-        Some(Folder { name, urls: urls? })
-    }).collect();
-    Folders::from_storage(folders?).ok()
+    Folders::read(&raw).ok()
 }
 
 fn search_mode() -> Mode {
@@ -248,6 +253,50 @@ impl Browser {
         true
     }
 
+    fn preview_import(&mut self, offset: usize, index: Option<usize>) -> bool {
+        let Some(folders) = self.folders.as_ref() else { return false; };
+        let Some(import) = self.import.as_mut() else { return false; };
+        let rows = match index {
+            Some(index) => match import.folders.get(index) {
+                Some(folder) => std::slice::from_ref(folder),
+                None => return false,
+            },
+            None => &import.folders,
+        };
+        match folders.plan_import(rows) {
+            Ok(plan) => {
+                import.plan = Some(plan);
+                self.management = Some(FolderPage::ImportConfirm(offset));
+                true
+            }
+            Err(error) => {
+                if index.is_none() && error == FolderError::Full {
+                    toast("Ces dossiers ne tiennent pas tous sur cet appareil. Sélectionne un dossier à importer.");
+                } else { toast(error.label()); }
+                false
+            }
+        }
+    }
+
+    fn save_import(&mut self, offset: usize) -> bool {
+        let Some(plan) = self.import.as_mut().and_then(|import| import.plan.take()) else { return false; };
+        let first = plan.first;
+        let count = plan.after.0.len() - first;
+        let saved = self.save_folders(|folders| { *folders = plan.after; Ok(()) });
+        if saved {
+            self.import = None;
+            self.folder = (count == 1).then_some(first);
+            self.management = if count == 1 { None } else { Some(FolderPage::List((first / FOLDERS_PER_PAGE) * FOLDERS_PER_PAGE)) };
+            self.reset_search();
+            toast(&if count == 1 { "Dossier GIF importé.".to_owned() } else { format!("{count} dossiers GIF importés.") });
+        } else if matches!(self.management, Some(FolderPage::ImportConfirm(_))) {
+            self.management = Some(FolderPage::ImportChoose(offset));
+        } else {
+            self.import = None;
+        }
+        true
+    }
+
     fn results_page(&self, tag: u32) -> Result<Page, UiError> {
         let root = column(tag)?;
         root.insert(&Node::create(tag + SEARCH, &Component::Input(Input {
@@ -258,7 +307,8 @@ impl Browser {
         let count = self.matches.len();
         let limit = self.page_size();
         let summary = if count == 0 {
-            if self.selected_folder().is_some() && self.term.is_empty() { "Aucun GIF de ce dossier ne figure dans les favoris affichables." }
+            if !self.library_available { "Les favoris Discord sont indisponibles. Tes dossiers sont conservés." }
+            else if self.selected_folder().is_some() && self.term.is_empty() { "Aucun GIF de ce dossier ne figure dans les favoris affichables." }
             else if self.collection.is_empty() { "Aucun GIF dans tes favoris Discord." }
             else { "Aucun favori ne correspond à cette recherche." }.to_owned()
         } else {
@@ -354,6 +404,7 @@ impl Browser {
                 if offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
                 if offset + FOLDERS_PER_PAGE < folders.0.len() { add_button(&root, tag + NEXT, "Suivante")?; }
                 add_button(&root, tag + CREATE, if gif.is_some() { "Ranger dans un nouveau dossier" } else { "Nouveau dossier" })?;
+                if gif.is_none() { add_button(&root, tag + OPEN_IMPORT, "Importer des dossiers GIF")?; }
                 if gif.is_some() { "Ranger le GIF" } else { "Mes dossiers GIF" }
             }
             FolderPage::Name { rename, .. } => {
@@ -370,6 +421,45 @@ impl Browser {
                     add_button(&root, tag + CONFIRM_DELETE, "Supprimer ce dossier")?;
                 }
                 "Supprimer le dossier GIF"
+            }
+            FolderPage::ImportPaste => {
+                root.insert(&label("Colle le JSON d’un export GifCollections ou d’une sauvegarde DataStore Classic du compte actif (1 Mio maximum).",
+                    TextStyle::Muted)?, None);
+                root.insert(&Node::create(tag + IMPORT_INPUT, &Component::Input(Input {
+                    initial: String::new(), placeholder: "JSON des dossiers GIF".to_owned(), style: InputStyle::Plain, multiline: true,
+                }))?, None);
+                add_button(&root, tag + READ_IMPORT, "Lire les dossiers")?;
+                "Importer des dossiers GIF"
+            }
+            FolderPage::ImportChoose(offset) => {
+                let imported = self.import.as_ref().map(|import| import.folders.as_slice()).unwrap_or_default();
+                for (row, selected) in imported.iter().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
+                    let folder = &selected.folder;
+                    add_button(&root, tag + FIRST_FOLDER + row as u32, &format!("{} · {} GIF", folder.name, folder.urls.len()))?;
+                }
+                if offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
+                if offset + FOLDERS_PER_PAGE < imported.len() { add_button(&root, tag + NEXT, "Suivante")?; }
+                if imported.len() > 1 { add_button(&root, tag + IMPORT_ALL, "Importer tous ces dossiers")?; }
+                "Choisir les dossiers GIF à importer"
+            }
+            FolderPage::ImportConfirm(_) => {
+                if let Some(plan) = self.import.as_ref().and_then(|import| import.plan.as_ref()) {
+                    let native: HashSet<_> = self.collection.iter().map(Gif::url).collect();
+                    for folder in &plan.after.0[plan.first..] {
+                        let absent = folder.urls.iter().filter(|url| !native.contains(url.as_str())).count();
+                        let summary = if self.library_available {
+                            format!("{} · {} GIF · {absent} absent(s) des favoris chargés", folder.name, folder.urls.len())
+                        } else { format!("{} · {} références GIF", folder.name, folder.urls.len()) };
+                        root.insert(&label(&summary, TextStyle::Body)?, None);
+                    }
+                    root.insert(&label("Les GIF absents apparaîtront dans le dossier quand ils figureront dans tes favoris Discord.",
+                        TextStyle::Muted)?, None);
+                    if plan.skipped != 0 {
+                        root.insert(&label(&format!("{} référence(s) en double ou non admissible(s).", plan.skipped), TextStyle::Muted)?, None);
+                    }
+                    add_button(&root, tag + SAVE_IMPORT, "Confirmer l’import")?;
+                }
+                "Confirmer l’import des dossiers GIF"
             }
         };
         add_button(&root, tag + BACK, "Retour")?;
@@ -421,23 +511,25 @@ async fn browse(event_place: Option<Place>, open_folders: bool) {
     if !LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag)) { return; }
     LOADING.take();
     if active_scope() != Some(scope) { return; }
-    let rows = match result {
-        Ok(rows) => rows,
-        Err(FavoritesError::NoSessionYet) => return toast("Discord n’a pas encore ouvert la session de ce compte."),
-        Err(_) => return toast("Impossible de lire les GIF favoris Discord."),
-    };
-    let collection = match search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)) {
-        Ok(gifs) => gifs,
-        Err(LibraryError::TooMany) => return toast("La liste dépasse la limite de 5 000 GIF."),
-        Err(LibraryError::NoPublicLinks) => return toast("Aucun lien public valide dans ces favoris."),
+    let library = result.map_err(|error| match error {
+        FavoritesError::NoSessionYet => "Discord n’a pas encore ouvert la session de ce compte.",
+        _ => "Impossible de lire les GIF favoris Discord.",
+    }).and_then(|rows| search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)).map_err(|error| match error {
+        LibraryError::TooMany => "La liste dépasse la limite de 5 000 GIF.",
+        LibraryError::NoPublicLinks => "Aucun lien public valide dans ces favoris.",
+    }));
+    let (collection, library_available) = match library {
+        Ok(collection) => (collection, true),
+        Err(_) if open_folders => (Vec::new(), false),
+        Err(message) => return toast(message),
     };
     let mode = search_mode();
     let matches = search::results(&collection, "", mode);
     present(Browser {
-        scope, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
+        scope, library_available, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
         mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
         offset: 0, selection: None, folders: read_folders(scope.account()), folder: None,
-        management: open_folders.then_some(FolderPage::List(0)), editor: None, page: None,
+        management: open_folders.then_some(FolderPage::List(0)), editor: None, import: None, page: None,
     });
 }
 
@@ -447,10 +539,54 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             browser.management = match page {
                 FolderPage::Name { gif: Some(gif), .. } => Some(FolderPage::AddFavorite { gif, offset: 0 }),
                 FolderPage::Name { rename: None, .. } => Some(FolderPage::List(0)),
+                FolderPage::ImportPaste => { browser.import = None; Some(FolderPage::List(0)) }
+                FolderPage::ImportChoose(_) => { browser.import = Some(FolderImport::default()); Some(FolderPage::ImportPaste) }
+                FolderPage::ImportConfirm(offset) => {
+                    if let Some(import) = &mut browser.import { import.plan = None; }
+                    Some(FolderPage::ImportChoose(offset))
+                }
                 _ => None,
             };
         }
         (FolderPage::List(_), CREATE, Event::Press) => browser.begin_folder_name(None, None),
+        (FolderPage::List(_), OPEN_IMPORT, Event::Press) => {
+            browser.import = Some(FolderImport::default());
+            browser.management = Some(FolderPage::ImportPaste);
+        }
+        (FolderPage::ImportPaste, IMPORT_INPUT, Event::Input(input) | Event::Submit(input)) => {
+            if let Some(import) = &mut browser.import { import.draft = (input.len() <= MAX_IMPORT_BYTES).then_some(input); }
+            return false;
+        }
+        (FolderPage::ImportPaste, READ_IMPORT, Event::Press) => {
+            let Some(import) = &mut browser.import else { return false; };
+            let parsed = import.draft.as_deref().ok_or(FolderError::Invalid)
+                .and_then(|input| read_import(input, browser.scope.account()));
+            match parsed {
+                Ok(folders) if folders.is_empty() => { toast("Cet export ne contient aucun dossier GIF."); return false; }
+                Ok(folders) => {
+                    import.draft = None;
+                    import.folders = folders;
+                    browser.management = Some(FolderPage::ImportChoose(0));
+                }
+                Err(FolderError::Invalid) => {
+                    toast("Colle un export GifCollections valide ou les dossiers DataStore du compte actif.");
+                    return false;
+                }
+                Err(error) => { toast(error.label()); return false; }
+            }
+        }
+        (FolderPage::ImportChoose(offset), PREVIOUS, Event::Press) if offset != 0 => {
+            browser.management = Some(FolderPage::ImportChoose(offset.saturating_sub(FOLDERS_PER_PAGE)));
+        }
+        (FolderPage::ImportChoose(offset), NEXT, Event::Press)
+            if browser.import.as_ref().is_some_and(|import| offset + FOLDERS_PER_PAGE < import.folders.len()) => {
+            browser.management = Some(FolderPage::ImportChoose(offset + FOLDERS_PER_PAGE));
+        }
+        (FolderPage::ImportChoose(offset), row, Event::Press) if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
+            return browser.preview_import(offset, Some(offset + (row - FIRST_FOLDER) as usize));
+        }
+        (FolderPage::ImportChoose(offset), IMPORT_ALL, Event::Press) => return browser.preview_import(offset, None),
+        (FolderPage::ImportConfirm(offset), SAVE_IMPORT, Event::Press) => return browser.save_import(offset),
         (FolderPage::AddFavorite { gif, .. }, CREATE, Event::Press) => browser.begin_folder_name(None, Some(gif)),
         (FolderPage::Name { rename, gif }, NAME, Event::Submit(value)) => {
             browser.name_draft = bounded_draft(&value);
@@ -693,6 +829,10 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         other => other,
     };
     if let Some(folder_page) = browser.management {
+        if matches!(folder_page, FolderPage::ImportPaste | FolderPage::ImportChoose(_) | FolderPage::ImportConfirm(_))
+            && scope_for(place) != Some(browser.scope) {
+            return BROWSER.set(Some(browser));
+        }
         if folder_event(&mut browser, folder_page, delta, event) { present(browser); }
         else { BROWSER.set(Some(browser)); }
         return;

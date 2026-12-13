@@ -6,10 +6,12 @@
 use super::search::{self, Gif};
 use std::collections::HashSet;
 
-pub const MAX_STORAGE_BYTES: usize = 96 * 1024;
+pub const MAX_STORAGE_BYTES: usize = 512 * 1024;
+pub const MAX_IMPORT_BYTES: usize = MAX_STORAGE_BYTES * 2;
 const MAX_FOLDERS: usize = 24;
-pub const MAX_GIFS: usize = 128;
+pub const MAX_GIFS: usize = 1_000;
 const MAX_NAME: usize = 64;
+const MAX_SOURCE_FOLDERS: usize = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folders(pub Vec<Folder>);
@@ -18,6 +20,18 @@ pub struct Folders(pub Vec<Folder>);
 pub struct Folder {
     pub name: String,
     pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedFolder {
+    pub folder: Folder,
+    pub skipped: usize,
+}
+
+pub struct FolderImportPlan {
+    pub after: Folders,
+    pub first: usize,
+    pub skipped: usize,
 }
 
 pub struct Selection {
@@ -79,7 +93,76 @@ fn quote(value: &str) -> String {
     quoted
 }
 
+pub fn read_import(raw: &str, account: u64) -> Result<Vec<ImportedFolder>, Error> {
+    if account == 0 || raw.is_empty() || raw.len() > MAX_IMPORT_BYTES { return Err(Error::Invalid); }
+    let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| Error::Invalid)?;
+    let classic = value.get("dataStore");
+    let collections = value.get("collections");
+    match (classic, collections) {
+        (None, Some(collections)) => {
+            let rows = collections.as_array().ok_or(Error::Invalid)?;
+            if rows.len() > MAX_SOURCE_FOLDERS { return Err(Error::Full); }
+            rows.iter().map(|row| {
+                if row.get("type").and_then(serde_json::Value::as_str) != Some("Category") { return Err(Error::Invalid); }
+                let raw_name = row.get("name").and_then(serde_json::Value::as_str).ok_or(Error::Invalid)?;
+                let folder_name = name(raw_name.strip_prefix("gc:").unwrap_or(raw_name)).ok_or(Error::Invalid)?;
+                let gifs = row.get("gifs").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
+                read_imported_folder(folder_name, gifs.len(), gifs.iter().map(|gif| gif.get("url").and_then(serde_json::Value::as_str)))
+            }).collect()
+        }
+        (Some(classic), None) => {
+            let entries = classic.as_array().ok_or(Error::Invalid)?;
+            let key = format!("midnightcord-gif-folders-v1:{account}");
+            let mut matching = entries.iter().filter_map(serde_json::Value::as_array)
+                .filter(|entry| entry.first().and_then(serde_json::Value::as_str) == Some(key.as_str()));
+            let entry = matching.next().filter(|entry| entry.len() == 2).ok_or(Error::Invalid)?;
+            if matching.next().is_some() || entry[1].get("version").and_then(serde_json::Value::as_u64) != Some(1) { return Err(Error::Invalid); }
+            let rows = entry[1].get("folders").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
+            if rows.len() > MAX_SOURCE_FOLDERS { return Err(Error::Full); }
+            let mut ids = HashSet::new();
+            rows.iter().map(|row| {
+                let id = row.get("id").and_then(serde_json::Value::as_str).filter(|id| {
+                    (1..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                }).ok_or(Error::Invalid)?;
+                if !ids.insert(id) { return Err(Error::Invalid); }
+                let folder_name = row.get("name").and_then(serde_json::Value::as_str).and_then(name).ok_or(Error::Invalid)?;
+                let urls = row.get("urls").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
+                if urls.iter().any(|url| !url.is_string()) { return Err(Error::Invalid); }
+                read_imported_folder(folder_name, urls.len(), urls.iter().map(serde_json::Value::as_str))
+            }).collect()
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn read_imported_folder<'a>(
+    name: String, count: usize, urls: impl Iterator<Item = Option<&'a str>>
+) -> Result<ImportedFolder, Error> {
+    if count > MAX_GIFS { return Err(Error::Full); }
+    let mut seen = HashSet::new();
+    let urls: Vec<_> = urls.flatten().filter_map(search::canonical_public_url)
+        .filter(|url| seen.insert(url.clone())).collect();
+    let skipped = count - urls.len();
+    Ok(ImportedFolder { folder: Folder { name, urls }, skipped })
+}
+
 impl Folders {
+    pub fn read(raw: &str) -> Result<Self, Error> {
+        if raw.len() > MAX_STORAGE_BYTES { return Err(Error::Full); }
+        let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| Error::Invalid)?;
+        if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) { return Err(Error::Invalid); }
+        let rows = value.get("folders").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
+        if rows.len() > MAX_FOLDERS { return Err(Error::Full); }
+        let folders: Result<Vec<_>, _> = rows.iter().map(|row| {
+            let name = row.get("name").and_then(serde_json::Value::as_str).ok_or(Error::Invalid)?.to_owned();
+            let urls = row.get("urls").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
+            if urls.len() > MAX_GIFS { return Err(Error::Full); }
+            let urls: Option<Vec<_>> = urls.iter().map(|url| url.as_str().map(str::to_owned)).collect();
+            Ok(Folder { name, urls: urls.ok_or(Error::Invalid)? })
+        }).collect();
+        Self::from_storage(folders?)
+    }
+
     pub fn from_storage(rows: Vec<Folder>) -> Result<Self, Error> {
         if rows.len() > MAX_FOLDERS {
             return Err(Error::Full);
@@ -123,6 +206,32 @@ impl Folders {
         let index = self.0.len();
         self.0.push(Folder { name: value, urls: initial.map(str::to_owned).into_iter().collect() });
         Ok(index)
+    }
+
+    pub fn plan_import(&self, incoming: &[ImportedFolder]) -> Result<FolderImportPlan, Error> {
+        let first = self.0.len();
+        if incoming.is_empty() { return Err(Error::Invalid); }
+        if first + incoming.len() > MAX_FOLDERS { return Err(Error::Full); }
+        let mut after = self.clone();
+        for incoming in incoming {
+            let mut folder = incoming.folder.clone();
+            if after.checked_name(&folder.name, None) == Err(Error::Duplicate) {
+                let available = (2..=MAX_FOLDERS + 1).find_map(|index| {
+                    let suffix = format!(" ({index})");
+                    let mut remaining = MAX_NAME - suffix.len();
+                    let prefix: String = folder.name.chars().take_while(|character| {
+                        if character.len_utf16() > remaining { false }
+                        else { remaining -= character.len_utf16(); true }
+                    }).collect();
+                    after.checked_name(&format!("{}{suffix}", prefix.trim_end()), None).ok()
+                }).ok_or(Error::Duplicate)?;
+                folder.name = available;
+            }
+            after.0.push(folder);
+        }
+        let after = Folders::from_storage(after.0)?;
+        after.to_storage()?;
+        Ok(FolderImportPlan { after, first, skipped: incoming.iter().map(|row| row.skipped).sum() })
     }
 
     pub fn rename(&mut self, index: usize, input: &str) -> Result<(), Error> {
@@ -263,7 +372,7 @@ impl Folder {
         }).collect::<Vec<_>>().join(",");
         let text = format!(r#"{{"collections":[{{"type":"Category","name":{},"src":{},"format":{cover_format},"gifs":[{rows}]}}]}}"#,
             quote(&format!("gc:{}", self.name)), quote(cover_url));
-        (text.len() <= MAX_STORAGE_BYTES * 2).then_some(text)
+        (text.len() <= MAX_IMPORT_BYTES).then_some(text)
     }
 }
 
@@ -284,6 +393,80 @@ mod tests {
         assert_eq!(folders.create("Sal\u{202e}on", None), Err(Error::Invalid));
         assert_eq!(folders.rename(0, "Chats \"mignons\""), Ok(()));
         assert_eq!(folders.to_storage().unwrap(), r#"{"version":1,"folders":[{"name":"Chats \"mignons\"","urls":[]}]}"#);
+        assert_eq!(Folders::read(&folders.to_storage().unwrap()), Ok(folders));
+    }
+
+    #[test]
+    fn restores_classic_data_store_only_for_the_exact_account_and_keeps_absent_favorites() {
+        let account = 1_234_567_890_123_456_789;
+        let first = gif("alpha");
+        let absent = gif("absent");
+        let key = format!("midnightcord-gif-folders-v1:{account}");
+        let backup = serde_json::json!({
+            "dataStore": [
+                ["OtherPlugin", { "key": "other" }],
+                [key, { "version": 1, "folders": [{
+                    "id": "classic-id", "name": "Cats",
+                    "urls": [
+                        first.url(), "http://example.com/unsafe",
+                        "https://cdn.discordapp.com/attachments/1/2/file.gif?hm=xyz",
+                        absent.url(), "HTTPS://example.COM/alpha#duplicate"
+                    ]
+                }], "bindings": [{ "unsafeData": "private-token" }] }]
+            ]
+        });
+        let folders = read_import(&backup.to_string(), account).unwrap();
+        assert_eq!(folders[0].folder.urls, [first.url(), absent.url()]);
+        assert_eq!(folders[0].skipped, 3);
+        assert_eq!(read_import(&backup.to_string(), account + 1), Err(Error::Invalid));
+        let mut duplicate = backup.clone();
+        duplicate["dataStore"].as_array_mut().unwrap().push(backup["dataStore"][1].clone());
+        assert_eq!(read_import(&duplicate.to_string(), account), Err(Error::Invalid));
+
+        let mut local = Folders::default();
+        local.create("cats", None).unwrap();
+        let plan = local.plan_import(&folders).unwrap();
+        assert_eq!((plan.first, plan.skipped), (1, 3));
+        assert_eq!(plan.after.0[1].name, "Cats (2)");
+        assert_eq!(local.0.len(), 1);
+        let raw = plan.after.to_storage().unwrap();
+        assert!(!raw.contains("private-token"));
+        let restored = Folders::read(&raw).unwrap();
+        let only_first = [first];
+        let mut results = vec![0];
+        restored.0[1].visible_results(&only_first, &mut results);
+        assert_eq!(results, [0]);
+        let favorites = [absent];
+        restored.0[1].visible_results(&favorites, &mut results);
+        assert_eq!(results, [0]);
+    }
+
+    #[test]
+    fn imports_multiple_gif_collections_and_supports_large_native_folders() {
+        let account = 1_234_567_890_123_456_789;
+        let gifs: Vec<_> = (0..400).map(|id| serde_json::json!({
+            "url": format!("https://example.com/gif/{id}"),
+            "src": "https://example.test/untrusted"
+        })).collect();
+        let backup = serde_json::json!({ "collections": [
+            { "type": "Category", "name": "gc:Archive", "gifs": gifs },
+            { "type": "Category", "name": "gc:Vide", "gifs": [] }
+        ] });
+        let selected = read_import(&backup.to_string(), account).unwrap();
+        let restored = Folders::default().plan_import(&selected).unwrap().after;
+        assert_eq!(restored.0[0].name, "Archive");
+        assert_eq!(restored.0[0].urls.len(), 400);
+        assert!(restored.0[1].urls.is_empty());
+        let storage = restored.to_storage().unwrap();
+        assert!(!storage.contains("untrusted"));
+        assert_eq!(Folders::read(&storage), Ok(restored));
+        assert_eq!(read_import(&" ".repeat(MAX_IMPORT_BYTES + 1), account), Err(Error::Invalid));
+
+        let mut local = Folders::default();
+        for id in 0..MAX_FOLDERS - 1 { local.create(&format!("Dossier {id}"), None).unwrap(); }
+        assert!(matches!(local.plan_import(&selected), Err(Error::Full)));
+        assert_eq!(local.0.len(), MAX_FOLDERS - 1);
+        assert!(local.plan_import(&selected[..1]).is_ok());
     }
 
     #[test]
@@ -413,6 +596,9 @@ mod tests {
         assert!(!export.contains("absent"));
         assert!(!export.contains("unsupported"));
         assert_eq!(folder.urls.len(), 3);
+        let imported = read_import(&export, 1_234_567_890_123_456_789).unwrap();
+        assert_eq!(imported[0].folder.name, "Sélection");
+        assert_eq!(imported[0].folder.urls, ["https://example.com/alpha"]);
     }
 
     #[test]
@@ -421,7 +607,7 @@ mod tests {
         assert_eq!(Folders::from_storage(vec![input.clone()]), Err(Error::Invalid));
         input.urls = vec!["https://example.com/one".into(); 2];
         assert_eq!(Folders::from_storage(vec![input.clone()]), Err(Error::Invalid));
-        input.urls = (0..128).map(|id| format!("https://example.com/{id}/{}", "x".repeat(900))).collect();
-        assert_eq!(Folders::from_storage(vec![input]).unwrap().to_storage(), Err(Error::Full));
+        input.urls = (0..MAX_GIFS).map(|id| format!("https://example.com/{id}/{}", "x".repeat(900))).collect();
+        assert!(matches!(Folders::from_storage(vec![input]).unwrap().to_storage(), Err(Error::Full)));
     }
 }

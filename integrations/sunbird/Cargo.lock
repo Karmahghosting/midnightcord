@@ -175,6 +175,7 @@ dependencies = [
 name = "midnightcord-favorite-gif-search"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "sunbird-sdk 0.8.2",
 ]
 
