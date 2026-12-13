@@ -1816,6 +1816,32 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         });
     }
 
+    function guildHistoryAction(savedLibrary: NonNullable<typeof library>) {
+        function guildMenuScope(context: MenuContext) {
+            const scope = selected();
+            if (scope && scope.guildId !== null && context?.target === "guild" && context.currentUserId === scope.accountId
+                && context.id === scope.guildId && context.guildId === scope.guildId) return scope;
+        }
+
+        let offered: { scope: MessageLogPlace; generation: number; } | undefined;
+        return ui.addMenuAction?.({
+            target: "guild",
+            label: messageLoggerLabel(journalLanguage(), "serverArchives"),
+            visible(context) {
+                const scope = guildMenuScope(context);
+                offered = scope && { scope, generation: view };
+                return offered !== undefined;
+            },
+            onPress(context) {
+                const choice = offered;
+                offered = undefined;
+                if (choice?.generation === view && sameLogScope(choice.scope, guildMenuScope(context))) {
+                    savedLibrary.browseGuild(choice.scope);
+                }
+            }
+        });
+    }
+
     function captureListMenuAction(
         { target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean, inclusions = false
     ) {
@@ -1868,6 +1894,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ]) : []),
         channelHistoryAction(false),
         ...(archive ? [channelHistoryAction(true)] : []),
+        ...(library ? [guildHistoryAction(library)] : []),
         ui.addMenuAction?.({
             target: "user", label: "Historique de cet auteur dans ce salon",
             visible(context) {

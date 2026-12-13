@@ -32,7 +32,7 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false, clipboard = false } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false, clipboard = false, nativeMenus = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -44,7 +44,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
-    const chooses = [], sheets = [], downloads = [], copied = [];
+    const chooses = [], sheets = [], downloads = [], copied = [], menuActions = [];
     let barrier, authorBarrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
@@ -67,7 +67,6 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     const host = {
         gateway: { messageCreate: {}, messageUpdate: {}, messageDelete: {} },
         hook(signal, handler) { registered.push({ signal, handler }); },
-        commands: { register() {} },
         ...(canStore && { storage }), stores,
         settings: { define(spec) {
             schema = spec;
@@ -78,6 +77,10 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
             ...(canSearch && { supportsRevocablePageInput: true }),
             ...(canClose && { supportsRevocablePageOnClose: true }),
             currentPlace: () => ({ ...place }),
+            ...(nativeMenus && { addMenuAction(action) {
+                menuActions.push(action);
+                return () => { menuActions.splice(menuActions.indexOf(action), 1); };
+            } }),
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false };
                 pages.push(shown);
@@ -151,7 +154,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     setChannel(first, "travail");
     setChannel(next, "projets");
     return {
-        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads, copied,
+        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads, copied, menuActions,
         decide(choice) { decision = choice; },
         restoreFile(bytes, choice) {
             file = bytes;
@@ -214,6 +217,87 @@ test("searches retained copies across authorized server channels without activat
     f.press("Effacer la recherche");
     await tick();
     assert.deepEqual(f.latestRows().map(section => section.text), ["#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Texte enregistré auparavant"]);
+});
+
+const serverLogsTitle = "Journaux enregistrés de ce serveur";
+const guildMenu = { target: "guild", id: guild, guildId: guild, currentUserId: account };
+
+test("opens only the active server's accessible saved logs directly from the native guild menu", async t => {
+    const f = fixture(t, { nativeMenus: true, erase: true });
+    const another = { ...first, channelId: "1323345678901234567" };
+    const hidden = { ...first, channelId: deniedChannel };
+    f.setChannel(another, "annonces");
+    f.setChannel(hidden, "restricted", { permission_overwrites: [{ id: guild, type: 0, allow: "0", deny: blockedView }] });
+    f.save(first, "Message du salon affiché", 2_000);
+    f.save(another, "Message d’un autre salon autorisé du serveur", 1_000);
+    f.save(hidden, "Message d’un salon restreint", 750);
+    const outside = f.save(next, "Message du second serveur", 500);
+    f.storageReads.length = 0;
+
+    const menu = f.menuActions.find(action => action.label === serverLogsTitle);
+    assert.equal(menu.target, "guild");
+    assert.equal(menu.visible({ ...guildMenu, id: secondGuild, guildId: secondGuild }), false);
+    assert.equal(menu.visible({ ...guildMenu, currentUserId: owner }), false);
+    assert.equal(menu.visible(guildMenu), true);
+    menu.onPress(guildMenu);
+    await tick();
+
+    assert.equal(f.page().title, serverLogsTitle);
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#annonces · Atelier · 12/12/2026 à 09:59:59 UTC", "Message d’un autre salon autorisé du serveur",
+        "#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Message du salon affiché"
+    ]);
+    assert.ok(f.storageReads.length > 0);
+    assert.ok(f.storageReads.every(key => !key.includes(secondGuild) && !key.includes(deniedChannel)));
+    assert.ok(f.readCalls.every(args => !args.some(arg => typeof arg === "string" && arg.includes(secondGuild))));
+
+    f.input().onSubmit(`guild:${secondGuild}`);
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    f.press("Effacer la recherche");
+    await tick();
+    f.press("Regrouper par message");
+    await tick();
+    f.press("Versions enregistrées · 1");
+    await tick();
+    assert.equal(f.page().title, "Versions enregistrées");
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.equal(f.page().title, serverLogsTitle);
+
+    f.press("Effacer les messages affichés");
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    assert.deepEqual(f.archive.open(next, initial), outside);
+});
+
+test("rejects stale guild-menu presses and account changes during a scoped library read", async t => {
+    const f = fixture(t, { nativeMenus: true });
+    f.save(first, "Historique privé du compte", 500);
+    f.storageReads.length = 0;
+    const menu = f.menuActions.find(action => action.label === serverLogsTitle);
+
+    assert.equal(menu.visible(guildMenu), true);
+    f.place.channelId = deniedChannel;
+    menu.onPress(guildMenu);
+    await tick();
+    assert.deepEqual(f.readCalls, []);
+    f.place.channelId = channel;
+    menu.onPress(guildMenu);
+    await tick();
+    assert.deepEqual(f.readCalls, []);
+
+    const witness = Promise.withResolvers();
+    f.pauseRead(witness.promise);
+    assert.equal(menu.visible(guildMenu), true);
+    menu.onPress(guildMenu);
+    assert.deepEqual(f.readCalls, [[account]]);
+    f.switchTo(owner);
+    f.switchTo(account);
+    witness.resolve();
+    await tick();
+    assert.deepEqual(f.pages, []);
+    assert.deepEqual(f.storageReads, []);
 });
 
 test("searches by verified author names only in authorized saved server messages", async t => {
@@ -417,9 +501,10 @@ test("rejects account switches during a pending library read and requires suppor
     await tick();
     assert.deepEqual(f.pages, []);
     for (const option of [{ canStore: false }, { canClose: false }, { canSearch: false }]) {
-        const old = fixture(t, option);
+        const old = fixture(t, { ...option, nativeMenus: true });
         assert.equal(old.schema.messageLoggerLibrary, undefined);
         assert.ok(!old.module.buttons.some(button => button.label === messageLoggerLibraryTitle));
+        assert.ok(!old.menuActions.some(action => action.label === serverLogsTitle));
     }
 });
 

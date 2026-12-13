@@ -164,14 +164,21 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         if (entries.length) return snapshot;
     }
 
+    function pruneExpiredCopy(key: string, scope: MessageLogPlace, now: number) {
+        const raw = record(storage.get(key));
+        const info = raw && header(raw, scope);
+        if (info && now >= info.expiresAt) {
+            storage.delete(key);
+            return;
+        }
+        return raw;
+    }
+
     function pruneExpired(accountId: string, now: number) {
         if (!isSnowflake(accountId) || !time(now)) return;
         for (const key of storage.keys()) {
             const scope = scopeFromKey(key);
-            if (scope?.accountId !== accountId) continue;
-            const raw = record(storage.get(key));
-            const info = raw && header(raw, scope);
-            if (info && now >= info.expiresAt) storage.delete(key);
+            if (scope?.accountId === accountId) pruneExpiredCopy(key, scope, now);
         }
     }
 
@@ -199,10 +206,12 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         if (scopes.length <= maxScopesPerAccount) return scopes;
     }
 
-    function open(scope: MessageLogPlace, now: number): MessageLogSnapshot | undefined {
+    function open(scope: MessageLogPlace, now: number, { pruneAccount = true } = {}): MessageLogSnapshot | undefined {
         if (!logScopeArgs(scope, true) || !time(now)) return;
+        const key = keyFor(scope);
+        if (!pruneAccount) return decode(pruneExpiredCopy(key, scope, now), scope, now);
         pruneExpired(scope.accountId, now);
-        return decode(storage.get(keyFor(scope)), scope, now);
+        return decode(storage.get(key), scope, now);
     }
 
     function decode(value: unknown, scope: MessageLogPlace, now: number) {

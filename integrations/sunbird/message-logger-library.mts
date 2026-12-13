@@ -18,7 +18,7 @@ type Section = MessageLogSection
 type Page = { revoke(): void; };
 type Copy = { snapshot: MessageLogSnapshot; location: MessageLogLocation; authorIds?: readonly string[]; };
 type View = { place: Place; copies: readonly Copy[]; page?: Page; selectionRevision: number; };
-type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
+type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; guildId?: string; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
 type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
 type ReviewedSavedCopy = {
@@ -132,11 +132,12 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                 if (stillSelected()) host.toast("Impossible de vérifier les copies locales du compte.");
                 return;
             }
+            const inScope = selection.guildId === undefined ? scopes : scopes.filter(scope => scope.guildId === selection.guildId);
             const includeAuthors = messageLoggerQueryUsesAuthorName(selection.filter.query ?? "", searchOptions);
-            const available = await Promise.all(scopes.map(async (scope): Promise<Copy | undefined> => {
+            const available = await Promise.all(inScope.map(async (scope): Promise<Copy | undefined> => {
                 const location = await host.channelLocation(scope, place);
                 if (!location || !stillSelected()) return;
-                const snapshot = archive.open(scope, now());
+                const snapshot = archive.open(scope, now(), { pruneAccount: selection.guildId === undefined });
                 if (!snapshot || !archive.matchesStored(snapshot, now())) return;
                 if (!includeAuthors || scope.guildId === null) return { location, snapshot };
                 const authorIds = [...new Set(snapshot.entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))];
@@ -162,7 +163,8 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         matches.sort((left, right) => selection.newest ? right.entry.timestamp - left.entry.timestamp
             : left.entry.timestamp - right.entry.timestamp);
         const listed = selection.grouped ? groupMessages(matches) : matches;
-        present(place, copies, messageLoggerLibraryTitle, expected => {
+        const title = selection.guildId === undefined ? messageLoggerLibraryTitle : messageLoggerLabel(language, "serverArchives");
+        present(place, copies, title, expected => {
             const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
             const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.location.label }));
             const visible = new Map<Copy, Set<string>>();
@@ -185,7 +187,8 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             });
             const sections: Section[] = listed.length ? rendered.sections : [{
                 type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
-                    : "Aucune copie encore disponible dans les salons accessibles de ce compte."
+                    : selection.guildId !== undefined ? messageLoggerLabel(language, "noServerArchives")
+                        : "Aucune copie encore disponible dans les salons accessibles de ce compte."
             }];
             if (visible.size) sections.push({
                 type: "buttons",
@@ -343,12 +346,20 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         } catch { if (displayed === expected) close(); }
     }
 
+    function openSelection(place: Place, guildId?: string) {
+        close();
+        void read(place, { page: 0, filter: { kind: "all" }, newest: host.displayOptions().newest, guildId });
+    }
+
     function browse() {
         const place = host.place();
         if (!place) return host.toast("Active le journal et ouvre les réglages depuis ton compte Discord.");
-        close();
-        void read(place, { page: 0, filter: { kind: "all" }, newest: host.displayOptions().newest });
+        openSelection(place);
     }
 
-    return { browse, close };
+    function browseGuild(scope: MessageLogPlace) {
+        if (scope.guildId !== null && sameContext(scope)) openSelection(scope, scope.guildId);
+    }
+
+    return { browse, browseGuild, close };
 }

@@ -10,6 +10,15 @@ const journal = {
     journal: ["Journal des messages", "Message log", "سجل الرسائل", "Registro de mensajes", "Журнал сообщений", "消息日志"],
     history: ["Historique des messages", "Message history", "سجل تعديلات الرسائل", "Historial de mensajes", "История сообщений", "消息记录"],
     archive: ["Historique enregistré de ce salon", "Saved history for this channel", "السجل المحفوظ لهذه القناة", "Historial guardado de este canal", "Сохранённая история канала", "此频道的已保存记录"],
+    serverArchives: [
+        "Journaux enregistrés de ce serveur", "Saved logs for this server", "السجلات المحفوظة لهذا الخادم", "Registros guardados de este servidor",
+        "Сохранённые журналы этого сервера", "此服务器的已保存日志"
+    ],
+    noServerArchives: [
+        "Aucune copie encore disponible dans les salons accessibles de ce serveur.", "No copies are available in accessible channels on this server.",
+        "لا توجد نسخ متاحة في القنوات التي يمكنك الوصول إليها في هذا الخادم.", "No hay copias disponibles en canales accesibles de este servidor.",
+        "В доступных каналах этого сервера нет сохранённых копий.", "此服务器可访问的频道中没有可用的副本。"
+    ],
     groupMessages: ["Regrouper par message", "Group by message", "التجميع حسب الرسالة", "Agrupar por mensaje", "Группировать по сообщениям", "按消息分组"],
     showEvents: ["Afficher chaque événement", "Show each event", "عرض كل حدث", "Mostrar cada evento", "Показывать каждое событие", "显示每个事件"],
     exportMessage: ["Exporter ce message en JSON", "Export this message as JSON", "تصدير هذه الرسالة بصيغة JSON", "Exportar este mensaje como JSON",
