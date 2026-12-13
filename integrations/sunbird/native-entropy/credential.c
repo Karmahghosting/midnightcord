@@ -75,6 +75,7 @@ static int valid_mode(const unsigned char *mode, unsigned int length)
 {
     return matches_mode(mode, length, "receive", sizeof("receive") - 1)
         || matches_mode(mode, length, "css", sizeof("css") - 1)
+        || matches_mode(mode, length, "cssOnly", sizeof("cssOnly") - 1)
         || matches_mode(mode, length, "write", sizeof("write") - 1)
         || matches_mode(mode, length, "writeCss", sizeof("writeCss") - 1)
         || matches_mode(mode, length, "push", sizeof("push") - 1)
@@ -164,6 +165,13 @@ static void finish_operation(DataBlob *output)
     clear_bytes(entropy_bytes, sizeof(entropy_bytes));
     clear_bytes(reply_hex, sizeof(reply_hex));
     _InterlockedExchange(&credential_in_use, 0);
+}
+
+__declspec(dllexport) void midnightcord_cloud_supports_quickcss_only(const unsigned char *argument,
+    AbiSize argument_length, Reply reply, void *slot)
+{
+    (void)argument;
+    if (reply != 0 && argument_length == 0) reply(slot, (const unsigned char *)"1", 1);
 }
 
 __declspec(dllexport) void midnightcord_cloud_protect(const unsigned char *argument,

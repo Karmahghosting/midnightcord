@@ -7,10 +7,11 @@ const profilePrefix = "cloudDirectProfile.v1.";
 export const originalCheckpointLength = 32 * 1024;
 export const maxSettingsCheckpointLength = 64 * 1024;
 
-export type SunbirdCloudMode = "receive" | "css" | "write" | "writeCss" | "push" | "pushCss";
+export type SunbirdCloudMode = "receive" | "css" | "cssOnly" | "write" | "writeCss" | "push" | "pushCss";
 export type SunbirdCloudCheckpointItem = "settings" | "quickCss";
 
 export interface CloudKeyProtection {
+    supportsQuickCssOnly?(): Promise<boolean>;
     protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean): Promise<string>;
     unprotect(accountId: string, mode: SunbirdCloudMode, blob: string, isCurrent: () => boolean): Promise<string>;
 }
@@ -45,10 +46,11 @@ export function isProtectedCloudKey(value: unknown): value is string {
 
 export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
     return value === "receive" || value === "css" || value === "write" || value === "writeCss"
-        || value === "push" || value === "pushCss";
+        || value === "push" || value === "pushCss" || value === "cssOnly";
 }
 
 function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointItem) {
+    if (mode === "cssOnly") return item === "quickCss";
     if (mode === "writeCss" || mode === "pushCss") return item === "settings" || item === "quickCss";
     return item === "settings" && (mode === "write" || mode === "push");
 }
@@ -100,6 +102,9 @@ export function createSunbirdRememberedCloud(
         },
         currentAccount,
         read,
+        async supportsQuickCssOnly() {
+            try { return await protection.supportsQuickCssOnly?.() === true; } catch { return false; }
+        },
         async setPaused(accountId: string, expected: SunbirdCloudProfile, paused: boolean, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isCurrent()) return false;
             const { mode, protectedKey, paused: wasPaused } = expected;

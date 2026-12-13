@@ -11,7 +11,7 @@ import { textRuleFields } from "./text-replace-rule-settings.mts";
 
 type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
 
-export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss";
+export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss" | "cssOnly";
 export type UploadCheckpointItem = "settings" | "quickCss";
 
 export interface UploadCheckpointBinding {
@@ -129,9 +129,10 @@ function isValue(value: unknown): value is boolean | number | string | null {
 
 export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, binding: UploadCheckpointBinding) {
     const { accountId, mode, protectedKey, item = "settings" } = binding;
+    const includesCss = mode === "cssOnly" || mode === "pushCss" || mode === "writeCss";
+    const includesSettings = mode === "push" || mode === "write" || (includesCss && mode !== "cssOnly");
     if (!isCloudAccountId(accountId) || !isProtectedCloudKey(protectedKey)
-        || (mode !== "push" && mode !== "pushCss" && mode !== "write" && mode !== "writeCss")
-        || (item !== "settings" && (item !== "quickCss" || (mode !== "pushCss" && mode !== "writeCss")))) {
+        || !((item === "settings" && includesSettings) || (item === "quickCss" && includesCss))) {
         throw new Error("Association Cloud invalide.");
     }
     // DPAPI randomizes its blob, so re-pairing the same Cloud key cannot reuse this checkpoint.

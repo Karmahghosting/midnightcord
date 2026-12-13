@@ -164,8 +164,14 @@ unprotect = library.midnightcord_cloud_unprotect
 account = b"18446744073709551615"
 other_account = b"987654321098765432"
 legacy_modes = (b"receive", b"css", b"write", b"writeCss")
-new_modes = (b"push", b"pushCss")
-modes = legacy_modes + new_modes
+push_modes = (b"push", b"pushCss")
+modes = legacy_modes + push_modes + (b"cssOnly",)
+
+css_only = library.midnightcord_cloud_supports_quickcss_only
+css_only.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
+css_only.restype = None
+assert call(css_only, b"") == b"1"
+assert call(css_only, b"unexpected") is None
 
 
 def wire(owner, mode, payload):
@@ -196,7 +202,7 @@ assert call(protect, b"12345678901234567x" + key) is None
 assert call(protect, account + b":" + key) is None
 assert call(unprotect, account + b":" + protected) is None
 for invalid_mode in (b"", b"READ", b"receive-extra", b"Write", b"writeCSS", b"manual", b"Push", b"pushCSS",
-                     b"pushCss-extra", b"push:css", b"css\x00", b"css:write"):
+                     b"pushCss-extra", b"push:css", b"css\x00", b"css:write", b"cssonly", b"cssOnly\n"):
     assert call(protect, wire(account, invalid_mode, key)) is None
     assert call(unprotect, wire(account, invalid_mode, protected)) is None
 
@@ -207,14 +213,21 @@ assert call(unprotect, wire(account, b"receive", protected)) == key
 
 if len(sys.argv) > 2:
     legacy = load_library(sys.argv[2], include_key=False)
-    for mode in legacy_modes:
+    compatible = []
+    for mode in legacy_modes + push_modes:
         legacy_blob = call(legacy.midnightcord_cloud_protect, wire(account, mode, key))
-        assert legacy_blob and call(unprotect, wire(account, mode, legacy_blob)) == key
+        if legacy_blob is None:
+            assert mode in push_modes
+            assert call(legacy.midnightcord_cloud_unprotect, wire(account, mode, blobs[mode])) is None
+            continue
+        assert call(unprotect, wire(account, mode, legacy_blob)) == key
         assert call(legacy.midnightcord_cloud_unprotect, wire(account, mode, blobs[mode])) == key
-    for mode in new_modes:
-        assert call(legacy.midnightcord_cloud_protect, wire(account, mode, key)) is None
-        assert call(legacy.midnightcord_cloud_unprotect, wire(account, mode, blobs[mode])) is None
-    print("PASS: prior DLL interoperability in four modes and rejection of the new modes")
+        compatible.append(mode)
+    assert tuple(mode for mode in compatible if mode in push_modes) in ((), push_modes)
+    assert not hasattr(legacy, "midnightcord_cloud_supports_quickcss_only")
+    assert call(legacy.midnightcord_cloud_protect, wire(account, b"cssOnly", key)) is None
+    assert call(legacy.midnightcord_cloud_unprotect, wire(account, b"cssOnly", blobs[b"cssOnly"])) is None
+    print(f"PASS: prior DLL interoperability in {len(compatible)} modes and rejection of QuickCSS-only")
 
 
 process_check = r"""
@@ -243,4 +256,4 @@ assert check == [True] * len(payloads)
 subprocess.run([sys.executable, "-B", "-c", process_check, str(dll)], check=True,
                input=b"\n".join([sha256(key).hexdigest().encode("ascii"), *(wire(account, mode, blobs[mode]) for mode in modes)]),
                creationflags=subprocess.CREATE_NO_WINDOW)
-print("PASS: DPAPI same-user restart in six modes, account and consent mode binding, malformed and tampered inputs rejected")
+print(f"PASS: DPAPI same-user restart in {len(modes)} modes, account and consent mode binding, malformed and tampered inputs rejected")

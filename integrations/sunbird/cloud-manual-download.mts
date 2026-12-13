@@ -33,6 +33,7 @@ interface DownloadOptions {
     themes?: Partial<SunbirdQuickCssHost>;
     installedThemes?: Partial<VencordInstalledThemeHost>;
     onlyWasm?: boolean;
+    onlyQuickCss?: true;
     prepareSettingsDownload?(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
     prepareWasmRestore?: PrepareSunbirdWasmRestore;
     isWasmActive?(): boolean;
@@ -94,7 +95,8 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
 }
 
 export async function runManualCloudDownload({
-    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, isWasmActive, setWasmCleanup, ui, active
+    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, onlyQuickCss,
+    isWasmActive, setWasmCleanup, ui, active
 }: DownloadOptions): Promise<DownloadReceipt | void> {
     let restoringWasm = onlyWasm;
     const activeForSelection = () => active() && (!restoringWasm || isWasmActive?.() !== false);
@@ -104,7 +106,7 @@ export async function runManualCloudDownload({
         const quickCss = onlyWasm ? undefined : getQuickCssHost(themes);
         const { entries } = await cloud.getManifest();
         if (!activeForSelection()) return;
-        const settingsEntry = entries.find(entry => entry.key === "settings");
+        const settingsEntry = onlyQuickCss ? undefined : entries.find(entry => entry.key === "settings");
         const themeEntry = typeof installedThemes?.list === "function" && typeof installedThemes.apply === "function"
             && typeof installedThemes.supported === "function" ? settingsEntry : undefined;
         const wasmChoice = { label: "Réglages Rust", entry: prepareWasmRestore && settingsEntry, kind: "wasm" as const };
@@ -116,6 +118,8 @@ export async function runManualCloudDownload({
         ]).flatMap(({ label, entry, kind }) => entry ? [{ label, entry, kind }] : []);
         if (!choices.length) {
             if (onlyWasm) return ui.toast("Aucune sauvegarde de réglages Cloud disponible pour les modules Rust.");
+            if (onlyQuickCss && !quickCss) return ui.toast("Cette version de Sunbird ne peut pas appliquer le QuickCSS Cloud.");
+            if (onlyQuickCss) return ui.toast("Aucune sauvegarde QuickCSS disponible à recevoir.");
             return ui.toast(entries.some(entry => entry.key === "quickCss")
                 ? "Cette version de Sunbird ne peut pas appliquer le QuickCSS Cloud."
                 : "Aucune sauvegarde Cloud disponible à recevoir.");

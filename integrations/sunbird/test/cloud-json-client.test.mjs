@@ -35,13 +35,13 @@ function response(data, status = 200) {
     return { status, ok: status >= 200 && status < 300, text: () => JSON.stringify(data) };
 }
 
-function fixture(fetch, digest = undefined) {
+function fixture(fetch, digest = undefined, options = undefined) {
     const calls = [];
     let active = credential;
     const client = createSunbirdCloudJsonClient(async (url, init) => {
         calls.push({ url, init });
         return fetch(url, init);
-    }, () => active, digest);
+    }, () => active, digest, options);
     return { client, calls, setCredential(value) { active = value; } };
 }
 
@@ -56,6 +56,21 @@ test("construction has no network side effects and reads only the authorized Clo
     assert.deepEqual(calls, []);
     assert.deepEqual(await client.getManifest(), manifest);
     assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/manifest`, init: { method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` } } }]);
+});
+
+test("the QuickCSS-only client filters settings metadata and refuses every other data or mutation route", async () => {
+    const settings = entry();
+    const css = entry("quickCss");
+    const { client, calls } = fixture(() => response({ schema: 1, entries: [settings, css] }), undefined, { readQuickCssOnly: true });
+    assert.deepEqual(await client.getManifest(), { schema: 1, entries: [css] });
+    const upload = { data, checksum, ifMatch: css.etag };
+    for (const attempt of [
+        () => client.getSettings(settings), () => client.getHistory("settings"), () => client.getHistoryRevision(settings),
+        () => client.putSettings(upload), () => client.putQuickCss(upload),
+        () => client.deleteItem(settings), () => client.deleteItem(css), () => client.deleteAccount()
+    ]) await assert.rejects(attempt, errorCode("invalid_request"));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, origin + "/v1/cloud/manifest");
 });
 
 test("reads settings as canonical base64url and independently verifies its envelope and SHA-256", async () => {

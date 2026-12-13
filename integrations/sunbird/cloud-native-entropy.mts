@@ -58,6 +58,10 @@ export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined
     }
 
     return {
+        async supportsQuickCssOnly() {
+            try { return call(await libraryId(), "midnightcord_cloud_supports_quickcss_only") === "1"; }
+            catch { return false; }
+        },
         async createKey(isCurrent: () => boolean) {
             if (!isCurrent()) throw new Error("Création de la clé Cloud annulée.");
             const id = await libraryId();
