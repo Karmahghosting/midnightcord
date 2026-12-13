@@ -420,7 +420,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
                 detail: entry.until === null ? undefined : "Jusqu’au " + utc(entry.until)
             }),
             () => current(expected), entry => expected.entries.includes(entry),
-            async entries => await verifyMessageLogScope(currentStores, expected.scope) ? entries : undefined);
+            async entries => await verifyMessageLogScope(currentStores, expected.scope) ? entries : undefined, { guildId: expected.scope.guildId });
     };
 
     host.onAccountSwitch(accountId => { knownAccount = isSnowflake(accountId) ? accountId : null; stop(); });

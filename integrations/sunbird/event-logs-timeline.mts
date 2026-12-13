@@ -18,8 +18,10 @@ type Category = keyof typeof categories;
 type Summary = { at: number; title: string; detail?: string; };
 type TimelineRow = Summary & { unread?(): boolean; markRead?(): void; };
 type ReadState<Entry> = { unread(entry: Entry): boolean; markRead(entry: Entry): void; };
+type SnapshotOptions<Entry> = { guildId?: string | null; readState?: ReadState<Entry>; };
 type Snapshot = {
     category: Category;
+    guildId?: string;
     rows: readonly TimelineRow[];
     current(): boolean;
     verify(): Promise<boolean>;
@@ -33,14 +35,17 @@ export async function makeEventTimelineSnapshot<Entry>(
     currentSource: () => boolean,
     contains: (entry: Entry) => boolean,
     authorize: (entries: readonly Entry[]) => Promise<readonly Entry[] | undefined>,
-    readState?: ReadState<Entry>
+    options: SnapshotOptions<Entry> = {}
 ): Promise<Snapshot | undefined> {
+    const { guildId, readState } = options;
+    if (guildId != null && !isSnowflake(guildId)) return;
     const currentEntries = (list: readonly Entry[]) => currentSource() && list.every(contains);
     if (!entries.length || !currentEntries(entries)) return;
     const available = await authorize(entries);
     if (!available?.length || !currentEntries(available)) return;
     return {
         category,
+        ...(guildId != null && { guildId }),
         rows: available.map(entry => ({
             ...project(entry),
             ...(readState && {
@@ -83,13 +88,15 @@ interface Host {
 }
 
 type Period = { start: number; end: number; label: string; };
-type ViewOptions = { category?: Category; page: number; query: string; period?: Period; dateInput?: boolean; unreadOnly?: boolean; };
+type ViewOptions = { category?: Category; page: number; query: string; period?: Period; dateInput?: boolean; unreadOnly?: boolean; serverOnly?: boolean; };
 type View = ViewOptions & { scope: Scope; snapshots: Snapshot[]; opened?: Page; busy?: boolean; };
 const pageSize = 6;
 const maxQueryLength = 128;
 const maxExportBytes = 128 * 1024;
 const exportTitle = "Exporter les événements filtrés";
 const categoryTitle = "Filtrer par catégorie";
+const serverTitle = "Filtrer par serveur";
+const activeServerLabel = "Serveur affiché";
 const periodTitle = "Filtrer par date";
 const dateInputLabel = "Date ou période en UTC";
 const markReadTitle = "Marquer les événements affichés comme lus";
@@ -187,7 +194,13 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         const results = await Promise.allSettled(sources.map(async source => source(scope.accountId)));
         if (!stillSelected()) return;
         pending = undefined;
-        const snapshots = results.flatMap(result => result.status === "fulfilled" && result.value?.current() ? [result.value] : []);
+        const snapshots = results.flatMap(result => {
+            if (result.status !== "fulfilled" || !result.value?.current()) return [];
+            const snapshot = result.value;
+            const matchingServer = snapshot.guildId !== undefined && snapshot.guildId === scope.guildId;
+            if (options.serverOnly) return matchingServer ? [snapshot] : [];
+            return scope.guildId === null || snapshot.guildId === undefined || matchingServer ? [snapshot] : [];
+        });
         render({ ...options, scope, snapshots });
     }
 
@@ -203,6 +216,8 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         view = expected;
         const key = searchKey(expected.query);
         const all = expected.snapshots.flatMap(snapshot => snapshot.rows.map(summary => ({ ...summary, snapshot })));
+        const { guildId } = expected.scope;
+        const hasServerEvents = guildId !== null && expected.snapshots.some(snapshot => snapshot.guildId === guildId);
         const unread = all.filter(row => row.unread?.()).length;
         const searched = all.filter(row => (!expected.category || expected.category === row.snapshot.category)
             && (!expected.unreadOnly || row.unread?.())
@@ -220,7 +235,7 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         }));
         if (!sections.length) sections.push({
             type: "text",
-            text: expected.query || expected.category || period || expected.unreadOnly ? "Aucun événement pour ce filtre."
+            text: expected.query || expected.category || period || expected.unreadOnly || expected.serverOnly ? "Aucun événement pour ce filtre."
                 : "Aucun événement confirmé. Démarre les journaux souhaités dans les réglages Midnightcord."
         });
         if (ui.supportsRevocablePageInput === true) sections.push({
@@ -249,8 +264,8 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         if (unread) sections.push({ type: "text", text: unread === 1 ? "1 événement non lu" : `${unread} événements non lus` });
         const goto = (options: Partial<ViewOptions>) => {
             if (expected.busy) return;
-            const { scope, category, query, unreadOnly, dateInput } = expected;
-            void collect(scope, { category, query, period, unreadOnly, dateInput, page: position, ...options }, expected);
+            const { scope, category, query, unreadOnly, dateInput, serverOnly } = expected;
+            void collect(scope, { category, query, period, unreadOnly, dateInput, serverOnly, page: position, ...options }, expected);
         };
         async function pick(title: string, text: string, options: string[]) {
             if (!current(expected) || expected.busy || pending) return;
@@ -266,6 +281,11 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
             const index = await pick(categoryTitle, "Choisis les événements à afficher.",
                 ["Toutes les catégories", ...categoriesList.map(category => categories[category])]);
             if (index !== undefined) goto({ category: categoriesList[index - 1], page: 0 });
+        }
+        async function filterServer() {
+            const options = hasServerEvents ? ["Tous les événements", activeServerLabel] : ["Tous les événements"];
+            const index = await pick(serverTitle, "Affiche tous les événements disponibles ou seulement ceux du serveur affiché.", options);
+            if (index !== undefined) goto({ serverOnly: index === 1, page: 0 });
         }
         async function calendar() {
             const days = [...new Set(searched.map(row => new Date(row.at).toISOString().slice(0, 10)))].slice(0, maxCalendarDays);
@@ -330,6 +350,10 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
             { label: "Actualiser", onPress() { goto({}); } },
             { label: expected.category ? categoryTitle + " · " + categories[expected.category] : categoryTitle,
                 onPress() { void filter(); } },
+            ...(hasServerEvents || expected.serverOnly ? [{
+                label: expected.serverOnly ? serverTitle + " · " + activeServerLabel : serverTitle,
+                onPress() { void filterServer(); }
+            }] : []),
             { label: period ? periodTitle + " · " + period.label : periodTitle, onPress() { void calendar(); } }
         ];
         if (unread || expected.unreadOnly) buttons.push({

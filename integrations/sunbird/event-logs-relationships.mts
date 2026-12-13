@@ -316,7 +316,7 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
             }),
             () => current(expected), entry => expected.entries.includes(entry),
             async entries => await ownsCache(expected.account) ? entries : undefined,
-            { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } });
+            { readState: { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } } });
     };
     return { title, dispose, timeline, buttons: [{ label: title, onPress: browse }] };
 }

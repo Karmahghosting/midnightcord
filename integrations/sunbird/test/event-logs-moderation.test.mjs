@@ -361,6 +361,7 @@ test("classifies verified guild-role changes and adds only safe confirmed summar
         "/guilds/" + guild + "/audit-logs?action_type=" + action + "&limit=10"));
     const snapshot = await f.module.timeline(account);
     assert.equal(snapshot.category, "moderation");
+    assert.equal(snapshot.guildId, guild);
     const roleRows = snapshot.rows.filter(row => row.title.startsWith("Rôle"));
     assert.deepEqual(roleRows.map(({ title, detail }) => [title, detail]), [
         ["Rôle supprimé", undefined], ["Rôle modifié", "Archivistes"], ["Rôle renommé", undefined],

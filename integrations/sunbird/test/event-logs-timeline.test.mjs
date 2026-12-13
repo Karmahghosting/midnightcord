@@ -14,7 +14,7 @@ const timestamp = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const exportTitle = "Exporter les événements filtrés";
 
-function source(category, list, withReadState = false) {
+function source(category, list, withReadState = false, guildId) {
     const records = list.map(([title, time, detail]) => ({ title, at: timestamp + time * 1_000, detail, unread: withReadState }));
     const events = { active: true, cached: true, reads: 0, records };
     events.collect = async id => {
@@ -27,7 +27,9 @@ function source(category, list, withReadState = false) {
                 const visible = events.cached;
                 if (gate) await gate;
                 if (visible) return entries;
-            }, withReadState ? { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } } : undefined);
+            }, {
+                guildId, ...(withReadState && { readState: { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } } })
+            });
     };
     return events;
 }
@@ -367,4 +369,86 @@ test("filters to the Messages category and exports its displayed excerpts after 
         "2026-12-12T10:00:02.000Z\tMessages\tMessage supprimé\tDernier texte enregistré · Salut",
         "2026-12-12T10:00:01.000Z\tMessages\tMessage modifié\tAvant · Bonjour · Après · Salut"
     ]);
+});
+
+const serverFilter = "Filtrer par serveur";
+const activeServerFilter = serverFilter + " · Serveur affiché";
+const anotherGuild = "723456789012345678";
+
+test("filters and exports only certified current-server events while combining existing filters", async t => {
+    const messages = source("messages", [
+        ["Message modifié", 1, "Bonjour · Salon"],
+        ["Message supprimé", -36_001, "Dernier texte enregistré · Bonjour"]
+    ], false, guild);
+    const members = source("members", [["Arrivée confirmée", 4, "Camille"]], false, guild);
+    const relations = source("relationships", [["Contact ajouté", 6, "Bonjour"]], true);
+    const outside = source("messages", [["Événement d’un autre serveur", 7, "Bonjour"]], false, anotherGuild);
+    const f = fixture(t, [messages, members, relations, outside]);
+
+    f.open();
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), [
+        "Contact ajouté", "Arrivée confirmée", "Message modifié", "Message supprimé"
+    ]);
+    f.choose(1);
+    f.press(serverFilter);
+    await tick();
+    assert.deepEqual(f.prompts[0].options, ["Tous les événements", "Serveur affiché"]);
+    assert.deepEqual(f.textRows().map(row => row.title), ["Arrivée confirmée", "Message modifié", "Message supprimé"]);
+    assert.ok(!f.newest().sections.some(section => section.text === "1 événement non lu"));
+
+    f.input().onSubmit("Bonjour");
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Message modifié", "Message supprimé"]);
+    f.choose(1);
+    f.press("Filtrer par date");
+    await tick();
+    assert.equal(f.newest().sections.some(section => section.buttons?.some(button => button.label === activeServerFilter)), true);
+    assert.deepEqual(f.textRows().map(row => row.title), ["Message modifié"]);
+    f.choose(0);
+    f.press(exportTitle);
+    await tick();
+    assert.equal(f.downloads.length, 1);
+    assert.equal(f.downloads[0].text, "2026-12-12T10:00:01.000Z\tMessages\tMessage modifié\tBonjour · Salon\r\n");
+    assert.ok(!f.downloads[0].text.includes(guild));
+
+    f.press(activeServerFilter);
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Contact ajouté", "Message modifié"]);
+});
+
+test("discards a pending server choice after navigation and keeps its selector out of private views", async t => {
+    const mentions = source("mentions", [["Mention de serveur", 3]], false, guild);
+    const privateVoice = source("voice", [["Appel privé", 4]], false, null);
+    const relations = source("relationships", [["Demande d’ami", 2]], true);
+    const f = fixture(t, [mentions, privateVoice, relations]);
+    f.open();
+    await tick();
+    const previous = f.newest();
+    const choice = Promise.withResolvers();
+    f.deferChoice(choice.promise);
+    f.press(serverFilter);
+    f.location.channelId = differentChannel;
+    f.location.guildId = null;
+    mentions.active = false;
+    choice.resolve(1);
+    await tick();
+    assert.equal(f.newest(), previous);
+    await f.advance(1);
+    assert.equal(previous.revoked, true);
+
+    f.open();
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Appel privé", "Demande d’ami"]);
+    assert.ok(!f.newest().sections.some(section => section.buttons?.some(button => button.label === serverFilter)));
+});
+
+test("keeps a source-verified channel journal visible when the native foreground omits the guild ID", async t => {
+    const messages = source("messages", [["Message confirmé", 1]], false, guild);
+    const f = fixture(t, [messages]);
+    delete f.location.guildId;
+    f.open();
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Message confirmé"]);
+    assert.ok(!f.newest().sections.some(section => section.buttons?.some(button => button.label === serverFilter)));
 });

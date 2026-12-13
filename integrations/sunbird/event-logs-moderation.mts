@@ -344,7 +344,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         return makeEventTimelineSnapshot("moderation", [...expected.entries],
             entry => ({ at: entry.at, title: entry.title, detail: detail(entry) }),
             () => current(expected), entry => expected.entries.includes(entry),
-            async entries => await authorized(expected) ? entries : undefined);
+            async entries => await authorized(expected) ? entries : undefined, { guildId: expected.scope.guildId });
     };
 
     host.settings.define({ eventLogsModerationOpen: { type: "button", title, onPress: browse } });

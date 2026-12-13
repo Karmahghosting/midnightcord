@@ -339,7 +339,7 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         return makeEventTimelineSnapshot("members", [...expected.entries],
             entry => ({ at: entry.at, title: eventLabels[entry.kind], detail: entry.label }),
             () => current(expected), entry => expected.entries.includes(entry),
-            async entries => await verifyMessageLogScope(cache, expected.scope) ? entries : undefined);
+            async entries => await verifyMessageLogScope(cache, expected.scope) ? entries : undefined, { guildId: expected.scope.guildId });
     };
 
     host.onAccountSwitch(next => { account = isSnowflake(next) ? next : null; stop(); });

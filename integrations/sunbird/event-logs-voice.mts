@@ -621,7 +621,7 @@ export function registerEventLogsVoice(host: Host, now = Date.now) {
             async entries => {
                 const witness = await verify(expected.call);
                 if (witness && samePrivatePeers(expected.privatePeers, witness.privatePeers)) return entries;
-            });
+            }, { guildId: expected.call.guild });
     };
 
     host.onAccountSwitch(id => {
