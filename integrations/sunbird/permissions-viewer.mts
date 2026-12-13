@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { applyChannelOverwrites, type ChannelOverwrite } from "./discord-channel-permissions.mts";
+import { decodeEventLogsTimeout } from "./event-logs-timeouts.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Place = { currentUserId: string | null; guildId: string | null; channelId: string | null; };
@@ -12,9 +14,8 @@ type Response = { status: number; ok: boolean; text(): string; };
 type SortOrder = "0" | "1";
 type Selection = { target: MenuTarget; id: string; account: string; foregroundGuild: string | null; foregroundChannel: string | null; };
 type Role = { id: string; name: string; position: number; permissions: bigint; };
-type Overwrite = { id: string; type: 0 | 1; allow: bigint; deny: bigint; };
-type Member = { name: string; roleIds: Set<string>; };
-type MemberRoles = { name: string; owner: boolean; roles: Role[]; };
+type Member = { name: string; roleIds: Set<string>; timeout?: number | null; pending: boolean; };
+type MemberRoles = Omit<Member, "roleIds"> & { owner: boolean; roles: Role[]; };
 type PageButton = { label: string; onPress(): void; };
 type TextSection = { type: "text"; title?: string; text: string; };
 type Section = TextSection | { type: "buttons"; buttons: PageButton[]; };
@@ -114,6 +115,13 @@ const maxResponse = 1_048_576;
 const maxRolePosition = 1_000_000;
 const guildChannelTypes = new Set([0, 2, 4, 5, 13, 15, 16]);
 const obfuscatedChannelFlag = 1 << 17;
+const textChannelTypes = new Set([0, 5]);
+const textActions = [10, 16, 11, 6, 12, 14, 15, 17, 18, 31, 37] as const;
+const viewChannel = 1n << 10n;
+const sendMessages = 1n << 11n;
+const readHistory = 1n << 16n;
+const requiresSendMessages = (1n << 12n) | (1n << 14n) | (1n << 15n) | (1n << 17n);
+const administrator = 1n << 3n;
 
 function roleName(value: string) {
     return [...value.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ").trim()].slice(0, 100).join("");
@@ -148,7 +156,7 @@ function decodeRoles(rows: unknown, guild: string) {
         || left.id.length - right.id.length || (left.id < right.id ? -1 : 1));
 }
 
-function decodeOverwrites(text: string, channel: string, guild: string | null) {
+function decodeChannel(text: string, channel: string, guild: string | null) {
     if (text.length > maxResponse || !guild) return;
     const data = JSON.parse(text) as {
         id?: unknown; guild_id?: unknown; type?: unknown; flags?: unknown; permission_overwrites?: unknown;
@@ -156,9 +164,9 @@ function decodeOverwrites(text: string, channel: string, guild: string | null) {
     if (data?.id !== channel || data.guild_id !== guild
         || typeof data.type !== "number" || !guildChannelTypes.has(data.type)
         || (data.flags !== undefined && (typeof data.flags !== "number" || !Number.isSafeInteger(data.flags)
-            || data.flags < 0 || (data.flags & obfuscatedChannelFlag) !== 0))
+            || data.flags < 0 || data.flags > 0xffffffff || (data.flags & obfuscatedChannelFlag) !== 0))
         || !Array.isArray(data.permission_overwrites) || data.permission_overwrites.length > maxOverwrites) return;
-    const rows: Overwrite[] = [];
+    const rows: ChannelOverwrite[] = [];
     const ids = new Set<string>();
     for (const overwrite of data.permission_overwrites) {
         if (!overwrite || typeof overwrite !== "object" || !isSnowflake(overwrite.id) || ids.has(overwrite.id)
@@ -169,23 +177,26 @@ function decodeOverwrites(text: string, channel: string, guild: string | null) {
         rows.push({ id: overwrite.id, type: overwrite.type, allow, deny });
         ids.add(overwrite.id);
     }
-    const priority = (row: Overwrite) => row.id === guild ? -1 : row.type;
-    return rows.sort((a, b) => priority(a) - priority(b));
+    const priority = (row: ChannelOverwrite) => row.id === guild ? -1 : row.type;
+    return { type: data.type, overwrites: rows.sort((a, b) => priority(a) - priority(b)) };
 }
 
 function decodeMember(data: unknown, userId: string, guildId: string): Member | undefined {
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    const row = data as { user?: { id?: unknown; global_name?: unknown; username?: unknown; }; guild_id?: unknown; nick?: unknown; roles?: unknown; };
+    const row = data as { user?: { id?: unknown; global_name?: unknown; username?: unknown; }; guild_id?: unknown; nick?: unknown; roles?: unknown;
+        pending?: unknown; communication_disabled_until?: unknown; };
     if (row.user?.id !== userId || (row.guild_id !== undefined && row.guild_id !== guildId)
-        || !Array.isArray(row.roles) || row.roles.length > maxRoles) return;
+        || !Array.isArray(row.roles) || row.roles.length > maxRoles
+        || (row.pending != null && typeof row.pending !== "boolean")) return;
     const roles = new Set<string>();
     for (const id of row.roles) {
-        if (!isSnowflake(id) || id === guildId || roles.has(id)) return;
+        if (!isSnowflake(id) || id === guildId || id === userId || roles.has(id)) return;
         roles.add(id);
     }
     const names = [row.nick, row.user.global_name, row.user.username];
     const name = names.map(value => typeof value === "string" && value.length <= 200 ? roleName(value) : "").find(Boolean);
-    return { name: name ?? `Membre ${userId}`, roleIds: roles };
+    return { name: name ?? `Membre ${userId}`, roleIds: roles, pending: row.pending === true,
+        timeout: decodeEventLogsTimeout(row.communication_disabled_until) };
 }
 
 function decodeMemberRoles(data: unknown, guildId: string, userId: string, member: Member): MemberRoles | undefined {
@@ -193,7 +204,9 @@ function decodeMemberRoles(data: unknown, guildId: string, userId: string, membe
     const guild = data as { id?: unknown; owner_id?: unknown; roles?: unknown; unavailable?: unknown; };
     if (guild.id !== guildId || !isSnowflake(guild.owner_id) || guild.unavailable === true) return;
     const roles = decodeRoles(guild.roles, guildId)?.filter(role => role.id === guildId || member.roleIds.has(role.id));
-    if (roles?.length === member.roleIds.size + 1) return { name: member.name, owner: guild.owner_id === userId, roles };
+    if (roles?.length === member.roleIds.size + 1) {
+        return { name: member.name, pending: member.pending, timeout: member.timeout, owner: guild.owner_id === userId, roles };
+    }
 }
 
 function* grantedBits(permissions: bigint) {
@@ -223,6 +236,28 @@ function attributedPermissions(roles: Role[], order: SortOrder | undefined) {
         }
     }
     return lines;
+}
+
+function textChannelPermissions(
+    member: MemberRoles, guild: string, user: string, overwrites: readonly ChannelOverwrite[], now: number
+) {
+    const assigned = new Set(member.roles.map(role => role.id));
+    if (member.pending || overwrites.some(row => (row.allow & row.deny) !== 0n
+        || (row.id === user && row.type !== 1) || (assigned.has(row.id) && row.type !== 0))) return;
+    const base = member.roles.reduce((granted, role) => granted | role.permissions, 0n);
+    if (member.owner) return { bits: -1n, confirmed: true, note: "Le propriétaire du serveur dispose de toutes les permissions du salon." };
+    if ((base & administrator) !== 0n) return { bits: -1n, confirmed: true, note: "Le rôle Administrateur donne accès à toutes les permissions du salon." };
+
+    let bits = applyChannelOverwrites(base, guild, user, assigned, overwrites);
+    const deadline = member.timeout;
+    const timedOut = typeof deadline === "number" && deadline > now;
+    if (timedOut) bits &= viewChannel | readHistory;
+    if ((bits & viewChannel) === 0n) bits = 0n;
+    if ((bits & sendMessages) === 0n) bits &= ~requiresSendMessages;
+    const note = timedOut ? "Exclusion temporaire active · " + new Date(deadline).toISOString()
+        : deadline === undefined ? "Discord n’a pas fourni l’état de l’exclusion temporaire."
+            : "Rôles du membre et autorisations de ce salon.";
+    return { bits, note, confirmed: deadline !== undefined };
 }
 
 export function registerPermissionsViewer(host: Host, defaults: { enabled?: boolean; permissionsSortOrder?: number; } = {}) {
@@ -364,7 +399,7 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
         });
     }
 
-    function showOverwrites(current: View, rows: Overwrite[]) {
+    function showOverwrites(current: View, rows: ChannelOverwrite[]) {
         showList(current, {
             title: "Permissions du salon", backLabel: "Retour aux règles", rows,
             intro: (start, end) => rows.length
@@ -383,12 +418,15 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
         render(current, "Permissions du membre", button => [
             { type: "text", title: member.name, text: member.owner
                 ? "Propriétaire du serveur · accès à toutes les permissions."
-                : member.roles.some(role => (role.permissions & 8n) !== 0n)
+                : member.roles.some(role => (role.permissions & administrator) !== 0n)
                     ? "Administrateur · un des rôles attribués donne accès à toutes les permissions du serveur."
                     : "Permissions de serveur déclarées par les rôles attribués et par @everyone." },
             { type: "buttons", buttons: [
                 button("Rôles attribués", () => showRoles(current, member.roles, () => showMember(current, member))),
-                button("Origine des permissions", () => showMemberGrants(current, member))
+                button("Origine des permissions", () => showMemberGrants(current, member)),
+                ...(getForForeground && current.selection.foregroundChannel ? [
+                    button("Permissions dans ce salon", () => { void readTextChannelPermissions(current, getForForeground); })
+                ] : [])
             ] }
         ]);
     }
@@ -424,6 +462,59 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
         else unavailable(current);
     }
 
+    async function readTextChannelPermissions(current: View, read: NonNullable<typeof getForForeground>) {
+        const { id, account, foregroundGuild: guild, foregroundChannel: channel } = current.selection;
+        if (current.loading || !guild || !channel || !isCurrent(current)) return;
+        const origin = frame;
+        const valid = () => frame === origin && isCurrent(current);
+        const notice = (message: string) => {
+            if (valid()) try { ui.toast?.(message); } catch { }
+        };
+        current.loading = true;
+        try {
+            const response = await read(account, `/channels/${channel}`);
+            if (!valid()) return;
+            const selected = response.ok && response.status === 200 && decodeChannel(response.text(), channel, guild);
+            if (!selected || !textChannelTypes.has(selected.type)) {
+                return notice("Ouvre un salon textuel visible pour vérifier les permissions du membre.");
+            }
+            const base = `/guilds/${guild}`;
+            const memberResponse = await read(account, `${base}/members/${id}`);
+            if (!valid()) return;
+            const member = decodeMember(parseResponse(memberResponse, 128 * 1024), id, guild);
+            if (!member) return notice("Impossible de vérifier ce membre dans le serveur actif.");
+            const guildResponse = await read(account, base);
+            if (!valid()) return;
+            const roles = decodeMemberRoles(parseResponse(guildResponse), guild, id, member);
+            if (!roles) return notice("Impossible de vérifier les rôles actuels de ce membre.");
+            // Recheck the channel after the role requests so a changed overwrite cannot be presented as current.
+            const latest = await read(account, `/channels/${channel}`);
+            if (!valid()) return;
+            const checked = latest.ok && latest.status === 200 && decodeChannel(latest.text(), channel, guild);
+            const previousRules = new Map(selected.overwrites.map(row => [row.id, row]));
+            if (!checked || checked.type !== selected.type || checked.overwrites.length !== selected.overwrites.length
+                || checked.overwrites.some(row => {
+                    const old = previousRules.get(row.id);
+                    return old?.type !== row.type || old.allow !== row.allow || old.deny !== row.deny;
+                })) {
+                return notice("Les règles du salon ont changé. Ouvre à nouveau les permissions du membre.");
+            }
+            const summary = textChannelPermissions(roles, guild, id, checked.overwrites, Date.now());
+            if (!summary) return notice("Impossible de confirmer les permissions de ce membre dans ce salon.");
+            const available = textActions.filter(bit => (summary.bits & (1n << BigInt(bit))) !== 0n);
+            const denied = textActions.filter(bit => !available.includes(bit));
+            const sections = (button: (label: string, next: () => void) => PageButton): Section[] => [
+                { type: "text", title: roles.name, text: summary.note },
+                ...(available.length ? [{ type: "text" as const, title: summary.confirmed ? "Autorisées" : "Autorisées selon les rôles et le salon",
+                    text: available.map(permissionLabel).join("\n") }] : []),
+                ...(denied.length ? [{ type: "text" as const, title: "Refusées", text: denied.map(permissionLabel).join("\n") }] : []),
+                { type: "buttons", buttons: [button("Retour au membre", () => showMember(current, roles))] }
+            ];
+            render(current, "Permissions dans ce salon", sections);
+        } catch { notice("Impossible de lire les permissions du membre dans ce salon."); }
+        finally { current.loading = false; }
+    }
+
     async function readPermissions(target: MenuTarget, context: MenuContext) {
         const selection = select(target, context);
         if (!selection || (view?.loading && isCurrent(view) && view.selection.target === target && view.selection.id === selection.id)) return;
@@ -448,8 +539,8 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
                 if (roles) showRoles(current, roles);
                 else unavailable(current);
             } else {
-                const overwrites = decodeOverwrites(text, selection.id, selection.foregroundGuild);
-                if (overwrites) showOverwrites(current, overwrites);
+                const channel = decodeChannel(text, selection.id, selection.foregroundGuild);
+                if (channel) showOverwrites(current, channel.overwrites);
                 else unavailable(current);
             }
         } catch { unavailable(current); }

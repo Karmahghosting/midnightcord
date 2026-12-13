@@ -397,3 +397,105 @@ test("member workflow stays hidden outside the active guild and discards a pendi
     assert.equal(consumed, false);
     assert.equal(f.pages.length, 0);
 });
+
+const activeChannelPath = "/channels/" + foregroundChannel;
+const mask = (...bits) => bits.reduce((value, bit) => value | (1n << BigInt(bit)), 0n).toString();
+const clickChannelSummary = async f => {
+    namedButton(f.pages.at(-1), "Permissions dans ce salon").onPress();
+    await setImmediate();
+};
+
+test("computes the selected member's current text permissions using everyone, combined roles and member overrides", async () => {
+    const specific = [
+        overwrite(id(2), 0, "0", mask(11, 16)),
+        overwrite(foregroundGuild, 0, "0", mask(11, 15, 16)),
+        overwrite(selectedUser, 1, mask(16), "0"),
+        overwrite(id(1), 0, mask(11, 15), "0")
+    ];
+    let ruleReads = 0;
+    const data = { ...member, communication_disabled_until: null };
+    const f = fixture({ scopedResponder: (_account, path) => {
+        if (path === memberPath) return ok(data);
+        if (path === guildPath) return ok(guild);
+        assert.equal(path, activeChannelPath);
+        return ok(channel(++ruleReads === 1 ? specific : [...specific].reverse()));
+    } });
+    await f.pressUser(memberContext);
+    await clickChannelSummary(f);
+    const summary = f.pages.at(-1);
+    assert.equal(summary.title, "Permissions dans ce salon");
+    const allowed = summary.sections.find(section => section.title === "Autorisées").text;
+    assert.match(allowed, /Voir les salons/u);
+    assert.match(allowed, /Envoyer des messages/u);
+    assert.match(allowed, /Joindre des fichiers/u);
+    assert.match(allowed, /Lire l’historique des messages/u);
+    assert.deepEqual(f.scopedRequests.map(([, path]) => path), [
+        memberPath, guildPath, activeChannelPath, memberPath, guildPath, activeChannelPath
+    ]);
+    assert.ok(f.scopedRequests.every(([actor]) => actor === owner));
+    namedButton(summary, "Retour au membre").onPress();
+    assert.equal(f.pages.at(-1).title, "Permissions du membre");
+});
+
+test("applies implicit write dependencies, timeouts and the administrator exemption", async t => {
+    const baseGuild = {
+        ...guild, roles: [guildEveryone, role(1, mask(11, 12, 14, 15, 16, 17)), role(2, mask(6)), role(3, mask(3))]
+    };
+    const until = new Date(Date.now() + 120_000).toISOString();
+    const cases = [
+        { name: "no send suppresses supported dependent actions", data: { ...member, communication_disabled_until: null },
+            rules: [overwrite(selectedUser, 1, "0", mask(11))], expected: "Voir les salons\nLire l’historique des messages\nAjouter des réactions" },
+        { name: "no view suppresses all text actions", data: { ...member, communication_disabled_until: null },
+            rules: [overwrite(selectedUser, 1, "0", mask(10))], expected: undefined },
+        { name: "timeout leaves only view and history", data: { ...member, communication_disabled_until: until },
+            rules: [], expected: "Voir les salons\nLire l’historique des messages", note: /Exclusion temporaire active/u },
+        { name: "admin ignores timeout and overwrites", data: { ...member, roles: [id(3)], communication_disabled_until: until },
+            rules: [overwrite(selectedUser, 1, "0", mask(10))], note: /Administrateur/u, admin: true }
+    ];
+    for (const { name, data, rules, expected, note, admin } of cases) await t.test(name, async () => {
+        const f = fixture({ scopedResponder: (_account, path) =>
+            path === memberPath ? ok(data) : path === guildPath ? ok(baseGuild) : ok(channel(rules)) });
+        await f.pressUser(memberContext);
+        await clickChannelSummary(f);
+        const summary = f.pages.at(-1);
+        assert.equal(summary.title, "Permissions dans ce salon");
+        const allowed = summary.sections.find(section => section.title === "Autorisées")?.text;
+        if (admin) {
+            assert.match(allowed, /Joindre des fichiers/u);
+            assert.equal(summary.sections.some(section => section.title === "Refusées"), false);
+        } else assert.equal(allowed, expected);
+        if (note) assert.match(summary.sections[0].text, note);
+    });
+});
+
+test("declines a changed or unverified channel and never displays stale permissions after leaving the view", async t => {
+    for (const variant of ["wrong-channel", "changed", "thread", "pending", "member-as-role",
+        "role-as-member", "closed-during-request"]) await t.test(variant, async () => {
+        let ruleReads = 0;
+        let consumed = false;
+        const pending = Promise.withResolvers();
+        const normal = { ...member, pending: variant === "pending", communication_disabled_until: null };
+        const f = fixture({ scopedResponder: (_account, path) => {
+            if (path === memberPath) return ok(normal);
+            if (path === guildPath) return ok(guild);
+            ruleReads++;
+            if (variant === "closed-during-request") return pending.promise;
+            if (variant === "wrong-channel") return ok({ ...channel(), id: id(15) });
+            if (variant === "thread") return ok({ ...channel(), type: 11 });
+            if (variant === "member-as-role") return ok(channel([overwrite(selectedUser, 0, "0", mask(11))]));
+            if (variant === "role-as-member") return ok(channel([overwrite(id(1), 1, "0", mask(11))]));
+            return ok(channel(ruleReads === 2 && variant === "changed" ? [overwrite(selectedUser, 1, "0", mask(11))] : []));
+        } });
+        await f.pressUser(memberContext);
+        const old = f.pages[0];
+        await clickChannelSummary(f);
+        if (variant === "closed-during-request") {
+            old.onClose();
+            pending.resolve({ ...ok(channel()), text() { consumed = true; return JSON.stringify(channel()); } });
+            await setImmediate();
+            assert.equal(old.revoked, true);
+            assert.equal(consumed, false);
+        } else assert.equal(f.toasts.length, 1);
+        assert.equal(f.pages.length, 1);
+    });
+});

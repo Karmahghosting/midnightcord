@@ -1288,6 +1288,44 @@ test("the built desktop bundle enables RepeatMessages reply from settings withou
     assert.deepEqual(inserts, [{ accountId: account, channelId, text }]);
 });
 
+test("the built desktop bundle opens effective text-channel permissions from an opted-in member action", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678", target = "423456789012345678";
+    const memberPath = "/guilds/" + guildId + "/members/" + target;
+    const guildPath = "/guilds/" + guildId;
+    const channelPath = "/channels/" + channelId;
+    const requests = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        scopedDiscordRead(id, path) {
+            assert.equal(id, account);
+            requests.push(path);
+            const payloads = {
+                [memberPath]: { user: { id: target, username: "test" }, roles: [], communication_disabled_until: null },
+                [guildPath]: { id: guildId, owner_id: account, roles: [{ id: guildId, name: "@everyone", permissions: "1024", position: 0 }] },
+                [channelPath]: { id: channelId, guild_id: guildId, type: 0, permission_overwrites: [] }
+            };
+            assert.ok(Object.hasOwn(payloads, path));
+            return { status: 200, ok: true, text: () => JSON.stringify(payloads[path]) };
+        }
+    });
+    const action = f.menuActions.find(entry => entry.label === "Permissions du membre");
+    const menu = { currentUserId: account, channelId, guildId, userId: target, target: "user", id: target };
+    assert.equal(action.visible(menu), false);
+    f.values.permissionsViewerEnabled = true;
+    f.descriptor.permissionsViewerEnabled.onChange(true);
+    assert.equal(action.visible(menu), true);
+    assert.deepEqual(requests, []);
+    action.onPress(menu);
+    await new Promise(resolve => setImmediate(resolve));
+    const page = f.privatePages.at(-1);
+    page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Permissions dans ce salon").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    const summary = f.privatePages.at(-1);
+    assert.equal(summary.title, "Permissions dans ce salon");
+    assert.equal(summary.sections.find(section => section.title === "Autorisées").text, "Voir les salons");
+    assert.deepEqual(requests, [memberPath, guildPath, channelPath, memberPath, guildPath, channelPath]);
+});
+
 test("the desktop bundle restores and runs QuickReply through the scoped native draft API", async () => {
     const channelId = "223456789012345678", guildId = "323456789012345678", target = "423456789012345678";
     const reads = [], changes = [];

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { applyChannelOverwrites, type ChannelOverwrite } from "./discord-channel-permissions.mts";
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedLogChannel, type MessageLogScope, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
@@ -106,9 +107,7 @@ export function effectiveCachedPermissions(scope: MessageLogScope, row: CachedCh
     const overwrites = decodeList<{ id?: unknown; type?: unknown; allow?: unknown; deny?: unknown; }>(row.overwrites, maxOverwrites, 36_000);
     if (!overwrites) return;
     const seen = new Set<string>();
-    const grants = { everyone: 0n, roles: 0n, member: 0n };
-    const revocations = { everyone: 0n, roles: 0n, member: 0n };
-    const roleIds = new Set(assigned);
+    const checked: ChannelOverwrite[] = [];
     for (const item of overwrites) {
         const id = item?.id;
         if (!isSnowflake(id) || seen.has(id) || (item.type !== 0 && item.type !== 1)
@@ -116,16 +115,9 @@ export function effectiveCachedPermissions(scope: MessageLogScope, row: CachedCh
         seen.add(id);
         const allow = bits(item.allow), deny = bits(item.deny);
         if (allow === undefined || deny === undefined || (allow & deny) !== 0n) return;
-        const target = item.type === 0 && roleIds.has(id) ? id === scope.guildId ? "everyone" : "roles"
-            : item.type === 1 && id === scope.accountId ? "member" : undefined;
-        if (target) {
-            grants[target] |= allow;
-            revocations[target] |= deny;
-        }
+        checked.push({ id, type: item.type, allow, deny });
     }
-    // Discord applies @everyone, combined role overwrites, then the member overwrite.
-    for (const target of ["everyone", "roles", "member"] as const) base = (base & ~revocations[target]) | grants[target];
-    return base;
+    return applyChannelOverwrites(base, scope.guildId, scope.accountId, new Set(assigned), checked);
 }
 
 export async function verifyMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope) {
