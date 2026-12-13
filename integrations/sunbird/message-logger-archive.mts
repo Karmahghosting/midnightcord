@@ -21,8 +21,13 @@ export interface MessageLogSnapshot {
     readonly restored?: true;
 }
 
+export type MessageLogEraseTarget = {
+    snapshot: MessageLogSnapshot;
+    messageIds: readonly string[];
+};
+
 type EraseMessagesResult = { status: "erased"; snapshot?: MessageLogSnapshot; } | { status: "changed"; };
-type EraseAccountResult = { status: "erased" | "partial"; count: number; } | { status: "changed"; };
+type EraseBatchResult = { status: "erased" | "partial"; count: number; } | { status: "changed"; };
 
 const hour = 60 * 60_000;
 export const messageLogArchiveLifetimeMs = 24 * hour;
@@ -283,7 +288,7 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         let attempted = false;
         return {
             count: copies.size,
-            erase(): EraseAccountResult {
+            erase(): EraseBatchResult {
                 if (attempted) return { status: "changed" };
                 attempted = true;
                 const current = accountCopies(accountId);
@@ -326,27 +331,65 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return exportJsonBytes(JSON.stringify({ format: messageLogArchiveFormat, ...projection }));
     }
 
-    function eraseMessages(displayed: MessageLogSnapshot, messageIds: readonly string[], now: number): EraseMessagesResult {
+    function planMessageErase(displayed: MessageLogSnapshot, messageIds: readonly string[], now: number) {
         if (!messageIds.length || messageIds.length > maxEntries || !messageIds.every(isSnowflake) || !matchesStored(displayed, now)) {
-            return { status: "changed" };
+            return;
         }
         const targets = new Set(messageIds);
         const present = new Set(displayed.entries.map(entry => entry.messageId));
-        if ([...targets].some(id => !present.has(id))) return { status: "changed" };
-        const key = keyFor(displayed.scope);
+        if ([...targets].some(id => !present.has(id))) return;
         const remaining = displayed.entries.filter(entry => !targets.has(entry.messageId));
-        if (!remaining.length) {
+        return { key: keyFor(displayed.scope), count: targets.size,
+            snapshot: remaining.length ? { ...displayed, entries: remaining } : undefined };
+    }
+
+    function eraseMessages(displayed: MessageLogSnapshot, messageIds: readonly string[], now: number): EraseMessagesResult {
+        const change = planMessageErase(displayed, messageIds, now);
+        if (!change) return { status: "changed" };
+        const { key, snapshot } = change;
+        if (!snapshot) {
             storage.delete(key);
             return { status: "erased" };
         }
-        const snapshot = { ...displayed, entries: remaining };
         storage.set(key, snapshot);
         return { status: "erased", snapshot };
+    }
+
+    function eraseSelection(expectedAccount: string, selection: readonly MessageLogEraseTarget[], now: number): EraseBatchResult {
+        if (!isSnowflake(expectedAccount) || !selection.length || selection.length > maxScopesPerAccount) return { status: "changed" };
+        const seen = new Set<string>();
+        const plans = [];
+        for (const { snapshot, messageIds } of selection) {
+            if (snapshot.scope.accountId !== expectedAccount) return { status: "changed" };
+            const change = planMessageErase(snapshot, messageIds, now);
+            if (!change || seen.has(change.key)) return { status: "changed" };
+            seen.add(change.key);
+            plans.push({ before: snapshot, ...change });
+        }
+
+        // Check the whole selection before the first write. Storage has no cross-key transaction,
+        // so stop and return the confirmed progress if an individual write fails.
+        let count = 0;
+        for (const { before, key, snapshot, count: messages } of plans) {
+            try {
+                if (!matchesStored(before, now)) return count ? { status: "partial", count } : { status: "changed" };
+                if (snapshot) {
+                    storage.set(key, snapshot);
+                    if (!matchesStored(snapshot, now)) return { status: "partial", count };
+                } else {
+                    storage.delete(key);
+                    if (storage.keys().includes(key)) return { status: "partial", count };
+                }
+                count += messages;
+            } catch { return { status: "partial", count }; }
+        }
+        return { status: "erased", count };
     }
 
     function eraseMessage(displayed: MessageLogSnapshot, messageId: string, now: number) {
         return eraseMessages(displayed, [messageId], now);
     }
 
-    return { prepare, save, open, listScopes, erase, prepareEraseAccount, prepareRestore, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
+    return { prepare, save, open, listScopes, erase, prepareEraseAccount, prepareRestore, eraseMessage, eraseMessages,
+        eraseSelection, matchesStored, pruneExpired, exportSnapshot };
 }

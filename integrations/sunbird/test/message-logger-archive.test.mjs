@@ -86,6 +86,32 @@ test("separates scopes and purges the expired payload only for the verified acco
     assert.equal(records.size, 0);
 });
 
+test("preflights every exact library copy and counts only confirmed local changes on a storage failure", () => {
+    const { archive, records, writes, deletes, blockDelete } = fixture();
+    const secondScope = { ...scope, channelId: "423456789012345678" };
+    const nextVersion = { ...event, timestamp: now - 2, before: "previous" };
+    const sibling = { ...event, messageId: "623456789012345678" };
+    const first = archive.prepare(scope, [event, nextVersion, sibling], now);
+    const second = archive.prepare(secondScope, [event], now);
+    const invalid = archive.prepare(secondScope, [{ ...event, after: "changed" }], now);
+    for (const snapshot of [first, second]) assert.equal(archive.save(snapshot, now), "saved");
+    const initialWrites = writes.length;
+    for (const selection of [
+        [first, invalid], [first, first], [first, { ...second, scope: { ...secondScope, accountId: secondScope.channelId } }]
+    ]) {
+        const targets = selection.map(snapshot => ({ snapshot, messageIds: [event.messageId] }));
+        assert.deepEqual(archive.eraseSelection(scope.accountId, targets, now), { status: "changed" });
+        assert.equal(writes.length, initialWrites);
+        assert.deepEqual(deletes, []);
+    }
+    blockDelete([...records.keys()][1]);
+    const targets = [first, second].map(snapshot => ({ snapshot, messageIds: [event.messageId, event.messageId] }));
+    assert.deepEqual(archive.eraseSelection(scope.accountId, targets, now), { status: "partial", count: 1 });
+    assert.deepEqual(archive.open(scope, now).entries, [sibling]);
+    assert.deepEqual(archive.open(secondScope, now), second);
+    assert.deepEqual(archive.eraseSelection(scope.accountId, targets, now), { status: "changed" });
+});
+
 test("separates private copies from guild and other-account copies and round-trips the native export", () => {
     const { archive, records } = fixture();
     const privateScope = { ...scope, guildId: null };

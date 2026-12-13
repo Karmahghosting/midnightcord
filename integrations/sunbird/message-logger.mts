@@ -19,7 +19,7 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
-import { createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageExport } from "./message-logger-library.mts";
+import { createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageErase, type SavedMessageExport } from "./message-logger-library.mts";
 import { readMessageLogLibraryChannel, verifyMessageLogLibraryChannel } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
@@ -355,6 +355,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         archive, sleep, open,
         place: archivePlace, ownsCache: ownsArchiveCache,
         channelLocation: archiveChannelLocation,
+        eraseDisplayed(request) { void eraseLibraryMessages(request); },
         ...(offer && { exportMessage(request: SavedMessageExport) {
             void exportSavedSnapshot(request);
         } }),
@@ -870,6 +871,40 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             }
             ui.toast?.(`Historique de ${target} effacé de la copie.`);
         } catch { notify(`Impossible d’effacer l’historique de ${target}.`); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
+    }
+
+    async function eraseLibraryMessages(request: SavedMessageErase) {
+        if (!archive || archiveOperation || liveExportOperation || !request.isDisplayed() || !request.targets.length) return;
+        const ticket = archiveOperation = {};
+        const current = () => archiveOperation === ticket && request.isDisplayed();
+        const verified = async () => current() && await request.authorize() && current();
+        function reload(text: string) {
+            if (!current()) return;
+            ui.toast?.(text);
+            request.reload();
+        }
+        const changed = "L’accès aux salons ou les copies enregistrées ont changé.";
+        try {
+            if (!await verified()) return reload(changed);
+            const count = request.targets.reduce((sum, { messageIds }) => sum + messageIds.length, 0);
+            const copies = request.targets.length;
+            const messages = count === 1 ? "du message affiché" : `des ${count} messages affichés`;
+            const choice = await confirm({
+                title: messageLoggerLabel(journalLanguage(), "eraseDisplayedSavedMessages"),
+                text: `Effacer toutes les versions ${messages} dans ${copies === 1 ? "une copie locale" : `${copies} copies locales`} ?`,
+                options: ["Effacer ces versions", "Annuler"]
+            });
+            if (choice !== 0) return;
+            if (!await verified()) return reload(changed);
+            const result = archive.eraseSelection(request.accountId, request.targets, Date.now());
+            if (result.status === "changed") return reload(changed);
+            if (result.status === "partial") {
+                return reload(`Impossible de terminer l’effacement. ${result.count} sur ${count} confirmés.`);
+            }
+            reload(count === 1 ? "Le message a été retiré de sa copie locale."
+                : `Les ${count} messages ont été retirés de leurs copies locales.`);
+        } catch { reload("Impossible d’effacer les messages affichés."); }
         finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 

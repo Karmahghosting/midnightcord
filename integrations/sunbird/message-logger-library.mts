@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { type MessageLogPlace } from "./message-log-cache-scope.mts";
-import type { createMessageLogArchive, MessageLogSnapshot } from "./message-logger-archive.mts";
+import type { createMessageLogArchive, MessageLogEraseTarget, MessageLogSnapshot } from "./message-logger-archive.mts";
 import type { MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
 import {
@@ -17,7 +17,7 @@ type Section = MessageLogSection
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type Copy = { snapshot: MessageLogSnapshot; location: MessageLogLocation; authorIds?: readonly string[]; };
-type View = { place: Place; copies: readonly Copy[]; page?: Page; };
+type View = { place: Place; copies: readonly Copy[]; page?: Page; selectionRevision: number; };
 type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
 type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
@@ -27,12 +27,20 @@ export type SavedMessageExport = {
     isDisplayed(): boolean;
     authorize(): Promise<boolean>;
 };
+export type SavedMessageErase = {
+    accountId: string;
+    targets: readonly MessageLogEraseTarget[];
+    isDisplayed(): boolean;
+    authorize(): Promise<boolean>;
+    reload(): void;
+};
 interface Host {
     archive: Archive;
     place(): Place | undefined;
     ownsCache(accountId: string): Promise<boolean>;
     channelLocation(scope: MessageLogPlace, place: Place, authorIds?: readonly string[]): Promise<MessageLogLocation | undefined>;
     exportMessage?(request: SavedMessageExport): void;
+    eraseDisplayed?(request: SavedMessageErase): void;
     open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
     dismissHistoryPage(): void;
     displayOptions(): MessageLoggerPageOptions & { newest: boolean; };
@@ -111,6 +119,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
 
     async function read(place: Place, selection: Selection, previous?: View) {
         if (previous && !current(previous)) return;
+        if (previous) previous.selectionRevision++;
         const ticket = pending = {};
         const stillSelected = () => pending === ticket && sameContext(place) && (!previous || current(previous));
         const verified = async () => {
@@ -162,23 +171,49 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         present(place, copies, messageLoggerLibraryTitle, expected => {
             const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
             const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.location.label }));
+            const visible = new Map<Copy, Set<string>>();
             const rendered = messageLoggerHistoryPage(entries, selection.page, page => change({ page }), {
                 ...options,
-                ...(selection.grouped && {
-                    messageAction(index: number) {
-                        const { entry, copy } = listed[index];
-                        const count = copy.snapshot.entries.filter(item => item.messageId === entry.messageId).length;
-                        return {
-                            label: messageLoggerLabel(language, "messageVersions") + " · " + count,
-                            onPress() { void inspect(expected, { copy, messageId: entry.messageId, origin: selection, page: 0 }); }
-                        };
+                messageAction(index) {
+                    const { entry, copy } = listed[index];
+                    if (host.eraseDisplayed) {
+                        let messages = visible.get(copy);
+                        if (!messages) visible.set(copy, messages = new Set());
+                        messages.add(entry.messageId);
                     }
-                })
+                    if (!selection.grouped) return;
+                    const count = copy.snapshot.entries.filter(item => item.messageId === entry.messageId).length;
+                    return {
+                        label: messageLoggerLabel(language, "messageVersions") + " · " + count,
+                        onPress() { void inspect(expected, { copy, messageId: entry.messageId, origin: selection, page: 0 }); }
+                    };
+                }
             });
             const sections: Section[] = listed.length ? rendered.sections : [{
                 type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
                     : "Aucune copie encore disponible dans les salons accessibles de ce compte."
             }];
+            if (visible.size) sections.push({
+                type: "buttons",
+                buttons: [{
+                    label: messageLoggerLabel(language, "eraseDisplayedSavedMessages"), danger: true,
+                    onPress() {
+                        const revision = expected.selectionRevision;
+                        const isDisplayed = () => current(expected) && expected.selectionRevision === revision && pending === undefined;
+                        if (!isDisplayed()) return;
+                        const targets = [...visible].map(([copy, ids]) => ({ snapshot: copy.snapshot, messageIds: [...ids] }));
+                        host.eraseDisplayed?.({
+                            accountId: place.accountId, targets, isDisplayed,
+                            authorize: () => verifyCopies(place, [...visible.keys()], isDisplayed),
+                            reload() {
+                                if (!isDisplayed()) return;
+                                close();
+                                void read(place, selection);
+                            }
+                        });
+                    }
+                }]
+            });
             sections.push({ type: "text", text: messageLoggerLabel(language, "librarySearchHelp") }, {
                 type: "input", label: messageLoggerLabel(language, "search"), initial: selection.filter.query ?? "",
                 maxLength: messageLoggerMaxQueryLength,
@@ -215,21 +250,24 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         });
     }
 
-    async function verifyCopy(place: Place, copy: Copy, stillSelected: () => boolean) {
+    async function verifyCopies(place: Place, copies: readonly Copy[], stillSelected: () => boolean) {
         if (!stillSelected()) return false;
-        const location = await host.channelLocation(copy.snapshot.scope, place, copy.authorIds);
-        if (!sameCopyLocation(copy, location) || !stillSelected()) return false;
-        return await host.ownsCache(place.accountId) && stillSelected() && archive.matchesStored(copy.snapshot, now());
+        const locations = await Promise.all(copies.map(copy => host.channelLocation(copy.snapshot.scope, place, copy.authorIds)));
+        if (!stillSelected() || copies.some((copy, index) => !sameCopyLocation(copy, locations[index]))) return false;
+        if (!await host.ownsCache(place.accountId) || !stillSelected()) return false;
+        const time = now();
+        return copies.every(copy => archive.matchesStored(copy.snapshot, time));
     }
 
     async function inspect(previous: View, versions: Versions) {
         if (!current(previous)) return;
+        previous.selectionRevision++;
         const { copy, messageId, origin } = versions;
         const { place } = previous;
         const ticket = pending = {};
         const stillSelected = () => pending === ticket && current(previous);
         try {
-            if (!await verifyCopy(place, copy, stillSelected)) {
+            if (!await verifyCopies(place, [copy], stillSelected)) {
                 if (stillSelected()) {
                     close();
                     host.toast("L’accès au salon ou la copie enregistrée a changé.");
@@ -255,7 +293,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                                 if (!isDisplayed()) return;
                                 host.exportMessage?.({
                                     snapshot: copy.snapshot, messageId, isDisplayed,
-                                    authorize: () => verifyCopy(place, copy, isDisplayed)
+                                    authorize: () => verifyCopies(place, [copy], isDisplayed)
                                 });
                             }
                         }] : []),
@@ -274,7 +312,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
     function present(place: Place, copies: readonly Copy[], title: string, renderSections: (expected: View) => Section[]) {
         close();
         host.dismissHistoryPage();
-        const expected: View = displayed = { place, copies };
+        const expected: View = displayed = { place, copies, selectionRevision: 0 };
         if (!current(expected)) return close();
         try {
             const page = host.open({ title, sections: renderSections(expected), onClose() {

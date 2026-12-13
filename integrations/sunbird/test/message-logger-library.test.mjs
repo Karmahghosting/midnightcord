@@ -32,7 +32,7 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -93,6 +93,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
             } }),
             async showSheet(sheet) {
                 if (sheet.title === "Exporter ce message en JSON") assert.equal(download, true);
+                else if (sheet.title === "Effacer les messages affichés") assert.equal(erase, true);
                 else {
                     assert.equal(restore, true, "Browsing a previously authorized snapshot must not start a log or an export");
                     assert.equal(sheet.title, "Restaurer une copie Midnightcord");
@@ -605,6 +606,88 @@ test("paginates grouped messages and versions separately with the saved date sor
 });
 
 const exportMessageTitle = "Exporter ce message en JSON";
+const eraseDisplayedTitle = "Effacer les messages affichés";
+
+test("clears every version of only the filtered page's visible messages across the exact local copies", async t => {
+    const f = fixture(t, { erase: true });
+    const kept = version(otherMessage, 4_000, "Filtre à la page suivante");
+    const sibling = version(otherMessage, 5_000, "Hors des résultats");
+    saveVersions(f, first, [
+        version(repeatedMessage, 1_000, "Filtre suppression"),
+        version(repeatedMessage, 2_000, "Filtre avant", "Après modification"),
+        version(repeatedMessage, 6_000, "Une version plus ancienne"),
+        kept
+    ]);
+    saveVersions(f, next, [version(repeatedMessage, 3_000, "Filtre autre copie"), sibling]);
+    const hidden = { ...next, channelId: deniedChannel };
+    f.setChannel(hidden, "restricted", { permission_overwrites: [{ id: secondGuild, type: 0, allow: "0", deny: blockedView }] });
+    const inaccessible = saveVersions(f, hidden, [version(repeatedMessage, 500, "Filtre copie inaccessible")]);
+    const otherAccount = saveVersions(f, { ...first, accountId: owner }, [version(repeatedMessage, 250, "Filtre autre compte")]);
+    f.open();
+    await tick();
+    f.input().onSubmit("filtre");
+    await tick();
+    const previous = f.page();
+    const consent = Promise.withResolvers();
+    f.decide(consent.promise);
+    f.press(eraseDisplayedTitle);
+    f.press(eraseDisplayedTitle);
+    await tick();
+    assert.equal(f.sheets.length, 1);
+    assert.match(f.sheets[0].text, /toutes les versions des 2 messages affichés dans 2 copies locales/u);
+    assert.deepEqual(f.sheets[0].options, ["Effacer ces versions", "Annuler"]);
+    assert.equal(f.archive.open(first, initial).entries.length, 4);
+    assert.equal(f.archive.open(next, initial).entries.length, 2);
+
+    consent.resolve(0);
+    await tick();
+    assert.equal(previous.revoked, true);
+    assert.deepEqual(f.archive.open(first, initial).entries, [kept]);
+    assert.deepEqual(f.archive.open(next, initial).entries, [sibling]);
+    assert.deepEqual(f.archive.open(hidden, initial), inaccessible);
+    assert.deepEqual(f.archive.open(otherAccount.scope, initial), otherAccount);
+    assert.equal(f.input().initial, "filtre");
+    assert.equal(f.latestRows().some(section => section.text === kept.before), true);
+    assert.equal(f.toasts.at(-1), "Les 2 messages ont été retirés de leurs copies locales.");
+});
+
+test("keeps all displayed copies intact when any permission or view proof changes during confirmation", async t => {
+    const cases = {
+        permission(f) { f.setGuild(secondGuild, { permissions: blockedView }); },
+        stored(f) { f.save(next, "Autre copie", 3_000, { messageId: otherMessage }); },
+        name(f) { f.setAuthor(author, { username: "nouveau", global_name: "Nouveau nom" }); },
+        account(f) { f.switchTo(owner); f.switchTo(account); },
+        navigation(f) { f.place.channelId = secondChannel; f.place.guildId = secondGuild; },
+        selection(f) { f.input().onSubmit("nouveau filtre"); },
+        dismissed(f) { f.page().onClose(); },
+        cancelled() {}
+    };
+    for (const [reason, change] of Object.entries(cases)) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { erase: true });
+            f.setAuthor(author, { username: "elodie", global_name: "Élodie" });
+            const visible = saveVersions(f, first, [version(repeatedMessage, 1_000, "Copie atelier")]);
+            saveVersions(f, next, [version(otherMessage, 2_000, "Copie laboratoire")]);
+            f.open();
+            await tick();
+            f.input().onSubmit("from:élodie");
+            await tick();
+            f.press("Regrouper par message");
+            await tick();
+            const consent = Promise.withResolvers();
+            f.decide(consent.promise);
+            f.press(eraseDisplayedTitle);
+            await tick();
+            assert.equal(f.sheets.length, 1);
+            change(f);
+            const expected = [...f.records];
+            consent.resolve(reason === "cancelled" ? 1 : 0);
+            await tick();
+            assert.deepEqual([...f.records], expected);
+            assert.deepEqual(f.archive.open(first, initial), visible);
+        });
+    }
+});
 
 test("exports an authorized off-channel saved message from the native detail and includes versions on other pages", async t => {
     const f = fixture(t, { download: true });

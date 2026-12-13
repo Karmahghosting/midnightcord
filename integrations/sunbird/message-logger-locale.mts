@@ -13,6 +13,8 @@ const journal = {
     showEvents: ["Afficher chaque événement", "Show each event", "عرض كل حدث", "Mostrar cada evento", "Показывать каждое событие", "显示每个事件"],
     exportMessage: ["Exporter ce message en JSON", "Export this message as JSON", "تصدير هذه الرسالة بصيغة JSON", "Exportar este mensaje como JSON",
         "Экспортировать это сообщение в JSON", "将此消息导出为 JSON"],
+    eraseDisplayedSavedMessages: ["Effacer les messages affichés", "Clear displayed messages", "مسح الرسائل المعروضة",
+        "Borrar los mensajes mostrados", "Удалить показанные сообщения", "清除显示的消息"],
     messageVersions: ["Versions enregistrées", "Saved versions", "النسخ المحفوظة", "Versiones guardadas", "Сохранённые версии", "已保存的版本"],
     backToLibrary: ["Retour à la bibliothèque", "Back to the library", "العودة إلى المكتبة", "Volver a la biblioteca", "Назад в библиотеку", "返回资料库"],
     imported: ["Copie issue d’un fichier local", "Copy from a local file", "نسخة من ملف محلي", "Copia de un archivo local", "Копия из локального файла", "本地文件副本"],
