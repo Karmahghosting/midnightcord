@@ -128,6 +128,15 @@ const journalConsent = {
         "Журнал хранится в памяти и очищается при выходе из канала, смене аккаунта или отключении плагина.",
         "日志仅保存在内存中，离开频道、切换账户或停用插件时会清空。"
     ],
+
+    timeline: [
+        "Des extraits masqués sont aussi disponibles dans le journal des événements.",
+        "Redacted excerpts are also available in the event log.",
+        "تتوفر مقتطفات محجوبة أيضًا في سجل الأحداث.",
+        "También hay fragmentos redactados en el registro de eventos.",
+        "Фрагменты с замаскированными данными также доступны в журнале событий.",
+        "已遮蔽敏感内容的摘录也会显示在事件日志中。"
+    ],
     start: ["Démarrer pour ce salon", "Start logging", "بدء التسجيل", "Iniciar el registro", "Начать запись", "开始记录"],
     cancel: ["Annuler", "Cancel", "إلغاء", "Cancelar", "Отмена", "取消"]
 } as const satisfies Record<string, Translation>;
@@ -141,7 +150,7 @@ export function messageLoggerConsent(language: MidnightcordLanguage, options: {
         text: [
             text(options.direct ? "direct" : "channel"), options.webhooks && text("webhooks"), options.mentions && text("mentions"),
             options.media && text("media"), options.allowlist && text("allowlist"),
-            text("limit").replace("{count}", String(options.limit)), text("retention")
+            text("limit").replace("{count}", String(options.limit)), text("retention"), !options.direct && text("timeline")
         ].filter(Boolean).join(" "),
         options: [text("start"), text("cancel")]
     };

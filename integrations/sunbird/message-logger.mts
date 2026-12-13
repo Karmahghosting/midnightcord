@@ -6,6 +6,7 @@
 import type { MidnightcordLocale } from "./auto-translate-midnightcord.mts";
 import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import { logCacheDocument, messageLogCacheRetryMs, sameLogScope, verifyMessageLogScope, type MessageLogPlace } from "./message-log-cache-scope.mts";
 import {
     createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
@@ -199,6 +200,17 @@ function safeText(value: string) {
     const routes = value.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\\\//g, "/").replace(/%2f/gi, "/");
     if (discordWebhookEndpoint.test(routes)) return messageLoggerRedactedText;
     return value.replace(/[\p{Bidi_Control}\uD800-\uDFFF]/gu, "").slice(0, 4_000).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
+const timelineLinks = /\b(?:www\.|[\p{L}\d.-]+[.\u3002\uff61][\p{L}]{2,}\b)|[a-z][a-z\d+.-]*:\/\/|\/\/\S|(?:%2f|%3a)|\/(?:ephemeral-)?attachments\//iu;
+
+function timelinePreview(value: string) {
+    const normalized = value.normalize("NFKC");
+    const compact = normalized.replace(/[\p{Cf}\p{Cc}]/gu, "");
+    if (compact.includes("||") || timelineLinks.test(compact) || safeText(compact) === messageLoggerRedactedText) return messageLoggerRedactedText;
+    const cleaned = safeText(normalized).replace(/[\p{Cf}\p{Cc}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ")
+        .replace(/<[@#][!&]?[1-9]\d{16,19}>/gu, "[mention masquée]").trim();
+    return cleaned.length > 150 ? cleaned.slice(0, 149).replace(/[\uD800-\uDBFF]$/u, "") + "…" : cleaned;
 }
 
 export function registerMessageLogger(host: Host, preferences: LoggerPreferences = {}) {
@@ -1778,6 +1790,30 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         })
     ];
 
+    const timeline: EventTimelineSource = async accountId => {
+        const expected = journal;
+        if (!expected || expected.scope.accountId !== accountId || expected.scope.guildId === null || !current(expected)) return;
+        const scope = { ...expected.scope, guildId: expected.scope.guildId };
+        const mayShow = (entry: MessageLogEntry) => !entry.imported && expected.events.includes(entry)
+            && (!entry.authorId || !ignoresAuthor(expected, entry.authorId))
+            && !(entry.kind === "edit" && settings.messageLoggerIgnoreSelfEdits && entry.authorId === scope.accountId);
+        const scopeReady = () => current(expected) && !inlineScopeCheck;
+        const authorize = async (entries: readonly MessageLogEntry[]) => {
+            if (!scopeReady()) return;
+            if (await verifyMessageLoggerCapture(cache, scope, expected.excludedChannels) !== "verified" || !scopeReady()) return;
+            if (await verifyMessageLogLibraryChannel(cache, scope) && scopeReady()) return entries.filter(mayShow);
+        };
+        const language = journalLanguage();
+        return makeEventTimelineSnapshot("messages", [...expected.events].filter(mayShow), entry => {
+            const before = timelinePreview(entry.before);
+            const after = entry.kind === "edit" && entry.after !== undefined ? timelinePreview(entry.after) : undefined;
+            const summarize = (label: "before" | "after" | "lastText", value: string) => value && messageLoggerLabel(language, label) + " · " + value;
+            const detail = after === undefined ? summarize("lastText", before)
+                : [summarize("before", before), summarize("after", after)].filter(Boolean).join(" · ");
+            return { at: entry.timestamp, title: messageLoggerLabel(language, entry.kind === "edit" ? "edited" : "deleted"), detail: detail || undefined };
+        }, scopeReady, mayShow, authorize);
+    };
+
     const removeCommand = commands.register({
         name: "midnightcord-journal", description: "Gérer le journal local du salon actif",
         subcommands: [
@@ -1828,6 +1864,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     return {
         get title() { return messageLoggerLabel(journalLanguage(), "journal"); },
         get description() { return messageLoggerLabel(journalLanguage(), "description"); },
+        timeline,
         buttons: [
             { get label() { return messageLoggerLabel(journalLanguage(), "open"); }, onPress: openJournal },
             ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true

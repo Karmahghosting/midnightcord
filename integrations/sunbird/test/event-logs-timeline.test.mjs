@@ -343,3 +343,28 @@ test("does not commit read acknowledgments from stale views or export notificati
     assert.deepEqual(f.downloads, []);
     assert.match(f.toasts.at(-1), /marqués comme lus/u);
 });
+
+test("filters to the Messages category and exports its displayed excerpts after verification", async t => {
+    const messages = source("messages", [["Message modifié", 1, "Avant · Bonjour · Après · Salut"],
+        ["Message supprimé", 2, "Dernier texte enregistré · Salut"]]);
+    const mentions = source("mentions", [["Mention directe", 3, "Autre source"]]);
+    const f = fixture(t, [messages, mentions]);
+    f.open();
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Mention directe", "Message supprimé", "Message modifié"]);
+    const choice = Promise.withResolvers();
+    f.deferChoice(choice.promise);
+    f.press("Filtrer par catégorie");
+    const index = f.prompts.at(-1).options.indexOf("Messages");
+    assert.ok(index > 0);
+    choice.resolve(index);
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Message supprimé", "Message modifié"]);
+    f.press(exportTitle);
+    await tick();
+    assert.match(f.prompts.at(-1).text, /détails affichés/u);
+    assert.deepEqual(f.downloads[0].text.trimEnd().split("\r\n"), [
+        "2026-12-12T10:00:02.000Z\tMessages\tMessage supprimé\tDernier texte enregistré · Salut",
+        "2026-12-12T10:00:01.000Z\tMessages\tMessage modifié\tAvant · Bonjour · Après · Salut"
+    ]);
+});

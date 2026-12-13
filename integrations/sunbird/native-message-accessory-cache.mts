@@ -76,6 +76,7 @@ const headerFields = [
     "'pinned', JSON(CASE WHEN JSON_TYPE(source.doc, '$.pinned') = 'true' THEN 'true' ELSE 'false' END)",
     "'author', JSON_OBJECT('id', " + boundedText("source.doc", "author.id", 20) +
         ", 'bot', JSON(CASE WHEN JSON_TYPE(source.doc, '$.author.bot') = 'true' THEN 'true' ELSE 'false' END)" +
+        ", 'system', JSON(CASE WHEN JSON_TYPE(source.doc, '$.author.system') = 'true' THEN 'true' ELSE 'false' END)" +
         ", 'public_flags', CASE WHEN JSON_TYPE(source.doc, '$.author.public_flags') = 'integer' THEN JSON_EXTRACT(source.doc, '$.author.public_flags') END)",
     "'webhook_id', " + boundedText("source.doc", "webhook_id", 20),
     "'application_id', CASE WHEN COALESCE(JSON_TYPE(source.doc, '$.application_id'), 'null') <> 'null' THEN JSON('true') END",

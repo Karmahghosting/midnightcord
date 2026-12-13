@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
 import { build } from "esbuild";
@@ -33,7 +34,7 @@ const { outputFiles } = await build({
     }
 });
 
-function start(t, initialSettings, { direct = false, approveJournal = false } = {}) {
+function start(t, initialSettings, { direct = false, approveJournal = false, readProfile } = {}) {
     const db = new DatabaseSync(":memory:");
     for (const table of ["meta", "guilds", "channels", "messages"]) {
         db.exec(`CREATE TABLE ${table} (k TEXT NOT NULL PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`);
@@ -72,6 +73,7 @@ function start(t, initialSettings, { direct = false, approveJournal = false } = 
             return Object.fromEntries(Object.entries(spec).map(([field, setting]) => [field, initialSettings[field] ?? setting.default]));
         } },
         commands: { register: noop },
+        ...(readProfile && { discord: { getForForeground: readProfile } }),
         gateway,
         on(signal, callback) {
             const registered = listeners.get(signal) ?? [];
@@ -180,6 +182,33 @@ test("the built Desktop bundle renders both timestamp formats from the minimal n
     const headers = await f.draw(messageId, "header");
     assert.deepEqual(headers.map(item => item.text).sort(), ["12:34:56.789", "Horloge 12/12/2026 12:34:56.789"]);
     assert.equal(f.queryCount, 1, "the two timestamp renderers share the same scoped header read");
+});
+
+test("the built Desktop bundle renders opted-in pronouns in the native header from the exact selected author", async t => {
+    const calls = [];
+    const f = start(t, { userMessagesPronounsEnabled: true, userMessagesPronounsFormat: "LOWERCASE" }, {
+        async readProfile(owner, path) {
+            calls.push([owner, path]);
+            return { ok: true, status: 200, text: () => JSON.stringify({
+                user: { id: author },
+                user_profile: { pronouns: "Global" },
+                guild_member_profile: { guild_id: guild, pronouns: "Elle/She" }
+            }) };
+        }
+    });
+    const message = f.message(messageId, "Message de vérification");
+    f.message(foreignMessage, "Autre salon", { room: otherChannel });
+    f.message(hiddenMessage, "Message système", { author: { id: author, system: true } });
+    assert.equal(f.schema.userMessagesPronounsAutoLookup.default, false);
+    assert.deepEqual(await f.draw(messageId, "header"), []);
+    assert.deepEqual(calls, []);
+    await f.pressMessageAction("Afficher les pronoms de cet auteur", message);
+    await waitForImmediate();
+    assert.deepEqual(calls, [[account, `/users/${author}/profile?with_mutual_guilds=false&guild_id=${guild}`]]);
+    assert.deepEqual(await f.draw(messageId, "header"), [{ text: "• elle/she" }]);
+    assert.deepEqual(await f.draw(foreignMessage, "header"), []);
+    assert.deepEqual(await f.draw(hiddenMessage, "header"), []);
+    assert.deepEqual(calls, [[account, `/users/${author}/profile?with_mutual_guilds=false&guild_id=${guild}`]]);
 });
 
 const colors = { messageColorsEnabled: true };

@@ -11,7 +11,8 @@ const categories = {
     moderation: "Modération du serveur",
     relationships: "Relations Discord",
     timeouts: "Exclusions temporaires",
-    voice: "Appel vocal"
+    voice: "Appel vocal",
+    messages: "Messages"
 };
 type Category = keyof typeof categories;
 type Summary = { at: number; title: string; detail?: string; };
@@ -295,7 +296,7 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
             try {
                 if (!await verify(expected, contributing)) return;
                 const choice = await ask({
-                    title: exportTitle, text: "Enregistrer les heures, les événements et les noms affichés pour ce filtre dans un fichier texte local ?",
+                    title: exportTitle, text: "Enregistrer les heures, les événements et les détails affichés pour ce filtre dans un fichier texte local ?",
                     options: ["Continuer vers l’enregistrement", "Annuler"]
                 });
                 if (choice !== 0 || !await verify(expected, contributing)) return;

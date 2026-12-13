@@ -158,6 +158,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     Ingtoninator: "ingtoninatorEnabled",
     ShowBadgesInChat: "showBadgesInChatEnabled",
     ShowMeYourName: "showMeYourNameEnabled",
+    UserMessagesPronouns: "userMessagesPronounsEnabled",
     ShowTimeoutDuration: "showTimeoutDurationEnabled",
     Abbreviation: "abbreviationEnabled",
     MessageColors: "messageColorsEnabled",
@@ -183,6 +184,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     AutoCorrect: { language: ["en", "fr", "es", "de", "it", "pt"], aggressiveness: ["low", "medium", "high"] },
     Translate: { receivedOutput: ["fr", "en", "es", "de", "it", "pt", "nl", "pl", "ja", "ko", "zh-CN", "zh"] },
     LastSeen: { language: ["en", "fr"] },
+    UserMessagesPronouns: { pronounsFormat: ["LOWERCASE", "CAPITALIZED"] },
     Quoter: { quoteFont: ["M PLUS Rounded 1c", "Open Sans", "Momo Signature", "Lora", "Merriweather"] },
     GoogleThat: { defaultEngine: [
         "Google", "Bing", "Yahoo", "DuckDuckGo", "Baidu", "Yandex", "Ecosia", "Ask", "AOL", "LetMeGoogleThatForYou"
@@ -302,6 +304,8 @@ export const portableSettingFields = [
     { plugin: "ShowMeYourName", option: "removeDuplicates", key: "showMeYourNameRemoveDuplicates" },
     { plugin: "ShowMeYourName", option: "includedNames", key: "showMeYourNameIncludedNames", validateText: isAuthorNameTemplate },
     { plugin: "ShowMeYourName", option: "nameSeparator", key: "showMeYourNameNameSeparator", validateText: isAuthorNameSeparator },
+    { plugin: "UserMessagesPronouns", option: "pronounsFormat", key: "userMessagesPronounsFormat", choices: portableChoices.UserMessagesPronouns.pronounsFormat },
+    { plugin: "UserMessagesPronouns", option: "showSelf", key: "userMessagesPronounsShowSelf" },
     { plugin: "MarkdownTables", option: "hideToggle", key: "markdownTablesHideToggle" },
     { plugin: "Declutter", option: "removeGiftButton", key: "declutterRemoveGiftButton" },
     { plugin: "Declutter", option: "removeShopAboveDms", key: "declutterRemoveShopAboveDms", legacyOption: "removeShopAboveDM" },

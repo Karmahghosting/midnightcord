@@ -37,6 +37,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
+    let timelinePermission, timelineBarrier;
     let categoryExcluded = false;
     let writingFails = false;
     const module = registerMessageLogger({
@@ -65,6 +66,17 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         stores: { async sql(
             query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
         ) {
+            if (query.includes("AS guildRoles")) {
+                assert.equal(user, account);
+                assert.equal(selectedChannel, channel);
+                assert.equal(selectedGuild, guild);
+                if (timelineBarrier) await timelineBarrier;
+                return timelinePermission === undefined ? [] : [{
+                    owner: author, memberRoles: JSON.stringify([guild]), count: 1,
+                    guildRoles: JSON.stringify([{ id: guild, permissions: timelinePermission }]),
+                    overwrites: "[]", channelName: "atelier", guildName: "labo"
+                }];
+            }
             if (messageId === undefined) {
                 if (cacheChannel === undefined) {
                     assert.match(query, /FROM meta WHERE k = 'me'/u);
@@ -157,6 +169,8 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             return !!setting;
         },
         setCacheAvailable(value) { cacheAvailable = value; },
+        setTimelinePermission(value) { timelinePermission = value; },
+        holdTimelinePermission(promise) { timelineBarrier = promise; },
         setCategoryExcluded(value) { categoryExcluded = value; },
         failStorageWrites(value) { writingFails = value; },
         onRetry(handler) { retry = handler; },
@@ -3275,4 +3289,94 @@ test("shows and searches only the verified attachment revision in the active jou
     assert.equal(f.pages.at(-1).title, "Historique enregistré de ce salon");
     assert.deepEqual(f.pages.at(-1).sections.filter(section => section.title === "Pièces jointes enregistrées").map(section => section.text),
         ["final.webm · Vidéo · 1536 B", "final.webm · Vidéo · 1536 B"]);
+});
+
+test("projects only confirmed live message edits and deletions into the unified journal", async () => {
+    const f = fixture({ enabled: true }, new Map());
+    f.setTimelinePermission("66560");
+    assert.equal(await f.module.timeline(account), undefined);
+    f.openInSettings();
+    await f.tick();
+    assert.match(f.prompt.sheet.text, /extraits masqués.*journal des événements/u);
+    assert.equal(await f.module.timeline(account), undefined);
+    f.prompt.decide(0);
+    await f.tick();
+
+    f.makeRecord("Avant <@" + author + ">");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après la modification", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    const opaque = "623456789012345678";
+    f.makeRecord("Un document https://private.example/path?secret=private", null, opaque);
+    f.emit("create", { id: opaque });
+    await f.tick();
+    f.makeRecord("x".repeat(300), later, opaque);
+    f.emit("edit", { id: opaque, edited_timestamp: later });
+    await f.tick();
+    const snapshot = await f.module.timeline(account);
+    assert.equal(snapshot.category, "messages");
+    const rows = snapshot.rows.map(({ title, detail }) => ({ title, detail }));
+    assert.equal(rows[2].title, "Message modifié");
+    assert.equal(rows[2].detail, "Avant · Avant [mention masquée] · Après · Après la modification");
+    assert.equal(rows[1].title, "Message supprimé");
+    assert.equal(rows[1].detail, "Dernier texte enregistré · Après la modification");
+    assert.equal(rows[0].detail, "Avant · [texte sensible masqué] · Après · " + "x".repeat(149) + "…");
+    assert.doesNotMatch(JSON.stringify(rows), /private|523456789012345678|423456789012345678/u);
+    assert.equal(await f.module.timeline(author), undefined);
+    assert.ok(await snapshot.verify());
+
+    f.setTimelinePermission("1024");
+    assert.equal(await f.module.timeline(account), undefined);
+    assert.equal(await snapshot.verify(), false);
+    f.setTimelinePermission("66560");
+    f.run("effacer");
+    assert.equal(snapshot.current(), false);
+    assert.equal(await f.module.timeline(account), undefined);
+    f.unload();
+});
+
+test("discards a unified projection when switching accounts before its permission witness returns", async () => {
+    const f = fixture({ enabled: true });
+    f.setTimelinePermission("66560");
+    await f.start();
+    f.makeRecord("Avant");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    const barrier = Promise.withResolvers();
+    f.holdTimelinePermission(barrier.promise);
+    const pending = f.module.timeline(account);
+    await f.tick();
+    f.switchTo(author);
+    f.switchTo(account);
+    barrier.resolve();
+    assert.equal(await pending, undefined);
+    assert.equal(await f.module.timeline(account), undefined);
+    f.unload();
+});
+
+test("keeps the existing private message journal restricted to its own native history", async () => {
+    const f = fixture({ enabled: true });
+    f.setTimelinePermission("66560");
+    f.navigate(channel, null);
+    f.setPrivateChannels(true);
+    await f.start();
+    f.makeRecord("Message privé");
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    f.makeRecord("Révision privée", edited);
+    f.emit("edit", { guild_id: undefined, edited_timestamp: edited });
+    await f.tick();
+    f.run("afficher");
+    assert.match(JSON.stringify(f.pages.at(-1)), /Révision privée/u);
+    assert.equal(await f.module.timeline(account), undefined);
+    f.unload();
 });

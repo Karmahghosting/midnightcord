@@ -86,6 +86,7 @@ import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
+import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
@@ -151,10 +152,19 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
         [registerEventLogsVoice(host), "eventLogsVoiceEnabled"]
     ];
+    const messageLogger = registerMessageLogger(host, {
+        ...preferences.MessageLogger,
+        ignoreWebhooks: preferences.MessageLoggerEnhanced?.ignoreWebhooks,
+        cacheLimit: preferences.MessageLoggerEnhanced?.cacheLimit,
+        sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
+        pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
+    });
+    const eventSources = eventLogs.flatMap(([module]) => module?.timeline ? [module.timeline] : []);
+    if (messageLogger?.timeline) eventSources.push(messageLogger.timeline);
     return [
         ...desktopTools,
         ...eventLogs,
-        [registerEventLogsTimeline(host, eventLogs.flatMap(([module]) => module?.timeline ? [module.timeline] : []))],
+        [registerEventLogsTimeline(host, eventSources)],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host, preferences.ExpressionCloner), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
@@ -176,13 +186,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
-        [registerMessageLogger(host, {
-            ...preferences.MessageLogger,
-            ignoreWebhooks: preferences.MessageLoggerEnhanced?.ignoreWebhooks,
-            cacheLimit: preferences.MessageLoggerEnhanced?.cacheLimit,
-            sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
-            pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
-        }), "messageLoggerEnabled"],
+        [messageLogger, "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],
         [registerMessagePeek(host, preferences.MessagePeek, privacyShield?.mayShowMessagePreviews), "messagePeekEnabled"],
         [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
@@ -221,6 +225,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             preferences.Translate), "translateReceivedEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
+        [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
+            preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],
         [registerWaitForSlot(host, preferences.WaitForSlot), "waitForSlotEnabled"],
