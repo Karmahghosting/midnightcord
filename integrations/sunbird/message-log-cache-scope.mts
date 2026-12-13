@@ -34,6 +34,11 @@ export const verifiedLogChannel = exactLogChannel + `
         AND JSON_EXTRACT(channel.doc, '$.type') = 0
 )`;
 
+export const verifiedVoiceLogChannel = exactLogChannel + `
+        AND (JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(channel.doc, '$.guild_id') AS TEXT) = ?4)
+        AND JSON_EXTRACT(channel.doc, '$.type') = 2
+)`;
+
 export const verifiedPrivateLogChannel = exactLogChannel + `
         AND ?4 = '' AND JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL
         AND JSON_EXTRACT(channel.doc, '$.type') IN (1, 3)

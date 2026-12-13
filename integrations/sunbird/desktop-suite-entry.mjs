@@ -86,6 +86,7 @@ import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
 import { registerVoiceDictation } from "./voice-dictation.mts";
+import { registerWaitForSlot } from "./wait-for-slot.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
 import { registerWordBomb } from "./word-bomb.mts";
@@ -211,6 +212,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],
+        [registerWaitForSlot(host, preferences.WaitForSlot), "waitForSlotEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS

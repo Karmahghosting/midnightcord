@@ -87,7 +87,7 @@ function sameScope(left: Scope, right: Scope | undefined) {
     return left.accountId === right?.accountId && left.guildId === right.guildId;
 }
 
-export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () => boolean) {
+export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () => boolean, showCounts = true) {
     const { ui, gateway, stores } = host;
     if (host.platform !== "windows" || ui.supportsVisibleChannelDecorationContext !== true || !gateway?.guildCreate
         || !gateway.voiceStateUpdate || typeof host.hook !== "function" || typeof ui.currentPlace !== "function"
@@ -117,6 +117,7 @@ export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () =
     }
 
     function redraw(channelId?: string) {
+        if (!showCounts) return;
         try { decorator?.update?.(channelId); } catch { }
     }
 
@@ -180,7 +181,7 @@ export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () =
         const expected = realm;
         if (expected?.rooms.get(channelId) !== "visible") return null;
         const count = expected.counts.get(channelId);
-        return count ? `${count} en vocal` : null;
+        return showCounts && count ? `${count} en vocal` : null;
     }
 
     function count(expected: Realm, id: string, delta: number) {
@@ -337,5 +338,12 @@ export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () =
         active = false;
         refresh();
     });
-    return { refresh };
+    function occupancy(scope: Scope, channel: string) {
+        const expected = realm;
+        if (!expected || !sameScope(scope, expected) || !current(expected)
+            || expected.rooms.get(channel) !== "visible" || !expected.seeded.has(channel)) return;
+        return { count: expected.counts.get(channel) ?? 0, joined: expected.participants.get(scope.accountId) === channel };
+    }
+
+    return { refresh, occupancy };
 }

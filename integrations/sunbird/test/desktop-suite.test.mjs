@@ -14,7 +14,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativePageInput,
+    nativePageInput, visibleVoiceRows = false,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -109,6 +109,7 @@ async function startFixture(entry, {
         gateway: {
             messageCreate: managedMessageAlerts ? "messageCreate" : {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
+            ...(visibleVoiceRows && { guildCreate: "guildCreate" }),
             ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
             ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
             ...(logEvents && {
@@ -120,7 +121,7 @@ async function startFixture(entry, {
         on(signal, listener) {
             if (signal === "voiceStateUpdate" || (managedMessageAlerts && signal === "messageCreate")) registerEvent(signal, listener);
         },
-        ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts) && {
+        ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts || visibleVoiceRows) && {
             hook(signal, handlers) { registerEvent(signal, handlers.after); }
         }),
         sleep(ms) { return waitFor ? waitFor(ms) : new Promise(() => {}); },
@@ -137,6 +138,7 @@ async function startFixture(entry, {
         },
         ui: {
             ...replyDrafts,
+            ...(visibleVoiceRows && { supportsVisibleChannelDecorationContext: true }),
             ...(openSpotifyResource && { openSpotifyResource }),
             ...(openSteamStoreApp && { openSteamStoreApp }),
             ...(openTelegramUsername && { openTelegramUsername }),
@@ -697,6 +699,20 @@ test("Vencord migration is reachable in native settings and in Backpack", async 
     assert.equal(backups.length, 1);
     assert.equal(backups[0].settings.plugins.UnitConverter.myUnits, "metric");
     assert.equal(f.values.unitConverterUnits, "imperial");
+});
+
+test("the desktop bundle restores WaitForSlot into native settings without starting a queue", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        visibleVoiceRows: true,
+        voiceUpdates: true,
+        initialPreferences: { WaitForSlot: { enabled: true, autoJoin: true } }
+    });
+    assert.equal(f.descriptor.waitForSlotEnabled.type, "switch");
+    assert.equal(f.values.waitForSlotEnabled, true);
+    assert.equal(f.descriptor.waitForSlotCancel.type, "button");
+    assert.ok(f.menuActions.some(item => item.target === "channel" && item.label === "Attendre une place en vocal"));
+    assert.equal(f.queryCalls.length, 0);
+    assert.equal(f.descriptor.waitForSlotAutoJoin, undefined);
 });
 
 test("cache-backed modules expose native switches and ServerSearch works from the composer and server list", async () => {

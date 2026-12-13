@@ -93,6 +93,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ReportServer: "reportServerEnabled",
     ServerSearch: "serverSearchEnabled",
     VoiceChannelSearch: "voiceChannelSearchEnabled",
+    WaitForSlot: "waitForSlotEnabled",
     ReviewDB: "reviewDbEnabled",
     WriteUpperCase: "writeUpperCaseEnabled",
     WhoReacted: "whoReactedEnabled",
