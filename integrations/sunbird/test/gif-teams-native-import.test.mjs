@@ -94,7 +94,7 @@ test("lacks any import automation with the read-only capability or incomplete de
 test("a one-GIF import reserves against simultaneous manual clicks and automatic sharing", async t => {
     const pending = Promise.withResolvers();
     const shared = gif("one");
-    const f = fixture({ items: [shared], writer: () => pending.promise });
+    const f = fixture({ items: [shared], writer: () => pending.promise, readFavorites: () => [shared] });
     t.after(f.stop);
     const first = f.controller.addOne(f.session, shared);
     assert.equal(await f.controller.addOne(f.session, shared), "reserved");
@@ -102,9 +102,11 @@ test("a one-GIF import reserves against simultaneous manual clicks and automatic
     assert.equal(f.start(), true);
     await drain();
     assert.equal(f.writes().length, 1);
-    pending.resolve("added");
-    assert.equal(await first, "added");
-    assert.deepEqual(f.ledger.filterAutomatic(account, [shared]), []);
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "favorites"), []);
+    // A competing snapshot must not override this definitive acknowledgement.
+    pending.resolve("already-present");
+    assert.equal(await first, "already-present");
+    assert.deepEqual(f.ledger.filterAutomatic(account, [shared]), [shared]);
     assert.deepEqual(f.counts, []);
 });
 
@@ -239,6 +241,90 @@ test("manual readback requires the exact URL and rejects an account switch while
     const confirmed = fixture({ writer, readFavorites: () => [first] });
     assert.equal(await confirmed.controller.addOne(confirmed.session, first), "already-present");
     assert.deepEqual(confirmed.ledger.filterAutomatic(account, [first]), []);
+});
+
+test("a fresh worker settles persisted receipts from one native snapshot without replaying or counting them", async t => {
+    const first = gif("known-after-switch");
+    const second = gif("known-after-restart");
+    const missing = gif("possibly-removed");
+    const fresh = gif("fresh");
+    const old = fixture({ writer: () => Promise.reject(new Error("Lost acknowledgement")) });
+    for (const item of [first, second, missing]) await assert.rejects(old.controller.addOne(old.session, item));
+    const retry = fixture({
+        data: old.data,
+        items: [first, second, missing, fresh],
+        readFavorites: () => [first, second, { ...missing, url: gif("different-url").url }]
+    });
+    t.after(retry.stop);
+    assert.equal(retry.start(otherAccount), false);
+    assert.equal(retry.start(), true);
+    await drain();
+    assert.deepEqual(retry.calls.filter(([kind]) => kind === "favorites"), [["favorites", account]]);
+    assert.deepEqual(retry.writes().map(call => call[2].url), [fresh.url]);
+    assert.deepEqual(retry.counts, [1]);
+    assert.deepEqual([...old.data.values()][0].entries.map(([, status]) => status), ["added", "added", "reserved", "added"]);
+    assert.deepEqual(retry.ledger.filterAutomatic(account, [first, second, missing, fresh]), []);
+    assert.deepEqual(retry.ledger.filterAutomatic(otherAccount, [first, second, missing, fresh]), [first, second, missing, fresh]);
+    assert.equal(retry.controller.isEnabled(teamId), true);
+});
+
+test("a manual retry can confirm an earlier interrupted write without attempting it again", async () => {
+    const shared = gif("interrupted");
+    const acknowledgement = Promise.withResolvers();
+    const previous = fixture({ writer: () => acknowledgement.promise });
+    const interrupted = previous.controller.addOne(previous.session, shared);
+    previous.switchTo(otherAccount);
+    acknowledgement.resolve("added");
+    assert.equal(await interrupted, "stale");
+    assert.deepEqual([...previous.data.values()][0].entries.map(([, status]) => status), ["reserved"]);
+
+    const retry = fixture({ data: previous.data, readFavorites: () => [shared] });
+    assert.equal(await retry.controller.addOne(retry.session, shared), "already-present");
+    assert.deepEqual(retry.writes(), []);
+    assert.deepEqual(retry.counts, []);
+    assert.deepEqual([...retry.data.values()][0].entries.map(([, status]) => status), ["added"]);
+    assert.deepEqual(retry.ledger.filterAutomatic(account, [shared]), []);
+});
+
+test("lost authorization while confirming an earlier receipt prevents both settlement and fresh writes", async () => {
+    const shared = gif("possibly-added");
+    const old = fixture({ writer: () => Promise.reject(new Error("Lost acknowledgement")) });
+    await assert.rejects(old.controller.addOne(old.session, shared));
+    for (const stop of ["switch", "revoke", "stop"]) {
+        const deferred = Promise.withResolvers();
+        const retry = fixture({ data: old.data, items: [shared, gif("fresh")], readFavorites: () => deferred.promise });
+        assert.equal(retry.start(), true);
+        await drain();
+        assert.deepEqual(retry.calls.at(-1), ["favorites", account]);
+        if (stop === "switch") retry.switchTo(otherAccount);
+        else if (stop === "revoke") retry.revoke();
+        else retry.stop();
+        deferred.resolve([shared]);
+        await drain();
+        assert.deepEqual(retry.writes(), []);
+        assert.deepEqual(retry.counts, []);
+        assert.deepEqual([...retry.data.values()][0].entries.map(([, status]) => status), ["reserved"]);
+        assert.equal(retry.controller.isEnabled(teamId), false);
+    }
+});
+
+test("a failed native readback retains the earlier receipt and lets new GIFs import", async t => {
+    const shared = gif("possibly-added");
+    const fresh = gif("fresh");
+    const old = fixture({ writer: () => Promise.reject(new Error("Lost acknowledgement")) });
+    await assert.rejects(old.controller.addOne(old.session, shared));
+    const retry = fixture({
+        data: old.data,
+        items: [shared, fresh],
+        readFavorites() { throw new Error("Unreadable native favorites"); }
+    });
+    t.after(retry.stop);
+    assert.equal(retry.start(), true);
+    await drain();
+    assert.deepEqual(retry.writes().map(call => call[2].url), [fresh.url]);
+    assert.deepEqual(retry.counts, [1]);
+    assert.deepEqual([...retry.data.values()][0].entries.map(([, status]) => status), ["reserved", "added"]);
+    assert.deepEqual(retry.messages, []);
 });
 
 test("transient page reads preserve the authorized cursor with a bounded delay and no duplicate native add", async () => {

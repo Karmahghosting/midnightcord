@@ -47,6 +47,7 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
     if (typeof storage?.get !== "function" || typeof storage.set !== "function") return;
     const get = storage.get.bind(storage);
     const set = storage.set.bind(storage);
+    const active = new Map<string, Reservation>();
 
     function key(accountId: string) {
         if (!isCloudAccountId(accountId)) throw new ImportLedgerError("Compte Discord indisponible.");
@@ -71,9 +72,10 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
         return entries;
     }
 
-    function write(accountId: string, entries: Map<string, Receipt>, id: string, expected: Receipt | undefined) {
+    function write(accountId: string, entries: Map<string, Receipt>, ids: readonly string[]) {
         set(key(accountId), { version: 1, entries: [...entries] });
-        if (read(accountId).get(id) !== expected) throw new ImportLedgerError("Impossible de protéger l’historique local des GIF reçus.");
+        const saved = read(accountId);
+        if (ids.some(id => saved.get(id) !== entries.get(id))) throw new ImportLedgerError("Impossible de protéger l’historique local des GIF reçus.");
     }
 
     return {
@@ -89,19 +91,50 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
             const id = digest(url);
             const entries = read(accountId);
             const previous = entries.get(id);
-            if (previous === "reserved" || (previous && !manual)) return;
+            const activeKey = accountId + ":" + id;
+            if (active.has(activeKey) || previous === "reserved" || (previous && !manual)) return;
             if (!previous && entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
             entries.set(id, "reserved");
-            write(accountId, entries, id, "reserved");
-            return { id, previous };
+            const reservation = { id, previous };
+            active.set(activeKey, reservation);
+            try { write(accountId, entries, [id]); }
+            catch (error) {
+                active.delete(activeKey);
+                throw error;
+            }
+            return reservation;
         },
-        confirm(accountId: string, { id, previous }: Reservation, result: AddFavoriteResult) {
+        confirm(accountId: string, reservation: Reservation, result: AddFavoriteResult) {
+            const { id, previous } = reservation;
+            if (active.get(accountId + ":" + id) !== reservation) return;
             const entries = read(accountId);
             if (entries.get(id) !== "reserved") return;
             const status = result === "added" || previous === "added" ? "added" : result === "already-present" ? "seen" : previous;
             if (status) entries.set(id, status);
             else entries.delete(id);
-            write(accountId, entries, id, status);
+            write(accountId, entries, [id]);
+        },
+        release(accountId: string, reservation: Reservation) {
+            const activeKey = accountId + ":" + reservation.id;
+            if (active.get(activeKey) === reservation) active.delete(activeKey);
+        },
+        pending(accountId: string, gifs: readonly GifInput[]) {
+            const entries = read(accountId);
+            return new Set(gifs.filter(gif => {
+                const id = digest(gif.url);
+                return entries.get(id) === "reserved" && !active.has(accountId + ":" + id);
+            }).map(gif => gif.url));
+        },
+        confirmObserved(accountId: string, urls: ReadonlySet<string>) {
+            const entries = read(accountId);
+            const changed: string[] = [];
+            for (const url of urls) {
+                const id = digest(url);
+                if (entries.get(id) !== "reserved" || active.has(accountId + ":" + id)) continue;
+                entries.set(id, "added");
+                changed.push(id);
+            }
+            if (changed.length) write(accountId, entries, changed);
         }
     };
 }
@@ -167,33 +200,57 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         catch { return false; }
     }
 
+    async function reconcilePendingFavorites(accountId: string, gifs: readonly GifInput[], isCurrent: () => boolean) {
+        if (!reader || !gifs.length || !isCurrent()) return;
+        const pending = receipts.pending(accountId, gifs);
+        if (!pending.size) return;
+        let observed;
+        try { observed = await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows); }
+        catch { return; }
+        if (!observed || !isCurrent()) return;
+        const confirmed = new Set(observed.gifs.map(gif => gif.url).filter(url => pending.has(url)));
+        // Only positive evidence can settle a receipt. A missing GIF may have been manually removed.
+        // Its origin is unknown, so a confirmed GIF stays excluded from automatic sharing.
+        if (confirmed.size) receipts.confirmObserved(accountId, confirmed);
+        return confirmed;
+    }
+
     async function addFavorite(selected: WriteScope, gif: GifInput, isCurrent: () => boolean, manual = false) {
         if (!isCurrent()) return "stale";
         const { accountId } = selected;
         const receipt = receipts.reserve(accountId, gif.url, manual);
-        if (!receipt) return "reserved";
-        if (!isCurrent()) {
-            // Nothing reached the native writer, so this receipt may be retried.
-            receipts.confirm(accountId, receipt, "unsupported");
-            return "stale";
+        if (!receipt) {
+            if (!manual) return "reserved";
+            const observed = await reconcilePendingFavorites(accountId, [gif], isCurrent);
+            if (!isCurrent()) return "stale";
+            return observed?.has(gif.url) ? "already-present" : "reserved";
         }
-        let result: unknown;
-        try { result = await add(accountId, gif); }
-        catch { }
-        const stillCurrent = isCurrent();
-        if (!stillCurrent && !maySettleReceipt(selected)) return "stale";
-        if (result === "added" || result === "already-present" || result === "unsupported") {
-            receipts.confirm(accountId, receipt, result);
-            return stillCurrent ? result : "stale";
+        try {
+            if (!isCurrent()) {
+                // Nothing reached the native writer, so this receipt may be retried.
+                receipts.confirm(accountId, receipt, "unsupported");
+                return "stale";
+            }
+            let result: unknown;
+            try { result = await add(accountId, gif); }
+            catch { }
+            const stillCurrent = isCurrent();
+            if (!stillCurrent && !maySettleReceipt(selected)) return "stale";
+            if (result === "added" || result === "already-present" || result === "unsupported") {
+                receipts.confirm(accountId, receipt, result);
+                return stillCurrent ? result : "stale";
+            }
+            if (!stillCurrent) return "stale";
+            // An ambiguous reply permits a readback only. Keep the reservation if presence cannot be verified.
+            const observed = reader && await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows);
+            if (!isCurrent()) return "stale";
+            if (!observed || !observed.gifs.some(item => item.url === gif.url)) throw new Error();
+            // Presence is proven, but authorship of the favorite is unknown. Keep it out of automatic re-sharing.
+            receipts.confirm(accountId, receipt, "added");
+            return "already-present";
+        } finally {
+            receipts.release(accountId, receipt);
         }
-        if (!stillCurrent) return "stale";
-        // An ambiguous reply permits a readback only. Keep the reservation if presence cannot be verified.
-        const observed = reader && await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows);
-        if (!isCurrent()) return "stale";
-        if (!observed || !observed.gifs.some(item => item.url === gif.url)) throw new Error();
-        // Presence is proven, but authorship of the favorite is unknown. Keep it out of automatic re-sharing.
-        receipts.confirm(accountId, receipt, "added");
-        return "already-present";
     }
 
     function notify(message: string) {
@@ -266,13 +323,15 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         }
         selected.readFailures = 0;
         const { gifs } = normalizeSunbirdGifRows(items.filter(item => received.senders.has(item?.memberId)));
+        const candidates = gifs.filter(gif => gif.src);
+        const isCurrent = () => current(selected);
+        await reconcilePendingFavorites(selected.accountId, candidates, isCurrent);
         let added = 0;
         let unsupported = false;
         try {
-            for (const gif of gifs) {
-                if (!current(selected)) break;
-                if (!gif.src) continue;
-                const result = await addFavorite(selected, gif, () => current(selected));
+            for (const gif of candidates) {
+                if (!isCurrent()) break;
+                const result = await addFavorite(selected, gif, isCurrent);
                 if (result === "stale") break;
                 if (result === "unsupported") { unsupported = true; break; }
                 if (result === "added") added++;
