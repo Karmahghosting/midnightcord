@@ -30,10 +30,11 @@ const liveEraseButtons = page => page.sections.flatMap(section => section.button
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale, commandSupport = true) {
     const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
     const pages = [], replies = [], reads = [], notices = [], records = new Map();
-    const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [];
+    const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [], authorLookups = [];
+    const authorNames = new Map();
     let place = { currentUserId: account, channelId: channel, guildId: guild };
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
@@ -62,7 +63,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             for (const [key, spec] of Object.entries(schema)) settings[key] = spec.default;
             return settings;
         } },
-        commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
+        ...(commandSupport && { commands: { register(spec) { command = spec; return () => { command = undefined; }; } } }),
         stores: { async sql(
             query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
         ) {
@@ -71,10 +72,16 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
                 assert.equal(selectedChannel, channel);
                 assert.equal(selectedGuild, guild);
                 if (timelineBarrier) await timelineBarrier;
+                let authors;
+                if (query.includes("AS authors")) {
+                    const requested = JSON.parse(excludedChannels);
+                    authorLookups.push(requested);
+                    authors = JSON.stringify(requested.flatMap(id => authorNames.has(id) ? [{ id, ...authorNames.get(id) }] : []));
+                }
                 return timelinePermission === undefined ? [] : [{
                     owner: author, memberRoles: JSON.stringify([guild]), count: 1,
                     guildRoles: JSON.stringify([{ id: guild, permissions: timelinePermission }]),
-                    overwrites: "[]", channelName: "atelier", guildName: "labo"
+                    overwrites: "[]", channelName: "atelier", guildName: "labo", authors
                 }];
             }
             if (messageId === undefined) {
@@ -136,7 +143,8 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     }, preferences);
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const f = {
-        module, actions, menuActions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick, inlineUpdates, accountChecks,
+        module, actions, menuActions, userActions, pages, replies, reads, notices, settings, botPolicies, webhookPolicies, tick,
+        inlineUpdates, accountChecks, authorLookups, authorNames,
         messageContext(messageId = id) {
             return {
                 ...place, currentUserId: null, messageId,
@@ -3093,6 +3101,119 @@ test("keeps owned scope and verified absence through negative filtering of live 
     assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /Contenu non indexé|Média inclus/);
     f.pages.at(-1).sections.find(row => row.type === "input").onSubmit(`!server:${guild}`);
     assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
+});
+
+test("the native settings journal searches verified author names in live and saved server history without slash commands", async t => {
+    const disk = new Map();
+    const f = fixture(undefined, disk, true, undefined, true, undefined, undefined, false);
+    t.after(f.unload);
+    f.setTimelinePermission("66560");
+    const otherAuthor = "623456789012345678";
+    const unknownAuthor = "723456789012345678";
+    const maskedAuthor = "823456789012345678";
+    f.authorNames.set(author, { username: "flocon", displayName: "Élodie", displayNameType: "text" });
+    f.authorNames.set(otherAuthor, { username: "atelier", displayNameType: "null" });
+    f.authorNames.set(maskedAuthor, { username: "élodie", displayNameType: "null" });
+    await f.start();
+    for (const [from, note] of [
+        [author, "Texte biscuits"],
+        [otherAuthor, "Texte souvenirs"],
+        [unknownAuthor, "Texte nocturne"],
+        [maskedAuthor, "Jeton ghp_" + "Ab3C4d5E".repeat(5)]
+    ]) {
+        f.makeRecord(note, null, from, from);
+        f.emit("create", { id: from, author: { id: from } });
+        await f.tick();
+        f.makeRecord(undefined, null, from);
+        f.emit("delete", { id: from });
+        await f.tick();
+    }
+
+    f.openInSettings();
+    const latest = () => f.pages.at(-1);
+    const search = async value => {
+        latest().sections.find(row => row.type === "input").onSubmit(value);
+        await f.tick();
+        return JSON.stringify(latest().sections);
+    };
+    assert.deepEqual(f.authorLookups, []);
+    assert.match(await search(`from:${author}`), /Texte biscuits/u);
+    assert.deepEqual(f.authorLookups, []);
+    const live = await search("user:E\u0301LO");
+    assert.match(live, /Texte biscuits/u);
+    assert.doesNotMatch(live, /Texte souvenirs|Texte nocturne|texte sensible masqué/u);
+    assert.deepEqual(new Set(f.authorLookups[0]), new Set([author, otherAuthor, unknownAuthor]));
+    const negative = await search("!from:élo");
+    assert.match(negative, /Texte souvenirs/u);
+    assert.doesNotMatch(negative, /Texte biscuits|Texte nocturne|texte sensible masqué/u);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.match(await search("from:flocon"), /Texte biscuits/u);
+    assert.doesNotMatch(JSON.stringify([...disk.values()]), /flocon|Élodie|atelier/u);
+});
+
+test("revoked author evidence cancels the named journal export before the file picker", async t => {
+    const offered = [];
+    const f = fixture(undefined, undefined, true, file => { offered.push(file); return Promise.resolve("saved"); });
+    t.after(f.unload);
+    f.setTimelinePermission("66560");
+    f.authorNames.set(author, { username: "flocon", displayNameType: "null" });
+    await f.start();
+    f.makeRecord("Texte à relire");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.openInSettings();
+    f.pages.at(-1).sections.find(row => row.type === "input").onSubmit("from:flocon");
+    await f.tick();
+    const filtered = f.pages.at(-1);
+    liveExportButton(filtered).onPress();
+    await f.tick();
+    assert.equal(f.prompt.sheet.title, "Exporter le filtre en texte");
+    f.authorNames.set(author, { username: "aurore", displayNameType: "null" });
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(offered, []);
+    assert.match(f.notices.at(-1), /filtre affiché ou l’accès au salon a changé/u);
+
+    for (let second = 0; second < 5; second++) {
+        f.pulse();
+        await f.tick();
+    }
+    assert.equal(filtered.revoked, true);
+});
+
+test("does not reopen the author search when its pending lookup returns for a previous account", async t => {
+    const f = fixture();
+    t.after(f.unload);
+    f.setTimelinePermission("66560");
+    f.authorNames.set(author, { username: "flocon", displayNameType: "null" });
+    await f.start();
+    f.makeRecord("Texte à relire");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    const prior = f.pages.at(-1), count = f.pages.length;
+    const pending = Promise.withResolvers();
+    f.holdTimelinePermission(pending.promise);
+    prior.sections.find(row => row.type === "input").onSubmit("from:flocon");
+    assert.equal(prior.revoked, true);
+    f.switchTo("923456789012345678");
+    pending.resolve();
+    await f.tick();
+    assert.equal(f.pages.length, count);
+    assert.equal(prior.revoked, true);
 });
 
 function historyFile(overrides = {}, entries = []) {

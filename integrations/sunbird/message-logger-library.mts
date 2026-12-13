@@ -3,7 +3,7 @@
 
 import { type MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { createMessageLogArchive, MessageLogEraseTarget, MessageLogSnapshot } from "./message-logger-archive.mts";
-import type { MessageLogLocation } from "./message-logger-library-cache.mts";
+import { sameMessageLogAuthorNames, type MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     filterMessageLoggerEntries, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
@@ -57,15 +57,7 @@ function sameLocation(saved: MessageLogLocation, live: MessageLogLocation | unde
 }
 
 function sameCopyLocation(copy: Copy, live: MessageLogLocation | undefined) {
-    if (!sameLocation(copy.location, live)) return false;
-    const savedNames = copy.location.authorNames;
-    if (!savedNames) return live.authorNames === undefined;
-    if (savedNames.size !== live.authorNames?.size) return false;
-    for (const [id, name] of savedNames) {
-        const current = live.authorNames.get(id);
-        if (!current || current.username !== name.username || current.displayName !== name.displayName || current.complete !== name.complete) return false;
-    }
-    return true;
+    return sameLocation(copy.location, live) && sameMessageLogAuthorNames(copy.location.authorNames, live.authorNames);
 }
 
 function groupMessages(matches: LibraryMatch[]) {

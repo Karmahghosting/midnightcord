@@ -60,6 +60,14 @@ const journal = {
         "Используй from:автор, in:канал или guild:сервер с именем или ID.",
         "使用 from:作者、in:频道 或 guild:服务器 加名称或 ID。"
     ],
+    authorNameSearchHelp: [
+        "Dans un salon de serveur, from:nom recherche aussi le nom d’utilisateur ou le nom affiché vérifié.",
+        "In server channels, from:name also searches a verified username or display name.",
+        "في قنوات الخوادم، يبحث from:name أيضًا باسم المستخدم أو الاسم الظاهر المؤكّد.",
+        "En canales de servidor, from:nombre también busca un nombre de usuario o un nombre visible verificado.",
+        "В каналах серверов from:имя также ищет по подтверждённому имени пользователя или отображаемому имени.",
+        "在服务器频道中，from:名称也支持搜索已验证的用户名或显示名称。"
+    ],
     searchHelp: [
         "Filtre par auteur (from:ID), message (message:ID), salon (in:ID), serveur (guild:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) ou contenu (has:attachment, has:image, has:video, has:embed, has:link). Ajoute ! devant un filtre pour exclure les correspondances vérifiables.",
         "Filter by author (from:ID), message (message:ID), channel (in:ID), server (guild:ID), UTC date (after:YYYY-MM-DD, before:YYYY-MM-DD) or content (has:attachment, has:image, has:video, has:embed, has:link). Prefix a filter with ! to exclude verified matches.",

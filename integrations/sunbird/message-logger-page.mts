@@ -49,7 +49,7 @@ type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId"> & {
 type SearchOptions = { namedLocations?: boolean; namedAuthors?: boolean; };
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
-    pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
+    pageSize?: number; eraseFrom?: "live"; scope?: SearchScope; search?: SearchOptions;
     exportSelection?(entries: readonly MessageLogEntry[]): void;
     messageAction?(index: number): Button | undefined;
 };
@@ -340,7 +340,7 @@ export function filteredMessageLoggerHistoryPage(
     const language = options.language ?? "fr";
     const title = messageLoggerLabel(language, "history");
     const { kind } = filter;
-    const matches = filterMessageLoggerEntries(entries, filter, options.scope);
+    const matches = filterMessageLoggerEntries(entries, filter, options.scope, options.search);
     if (!matches) return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "invalidFilter") }] };
     if (!matches.length && (kind !== "all" || filter.query?.trim())) {
         return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "noMatches") }] };

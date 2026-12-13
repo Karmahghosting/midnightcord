@@ -12,6 +12,17 @@ type CachedAuthorNames = { id?: unknown; username?: unknown; displayName?: unkno
 export type MessageLogLocation = {
     label: string; channelName?: string; guildName?: string; authorNames?: ReadonlyMap<string, MessageLogAuthorName>;
 };
+
+export function sameMessageLogAuthorNames(left: MessageLogLocation["authorNames"], right: MessageLogLocation["authorNames"]) {
+    if (!left || !right) return left === right;
+    if (left.size !== right.size) return false;
+    for (const [id, name] of left) {
+        const current = right.get(id);
+        if (!current || current.username !== name.username || current.displayName !== name.displayName || current.complete !== name.complete) return false;
+    }
+    return true;
+}
+
 const maxAuthors = 80;
 const maxRoles = 250;
 const maxOverwrites = 256;
