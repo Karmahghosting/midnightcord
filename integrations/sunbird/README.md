@@ -56,6 +56,8 @@ Dans le menu du salon actif, **Historique de ce salon** rouvre le journal de la 
 
 **Regrouper par message** rassemble les résultats d’une même copie. **Versions enregistrées** ouvre les révisions du message sélectionné après vérification de l’accès au salon. Le retour conserve les filtres et la page de la bibliothèque.
 
+**Effacer les messages affichés** retire, après confirmation, toutes les versions locales des messages présents sur la page filtrée courante. L’accès aux salons et les copies sont vérifiés de nouveau avant l’effacement.
+
 Dans la bibliothèque, `in:annonces` et `guild:midnightcord` filtrent les copies par partie du nom vérifié du salon ou du serveur. `from:élodie` ou `user:camille` recherche un nom d’utilisateur ou un nom affiché vérifié dans les copies de salons de serveur. Les identifiants Discord restent acceptés par les mêmes opérateurs. La recherche combine ces filtres avec les dates, le texte et les types d’événements.
 
 Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre toutes les versions encore conservées de ce message dans sa copie d’origine. La confirmation indique combien de versions seront exportées. Sunbird revérifie l’accès au salon et la copie avant l’ouverture du sélecteur d’enregistrement.
@@ -171,6 +173,8 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
   Dans le composant WASM, **Importer des dossiers GIF** lit le JSON collé d’un export GifCollections ou d’une sauvegarde DataStore Classic du compte actif, jusqu’à 1 Mio. Choisis un dossier ou tous les dossiers du fichier, vérifie l’aperçu puis confirme. Les dossiers existants sont conservés et les noms en double reçoivent un numéro. Les références admissibles restent dans le dossier jusqu’à ce que leurs GIF apparaissent dans tes favoris Discord. Le composant accepte jusqu’à 24 dossiers et 1 000 références par dossier, dans la limite de 512 Kio par compte.
 
   Dans un dossier, **Modifier la sélection** permet de rechercher dans les favoris et de préparer plusieurs ajouts ou retraits à travers les pages. **Enregistrer la sélection** vérifie les favoris natifs avant d’appliquer le lot. Si un GIF modifié a disparu entre-temps, la sélection enregistrée reste intacte.
+
+  Dans la fiche d’un favori ouvert depuis un dossier, **Déplacer dans un autre dossier** permet de choisir le dossier de destination avant de confirmer. **Sauvegarder tous mes dossiers GIF** copie, après confirmation, un JSON DataStore réimportable sur le même compte. Il conserve les dossiers vides et les liens des GIF absents des favoris.
 - **JumpTo** utilise la recherche Discord à la demande dans le salon actif d’un serveur. Le menu d’un message permet de retrouver le lien du premier ou dernier message indexé de son auteur. Le menu du salon actif propose aussi le lien du dernier message, y compris dans les messages privés. Le résultat s’affiche avant la copie.
 - **CompactMode** regroupe les boutons de Midnightcord derrière **Ouvrir les actions regroupées** dans Backpack, avec un réglage pour réafficher les boutons séparément.
 
@@ -410,15 +414,17 @@ Le composant optionnel *dist/sunbird/Midnightcord-QuietHoursSounds.wasm* coupe l
 
 Le composant optionnel *dist/sunbird/Midnightcord-NoF1.wasm* désactive le raccourci F1 qui ouvre l’aide de Discord.
 
+Le composant optionnel *dist/sunbird/Midnightcord-FastDiscord.wasm* propose **Désactiver les fondus des messages** dans les réglages natifs de Sunbird. Ce réglage agit sur les transitions à l’arrivée et à la suppression de messages. [Réglage d’animation Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/plugins/no-animations/src/lib.rs)
+
 Le composant optionnel *dist/sunbird/Midnightcord-IconViewer.wasm* ajoute un catalogue d’icônes natives dans les réglages Sunbird. Ouvre **IconViewer → Ouvrir le catalogue d’icônes** pour chercher parmi les icônes prises en charge et copier leur nom. La liste est limitée aux noms vérifiés.
 
 Le composant optionnel *dist/sunbird/Midnightcord-SilentMessagePrefix.wasm* ajoute un bouton au composeur. Active-le dans les réglages natifs et place le curseur au début du brouillon pour insérer `@silent ` avant d’envoyer ton message. Le mode persistant et la réinitialisation de SilentMessageToggle après un envoi restent à porter.
 
-Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton indicateur de saisie. Active-le dans la liste des plugins de Sunbird, puis choisis le comportement par défaut et les exceptions par identifiant de salon ou de DM dans ses paramètres natifs.
+Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton indicateur de saisie. Active-le dans les réglages Sunbird, puis choisis le comportement par défaut et les exceptions par identifiant de salon ou de DM. L’activation globale de la saisie silencieuse et le masquage par défaut peuvent être inclus dans les sauvegardes et synchronisés après accord. Les exceptions sont propres à l’installation.
 
 Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
 
-Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages.
+Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages. Un nombre entier dans cette plage peut être sauvegardé, restauré et synchronisé avec Classic après autorisation dans **Réglages des modules Rust**.
 
 Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Dans les réglages du composant, **Gérer les alias d’émojis** permet d’ajouter, de consulter et de retirer ceux de ton compte. Les commandes `/midnightcord-emoji-alias ajouter`, `lister` et `retirer` restent disponibles. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
 
