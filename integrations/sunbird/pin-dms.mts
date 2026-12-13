@@ -6,8 +6,11 @@
 
 import { readPrivateConversations } from "./private-dm-cache.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import {
+    categoryName, defaultCategory, encodePinDmsBackup, maxCategories, maxName, maxPinDmsBackupBytes, maxPins,
+    readPinDmsBackup, readPinDmsCategories as readCategories, type PinCategory as Category
+} from "./pin-dms-archive.mts";
 
-type Category = { name: string | null; ids: string[]; };
 type Details = { name: string; last: string; };
 type Scope = { account: string; channel: string | undefined; guild: string | undefined; };
 type Order = "0" | "1";
@@ -15,6 +18,8 @@ type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; }
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
+type SettingsButton = { type: "button"; title: string; onPress(): void; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Destination =
     | { type: "home"; }
     | { type: "category"; index: number; offset: number; }
@@ -29,11 +34,16 @@ interface Host {
     settings: { define(schema: {
         pinDmsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
         pinDmsPinOrder: { type: "select"; title: string; default: Order; options: { label: string; value: Order; }[]; onChange(): void; };
-        pinDmsOpen: { type: "button"; title: string; onPress(): void; };
+        pinDmsOpen: SettingsButton;
+        pinDmsImport?: SettingsButton;
+        pinDmsExport?: SettingsButton;
     }): { readonly pinDmsEnabled: boolean; readonly pinDmsPinOrder: Order; }; };
     ui: {
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
+        showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         supportsRevocablePageOnClose?: boolean;
         supportsRevocablePageInput?: boolean;
         openUrl?(url: string): void;
@@ -45,41 +55,12 @@ interface Host {
 
 const title = "Conversations épinglées";
 const openLabel = "Gérer les conversations épinglées";
-const defaultCategory = "Sans catégorie";
+const importLabel = "Importer mes conversations épinglées";
+const exportLabel = "Sauvegarder mes conversations épinglées";
 const prefix = "midnightcord.pin-dms.v1:";
 const unavailable = "Cette conversation n’est plus disponible dans le cache du compte actif.";
-const unsafeText = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
-const maxCategories = 8;
-const maxPins = 48;
-const maxName = 36;
 const pageSize = 6;
 const home: Destination = { type: "home" };
-
-function categoryName(input: unknown) {
-    if (typeof input !== "string" || input.length > maxName || unsafeText.test(input)) return;
-    const name = input.normalize("NFC").trim().replace(/\s+/gu, " ");
-    if (name.length && name.length <= maxName && name.toLowerCase() !== defaultCategory.toLowerCase()) return name;
-}
-
-function readCategories(data: unknown): Category[] {
-    if (data === undefined || data === null) return [{ name: null, ids: [] }];
-    if (!Array.isArray(data) || data.length < 1 || data.length > maxCategories) throw new Error();
-    const ids = new Set<string>();
-    const names = new Set<string>();
-    return data.map((category, index) => {
-        if (!category || !Array.isArray(category.ids) || category.ids.length > maxPins) throw new Error();
-        const name = index === 0 && category.name === null ? null : categoryName(category.name);
-        if (name === undefined || name !== category.name || (index === 0 && name !== null) || (name && names.has(name.toLowerCase()))) throw new Error();
-        if (name) names.add(name.toLowerCase());
-        const pins: string[] = [];
-        for (const id of category.ids) {
-            if (!isSnowflake(id) || ids.has(id) || ids.size >= maxPins) throw new Error();
-            ids.add(id);
-            pins.push(id);
-        }
-        return { name, ids: pins };
-    });
-}
 
 function tabOrder(left: Details | undefined, right: Details | undefined) {
     const a = left?.last ?? "";
@@ -97,6 +78,9 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
     const openUrl = ui.openUrl.bind(ui);
     const get = storage.get.bind(storage);
     const set = storage.set.bind(storage);
+    const confirmArchive = ui.showSheet?.bind(ui);
+    const chooseArchive = confirmArchive && ui.chooseLocalFile?.bind(ui);
+    const saveArchive = confirmArchive && ui.offerFileDownload?.bind(ui);
     const cache = stores;
     let active = true;
     let trackedAccount: string | null | undefined;
@@ -108,7 +92,9 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
             type: "select", title: "Ordre des conversations épinglées", default: defaults.pinOrder === 1 ? "1" : "0",
             options: [{ label: "Dernier message", value: "0" }, { label: "Ordre manuel", value: "1" }], onChange: invalidate
         },
-        pinDmsOpen: { type: "button", title: openLabel, onPress: browse }
+        pinDmsOpen: { type: "button", title: openLabel, onPress: browse },
+        ...(chooseArchive && { pinDmsImport: { type: "button", title: importLabel, onPress: importPins } }),
+        ...(saveArchive && { pinDmsExport: { type: "button", title: exportLabel, onPress: exportPins } })
     });
 
     function capture(): Scope | undefined {
@@ -158,6 +144,74 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         if (scope) run(scope, async valid => load(scope, readCategories(get(prefix + scope.account)), home, valid));
     }
 
+    function importPins() {
+        const scope = capture();
+        if (!scope || !chooseArchive || !confirmArchive) return;
+        const key = prefix + scope.account;
+        run(scope, async valid => {
+            const snapshot = JSON.stringify(readCategories(get(key)));
+            await readPrivateConversations(cache, scope.account, []);
+            if (!valid()) return;
+            const data = await chooseArchive({ maxBytes: maxPinDmsBackupBytes });
+            if (!data) return;
+            let categories: Category[];
+            try {
+                if (!valid()) return;
+                categories = readPinDmsBackup(data, scope.account);
+            } catch {
+                return note("Choisis un export PinDMs de ce compte, avec au plus sept catégories nommées et 48 épingles.");
+            } finally { data.fill(0); }
+            const ids = categories.flatMap(category => category.ids);
+            const verified = await readPrivateConversations(cache, scope.account, ids);
+            if (!valid()) return;
+            const named = categories.length - 1;
+            const result = await confirmArchive({
+                title: importLabel,
+                text: `Remplacer les épingles et les catégories locales par cette sauvegarde de ${named} ${named === 1 ? "catégorie" : "catégories"} `
+                    + `et ${ids.length} ${ids.length === 1 ? "conversation" : "conversations"} ?`
+                    + (verified.size < ids.length ? `\nÉpingles indisponibles pour le moment · ${ids.length - verified.size}` : ""),
+                options: ["Remplacer mes épingles locales", "Annuler"]
+            });
+            if (result !== 0 || !valid()) return;
+            await readPrivateConversations(cache, scope.account, []);
+            if (!valid()) return;
+            if (JSON.stringify(readCategories(get(key))) !== snapshot) return note("Les épingles locales ont changé. Relance l’import.");
+            set(key, categories);
+            note("Conversations épinglées importées.");
+            await load(scope, categories, home, valid);
+        });
+    }
+
+    function exportPins() {
+        const scope = capture();
+        if (!scope || !saveArchive || !confirmArchive) return;
+        const key = prefix + scope.account;
+        run(scope, async valid => {
+            await readPrivateConversations(cache, scope.account, []);
+            if (!valid()) return;
+            const categories = readCategories(get(key));
+            const snapshot = JSON.stringify(categories);
+            const result = await confirmArchive({
+                title: exportLabel,
+                text: "Enregistrer les catégories et les identifiants des conversations épinglées du compte actif dans un fichier JSON local.",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (result !== 0 || !valid()) return;
+            await readPrivateConversations(cache, scope.account, []);
+            if (!valid()) return;
+            if (JSON.stringify(readCategories(get(key))) !== snapshot) return note("Les épingles locales ont changé. Relance la sauvegarde.");
+            const data = encodePinDmsBackup(categories, scope.account);
+            if (!data) return note("Impossible de préparer la sauvegarde PinDMs.");
+            try {
+                const saved = await saveArchive({ filename: "midnightcord-epingles-dm.json", data });
+                if (!valid() || saved === "cancelled") return;
+                if (saved === "saved") note("Conversations épinglées sauvegardées.");
+                else if (saved === "exists") note("Le fichier existe déjà. Choisis un autre nom.");
+                else note("Impossible d’enregistrer la sauvegarde PinDMs.");
+            } finally { data.fill(0); }
+        });
+    }
+
     function render(scope: Scope, categories: Category[], destination: Destination, names: Map<string, Details>) {
         revoke();
         const view: NonNullable<typeof page> = page = {};
@@ -203,6 +257,8 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
             if (ui.supportsRevocablePageInput === true && categories.length < maxCategories) {
                 buttons.push(button("Créer une catégorie", () => go({ type: "name" })));
             }
+            if (chooseArchive) buttons.push(button(importLabel, importPins));
+            if (saveArchive) buttons.push(button(exportLabel, exportPins));
             if (buttons.length) sections.push({ type: "buttons", buttons });
             for (const [index, category] of categories.entries()) {
                 if (index === 0 && !category.ids.length) continue;
@@ -217,6 +273,13 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
             const buttons = [back()];
             if (index > 0) {
                 if (ui.supportsRevocablePageInput === true) buttons.push(button("Renommer", () => go({ type: "name", index })));
+                function moveCategory(target: number) {
+                    const next = [...categories];
+                    [next[index], next[target]] = [next[target], next[index]];
+                    change(next, categoryPage(target, offset));
+                }
+                if (index > 1) buttons.push(button("Monter la catégorie", () => moveCategory(index - 1)));
+                if (index + 1 < categories.length) buttons.push(button("Descendre la catégorie", () => moveCategory(index + 1)));
                 buttons.push(button("Supprimer", () => go({ type: "remove", index })));
             }
             sections.push({ type: "buttons", title: categoryLabel(index), buttons });

@@ -17,7 +17,7 @@ const more = "723456789012345679";
 const key = (id, guildId = "0") => guildId.padStart(20, "0") + ":" + id.padStart(20, "0");
 const storageKey = id => "midnightcord.pin-dms.v1:" + id;
 
-function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true, nativeClose = true } = {}) {
+function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true, nativeClose = true, openArchive, confirmArchive, saveArchive } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);");
@@ -36,6 +36,7 @@ function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true,
     const queries = [];
     const links = [];
     const toasts = [];
+    const archiveReads = [], archiveReviews = [], archives = [];
     let switchAccount, stop, schema, pending;
     const plugin = registerPinDms({
         storage: {
@@ -65,6 +66,18 @@ function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true,
                 pages.push(page);
                 return page;
             },
+            ...(openArchive && { chooseLocalFile(options) {
+                archiveReads.push(options);
+                return openArchive(options);
+            } }),
+            ...(confirmArchive && { showSheet(options) {
+                archiveReviews.push(options);
+                return confirmArchive(options);
+            } }),
+            ...(saveArchive && { offerFileDownload(file) {
+                archives.push({ filename: file.filename, transferred: file.data, payload: JSON.parse(Buffer.from(file.data).toString()) });
+                return saveArchive(file);
+            } }),
             openUrl(url) { links.push(url); },
             toast(text) { toasts.push(text); }
         },
@@ -83,6 +96,9 @@ function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true,
     };
     return {
         settings, pages, queries, links, toasts, plugin, storage, direct, owner, page, button, press, openFromSettings, place,
+        archiveReads, archiveReviews, archives,
+        async importPins() { schema.pinDmsImport.onPress(); await setImmediate(); },
+        async exportPins() { schema.pinDmsExport.onPress(); await setImmediate(); },
         openFromBackpack: async () => { plugin.buttons[0].onPress(); await setImmediate(); },
         async pinCurrent() { await openFromSettings(); await press("Épingler la conversation ouverte"); },
         async name(value) {
@@ -101,6 +117,99 @@ function fixture(t, preferences = {}, storage = new Map(), { nativeInput = true,
         stop() { stop(); }
     };
 }
+
+const encoder = new TextEncoder();
+const reviewArchive = async () => 0;
+const friendsCategory = { id: "classic-friends", name: "Les amis", channels: [dm, more], color: 0x6774e8, collapsed: true };
+const workCategory = { id: "classic-work", name: "Travail", channels: [group], color: 0xffffaa };
+
+function classicArchive(perAccount) {
+    return encoder.encode("\uFEFF" + JSON.stringify({
+        settings: { plugins: { PinDMs: { userBasedCategoryList: perAccount }, Unrelated: { privateValue: "ignored" } } },
+        quickCss: ""
+    }));
+}
+
+test("imports a Classic account's ordered pin categories, preserves unavailable pins, and backs up only that account", async t => {
+    let data = classicArchive({ [account]: [friendsCategory, workCategory], [otherAccount]: [{ ...workCategory, name: "Autre compte" }] });
+    const f = fixture(t, { enabled: true }, new Map(), {
+        openArchive: async () => data, confirmArchive: reviewArchive, saveArchive: async () => "saved"
+    });
+    await f.importPins();
+    assert.ok(data.every(byte => byte === 0));
+    assert.equal(f.archiveReads[0].maxBytes, 8 * 1024 * 1024);
+    assert.match(f.archiveReviews[0].text, /2 catégories et 3 conversations[\s\S]*indisponibles pour le moment · 1/u);
+    assert.equal(f.storage.has(storageKey(otherAccount)), false);
+    assert.deepEqual(f.state, [{ name: null, ids: [] },
+        { name: "Les amis", ids: [dm, more], classic: { id: friendsCategory.id, color: friendsCategory.color, collapsed: true } },
+        { name: "Travail", ids: [group], classic: { id: workCategory.id, color: workCategory.color } }
+    ]);
+    await f.press("Les amis · 2");
+    assert.deepEqual(f.rows, ["Alyse", "Conversation indisponible"]);
+    assert.equal(f.button("Ouvrir", "Conversation indisponible"), undefined);
+    await f.press("Descendre la catégorie");
+    assert.deepEqual(f.state.slice(1).map(category => category.name), ["Travail", "Les amis"]);
+    await f.press("Renommer");
+    await f.name("Équipe en France");
+    assert.equal(f.state[2].name, "Équipe en France");
+    assert.equal(f.state[2].classic.color, friendsCategory.color);
+    await f.exportPins();
+    const file = f.archives[0];
+    assert.equal(file.filename, "midnightcord-epingles-dm.json");
+    assert.equal(file.payload.accountId, account);
+    assert.deepEqual(file.payload.categories, f.state);
+    assert.ok(file.transferred.every(byte => byte === 0));
+    assert.doesNotMatch(JSON.stringify(file.payload), /Autre compte|Alyse|privateValue|ignored/u);
+    const original = JSON.stringify(f.state);
+    f.storage.delete(storageKey(account));
+    data = encoder.encode(JSON.stringify(file.payload));
+    await f.importPins();
+    assert.equal(JSON.stringify(f.state), original);
+});
+
+test("never imports other accounts, duplicate rows or over-capacity backups", async t => {
+    const categories = [
+        classicArchive({ [otherAccount]: [friendsCategory] }),
+        classicArchive({ [account]: [friendsCategory, { ...workCategory, channels: [dm] }] }),
+        classicArchive({ [account]: Array.from({ length: 8 }, (_, index) => ({ ...friendsCategory, id: "group" + index, name: "Groupe " + index, channels: [] })) }),
+        encoder.encode(JSON.stringify({ format: "midnightcord-pin-dms", version: 1, accountId: otherAccount, categories: [{ name: null, ids: [dm] }] }))
+    ];
+    for (const data of categories) {
+        const f = fixture(t, { enabled: true }, new Map(), { openArchive: async () => data, confirmArchive: reviewArchive });
+        await f.importPins();
+        assert.deepEqual(f.state, []);
+        assert.equal(f.archiveReviews.length, 0);
+        assert.match(f.toasts[0], /de ce compte/u);
+        assert.ok(data.every(byte => byte === 0));
+    }
+});
+
+test("pin import and export respect confirmation, exact cache scope, and intervening local mutations", async t => {
+    for (const outcome of ["cancel", "move", "owner", "switch", "edit"]) await t.test(outcome, async sub => {
+        const data = classicArchive({ [account]: [friendsCategory] });
+        const initial = [{ name: null, ids: [group] }];
+        const storage = new Map([[storageKey(account), initial]]);
+        const f = fixture(sub, { enabled: true }, storage, {
+            openArchive: async () => data,
+            async confirmArchive(options) {
+                if (outcome === "cancel") return 1;
+                if (outcome === "move") f.go(text, guild);
+                if (outcome === "owner") f.owner(otherAccount);
+                if (outcome === "switch") { f.switchTo(otherAccount); f.switchTo(account); }
+                if (outcome === "edit") storage.set(storageKey(account), [{ name: null, ids: [options.title.startsWith("Importer") ? more : dm] }]);
+                return 0;
+            },
+            saveArchive: async () => "saved"
+        });
+        await f.importPins();
+        assert.deepEqual(f.state, outcome === "edit" ? [{ name: null, ids: [more] }] : initial);
+        f.go(dm);
+        f.owner(account);
+        await f.exportPins();
+        assert.equal(f.archives.length, 0);
+        assert.equal(f.storage.has(storageKey(otherAccount)), false);
+    });
+});
 
 test("is off by default, opens in settings and Backpack, and refuses guild channels", async t => {
     const f = fixture(t);
