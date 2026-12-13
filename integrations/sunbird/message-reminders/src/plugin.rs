@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::reminders::{
-    Error, HOUR, POLL_INTERVAL, Reminders, Source, custom_date, date_text, selected_guild,
+    Error, HOUR, MAX_BACKUP_BYTES, POLL_INTERVAL, Reminders, Source, custom_date, date_text, selected_guild,
     still_selected_guild, storage_key, tomorrow,
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -35,6 +35,11 @@ const SNOOZE_TOMORROW: u32 = 7;
 const REMOVE: u32 = 8;
 const FIRST_ROW: u32 = 10;
 const PAGE_SIZE: usize = 8;
+const OPEN_IMPORT: u32 = 18;
+const EXPORT: u32 = 19;
+const IMPORT_INPUT: u32 = 20;
+const PREVIEW_IMPORT: u32 = 21;
+const SAVE_IMPORT: u32 = 22;
 const VIEW_TAGS: u32 = 24;
 const DATE_HINT: &str = "Date locale attendue au format AAAA-MM-JJ HH:MM, dans les 366 prochains jours.";
 
@@ -50,6 +55,8 @@ enum Screen {
     Date { target: Target, field: Option<String> },
     List { page: usize, ids: Vec<String>, has_next: bool },
     Detail { page: usize, id: String },
+    Import { page: usize, text: Option<String> },
+    ConfirmImport { page: usize, previous: Reminders, incoming: Reminders },
 }
 
 struct View {
@@ -118,6 +125,7 @@ fn failure(error: Error) {
         Error::Limit => "La limite de 200 rappels est atteinte.",
         Error::Storage => "Impossible de lire ou d’enregistrer les rappels de ce compte.",
         Error::Missing => "Ce rappel n’est plus disponible.",
+        Error::Backup => "Colle un export DataStore du compte actif de 512 Kio maximum.",
     };
     toast(message);
 }
@@ -227,8 +235,80 @@ fn show_list(owner: u64, requested_page: usize) {
             if page != 0 { button(root, tag + BACK, "Page précédente", ButtonStyle::Ghost)?; }
             if has_next { button(root, tag + NEXT, "Page suivante", ButtonStyle::Ghost)?; }
         }
+        button(root, tag + OPEN_IMPORT, "Importer des rappels", ButtonStyle::Secondary)?;
+        if !entries.is_empty() {
+            button(root, tag + EXPORT, "Copier l’export des rappels", ButtonStyle::Secondary)?;
+        }
         Ok(Screen::List { page, ids, has_next })
     });
+}
+
+fn show_import(owner: u64, page: usize) {
+    show(owner, "Importer des rappels", |root, tag| {
+        label(root, tag, "Colle le JSON d’un export DataStore Classic ou d’un export de rappels Midnightcord (512 Kio maximum).".to_owned())?;
+        root.insert(&Node::create(tag + IMPORT_INPUT, &Component::Input(Input {
+            initial: String::new(), placeholder: "JSON des rappels".to_owned(), style: InputStyle::Plain, multiline: true,
+        }))?, None);
+        button(root, tag + PREVIEW_IMPORT, "Vérifier le contenu", ButtonStyle::Primary)?;
+        button(root, tag + BACK, "Retour aux rappels", ButtonStyle::Ghost)?;
+        Ok(Screen::Import { page, text: None })
+    });
+}
+
+fn preview_import(owner: u64, page: usize, input: Option<String>) {
+    let result = (|| {
+        let (_, previous) = load(owner)?;
+        let current_time = now();
+        let incoming = Reminders::read_backup(input.as_deref().ok_or(Error::Backup)?, owner, current_time)?;
+        let plan = previous.plan_import(&incoming, current_time)?;
+        Ok::<_, Error>((previous, incoming, plan.added, plan.skipped))
+    })();
+    if account() != Some(owner) { return; }
+    let (previous, incoming, added, skipped) = match result {
+        Ok(result) => result,
+        Err(error) => return failure(error),
+    };
+    if added == 0 { return toast("Aucun nouveau rappel à ajouter."); }
+    show(owner, "Confirmer l’import des rappels", |root, tag| {
+        label(root, tag, format!("{added} à ajouter · {skipped} déjà présents. Les échéances passées seront consultables sans notification."))?;
+        button(root, tag + SAVE_IMPORT, "Confirmer l’import", ButtonStyle::Primary)?;
+        button(root, tag + BACK, "Retour aux rappels", ButtonStyle::Ghost)?;
+        Ok(Screen::ConfirmImport { page, previous, incoming })
+    });
+}
+
+fn save_import(owner: u64, page: usize, previous: Reminders, incoming: Reminders) {
+    let records = match load(owner) { Ok((_, records)) => records, Err(error) => return failure(error) };
+    if records != previous {
+        toast("La liste des rappels a changé. Relance l’import.");
+        return show_list(owner, page);
+    }
+    let result = records.plan_import(&incoming, now())
+        .and_then(|plan| { persist(owner, &plan.records)?; Ok(plan.added) });
+    if account() != Some(owner) { return; }
+    match result {
+        Ok(added) => {
+            toast(&if added == 1 { "Un rappel importé.".to_owned() } else { format!("{added} rappels importés.") });
+            show_list(owner, page);
+            activate_poll();
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn copy_export(owner: u64) {
+    let result = load(owner).and_then(|(_, records)| {
+        if records.list().is_empty() { return Err(Error::Missing); }
+        records.encode_backup(owner)
+    });
+    if account() != Some(owner) { return; }
+    match result {
+        Ok(backup) => {
+            copy(&backup);
+            toast("Export DataStore des rappels copié.");
+        }
+        Err(error) => failure(error),
+    }
 }
 
 fn show_detail(owner: u64, page: usize, id: String) {
@@ -379,10 +459,20 @@ impl Plugin for MidnightcordMessageReminders {
                 }
                 (Screen::List { page, .. }, BACK, Event::Press) if *page != 0 => Some(ManagerAction::List(*page - 1)),
                 (Screen::List { page, has_next: true, .. }, NEXT, Event::Press) => Some(ManagerAction::List(*page + 1)),
+                (Screen::List { page, .. }, OPEN_IMPORT, Event::Press) => Some(ManagerAction::ShowImport(*page)),
+                (Screen::List { .. }, EXPORT, Event::Press) => Some(ManagerAction::Export),
                 (Screen::List { page, ids, .. }, row, Event::Press) if row >= FIRST_ROW => {
                     ids.get((row - FIRST_ROW) as usize).map(|id| ManagerAction::Detail(*page, id.clone()))
                 }
                 (Screen::Detail { page, id }, button, Event::Press) => Some(ManagerAction::Press(*page, id.clone(), button)),
+                (Screen::Import { text, .. }, IMPORT_INPUT, Event::Input(input) | Event::Submit(input)) => {
+                    *text = (input.len() <= MAX_BACKUP_BYTES).then_some(input);
+                    None
+                }
+                (Screen::Import { page, text }, PREVIEW_IMPORT, Event::Press) => Some(ManagerAction::PreviewImport(*page, text.clone())),
+                (Screen::Import { page, .. } | Screen::ConfirmImport { page, .. }, BACK, Event::Press) => Some(ManagerAction::List(*page)),
+                (Screen::ConfirmImport { page, previous, incoming }, SAVE_IMPORT, Event::Press) =>
+                    Some(ManagerAction::SaveImport(*page, previous.clone(), incoming.clone())),
                 _ => None,
             }
         });
@@ -391,6 +481,10 @@ impl Plugin for MidnightcordMessageReminders {
             Some(ManagerAction::List(page)) => show_list(owner, page),
             Some(ManagerAction::Detail(page, id)) => show_detail(owner, page, id),
             Some(ManagerAction::Press(page, id, action)) => detail_press(owner, page, &id, action),
+            Some(ManagerAction::ShowImport(page)) => show_import(owner, page),
+            Some(ManagerAction::PreviewImport(page, field)) => preview_import(owner, page, field),
+            Some(ManagerAction::SaveImport(page, previous, incoming)) => save_import(owner, page, previous, incoming),
+            Some(ManagerAction::Export) => copy_export(owner),
             None => {}
         }
     }
@@ -401,4 +495,8 @@ enum ManagerAction {
     List(usize),
     Detail(usize, String),
     Press(usize, String, u32),
+    ShowImport(usize),
+    PreviewImport(usize, Option<String>),
+    SaveImport(usize, Reminders, Reminders),
+    Export,
 }

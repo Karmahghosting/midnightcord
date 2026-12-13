@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const HOUR: u64 = 3_600_000;
 pub(crate) const POLL_INTERVAL: u64 = 15_000;
+pub(crate) const MAX_BACKUP_BYTES: usize = 512 * 1024;
 const MAX_DELAY: u64 = 366 * 24 * HOUR;
 const MAX_TIMESTAMP: u64 = 8_640_000_000_000_000;
 const MAX_REMINDERS: usize = 200;
@@ -66,18 +67,30 @@ impl Reminder {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Reminders {
     entries: Vec<Reminder>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Error { Storage, Date, Limit, Missing }
+pub(crate) enum Error { Storage, Date, Limit, Missing, Backup }
 
 #[derive(Deserialize, Serialize)]
 struct Envelope {
     version: u8,
     reminders: Vec<Reminder>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Backup {
+    data_store: [(String, Envelope); 1],
+}
+
+pub(crate) struct ImportPlan {
+    pub(crate) records: Reminders,
+    pub(crate) added: usize,
+    pub(crate) skipped: usize,
 }
 
 pub(crate) fn storage_key(account: u64) -> String { format!("MessageReminders:v1:{account}") }
@@ -97,7 +110,11 @@ impl Reminders {
     pub(crate) fn read(raw: Option<&str>) -> Result<Self, Error> {
         let Some(raw) = raw else { return Ok(Self::default()); };
         if raw.len() > MAX_SNAPSHOT_BYTES { return Err(Error::Storage); }
-        let mut envelope: Envelope = serde_json::from_str(raw).map_err(|_| Error::Storage)?;
+        let envelope: Envelope = serde_json::from_str(raw).map_err(|_| Error::Storage)?;
+        Self::from_envelope(envelope)
+    }
+
+    fn from_envelope(mut envelope: Envelope) -> Result<Self, Error> {
         if envelope.version != 1 || envelope.reminders.len() > MAX_REMINDERS { return Err(Error::Storage); }
         let mut ids = std::collections::HashSet::new();
         let mut messages = std::collections::HashSet::new();
@@ -114,9 +131,61 @@ impl Reminders {
         serde_json::to_string(&Envelope { version: 1, reminders: self.entries.clone() }).map_err(|_| Error::Storage)
     }
 
+    pub(crate) fn encode_backup(&self, account: u64) -> Result<String, Error> {
+        let items = Envelope { version: 1, reminders: self.entries.clone() };
+        serde_json::to_string(&Backup { data_store: [(storage_key(account), items)] }).map_err(|_| Error::Storage)
+    }
+
+    pub(crate) fn read_backup(raw: &str, account: u64, now: u64) -> Result<Self, Error> {
+        if account == 0 || !timestamp(now) || raw.len() > MAX_BACKUP_BYTES { return Err(Error::Backup); }
+        let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| Error::Backup)?;
+        let data = value.get("dataStore").and_then(serde_json::Value::as_array).ok_or(Error::Backup)?;
+        let key = storage_key(account);
+        let mut matches = data.iter().filter_map(serde_json::Value::as_array)
+            .filter(|entry| entry.first().and_then(serde_json::Value::as_str) == Some(key.as_str()));
+        let row = matches.next().filter(|row| row.len() == 2).ok_or(Error::Backup)?;
+        if matches.next().is_some() { return Err(Error::Backup); }
+        let envelope = Envelope::deserialize(&row[1]).map_err(|_| Error::Backup)?;
+        let records = Self::from_envelope(envelope).map_err(|_| Error::Backup)?;
+        if records.entries.iter().any(|entry| {
+            entry.due_at > now.saturating_add(MAX_DELAY)
+                || entry.source.channel_id.len() < 17 || entry.source.message_id.len() < 17
+                || entry.source.guild_id.as_ref().is_some_and(|id| id.len() < 17)
+        }) {
+            return Err(Error::Backup);
+        }
+        Ok(records)
+    }
+
+    pub(crate) fn plan_import(&self, incoming: &Self, now: u64) -> Result<ImportPlan, Error> {
+        if !timestamp(now) { return Err(Error::Date); }
+        let existing_messages: std::collections::HashSet<&str> =
+            self.entries.iter().map(|record| record.source.message_id.as_str()).collect();
+        let incoming_new: Vec<&Reminder> = incoming.entries.iter()
+            .filter(|record| !existing_messages.contains(record.source.message_id.as_str())).collect();
+        let added = incoming_new.len();
+        if self.entries.len() + added > MAX_REMINDERS { return Err(Error::Limit); }
+        let mut records = self.clone();
+        for record in incoming_new {
+            let mut item = record.clone();
+            item.id = records.free_id(item.id);
+            if item.due_at <= now && item.notified_at.is_none() { item.notified_at = Some(now); }
+            records.entries.push(item);
+        }
+        records.sort();
+        Ok(ImportPlan { records, added, skipped: incoming.entries.len() - added })
+    }
+
     pub(crate) fn list(&self) -> &[Reminder] { &self.entries }
 
     fn sort(&mut self) { self.entries.sort_by_key(|row| row.due_at); }
+
+    fn free_id(&self, preferred: String) -> String {
+        if self.entries.iter().all(|record| record.id != preferred) { return preferred; }
+        (0..=self.entries.len()).map(|index| format!("wasm-import-{index}"))
+            .find(|id| self.entries.iter().all(|record| record.id != *id))
+            .expect("one more candidate ID than reminder records")
+    }
 
     pub(crate) fn add(&mut self, source: Source, now: u64, due: u64) -> Result<(), Error> {
         check_due(now, due)?;
@@ -125,8 +194,8 @@ impl Reminders {
             record.notified_at = None;
         } else {
             if self.entries.len() >= MAX_REMINDERS { return Err(Error::Limit); }
-            let id = format!("wasm-{}", source.message_id);
-            if self.entries.iter().any(|row| row.id == id || row.source.message_id == source.message_id) { return Err(Error::Storage); }
+            if self.entries.iter().any(|row| row.source.message_id == source.message_id) { return Err(Error::Storage); }
+            let id = self.free_id(format!("wasm-{}", source.message_id));
             self.entries.push(Reminder {
                 id, source, preview: String::new(), author: String::new(), created_at: now, due_at: due, notified_at: None,
             });
@@ -289,5 +358,68 @@ mod tests {
         assert_eq!(custom_date("2026-03-29 02:30", evening_before, europe), Err(Error::Date));
         assert_eq!(tomorrow(evening_before, europe), custom_date("2026-03-29 09:00", evening_before, europe));
         assert_eq!(date_text(tomorrow(evening_before, europe).unwrap(), europe).as_deref(), Some("2026-03-29 09:00"));
+    }
+
+    #[test]
+    fn reads_classic_backups_for_the_exact_account_and_exports_only_reminder_coordinates() {
+        let account = 1_200_000_000_000_000_000;
+        let key = storage_key(account);
+        let raw = serde_json::json!({
+            "settings": { "plugins": { "other": "Unrelated" } },
+            "dataStore": [
+                ["OtherPlugin", "private data"],
+                [key, { "version": 1, "reminders": [{
+                    "id": "classic-one", "channelId": "1200000000000000001", "messageId": "1200000000000000002",
+                    "guildId": null, "preview": "Sensitive message", "author": "Local name",
+                    "createdAt": NOW - HOUR, "dueAt": NOW + HOUR, "notifiedAt": null
+                }] }],
+            ]
+        });
+        let records = Reminders::read_backup(&raw.to_string(), account, NOW).unwrap();
+        let output = records.encode_backup(account).unwrap();
+        assert_eq!(Reminders::read_backup(&output, account, NOW), Ok(records));
+        assert!(!output.contains("Sensitive"));
+        assert!(!output.contains("Local name"));
+        assert!(!output.contains("OtherPlugin"));
+        assert!(!output.contains("settings"));
+        assert_eq!(Reminders::read_backup(&output, account + 1, NOW), Err(Error::Backup));
+
+        let mut duplicate = raw.clone();
+        duplicate["dataStore"].as_array_mut().unwrap().push(raw["dataStore"][1].clone());
+        assert_eq!(Reminders::read_backup(&duplicate.to_string(), account, NOW), Err(Error::Backup));
+        let mut invalid_id = raw.clone();
+        invalid_id["dataStore"][1][1]["reminders"][0]["messageId"] = "900".into();
+        assert_eq!(Reminders::read_backup(&invalid_id.to_string(), account, NOW), Err(Error::Backup));
+        assert_eq!(Reminders::read_backup(&" ".repeat(MAX_BACKUP_BYTES + 1), account, NOW), Err(Error::Backup));
+    }
+
+    #[test]
+    fn plans_a_nondestructive_merge_and_marks_only_imported_past_due_reminders() {
+        let channel = 1_200_000_000_000_000_001;
+        let message = 1_200_000_000_000_000_002;
+        let mut local = Reminders::default();
+        local.add(Source::new(channel, message, None).unwrap(), NOW - HOUR, NOW + HOUR).unwrap();
+        let mut incoming = Reminders::default();
+        incoming.add(Source::new(channel, message, None).unwrap(), NOW - HOUR, NOW + 2 * HOUR).unwrap();
+        incoming.add(Source::new(channel, message + 1, None).unwrap(), NOW - 2 * HOUR, NOW - HOUR).unwrap();
+        incoming.add(Source::new(channel, message + 2, None).unwrap(), NOW - HOUR, NOW + 2 * HOUR).unwrap();
+        incoming.entries[0].id = local.entries[0].id.clone();
+        let plan = local.plan_import(&incoming, NOW).unwrap();
+        assert_eq!((plan.added, plan.skipped), (2, 1));
+        assert_eq!(plan.records.list()[0].notified_at, Some(NOW));
+        assert_ne!(plan.records.list()[0].id, local.entries[0].id);
+        assert_eq!(plan.records.list()[1], local.entries[0]);
+        assert_eq!(plan.records.list()[2].notified_at, None);
+        assert_eq!(local.list().len(), 1);
+        let mut merged = plan.records;
+        assert_eq!(merged.mark_due(NOW), 0);
+        assert_eq!(merged.mark_due(NOW + HOUR), 1);
+        assert_eq!(merged.plan_import(&incoming, NOW).unwrap().added, 0);
+
+        for id in (message + 3)..(message + MAX_REMINDERS as u64) {
+            local.add(Source::new(channel, id, None).unwrap(), NOW, NOW + HOUR).unwrap();
+        }
+        local.add(Source::new(channel, message + MAX_REMINDERS as u64, None).unwrap(), NOW, NOW + HOUR).unwrap();
+        assert!(matches!(local.plan_import(&incoming, NOW), Err(Error::Limit)));
     }
 }
