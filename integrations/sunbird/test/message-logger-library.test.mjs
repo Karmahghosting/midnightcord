@@ -32,7 +32,7 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false, clipboard = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -44,7 +44,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
-    const chooses = [], sheets = [], downloads = [];
+    const chooses = [], sheets = [], downloads = [], copied = [];
     let barrier, authorBarrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
@@ -91,9 +91,11 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
                 downloads.push({ filename: file.filename, text: new TextDecoder().decode(file.data), supplied: file.data });
                 return "saved";
             } }),
+            ...(clipboard && { copy(text) { copied.push(text); } }),
             async showSheet(sheet) {
                 if (sheet.title === "Exporter ce message en JSON") assert.equal(download, true);
                 else if (sheet.title === "Effacer les messages affichés") assert.equal(erase, true);
+                else if (sheet.title === "Copier cette version") assert.equal(clipboard, true);
                 else {
                     assert.equal(restore, true, "Browsing a previously authorized snapshot must not start a log or an export");
                     assert.equal(sheet.title, "Restaurer une copie Midnightcord");
@@ -149,7 +151,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     setChannel(first, "travail");
     setChannel(next, "projets");
     return {
-        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads,
+        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads, copied,
         decide(choice) { decision = choice; },
         restoreFile(bytes, choice) {
             file = bytes;
@@ -166,8 +168,8 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         page() { return pages.at(-1); },
         latestRows() { return pages.at(-1).sections.filter(section => section.type === "text" && section.title); },
         input() { return pages.at(-1).sections.find(section => section.type === "input"); },
-        press(label) {
-            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+        press(label, index = 0) {
+            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).filter(button => button.label === label)[index];
             assert.ok(button, label);
             button.onPress();
         },
@@ -607,6 +609,85 @@ test("paginates grouped messages and versions separately with the saved date sor
 
 const exportMessageTitle = "Exporter ce message en JSON";
 const eraseDisplayedTitle = "Effacer les messages affichés";
+const copyVersionTitle = "Copier cette version";
+
+test("copies only the selected field from the exact visible saved version", async t => {
+    const f = fixture(t, { clipboard: true });
+    const snapshot = saveVersions(f, next, [
+        version(repeatedMessage, 1_000, "Premier texte", "Dernier texte"),
+        version(repeatedMessage, 2_000, "Début", "Premier texte")
+    ]);
+    f.open();
+    await tick();
+    assert.deepEqual(f.copied, []);
+    f.decide(4);
+    f.press(copyVersionTitle);
+    await tick();
+    assert.deepEqual(f.sheets[0].options, [
+        "Avant", "Après", "Identifiant de l’auteur", "Identifiant du message", "Identifiant du salon", "Identifiant du serveur", "Annuler"
+    ]);
+    assert.deepEqual(f.copied, [secondChannel]);
+    f.press("Regrouper par message");
+    await tick();
+    f.press("Versions enregistrées · 2");
+    await tick();
+    const choice = Promise.withResolvers();
+    f.decide(choice.promise);
+    f.press(copyVersionTitle, 1);
+    f.press(copyVersionTitle, 0);
+    await tick();
+    assert.equal(f.sheets.length, 2);
+    assert.deepEqual(f.copied, [secondChannel]);
+    choice.resolve(0);
+    await tick();
+    assert.deepEqual(f.copied, [secondChannel, "Début"]);
+    assert.deepEqual(f.archive.open(next, initial), snapshot);
+});
+
+test("omits protected text and unavailable authors from the version clipboard choices", async t => {
+    const f = fixture(t, { clipboard: true });
+    saveVersions(f, first, [
+        version(repeatedMessage, 1_000, "[texte sensible masqué]", "https://example.invalid/anything"),
+        { ...version(otherMessage, 2_000, "Le texte ||masqué||"), imported: true }
+    ]);
+    f.open();
+    await tick();
+    f.decide(3);
+    f.press(copyVersionTitle);
+    await tick();
+    f.press(copyVersionTitle, 1);
+    await tick();
+    for (const sheet of f.sheets) assert.deepEqual(sheet.options, ["Identifiant du message", "Identifiant du salon", "Identifiant du serveur", "Annuler"]);
+    assert.deepEqual(f.copied, []);
+});
+
+test("drops a pending version copy when the exact snapshot, view, account, permission, or expiry changes", async t => {
+    const cases = {
+        permission(f) { f.setGuild(secondGuild, { permissions: blockedView }); },
+        stored(f) { f.save(next, "Autre version", 3_000, { messageId: repeatedMessage }); },
+        account(f) { f.switchTo(owner); f.switchTo(account); },
+        selection(f) { f.input().onSubmit("nouveau filtre"); },
+        dismissed(f) { f.page().onClose(); },
+        expired(f) { f.past(60 * 60_000); }
+    };
+    for (const [reason, change] of Object.entries(cases)) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { clipboard: true });
+            saveVersions(f, next, [version(repeatedMessage, 1_000, "Version archivée")], 60 * 60_000);
+            f.open();
+            await tick();
+            const choice = Promise.withResolvers();
+            f.decide(choice.promise);
+            f.press(copyVersionTitle);
+            await tick();
+            assert.equal(f.sheets.length, 1);
+            change(f);
+            choice.resolve(0);
+            await tick();
+            assert.deepEqual(f.copied, []);
+        });
+    }
+});
 
 test("clears every version of only the filtered page's visible messages across the exact local copies", async t => {
     const f = fixture(t, { erase: true });

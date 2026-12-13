@@ -21,12 +21,13 @@ type View = { place: Place; copies: readonly Copy[]; page?: Page; selectionRevis
 type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
 type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
-export type SavedMessageExport = {
+type ReviewedSavedCopy = {
     snapshot: MessageLogSnapshot;
-    messageId: string;
     isDisplayed(): boolean;
     authorize(): Promise<boolean>;
 };
+export type SavedMessageExport = ReviewedSavedCopy & { messageId: string; };
+export type SavedMessageCopy = ReviewedSavedCopy & { entry: MessageLogEntry; };
 export type SavedMessageErase = {
     accountId: string;
     targets: readonly MessageLogEraseTarget[];
@@ -40,6 +41,7 @@ interface Host {
     ownsCache(accountId: string): Promise<boolean>;
     channelLocation(scope: MessageLogPlace, place: Place, authorIds?: readonly string[]): Promise<MessageLogLocation | undefined>;
     exportMessage?(request: SavedMessageExport): void;
+    copyVersion?(request: SavedMessageCopy): void;
     eraseDisplayed?(request: SavedMessageErase): void;
     open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
     dismissHistoryPage(): void;
@@ -173,7 +175,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                         if (!messages) visible.set(copy, messages = new Set());
                         messages.add(entry.messageId);
                     }
-                    if (!selection.grouped) return;
+                    if (!selection.grouped) return copyVersionButton(expected, copy, entry, language);
                     const count = copy.snapshot.entries.filter(item => item.messageId === entry.messageId).length;
                     return {
                         label: messageLoggerLabel(language, "messageVersions") + " · " + count,
@@ -251,6 +253,22 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         return copies.every(copy => archive.matchesStored(copy.snapshot, time));
     }
 
+    function copyVersionButton(expected: View, copy: Copy, entry: MessageLogEntry, language: NonNullable<MessageLoggerPageOptions["language"]>) {
+        if (!host.copyVersion) return;
+        const revision = expected.selectionRevision;
+        return {
+            label: messageLoggerLabel(language, "copyVersion"),
+            onPress() {
+                const isDisplayed = () => current(expected) && expected.selectionRevision === revision && pending === undefined;
+                if (!isDisplayed()) return;
+                host.copyVersion?.({
+                    snapshot: copy.snapshot, entry, isDisplayed,
+                    authorize: () => verifyCopies(expected.place, [copy], isDisplayed)
+                });
+            }
+        };
+    }
+
     async function inspect(previous: View, versions: Versions) {
         if (!current(previous)) return;
         previous.selectionRevision++;
@@ -268,14 +286,16 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             }
             const options = host.displayOptions();
             const language = options.language ?? "fr";
-            const entries = copy.snapshot.entries.filter(entry => entry.messageId === messageId)
-                .map(entry => ({ ...entry, channelLabel: copy.location.label }));
+            const entries = copy.snapshot.entries.filter(entry => entry.messageId === messageId);
             if (!entries.length) return;
             entries.sort(origin.newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
             present(place, [copy], messageLoggerLabel(language, "messageVersions"), expected => {
-                const details = messageLoggerHistoryPage(entries, versions.page, page => {
+                const details = messageLoggerHistoryPage(entries.map(entry => ({ ...entry, channelLabel: copy.location.label })), versions.page, page => {
                     void inspect(expected, { ...versions, page });
-                }, options);
+                }, {
+                    ...options,
+                    messageAction: index => copyVersionButton(expected, copy, entries[index], language)
+                });
                 return [...details.sections, {
                     type: "buttons", buttons: [
                         ...(host.exportMessage ? [{

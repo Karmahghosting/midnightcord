@@ -19,7 +19,9 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
-import { createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageErase, type SavedMessageExport } from "./message-logger-library.mts";
+import {
+    createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageCopy, type SavedMessageErase, type SavedMessageExport
+} from "./message-logger-library.mts";
 import { readMessageLogLibraryChannel, sameMessageLogAuthorNames, verifyMessageLogLibraryChannel,
     type MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
@@ -152,6 +154,7 @@ interface Host {
             placement: "content"; render(context: InlineContext): Promise<string | undefined> | undefined;
         }): InlineAccessory;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        copy?(text: string): void;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileDownloadResult>;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         toast?(text: string): void;
@@ -206,10 +209,14 @@ function safeText(value: string) {
 
 const timelineLinks = /\b(?:www\.|[\p{L}\d.-]+[.\u3002\uff61][\p{L}]{2,}\b)|[a-z][a-z\d+.-]*:\/\/|\/\/\S|(?:%2f|%3a)|\/(?:ephemeral-)?attachments\//iu;
 
+function containsHiddenLogText(normalized: string) {
+    const compact = normalized.replace(/[\p{Cf}\p{Cc}]/gu, "");
+    return compact.includes("||") || timelineLinks.test(compact) || safeText(compact) === messageLoggerRedactedText;
+}
+
 function timelinePreview(value: string) {
     const normalized = value.normalize("NFKC");
-    const compact = normalized.replace(/[\p{Cf}\p{Cc}]/gu, "");
-    if (compact.includes("||") || timelineLinks.test(compact) || safeText(compact) === messageLoggerRedactedText) return messageLoggerRedactedText;
+    if (containsHiddenLogText(normalized)) return messageLoggerRedactedText;
     const cleaned = safeText(normalized).replace(/[\p{Cf}\p{Cc}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ")
         .replace(/<[@#][!&]?[1-9]\d{16,19}>/gu, "[mention masquée]").trim();
     return cleaned.length > 150 ? cleaned.slice(0, 149).replace(/[\uD800-\uDBFF]$/u, "") + "…" : cleaned;
@@ -226,6 +233,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
+    const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const choose = typeof ui.chooseLocalFile === "function" && ui.supportsRevocablePageOnClose === true ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
@@ -360,6 +368,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         eraseDisplayed(request) { void eraseLibraryMessages(request); },
         ...(offer && { exportMessage(request: SavedMessageExport) {
             void exportSavedSnapshot(request);
+        } }),
+        ...(copy && { copyVersion(request: SavedMessageCopy) {
+            void copySavedVersion(request);
         } }),
         dismissHistoryPage() {
             savedView = undefined;
@@ -1044,6 +1055,47 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             bytes?.fill(0);
             if (archiveOperation === ticket) archiveOperation = undefined;
         }
+    }
+
+    async function copySavedVersion(request: SavedMessageCopy) {
+        const { snapshot, entry, isDisplayed } = request;
+        if (!copy || !archive || archiveOperation || !isDisplayed() || !snapshot.entries.includes(entry)) return;
+        const ticket = archiveOperation = {};
+        const current = () => archiveOperation === ticket && isDisplayed();
+        const verified = async () => current() && await request.authorize() && current();
+        const language = journalLanguage();
+        const label = (key: Parameters<typeof messageLoggerLabel>[1]) => messageLoggerLabel(language, key);
+        const notice = (key: "copyVersionFailed" | "copiedVersionField") => { if (current()) ui.toast?.(label(key)); };
+        try {
+            if (!await verified()) return notice("copyVersionFailed");
+            const fields: { label: string; value: string; }[] = [];
+            const addText = (key: "before" | "after" | "lastText", text: string | undefined) => {
+                if (!text?.trim()) return;
+                const safe = safeText(text);
+                if (safe !== messageLoggerRedactedText && !containsHiddenLogText(safe.normalize("NFKC"))) {
+                    fields.push({ label: label(key), value: safe });
+                }
+            };
+            addText(entry.kind === "edit" ? "before" : "lastText", entry.before);
+            if (entry.kind === "edit") addText("after", entry.after);
+            const author = messageLoggerSearchableAuthor(entry);
+            if (author) fields.push({ label: label("authorId"), value: author });
+            fields.push(
+                { label: label("messageId"), value: entry.messageId },
+                { label: label("channelId"), value: snapshot.scope.channelId }
+            );
+            if (snapshot.scope.guildId) fields.push({ label: label("guildId"), value: snapshot.scope.guildId });
+            const choice = await confirm({
+                title: label("copyVersion"), text: label("copyVersionField"),
+                options: [...fields.map(field => field.label), label("cancel")]
+            });
+            const field = fields[choice];
+            if (!field) return;
+            if (!await verified()) return notice("copyVersionFailed");
+            copy(field.value);
+            notice("copiedVersionField");
+        } catch { notice("copyVersionFailed"); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 
     async function restoreArchive() {

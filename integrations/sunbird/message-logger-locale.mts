@@ -4,6 +4,7 @@ import type { MidnightcordLanguage } from "./auto-translate-midnightcord.mts";
 
 type Translation = readonly [fr: string, en: string, ar: string, es: string, ru: string, zh: string];
 const column = { fr: 0, en: 1, ar: 2, es: 3, ru: 4, zh: 5 } as const;
+const cancel = ["Annuler", "Cancel", "إلغاء", "Cancelar", "Отмена", "取消"] as const satisfies Translation;
 
 const journal = {
     journal: ["Journal des messages", "Message log", "سجل الرسائل", "Registro de mensajes", "Журнал сообщений", "消息日志"],
@@ -16,6 +17,29 @@ const journal = {
     eraseDisplayedSavedMessages: ["Effacer les messages affichés", "Clear displayed messages", "مسح الرسائل المعروضة",
         "Borrar los mensajes mostrados", "Удалить показанные сообщения", "清除显示的消息"],
     messageVersions: ["Versions enregistrées", "Saved versions", "النسخ المحفوظة", "Versiones guardadas", "Сохранённые версии", "已保存的版本"],
+    copyVersion: ["Copier cette version", "Copy this version", "نسخ هذه النسخة", "Copiar esta versión", "Копировать эту версию", "复制此版本"],
+    copyVersionField: [
+        "Choisis ce que tu veux placer dans le presse-papiers.",
+        "Choose what to put on the clipboard.",
+        "اختر ما تريد نسخه إلى الحافظة.",
+        "Elige qué copiar al portapapeles.",
+        "Выбери, что скопировать в буфер обмена.",
+        "选择要复制到剪贴板的内容。"
+    ],
+    messageId: ["Identifiant du message", "Message ID", "معرّف الرسالة", "ID del mensaje", "ID сообщения", "消息 ID"],
+    authorId: ["Identifiant de l’auteur", "Author ID", "معرّف الكاتب", "ID del autor", "ID автора", "作者 ID"],
+    channelId: ["Identifiant du salon", "Channel ID", "معرّف القناة", "ID del canal", "ID канала", "频道 ID"],
+    guildId: ["Identifiant du serveur", "Server ID", "معرّف الخادم", "ID del servidor", "ID сервера", "服务器 ID"],
+    copiedVersionField: [
+        "Copié dans le presse-papiers.", "Copied to the clipboard.", "تم النسخ إلى الحافظة.",
+        "Copiado al portapapeles.", "Скопировано в буфер обмена.", "已复制到剪贴板。"
+    ],
+    copyVersionFailed: [
+        "Impossible de copier les données de cette version.", "Could not copy the data from this version.",
+        "تعذّر نسخ بيانات هذه النسخة.", "No se pudieron copiar los datos de esta versión.",
+        "Не удалось скопировать данные этой версии.", "无法复制此版本的数据。"
+    ],
+    cancel,
     backToLibrary: ["Retour à la bibliothèque", "Back to the library", "العودة إلى المكتبة", "Volver a la biblioteca", "Назад в библиотеку", "返回资料库"],
     imported: ["Copie issue d’un fichier local", "Copy from a local file", "نسخة من ملف محلي", "Copia de un archivo local", "Копия из локального файла", "本地文件副本"],
     description: [
@@ -156,7 +180,7 @@ const journalConsent = {
         "已遮蔽敏感内容的摘录也会显示在事件日志中。"
     ],
     start: ["Démarrer pour ce salon", "Start logging", "بدء التسجيل", "Iniciar el registro", "Начать запись", "开始记录"],
-    cancel: ["Annuler", "Cancel", "إلغاء", "Cancelar", "Отмена", "取消"]
+    cancel
 } as const satisfies Record<string, Translation>;
 
 export function messageLoggerConsent(language: MidnightcordLanguage, options: {
