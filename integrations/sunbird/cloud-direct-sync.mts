@@ -35,6 +35,7 @@ const historyTitle = "Historique Cloud";
 const manageTitle = "Gérer les sauvegardes Cloud";
 const pauseTitle = "Mettre la synchronisation en pause";
 const unlinkTitle = "Dissocier cet appareil";
+const copyRecoveryKeyTitle = "Copier la clé de récupération";
 const quickCssOnlyTitle = "Recevoir uniquement le QuickCSS";
 const sendQuickCssOnlyTitle = "Envoyer uniquement le QuickCSS";
 const syncQuickCssOnlyTitle = "Envoyer et recevoir uniquement le QuickCSS";
@@ -1450,6 +1451,28 @@ export function registerSunbirdCloudDirect<Baseline>(
         status("Cet appareil a été dissocié du Cloud.");
     }
 
+    async function copyRecoveryKey(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
+        const { ui } = host;
+        if (!remembered || typeof ui.copy !== "function") return;
+        const active = () => {
+            try { return isForeground() && sameResumeProfile(profile, remembered.read(accountId)); }
+            catch { return false; }
+        };
+        try {
+            if (!active()) return;
+            const choice = await ui.showSheet({
+                title: copyRecoveryKeyTitle,
+                text: "Le presse-papiers recevra la clé Cloud de ce compte. Garde-la dans un endroit privé pour pouvoir associer un autre appareil.",
+                options: ["Copier la clé", "Annuler"]
+            });
+            if (choice !== 0 || !active() || await remembered.currentAccount() !== accountId || !active()) return;
+            const key = await remembered.unlock(accountId, profile, active);
+            if (!active() || await remembered.currentAccount() !== accountId || !active()) return;
+            ui.copy(key);
+            if (active()) status("Clé de récupération Cloud copiée.");
+        } catch { if (active()) status("Impossible de copier la clé de récupération Cloud."); }
+    }
+
     async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
@@ -1467,8 +1490,10 @@ export function registerSunbirdCloudDirect<Baseline>(
             const pairingCommand = typeof host.commands?.register === "function";
             const associate = typeof choose === "function" || pairingCommand
                 ? (profile ? "Associer une autre clé" : "Associer une clé existante") : undefined;
+            const copySaved = profile && typeof host.ui.copy === "function" ? copyRecoveryKeyTitle : undefined;
             const options = [
                 ...(primary ? [primary] : []), ...(associate ? [associate] : []),
+                ...(copySaved ? [copySaved] : []),
                 ...(profile?.paused ? [unlinkTitle] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
@@ -1483,6 +1508,8 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (!canChoose()) return;
             if (profile && accountId && selection === 0) {
                 await resume(accountId, { profile, isForeground });
+            } else if (profile && accountId && copySaved && selection === options.indexOf(copySaved)) {
+                await copyRecoveryKey(accountId, profile, canChoose);
             } else if (profile?.paused && accountId && selection === options.indexOf(unlinkTitle)) {
                 await unlinkPaused(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
@@ -1515,6 +1542,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (!current || current.accountId !== accountId || current.actionOpen) return;
 
         const active = () => isCurrent(current) && isSessionForeground(current);
+        const profile = current.rememberedProfile;
         const actions = [
             ...(!current.manual ? [{ label: "Synchroniser maintenant", onPress: () => synchronizeNow(current) }] : []),
             ...(themeFollowAvailable(current) && !current.themeFollowStopping ? [current.themeFollow || savedTheme(current)
@@ -1525,7 +1553,15 @@ export function registerSunbirdCloudDirect<Baseline>(
                 } }
                 : { label: followThemesTitle, onPress: () => enableThemeFollow(current) }] : []),
             controls.historyButton, ...controls.manageButtons, ...controls.manualButtons,
-            ...(current.rememberedProfile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
+            ...(profile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
+            ...(profile && typeof host.ui.copy === "function" && ownsRememberedProfile(current) ? [{
+                label: copyRecoveryKeyTitle,
+                async onPress() {
+                    current.actionOpen = true;
+                    try { await copyRecoveryKey(accountId, profile, active); }
+                    finally { current.actionOpen = false; }
+                }
+            }] : []),
             controls.stopButton
         ];
         current.actionOpen = true;

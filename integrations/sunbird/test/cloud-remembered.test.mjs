@@ -19,6 +19,7 @@ const other = "223456789012345678";
 const manifestPath = "/v1/cloud/manifest";
 const itemPath = "/v1/cloud/data/settings";
 const startCommand = "midnightcord-cloud-direct";
+const recoveryKeyAction = "Copier la clé de récupération";
 const library = { url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) };
 const blob = "af".repeat(278);
 const cloudKey = cloudCrypto.createCloudKey();
@@ -438,6 +439,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
         async unprotect(accountId, currentMode, protectedKey) {
             accesses.push({ accountId, currentMode, protectedKey });
             if (!canUnlock) throw new Error("Unlock unavailable");
+            await identity.beforeUnlock?.();
             return cloudKey;
         }
     }, identity.cached ?? (async () => ({ id: activeAccount })));
@@ -465,7 +467,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
                 return pending.promise;
             },
             toast: value => toasts.push(value),
-            copy: () => assert.fail("Retrying Cloud must not expose the recovery key")
+            copy: identity.copy ?? (() => assert.fail("Retrying Cloud must not expose the recovery key"))
         }
     }, id => id === activeAccount, identity.canBegin ?? (() => true), () => ({}), () => undefined);
     t.after(() => { direct.stop(); crypto.close(); });
@@ -646,7 +648,7 @@ test("native Cloud settings can retry an unlock without replacing the identity o
 
     const setup = f.direct.openNativeSettings();
     const { sheet, choose } = f.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, "Fermer"]);
     await f.direct.openNativeSettings();
     assert.equal(f.prompts.length, 1);
     assert.equal(f.accesses.length, 1);
@@ -701,6 +703,72 @@ test("a stale recovery action cannot use a different account or a replaced prote
         assert.equal(f.direct.isActive(), false);
         assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
         assert.deepEqual(f.storage.get(profileKey(owner)), ["replaced", "pending"].includes(change) ? replacement : f.stored);
+    }
+});
+
+test("the native Cloud panel copies the saved recovery key only after consent for an active or paused profile", async t => {
+    for (const paused of [false, true]) {
+        const copied = [];
+        const f = nativeRecovery(t, undefined, undefined, { copy: key => copied.push(key) });
+        f.allowUnlock();
+        const profile = paused ? { ...f.stored, paused: true } : f.stored;
+        f.storage.set(profileKey(owner), profile);
+        await f.direct.resumeOnStartup();
+        await pause();
+        const priorAccesses = f.accesses.length;
+        const priorRequests = f.requests.slice();
+        assert.equal(f.direct.isActive(), !paused);
+
+        for (const choice of [1, 0]) {
+            const open = f.direct.openNativeSettings();
+            const menu = f.prompts.at(-1);
+            assert.ok(menu.sheet.options.includes(recoveryKeyAction));
+            menu.choose(menu.sheet.options.indexOf(recoveryKeyAction));
+            await pause();
+            const confirmation = f.prompts.at(-1);
+            assert.equal(confirmation.sheet.title, recoveryKeyAction);
+            assert.deepEqual(confirmation.sheet.options, ["Copier la clé", "Annuler"]);
+            assert.equal(f.accesses.length, priorAccesses);
+            await f.direct.openNativeSettings();
+            assert.equal(f.prompts.at(-1), confirmation, "the existing prompt owns this action");
+            confirmation.choose(choice);
+            await open;
+            assert.equal(f.accesses.length, priorAccesses + (choice === 0 ? 1 : 0));
+            assert.deepEqual(copied, choice === 0 ? [cloudKey] : []);
+            assert.equal(f.direct.isActive(), !paused);
+            assert.deepEqual(f.storage.get(profileKey(owner)), profile);
+            assert.deepEqual(f.requests, priorRequests);
+        }
+        assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
+    }
+});
+
+test("a delayed recovery-key unlock cannot disclose a key after account, storage, or session changes", async t => {
+    for (const change of ["account", "cached account", "replacement", "closed"]) {
+        const started = Promise.withResolvers();
+        const unlock = Promise.withResolvers();
+        const copied = [];
+        let cached = owner;
+        const f = nativeRecovery(t, undefined, undefined, {
+            copy: key => copied.push(key), cached: async () => ({ id: cached }),
+            beforeUnlock() { started.resolve(); return unlock.promise; }
+        });
+        f.allowUnlock();
+        const opened = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        menu.choose(menu.sheet.options.indexOf(recoveryKeyAction));
+        await pause();
+        f.prompts.at(-1).choose(0);
+        await started.promise;
+        if (change === "account") f.setAccount(other);
+        if (change === "cached account") cached = other;
+        if (change === "replacement") f.storage.set(profileKey(owner), { ...f.stored, protectedKey: "ab" });
+        if (change === "closed") f.direct.stop();
+        unlock.resolve();
+        await opened;
+        assert.deepEqual(copied, [], change);
+        assert.deepEqual(f.requests, [], change);
+        assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
     }
 });
 
@@ -834,7 +902,7 @@ test("native pause preserves one linked account and its signed Teams choices acr
     assert.deepEqual(restarted.requests, []);
     const failed = restarted.direct.openNativeSettings();
     const { sheet, choose } = restarted.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", "Dissocier cet appareil", "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, "Dissocier cet appareil", "Fermer"]);
     assert.match(sheet.text, /en pause/);
     choose(0);
     await failed;
