@@ -72,6 +72,28 @@ test("a quiet-hours consent accepts only whole minutes inside the local day", as
     assert.deepEqual(writes, [["quietStart", 0, 1439]]);
 });
 
+test("synchs only the general SilentTyping switches and keeps channel exceptions outside its lease", async () => {
+    const writes = [];
+    const module = createWasmSettingsSync(id => {
+        assert.equal(id, "Midnightcord-SilentTyping");
+        return {
+            approved: Promise.resolve(true),
+            read: () => ({ enabledGlobally: true, defaultHidden: false, disabledLocations: "123456789012345678" }),
+            async compareAndSet(key, previous, next) { writes.push([key, previous, next]); return "applied"; },
+            close() {}
+        };
+    }, () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons.find(item => item.label === "Synchroniser automatiquement · Saisie silencieuse").onPress();
+    await Promise.resolve();
+    assert.equal(module.read("sunbirdSilentTypingGlobal"), true);
+    assert.equal(module.read("sunbirdSilentTypingDefaultHidden"), false);
+    assert.equal(module.read("disabledLocations"), undefined);
+    assert.equal(await module.compareAndSet("sunbirdSilentTypingDefaultHidden", false, true), "applied");
+    assert.equal(await module.compareAndSet("disabledLocations", false, true), "unavailable");
+    assert.deepEqual(writes, [["defaultHidden", false, true]]);
+});
+
 test("a replacement approval cannot apply a change authorized by an earlier lease", async () => {
     const calls = [];
     const key = "sunbirdNotificationVolume";

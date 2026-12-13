@@ -3,7 +3,7 @@
 export const wasmSettingsSuite = "org.midnightcord.display";
 
 /** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number } | { type: "local-time" }} SettingKind */
-/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; writable?: true; syncable?: true }} Setting */
+/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; integerOnly?: true; unit?: string; writable?: true; syncable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
@@ -20,7 +20,7 @@ const notificationVolumeProvider = {
     consentLabel: "le volume",
     fields: [{
         option: "notificationVolume", key: "sunbirdNotificationVolume", title: "Volume des notifications",
-        default: 100, kind: { type: "number", min: 0, max: 100 }, writable: true, syncable: true
+        default: 100, kind: { type: "number", min: 0, max: 100 }, unit: " %", writable: true, syncable: true
     }]
 };
 
@@ -104,6 +104,28 @@ export const wasmSettingsProviders = [
         title: "Indicateur de saisie",
         consentLabel: "les réglages de l’indicateur de saisie",
         fields: [switchSetting("includeCurrentChannel", "sunbirdTypingIncludeCurrentChannel", "Afficher dans le salon ouvert")]
+    },
+    {
+        id: "Midnightcord-MoreQuickReactions",
+        package: "midnightcord-more-quick-reactions",
+        plugin: "MoreQuickReactions",
+        title: "Réactions rapides",
+        consentLabel: "le nombre de réactions rapides",
+        fields: [{
+            option: "reactionCount", key: "sunbirdQuickReactionCount", title: "Nombre de réactions rapides",
+            default: 5, kind: { type: "number", min: 1, max: 20 }, integerOnly: true, writable: true, syncable: true
+        }]
+    },
+    {
+        id: "Midnightcord-SilentTyping",
+        package: "midnightcord-silent-typing",
+        plugin: "SilentTyping",
+        title: "Saisie silencieuse",
+        consentLabel: "les réglages généraux de la saisie silencieuse",
+        fields: [
+            switchSetting("enabledGlobally", "sunbirdSilentTypingGlobal", "Activer la saisie silencieuse"),
+            switchSetting("defaultHidden", "sunbirdSilentTypingDefaultHidden", "Masquer ma saisie par défaut")
+        ]
     }
 ];
 
@@ -124,22 +146,24 @@ export function clockText(value) {
     return String(Math.floor(value / 60)).padStart(2, "0") + ":" + String(value % 60).padStart(2, "0");
 }
 
-/** @param {SettingKind} kind @param {unknown} value @returns {value is boolean | number} */
-export function isSharedSettingValue(kind, value) {
+/** @param {Setting} field @param {unknown} value @returns {value is boolean | number} */
+export function isSharedSettingValue({ kind, integerOnly }, value) {
     if (kind.type === "switch") return typeof value === "boolean";
     if (kind.type === "local-time") return isMinuteOfDay(value);
-    return typeof value === "number" && Number.isFinite(value) && value >= kind.min && value <= kind.max;
+    return typeof value === "number" && Number.isFinite(value)
+        && (!integerOnly || Number.isInteger(value)) && value >= kind.min && value <= kind.max;
 }
 
 export const sharedSettingTitles = new Map(wasmSettingsProviders.flatMap(({ fields }) => fields.map(({ key, title }) => [key, title])));
 
 export const sharedPortableSettingFields = wasmSettingsProviders.flatMap(({ plugin, fields }) =>
-    fields.map(({ option, key, kind }) => {
+    fields.map(field => {
+        const { option, key, kind } = field;
         if (kind.type === "switch") return { plugin, option, key };
         if (kind.type === "local-time") return {
             plugin, option, key, nativeClockMinutes: /** @type {const} */ (true),
             validateText: (/** @type {unknown} */ value) => clockMinutes(value) !== undefined
         };
-        return { plugin, option, key, validateNumber: (/** @type {number} */ value) => isSharedSettingValue(kind, value) };
+        return { plugin, option, key, validateNumber: (/** @type {number} */ value) => isSharedSettingValue(field, value) };
     })
 );

@@ -138,7 +138,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
         for (const field of fields) {
             const value = source[field.option];
             const comparable = field.kind.type === "local-time" ? clockMinutes(value) : value;
-            if (field.writable && value !== undefined && isSharedSettingValue(field.kind, comparable)) {
+            if (field.writable && value !== undefined && isSharedSettingValue(field, comparable)) {
                 (selected[plugin] ??= {})[field.option] = value;
             }
         }

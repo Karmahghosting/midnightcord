@@ -80,14 +80,14 @@ export function createWasmSettingsSync(
         const snapshot = readProvider(provider);
         if (!snapshot || !Object.hasOwn(snapshot, field.option)) return;
         const value = snapshot[field.option];
-        if (isSharedSettingValue(field.kind, value)) return value;
+        if (isSharedSettingValue(field, value)) return value;
     }
 
     async function compareAndSet(key: string, expected: Value, next: Value, consent?: object): Promise<SunbirdWasmWriteStatus> {
         const match = fields.get(key);
         if (!match) return "unavailable";
         const { provider, field } = match;
-        if (!isSharedSettingValue(field.kind, expected) || !isSharedSettingValue(field.kind, next)) return "unavailable";
+        if (!isSharedSettingValue(field, expected) || !isSharedSettingValue(field, next)) return "unavailable";
         const grant = readyGrant(provider);
         if (!grant || (consent && grant.token !== consent)) return "unavailable";
         if (grant.writing) return "busy";

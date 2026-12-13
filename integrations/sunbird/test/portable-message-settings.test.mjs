@@ -314,6 +314,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "clientDiagnosticsSlowThreshold") value = Math.max(...slowCallThresholds);
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
+        else if (field.key === "sunbirdQuickReactionCount") value = 20;
         else if (field.key === "keywordNotifyAmount") value = 200;
         else if (field.key === "toastNotificationsTimeout") value = 15;
         else if (field.key === "toastNotificationsMax") value = 5;
@@ -330,6 +331,23 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const revision = '"9007199254740991-' + "A".repeat(43) + '"';
     const envelope = JSON.stringify({ schema: 1, write: true, revision, plugins });
     assert.ok(Buffer.byteLength(envelope) <= maxPortableSettingsBytes, `companion envelope is ${Buffer.byteLength(envelope)} bytes`);
+});
+
+test("saves the compatible reaction count and general typing options without rewriting other Classic settings", () => {
+    const plugins = {
+        MoreQuickReactions: { reactionCount: 34, rows: 4 },
+        SilentTyping: { enabledGlobally: false, defaultHidden: true, enabledLocations: "123456789012345678" }
+    };
+    const compatible = readSunbirdPreferencesFromObject({ plugins }, { preserveMissing: true });
+    assert.deepEqual(compatible, { SilentTyping: { enabledGlobally: false, defaultHidden: true } });
+    assert.equal(mergeSunbirdPreferences(plugins, compatible), 0);
+    assert.equal(plugins.MoreQuickReactions.reactionCount, 34);
+    const native = { MoreQuickReactions: { reactionCount: 18 }, SilentTyping: { defaultHidden: false } };
+    assert.equal(mergeSunbirdPreferences(plugins, native), 2);
+    assert.deepEqual(plugins, {
+        MoreQuickReactions: { reactionCount: 18, rows: 4 },
+        SilentTyping: { enabledGlobally: false, defaultHidden: false, enabledLocations: "123456789012345678" }
+    });
 });
 
 test("the Signature settings retain Classic text, prefix and separate startup and icon switches", () => {

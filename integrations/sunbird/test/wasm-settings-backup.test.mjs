@@ -104,6 +104,37 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(voice.closed, 1);
 });
 
+test("restores a supported quick reaction count with numeric preview and its own native consent", async () => {
+    const writes = [];
+    const module = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(id) {
+                assert.equal(id, "Midnightcord-MoreQuickReactions");
+                return { approved: Promise.resolve(true), read: () => ({ reactionCount: 5 }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                writes.push(args);
+                return { result: Promise.resolve("applied"), close() {} };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: "123456789012345678" }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    });
+    const incoming = reactionCount => ({ MoreQuickReactions: { reactionCount, rows: 4 } });
+    assert.deepEqual(module.prepareWasmRestore(incoming(10)), []);
+    module.buttons.find(button => button.label === "Inclure le nombre de réactions rapides dans mes sauvegardes").onPress();
+    await setImmediate();
+    assert.equal(module.readOnlySettings.sunbirdQuickReactionCount.read(), 5);
+    for (const invalid of [0, 2.5, 21, 42, "10"]) assert.deepEqual(module.prepareWasmRestore(incoming(invalid)), []);
+    const [plan] = module.prepareWasmRestore(incoming(10));
+    assert.equal(plan.preview, "Nombre de réactions rapides · 5 → 10");
+    const operation = plan.begin();
+    assert.equal(await operation.result, "applied");
+    operation.close();
+    assert.deepEqual(writes, [["Midnightcord-MoreQuickReactions", "reactionCount", 5, 10]]);
+});
+
 
 test("a volume import compares the own approved snapshot and revokes an outstanding write on account switch", async () => {
     const id = "Midnightcord-NotificationVolume";

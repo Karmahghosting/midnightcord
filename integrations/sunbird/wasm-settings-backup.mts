@@ -134,7 +134,7 @@ export function registerWasmSettingsBackup(host: Host) {
                 const values = current.lease.read();
                 if (values && grants.get(provider.id) === current && foreground() === current.account
                     && provider.fields.every(field => Object.hasOwn(values, field.option)
-                        && isSharedSettingValue(field.kind, values[field.option]))) return values;
+                        && isSharedSettingValue(field, values[field.option]))) return values;
             } catch { }
         }
         if (grants.get(provider.id) === current) revoke(provider.id);
@@ -170,7 +170,7 @@ export function registerWasmSettingsBackup(host: Host) {
         if (!requestWrite || previous === value) return;
         const label = provider.fields.length === 1 ? field.title : provider.title + " · " + field.title;
         const showValue = (setting: Value) => field.kind.type === "local-time" ? clockText(setting)
-            : typeof setting === "number" ? setting + " %" : setting ? "activé" : "désactivé";
+            : typeof setting === "number" ? String(setting) + (field.unit ?? "") : setting ? "activé" : "désactivé";
         const isUnchanged = () => grants.get(provider.id) === access && read(provider)?.[field.option] === previous;
         return {
             key: field.key,
@@ -205,7 +205,7 @@ export function registerWasmSettingsBackup(host: Host) {
                 if (!field.writable || !Object.hasOwn(requested, field.option)) continue;
                 const stored = requested[field.option];
                 const next = field.kind.type === "local-time" ? clockMinutes(stored) : stored;
-                if (!isSharedSettingValue(field.kind, next)) continue;
+                if (!isSharedSettingValue(field, next)) continue;
                 const plan = planRestore(provider, field, access, current[field.option], next);
                 if (plan) plans.push(plan);
             }
