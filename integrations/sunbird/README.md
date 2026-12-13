@@ -56,6 +56,8 @@ Dans le menu du salon actif, **Historique de ce salon** rouvre le journal de la 
 
 Le clic droit sur le serveur actif propose **Journaux enregistrés de ce serveur**. La recherche, le regroupement et l’effacement restent limités aux copies des salons accessibles de ce serveur, même quand tu effaces le filtre.
 
+Le menu d’un utilisateur propose **Journaux enregistrés de cet auteur**. La recherche et les versions restent filtrées sur cet auteur dans les copies accessibles. Quand l’attribution des versions d’un même message est incertaine, l’export et l’effacement de ce message entier sont indisponibles dans cette vue.
+
 **Regrouper par message** rassemble les résultats d’une même copie. **Versions enregistrées** ouvre les révisions du message sélectionné après vérification de l’accès au salon. Le retour conserve les filtres et la page de la bibliothèque.
 
 **Copier cette version** place le texte disponible ou un identifiant sélectionné dans le presse-papiers après vérification de la copie. Le texte copiable masque les secrets, les liens et les spoilers.
@@ -471,7 +473,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-VoiceStats.wasm* ajoute **Temp
 
 Le composant optionnel *dist/sunbird/Midnightcord-UserVoiceShow.wasm* affiche le micro coupé, le son coupé ou la présence en vocal pour les participants de l’appel du compte actif. Comme dans Classic, tu peux choisir séparément la liste des membres et les en-têtes de messages. [Compilation et comportement](./user-voice-show/README.md)
 
-Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. La fiche affiche les données disponibles dans le cache du compte actif, dont la date de création, la date d’arrivée en UTC, le code d’invitation personnalisé, les rôles en cache sans `@everyone`, l’identifiant du propriétaire et le niveau de vérification. Elle ouvre aussi un aperçu de l’icône ou de la bannière sur demande. Le composant utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
+Le composant optionnel *dist/sunbird/Midnightcord-ServerInfo.wasm* ouvre les informations du serveur sélectionné depuis son menu. La fiche affiche les données disponibles dans le cache du compte actif, dont la date de création, la date d’arrivée en UTC, le code d’invitation personnalisé, les rôles en cache sans `@everyone`, le propriétaire et le niveau de vérification. Si les entrées du cache le confirment, le nom du propriétaire et l’aperçu de son avatar sont disponibles. La fiche propose aussi un aperçu de l’icône et de la bannière du serveur. Le composant utilise l’autorisation Sunbird `gateway` pour accéder au cache en lecture seule.
 
 Le composant optionnel *dist/sunbird/Midnightcord-VoiceChatDoubleClick.wasm* laisse Discord rejoindre un salon vocal après deux sélections du même salon en 500 ms. L’interface native traite les demandes de la même façon quelle que soit leur méthode de saisie. Ce composant exige la nouvelle interface **hook-voice-join-requests**, absente de v0.8.1. [Révision Sunbird utilisée](https://github.com/sunbird-tools/sunbird/commit/e97acae83b985a7ac5d8018110741623c130ecea)
 
@@ -534,6 +536,8 @@ Au premier démarrage sur cet appareil, Midnightcord propose de configurer le Cl
 Le Cloud, Teams GIF et les journaux sont accessibles depuis les réglages natifs même si le SDK n’expose pas les commandes locales. L’association d’une clé existante depuis les réglages utilise le sélecteur de fichiers de Sunbird. L’association à Teams GIF par code utilise son champ de saisie natif.
 
 **Mettre la synchronisation en pause** arrête les transferts et l’ajout automatique de GIF sur cet appareil en gardant la clé enregistrée, les points de synchronisation et les choix Teams GIF. La pause persiste au redémarrage. **Reprendre la synchronisation** réactive ce compte, et **Dissocier cet appareil** retire sa clé de ce PC.
+
+Dans ce panneau, **Copier la clé de récupération** retrouve la clé enregistrée de ton compte après confirmation. L’action est accessible aussi pendant une pause.
 
 Pendant une session automatique, le panneau Cloud affiche le sens des transferts, les éléments synchronisés et l’heure du dernier contrôle réussi. **Synchroniser maintenant** relance la vérification avec les autorisations de la session en cours. Si une vérification est déjà en cours, l’action attend son résultat.
 
@@ -613,6 +617,8 @@ Avec le sélecteur d’enregistrement de Sunbird, **Enregistrer les liens de cet
 **Rechercher dans cette page** filtre les GIF chargés par titre, pseudo ou lien. Dans la liste générale, **Filtrer par membre** ouvre directement la collection choisie. **Actualiser mes teams** et **Actualiser cette team** relisent la liste ou la team affichée. Après une erreur temporaire, **Réessayer** relance cette lecture.
 
 **Afficher les miniatures** présente jusqu’à six GIF par page avec les images natives de Sunbird. L’affichage fonctionne dans la liste de la team et dans la collection d’un membre. Sélectionne un GIF pour retrouver son aperçu et ses actions.
+
+**Insérer un GIF directement au clic** permet de choisir un GIF de la liste ou des miniatures en un seul clic pour l’insérer dans le brouillon du salon qui a ouvert la galerie. **Revenir aux aperçus** rétablit l’ouverture des fiches.
 
 Avec `--teams-sharing`, ouvre la team depuis **Paramètres → Sunbird → Midnightcord → Teams GIF**, puis choisis **Partager un fichier de GIF** si Sunbird fournit le sélecteur de fichiers natif. Sélectionne un export texte **SaveFavoriteGIFs** ou un export JSON **GifCollections** et choisis le dossier à publier dans le cas du JSON. Après confirmation, seuls les liens publics et les métadonnées d’aperçu de la sélection sont envoyés. La commande locale `/midnightcord-team-partager` reste disponible. Le bouton **Désactiver mon partage** retire ta collection de la team après confirmation. Chaque mise à jour vérifie la révision actuelle pour préserver les modifications faites sur un autre appareil.
 
