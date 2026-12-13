@@ -56,6 +56,8 @@ Dans le menu du salon actif, **Historique de ce salon** rouvre le journal de la 
 
 **Regrouper par message** rassemble les résultats d’une même copie. **Versions enregistrées** ouvre les révisions du message sélectionné après vérification de l’accès au salon. Le retour conserve les filtres et la page de la bibliothèque.
 
+**Copier cette version** place le texte disponible ou un identifiant sélectionné dans le presse-papiers après vérification de la copie. Le texte copiable masque les secrets, les liens et les spoilers.
+
 **Effacer les messages affichés** retire, après confirmation, toutes les versions locales des messages présents sur la page filtrée courante. L’accès aux salons et les copies sont vérifiés de nouveau avant l’effacement.
 
 Dans la bibliothèque, `in:annonces` et `guild:midnightcord` filtrent les copies par partie du nom vérifié du salon ou du serveur. `from:élodie` ou `user:camille` recherche un nom d’utilisateur ou un nom affiché vérifié dans les copies de salons de serveur. Les identifiants Discord restent acceptés par les mêmes opérateurs. La recherche combine ces filtres avec les dates, le texte et les types d’événements.
@@ -175,6 +177,8 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
 
   Dans le composant WASM, **Importer des dossiers GIF** lit le JSON collé d’un export GifCollections ou d’une sauvegarde DataStore Classic du compte actif, jusqu’à 1 Mio. Choisis un dossier ou tous les dossiers du fichier, vérifie l’aperçu puis confirme. Les dossiers existants sont conservés et les noms en double reçoivent un numéro. Les références admissibles restent dans le dossier jusqu’à ce que leurs GIF apparaissent dans tes favoris Discord. Le composant accepte jusqu’à 24 dossiers et 1 000 références par dossier, dans la limite de 512 Kio par compte.
 
+  Active **Afficher le rangement dans le menu des GIF** dans les réglages du composant WASM. Sur les hôtes Sunbird qui exposent le menu du sélecteur, un clic droit sur un favori ouvre **Ranger dans un dossier GIF**. Le composant vérifie le favori du compte actif avant d’ouvrir les dossiers et avant d’enregistrer le rangement local. [Menu GIF du SDK Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit)
+
   Dans un dossier, **Modifier la sélection** permet de rechercher dans les favoris et de préparer plusieurs ajouts ou retraits à travers les pages. **Enregistrer la sélection** vérifie les favoris natifs avant d’appliquer le lot. Si un GIF modifié a disparu entre-temps, la sélection enregistrée reste intacte.
 
   Dans la fiche d’un favori ouvert depuis un dossier, **Déplacer dans un autre dossier** permet de choisir le dossier de destination avant de confirmer. **Sauvegarder tous mes dossiers GIF** copie, après confirmation, un JSON DataStore réimportable sur le même compte. Il conserve les dossiers vides et les liens des GIF absents des favoris.
@@ -234,6 +238,8 @@ Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du clie
 ### Midnightcord AI
 
 Le panneau s’ouvre depuis les paramètres Midnightcord ou Backpack avec le SDK Windows qui fournit `fetchLoopback` et les pages révocables. Démarre le compagnon avec `corepack pnpm exec tsx integrations/sunbird/ai-companion.mjs --provider ollama --model NOM_DU_MODÈLE`, puis saisis le code affiché dans le terminal via **Ouvrir Midnightcord AI**. Sur un SDK sans champ révocable, utilise `/midnightcord-ai connecter`. Pour Groq, OpenAI, NanoGPT, Mistral ou un fournisseur personnalisé, configure `MIDNIGHTCORD_AI_API_KEY` dans le terminal du compagnon. Le mode personnalisé prend aussi `--base-url` avec l’URL HTTPS de base de l’API compatible OpenAI. Le choix du modèle et la configuration du fournisseur déterminent où le calcul a lieu.
+
+**Modifier la consigne de la session** permet de saisir ou de réinitialiser la consigne depuis le panneau. Le fournisseur reçoit cette consigne avec les prochaines demandes que tu confirmes. **Déconnecter le compagnon** ferme la session.
 
 Le fournisseur reçoit le texte que tu saisis ou confirmes dans le menu d’un message ainsi que l’historique de cette conversation. La conservation de l’historique sur l’appareil est facultative et séparée par compte, salon et fournisseur. Le réglage de créativité peut suivre la sauvegarde Cloud. Les réponses se consultent et se copient dans le panneau Midnightcord AI.
 
@@ -317,7 +323,7 @@ Active **Quoter** dans les réglages de la suite de bureau Sunbird, puis démarr
 
     node --import tsx integrations/sunbird/quoter-companion.mjs
 
-Associe le code du compagnon avec **/midnightcord-quoter-local**. Le menu d’un message affiche l’aperçu du texte et du crédit, puis propose un PNG ou un GIF de 1200 × 600. L’option **Portrait de citation en noir et blanc** règle le portrait. Les textes sensibles et les spoilers sont filtrés avant le rendu et le compagnon traite l’image sur cet appareil.
+Saisis le code dans **Associer le compagnon de citation**, depuis les réglages Midnightcord ou Backpack. Sur un SDK sans champ révocable, utilise `/midnightcord-quoter-local`. Le menu d’un message affiche l’aperçu du texte et du crédit, puis propose un PNG ou un GIF de 1200 × 600. L’option **Portrait de citation en noir et blanc** règle le portrait. Les textes sensibles et les spoilers sont filtrés avant le rendu et le compagnon traite l’image sur cet appareil.
 
 ## Compilation et tests
 
