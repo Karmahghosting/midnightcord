@@ -30,8 +30,14 @@ function normalizeCss(value: string) {
     return css.trim() ? css : "";
 }
 
+export function isQuickCssOnlyExport(data: unknown): data is { quickCss: string; } {
+    return data !== null && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, "quickCss")
+        && Object.keys(data).length === 1 && typeof (data as { quickCss: unknown; }).quickCss === "string";
+}
+
 export function readVencordExportQuickCss(data: unknown): string | undefined {
     if (data === null || typeof data !== "object" || !Object.hasOwn(data, "quickCss")) return;
+    if (isQuickCssOnlyExport(data)) return normalizeCss(data.quickCss);
     return normalizeCss(parseBackupObject(data).quickCss);
 }
 

@@ -6,7 +6,7 @@
 import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
 import {
-    maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss, readVencordInstallationFiles,
+    isQuickCssOnlyExport, maxVencordExportBytes, prepareVencordQuickCssImport, readVencordExportQuickCss, readVencordInstallationFiles,
     type VencordSettingsFile
 } from "./cloud-file-quickcss.mjs";
 import {
@@ -816,12 +816,13 @@ export function registerCloudSettingsImport(
     async function restoreSettings(exportData: unknown, accountId: string | null, active: () => boolean,
         reply: (message: string) => void, saveRecovery?: SaveLocalFile) {
         if (!active()) return;
+        const quickCssOnly = isQuickCssOnlyExport(exportData);
         let preferences: Preferences;
-        try { preferences = readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
+        try { preferences = quickCssOnly ? {} : readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
         catch { return reply("Le fichier de réglages est illisible."); }
 
         const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
-        const wasmPlans = !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+        const wasmPlans = !quickCssOnly && !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
         const suppliedPatterns = readClassicUrlPatternSetting(exportData);
@@ -839,7 +840,7 @@ export function registerCloudSettingsImport(
         if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
         if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
         const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
-        const themeSelection = saveRecovery ? undefined : readVencordExportThemeSelection(exportData);
+        const themeSelection = quickCssOnly || saveRecovery ? undefined : readVencordExportThemeSelection(exportData);
         const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
         const theme = themePlan?.kind === "ready" ? themePlan : undefined;
         const settingsPreview = previewPlan(proposed).trim();
@@ -958,33 +959,44 @@ export function registerCloudSettingsImport(
         if (pendingExport || pending) return reply("Une sauvegarde ou une restauration locale est déjà en cours.");
 
         const ticket = pendingExport = { revoked: false };
-        const active = () => !ticket.revoked && isActiveAccount(accountId)
+        const active = () => pendingExport === ticket && !ticket.revoked && isActiveAccount(accountId)
             && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
         let bytes: Uint8Array | undefined;
         try {
-            const backup: { settings: ReturnType<typeof exportLocalSettings>; quickCss?: string; } = {
-                settings: exportLocalSettings(accountId)
-            };
-            if (!active()) return;
-
             const themes = host.themes;
-            if (themes?.supported?.() && typeof themes.quickCss === "function") {
+            const canSaveQuickCss = typeof themes?.quickCss === "function" && themes.supported?.() === true;
+            if (!active()) return;
+            const choice = canSaveQuickCss ? await host.ui.showSheet({
+                title: "Enregistrer une sauvegarde JSON",
+                text: "Choisis les éléments à enregistrer dans le fichier local.",
+                options: ["Réglages et QuickCSS", "Réglages des plugins uniquement", "QuickCSS uniquement", "Annuler"]
+            }) : 1;
+            if (!active() || (choice !== 0 && choice !== 1 && choice !== 2)) return;
+
+            let quickCss: string | undefined;
+            if (choice !== 1) {
                 try {
-                    const quickCss = themes.quickCss();
-                    if (typeof quickCss !== "string") throw new Error();
-                    backup.quickCss = readVencordExportQuickCss({ settings: backup.settings, quickCss });
+                    const css = themes?.supported?.() ? themes.quickCss?.() : undefined;
+                    if (typeof css !== "string") throw new Error();
+                    quickCss = readVencordExportQuickCss({ quickCss: css });
                 } catch {
                     if (active()) reply("Impossible d’enregistrer le QuickCSS local dans la sauvegarde.");
                     return;
                 }
             }
+            if (!active()) return;
+            const backup = {
+                ...(choice !== 2 && { settings: exportLocalSettings(accountId) }),
+                ...(quickCss !== undefined && { quickCss })
+            };
 
             bytes = encodeSunbirdText(JSON.stringify(backup, null, 2), maxVencordExportBytes);
             if (!active()) return;
             if (!bytes) return reply("La sauvegarde JSON dépasse 8 Mio.");
 
             const timestamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
-            const outcome = await saveLocalFile({ filename: "midnightcord-reglages-" + timestamp + ".json", data: bytes });
+            const scope = choice === 2 ? "quickcss" : "reglages";
+            const outcome = await saveLocalFile({ filename: `midnightcord-${scope}-${timestamp}.json`, data: bytes });
             if (!active() || outcome === "cancelled") return;
             if (outcome === "saved") return reply("Sauvegarde JSON enregistrée.");
             if (outcome === "exists") return reply("Ce fichier existe déjà. Choisis un autre nom.");
@@ -993,7 +1005,7 @@ export function registerCloudSettingsImport(
             if (active()) reply("Impossible d’enregistrer la sauvegarde JSON.");
         } finally {
             bytes?.fill(0);
-            pendingExport = undefined;
+            if (pendingExport === ticket) pendingExport = undefined;
         }
     } : undefined;
     const installTheme = typeof host.themes?.installLocalCssForForeground === "function"

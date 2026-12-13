@@ -179,7 +179,11 @@ test("local saving uses the native Settings button and produces a reimportable s
     });
     source.values.cloudCredential = privateFixture;
     assert.equal(source.saveButton.onPress, source.saveExport);
-    await source.saveButton.onPress();
+    const saving = source.saveButton.onPress();
+    assert.deepEqual(source.sheets[0].options, ["Réglages et QuickCSS", "Réglages des plugins uniquement", "QuickCSS uniquement", "Annuler"]);
+    assert.equal(backup, undefined);
+    source.sheets[0].resolve(0);
+    await saving;
     assert.deepEqual(source.toasts, ["Sauvegarde JSON enregistrée."]);
     assert.ok(offeredBytes.length && offeredBytes.every(byte => byte === 0));
     assert.deepEqual(source.theme.writes, []);
@@ -197,6 +201,63 @@ test("local saving uses the native Settings button and produces a reimportable s
     await restoring;
     assert.equal(target.values.unitConverterUnits, "imperial");
     assert.equal(target.theme.css, quickCss);
+});
+
+test("the native backup selector exports plugins or QuickCSS separately and reimports Classic's CSS-only format", async () => {
+    const files = [];
+    const source = fixture({
+        foregroundAccount: account, quickCss: ".only { color: red }",
+        async offerFileDownload({ filename, data }) {
+            files.push({ filename, backup: JSON.parse(new TextDecoder().decode(data)) });
+            return "saved";
+        }
+    });
+    for (const [index, choice] of [1, 2, 3].entries()) {
+        const saving = source.saveExport();
+        source.sheets[index].resolve(choice);
+        await saving;
+    }
+    assert.equal(files.length, 2);
+    source.exportSettings();
+    assert.deepEqual(files[0].backup, { settings: source.copied[0] });
+    assert.match(files[0].filename, /^midnightcord-reglages-.+\.json$/);
+    assert.deepEqual(files[1].backup, { quickCss: ".only { color: red }" });
+    assert.match(files[1].filename, /^midnightcord-quickcss-.+\.json$/);
+
+    const file = Buffer.from(JSON.stringify(files[1].backup));
+    const target = fixture({
+        foregroundAccount: account, quickCss: ".old {}",
+        async chooseLocalFile() { return file; },
+        prepareWasmRestore() { assert.fail("A QuickCSS-only export never prepares WASM preferences."); }
+    });
+    const restoring = target.importExport();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(file.every(byte => byte === 0));
+    assert.deepEqual(target.sheets[0].options, ["Importer le QuickCSS", "Annuler"]);
+    assert.deepEqual(target.theme.writes, []);
+    target.sheets[0].resolve(0);
+    await restoring;
+    assert.deepEqual(target.theme.writes, [{ next: ".only { color: red }", expected: ".old {}" }]);
+    assert.deepEqual(target.callbacks, []);
+
+    await target.run('{"quickCss":".other {}","settings":null}');
+    assert.match(target.replies.at(-1), /illisible/u);
+    assert.equal(target.sheets.length, 1);
+});
+
+test("invalidates an unanswered native backup choice when the Discord account changes", async () => {
+    const f = fixture({
+        foregroundAccount: account, quickCss: ".local {}",
+        offerFileDownload() { assert.fail("An expired backup choice reached the file dialog."); }
+    });
+    const saving = f.saveExport();
+    f.setForeground(otherAccount);
+    f.switchAccount(otherAccount);
+    f.setForeground(account);
+    f.switchAccount(account);
+    f.sheets[0].resolve(2);
+    await saving;
+    assert.deepEqual(f.toasts, []);
 });
 
 test("local saving requires the file capability and active account and can save without a QuickCSS provider", async () => {
@@ -218,7 +279,9 @@ test("local saving requires the file capability and active account and can save 
     assert.deepEqual(settingsOnly.toasts, []);
 
     const invalidCss = fixture({ foregroundAccount: account, quickCss: "a" + "\x00", offerFileDownload: unavailable });
-    await invalidCss.saveExport();
+    const saving = invalidCss.saveExport();
+    invalidCss.sheets[0].resolve(0);
+    await saving;
     assert.deepEqual(invalidCss.toasts, ["Impossible d’enregistrer le QuickCSS local dans la sauvegarde."]);
 });
 

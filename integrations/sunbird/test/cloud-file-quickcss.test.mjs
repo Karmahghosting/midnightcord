@@ -38,7 +38,10 @@ test("reads only the top-level Vencord sheet and distinguishes absent from delib
     assert.equal(readVencordExportQuickCss(backup(" \r\n\t ")), "");
     assert.equal(readVencordExportQuickCss(backup("\uFEFF" + imported)), imported);
     assert.throws(() => readVencordExportQuickCss(backup(null)), /QuickCSS invalide/);
-    assert.throws(() => readVencordExportQuickCss({ quickCss: imported }), /sauvegarde/);
+    assert.equal(readVencordExportQuickCss({ quickCss: imported }), imported);
+    assert.equal(readVencordExportQuickCss({ quickCss: "" }), "");
+    assert.throws(() => readVencordExportQuickCss({ quickCss: imported, settings: null }), /sauvegarde/);
+    assert.throws(() => readVencordExportQuickCss({ quickCss: "\0" }), /caractères invalides/);
     assert.throws(() => readVencordExportQuickCss(JSON.parse('{"settings":{"plugins":{"__proto__":{}}},"quickCss":"x"}')),
         /clé interdite/);
 });
