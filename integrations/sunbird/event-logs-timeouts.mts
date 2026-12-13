@@ -81,7 +81,7 @@ WHERE JSON_TYPE(doc) = 'object'
     AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
 LIMIT 1`;
 
-function decodeTimeout(raw: unknown): Timeout | undefined {
+export function decodeEventLogsTimeout(raw: unknown): Timeout | undefined {
     if (raw === null) return null;
     if (typeof raw !== "string" || raw.length > 35) return;
     const match = timestampPattern.exec(raw);
@@ -91,7 +91,7 @@ function decodeTimeout(raw: unknown): Timeout | undefined {
     if (Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === match[1] && Number.isFinite(result)) return result;
 }
 
-function observedChange(previous: Timeout | undefined, change: Observation): Entry | undefined {
+export function classifyEventLogsTimeout(previous: Timeout | undefined, change: Observation): Entry | undefined {
     if (previous === undefined || previous === change.until) return;
     const wasRestricted = previous !== null && previous > change.at;
     if (change.until !== null && change.until > change.at) {
@@ -104,7 +104,7 @@ function utc(time: number) {
     return new Date(time).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
-const labels = {
+export const eventLogsTimeoutLabels = {
     started: "Exclusion temporaire appliquée",
     changed: "Échéance de l’exclusion modifiée",
     ended: "Exclusion temporaire levée"
@@ -191,7 +191,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
             if (rows.length !== 1) return;
             const { kind, deadline } = rows[0];
             if ((kind === null || kind === "null") && deadline === null) return null;
-            if (kind === "text" && typeof deadline === "string") return decodeTimeout(deadline);
+            if (kind === "text" && typeof deadline === "string") return decodeEventLogsTimeout(deadline);
         } catch { }
     }
 
@@ -211,7 +211,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
             });
             if (choice !== 0 || !await verified()) return;
             const lines = entries.map(({ at, kind, until }) =>
-                new Date(at).toISOString() + "\t" + labels[kind] + (until === null ? "" : "\tÉchéance " + new Date(until).toISOString()));
+                new Date(at).toISOString() + "\t" + eventLogsTimeoutLabels[kind] + (until === null ? "" : "\tÉchéance " + new Date(until).toISOString()));
             bytes = encodeSunbirdText(lines.join("\r\n") + "\r\n", 4_096);
             if (!bytes) return notify("Impossible de préparer le journal à exporter.");
             const date = new Date(now()).toISOString().slice(0, 10);
@@ -280,7 +280,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         const offset = position * pageSize;
         const sections: Section[] = entries.slice(offset, offset + pageSize).map(entry => ({
             type: "text",
-            title: labels[entry.kind],
+            title: eventLogsTimeoutLabels[entry.kind],
             text: utc(entry.at) + (entry.until !== null ? "\nÉchéance · " + utc(entry.until) : "")
         }));
         if (sections.length === 0) sections.push({
@@ -379,7 +379,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
                     expected.currentTimeout = undefined;
                     continue;
                 }
-                const entry = observedChange(expected.currentTimeout, change);
+                const entry = classifyEventLogsTimeout(expected.currentTimeout, change);
                 expected.currentTimeout = witness;
                 if (entry) {
                     expected.entries.unshift(entry);
@@ -398,7 +398,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         const actor = payload.user?.id;
         const member = payload.user_id;
         if ((actor ?? member) !== accountId || (member != null && member !== accountId)) return;
-        const until = decodeTimeout(payload.communication_disabled_until);
+        const until = decodeEventLogsTimeout(payload.communication_disabled_until);
         if (until === undefined || (!expected.reading && until === expected.currentTimeout)) return;
         if (expected.pending.at(-1)?.until === until) return;
         if (expected.pending.length >= maxPending) {
@@ -416,7 +416,7 @@ export function registerEventLogsTimeouts(host: Host, now = Date.now) {
         if (!expected || expected.scope.accountId !== accountId || !current(expected)) return;
         return makeEventTimelineSnapshot("timeouts", [...expected.entries],
             entry => ({
-                at: entry.at, title: labels[entry.kind],
+                at: entry.at, title: eventLogsTimeoutLabels[entry.kind],
                 detail: entry.until === null ? undefined : "Jusqu’au " + utc(entry.until)
             }),
             () => current(expected), entry => expected.entries.includes(entry),

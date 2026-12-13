@@ -42,7 +42,8 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
     const actions = new Map([
         [20, payload(20, clockStart - 3_000)],
         [22, payload(22, clockStart - 1_000)],
-        [23, payload(23, clockStart - 2_000)]
+        [23, payload(23, clockStart - 2_000)],
+        [24, { audit_log_entries: [], users: [] }]
     ]);
     const statuses = new Map();
     const settings = {};
@@ -132,7 +133,7 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     f.open();
     await tick();
     assert.equal(f.sheets.length, 1);
-    assert.deepEqual(f.requests, [20, 22, 23].map(action => ({
+    assert.deepEqual(f.requests, [20, 22, 23, 24].map(action => ({
         id: account, path: `/guilds/${guild}/audit-logs?action_type=${action}&limit=10`
     })));
     assert.ok(f.queries.every(args => args[0] === account && args[2] === channel && args[3] === guild));
@@ -144,7 +145,7 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     const snapshot = await f.module.timeline(account);
     assert.deepEqual(snapshot.rows.map(row => row.title), ["Bannissement", "Bannissement levé", "Expulsion"]);
     assert.equal(await snapshot.verify(), true);
-    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests.length, 4);
 
     const latest = f.latest();
     registerEventLogsTimeline(f.host, [f.module.timeline]);
@@ -152,20 +153,22 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     await tick();
     assert.equal(f.latest().title, "Journal des événements");
     assert.match(f.latest().sections[0].text, /^Modération du serveur · Camille/u);
-    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests.length, 4);
     f.setGuild("0");
     assert.equal(await snapshot.verify(), false);
     assert.equal(latest.revoked, true);
 });
 
 test("requires an exact guild cache and current moderator rights before opening any permission sheet", async t => {
-    for (const invalid of ["owner", "hidden", "channel", "member", "role", "permission", "missing", "duplicate"]) {
+    for (const invalid of ["owner", "hidden", "deleted", "channel", "member", "pending", "role", "permission", "missing", "duplicate"]) {
         await t.test(invalid, async subtest => {
             const f = fixture(subtest);
             if (invalid === "owner") f.setOwner(owner);
             else if (invalid === "hidden") f.setChannel({ flags: 1 << 17 });
+            else if (invalid === "deleted") f.setChannel({ deleted: true });
             else if (invalid === "channel") f.uiPlace.channelId = otherChannel;
             else if (invalid === "member") f.setMember({ user_id: owner });
+            else if (invalid === "pending") f.setMember({ pending: true });
             else if (invalid === "role") f.setGuild("16");
             else if (invalid === "permission") f.setGuild("0128");
             else if (invalid === "missing") f.setMember({ roles: [target] });
@@ -227,7 +230,7 @@ test("discards pending audit replies on account, selected channel, or refresh-pa
             if (lost === "dismissed") f.action("Actualiser depuis Discord");
             else f.open();
             await tick();
-            assert.equal(f.requests.length, lost === "dismissed" ? 4 : 1);
+            assert.equal(f.requests.length, lost === "dismissed" ? 5 : 1);
             if (lost === "account") { f.switchTo(owner); f.switchTo(account); }
             else if (lost === "channel") f.uiPlace.channelId = otherChannel;
             else f.latest().onClose();
@@ -250,5 +253,64 @@ test("revokes cached summaries at their original expiry and requires a fresh act
     assert.equal(snapshot.current(), false);
     assert.equal(f.latest().revoked, true);
     assert.equal(await f.module.timeline(account), undefined);
-    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests.length, 4);
+});
+
+const timeoutKey = "communication_disabled_until";
+const timeoutUntil = "2026-12-12T12:30:00+00:00";
+const timeoutChangedUntil = "2026-12-12T12:20:00.000000+00:00";
+
+function memberUpdate(offset, changes, targetId = target) {
+    return payload(24, clockStart - offset, { changes, target_id: targetId }).audit_log_entries[0];
+}
+
+test("classifies only verified server member timeout changes in the native journal and unified feed", async t => {
+    const f = fixture(t);
+    const records = [
+        memberUpdate(6_000, [{ key: timeoutKey, new_value: timeoutUntil }]),
+        memberUpdate(5_000, [{ key: "nick", new_value: "NOM MUNICIPAL PRIVÉ" },
+            { key: timeoutKey, old_value: timeoutUntil, new_value: timeoutChangedUntil }]),
+        memberUpdate(4_000, [{ key: timeoutKey, old_value: timeoutChangedUntil }]),
+        memberUpdate(3_500, [{ key: timeoutKey, new_value: timeoutUntil }], account),
+        memberUpdate(7_000, [{ key: "nick", old_value: "AUTRE MODIFICATION", new_value: "NOM CONFIDENTIEL" }])
+    ];
+    f.replace(24, { audit_log_entries: records, users: [{ id: owner, username: "Modérateur privé" }, { id: target, username: "Camille" }] });
+    f.open();
+    await tick();
+    assert.match(f.sheets[0].text, /exclusions temporaires/u);
+    assert.deepEqual(f.requests.at(-1), { id: account, path: `/guilds/${guild}/audit-logs?action_type=24&limit=10` });
+    const rendered = f.latest().sections.filter(row => row.type === "text");
+    assert.deepEqual(rendered.slice(3).map(row => row.title), [
+        "Exclusion temporaire levée", "Échéance de l’exclusion modifiée", "Exclusion temporaire appliquée"
+    ]);
+    assert.match(rendered[4].text, /Camille · Échéance enregistrée 2026-12-12T12:20:00\.000Z/u);
+    assert.match(rendered[3].text, /^Camille · 2026-12-12T11:59:56\.000Z$/u);
+    assert.doesNotMatch(JSON.stringify(rendered), /PRIVÉ|CONFIDENTIEL|MODIFICATION|Modérateur/u);
+
+    const snapshot = await f.module.timeline(account);
+    assert.deepEqual(snapshot.rows.slice(3).map(row => row.title), rendered.slice(3).map(row => row.title));
+    assert.equal(snapshot.rows[4].detail, "Camille · Échéance enregistrée 2026-12-12T12:20:00.000Z");
+    assert.equal(await snapshot.verify(), true);
+    assert.equal(f.requests.length, 4);
+    f.setGuild("0");
+    assert.equal(await snapshot.verify(), false);
+});
+
+test("ignores unrelated, ambiguous, expired or out-of-range audit changes without losing the other journal categories", async t => {
+    const f = fixture(t);
+    const variants = [
+        [{ key: timeoutKey }],
+        [{ key: timeoutKey, old_value: "2026-12-12T11:30:00.000Z", new_value: null }],
+        [{ key: timeoutKey, old_value: "hier", new_value: timeoutUntil }],
+        [{ key: timeoutKey, old_value: timeoutUntil, new_value: timeoutUntil }],
+        [{ key: timeoutKey, new_value: "2027-01-30T12:30:00.000Z" }],
+        [{ key: timeoutKey, new_value: timeoutUntil }, { key: timeoutKey, new_value: timeoutChangedUntil }],
+        [{ key: "nick", new_value: "NOM PRIVÉ" }]
+    ];
+    f.replace(24, { audit_log_entries: variants.map((changes, i) => memberUpdate(5_000 + i, changes)),
+        users: [{ id: target, username: "Camille" }] });
+    f.open();
+    await tick();
+    assert.deepEqual(f.latest().sections.filter(row => row.type === "text").map(row => row.title),
+        ["Bannissement", "Bannissement levé", "Expulsion"]);
 });

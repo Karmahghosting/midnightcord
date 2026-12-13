@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
+import { classifyEventLogsTimeout, decodeEventLogsTimeout, eventLogsTimeoutLabels } from "./event-logs-timeouts.mts";
 import {
     logCacheDocument, logCacheKey, logScopeArgs, sameLogScope, verifiedLogChannel, type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
@@ -31,14 +32,17 @@ interface Host {
 
 const title = "Journal de modération du serveur";
 const actions = { 20: "Expulsion", 22: "Bannissement", 23: "Bannissement levé" } as const;
-type Action = keyof typeof actions;
-type Entry = { id: string; action: Action; at: number; name?: string; };
+const memberUpdate = 24;
+type Action = keyof typeof actions | typeof memberUpdate;
+type Entry = { id: string; title: string; at: number; name?: string; deadline?: number; };
 type Journal = { scope: MessageLogScope; expires: number; entries: Entry[]; };
 type View = { opened?: Page; };
 type PermissionRow = { owner: unknown; count: unknown; id: unknown; permissions: unknown; };
-const actionTypes = [20, 22, 23] as const;
+const actionTypes = [20, 22, 23, memberUpdate] as const;
 const discordEpoch = 1_420_070_400_000;
 const maxAge = 45 * 24 * 60 * 60_000;
+const maxTimeoutDuration = 28 * 24 * 60 * 60_000 + 5_000;
+const maxChanges = 32;
 const maxResponse = 128 * 1024;
 const requestLimit = 10;
 const maxRoles = 250;
@@ -57,6 +61,15 @@ const auditPermissionSql = verifiedLogChannel + `, guild_doc AS (
         AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), ?1) = ?1
         AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), ?1) = ?1
         AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
+        AND COALESCE(JSON_TYPE(doc, '$.pending'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND EXISTS (SELECT 1 FROM scope CROSS JOIN channel
+            WHERE COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false')
+                AND COALESCE(JSON_TYPE(channel.doc, '$.deleted'), 'null') IN ('null', 'false')
+                AND COALESCE(JSON_TYPE(channel.doc, '$.deleted_at'), 'null') = 'null'
+                AND COALESCE(JSON_TYPE(channel.doc, '$.redacted'), 'null') IN ('null', 'false')
+                AND COALESCE(JSON_TYPE(channel.doc, '$.unavailable'), 'null') IN ('null', 'false'))
         AND JSON_TYPE(doc, '$.roles') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.roles') <= ${maxRoles}
 ), guild_data AS (
     SELECT COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) AS owner,
@@ -67,6 +80,8 @@ const auditPermissionSql = verifiedLogChannel + `, guild_doc AS (
         AND COALESCE(JSON_EXTRACT(doc, '$.properties.id'), ?4) = ?4 AND COALESCE(JSON_EXTRACT(doc, '$.id'), ?4) = ?4
         AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
         AND COALESCE(JSON_TYPE(doc, '$.properties.unavailable'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
         AND COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) =
             COALESCE(JSON_EXTRACT(doc, '$.owner_id'), JSON_EXTRACT(doc, '$.properties.owner_id'))
 ), assigned AS (
@@ -107,7 +122,28 @@ async function canReadAudit(stores: MessageLogStores, scope: MessageLogScope) {
     } catch { return false; }
 }
 
-function parse(response: Response, action: Action, now: number): Entry[] | undefined {
+function auditTimeout(changes: unknown, at: number) {
+    if (!Array.isArray(changes) || changes.length > maxChanges) return;
+    const matches = changes.filter(change => change?.key === "communication_disabled_until");
+    if (matches.length !== 1) return;
+    const [change] = matches;
+    const hasOld = Object.hasOwn(change, "old_value");
+    const hasNew = Object.hasOwn(change, "new_value");
+    if (!hasOld && !hasNew) return;
+    const previous = decodeEventLogsTimeout(hasOld ? change.old_value : null);
+    const until = decodeEventLogsTimeout(hasNew ? change.new_value : null);
+    if (previous === undefined || until === undefined || (until !== null && until - at > maxTimeoutDuration)
+        || (previous !== null && previous - at > maxTimeoutDuration)) return;
+    const event = classifyEventLogsTimeout(previous, { until, at });
+    if (event) return { title: eventLogsTimeoutLabels[event.kind], deadline: event.until ?? undefined };
+}
+
+function detail(entry: Entry) {
+    const deadline = entry.deadline === undefined ? undefined : "Échéance enregistrée " + new Date(entry.deadline).toISOString();
+    return [entry.name, deadline].filter(Boolean).join(" · ") || undefined;
+}
+
+function parse(response: Response, action: Action, accountId: string, now: number): Entry[] | undefined {
     if (response.status !== 200 || !response.ok) return;
     const body = response.text();
     if (typeof body !== "string" || body.length > maxResponse) return;
@@ -117,11 +153,18 @@ function parse(response: Response, action: Action, now: number): Entry[] | undef
     const ids = new Set<string>();
     const entries: { entry: Entry; targetId: string; }[] = [];
     for (const row of data.audit_log_entries) {
-        if (row?.action_type !== action || !isSnowflake(row.id) || !isSnowflake(row.target_id) || ids.has(row.id)) return;
+        if (row?.action_type !== action || !isSnowflake(row.id) || ids.has(row.id)) return;
         const at = Number(BigInt(row.id) >> 22n) + discordEpoch;
         if (at > now + 5_000 || at < now - maxAge) return;
         ids.add(row.id);
-        entries.push({ entry: { id: row.id, action, at }, targetId: row.target_id });
+        if (action === memberUpdate) {
+            if (!isSnowflake(row.target_id) || row.target_id === accountId) continue;
+            const timeout = auditTimeout(row.changes, at);
+            if (timeout) entries.push({ entry: { id: row.id, at, ...timeout }, targetId: row.target_id });
+        } else {
+            if (!isSnowflake(row.target_id)) return;
+            entries.push({ entry: { id: row.id, at, title: actions[action] }, targetId: row.target_id });
+        }
     }
     const targets = new Set(entries.map(({ targetId }) => targetId));
     const names = new Map<string, string | undefined>();
@@ -215,8 +258,8 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         const page = Math.min(requestedPage, Math.max(0, Math.ceil(expected.entries.length / pageSize) - 1));
         const start = page * pageSize;
         const sections: Section[] = expected.entries.slice(start, start + pageSize).map(entry => ({
-            type: "text", title: actions[entry.action],
-            text: [entry.name, new Date(entry.at).toISOString()].filter(Boolean).join(" · ")
+            type: "text", title: entry.title,
+            text: [detail(entry), new Date(entry.at).toISOString()].filter(Boolean).join(" · ")
         }));
         if (!sections.length) sections.push({ type: "text", text: "Aucune action récente de ces types dans le journal d’audit." });
         const go = async (target: number) => {
@@ -247,7 +290,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         try {
             if (!await verified()) return deny();
             const choice = await confirm({
-                title, text: "Lire les derniers bannissements, débannissements et expulsions du serveur actif depuis Discord ? Le résumé reste en mémoire pendant cinq minutes.",
+                title, text: "Lire les bannissements, débannissements, expulsions et exclusions temporaires récents du serveur actif depuis Discord ? Le résumé reste en mémoire pendant cinq minutes.",
                 options: ["Lire le journal d’audit", "Annuler"]
             });
             if (choice !== 0 || !selectedNow()) return;
@@ -258,7 +301,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
                 const response = await get(scope.accountId, path);
                 if (!selectedNow()) return;
                 if (response.status === 403 || response.status === 404) return deny();
-                const entries = parse(response, action, now());
+                const entries = parse(response, action, scope.accountId, now());
                 if (!entries) return notify("Impossible de lire le journal d’audit dans Discord.");
                 collected.push(...entries);
             }
@@ -285,7 +328,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         const expected = journal;
         if (!expected || expected.scope.accountId !== accountId || !current(expected)) return;
         return makeEventTimelineSnapshot("moderation", [...expected.entries],
-            entry => ({ at: entry.at, title: actions[entry.action], detail: entry.name }),
+            entry => ({ at: entry.at, title: entry.title, detail: detail(entry) }),
             () => current(expected), entry => expected.entries.includes(entry),
             async entries => await authorized(expected) ? entries : undefined);
     };
@@ -293,6 +336,6 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
     host.settings.define({ eventLogsModerationOpen: { type: "button", title, onPress: browse } });
     host.onAccountSwitch(next => { account = isSnowflake(next) ? next : null; stop(); });
     host.onUnload(() => { active = false; stop(); });
-    return { title, description: "Affiche les expulsions, bannissements et débannissements confirmés du serveur actif.",
+    return { title, description: "Affiche les expulsions, bannissements, débannissements et exclusions temporaires confirmés du serveur actif.",
         timeline, buttons: [{ label: title, onPress: browse }] };
 }
