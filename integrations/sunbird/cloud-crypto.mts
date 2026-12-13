@@ -160,6 +160,15 @@ export function createSunbirdCloudCrypto(cloudKey: string) {
 
     return {
         getAuthorization: () => authorization,
+        getFingerprint() {
+            if (!authorization) return null;
+            const input = ascii(authorization);
+            try {
+                const digest = sha256(input);
+                try { return Array.from(digest.subarray(0, 5), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase(); }
+                finally { digest.fill(0); }
+            } finally { input.fill(0); }
+        },
         getGifTeamsAuthorization(discordId: string) {
             if (!authorization) return null;
             requireDiscordId(discordId);

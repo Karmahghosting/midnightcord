@@ -20,6 +20,7 @@ const manifestPath = "/v1/cloud/manifest";
 const itemPath = "/v1/cloud/data/settings";
 const startCommand = "midnightcord-cloud-direct";
 const recoveryKeyAction = "Copier la clé de récupération";
+const identityAction = "Vérifier l’identité Cloud";
 const unlinkAction = "Dissocier cet appareil";
 const library = { url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) };
 const blob = "af".repeat(278);
@@ -649,7 +650,7 @@ test("native Cloud settings can retry an unlock without replacing the identity o
 
     const setup = f.direct.openNativeSettings();
     const { sheet, choose } = f.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, "Fermer"]);
     await f.direct.openNativeSettings();
     assert.equal(f.prompts.length, 1);
     assert.equal(f.accesses.length, 1);
@@ -741,6 +742,71 @@ test("the native Cloud panel copies the saved recovery key only after consent fo
             assert.deepEqual(f.requests, priorRequests);
         }
         assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
+    }
+});
+
+test("native Cloud settings show the Classic identity without restarting or exposing the key", async t => {
+    const fingerprint = await cloudCrypto.getCloudFingerprint(cloudKey);
+    for (const paused of [true, false]) {
+        const f = nativeRecovery(t);
+        f.allowUnlock();
+        const profile = paused ? { ...f.stored, paused: true } : f.stored;
+        f.storage.set(profileKey(owner), profile);
+        await f.direct.resumeOnStartup();
+        await pause();
+        const accesses = f.accesses.length;
+        const requests = f.requests.slice();
+        const open = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        if (paused) {
+            assert.ok(menu.sheet.options.includes(identityAction));
+            assert.equal(f.accesses.length, accesses);
+            menu.choose(menu.sheet.options.indexOf(identityAction));
+            await pause();
+            const identity = f.prompts.at(-1);
+            assert.equal(identity.sheet.title, "Identité Cloud");
+            assert.ok(identity.sheet.text.includes(fingerprint));
+            assert.deepEqual(identity.sheet.options, ["Fermer"]);
+            assert.equal(f.accesses.length, accesses + 1);
+            identity.choose(0);
+        } else {
+            assert.ok(menu.sheet.text.includes(fingerprint));
+            assert.equal(f.accesses.length, accesses);
+            menu.choose(menu.sheet.options.length - 1);
+        }
+        await open;
+        assert.doesNotMatch(JSON.stringify(f.prompts), /mcc1-|mc1\./);
+        assert.equal(f.direct.isActive(), !paused);
+        assert.deepEqual(f.storage.get(profileKey(owner)), profile);
+        assert.deepEqual(f.requests, requests);
+    }
+});
+
+test("an obsolete protected link cannot show its Cloud identity after an asynchronous unlock", async t => {
+    const fingerprint = await cloudCrypto.getCloudFingerprint(cloudKey);
+    for (const change of ["foreground", "cached account", "profile", "closed"]) {
+        const started = Promise.withResolvers();
+        const unlocked = Promise.withResolvers();
+        let cached = owner;
+        const f = nativeRecovery(t, undefined, undefined, {
+            cached: async () => ({ id: cached }),
+            beforeUnlock() { started.resolve(); return unlocked.promise; }
+        });
+        f.allowUnlock();
+        const open = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        menu.choose(menu.sheet.options.indexOf(identityAction));
+        await started.promise;
+        if (change === "foreground") f.setAccount(other);
+        if (change === "cached account") cached = other;
+        if (change === "profile") f.storage.set(profileKey(owner), { ...f.stored, protectedKey: "ab" });
+        if (change === "closed") f.direct.stop();
+        unlocked.resolve();
+        await open;
+        assert.equal(f.prompts.length, 1, change);
+        assert.ok(!JSON.stringify(f.prompts).includes(fingerprint), change);
+        assert.deepEqual(f.requests, [], change);
+        assert.equal(f.direct.isActive(), false, change);
     }
 });
 
@@ -903,7 +969,7 @@ test("native pause preserves one linked account and its signed Teams choices acr
     assert.deepEqual(restarted.requests, []);
     const failed = restarted.direct.openNativeSettings();
     const { sheet, choose } = restarted.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, "Fermer"]);
     assert.match(sheet.text, /en pause/);
     choose(0);
     await failed;

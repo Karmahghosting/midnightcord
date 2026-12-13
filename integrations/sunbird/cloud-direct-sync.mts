@@ -35,6 +35,8 @@ const historyTitle = "Historique Cloud";
 const manageTitle = "Gérer les sauvegardes Cloud";
 const pauseTitle = "Mettre la synchronisation en pause";
 const unlinkTitle = "Dissocier cet appareil";
+const identityTitle = "Identité Cloud";
+const showIdentityTitle = "Vérifier l’identité Cloud";
 const copyRecoveryKeyTitle = "Copier la clé de récupération";
 const quickCssOnlyTitle = "Recevoir uniquement le QuickCSS";
 const sendQuickCssOnlyTitle = "Envoyer uniquement le QuickCSS";
@@ -1480,6 +1482,24 @@ export function registerSunbirdCloudDirect<Baseline>(
         } catch { if (active()) status("Impossible de copier la clé de récupération Cloud."); }
     }
 
+    async function showRememberedIdentity(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
+        if (!remembered) return;
+        const active = () => isForeground() && sameResumeProfile(profile, remembered.read(accountId));
+        try {
+            if (!active() || await remembered.currentAccount() !== accountId || !active()) return;
+            const crypto = createSunbirdCloudCrypto(await remembered.unlock(accountId, profile, active));
+            let fingerprint: string | null;
+            try { fingerprint = crypto.getFingerprint(); }
+            finally { crypto.close(); }
+            if (!fingerprint || !active() || await remembered.currentAccount() !== accountId || !active()) return;
+            await host.ui.showSheet({
+                title: identityTitle,
+                text: `Empreinte de la clé enregistrée · ${fingerprint}\n\nCompare cette empreinte avec celle affichée sur l’autre appareil.`,
+                options: ["Fermer"]
+            });
+        } catch { if (isForeground()) status("Impossible de vérifier l’identité Cloud enregistrée."); }
+    }
+
     async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
@@ -1501,7 +1521,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const options = [
                 ...(primary ? [primary] : []), ...(associate ? [associate] : []),
                 ...(copySaved ? [copySaved] : []),
-                ...(profile ? [unlinkTitle] : []), "Fermer"
+                ...(profile ? [unlinkTitle, showIdentityTitle] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
             if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
@@ -1519,6 +1539,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await copyRecoveryKey(accountId, profile, canChoose);
             } else if (profile && accountId && selection === options.indexOf(unlinkTitle)) {
                 await unlinkDevice(accountId, profile, canChoose);
+            } else if (profile && accountId && selection === options.indexOf(showIdentityTitle)) {
+                await showRememberedIdentity(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
             } else if (associate && selection === options.indexOf(associate)) {
@@ -1581,9 +1603,10 @@ export function registerSunbirdCloudDirect<Baseline>(
         current.actionOpen = true;
         let action: typeof actions[number] | undefined;
         try {
+            const fingerprint = current.crypto.getFingerprint();
             const choice = await host.ui.showSheet({
                 title: "Cloud Midnightcord",
-                text: describeSync(current),
+                text: describeSync(current) + (fingerprint ? `\n\n${identityTitle} · ${fingerprint}` : ""),
                 options: [...actions.map(item => item.label), "Fermer"]
             });
             if (active()) action = actions[choice];

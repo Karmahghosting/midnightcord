@@ -36,6 +36,7 @@ test("the portable cipher reads Cloud v1 backups produced by the existing WebCry
     const portable = createSunbirdCloudCrypto(key);
     try {
         assert.equal(portable.getAuthorization(), await cloudCrypto.deriveCloudAuthorization(key));
+        assert.equal(portable.getFingerprint(), await cloudCrypto.getCloudFingerprint(key));
         assert.equal(checksumSunbirdBytes(ciphertext), await cloudCrypto.checksumBytes(ciphertext));
         assert.equal(new TextDecoder().decode(portable.decrypt(ciphertext)), settings);
         assert.deepEqual(decodeSunbirdBase64Url(encodeSunbirdBase64Url(ciphertext)), ciphertext);
@@ -43,6 +44,7 @@ test("the portable cipher reads Cloud v1 backups produced by the existing WebCry
         portable.close();
     }
     assert.equal(portable.getAuthorization(), null);
+    assert.equal(portable.getFingerprint(), null);
     assert.throws(() => portable.decrypt(ciphertext), /fermée/);
 });
 
