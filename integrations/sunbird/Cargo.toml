@@ -6,6 +6,7 @@ members = [
     "copy-emoji-markdown",
     "custom-folder-icons",
     "emoji-aliases",
+    "event-logs",
     "favourite-anything",
     "gif-paste",
     "icon-viewer",

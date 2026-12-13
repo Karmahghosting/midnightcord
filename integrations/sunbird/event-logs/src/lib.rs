@@ -1,0 +1,13 @@
+/* Midnightcord port of the EventLogs mentions journal. */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod mentions;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+#[allow(dead_code)]
+#[path = "../../timestamp-picker/src/timestamp.rs"]
+mod timestamp;
+
+#[cfg(target_arch = "wasm32")]
+mod plugin;

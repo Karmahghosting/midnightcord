@@ -165,6 +165,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-event-logs"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-favourite-anything"
 version = "0.1.0"
 dependencies = [
