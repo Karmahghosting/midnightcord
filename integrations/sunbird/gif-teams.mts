@@ -127,6 +127,8 @@ interface GifBrowseOptions {
     exportCollection?(destination: GifCollectionDestination): void;
     team?: TeamDetail;
     thumbnails?: boolean;
+    draft?: DraftPlace | null;
+    quickInsert?: boolean;
 }
 
 type GifCollectionDestination = "clipboard" | "file";
@@ -2098,6 +2100,22 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
+    async function insertSharedGif(draft: DraftPlace, url: string, expectedView: number, current: () => boolean) {
+        if (!insertComposer || !current() || view !== expectedView || displayedView !== expectedView) return;
+        if (foregroundDraft(draft.accountId)?.channelId !== draft.channelId) {
+            return toast("Le salon actif a changé. Rouvrez ce GIF depuis la conversation voulue.");
+        }
+        const insertionView = ++view;
+        // Return to the composer so its native render can apply the pending draft text.
+        closePage();
+        if (!current() || view !== insertionView || foregroundDraft(draft.accountId)?.channelId !== draft.channelId) return;
+        let inserted = false;
+        try { inserted = await insertComposer({ ...draft, text: url + " " }); } catch { }
+        if (!inserted && current() && view === insertionView && foregroundDraft(draft.accountId)?.channelId === draft.channelId) {
+            toast("Impossible d’ajouter ce GIF au brouillon.");
+        }
+    }
+
     function showGifPreview(gif: GifPage["items"][number], image: SunbirdGifPreview | undefined, back: () => void, draft?: DraftPlace, favorite?: ReceivedGifSlot) {
         const linked = session;
         const accountId = linked?.accountId;
@@ -2107,20 +2125,11 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const expectedView = ++view;
         const current = () => active && getCredential() === token && session === linked && currentAccount() === accountId;
         const gifUrl = draft && normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url;
-        const insert = insertComposer && draft?.accountId === accountId && gifUrl
-            && foregroundDraft(accountId)?.channelId === draft.channelId ? async () => {
-            if (!current() || view !== expectedView || displayedView !== expectedView) return;
-            if (foregroundDraft(accountId)?.channelId !== draft.channelId) return toast("Le salon actif a changé. Rouvrez ce GIF depuis la conversation voulue.");
-            const insertionView = ++view;
-            // Return to the composer so its native render can apply the pending draft text.
-            closePage();
-            if (!current() || view !== insertionView || foregroundDraft(accountId)?.channelId !== draft.channelId) return;
-            let inserted = false;
-            try { inserted = await insertComposer({ ...draft, text: gifUrl + " " }); } catch { }
-            if (!inserted && current() && view === insertionView) toast("Impossible d’ajouter ce GIF au brouillon.");
-        } : undefined;
+        const insert = draft?.accountId === accountId && gifUrl && foregroundDraft(accountId)?.channelId === draft.channelId
+            ? () => { void insertSharedGif(draft, gifUrl, expectedView, current); }
+            : undefined;
         const buttons: Button[] = [
-            ...(insert ? [{ label: "Ajouter au brouillon", onPress() { void insert(); } }] : []),
+            ...(insert ? [{ label: "Ajouter au brouillon", onPress: insert }] : []),
             ...(favorite ? [{ label: "Ajouter aux favoris Discord", onPress() { void addReceivedFavorite(gif, favorite, expectedView); } }] : []),
             { label: "Copier le lien", onPress() { void chooseGifLink(gif, current); } },
             { label: "Revenir aux GIF", onPress: back }
@@ -2142,8 +2151,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const { memberId, viewerId, history = [], exportCollection, team } = options;
         const linked = session;
         const accountId = linked?.accountId;
-        const openedDraft = foregroundDraft(accountId);
+        const openedDraft = options.draft === undefined ? foregroundDraft(accountId) : options.draft;
         const bound = () => canReadTeamsView(linked);
+        const writeBound = () => Boolean(linked && bound() && getCredential() === linked.token);
         const canShowTools = Boolean(accountId && currentAccount() === accountId && host.ui.supportsRevocablePageOnClose === true
             && typeof host.ui.openRevocablePage === "function");
         const canShowThumbnails = canShowTools && host.ui.supportsPageImages === true;
@@ -2151,17 +2161,19 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const limit = thumbnails ? thumbnailPageSize : pageSize;
         const choose = canShowTools && team && host.ui.choose?.bind(host.ui);
 
-        function render(result: GifPage, query: string, expectedView: number): Page {
+        function render(result: GifPage, query: string, expectedView: number, quickInsert = options.quickInsert === true): Page {
             const current = () => active && bound() && view === expectedView && displayedView === expectedView;
-            const reopen = () => showGifs(teamId, pageTitle, offset, back, options, query);
+            const draft = openedDraft && foregroundDraft(openedDraft.accountId)?.channelId === openedDraft.channelId ? openedDraft : undefined;
+            const browseOptions = { ...options, draft: openedDraft ?? null, quickInsert };
+            const reopen = () => showGifs(teamId, pageTitle, offset, back, browseOptions, query);
             const navigation: Button[] = [{ label: "Retour", onPress: back }];
             const previousOffset = history.at(-1) ?? (offset > 0 ? Math.max(0, offset - limit) : undefined);
             if (previousOffset !== undefined) navigation.push({
-                label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, { ...options, history: history.slice(0, -1) })
+                label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, { ...browseOptions, history: history.slice(0, -1) })
             });
             const { nextOffset } = result;
             if (nextOffset !== null) navigation.push({
-                label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, { ...options, history: [...history, offset] })
+                label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, { ...browseOptions, history: [...history, offset] })
             });
             if (canShowThumbnails) navigation.push({
                 label: thumbnails ? "Afficher la liste" : "Afficher les miniatures",
@@ -2170,7 +2182,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     const nextLimit = thumbnails ? pageSize : thumbnailPageSize;
                     const firstMatch = query ? items[0]?.index ?? 0 : 0;
                     const nextOffset = Math.floor((offset + firstMatch) / nextLimit) * nextLimit;
-                    showGifs(teamId, pageTitle, nextOffset, back, { ...options, history: [], thumbnails: !thumbnails }, query);
+                    showGifs(teamId, pageTitle, nextOffset, back, { ...browseOptions, history: [], thumbnails: !thumbnails }, query);
                 }
             });
             if (exportCollection && result.total && typeof host.ui.showSheet === "function") {
@@ -2194,7 +2206,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                             if (!current() || !Number.isSafeInteger(selected) || selected < 0 || selected > team.members.length) return;
                             const member = selected === 0 ? undefined : team.members[selected - 1];
                             if (member?.id === memberId) return;
-                            showGifs(teamId, member?.displayName ?? team.name, 0, back, { team, viewerId, memberId: member?.id, thumbnails });
+                            showGifs(teamId, member?.displayName ?? team.name, 0, back, {
+                                team, viewerId, memberId: member?.id, thumbnails, draft: openedDraft ?? null, quickInsert
+                            });
                         } catch {
                             if (current()) toast("Impossible d’afficher les membres de cette team.");
                         } finally { choosing = false; }
@@ -2202,6 +2216,15 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 });
             }
             const sections: Section[] = [{ type: "buttons", buttons: navigation }];
+            if (quickInsert || (draft && result.items.length)) sections.push({
+                type: "buttons", buttons: [{
+                    label: quickInsert ? "Revenir aux aperçus" : "Insérer un GIF directement au clic",
+                    onPress() {
+                        if (!current() || (!quickInsert && (!draft || foregroundDraft(draft.accountId)?.channelId !== draft.channelId))) return;
+                        void open(async resultView => render(result, query, resultView, !quickInsert), bound);
+                    }
+                }]
+            });
             if (canShowTools && supportsNativeForms() && result.items.length) sections.push({
                 type: "input", label: "Rechercher dans cette page", maxLength: maxGifSearchLength, initial: query,
                 onSubmit(text) {
@@ -2210,7 +2233,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         return toast("Saisissez une recherche sur une seule ligne.");
                     }
                     const next = text.trim();
-                    if (next !== query) void open(async resultView => render(result, next, resultView), bound);
+                    if (next !== query) void open(async resultView => render(result, next, resultView, quickInsert), bound);
                 }
             });
             const needle = gifSearchKey(query);
@@ -2219,7 +2242,6 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 type: "text", text: query ? "Aucun GIF ne correspond à cette recherche sur cette page." : "Aucun GIF partagé sur cette page."
             });
             else {
-                const draft = openedDraft && foregroundDraft(openedDraft.accountId)?.channelId === openedDraft.channelId ? openedDraft : undefined;
                 const supportsImages = host.ui.supportsPageImages === true && typeof host.ui.openRevocablePage === "function"
                     && Boolean(session?.accountId && currentAccount() === session.accountId);
                 const canAddFavorite = canShowTools && typeof host.ui.showSheet === "function" && nativeImportAccount(linked);
@@ -2228,11 +2250,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     const image = supportsImages ? sunbirdGifPreview(gif) : undefined;
                     const favorite = canAddFavorite && viewerId && gif.memberId !== viewerId && normalizeSunbirdGifRows([gif]).gifs[0]?.src
                         ? { teamId, viewerId, offset: result.offset + index, memberId } : undefined;
+                    const quickUrl = quickInsert && draft ? normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url : undefined;
+                    const label = `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`;
                     const button: Button = {
-                        label: `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`,
+                        label: quickUrl ? `Ajouter au brouillon · ${label}` : label,
                         onPress() {
                             if (!current()) return;
-                            if (image || draft || favorite) showGifPreview(gif, image, reopen, draft, favorite);
+                            if (quickUrl && draft) void insertSharedGif(draft, quickUrl, expectedView, writeBound);
+                            else if (image || draft || favorite) showGifPreview(gif, image, reopen, draft, favorite);
                             else void chooseGifLink(gif, current);
                         }
                     };

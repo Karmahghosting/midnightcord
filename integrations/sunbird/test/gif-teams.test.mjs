@@ -1149,10 +1149,13 @@ test("a delayed favorites read cannot open its native picker after an account sw
     f.unload();
 });
 
-function nativeDraftFixture({ item = gif, insertComposer, canClose = true, canPreview = true } = {}) {
+function nativeDraftFixture({ item = gif, nextItem, insertComposer, canClose = true, canPreview = true } = {}) {
     const inserted = [];
     const f = fixture((url, init) => {
-        if (url.startsWith(`${base}/${teamId}/gifs?`)) return response({ items: [item], total: 1, offset: 0, nextOffset: null });
+        if (url.startsWith(`${base}/${teamId}/gifs?`)) {
+            const offset = Number(new URL(url).searchParams.get("offset"));
+            return response({ items: [offset === 0 ? item : nextItem], total: nextItem ? 2 : 1, offset, nextOffset: nextItem && offset === 0 ? 1 : null });
+        }
         if (init.method === "PUT") assert.fail("draft insertion never changes sharing");
     }, undefined, undefined, undefined, undefined, undefined, {
         nativeCommands: true, nativePageImages: canPreview, revocablePages: true, nativePageClose: canClose,
@@ -1188,6 +1191,48 @@ test("adds the displayed GIF URL to the verified native draft only on an explici
     assert.deepEqual(f.copied, []);
     assert.deepEqual(f.calls.filter(call => call.init.method !== "GET").map(call => call.url), [base + "/native-session/redeem"]);
     f.unload();
+});
+
+test("switches the shared GIF list to direct insertion and keeps the mode across pages", async t => {
+    const nextItem = { ...gif, title: "Deuxième GIF", url: "https://tenor.com/view/exemple-456" };
+    const f = nativeDraftFixture({ nextItem });
+    t.after(f.unload);
+    await f.listGifs();
+    const requests = f.calls.length;
+    await f.press("Insérer un GIF directement au clic");
+    f.button("Ajouter au brouillon · Exemple · Léon");
+    assert.equal(f.calls.length, requests, "switching mode reuses the visible page");
+    assert.deepEqual(f.inserted, []);
+    await f.press("Page suivante");
+    await f.press("Revenir aux aperçus");
+    f.button("Deuxième GIF · Léon");
+    await f.press("Insérer un GIF directement au clic");
+    const action = f.button("Ajouter au brouillon · Deuxième GIF · Léon");
+    const pages = f.pages.length;
+    action.onPress();
+    action.onPress();
+    await f.flush();
+    assert.equal(f.pages.length, pages, "a tile click does not open an intermediate preview");
+    assert.deepEqual(f.inserted, [{ accountId: account, channelId: channel, text: nextItem.url + " " }]);
+    assert.deepEqual(f.copied, []);
+});
+
+test("direct insertion cannot move to another channel when navigating or using a stale tile", async t => {
+    const nextItem = { ...gif, title: "Deuxième GIF", url: "https://tenor.com/view/exemple-456" };
+    const f = nativeDraftFixture({ nextItem });
+    t.after(f.unload);
+    await f.listGifs();
+    await f.press("Insérer un GIF directement au clic");
+    const tile = f.button("Ajouter au brouillon · Exemple · Léon");
+    f.place.channelId = "423456789012345679";
+    tile.onPress();
+    await f.flush();
+    assert.deepEqual(f.inserted, []);
+    await f.press("Page suivante");
+    await f.press("Deuxième GIF · Léon");
+    assert.equal(f.pages.at(-1).spec.title, "Deuxième GIF");
+    assert.ok(!f.pages.at(-1).spec.sections.some(section => section.buttons?.some(button => button.label === "Ajouter au brouillon")));
+    assert.deepEqual(f.inserted, []);
 });
 
 test("inserts a native folder favorite after closing both pages without linking Teams", async () => {
