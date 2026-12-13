@@ -28,6 +28,7 @@ struct ServerProfile {
     details: Vec<String>,
     icon: Option<String>,
     banner: Option<String>,
+    owner_avatar: Option<String>,
 }
 
 impl ServerProfile {
@@ -35,6 +36,7 @@ impl ServerProfile {
         match asset {
             Asset::Icon => self.icon.as_deref(),
             Asset::Banner => self.banner.as_deref(),
+            Asset::OwnerAvatar => self.owner_avatar.as_deref(),
         }
     }
 }
@@ -83,7 +85,20 @@ fn asset_url(cell: &Cell, guild: u64, asset: Asset) -> Option<String> {
     }
 }
 
-async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
+async fn read_owner(guild: u64, account: u64, owner: u64) -> Option<(Option<String>, Option<String>)> {
+    let result = sql(include_str!("owner.sql").to_owned(), vec![
+        format!("{guild:020}"), account.to_string(), guild.to_string(), owner.to_string(),
+    ]).await.ok()?;
+    let [row] = result.rows.as_slice() else { return None; };
+    let [nick, global_name, username, member_avatar, user_avatar] = row.as_slice() else { return None; };
+    fn hash(cell: &Cell) -> Option<&str> {
+        match cell { Cell::Text(value) => Some(value), _ => None }
+    }
+    let name = [nick, global_name, username].into_iter().find_map(|value| text(value, 100));
+    Some((name, profile::owner_avatar(guild, owner, hash(member_avatar), hash(user_avatar))))
+}
+
+async fn read_profile(guild: u64, account: u64, dialog_tag: u32) -> Option<ServerProfile> {
     let result = sql(
         include_str!("profile.sql").to_owned(),
         vec![
@@ -106,9 +121,18 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
         _ => None,
     };
     let owner = match owner {
-        Cell::Text(value) => profile::snowflake(value).map(|id| id.to_string()),
+        Cell::Text(value) => profile::snowflake(value),
         _ => None,
     };
+    if DIALOG_TAG.get() != dialog_tag || current_user() != Some(account) { return None; }
+    let (owner_name, owner_avatar) = match owner {
+        Some(owner) => read_owner(guild, account, owner).await.unwrap_or_default(),
+        None => (None, None),
+    };
+    let owner = owner.map(|id| match owner_name {
+        Some(name) => format!("{name} · {id}"),
+        None => id.to_string(),
+    });
     let invite = match vanity {
         Cell::Text(code) => profile::vanity_invite(code),
         _ => None,
@@ -116,7 +140,7 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
     let details = [
         ("Identifiant du serveur", Some(guild.to_string())),
         ("Date de création (UTC)", text(created, 10)),
-        ("Identifiant du propriétaire", owner),
+        ("Propriétaire", owner),
         ("Date d’arrivée (UTC)", text(joined, 10)),
         ("Invitation personnalisée", invite),
         ("Langue préférée", text(locale, 16)),
@@ -134,6 +158,7 @@ async fn read_profile(guild: u64, account: u64) -> Option<ServerProfile> {
         details,
         icon: asset_url(icon, guild, Asset::Icon),
         banner: asset_url(banner, guild, Asset::Banner),
+        owner_avatar,
     })
 }
 
@@ -180,6 +205,9 @@ fn show_panel(tag: u32, profile: &ServerProfile, panel: Panel) -> Result<Mounted
             }
             if profile.banner.is_some() {
                 insert_button(&root, tag + 2, "Voir la bannière")?;
+            }
+            if profile.owner_avatar.is_some() {
+                insert_button(&root, tag + 4, "Voir l’avatar du propriétaire")?;
             }
             ("Infos du serveur", DialogSize::Medium)
         }
@@ -270,7 +298,7 @@ impl Plugin for MidnightcordServerInfo {
         let Some(dialog_tag) = next_dialog_tag() else {
             return;
         };
-        let profile = read_profile(guild, account).await;
+        let profile = read_profile(guild, account, dialog_tag).await;
         if DIALOG_TAG.get() != dialog_tag || current_user() != Some(account) {
             return;
         }

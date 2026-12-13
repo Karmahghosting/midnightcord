@@ -6,7 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 const query = readFileSync(new URL("../server-info/src/profile.sql", import.meta.url), "utf8");
+const ownerQuery = readFileSync(new URL("../server-info/src/owner.sql", import.meta.url), "utf8");
 const account = "123456789012345679";
+const owner = "223456789012345679";
 const guild = ((BigInt(Date.UTC(2025, 0, 1) - 1420070400000) << 22n) + 1n).toString();
 const padded = guild.padStart(20, "0");
 const icon = "0123456789abcdef0123456789abcdef";
@@ -18,14 +20,23 @@ function fixture(t) {
     db.exec(`
         CREATE TABLE guilds (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
         CREATE TABLE meta (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE members (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE users (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
     `);
     db.prepare("INSERT INTO meta VALUES (?, ?)").run("me", Buffer.from(JSON.stringify({ id: account })));
     const write = db.prepare("INSERT OR REPLACE INTO guilds VALUES (?, ?)");
     const read = db.prepare(query);
     read.setReturnArrays(true);
+    const readOwner = db.prepare(ownerQuery);
+    readOwner.setReturnArrays(true);
+    const writeMember = db.prepare("INSERT OR REPLACE INTO members VALUES (?, ?)");
+    const writeUser = db.prepare("INSERT OR REPLACE INTO users VALUES (?, ?)");
     return {
         write(key, data) { write.run(key, Buffer.from(JSON.stringify(data))); },
-        profile(id = guild, user = account) { return read.get({ "?1": id.padStart(20, "0"), "?2": user, "?3": id }); }
+        profile(id = guild, user = account) { return read.get({ "?1": id.padStart(20, "0"), "?2": user, "?3": id }); },
+        member(id, data) { writeMember.run(padded + ":" + id.padStart(20, "0"), Buffer.from(JSON.stringify(data))); },
+        user(id, data) { writeUser.run(id.padStart(20, "0"), Buffer.from(JSON.stringify(data))); },
+        owner(id = owner, user = account) { return readOwner.get({ "?1": padded, "?2": user, "?3": guild, "?4": id }); }
     };
 }
 
@@ -86,4 +97,36 @@ test("omits incomplete, ambiguous or oversized roles and invalid joined dates", 
     }
     db.write(padded, { name: "Aperture", joined_at: "2025-02-28T12:15:00.123", vanity_url_code: "a".repeat(33) });
     assert.deepEqual(db.profile()?.slice(10), [null, null, null]);
+});
+
+test("projects only the verified owner's nickname, names and avatar hashes", t => {
+    const db = fixture(t);
+    db.write(padded, { properties: { id: guild, name: "Aperture", owner_id: owner } });
+    db.user(owner, { id: owner, global_name: "Propriétaire global", username: "proprietaire", avatar: icon, email: "private" });
+    db.member(owner, { user_id: owner, nick: "Propriétaire du labo", avatar: banner, guild_id: guild });
+    assert.equal(db.owner(), undefined);
+    db.member(account, { user_id: account });
+    assert.deepEqual(db.owner(), ["Propriétaire du labo", "Propriétaire global", "proprietaire", banner, icon]);
+    assert.equal(db.owner(account), undefined);
+    assert.equal(db.owner(owner, owner), undefined);
+    db.member(owner, { user_id: owner, guild_id: account, nick: "Autre serveur", avatar: banner });
+    assert.deepEqual(db.owner(), [null, "Propriétaire global", "proprietaire", null, icon]);
+    db.user(owner, { id: account, global_name: "Autre utilisateur", avatar: icon });
+    assert.deepEqual(db.owner(), [null, null, null, null, null]);
+});
+
+test("suppresses owner enrichment on an unavailable guild or conflicting cache identity", t => {
+    const db = fixture(t);
+    db.user(owner, { id: owner, global_name: "Propriétaire global", avatar: icon });
+    db.member(account, { user_id: account });
+    for (const patch of [{ unavailable: true }, { owner_id: account }, { id: account }, { deleted: true }]) {
+        db.write(padded, { properties: { id: guild, owner_id: owner }, ...patch });
+        assert.equal(db.owner(), undefined);
+    }
+    db.write(guild, { id: guild, owner_id: owner });
+    db.write(padded, { properties: { id: guild, owner_id: account } });
+    assert.equal(db.owner(), undefined);
+    db.write(padded, { id: guild, owner_id: owner });
+    db.member(account, { user_id: "8" + account.padStart(20, "0") });
+    assert.equal(db.owner(), undefined);
 });

@@ -47,6 +47,7 @@ pub(crate) fn vanity_invite(code: &str) -> Option<String> {
 pub(crate) enum Asset {
     Icon,
     Banner,
+    OwnerAvatar,
 }
 
 impl Asset {
@@ -54,6 +55,7 @@ impl Asset {
         match self {
             Self::Icon => "Icône du serveur",
             Self::Banner => "Bannière du serveur",
+            Self::OwnerAvatar => "Avatar du propriétaire",
         }
     }
 
@@ -61,30 +63,40 @@ impl Asset {
         match self {
             Self::Icon => (320, 320),
             Self::Banner => (512, 288),
+            Self::OwnerAvatar => (256, 256),
         }
     }
 
     pub(crate) fn cdn_url(self, guild: u64, hash: &str) -> Option<String> {
-        let (hash_bytes, format) = match hash.strip_prefix("a_") {
-            Some(animated) => (animated.as_bytes(), "gif"),
-            None => (hash.as_bytes(), "png"),
-        };
-        if guild == 0
-            || hash_bytes.len() != 32
-            || !hash_bytes
-                .iter()
-                .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return None;
-        }
+        if guild == 0 { return None; }
+        let format = image_format(hash)?;
         let (path, size) = match self {
             Self::Icon => ("icons", 512),
             Self::Banner => ("banners", 1024),
+            Self::OwnerAvatar => return None,
         };
         Some(format!(
             "https://cdn.discordapp.com/{path}/{guild}/{hash}.{format}?size={size}"
         ))
     }
+}
+
+fn image_format(hash: &str) -> Option<&'static str> {
+    let (hex, format) = match hash.strip_prefix("a_") {
+        Some(animated) => (animated, "gif"),
+        None => (hash, "png"),
+    };
+    (hex.len() == 32 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))).then_some(format)
+}
+
+pub(crate) fn owner_avatar(guild: u64, owner: u64, member_hash: Option<&str>, user_hash: Option<&str>) -> Option<String> {
+    if guild == 0 || owner == 0 { return None; }
+    if let Some(hash) = member_hash && let Some(format) = image_format(hash) {
+        return Some(format!("https://cdn.discordapp.com/guilds/{guild}/users/{owner}/avatars/{hash}.{format}?size=256"));
+    }
+    let hash = user_hash?;
+    let format = image_format(hash)?;
+    Some(format!("https://cdn.discordapp.com/avatars/{owner}/{hash}.{format}?size=256"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,7 +105,7 @@ pub(crate) enum Panel {
     Preview(Asset),
 }
 
-pub(crate) const PANEL_TAGS: u32 = 4;
+pub(crate) const PANEL_TAGS: u32 = 5;
 
 pub(crate) fn select_panel(
     tag: u32,
@@ -109,6 +121,7 @@ pub(crate) fn select_panel(
         (Panel::Details, Some(1)) => Some(Panel::Preview(Asset::Icon)),
         (Panel::Details, Some(2)) => Some(Panel::Preview(Asset::Banner)),
         (Panel::Preview(_), Some(3)) => Some(Panel::Details),
+        (Panel::Details, Some(4)) => Some(Panel::Preview(Asset::OwnerAvatar)),
         _ => None,
     }
 }
@@ -207,5 +220,22 @@ mod tests {
         assert_eq!(select_panel(active + 1, active, 4, Some(5), panel), None);
         assert_eq!(select_panel(active + 2, active, 4, None, panel), None);
         assert_eq!(select_panel(active + 3, active, 4, Some(4), panel), None);
+        assert_eq!(select_panel(active + 4, active, 4, Some(4), panel), Some(Panel::Preview(Asset::OwnerAvatar)));
+        assert_eq!(select_panel(active + 4, active, 4, Some(5), panel), None);
+        assert_eq!(select_panel(active + 4, active, 4, Some(4), Panel::Preview(Asset::OwnerAvatar)), None);
+    }
+
+    #[test]
+    fn owner_preview_prefers_the_exact_guild_avatar_and_validates_both_hashes() {
+        let guild = 123456789012345679;
+        let owner = 223456789012345679;
+        let hash = "0123456789abcdef0123456789abcdef";
+        let animated = format!("a_{hash}");
+        assert_eq!(owner_avatar(guild, owner, Some(&animated), Some(hash)),
+            Some(format!("https://cdn.discordapp.com/guilds/{guild}/users/{owner}/avatars/{animated}.gif?size=256")));
+        assert_eq!(owner_avatar(guild, owner, Some("../private"), Some(hash)),
+            Some(format!("https://cdn.discordapp.com/avatars/{owner}/{hash}.png?size=256")));
+        assert_eq!(owner_avatar(guild, owner, None, Some("https://example.com/avatar")), None);
+        assert_eq!(owner_avatar(guild, 0, Some(hash), Some(hash)), None);
     }
 }
