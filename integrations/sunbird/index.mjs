@@ -11,6 +11,7 @@ import { registerBetterGifAltText } from "./better-gif-alt-text.mts";
 import { registerClearUrls } from "./clear-urls.mts";
 import { registerClientDiagnostics } from "./client-diagnostics.mts";
 import { createClientPerformance } from "./client-performance.mts";
+import { cloudCompanionLabel, supportsSunbirdCloudCompanion } from "./cloud-loopback-sync.mts";
 import { createSunbirdNativeCloud } from "./cloud-native-entropy.mts";
 import { registerCloudSettingsImport } from "./cloud-settings-import.mts";
 import { registerCommandPaletteCalculator } from "./command-palette-calculator.mts";
@@ -109,6 +110,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     // that page and keep live access to their own settings after registration.
     let openModuleSettings;
     let openCloudSettings;
+    let openCloudCompanion;
     let importExport;
     let saveExport;
     let migrateVencord;
@@ -116,6 +118,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let commandPalette;
     const canRegisterCloud = typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function";
     const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
+    const canRegisterCloudSync = canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
+        && typeof host.ui.currentPlace === "function" && typeof host.ui.toast === "function";
     const definitions = {
         midnightcordPlugins: {
             type: "button", title: "Plugins Midnightcord",
@@ -146,11 +150,16 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 onPress() { void migrateVencord?.(); }
             }
         }),
-        ...(canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
-            && typeof host.ui.currentPlace === "function" && typeof host.ui.toast === "function" && {
+        ...(canRegisterCloudSync && {
             midnightcordCloud: {
                 type: "button", title: "Cloud Midnightcord",
                 onPress() { void openCloudSettings?.(); }
+            }
+        }),
+        ...(canRegisterCloudSync && supportsSunbirdCloudCompanion(host.ui) && {
+            midnightcordCloudCompanion: {
+                type: "button", title: cloudCompanionLabel,
+                onPress() { return openCloudCompanion?.(); }
             }
         })
     };
@@ -546,6 +555,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         openCloudSettings = cloud.openCloudSettings;
+        openCloudCompanion = cloud.openCloudCompanion;
         importExport = cloud.importExport;
         saveExport = cloud.saveExport;
         migrateVencord = cloud.migrateVencord;

@@ -13,27 +13,34 @@ import { maxPortableSettingsBytes } from "../portable-settings.mjs";
 const code = "mcl1." + "A".repeat(43);
 const writeCode = "mcl2." + "A".repeat(43);
 const account = "123456789012345678";
+const otherAccount = "123456789012345679";
 
 const revision = version => '"' + version + "-" + "A".repeat(43) + '"';
 const json = (body, status = 200) => ({ status, ok: status === 200, text: () => JSON.stringify(body) });
 
-function fixture(pairingCode = code, writableSwitches = []) {
+function fixture(pairingCode = code, writableSwitches = [], native = false) {
     const commands = new Map();
     const settings = {};
+    const definitions = {};
     const switches = [];
+    const cleanups = [];
     const wakes = [];
     const requests = [];
     const notices = [];
+    const sheets = [];
     let snapshot = { UnitConverter: { myUnits: "metric" }, CopyEmojiMarkdown: { enabled: true } };
     let respond = () => Promise.resolve({ status: 200, ok: true, text: () => JSON.stringify({ schema: 1, plugins: snapshot }) });
     let approval = () => Promise.resolve(0);
     let composer;
     let page;
+    let setup;
+    let setupRevocations = 0;
+    let foreground = account;
     let onWrite;
     const host = {
-        commands: { register(command) { commands.set(command.name, command); } },
+        ...(!native && { commands: { register(command) { commands.set(command.name, command); } } }),
         onAccountSwitch(handler) { switches.push(handler); },
-        onUnload() {},
+        onUnload(handler) { cleanups.push(handler); },
         sleep(ms) { return new Promise(resolve => wakes.push({ ms, resolve })); },
         fetch(url, init) {
             requests.push({ url, init });
@@ -41,6 +48,7 @@ function fixture(pairingCode = code, writableSwitches = []) {
         },
         settings: {
             define(schema) {
+                Object.assign(definitions, schema);
                 for (const [key, spec] of Object.entries(schema)) {
                     let value = spec.default;
                     Object.defineProperty(settings, key, {
@@ -55,18 +63,36 @@ function fixture(pairingCode = code, writableSwitches = []) {
         ui: {
             addComposerButton(button) { composer = button; },
             addMessageAction() {},
-            showSheet() { return approval(); },
+            showSheet(sheet) { sheets.push(sheet); return approval(); },
             toast(text) { notices.push(text); },
             copy() {},
-            openPage(options) { page = options; }
+            openPage(options) { page = options; },
+            ...(native && {
+                currentPlace: () => ({ currentUserId: foreground }),
+                supportsRevocablePageInput: true,
+                supportsRevocablePageOnClose: true,
+                openRevocablePage(options) {
+                    setup = options;
+                    return { revoke() { setupRevocations++; } };
+                }
+            })
         }
     };
     startMidnightcord(host);
     const command = commands.get("midnightcord-cloud-demarrer");
     return {
-        settings, requests, wakes, notices,
+        settings, requests, wakes, notices, sheets,
+        get setup() { return setup; },
+        get setupRevocations() { return setupRevocations; },
+        openCloud() { definitions.midnightcordCloud.onPress(); },
+        openCompanion() { return definitions.midnightcordCloudCompanion.onPress(); },
         async pair() {
-            await command.execute("", { currentUserId: account, options: { code: pairingCode }, reply() {} });
+            if (native) {
+                await this.openCompanion();
+                setup?.sections.find(section => section.type === "input").onSubmit(pairingCode);
+            } else {
+                await command.execute("", { currentUserId: account, options: { code: pairingCode }, reply() {} });
+            }
             await setImmediate();
         },
         setApproval(next) { approval = next; },
@@ -75,13 +101,120 @@ function fixture(pairingCode = code, writableSwitches = []) {
         onSettingWrite(listener) { onWrite = listener; },
         setSnapshot(next) { snapshot = next; },
         async tick() { wakes.shift().resolve(); await setImmediate(); },
-        switchAccount() { switches.forEach(handler => handler("123456789012345679")); },
+        changeForeground(userId) { foreground = userId; },
+        switchAccount() { foreground = otherAccount; switches.forEach(handler => handler(otherAccount)); },
+        unload() { cleanups.forEach(cleanup => cleanup()); },
         stop() {
             composer.onPress({ currentUserId: account });
             page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Arrêter la synchro Cloud").onPress();
         }
     };
 }
+
+test("native settings pair and stop the local companion without a command registrar", async () => {
+    const f = fixture(code, [], true);
+    await f.openCompanion();
+    assert.equal(f.setup.title, "Compagnon Cloud local");
+    const input = f.setup.sections.find(section => section.type === "input");
+    assert.equal(input.maxLength, 48);
+    assert.equal(f.requests.length, 0);
+    input.onSubmit("invalide");
+    assert.match(f.notices.at(-1), /invalide/);
+    assert.equal(f.sheets.length, 0);
+
+    f.setApproval(async () => 1);
+    input.onSubmit(code);
+    await setImmediate();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.setupRevocations, 0);
+
+    f.setApproval(async () => 0);
+    input.onSubmit(code);
+    input.onSubmit(code);
+    await setImmediate();
+    assert.equal(f.sheets.length, 2);
+    assert.equal(f.setupRevocations, 1);
+    assert.equal(f.settings.unitConverterUnits, "metric");
+    assert.equal(f.requests[0].init.headers.Authorization, "Bearer " + code);
+    assert.deepEqual(f.requests.map(({ init }) => init.method), ["GET"]);
+    assert(f.notices.every(notice => !notice.includes(code)));
+
+    await f.openCompanion();
+    assert.deepEqual(f.sheets.at(-1).options, ["Arrêter la synchro Cloud", "Fermer"]);
+    await f.tick();
+    assert.equal(f.requests.length, 1);
+});
+
+test("dismissing the native form revokes its pending consent and its late callbacks", async () => {
+    const f = fixture(writeCode, [], true);
+    let approve;
+    f.setApproval(() => new Promise(resolve => { approve = resolve; }));
+    await f.openCompanion();
+    const closed = f.setup;
+    const field = closed.sections.find(section => section.type === "input");
+    field.onSubmit(writeCode);
+    assert.match(f.sheets[0].text, /envoyés au Cloud/);
+    closed.onClose();
+    assert.equal(f.setupRevocations, 1);
+    field.onSubmit(writeCode);
+    approve(0);
+    await setImmediate();
+    assert.equal(f.sheets.length, 1);
+    assert.equal(f.requests.length, 0);
+
+    await f.openCompanion();
+    assert.notEqual(f.setup, closed);
+    f.unload();
+    f.setup.sections.find(section => section.type === "input").onSubmit(writeCode);
+    assert.equal(f.setupRevocations, 2);
+    assert.equal(f.sheets.length, 1);
+});
+
+test("the companion and direct Cloud setup cannot open concurrently", async () => {
+    const f = fixture(code, [], true);
+    let closeDirect;
+    f.setApproval(() => new Promise(resolve => { closeDirect = resolve; }));
+    f.openCloud();
+    assert.equal(f.sheets.at(-1).title, "Configurer le Cloud");
+    await f.openCompanion();
+    assert.equal(f.setup, undefined);
+    assert.match(f.notices.at(-1), /déjà en cours/);
+
+    closeDirect(1);
+    await setImmediate();
+    await f.openCompanion();
+    assert.equal(f.setup.title, "Compagnon Cloud local");
+    f.openCloud();
+    assert.equal(f.sheets.length, 1);
+    f.setup.onClose();
+});
+
+test("native companion consent is discarded on account switch and a changed foreground invalidates a late read", async () => {
+    const f = fixture(code, [], true);
+    let approve;
+    f.setApproval(() => new Promise(resolve => { approve = resolve; }));
+    await f.openCompanion();
+    f.setup.sections.find(section => section.type === "input").onSubmit(code);
+    f.switchAccount();
+    approve(0);
+    await setImmediate();
+    assert.equal(f.setupRevocations, 1);
+    assert.equal(f.requests.length, 0);
+
+    let answer;
+    f.setApproval(async () => 0);
+    f.setResponder(() => new Promise(resolve => { answer = resolve; }));
+    await f.pair();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.setupRevocations, 2);
+    f.changeForeground(account);
+    let bodyRead = false;
+    answer({ status: 200, ok: true, text() { bodyRead = true; return "{}"; } });
+    await setImmediate();
+    assert.equal(bodyRead, false);
+    assert.equal(f.settings.unitConverterUnits, "imperial");
+    assert.equal(f.wakes.length, 0);
+});
 
 test("automatic pull is opt-in, preserves unsupported and edited fields, and stops without another request", async () => {
     const f = fixture();
@@ -284,7 +417,7 @@ test("a snapshot must confirm every field before acknowledging an uncertain writ
     await f.tick();
 });
 
-test("the companion restores a Cloud ciphertext fixture through the real loopback transport", { timeout: 5000 }, async () => {
+test("native companion settings restore a Cloud ciphertext fixture through the real loopback transport", { timeout: 5000 }, async () => {
     const key = cloudCrypto.createCloudKey();
     const bytes = await cloudCrypto.encryptCloudPayload(key, JSON.stringify({
         settings: { plugins: { UnitConverter: { myUnits: "metric" }, PrivatePlugin: { token: "fixture-private" } } }
@@ -303,7 +436,7 @@ test("the companion restores a Cloud ciphertext fixture through the real loopbac
         } });
     }, { preserveMissing: true }), { port: 0 });
     try {
-        const f = fixture(bridge.code);
+        const f = fixture(bridge.code, [], true);
         let body;
         f.setResponder(async (url, init) => {
             const target = new URL(url);
@@ -316,7 +449,7 @@ test("the companion restores a Cloud ciphertext fixture through the real loopbac
         await f.pair();
         assert.equal(await applied, "unitConverterUnits");
         assert.equal(f.settings.unitConverterUnits, "metric");
-        f.stop();
+        await f.openCompanion();
         await f.tick();
         assert.deepEqual(remoteRequests, ["GET", "GET"]);
         assert.deepEqual(JSON.parse(body), { schema: 1, plugins: { UnitConverter: { myUnits: "metric" } } });

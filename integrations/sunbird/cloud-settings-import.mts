@@ -14,7 +14,7 @@ import {
     type InstallLocalCss, type VencordInstalledThemeHost
 } from "./cloud-file-themes.mjs";
 import { registerSunbirdCloudFirstRun } from "./cloud-first-run.mjs";
-import { registerSunbirdCloudLoopback } from "./cloud-loopback-sync.mjs";
+import { cloudCompanionLabel, registerSunbirdCloudLoopback, supportsSunbirdCloudCompanion } from "./cloud-loopback-sync.mjs";
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
@@ -90,6 +90,9 @@ interface Host {
         chooseLocalFiles?(options: { maxBytes: number; maxFiles: number; }): Promise<VencordSettingsFile[] | null>;
         offerFileDownload?: SaveLocalFile;
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        supportsRevocablePageInput?: boolean;
+        supportsRevocablePageOnClose?: boolean;
+        openRevocablePage?: Parameters<typeof registerSunbirdCloudLoopback>[0]["ui"]["openRevocablePage"];
     };
 }
 
@@ -707,14 +710,17 @@ export function registerCloudSettingsImport(
         ui: {
             currentPlace: host.ui.currentPlace?.bind(host.ui),
             chooseLocalFile: host.ui.chooseLocalFile?.bind(host.ui),
-            showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui)
+            showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui),
+            supportsRevocablePageInput: host.ui.supportsRevocablePageInput,
+            supportsRevocablePageOnClose: host.ui.supportsRevocablePageOnClose,
+            openRevocablePage: host.ui.openRevocablePage?.bind(host.ui)
         }
     } : undefined;
     let direct: ReturnType<typeof registerSunbirdCloudDirect> | undefined;
     let firstRun: ReturnType<typeof registerSunbirdCloudFirstRun>;
-    const sync = cloudHost && typeof cloudHost.commands?.register === "function"
-        ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, () => capture(false, portableSettingFields), reconcile,
-            () => !direct?.isActive() && !pending)
+    const sync = cloudHost && (typeof cloudHost.commands?.register === "function" || supportsSunbirdCloudCompanion(cloudHost.ui))
+        ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, accountId => capture(false, portableSettingFields, accountId), reconcile,
+            () => !direct?.isActive() && !direct?.isSetupOpen() && !pending)
         : undefined;
     if (cloudHost) {
         const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
@@ -1062,6 +1068,7 @@ export function registerCloudSettingsImport(
         migrateVencord,
         gifTeamsCloudAccess: direct?.gifTeamsCloudAccess,
         openCloudSettings: direct?.openNativeSettings,
+        openCloudCompanion: sync?.openNativeSetup,
         readThemeSelection: direct?.readThemeSelection,
         get buttons() {
             return [{
@@ -1074,6 +1081,7 @@ export function registerCloudSettingsImport(
                 }
             }, ...(saveExport ? [{ label: "Enregistrer une sauvegarde JSON", onPress: saveExport }] : []),
             ...(migrateVencord ? [{ label: "Migrer depuis Vencord", onPress: migrateVencord }] : []),
+            ...(sync?.openNativeSetup ? [{ label: cloudCompanionLabel, onPress: sync.openNativeSetup }] : []),
             ...(sync ? [sync.stopButton] : []), ...(direct ? [
                 { label: "Configurer le Cloud", onPress: direct.openSetup }, ...direct.manualButtons,
                 direct.historyButton, ...direct.manageButtons, direct.stopButton
