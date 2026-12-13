@@ -11,6 +11,8 @@ const journal = {
     archive: ["Historique enregistré de ce salon", "Saved history for this channel", "السجل المحفوظ لهذه القناة", "Historial guardado de este canal", "Сохранённая история канала", "此频道的已保存记录"],
     groupMessages: ["Regrouper par message", "Group by message", "التجميع حسب الرسالة", "Agrupar por mensaje", "Группировать по сообщениям", "按消息分组"],
     showEvents: ["Afficher chaque événement", "Show each event", "عرض كل حدث", "Mostrar cada evento", "Показывать каждое событие", "显示每个事件"],
+    exportMessage: ["Exporter ce message en JSON", "Export this message as JSON", "تصدير هذه الرسالة بصيغة JSON", "Exportar este mensaje como JSON",
+        "Экспортировать это сообщение в JSON", "将此消息导出为 JSON"],
     messageVersions: ["Versions enregistrées", "Saved versions", "النسخ المحفوظة", "Versiones guardadas", "Сохранённые версии", "已保存的版本"],
     backToLibrary: ["Retour à la bibliothèque", "Back to the library", "العودة إلى المكتبة", "Volver a la biblioteca", "Назад в библиотеку", "返回资料库"],
     imported: ["Copie issue d’un fichier local", "Copy from a local file", "نسخة من ملف محلي", "Copia de un archivo local", "Копия из локального файла", "本地文件副本"],

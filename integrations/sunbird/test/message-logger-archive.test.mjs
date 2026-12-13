@@ -194,6 +194,33 @@ test("exports a bounded, versioned UTF-8 snapshot without rewriting its storage 
     assert.equal(records.get(key), stored);
 });
 
+test("exports an exact message and every retained version without extending the copy’s lifetime", () => {
+    const { archive, records, writes, deletes } = fixture();
+    const revised = {
+        ...event, timestamp: now - 2, before: "aussi SECRET", after: "suite", media: 3,
+        attachments: [{ kind: "image", name: "capture.png", size: 24 }]
+    };
+    const removed = { kind: "delete", messageId: event.messageId, timestamp: now, before: revised.after };
+    const sibling = { ...event, messageId: "623456789012345678", before: "hors sélection" };
+    const snapshot = archive.prepare(scope, [event, sibling, revised, removed], now, 60 * 60_000);
+    assert.equal(archive.save(snapshot, now), "saved");
+    const [[key, stored]] = records;
+    const bytes = archive.exportSnapshot(snapshot, now + 500, event.messageId);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(bytes)), {
+        format: "midnightcord.sunbird.message-journal",
+        ...snapshot,
+        entries: [event, { ...revised, before: "aussi [masqué]" }, removed]
+    });
+    assert.equal(archive.exportSnapshot(snapshot, now, "invalide"), undefined);
+    assert.equal(archive.exportSnapshot(snapshot, now, "723456789012345678"), undefined);
+    assert.equal(archive.exportSnapshot(snapshot, snapshot.expiresAt, event.messageId), undefined);
+    assert.equal(records.get(key), stored);
+    assert.deepEqual(writes, [key]);
+    assert.deepEqual(deletes, []);
+    records.set(key, { ...stored, entries: [event, { ...sibling, before: "archive modifiée" }, ...stored.entries.slice(2)] });
+    assert.equal(archive.exportSnapshot(snapshot, now, event.messageId), undefined);
+});
+
 test("export rejects physical changes including newly added fields and equivalent redactions", () => {
     const { archive, records } = fixture();
     const snapshot = archive.prepare(scope, [{ ...event, before: "SECRET" }], now);

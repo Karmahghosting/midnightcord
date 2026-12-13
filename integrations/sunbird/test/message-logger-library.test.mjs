@@ -30,7 +30,7 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -42,7 +42,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
-    const chooses = [], sheets = [];
+    const chooses = [], sheets = [], downloads = [];
     let barrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
@@ -84,9 +84,16 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
                 chooses.push(options);
                 return file;
             } }),
+            ...(download && { async offerFileDownload(file) {
+                downloads.push({ filename: file.filename, text: new TextDecoder().decode(file.data), supplied: file.data });
+                return "saved";
+            } }),
             async showSheet(sheet) {
-                assert.equal(restore, true, "Browsing a previously authorized snapshot must not start a log or an export");
-                assert.equal(sheet.title, "Restaurer une copie Midnightcord");
+                if (sheet.title === "Exporter ce message en JSON") assert.equal(download, true);
+                else {
+                    assert.equal(restore, true, "Browsing a previously authorized snapshot must not start a log or an export");
+                    assert.equal(sheet.title, "Restaurer une copie Midnightcord");
+                }
                 sheets.push(sheet);
                 return decision ?? 0;
             },
@@ -137,7 +144,8 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     setChannel(first, "travail");
     setChannel(next, "projets");
     return {
-        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets,
+        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads,
+        decide(choice) { decision = choice; },
         restoreFile(bytes, choice) {
             file = bytes;
             decision = choice;
@@ -454,6 +462,7 @@ test("groups filtered history by message and exact copy and reopens its versions
         "#travail · Atelier · 12/12/2026 à 09:59:56 UTC", "Version initiale de l’atelier", "Texte intermédiaire"
     ]);
     assert.ok(!f.input());
+    assert.ok(!f.page().sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Exporter ce message en JSON"));
     f.press("Retour à la bibliothèque");
     await tick();
     assert.equal(f.page().title, messageLoggerLibraryTitle);
@@ -497,6 +506,91 @@ test("paginates grouped messages and versions separately with the saved date sor
     f.press("Retour à la bibliothèque");
     await tick();
     assert.ok(f.latestRows().some(section => section.text === "Après 3"));
+});
+
+const exportMessageTitle = "Exporter ce message en JSON";
+
+test("exports an authorized off-channel saved message from the native detail and includes versions on other pages", async t => {
+    const f = fixture(t, { download: true });
+    const versions = [1_000, 2_000, 3_000, 4_000].map((offset, index) =>
+        version(repeatedMessage, offset, "Avant " + index, "Après " + index));
+    const sibling = {
+        ...version(otherMessage, 500, "Une autre ligne"), media: 1, attachments: [{ kind: "file", name: "voisin.txt", size: 12 }]
+    };
+    const displayed = saveVersions(f, next, [...versions, sibling], 60 * 60_000);
+    const otherScope = saveVersions(f, first, [version(repeatedMessage, 100, "Même message dans une autre copie")]);
+    f.open();
+    await tick();
+    f.press("Regrouper par message");
+    await tick();
+    f.input().onSubmit("après 0");
+    await tick();
+    assert.ok(!f.page().sections.flatMap(section => section.buttons ?? []).some(button => button.label === exportMessageTitle));
+    f.press("Versions enregistrées · 4");
+    await tick();
+    assert.equal(f.page().title, "Versions enregistrées");
+    assert.ok(!f.latestRows().some(section => section.text === "Après 3"));
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual(f.downloads, []);
+    const consent = Promise.withResolvers();
+    f.decide(consent.promise);
+    f.press(exportMessageTitle);
+    await tick();
+    assert.equal(f.sheets.length, 1);
+    assert.deepEqual(f.sheets[0].options, ["Choisir où enregistrer", "Annuler"]);
+    assert.match(f.sheets[0].text, /toutes les versions enregistrées de ce message.*JSON local en clair/u);
+    assert.doesNotMatch(f.sheets[0].text, /pièces jointes/u);
+    assert.deepEqual(f.downloads, []);
+
+    consent.resolve(0);
+    await tick();
+    assert.equal(f.downloads.length, 1);
+    const [{ filename, text, supplied }] = f.downloads;
+    assert.equal(filename, "midnightcord-message_2026-12-12.json");
+    assert.deepEqual(JSON.parse(text), {
+        format: "midnightcord.sunbird.message-journal", ...displayed, entries: versions
+    });
+    assert.ok(supplied.every(byte => byte === 0));
+    assert.deepEqual(f.archive.open(first, initial), otherScope);
+    assert.deepEqual(f.archive.open(next, initial), displayed);
+    assert.equal(f.toasts.at(-1), "Versions du message exportées.");
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.equal(f.input().initial, "après 0");
+});
+
+test("revalidates permission, exact stored copy, foreground account and native detail after export consent", async t => {
+    const cases = {
+        permission(f) { f.setGuild(secondGuild, { permissions: blockedView }); },
+        changed(f) { f.save(next, "Autre copie", 2_000, { messageId: repeatedMessage }); },
+        account(f) { f.switchTo(owner); f.switchTo(account); },
+        navigation(f) { f.place.channelId = secondChannel; f.place.guildId = secondGuild; },
+        expired(f) { f.past(60 * 60_000); },
+        dismissed(f) { f.page().onClose(); },
+        cancelled() {}
+    };
+    for (const [reason, change] of Object.entries(cases)) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { download: true });
+            saveVersions(f, next, [version(repeatedMessage, 1_000, "Version archivée")], 60 * 60_000);
+            f.open();
+            await tick();
+            f.press("Regrouper par message");
+            await tick();
+            f.press("Versions enregistrées · 1");
+            await tick();
+            const consent = Promise.withResolvers();
+            f.decide(consent.promise);
+            f.press(exportMessageTitle);
+            await tick();
+            assert.equal(f.sheets.length, 1);
+            change(f);
+            consent.resolve(reason === "cancelled" ? 1 : 0);
+            await tick();
+            assert.deepEqual(f.downloads, []);
+            assert.ok(!f.toasts.includes("Versions du message exportées."));
+        });
+    }
 });
 
 test("rechecks the exact stored group on drill-down and rejects changed permissions, copies and account", async t => {

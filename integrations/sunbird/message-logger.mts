@@ -18,7 +18,7 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
-import { createMessageLoggerLibrary, messageLoggerLibraryTitle } from "./message-logger-library.mts";
+import { createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageExport } from "./message-logger-library.mts";
 import { verifyMessageLogLibraryChannel } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
@@ -343,6 +343,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         archive, sleep, open,
         place: archivePlace, ownsCache: ownsArchiveCache,
         channelLabel: archiveChannelLabel,
+        ...(offer && { exportMessage(request: SavedMessageExport) {
+            void exportSavedSnapshot(request);
+        } }),
         dismissHistoryPage() {
             savedView = undefined;
             dismissHistoryPage();
@@ -731,7 +734,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             } });
             spec.sections.push({ type: "buttons", buttons: controls });
             if (stored && offer) spec.sections.push({ type: "buttons", buttons: [{
-                label: archiveExportTitle, onPress() { void exportSavedSnapshot(stored, isCurrent); }
+                label: archiveExportTitle, onPress() { void exportSavedSnapshot({ snapshot: stored, isDisplayed: isCurrent }); }
             }] });
             if (archive && ui.supportsRevocablePageOnClose === true) spec.sections.push({ type: "buttons", buttons: [{
                 label: archiveClearAccountTitle, danger: true, onPress() { void clearAccountHistory(isCurrent); }
@@ -906,37 +909,43 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
     }
 
-    async function exportSavedSnapshot(snapshot: MessageLogSnapshot, isDisplayed: () => boolean) {
+    async function exportSavedSnapshot(request: Pick<SavedMessageExport, "snapshot" | "isDisplayed"> | SavedMessageExport) {
+        const { snapshot, isDisplayed } = request;
+        const message = "messageId" in request ? request : undefined;
         if (!archive || !offer || liveExportOperation || archiveOperation || !isDisplayed()) return;
         const { scope } = snapshot;
         const ticket = archiveOperation = {};
-        const current = () => archiveOperation === ticket && isDisplayed() && sameLogScope(scope, selected());
-        const verified = async () => current() && await verifyMessageLogScope(cache, scope, true) && current();
+        const current = () => archiveOperation === ticket && isDisplayed() && (!!message || sameLogScope(scope, selected()));
+        const verified = async () => current() && await (message ? message.authorize() : verifyMessageLogScope(cache, scope, true)) && current();
         const notify = (text: string) => { if (current()) ui.toast?.(text); };
-        const accessError = "Impossible de vérifier l’accès à ce salon.";
+        const accessError = message ? "L’accès au salon ou la copie enregistrée a changé." : "Impossible de vérifier l’accès à ce salon.";
         let bytes: Uint8Array | undefined;
         try {
             if (!await verified()) return notify(accessError);
+            const entries = message ? snapshot.entries.filter(entry => entry.messageId === message.messageId) : snapshot.entries;
+            if (!entries.length) return;
+            const selection = message ? "toutes les versions enregistrées de ce message" : "tous les événements de cette copie";
             const choice = await confirm({
-                title: archiveExportTitle,
-                text: "Enregistrer tous les événements de cette copie et leurs identifiants Discord dans un fichier JSON local en clair ? "
-                    + (snapshot.entries.some(entry => entry.attachments?.length) ? "Le fichier reprend aussi les détails des pièces jointes. " : "")
+                title: message ? messageLoggerLabel(journalLanguage(), "exportMessage") : archiveExportTitle,
+                text: `Enregistrer ${selection} et leurs identifiants Discord dans un fichier JSON local en clair ? `
+                    + (entries.some(entry => entry.attachments?.length) ? "Le fichier reprend aussi les détails des pièces jointes. " : "")
                     + "Le fichier restera sur l’appareil jusqu’à ce que tu l’effaces.",
                 options: ["Choisir où enregistrer", "Annuler"]
             });
             if (choice !== 0) return;
             if (!await verified()) return notify(accessError);
-            bytes = archive.exportSnapshot(snapshot, Date.now());
+            bytes = archive.exportSnapshot(snapshot, Date.now(), message?.messageId);
             if (!bytes) return notify("La copie enregistrée a changé. Rouvre-la avant de l’exporter.");
             if (!current()) return;
             const date = new Date(snapshot.savedAt).toISOString().slice(0, 10);
-            const pending = offer({ filename: `midnightcord-journal_${date}.json`, data: bytes });
+            const prefix = message ? "midnightcord-message" : "midnightcord-journal";
+            const pending = offer({ filename: `${prefix}_${date}.json`, data: bytes });
             // The native API copies the snapshot before opening its save dialog.
             bytes.fill(0);
             bytes = undefined;
             const result = await pending;
             if (result === "cancelled" || !await verified()) return;
-            if (result === "saved") notify("Copie du journal exportée.");
+            if (result === "saved") notify(message ? "Versions du message exportées." : "Copie du journal exportée.");
             else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
             else notify("Impossible d’enregistrer la copie avec le sélecteur Sunbird.");
         } catch { notify("Impossible d’exporter la copie du journal."); }

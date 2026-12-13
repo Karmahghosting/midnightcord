@@ -318,10 +318,11 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
             && displayed.entries.every((entry, index) => sameFields(entries[index], entry));
     }
 
-    function exportSnapshot(displayed: MessageLogSnapshot, now: number) {
-        if (!matchesStored(displayed, now)) return;
-        const projection = project(displayed.scope, displayed.entries, displayed.savedAt, displayed.expiresAt - displayed.savedAt, displayed.restored === true);
-        if (!projection || projection.entries.length !== displayed.entries.length) return;
+    function exportSnapshot(displayed: MessageLogSnapshot, now: number, messageId?: string) {
+        if ((messageId !== undefined && !isSnowflake(messageId)) || !matchesStored(displayed, now)) return;
+        const entries = messageId === undefined ? displayed.entries : displayed.entries.filter(entry => entry.messageId === messageId);
+        const projection = project(displayed.scope, entries, displayed.savedAt, displayed.expiresAt - displayed.savedAt, displayed.restored === true);
+        if (!projection || projection.entries.length !== entries.length) return;
         return exportJsonBytes(JSON.stringify({ format: messageLogArchiveFormat, ...projection }));
     }
 

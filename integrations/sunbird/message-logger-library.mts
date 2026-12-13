@@ -19,11 +19,18 @@ type View = { place: Place; copies: readonly Copy[]; page?: Page; };
 type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
 type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
+export type SavedMessageExport = {
+    snapshot: MessageLogSnapshot;
+    messageId: string;
+    isDisplayed(): boolean;
+    authorize(): Promise<boolean>;
+};
 interface Host {
     archive: Archive;
     place(): Place | undefined;
     ownsCache(accountId: string): Promise<boolean>;
     channelLabel(scope: MessageLogPlace, place: Place): Promise<string | undefined>;
+    exportMessage?(request: SavedMessageExport): void;
     open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
     dismissHistoryPage(): void;
     displayOptions(): MessageLoggerPageOptions & { newest: boolean; };
@@ -181,6 +188,13 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         });
     }
 
+    async function verifyCopy(place: Place, copy: Copy, stillSelected: () => boolean) {
+        if (!stillSelected()) return false;
+        const label = await host.channelLabel(copy.snapshot.scope, place);
+        if (label !== copy.label || !stillSelected()) return false;
+        return await host.ownsCache(place.accountId) && stillSelected() && archive.matchesStored(copy.snapshot, now());
+    }
+
     async function inspect(previous: View, versions: Versions) {
         if (!current(previous)) return;
         const { copy, messageId, origin } = versions;
@@ -188,13 +202,11 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         const ticket = pending = {};
         const stillSelected = () => pending === ticket && current(previous);
         try {
-            const label = await host.channelLabel(copy.snapshot.scope, place);
-            if (!stillSelected()) return;
-            const owned = label === copy.label && await host.ownsCache(place.accountId);
-            if (!stillSelected()) return;
-            if (!owned || !archive.matchesStored(copy.snapshot, now())) {
-                close();
-                host.toast("L’accès au salon ou la copie enregistrée a changé.");
+            if (!await verifyCopy(place, copy, stillSelected)) {
+                if (stillSelected()) {
+                    close();
+                    host.toast("L’accès au salon ou la copie enregistrée a changé.");
+                }
                 return;
             }
             const options = host.displayOptions();
@@ -208,10 +220,23 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                     void inspect(expected, { ...versions, page });
                 }, options);
                 return [...details.sections, {
-                    type: "buttons", buttons: [{
-                        label: messageLoggerLabel(language, "backToLibrary"),
-                        onPress() { if (current(expected)) void read(place, origin, expected); }
-                    }]
+                    type: "buttons", buttons: [
+                        ...(host.exportMessage ? [{
+                            label: messageLoggerLabel(language, "exportMessage"),
+                            onPress() {
+                                const isDisplayed = () => current(expected);
+                                if (!isDisplayed()) return;
+                                host.exportMessage?.({
+                                    snapshot: copy.snapshot, messageId, isDisplayed,
+                                    authorize: () => verifyCopy(place, copy, isDisplayed)
+                                });
+                            }
+                        }] : []),
+                        {
+                            label: messageLoggerLabel(language, "backToLibrary"),
+                            onPress() { if (current(expected)) void read(place, origin, expected); }
+                        }
+                    ]
                 }];
             });
         } catch {
