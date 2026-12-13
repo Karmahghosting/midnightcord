@@ -1,14 +1,16 @@
 /* Midnightcord migration of Classic PinDMs categories. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import * as classicDefaults from "../../src/midnightcordplugins/pinDms/constants.ts";
 import * as migration from "../../src/midnightcordplugins/vencordMigration/engine.ts";
-import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mts";
+import { checksumSunbirdBytes, decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type ClassicCategory = { id: string; color: number; collapsed?: boolean; };
 export type PinCategory = { name: string | null; ids: string[]; classic?: ClassicCategory; };
 const { assertSafeTree, isObject, MAX_JSON_BYTES, parseBackupObject } =
     (Reflect.get(migration, "default") as typeof migration | undefined) ?? migration;
+const { DEFAULT_COLOR } = (Reflect.get(classicDefaults, "default") as typeof classicDefaults | undefined) ?? classicDefaults;
 export const maxPinDmsBackupBytes = MAX_JSON_BYTES;
 export const maxCategories = 8;
 export const maxPins = 48;
@@ -23,6 +25,8 @@ const maxSerializedPinList = 8 * 1024;
 export interface SunbirdPinDmsCloudStore {
     read(accountId: string): string | undefined;
     acceptsAutomaticReceive(accountId: string): boolean;
+    acceptsAutomaticSend(accountId: string): boolean;
+    canApply(accountId: string, next: string): boolean;
     compareAndSet(accountId: string, previous: string, next: string): boolean;
 }
 const format = "midnightcord-pin-dms";
@@ -76,8 +80,61 @@ export function readNativePinDmsSetting(input: unknown) {
     } catch { }
 }
 
+export function withClassicPinDmsIds(categories: readonly PinCategory[], account: string) {
+    const ids = new Set(categories.flatMap(category => category.classic ? [category.classic.id] : []));
+    return categories.map(category => {
+        if (category.name === null || category.classic) return category;
+        const seed = encodeSunbirdText(account + "\0" + category.name, 512);
+        if (!seed) throw new Error("Nom de catégorie PinDMs invalide.");
+        const base = "midnightcord-" + checksumSunbirdBytes(seed).slice(0, 24);
+        let id = base;
+        for (let suffix = 2; ids.has(id); suffix++) id = base + "-" + suffix;
+        ids.add(id);
+        return { ...category, classic: { id, color: DEFAULT_COLOR, collapsed: false } };
+    });
+}
+
+export function projectCloudPinDms(categories: readonly PinCategory[], account: string) {
+    return JSON.stringify(withClassicPinDmsIds([{ name: null, ids: [] }, ...categories.slice(1)], account));
+}
+
+export function readCloudPinDmsSetting(value: unknown) {
+    const pins = readNativePinDmsSetting(value);
+    if (pins && pins.categories[0].ids.length === 0 && pins.categories.slice(1).every(category => category.classic)) return pins;
+}
+
+export function mergeClassicPinDmsAccount(plugins: Record<string, unknown>, account: string, serialized: string) {
+    const incoming = isSnowflake(account) && readCloudPinDmsSetting(serialized);
+    if (!incoming) throw new Error("Liste PinDMs invalide.");
+    const plugin = Object.hasOwn(plugins, "PinDMs") ? plugins.PinDMs : {};
+    if (!isObject(plugin)) throw new Error("Liste PinDMs Cloud incompatible.");
+    const accounts = Object.hasOwn(plugin, "userBasedCategoryList") ? plugin.userBasedCategoryList : {};
+    if (!isObject(accounts)) throw new Error("Liste PinDMs Cloud incompatible.");
+    const existing = readClassicPinDmsAccount(accounts, account);
+    if (existing && "invalid" in existing) throw new Error("Liste PinDMs Cloud incompatible pour ce compte.");
+    if (existing?.serialized === serialized) return false;
+    const prior = new Map((existing ? accounts[account] as Record<string, unknown>[] : []).map(row => [row.id, row]));
+    accounts[account] = incoming.categories.slice(1).map(({ name, ids, classic }) => {
+        if (!classic) throw new Error("Identifiant de catégorie PinDMs manquant.");
+        const { id, color, collapsed } = classic;
+        const previous = prior.get(id);
+        const originalName = previous?.name;
+        const row: Record<string, unknown> = {
+            ...previous, id, name: categoryName(originalName) === name ? originalName : name, color, channels: ids
+        };
+        if (collapsed === undefined) delete row.collapsed;
+        else row.collapsed = collapsed;
+        return row;
+    });
+    plugin.userBasedCategoryList = accounts;
+    plugins.PinDMs = plugin;
+    return true;
+}
+
 export function readClassicPinDmsAccount(perAccount: unknown, account: string) {
-    if (!isSnowflake(account) || !isObject(perAccount) || !Object.hasOwn(perAccount, account)) return;
+    if (!isSnowflake(account) || perAccount === undefined) return;
+    if (!isObject(perAccount)) return { invalid: true } as const;
+    if (!Object.hasOwn(perAccount, account)) return;
     const selected = perAccount[account];
     if (!Array.isArray(selected) || selected.length > maxCategories - 1) return { invalid: true } as const;
     try {

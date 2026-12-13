@@ -12,7 +12,7 @@ import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
 import { readClassicTagSettings, tagField } from "./custom-command-tags.mts";
-import { pinDmsCloudField, readClassicPinDmsAccount } from "./pin-dms-archive.mts";
+import { mergeClassicPinDmsAccount, pinDmsCloudField, readClassicPinDmsAccount, readCloudPinDmsSetting } from "./pin-dms-archive.mts";
 import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
 import { readClassicUrlPatternSetting, urlPatternField } from "./url-highlighter-settings.mjs";
 
@@ -190,13 +190,16 @@ export async function createSunbirdCloudJsonSettings(
     session: Pick<WriteSession, "encrypt">,
     preferences: SunbirdPreferences,
     nonceSource: SunbirdCloudNonceSource,
-    isCurrent: () => boolean
+    isCurrent: () => boolean,
+    accountId?: string
 ) {
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
 
     let selected: SunbirdPreferences;
     try {
         selected = readSunbirdDirectPreferences({ plugins: preferences }, true);
+        const pins = accountId && readCloudPinDmsSetting(preferences.PinDMs?.[pinDmsCloudField.option]);
+        if (pins) (selected.PinDMs ??= {})[pinDmsCloudField.option] = pins.serialized;
     } catch {
         throw new SunbirdCloudJsonError("invalid_request");
     }
@@ -207,6 +210,8 @@ export async function createSunbirdCloudJsonSettings(
     // Keep Classic's structured settings in the encrypted backup.
     const plugins = {};
     mergeSunbirdDirectPreferences(plugins, selected);
+    const pins = accountId && readCloudPinDmsSetting(selected.PinDMs?.[pinDmsCloudField.option]);
+    if (accountId && pins) mergeClassicPinDmsAccount(plugins, accountId, pins.serialized);
     const ciphertext = session.encrypt(JSON.stringify({ settings: { plugins } }), nonceSource);
     const entry = await putSettings(cloud, "*", ciphertext, isCurrent);
     return { entry, preferences: selected };
@@ -218,14 +223,20 @@ export async function writeSunbirdCloudJsonSettings(
     entry: CloudManifestEntry,
     preferences: SunbirdPreferences,
     nonceSource: SunbirdCloudNonceSource,
-    isCurrent: () => boolean
+    isCurrent: () => boolean,
+    accountId?: string
 ) {
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
     const backup = await readSettingsBackup(cloud, session, entry);
     if (!isCurrent()) throw new SunbirdCloudJsonError("credential_changed");
     const { settings: { plugins } } = parseBackupObject(backup);
     const changes = readSunbirdDirectPreferences({ plugins: preferences }, true);
-    if (!mergeSunbirdDirectPreferences(plugins, changes)) return entry.etag;
+    const changedSettings = mergeSunbirdDirectPreferences(plugins, changes);
+    const requestedPins = preferences.PinDMs?.[pinDmsCloudField.option];
+    const pins = accountId && readCloudPinDmsSetting(requestedPins);
+    if (requestedPins !== undefined && !pins) throw new SunbirdCloudJsonError("invalid_request");
+    const changedPins = accountId && pins && mergeClassicPinDmsAccount(plugins, accountId, pins.serialized);
+    if (!changedSettings && !changedPins) return entry.etag;
     const ciphertext = session.encrypt(JSON.stringify(backup), nonceSource);
     return (await putSettings(cloud, entry.etag, ciphertext, isCurrent)).etag;
 }

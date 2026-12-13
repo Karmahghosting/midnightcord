@@ -8,7 +8,8 @@ import { readPrivateConversations } from "./private-dm-cache.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import {
     categoryName, defaultCategory, encodePinDmsBackup, maxCategories, maxName, maxPinDmsBackupBytes, maxPins,
-    readNativePinDmsSetting, readPinDmsBackup, readPinDmsCategories as readCategories, type PinCategory as Category, type SunbirdPinDmsCloudStore
+    projectCloudPinDms, readCloudPinDmsSetting, readPinDmsBackup, readPinDmsCategories as readCategories,
+    type PinCategory as Category, type SunbirdPinDmsCloudStore, withClassicPinDmsIds
 } from "./pin-dms-archive.mts";
 
 type Details = { name: string; last: string; };
@@ -38,6 +39,7 @@ interface Host {
         pinDmsImport?: SettingsButton;
         pinDmsExport?: SettingsButton;
         pinDmsCloud?: SettingsButton;
+        pinDmsCloudSend?: SettingsButton;
     }): { readonly pinDmsEnabled: boolean; readonly pinDmsPinOrder: Order; }; };
     ui: {
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
@@ -59,8 +61,10 @@ const openLabel = "Gérer les conversations épinglées";
 const importLabel = "Importer mes conversations épinglées";
 const exportLabel = "Sauvegarder mes conversations épinglées";
 const cloudLabel = "Recevoir mes épingles depuis le Cloud";
+const sendLabel = "Envoyer mes catégories épinglées vers le Cloud";
 const prefix = "midnightcord.pin-dms.v1:";
 const cloudPrefix = "midnightcord.pin-dms.cloud-receive.v1:";
+const sendPrefix = "midnightcord.pin-dms.cloud-send.v1:";
 const unavailable = "Cette conversation n’est plus disponible dans le cache du compte actif.";
 const pageSize = 6;
 const home: Destination = { type: "home" };
@@ -98,7 +102,10 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         pinDmsOpen: { type: "button", title: openLabel, onPress: browse },
         ...(chooseArchive && { pinDmsImport: { type: "button", title: importLabel, onPress: importPins } }),
         ...(saveArchive && { pinDmsExport: { type: "button", title: exportLabel, onPress: exportPins } }),
-        ...(confirmArchive && { pinDmsCloud: { type: "button", title: cloudLabel, onPress: configureCloudReceive } })
+        ...(confirmArchive && {
+            pinDmsCloud: { type: "button", title: cloudLabel, onPress: () => configureCloud("receive") },
+            pinDmsCloudSend: { type: "button", title: sendLabel, onPress: () => configureCloud("send") }
+        })
     });
 
     function capture(): Scope | undefined {
@@ -148,20 +155,35 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         if (scope) run(scope, async valid => load(scope, readCategories(get(prefix + scope.account)), home, valid));
     }
 
+    function consent(accountId: string, keyPrefix: string) {
+        try { return capture()?.account === accountId && get(keyPrefix + accountId) === true; }
+        catch { return false; }
+    }
+
+    function receiveCategories(accountId: string, next: string) {
+        if (capture()?.account !== accountId) return;
+        const incoming = readCloudPinDmsSetting(next);
+        if (!incoming) return;
+        try {
+            const [uncategorized] = readCategories(get(prefix + accountId));
+            return readCategories([uncategorized, ...incoming.categories.slice(1)]);
+        } catch { }
+    }
+
     const cloudPins: SunbirdPinDmsCloudStore = {
         read(accountId) {
             if (capture()?.account !== accountId) return;
-            try { return JSON.stringify(readCategories(get(prefix + accountId))); } catch { }
+            try { return projectCloudPinDms(readCategories(get(prefix + accountId)), accountId); } catch { }
         },
-        acceptsAutomaticReceive(accountId) {
-            try { return capture()?.account === accountId && get(cloudPrefix + accountId) === true; }
-            catch { return false; }
-        },
+        acceptsAutomaticReceive: accountId => consent(accountId, cloudPrefix),
+        acceptsAutomaticSend: accountId => consent(accountId, sendPrefix),
+        canApply: (accountId, next) => Boolean(receiveCategories(accountId, next)),
         compareAndSet(accountId, previous, next) {
-            const parsed = readNativePinDmsSetting(next);
-            if (!parsed || cloudPins.read(accountId) !== previous || capture()?.account !== accountId) return false;
+            if (cloudPins.read(accountId) !== previous) return false;
+            const categories = receiveCategories(accountId, next);
+            if (!categories || capture()?.account !== accountId) return false;
             try {
-                set(prefix + accountId, parsed.categories);
+                set(prefix + accountId, categories);
                 if (cloudPins.read(accountId) !== next) return false;
                 invalidate();
                 return true;
@@ -169,22 +191,39 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         }
     };
 
-    function configureCloudReceive() {
+    function configureCloud(direction: "receive" | "send") {
         const scope = capture();
         if (!scope || !confirmArchive) return;
         run(scope, async valid => {
-            const key = cloudPrefix + scope.account;
+            const sending = direction === "send";
+            const key = (sending ? sendPrefix : cloudPrefix) + scope.account;
             const enabled = get(key) === true;
+            const text = sending
+                ? (enabled ? "Arrêter l’envoi automatique ? La dernière sauvegarde Cloud est conservée."
+                    : "Envoyer les catégories nommées et leurs épingles au Cloud chiffré du compte actif ? Les épingles sans catégorie restent sur cet appareil. Active aussi l’envoi des réglages dans le Cloud Midnightcord.")
+                : (enabled ? "Arrêter la réception automatique sur cet appareil ? Les épingles locales sont conservées."
+                    : "Recevoir automatiquement les catégories sauvegardées dans le Cloud pour ce compte Discord ? Active aussi la réception des réglages dans le Cloud Midnightcord. Les épingles sans catégorie et les modifications locales en conflit restent en place.");
+            const action = sending ? (enabled ? "Arrêter l’envoi" : "Activer l’envoi")
+                : (enabled ? "Arrêter la réception" : "Activer la réception");
             const answer = await confirmArchive({
-                title: cloudLabel,
-                text: enabled
-                    ? "Arrêter la réception automatique sur cet appareil ? Les épingles locales sont conservées."
-                    : "Recevoir automatiquement les catégories et épingles sauvegardées dans le Cloud pour ce compte Discord ? Active aussi la réception des réglages dans le Cloud Midnightcord. Les épingles locales modifiées restent en place en cas de conflit.",
-                options: [enabled ? "Arrêter la réception" : "Activer la réception", "Annuler"]
+                title: sending ? sendLabel : cloudLabel, text, options: [action, "Annuler"]
             });
             if (answer !== 0 || !valid() || (get(key) === true) !== enabled) return;
+            if (sending && !enabled) {
+                const pinsKey = prefix + scope.account;
+                const prior = readCategories(get(pinsKey));
+                const stamped = withClassicPinDmsIds(prior, scope.account);
+                if (JSON.stringify(prior) !== JSON.stringify(stamped)) {
+                    set(pinsKey, stamped);
+                    if (JSON.stringify(readCategories(get(pinsKey))) !== JSON.stringify(stamped)) return;
+                    revoke();
+                }
+            }
             set(key, !enabled);
-            if (get(key) === !enabled) note(enabled ? "Réception des épingles arrêtée." : "Réception des épingles activée pour ce compte.");
+            if (get(key) === !enabled) {
+                if (sending) note(enabled ? "Envoi automatique des épingles arrêté." : "Envoi automatique des épingles activé pour ce compte.");
+                else note(enabled ? "Réception automatique des épingles arrêtée." : "Réception automatique des épingles activée pour ce compte.");
+            }
         });
     }
 
@@ -272,8 +311,10 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         const categoryPage = (index: number, offset = 0): Destination => ({ type: "category", index, offset });
         const save = async (next: Category[], to: Destination, valid: () => boolean) => {
             if (!valid()) return;
-            set(prefix + scope.account, readCategories(next));
-            await load(scope, next, to, valid);
+            const validated = readCategories(next);
+            const stored = consent(scope.account, sendPrefix) ? withClassicPinDmsIds(validated, scope.account) : validated;
+            set(prefix + scope.account, stored);
+            await load(scope, stored, to, valid);
         };
         const change = (next: Category[], to: Destination) => run(scope, valid => save(next, to, valid), view);
         const replace = (index: number, category: Category) => categories.map((item, position) => position === index ? category : item);

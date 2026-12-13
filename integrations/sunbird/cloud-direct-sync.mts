@@ -146,7 +146,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
         sendingSettings?: PendingWrite;
-        themeUploadGuard?(): boolean;
+        manualUploadGuard?(): boolean;
         css?: ReturnType<typeof prepareSunbirdQuickCss>;
         settingsCheckpoint?: SunbirdUploadItem;
         cssCheckpoint?: SunbirdUploadItem;
@@ -306,7 +306,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 // remembered write prepared against an earlier revision.
                 if (!await checkRememberedOwner(started) || !ownsRememberedProfile(started)) throw new SunbirdCloudJsonError("credential_changed");
             }
-            if (!isCurrent(started) || (init.method === "PUT" && (started.sendingSettings?.canSend?.() === false || started.themeUploadGuard?.() === false))) {
+            if (!isCurrent(started) || (init.method === "PUT" && (started.sendingSettings?.canSend?.() === false || started.manualUploadGuard?.() === false))) {
                 throw new SunbirdCloudJsonError("credential_changed");
             }
             return host.fetch(url, init);
@@ -536,7 +536,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         current.unacknowledged = { revision: entry.etag, pending };
         current.sendingSettings = pending;
         try {
-            const saved = await writeSunbirdCloudJsonSettings(current.cloud, current.crypto, entry, pending.plugins, nonceSource, canSend);
+            const saved = await writeSunbirdCloudJsonSettings(current.cloud, current.crypto, entry, pending.plugins, nonceSource, canSend, current.accountId);
             if (isCurrent(current)) {
                 pending.acknowledge();
                 if (checkpoint && !await checkpoint.save(saved)) throw new SunbirdCloudJsonError("credential_changed");
@@ -719,14 +719,15 @@ export function registerSunbirdCloudDirect<Baseline>(
                     await runManualCloudThemeUpload({
                         cloud, crypto, nonceSource, themes, ui, active,
                         operation: direction === "mirrorTheme" ? "mirror" : "append",
-                        setDispatchGuard(check) { current.themeUploadGuard = check; }
+                        setDispatchGuard(check) { current.manualUploadGuard = check; }
                     });
                     return;
                 }
                 const initial = capture(current.uploadOnly, current.accountId);
                 const uploadThemes = current.manual || current.uploadOnly || current.cssCheckpoint ? themes : undefined;
                 const result = await prepareManualCloudUpload({
-                    cloud, crypto, nonceSource, themes: uploadThemes, ui, active,
+                    cloud, crypto, nonceSource, accountId: current.accountId, themes: uploadThemes, ui, active,
+                    setDispatchGuard(check) { current.manualUploadGuard = check; },
                     prepareInitialSettings: () => prepareInitialSettings?.(current.accountId) ?? {}
                 });
                 if (!result || !active()) return;
@@ -809,7 +810,10 @@ export function registerSunbirdCloudDirect<Baseline>(
         const local = capture(current.uploadOnly, current.accountId);
         if (!selected.isUnchanged()) return status("Les réglages ont changé pendant l’aperçu. Rouvre l’historique pour actualiser la liste.");
         reconcileSettings(selected.preferences, local, false, !current.uploadOnly);
-        const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active);
+        const canSend = () => active() && selected.isUnchanged();
+        current.manualUploadGuard = canSend;
+        const result = await createSunbirdCloudJsonSettings(current.cloud, current.crypto, selected.preferences, nonceSource, active, current.accountId)
+            .finally(() => { current.manualUploadGuard = undefined; });
         if (!active()) return;
         current.unacknowledged = undefined;
         current.settings.baseline = local;

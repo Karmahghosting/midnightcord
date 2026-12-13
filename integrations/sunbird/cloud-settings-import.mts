@@ -20,7 +20,7 @@ import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField, type SunbirdTagSettingsStore } from "./custom-command-tags.mts";
-import { emptyPinDmsCategories, pinDmsCloudField, readNativePinDmsSetting, type SunbirdPinDmsCloudStore } from "./pin-dms-archive.mts";
+import { emptyPinDmsCategories, pinDmsCloudField, readCloudPinDmsSetting, type SunbirdPinDmsCloudStore } from "./pin-dms-archive.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
@@ -32,6 +32,7 @@ import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-se
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
+const pinDmsLocalConflict = "Certaines épingles Cloud se trouvent déjà dans « Sans catégorie » ou dépassent la limite locale. Déplace ou retire les épingles locales puis utilise « Télécharger du Cloud ».";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 const directSettingFields = [...portableSettingFields, ...textRuleFields, tagField, pinDmsCloudField];
 type SettingField = typeof directSettingFields[number];
@@ -102,7 +103,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
     const stored = readPortableSetting(preferences[field.plugin], field);
     if ("textRules" in field) return readNativeTextReplaceRules(stored, field.textRules)?.serialized;
     if ("tagList" in field) return readNativeTagSettings(stored)?.serialized;
-    if ("pinList" in field) return readNativePinDmsSetting(stored)?.serialized;
+    if ("pinList" in field) return readCloudPinDmsSetting(stored)?.serialized;
     if (!isPortableSettingValue(field, stored)) return;
     if (field.nativeBoolean && typeof stored === "boolean") return stored ? field.nativeBoolean.on : field.nativeBoolean.off;
     if (field.nativeClockMinutes) return clockMinutes(stored);
@@ -113,7 +114,7 @@ function preferenceValue(preferences: Preferences, field: SettingField) {
 function backupValue(field: SettingField, native: unknown): Value | undefined {
     if ("textRules" in field) return readNativeTextReplaceRules(native, field.textRules)?.serialized;
     if ("tagList" in field) return readNativeTagSettings(native)?.serialized;
-    if ("pinList" in field) return readNativePinDmsSetting(native)?.serialized;
+    if ("pinList" in field) return readCloudPinDmsSetting(native)?.serialized;
     if (field.key === urlPatternField.key) return readNativeUrlPatterns(native)?.serialized;
     if (field.nativeBoolean) {
         if (native === field.nativeBoolean.on) return true;
@@ -152,6 +153,8 @@ export function registerCloudSettingsImport(
 
     const tagDefinition: SettingDefinition = { title: tagField.label, default: "[]" };
     const pinDefinition: SettingDefinition = { title: pinDmsCloudField.label, default: emptyPinDmsCategories };
+    const shouldReceivePins = (accountId?: string) => Boolean(accountId && isActiveAccount(accountId) && pinDms?.acceptsAutomaticReceive(accountId));
+    const shouldSendPins = (accountId?: string) => Boolean(accountId && isActiveAccount(accountId) && pinDms?.acceptsAutomaticSend?.(accountId));
     function readLocalSetting(key: string, accountId?: string) {
         if (key === tagField.key) return accountId && isActiveAccount(accountId) ? tagSettings?.read(accountId) : undefined;
         if (key === pinDmsCloudField.key) return accountId && isActiveAccount(accountId) ? pinDms?.read(accountId) : undefined;
@@ -263,14 +266,18 @@ export function registerCloudSettingsImport(
                 });
             }
         }
-        const incomingPins = readNativePinDmsSetting(preferences.PinDMs?.[pinDmsCloudField.option]);
-        if (incomingPins && (!automaticPins || (accountId && pinDms?.acceptsAutomaticReceive(accountId)))) {
+        const incomingPins = readCloudPinDmsSetting(preferences.PinDMs?.[pinDmsCloudField.option]);
+        if (incomingPins && (!automaticPins || shouldReceivePins(accountId))) {
             const previous = readLocalSetting(pinDmsCloudField.key, accountId);
-            const currentPins = readNativePinDmsSetting(previous);
+            const currentPins = readCloudPinDmsSetting(previous);
             if (!pinDms || !accountId || typeof previous !== "string" || !currentPins) {
                 unavailable.push(pinDmsCloudField.label);
             } else if (incomingPins.serialized !== previous) {
-                const authorized = () => !automaticPins || pinDms.acceptsAutomaticReceive(accountId);
+                if (!pinDms.canApply(accountId, incomingPins.serialized)) {
+                    unavailable.push(pinDmsLocalConflict);
+                    return { changes, unavailable };
+                }
+                const authorized = () => !automaticPins || shouldReceivePins(accountId);
                 const local: LocalChange = {
                     read: () => authorized() ? readLocalSetting(pinDmsCloudField.key, accountId) : undefined,
                     write(expected, next) {
@@ -330,7 +337,10 @@ export function registerCloudSettingsImport(
     function prepareSettingsDownload(preferences: Preferences, accountId: string) {
         const proposed = plan(preferences, [], undefined, accountId);
         const { changes } = proposed;
-        if (!changes.length) return;
+        if (!changes.length) {
+            if (proposed.unavailable.includes(pinDmsLocalConflict)) host.ui.toast?.(pinDmsLocalConflict);
+            return;
+        }
         const isUnchanged = () => changes.every(change => readPrevious(change) === change.previous);
         return {
             preview: previewPlan(proposed),
@@ -346,7 +356,7 @@ export function registerCloudSettingsImport(
     function readSyncSetting(field: SettingField, uploadOnly: boolean, accountId?: string) {
         const { key } = field;
         if (field === pinDmsCloudField) {
-            if (uploadOnly || !accountId || !pinDms?.acceptsAutomaticReceive(accountId)) return;
+            if (!shouldSendPins(accountId) && (uploadOnly || !shouldReceivePins(accountId))) return;
             const value = readLocalSetting(key, accountId);
             return typeof value === "string" ? { local: value, stored: value } : undefined;
         }
@@ -370,14 +380,18 @@ export function registerCloudSettingsImport(
             const value = readSyncSetting(field, uploadOnly, accountId);
             if (value) baseline.set(field.key, value.local);
         }
-        return { accountId, fields, baseline, remote: null as Map<string, Value> | null, conflicts: new Set<string>(), wasmConsents: new Map<string, object>() };
+        return {
+            accountId, fields, baseline, remote: null as Map<string, Value> | null, pins: { seenRemote: false, receiveEnabled: false },
+            conflicts: new Set<string>(), wasmConsents: new Map<string, object>()
+        };
     }
 
     function prepareInitialSettings(accountId: string) {
         const available: { field: SettingField; definition: SettingDefinition; local: Value; value: Value; }[] = [];
         for (const field of directSettingFields) {
-            if (field === pinDmsCloudField) continue;
-            const definition = field === tagField ? tagDefinition : definitions[field.key] ?? readOnlySettings[field.key];
+            if (field === pinDmsCloudField && !shouldSendPins(accountId)) continue;
+            const definition = field === tagField ? tagDefinition : field === pinDmsCloudField ? pinDefinition
+                : definitions[field.key] ?? readOnlySettings[field.key];
             const local = readLocalSetting(field.key, accountId);
             const value = backupValue(field, local);
             if (definition && local !== undefined && value !== undefined) available.push({ field, definition, local, value });
@@ -394,11 +408,13 @@ export function registerCloudSettingsImport(
                 preview: selected.map(({ field, definition, local }) => {
                     const value = "textRules" in field ? (readNativeTextReplaceRules(local, field.textRules)?.rows.length ?? 0) + " règle(s)"
                         : field === tagField ? (readNativeTagSettings(local)?.tags.length ?? 0) + " modèle(s)"
+                        : "pinList" in field ? ((readCloudPinDmsSetting(local)?.categories.length ?? 1) - 1) + " catégorie(s) nommée(s)"
                         : field.key === urlPatternField.key ? (readNativeUrlPatterns(local)?.rows.length ?? 0) + " motif(s)"
                         : "nativeClockMinutes" in field && field.nativeClockMinutes ? clockText(local) : choice(local, definition);
                     return field.plugin + " · " + definition.title + " · " + value;
                 }).join("\n"),
-                isUnchanged: () => selected.every(({ field, local }) => readLocalSetting(field.key, accountId) === local)
+                isUnchanged: () => selected.every(({ field, local }) =>
+                    (field !== pinDmsCloudField || shouldSendPins(accountId)) && readLocalSetting(field.key, accountId) === local)
             };
         }
 
@@ -413,6 +429,7 @@ export function registerCloudSettingsImport(
         return () => {
             try {
                 for (const [field, value] of sent) {
+                    if (field === pinDmsCloudField && !shouldSendPins(accountId)) return false;
                     if (readSyncSetting(field, uploadOnly, accountId)?.local !== value) return false;
                 }
                 return true;
@@ -432,18 +449,24 @@ export function registerCloudSettingsImport(
 
     function reconcileRemembered(
         preferences: Preferences, state: ReturnType<typeof capture>, { fresh, progress }: SunbirdUploadItem,
-        applyIncoming: boolean, queueWasm: ((change: PendingWasmSetting) => void) | undefined, unsupportedSettings: readonly string[]
+        canWrite: boolean, applyIncoming: boolean, queueWasm: ((change: PendingWasmSetting) => void) | undefined, unsupportedSettings: readonly string[]
     ) {
         const plugins: Preferences = {};
         const sent = new Map<SettingField, Value>();
         const received = new Set<string>();
         let changedBeforeVerification = false;
         let newConflict = false;
+        let pinsConflict = false;
         for (const field of state.fields) {
             const { plugin, key } = field;
             if (unsupportedSettings.includes(key)) continue;
+            const pins = field === pinDmsCloudField;
+            const sendPins = pins && canWrite && shouldSendPins(state.accountId);
+            const receivePins = pins && applyIncoming && shouldReceivePins(state.accountId);
+            const beginningPinReceive = receivePins && !state.pins.receiveEnabled;
+            if (pins) state.pins.receiveEnabled = receivePins;
             const value = readSyncSetting(field, !applyIncoming, state.accountId);
-            if (!value) {
+            if (!value || (pins && !sendPins && !receivePins)) {
                 state.baseline.delete(key);
                 state.wasmConsents.delete(key);
                 if (field !== pinDmsCloudField) progress.omit(key);
@@ -451,12 +474,24 @@ export function registerCloudSettingsImport(
             }
             const { local, stored } = value;
             const remote = preferenceValue(preferences, field) ?? null;
-            if (field === pinDmsCloudField && remote === null) continue;
+            const baseline = state.baseline.get(key);
+            if (pins && remote === null) {
+                if (sendPins && !progress.has(key) && local !== emptyPinDmsCategories) {
+                    if (baseline !== undefined && baseline !== local) {
+                        progress.record(key, local, null, true);
+                        changedBeforeVerification = true;
+                    } else {
+                        writePortableSetting(plugins[plugin] ??= {}, field, stored);
+                        sent.set(field, local);
+                    }
+                }
+                continue;
+            }
             const shared = sharedSettingTitles.has(key);
             const consent = shared && applyIncoming && queueWasm ? automaticWasmSettings?.consentFor(key) : undefined;
-            const canReceive = applyIncoming && (!shared || Boolean(consent));
+            const canReceive = pins ? receivePins : applyIncoming && (!shared || Boolean(consent));
             const protectedDefault = field === tagField ? tagDefinition.default : field === pinDmsCloudField ? pinDefinition.default : undefined;
-            if (protectedDefault !== undefined && canReceive && !progress.has(key) && local !== protectedDefault
+            if (protectedDefault !== undefined && (canReceive || sendPins) && !progress.has(key) && local !== protectedDefault
                 && remote !== null && local !== remote) {
                 progress.record(key, local, remote, true);
                 state.baseline.set(key, local);
@@ -464,18 +499,20 @@ export function registerCloudSettingsImport(
                 continue;
             }
             const freshConsent = Boolean(consent && state.wasmConsents.get(key) !== consent);
-            const baseline = state.baseline.get(key);
             const receivingToEmptyPins = field === pinDmsCloudField && !progress.has(key) && local === emptyPinDmsCategories
                 && (baseline === undefined || baseline === emptyPinDmsCategories);
             const initial = freshConsent || receivingToEmptyPins ? baseline ?? local : fresh || !canReceive ? baseline : undefined;
-            const action = progress.observe(key, local, remote, initial, canReceive, freshConsent);
+            const action = progress.observe(key, local, remote, initial, canReceive, freshConsent || beginningPinReceive);
             state.baseline.set(key, local);
             if (!consent) state.wasmConsents.delete(key);
             else if (action !== "receive") state.wasmConsents.set(key, consent);
             if (action === "unverified") changedBeforeVerification = true;
             if (action === "conflict") newConflict = true;
             if (action === "receive") {
-                if (consent && remote !== null) queueWasmChange(queueWasm, key, local, remote, () => {
+                if (pins && typeof remote === "string" && state.accountId && !pinDms?.canApply(state.accountId, remote)) {
+                    progress.record(key, local, remote, true);
+                    pinsConflict = true;
+                } else if (consent && remote !== null) queueWasmChange(queueWasm, key, local, remote, () => {
                     progress.record(key, remote);
                     state.baseline.set(key, remote);
                     state.wasmConsents.set(key, consent);
@@ -485,7 +522,7 @@ export function registerCloudSettingsImport(
                 });
                 else received.add(key);
             }
-            if (action !== "send" || field === pinDmsCloudField) continue;
+            if (action !== "send" || (pins && !sendPins)) continue;
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
             sent.set(field, local);
         }
@@ -501,6 +538,7 @@ export function registerCloudSettingsImport(
         }
         if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
         if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
+        if (pinsConflict) host.ui.toast?.(pinDmsLocalConflict);
         if (!sent.size) return;
         return {
             plugins,
@@ -513,8 +551,11 @@ export function registerCloudSettingsImport(
 
     function recordSettingsUpload(preferences: Preferences, progress: SunbirdUploadProgress, initial?: ReturnType<typeof capture>, historical = false) {
         for (const field of directSettingFields) {
-            if (field === pinDmsCloudField) continue;
             const remote = preferenceValue(preferences, field);
+            if (field === pinDmsCloudField) {
+                if (remote !== undefined && !historical) progress.record(field.key, remote);
+                continue;
+            }
             const local = initial ? initial.baseline.get(field.key) : remote;
             if (local !== undefined) {
                 progress.record(field.key, local, remote ?? null);
@@ -530,9 +571,9 @@ export function registerCloudSettingsImport(
         applyIncoming = true, checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void,
         unsupportedSettings: readonly string[] = [], restoreHistory = false, pinDmsCheckpoint?: SunbirdUploadItem
     ) {
-        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, applyIncoming, queueWasm, unsupportedSettings);
+        if (checkpoint) return reconcileRemembered(preferences, state, checkpoint, canWrite, applyIncoming, queueWasm, unsupportedSettings);
         if (pinDmsCheckpoint) {
-            reconcileRemembered(preferences, { ...state, fields: [pinDmsCloudField] }, pinDmsCheckpoint, applyIncoming, undefined, unsupportedSettings);
+            reconcileRemembered(preferences, { ...state, fields: [pinDmsCloudField] }, pinDmsCheckpoint, false, applyIncoming, undefined, unsupportedSettings);
         }
         const { baseline, conflicts } = state;
         const incoming = new Map<string, Value>();
@@ -540,18 +581,23 @@ export function registerCloudSettingsImport(
         const sent = new Map<SettingField, Value>();
         let newConflict = false;
         let changedBeforeVerification = false;
+        let pinsConflict = false;
         for (const field of state.fields) {
             const { plugin, key } = field;
             if (pinDmsCheckpoint && field === pinDmsCloudField) continue;
             if (unsupportedSettings.includes(key)) continue;
+            const pins = field === pinDmsCloudField;
+            const sendPins = pins && canWrite && shouldSendPins(state.accountId);
+            const receivePins = pins && applyIncoming && shouldReceivePins(state.accountId);
             const remote = preferenceValue(preferences, field);
             if (remote !== undefined) incoming.set(key, remote);
+            if (pins && remote !== undefined) state.pins.seenRemote = true;
             const shared = sharedSettingTitles.has(key);
-            const canReceive = applyIncoming && (!shared || Boolean(queueWasm && automaticWasmSettings?.canReceive(key)));
+            const canReceive = pins ? receivePins : applyIncoming && (!shared || Boolean(queueWasm && automaticWasmSettings?.canReceive(key)));
             if ((!shared && field !== pinDmsCloudField && applyIncoming && !baseline.has(key))
                 || (applyIncoming && !canReceive && !canWrite)) continue;
             const value = readSyncSetting(field, !applyIncoming, state.accountId);
-            if (!value) {
+            if (!value || (pins && !sendPins && !receivePins)) {
                 baseline.delete(key);
                 continue;
             }
@@ -560,7 +606,7 @@ export function registerCloudSettingsImport(
             if (!knownBaseline) {
                 // A newly available native setting is a baseline, not a local edit.
                 baseline.set(key, local);
-                if (!canReceive) continue;
+                if (!canReceive && !sendPins) continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
                 if (canReceive) {
@@ -574,7 +620,7 @@ export function registerCloudSettingsImport(
                 continue;
             }
             const protectedDefault = field === tagField ? tagDefinition.default : field === pinDmsCloudField ? pinDefinition.default : undefined;
-            if (protectedDefault !== undefined && applyIncoming && !restoreHistory
+            if (protectedDefault !== undefined && (applyIncoming || sendPins) && !restoreHistory
                 && (state.remote === null || (field === pinDmsCloudField && !knownBaseline))
                 && local !== protectedDefault && remote !== undefined && local !== remote) {
                 conflicts.add(key);
@@ -587,9 +633,20 @@ export function registerCloudSettingsImport(
                 continue;
             }
             if (conflicts.has(key)) continue;
+            if (pins && remote === undefined) {
+                if (sendPins && !state.pins.seenRemote && local !== emptyPinDmsCategories) {
+                    writePortableSetting(plugins[plugin] ??= {}, field, stored);
+                    sent.set(field, local);
+                }
+                continue;
+            }
             if (local === baseline.get(key)) {
                 if (shared && canReceive && remote !== undefined) {
                     queueWasmChange(queueWasm, key, local, remote, () => baseline.set(key, remote), () => conflicts.add(key));
+                }
+                if (receivePins && typeof remote === "string" && state.accountId && !pinDms?.canApply(state.accountId, remote)) {
+                    conflicts.add(key);
+                    pinsConflict = true;
                 }
                 continue;
             }
@@ -598,7 +655,7 @@ export function registerCloudSettingsImport(
                 newConflict = true;
                 continue;
             }
-            if (field === pinDmsCloudField) continue;
+            if (pins && !sendPins) continue;
             writePortableSetting(plugins[plugin] ??= {}, field, stored);
             sent.set(field, local);
         }
@@ -617,6 +674,7 @@ export function registerCloudSettingsImport(
         state.remote = incoming;
         if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
         if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
+        if (pinsConflict) host.ui.toast?.(pinDmsLocalConflict);
         if (needsRestart) host.ui.toast?.("Redémarre le plugin pour terminer l’application des réglages Cloud.");
         if (!sent.size) return;
         return {
@@ -654,7 +712,7 @@ export function registerCloudSettingsImport(
             {
                 ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
                 remembered, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, automaticWasmSettings,
-                pinDmsReceiveEnabled: pinDms && (accountId => isActiveAccount(accountId) && pinDms.acceptsAutomaticReceive(accountId)),
+                pinDmsReceiveEnabled: pinDms && shouldReceivePins,
                 onConfigured: () => firstRun?.markHandled()
             },
             isActiveAccount, () => !sync?.isActive() && !pending,

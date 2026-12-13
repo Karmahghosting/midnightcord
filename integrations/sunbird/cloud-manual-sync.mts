@@ -19,8 +19,10 @@ interface ManualUpload {
     cloud: Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getManifest" | "getSettings" | "putSettings" | "putQuickCss">;
     crypto: Pick<ReturnType<typeof createSunbirdCloudCrypto>, "encrypt" | "decrypt">;
     nonceSource: SunbirdCloudNonceSource;
+    accountId?: string;
     themes?: Partial<Pick<SunbirdQuickCssHost, "quickCss">>;
     prepareInitialSettings?(): { modified?: SettingsSelection; all?: SettingsSelection; };
+    setDispatchGuard?(guard?: () => boolean): void;
     ui: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         toast(text: string): void;
@@ -44,7 +46,9 @@ function prepareCss(themes: ManualUpload["themes"]) {
     } catch { }
 }
 
-export async function prepareManualCloudUpload({ cloud, crypto, nonceSource, themes, prepareInitialSettings, ui, active }: ManualUpload) {
+export async function prepareManualCloudUpload({
+    cloud, crypto, nonceSource, accountId, themes, prepareInitialSettings, setDispatchGuard, ui, active
+}: ManualUpload) {
     const notify = (message: string) => {
         if (active()) {
             try { ui.toast(message); } catch { }
@@ -108,17 +112,19 @@ export async function prepareManualCloudUpload({ cloud, crypto, nonceSource, the
         if (!unchanged()) return notify("Les valeurs locales ont changé. Rouvre l’envoi pour actualiser l’aperçu.");
 
         const canSend = () => active() && unchanged?.() === true;
+        setDispatchGuard?.(canSend);
+        const ownedSession = setDispatchGuard ? active : canSend;
         if (selected) {
             if (entry) {
-                const revision = await writeSunbirdCloudJsonSettings(cloud, crypto, entry, selected.preferences, nonceSource, canSend);
+                const revision = await writeSunbirdCloudJsonSettings(cloud, crypto, entry, selected.preferences, nonceSource, ownedSession, accountId);
                 notify(revision === entry.etag ? "Ces réglages figurent déjà dans la sauvegarde Cloud." : "Sauvegarde chiffrée envoyée au Cloud.");
                 return { item: "settings" as const, preferences: selected.preferences, revision, created: false };
             }
-            const { entry: saved, preferences } = await createSunbirdCloudJsonSettings(cloud, crypto, selected.preferences, nonceSource, canSend);
+            const { entry: saved, preferences } = await createSunbirdCloudJsonSettings(cloud, crypto, selected.preferences, nonceSource, ownedSession, accountId);
             notify("Sauvegarde chiffrée envoyée au Cloud.");
             return { item: "settings" as const, preferences, revision: saved.etag, created: true };
         } else if (css) {
-            const revision = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry ?? null, css.value, nonceSource, canSend);
+            const revision = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry ?? null, css.value, nonceSource, ownedSession);
             notify("Sauvegarde chiffrée envoyée au Cloud.");
             return { item: "quickCss" as const, css: css.value, revision, created: !entry };
         }
@@ -132,5 +138,7 @@ export async function prepareManualCloudUpload({ cloud, crypto, nonceSource, the
             return notify("Les valeurs locales ont changé pendant l’opération. Vérifie la sauvegarde Cloud avant de réessayer.");
         }
         notify("Impossible de confirmer l’envoi Cloud. Vérifie la sauvegarde avant de réessayer.");
+    } finally {
+        setDispatchGuard?.();
     }
 }
