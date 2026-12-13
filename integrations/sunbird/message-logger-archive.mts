@@ -167,6 +167,15 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return "saved";
     }
 
+    function listScopes(accountId: string): MessageLogPlace[] | undefined {
+        if (!isSnowflake(accountId)) return;
+        const scopes = [...new Set(storage.keys())].flatMap(key => {
+            const scope = scopeFromKey(key);
+            return scope?.accountId === accountId ? [scope] : [];
+        });
+        if (scopes.length <= maxScopesPerAccount) return scopes;
+    }
+
     function open(scope: MessageLogPlace, now: number): MessageLogSnapshot | undefined {
         if (!logScopeArgs(scope, true) || !time(now)) return;
         pruneExpired(scope.accountId, now);
@@ -271,5 +280,5 @@ export function createMessageLogArchive(storage: MessageLogArchiveStorage, sanit
         return eraseMessages(displayed, [messageId], now);
     }
 
-    return { prepare, save, open, erase, prepareEraseAccount, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
+    return { prepare, save, open, listScopes, erase, prepareEraseAccount, eraseMessage, eraseMessages, matchesStored, pruneExpired, exportSnapshot };
 }

@@ -1,0 +1,315 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+
+import { logCacheKey } from "../message-log-cache-scope.mts";
+import { createMessageLogArchive } from "../message-logger-archive.mts";
+import { verifyMessageLogLibraryChannel } from "../message-logger-library-cache.mts";
+import { messageLoggerLibraryTitle } from "../message-logger-library.mts";
+import { registerMessageLogger } from "../message-logger.mts";
+
+const account = "123456789012345678";
+const owner = "223456789012345678";
+const guild = "323456789012345678";
+const secondGuild = "423456789012345678";
+const channel = "523456789012345678";
+const secondChannel = "623456789012345678";
+const deniedChannel = "723456789012345678";
+const memberRole = "823456789012345678";
+const anotherRole = "923456789012345678";
+const author = "1312345678901234567";
+const activeDm = "1322345678901234567";
+const anotherDm = "1332345678901234567";
+const initial = Date.parse("2026-12-12T10:00:00Z");
+const first = { accountId: account, channelId: channel, guildId: guild };
+const next = { accountId: account, channelId: secondChannel, guildId: secondGuild };
+const viewHistory = "66560";
+const blockHistory = "65536";
+const blockedView = "1024";
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture(t, { canStore = true, canClose = true, canSearch = true } = {}) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    let clock = initial;
+    t.mock.method(Date, "now", () => clock);
+    const insert = {};
+    for (const table of ["meta", "guilds", "members", "channels"]) {
+        db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID");
+        const put = db.prepare("INSERT OR REPLACE INTO " + table + " (k, v) VALUES (?, ?)");
+        insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
+    }
+    const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
+    let barrier, onAccountSwitch, unload, schema;
+    const place = { currentUserId: account, channelId: channel, guildId: guild };
+    const storage = {
+        get(key) { storageReads.push(key); return records.get(key); },
+        set(key, value) { records.set(key, JSON.parse(JSON.stringify(value))); },
+        keys() { return [...records.keys()]; },
+        delete(key) { records.delete(key); }
+    };
+    const archive = createMessageLogArchive(storage, value => value);
+    const settings = {};
+    const stores = { async sql(query, ...args) {
+        const rows = db.prepare(query).all(Object.fromEntries(args.map((val, i) => [String(i + 1), val])));
+        readCalls.push(args);
+        const gate = barrier;
+        barrier = undefined;
+        if (gate) await gate;
+        return rows;
+    } };
+    const host = {
+        gateway: { messageCreate: {}, messageUpdate: {}, messageDelete: {} },
+        hook(signal, handler) { registered.push({ signal, handler }); },
+        commands: { register() {} },
+        ...(canStore && { storage }), stores,
+        settings: { define(spec) {
+            schema = spec;
+            for (const [key, option] of Object.entries(spec)) settings[key] = option.default;
+            return settings;
+        } },
+        ui: {
+            ...(canSearch && { supportsRevocablePageInput: true }),
+            ...(canClose && { supportsRevocablePageOnClose: true }),
+            currentPlace: () => ({ ...place }),
+            openRevocablePage(spec) {
+                const shown = { ...spec, revoked: false };
+                pages.push(shown);
+                return { revoke() { shown.revoked = true; shown.onClose?.(); } };
+            },
+            showSheet() { assert.fail("Browsing a previously authorized snapshot must not start a log or an export"); },
+            toast(message) { toasts.push(message); }
+        },
+        sleep(ms) {
+            const wait = Promise.withResolvers();
+            waits.push({ ms, ...wait });
+            return wait.promise;
+        },
+        onAccountSwitch(fn) { onAccountSwitch = fn; },
+        onUnload(fn) { unload = fn; }
+    };
+    const module = registerMessageLogger(host, { enabled: true });
+    t.after(() => unload());
+    function save(scope, text, offset, extra = {}) {
+        const timestamp = clock - offset;
+        const entry = { kind: "delete", timestamp, messageId: String(1234567890123456789n + BigInt(offset)), authorId: author,
+            before: text, ...extra };
+        const snapshot = archive.prepare(scope, [entry], clock);
+        assert.equal(archive.save(snapshot, clock), "saved");
+        return snapshot;
+    }
+    function setGuild(id, { permissions = viewHistory, ownedBy = owner, roles, ...patch } = {}) {
+        const roleMap = roles ?? {
+            [id]: { id, permissions }, [memberRole]: { id: memberRole, permissions: "0" },
+            [anotherRole]: { id: anotherRole, permissions: "0" }
+        };
+        insert.guilds(id.padStart(20, "0"), {
+            properties: { id, owner_id: ownedBy, name: id === guild ? "Atelier" : "Laboratoire" }, roles: roleMap, ...patch
+        });
+    }
+    function setMember(id, patch = {}) {
+        insert.members(logCacheKey(id, account), { user_id: account, guild_id: id, roles: [memberRole, anotherRole], ...patch });
+    }
+    function setChannel(scope, name, patch = {}) {
+        insert.channels(logCacheKey(scope.guildId ?? "0", scope.channelId), {
+            id: scope.channelId, type: scope.guildId ? 0 : 1, guild_id: scope.guildId,
+            name, permission_overwrites: [], ...patch
+        });
+    }
+    function setOwner(id = account) { insert.meta("me", { id }); }
+    setOwner();
+    for (const scope of [first, next]) {
+        setGuild(scope.guildId);
+        setMember(scope.guildId);
+    }
+    setChannel(first, "travail");
+    setChannel(next, "projets");
+    return {
+        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts,
+        save, setGuild, setMember, setChannel, setOwner, verify(scope) { return verifyMessageLogLibraryChannel(stores, scope); },
+        open() { schema.messageLoggerLibrary.onPress(); },
+        usePrivate() { settings.messageLoggerPrivateChannels = true; schema.messageLoggerPrivateChannels.onChange(); },
+        switchTo(id) { place.currentUserId = id; onAccountSwitch(id); },
+        past(ms) { clock += ms; },
+        pauseRead(promise) { barrier = promise; },
+        page() { return pages.at(-1); },
+        latestRows() { return pages.at(-1).sections.filter(section => section.type === "text" && section.title); },
+        input() { return pages.at(-1).sections.find(section => section.type === "input"); },
+        press(label) {
+            const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+            assert.ok(button, label);
+            button.onPress();
+        },
+        async advance(count) {
+            for (let index = 0; index < count; index++) {
+                assert.ok(waits.length);
+                waits.shift().resolve();
+                await tick();
+            }
+        }
+    };
+}
+
+test("searches retained copies across authorized server channels without activating the live journal", async t => {
+    const f = fixture(t);
+    const hidden = { ...next, channelId: deniedChannel };
+    f.setChannel(hidden, "restricted", { permission_overwrites: [{ id: secondGuild, type: 0, allow: "0", deny: blockedView }] });
+    f.save(first, "Texte enregistré auparavant", 2_000);
+    f.save(next, "Motif de la modification", 1_000, { kind: "edit", after: "Texte final" });
+    f.save(hidden, "Texte réservé d’un salon retiré", 500);
+    f.save({ ...first, accountId: owner }, "Texte d’un autre compte", 900);
+    assert.deepEqual(f.readCalls, []);
+    f.storageReads.length = 0;
+    f.open();
+    await tick();
+    assert.equal(f.page().title, messageLoggerLibraryTitle);
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#projets · Laboratoire · 12/12/2026 à 09:59:59 UTC", "Motif de la modification", "Texte final",
+        "#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Texte enregistré auparavant"
+    ]);
+    assert.ok(f.storageReads.every(key => !key.includes(owner)));
+    assert.equal(f.registered.length, 3);
+
+    f.input().onSubmit(`in:${secondChannel} from:${author} texte`);
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#projets · Laboratoire · 12/12/2026 à 09:59:59 UTC", "Motif de la modification", "Texte final"
+    ]);
+    f.press("Suppressions");
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    f.press("Effacer la recherche");
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), ["#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Texte enregistré auparavant"]);
+});
+
+test("resolves Discord server and channel permissions in overwrite order and refuses partial evidence", async t => {
+    const f = fixture(t);
+    assert.equal(await f.verify(first), "#travail · Atelier");
+    const everyoneOff = { id: guild, type: 0, allow: "0", deny: blockHistory };
+    const roleOn = { id: memberRole, type: 0, allow: blockHistory, deny: "0" };
+    const roleOff = { id: anotherRole, type: 0, allow: "0", deny: blockHistory };
+    const selfOff = { id: account, type: 1, allow: "0", deny: blockHistory };
+    f.setChannel(first, "travail", { permission_overwrites: [everyoneOff, roleOn, roleOff] });
+    assert.equal(await f.verify(first), "#travail · Atelier");
+    f.setChannel(first, "travail", { permission_overwrites: [everyoneOff, roleOn, roleOff, selfOff] });
+    assert.equal(await f.verify(first), undefined);
+    f.setGuild(guild, { permissions: "8" });
+    assert.equal(await f.verify(first), "#travail · Atelier");
+    f.setChannel(first, "travail", { flags: 1 << 17 });
+    assert.equal(await f.verify(first), undefined);
+    f.setChannel(first, "travail", { hidden: true });
+    assert.equal(await f.verify(first), undefined);
+    f.setChannel(first, "travail", { permission_overwrites: undefined });
+    f.setGuild(guild);
+    assert.equal(await f.verify(first), undefined);
+    f.setChannel(first, "travail");
+    f.setMember(guild, { roles: [memberRole, memberRole] });
+    assert.equal(await f.verify(first), undefined);
+    f.setMember(guild, { pending: true });
+    assert.equal(await f.verify(first), undefined);
+    f.setMember(guild, { deleted_at: "2026-12-12T10:00:00Z" });
+    assert.equal(await f.verify(first), undefined);
+    f.setMember(guild);
+    f.setGuild(guild, { deleted: true });
+    assert.equal(await f.verify(first), undefined);
+    f.setGuild(guild);
+    f.setOwner(owner);
+    assert.equal(await f.verify(first), undefined);
+});
+
+test("requires the actual active private conversation and the existing explicit private logging setting", async t => {
+    const f = fixture(t);
+    const direct = { accountId: account, channelId: activeDm, guildId: null };
+    const outsideDm = { ...direct, channelId: anotherDm };
+    f.setChannel(direct, "privé");
+    f.setChannel(outsideDm, "autre");
+    f.save(direct, "Texte de cette conversation", 500);
+    f.save(outsideDm, "Texte d’une autre conversation privée", 400);
+    f.place.channelId = activeDm;
+    f.place.guildId = null;
+    f.open();
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    assert.ok(f.readCalls.length && f.readCalls.every(args => args.length === 1));
+    f.usePrivate();
+    f.open();
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "Conversation privée active · 12/12/2026 à 09:59:59 UTC", "Texte de cette conversation"
+    ]);
+    assert.ok(f.readCalls.every(args => args.length === 1 || args[2] === activeDm));
+});
+
+test("invalidates old native views on navigation and hides inaccessible, expired or changed stored copies", async t => {
+    const f = fixture(t);
+    f.save(first, "Historique original", 500);
+    f.open();
+    await tick();
+    const previous = f.page();
+    f.setChannel(first, "travail", { permission_overwrites: [{ id: account, type: 1, deny: blockedView, allow: "0" }] });
+    await f.advance(5);
+    assert.equal(previous.revoked, true);
+    f.setChannel(first, "travail");
+    f.open();
+    await tick();
+    const replaced = f.page();
+    const button = replaced.sections.find(section => section.type === "input");
+    f.save(first, "Historique remplacé", 500);
+    await f.advance(5);
+    assert.equal(replaced.revoked, true);
+    const count = f.pages.length;
+    button.onSubmit("Historique");
+    await tick();
+    assert.equal(f.pages.length, count);
+    f.open();
+    await tick();
+    const navigated = f.page();
+    f.place.channelId = secondChannel;
+    f.place.guildId = secondGuild;
+    await f.advance(1);
+    assert.equal(navigated.revoked, true);
+
+    f.open();
+    await tick();
+    const expiring = f.page();
+    f.past(24 * 60 * 60_000);
+    await f.advance(1);
+    assert.equal(expiring.revoked, true);
+    f.open();
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+});
+
+test("rejects account switches during a pending library read and requires supported native settings/storage", async t => {
+    const f = fixture(t);
+    f.save(first, "Ancien compte", 1_000);
+    const witness = Promise.withResolvers();
+    f.pauseRead(witness.promise);
+    f.module.buttons.find(button => button.label === messageLoggerLibraryTitle).onPress();
+    f.switchTo(owner);
+    f.switchTo(account);
+    witness.resolve();
+    await tick();
+    assert.deepEqual(f.pages, []);
+    for (const option of [{ canStore: false }, { canClose: false }, { canSearch: false }]) {
+        const old = fixture(t, option);
+        assert.equal(old.schema.messageLoggerLibrary, undefined);
+        assert.ok(!old.module.buttons.some(button => button.label === messageLoggerLibraryTitle));
+    }
+});
+
+test("never inspects local archive values before an exact owner-cache witness", async t => {
+    const f = fixture(t);
+    f.save(first, "Texte à garder local", 500);
+    f.storageReads.length = 0;
+    f.setOwner(owner);
+    f.open();
+    await tick();
+    assert.deepEqual(f.storageReads, []);
+    assert.deepEqual(f.pages, []);
+    assert.deepEqual(f.readCalls, [[account]]);
+    assert.match(f.toasts[0], /vérifier le compte/u);
+});

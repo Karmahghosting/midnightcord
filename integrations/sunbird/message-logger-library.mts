@@ -1,0 +1,176 @@
+/* Midnightcord retained MessageLoggerEnhanced history library. */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import { type MessageLogPlace } from "./message-log-cache-scope.mts";
+import type { createMessageLogArchive, MessageLogSnapshot } from "./message-logger-archive.mts";
+import { messageLoggerLabel } from "./message-logger-locale.mts";
+import {
+    filterMessageLoggerEntries, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength, normalizeMessageLoggerQuery,
+    type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogSection
+} from "./message-logger-page.mts";
+
+type Archive = ReturnType<typeof createMessageLogArchive>;
+type Place = Omit<MessageLogPlace, "channelId"> & { channelId: string | null; };
+type Section = MessageLogSection
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+type Page = { revoke(): void; };
+type Copy = { snapshot: MessageLogSnapshot; label: string; };
+type View = { place: Place; copies: readonly Copy[]; page?: Page; };
+type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; };
+interface Host {
+    archive: Archive;
+    place(): Place | undefined;
+    ownsCache(accountId: string): Promise<boolean>;
+    channelLabel(scope: MessageLogPlace, place: Place): Promise<string | undefined>;
+    open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+    dismissHistoryPage(): void;
+    displayOptions(): MessageLoggerPageOptions & { newest: boolean; };
+    sleep(milliseconds: number): Promise<void>;
+    toast(message: string): void;
+}
+
+export const messageLoggerLibraryTitle = "Bibliothèque des journaux enregistrés";
+const filters = { all: "all", edit: "edits", delete: "deletions", ghost: "deletedMentions" } as const;
+
+export function createMessageLoggerLibrary(host: Host, now = Date.now) {
+    const { archive } = host;
+    let pending: object | undefined;
+    let displayed: View | undefined;
+
+    function sameContext(from: Place) {
+        const to = host.place();
+        return from.accountId === to?.accountId && from.channelId === to.channelId && from.guildId === to.guildId;
+    }
+
+    function close() {
+        const page = displayed?.page;
+        displayed = undefined;
+        pending = undefined;
+        try { page?.revoke(); } catch { }
+    }
+
+    function current(expected: View) {
+        const time = now();
+        return displayed === expected && sameContext(expected.place)
+            && expected.copies.every(({ snapshot }) => time >= snapshot.savedAt && time < snapshot.expiresAt);
+    }
+
+    async function watch(expected: View) {
+        try {
+            // Validate the bounded stored copies only while their library view is open.
+            while (current(expected)) {
+                for (let tick = 0; tick < 5 && current(expected); tick++) await host.sleep(1_000);
+                if (!current(expected)) break;
+                const witnesses = await Promise.all(expected.copies.map(({ snapshot }) => host.channelLabel(snapshot.scope, expected.place)));
+                if (!current(expected) || expected.copies.some(({ snapshot, label }, index) =>
+                    label !== witnesses[index] || !archive.matchesStored(snapshot, now()))) break;
+            }
+        } catch { }
+        finally { if (displayed === expected) close(); }
+    }
+
+    async function read(place: Place, selection: Selection, previous?: View) {
+        if (previous && !current(previous)) return;
+        const ticket = pending = {};
+        const stillSelected = () => pending === ticket && sameContext(place) && (!previous || current(previous));
+        const verified = async () => {
+            if (!stillSelected()) return false;
+            const owned = await host.ownsCache(place.accountId);
+            if (!stillSelected()) return false;
+            if (owned) return true;
+            close();
+            host.toast("Impossible de vérifier le compte des journaux enregistrés.");
+            return false;
+        };
+        try {
+            if (!await verified()) return;
+            const scopes = archive.listScopes(place.accountId);
+            if (!scopes) {
+                if (stillSelected()) host.toast("Impossible de vérifier les copies locales du compte.");
+                return;
+            }
+            const available = await Promise.all(scopes.map(async scope => {
+                const label = await host.channelLabel(scope, place);
+                if (!label || !stillSelected()) return;
+                const snapshot = archive.open(scope, now());
+                if (snapshot && archive.matchesStored(snapshot, now())) return { label, snapshot };
+            }));
+            if (!await verified()) return;
+            const copies = available.flatMap(copy => copy && archive.matchesStored(copy.snapshot, now()) ? [copy] : []);
+            render(place, copies, selection);
+        } catch {
+            if (stillSelected()) host.toast("Impossible d’ouvrir les copies du journal.");
+        } finally { if (pending === ticket) pending = undefined; }
+    }
+
+    function render(place: Place, copies: readonly Copy[], selection: Selection) {
+        close();
+        host.dismissHistoryPage();
+        const expected: View = displayed = { place, copies };
+        const options = host.displayOptions();
+        const language = options.language ?? "fr";
+        const matches = copies.flatMap(({ snapshot, label }) =>
+            (filterMessageLoggerEntries(snapshot.entries, selection.filter, snapshot.scope) ?? [])
+                .map(entry => ({ ...entry, channelLabel: label })));
+        matches.sort(selection.newest ? (left, right) => right.timestamp - left.timestamp
+            : (left, right) => left.timestamp - right.timestamp);
+        const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
+        const rendered = messageLoggerHistoryPage(matches, selection.page, page => change({ page }), options);
+        const sections: Section[] = matches.length ? rendered.sections : [{
+            type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
+                : "Aucune copie encore disponible dans les salons accessibles de ce compte."
+        }];
+        sections.push({
+            type: "input", label: messageLoggerLabel(language, "search"), initial: selection.filter.query ?? "",
+            maxLength: messageLoggerMaxQueryLength,
+            onSubmit(value) {
+                if (!current(expected)) return;
+                const query = normalizeMessageLoggerQuery(value);
+                if (query === undefined) return host.toast(messageLoggerLabel(language, "invalidSearch"));
+                change({ page: 0, filter: { ...selection.filter, query } });
+            }
+        }, {
+            type: "buttons",
+            buttons: messageLoggerHistoryOptions.map(({ value }) => ({
+                label: messageLoggerLabel(language, filters[value]),
+                onPress() { change({ page: 0, filter: { ...selection.filter, kind: value } }); }
+            }))
+        }, {
+            type: "buttons", buttons: [
+                { label: messageLoggerLabel(language, "refresh"), onPress() { change({ page: 0 }); } },
+                {
+                    label: messageLoggerLabel(language, selection.newest ? "oldestFirst" : "newestFirst"),
+                    onPress() { change({ page: 0, newest: !selection.newest }); }
+                },
+                ...(selection.filter.query ? [{
+                    label: messageLoggerLabel(language, "clearSearch"),
+                    onPress() { change({ page: 0, filter: { kind: selection.filter.kind } }); }
+                }] : [])
+            ]
+        });
+        try {
+            const page = host.open({ title: messageLoggerLibraryTitle, sections, onClose() {
+                if (displayed === expected) {
+                    displayed = undefined;
+                    pending = undefined;
+                }
+            } });
+            if (current(expected)) {
+                expected.page = page;
+                void watch(expected);
+            } else {
+                if (displayed === expected) close();
+                page.revoke();
+            }
+        } catch { if (displayed === expected) close(); }
+    }
+
+    function browse() {
+        const place = host.place();
+        if (!place) return host.toast("Active le journal et ouvre les réglages depuis ton compte Discord.");
+        close();
+        void read(place, { page: 0, filter: { kind: "all" }, newest: host.displayOptions().newest });
+    }
+
+    return { browse, close };
+}

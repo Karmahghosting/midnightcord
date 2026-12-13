@@ -16,6 +16,8 @@ import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
+import { createMessageLoggerLibrary, messageLoggerLibraryTitle } from "./message-logger-library.mts";
+import { verifyMessageLogLibraryChannel } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
@@ -99,7 +101,7 @@ type Select = { type: "select"; title: string; default: string; options: { label
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting =
     | "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions"
-    | "messageLoggerEditInclusions" | "messageLoggerImportHistory" | "messageLoggerClearAccountHistory";
+    | "messageLoggerEditInclusions" | "messageLoggerImportHistory" | "messageLoggerClearAccountHistory" | "messageLoggerLibrary";
 type ArchiveAction = "save" | "open" | "erase";
 type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
@@ -223,6 +225,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     let importedView: ImportedHistory | undefined;
     let archiveRetentionRevision = {};
     let savedView: MessageLogSnapshot | undefined;
+    let library: ReturnType<typeof createMessageLoggerLibrary> | undefined;
+    const supportsLibrary = ui.supportsRevocablePageOnClose === true && ui.supportsRevocablePageInput === true;
     let liveEraseOperation: object | undefined;
     let authorMenuSelection: AuthorHistorySelection | undefined;
     let authorMenuRequest: object | undefined;
@@ -314,6 +318,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             messageLoggerOpenSnapshot: {
                 type: "button" as const, title: "Ouvrir l’historique enregistré de ce salon", onPress() { void manageArchive("open"); }
             },
+            ...(supportsLibrary && { messageLoggerLibrary: {
+                type: "button" as const, title: messageLoggerLibraryTitle, onPress() { library?.browse(); }
+            } }),
             messageLoggerDeleteSnapshot: {
                 type: "button" as const, title: "Effacer l’historique enregistré de ce salon", onPress() { void manageArchive("erase"); }
             },
@@ -321,6 +328,52 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 type: "button" as const, title: archiveClearAccountTitle, onPress() { void clearAccountHistory(); }
             }
         })
+    });
+
+    if (archive && supportsLibrary) library = createMessageLoggerLibrary({
+        archive, sleep, open,
+        place() {
+            if (!active || !settings.messageLoggerEnabled) return;
+            try {
+                const { currentUserId, channelId = null, guildId = null } = getPlace();
+                if (!isSnowflake(currentUserId) || (account !== undefined && account !== currentUserId)
+                    || (channelId !== null && !isSnowflake(channelId)) || (guildId !== null && !isSnowflake(guildId))) return;
+                return { accountId: currentUserId, channelId, guildId };
+            } catch { }
+        },
+        async ownsCache(accountId) {
+            const rows = await cache.sql<{ result: unknown; }>(verifiedArchiveAccount, accountId);
+            return rows.length === 1 && rows[0].result === "verified";
+        },
+        async channelLabel(scope, place) {
+            if (scope.accountId !== place.accountId) return;
+            const channels = readCaptureList(scope.accountId, "ignoreChannels");
+            const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
+            if (!channels || !guilds || channels.ids.has(scope.channelId)
+                || (scope.guildId !== null && guilds.ids.has(scope.guildId))) return;
+            if (scope.guildId === null && !sameLogScope(scope, selected())) return;
+            if ((scope.guildId === null || channels.ids.size > 0)
+                && await verifyMessageLoggerCapture(cache, scope, [...channels.ids]) !== "verified") return;
+            if (scope.guildId === null) {
+                if (sameLogScope(scope, selected())) return "Conversation privée active";
+                return;
+            }
+            return verifyMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
+        },
+        dismissHistoryPage() {
+            savedView = undefined;
+            dismissHistoryPage();
+            closeExclusions();
+        },
+        displayOptions() {
+            return {
+                language: journalLanguage(), newest: settings.messageLoggerSortNewest !== false,
+                showEditDiffs: settings.messageLoggerShowEditDiffs,
+                separatedDiffs: settings.messageLoggerSeparatedDiffs,
+                pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize)
+            };
+        },
+        toast(message) { ui.toast?.(message); }
     });
 
     function selected(requireEnabled = true): MessageLogPlace | undefined {
@@ -383,6 +436,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const id = exclusionsAccount();
         if (!id) return ui.toast?.(inclusions ? "Connecte un compte Discord pour régler la liste d’autorisation."
             : "Connecte un compte Discord pour régler les exclusions.");
+        library?.close();
         closeExclusions();
         const generation = exclusionView;
         const currentEditor = () => generation === exclusionView && id === exclusionsAccount();
@@ -433,10 +487,15 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         refreshLiveView = undefined;
     }
 
-    function close() {
+    function dismissHistoryPage() {
         const previous = page;
         forgetHistoryPage();
         try { previous?.revoke(); } catch { }
+    }
+
+    function close() {
+        library?.close();
+        dismissHistoryPage();
     }
 
     function stop() {
@@ -1691,6 +1750,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
                 ? [{ label: inclusionsTitle, onPress: openInclusions }] : []),
             ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : []),
+            ...(library ? [{ label: messageLoggerLibraryTitle, onPress: library.browse }] : []),
             ...(archive ? [{ label: archiveClearAccountTitle, onPress() { void clearAccountHistory(); } }] : [])
         ]
     };

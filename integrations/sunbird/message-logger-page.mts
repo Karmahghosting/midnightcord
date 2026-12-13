@@ -36,13 +36,13 @@ export type MessageLoggerHistoryFilter = { kind: MessageLoggerHistoryKind; query
 export function isMessageLoggerHistoryKind(value: unknown): value is MessageLoggerHistoryKind {
     return messageLoggerHistoryOptions.some(option => option.value === value);
 }
-type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; };
+type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; channelLabel?: string; };
 type MessageLoggerDiffOptions = {
     showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>; language?: MidnightcordLanguage;
 };
 type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId">;
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
-type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
+export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
     exportSelection?(entries: readonly MessageLogEntry[]): void;
 };
@@ -109,7 +109,8 @@ function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions)
     const label = edit ? "edited" : entry.ghostPing === "direct" ? "directMentionDeleted"
         : entry.ghostPing === "general" ? "generalMentionDeleted" : "deleted";
     const sections: MessageLogTextSection[] = [{
-        type: "text", title: messageLoggerLabel(language, label), text: dateLabel(entry.timestamp, language)
+        type: "text", title: messageLoggerLabel(language, label),
+        text: [entry.channelLabel, dateLabel(entry.timestamp, language)].filter(Boolean).join(" · ")
     }];
     const differences = diffSections(entry, options);
     if (differences) sections.push(...differences);
@@ -268,6 +269,22 @@ function matchesRetainedText(text: string | undefined, query: string) {
     return text !== undefined && text !== messageLoggerRedactedText && foldText(text).includes(query);
 }
 
+export function filterMessageLoggerEntries(
+    entries: readonly MessageLogEntry[],
+    filter: MessageLoggerHistoryFilter,
+    scope?: SearchScope
+) {
+    const { kind } = filter;
+    const search = parseSearch(filter.query === undefined ? "" : filter.query);
+    if (!search || !isMessageLoggerHistoryKind(kind)) return;
+    if (kind === "all" && !search.query) return entries;
+    const { filters, text } = search;
+    return entries.filter(entry => (kind === "all" || entry.kind === kind
+        || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
+        && filters.every(matchesFilter => matchesFilter(entry, scope))
+        && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
+}
+
 export function filteredMessageLoggerHistoryPage(
     entries: readonly MessageLogEntry[],
     filter: MessageLoggerHistoryFilter,
@@ -280,16 +297,9 @@ export function filteredMessageLoggerHistoryPage(
     const language = options.language ?? "fr";
     const title = messageLoggerLabel(language, "history");
     const { kind } = filter;
-    const search = parseSearch(filter.query === undefined ? "" : filter.query);
-    if (!search || !isMessageLoggerHistoryKind(kind)) {
-        return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "invalidFilter") }] };
-    }
-    const { filters, text } = search;
-    const matches = kind === "all" && !search.query ? entries : entries.filter(entry => (kind === "all" || entry.kind === kind
-        || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
-        && filters.every(matchesFilter => matchesFilter(entry, options.scope))
-        && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
-    if (!matches.length && (kind !== "all" || search.query)) {
+    const matches = filterMessageLoggerEntries(entries, filter, options.scope);
+    if (!matches) return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "invalidFilter") }] };
+    if (!matches.length && (kind !== "all" || filter.query?.trim())) {
         return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "noMatches") }] };
     }
     const result = messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);

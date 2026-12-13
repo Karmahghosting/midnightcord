@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import { logCacheDocument, logCacheKey, logScopeArgs, verifiedLogChannel, type MessageLogScope, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+import { safeProfileName } from "./save-profile-fields.mts";
+
+type Row = { owner: unknown; channelName: unknown; guildName: unknown; memberRoles: unknown; count: unknown; guildRoles: unknown; overwrites: unknown; };
+const maxRoles = 250;
+const maxOverwrites = 256;
+const allArchivePermissions = (1n << 10n) | (1n << 16n); // VIEW_CHANNEL and READ_MESSAGE_HISTORY
+const administrator = 1n << 3n;
+const permissionDecimal = /^(?:0|[1-9]\d{0,38})(?![\s\S])/u;
+
+const archivedChannelSql = verifiedLogChannel + `, guild_doc AS (
+    SELECT ${logCacheDocument} AS doc FROM guilds WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
+), member_doc AS (
+    SELECT ${logCacheDocument} AS doc FROM members WHERE k = ?6 AND EXISTS (SELECT 1 FROM scope)
+), membership AS (
+    SELECT JSON_EXTRACT(doc, '$.roles') AS roles FROM member_doc
+    WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = ?1
+        AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), ?1) = ?1 AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), ?1) = ?1
+        AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
+        AND COALESCE(JSON_TYPE(doc, '$.pending'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND JSON_TYPE(doc, '$.roles') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.roles') <= ${maxRoles}
+), guild_data AS (
+    SELECT COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) AS owner,
+        CASE WHEN JSON_TYPE(doc, '$.properties.name') = 'text' THEN JSON_EXTRACT(doc, '$.properties.name')
+            WHEN JSON_TYPE(doc, '$.name') = 'text' THEN JSON_EXTRACT(doc, '$.name') END AS name,
+        CASE WHEN JSON_TYPE(doc, '$.roles') IN ('array', 'object') THEN JSON_EXTRACT(doc, '$.roles')
+            WHEN JSON_TYPE(doc, '$.properties.roles') IN ('array', 'object') THEN JSON_EXTRACT(doc, '$.properties.roles') END AS roles
+    FROM guild_doc
+    WHERE COALESCE(JSON_EXTRACT(doc, '$.properties.id'), JSON_EXTRACT(doc, '$.id')) = ?4
+        AND COALESCE(JSON_EXTRACT(doc, '$.properties.id'), ?4) = ?4 AND COALESCE(JSON_EXTRACT(doc, '$.id'), ?4) = ?4
+        AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.properties.unavailable'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) =
+            COALESCE(JSON_EXTRACT(doc, '$.owner_id'), JSON_EXTRACT(doc, '$.properties.owner_id'))
+), role_data AS (
+    SELECT CASE WHEN item.type = 'object' THEN item.value END AS doc
+    FROM guild_data CROSS JOIN JSON_EACH(guild_data.roles) AS item LIMIT 513
+), assigned AS (
+    SELECT ?4 AS id
+    UNION ALL SELECT CAST(item.value AS TEXT) FROM membership CROSS JOIN JSON_EACH(membership.roles) AS item
+        WHERE item.type IN ('text', 'integer')
+), role_projection AS (
+    SELECT CAST(JSON_EXTRACT(role_data.doc, '$.id') AS TEXT) AS id,
+        CASE WHEN JSON_TYPE(role_data.doc, '$.permissions') IN ('text', 'integer')
+            THEN CAST(JSON_EXTRACT(role_data.doc, '$.permissions') AS TEXT) END AS permissions
+    FROM role_data WHERE id IN (SELECT id FROM assigned)
+)
+SELECT guild_data.owner AS owner, guild_data.name AS guildName,
+    CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text' THEN JSON_EXTRACT(channel.doc, '$.name') END AS channelName,
+    (SELECT JSON_GROUP_ARRAY(id) FROM assigned) AS memberRoles, JSON_ARRAY_LENGTH(membership.roles) + 1 AS count,
+    CASE WHEN (SELECT COUNT(*) FROM role_data) < 513 THEN
+        (SELECT JSON_GROUP_ARRAY(JSON_OBJECT('id', id, 'permissions', permissions)) FROM role_projection) END AS guildRoles,
+    CASE WHEN JSON_TYPE(channel.doc, '$.permission_overwrites') = 'array'
+        AND JSON_ARRAY_LENGTH(channel.doc, '$.permission_overwrites') <= ${maxOverwrites}
+        THEN JSON_EXTRACT(channel.doc, '$.permission_overwrites') END AS overwrites
+FROM scope CROSS JOIN channel CROSS JOIN guild_data CROSS JOIN membership
+WHERE COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(channel.doc, '$.deleted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(channel.doc, '$.deleted_at'), 'null') = 'null'
+    AND COALESCE(JSON_TYPE(channel.doc, '$.redacted'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(channel.doc, '$.unavailable'), 'null') IN ('null', 'false') LIMIT 1`;
+
+function bits(value: unknown) {
+    if (typeof value === "string" && permissionDecimal.test(value)) return BigInt(value);
+}
+
+function decodeList<T>(text: unknown, limit: number, maxText: number): T[] | undefined {
+    if (typeof text !== "string" || text.length > maxText) return;
+    const parsed: unknown = JSON.parse(text);
+    if (Array.isArray(parsed) && parsed.length <= limit) return parsed;
+}
+
+function allowed(scope: MessageLogScope, row: Row) {
+    if (!isSnowflake(row.owner)) return false;
+    if (row.owner === scope.accountId) return true;
+    const assigned = decodeList<unknown>(row.memberRoles, maxRoles + 1, 8_000);
+    const roles = decodeList<{ id?: unknown; permissions?: unknown; }>(row.guildRoles, maxRoles + 1, 25_000);
+    if (!assigned?.includes(scope.guildId) || !assigned.every(isSnowflake) || !roles
+        || assigned.length !== roles.length || row.count !== assigned.length) return false;
+    const eligible = new Set(assigned);
+    if (eligible.size !== assigned.length) return false;
+    let base = 0n;
+    for (const role of roles) {
+        const permission = bits(role?.permissions);
+        if (!isSnowflake(role?.id) || !eligible.delete(role.id) || permission === undefined) return false;
+        base |= permission;
+    }
+    if ((base & administrator) !== 0n) return true;
+
+    const overwrites = decodeList<{ id?: unknown; type?: unknown; allow?: unknown; deny?: unknown; }>(row.overwrites, maxOverwrites, 36_000);
+    if (!overwrites) return false;
+    const seen = new Set<string>();
+    const grants = { everyone: 0n, roles: 0n, member: 0n };
+    const revocations = { everyone: 0n, roles: 0n, member: 0n };
+    const roleIds = new Set(assigned);
+    for (const item of overwrites) {
+        const id = item?.id;
+        if (!isSnowflake(id) || seen.has(id) || (item.type !== 0 && item.type !== 1)
+            || (id === scope.guildId && item.type !== 0) || (id === scope.accountId && item.type !== 1)) return false;
+        seen.add(id);
+        const allow = bits(item.allow), deny = bits(item.deny);
+        if (allow === undefined || deny === undefined || (allow & deny) !== 0n) return false;
+        const target = item.type === 0 && roleIds.has(id) ? id === scope.guildId ? "everyone" : "roles"
+            : item.type === 1 && id === scope.accountId ? "member" : undefined;
+        if (target) {
+            grants[target] |= allow;
+            revocations[target] |= deny;
+        }
+    }
+    // Discord applies @everyone, combined role overwrites, then the member overwrite.
+    for (const target of ["everyone", "roles", "member"] as const) base = (base & ~revocations[target]) | grants[target];
+    return (base & allArchivePermissions) === allArchivePermissions;
+}
+
+export async function verifyMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope) {
+    const args = logScopeArgs(scope);
+    if (!args) return;
+    try {
+        const rows = await stores.sql<Row>(archivedChannelSql, ...args,
+            scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
+        const [row] = rows;
+        if (rows.length === 1 && allowed(scope, row)) {
+            const channel = safeProfileName(row.channelName);
+            const guild = safeProfileName(row.guildName);
+            return [channel ? "#" + channel : "Salon " + scope.channelId, guild].filter(Boolean).join(" · ");
+        }
+    } catch { }
+}
