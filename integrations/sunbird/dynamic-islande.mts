@@ -1,0 +1,268 @@
+/*
+ * Midnightcord port of DynamicIslande.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { isSnowflake } from "./portable-settings.mjs";
+
+type Button = { label: string; icon?: string; onPress(): void; };
+type Panel = {
+    title: string; subtitle?: string; buttons: Button[];
+    progress?: { value: number; start: string; end: string; };
+};
+export type IslandPlayback = { account: string; service: string; playing: boolean; panel: Panel; };
+export type IslandVoice = {
+    account: string; session: string; channel: string | null;
+    muted?: boolean; deafened?: boolean; sharing?: boolean;
+};
+type Switch = { type: "switch"; default: boolean; title: string; onChange(): void; };
+type Settings = {
+    dynamicIslandeEnabled: boolean;
+    dynamicIslandeKeepVisible: boolean;
+    dynamicIslandeSpotify: boolean;
+    dynamicIslandeSpotifyPanel: boolean;
+    dynamicIslandeVoice: boolean;
+    dynamicIslandeShare: boolean;
+    dynamicIslandeNotifications: boolean;
+};
+type Preferences = {
+    enabled?: boolean; keepIslandVisible?: boolean; showSpotifyIsland?: boolean; showSpotifyPanel?: boolean;
+    showVoiceIsland?: boolean; showScreenShareIsland?: boolean; morphNotifications?: boolean;
+};
+interface Host {
+    platform?: string;
+    settings: { define(schema: Record<keyof Settings, Switch>): Readonly<Settings>; };
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; };
+        addUserPanel?(panel: Panel): (() => void) & { update(panel: Panel): void; };
+    };
+    onAccountSwitch?(handler: (account: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+    sleep?(milliseconds: number): Promise<void>;
+}
+
+type Activity = { id: "share" | "spotify" | "voice"; label: string; panel: Omit<Panel, "buttons">; controls?: Button[]; };
+type Voice = Omit<IslandVoice, "channel" | "sharing"> & { channel: string; startedAt?: number; };
+const title = "Dynamic Island";
+const cues = new Map([
+    ["Nouvelle mention Discord", "Nouvelle mention"],
+    ["Nouveau message privé Discord", "Nouveau message privé"],
+    ["Nouvelle réponse Discord", "Nouvelle réponse"]
+]);
+const persistent = 60_000;
+const shareTick = 1_000;
+const cueTime = 6_000;
+const spotifyIdle = 30_000;
+const buttonPaths = new Map([
+    ["Développer", "m6 9 6 6 6-6"], ["Réduire", "m6 15 6-6 6 6"], ["Fermer l’alerte", "m6 6 12 12M6 18 18 6"],
+    ["Activité suivante", "M4 12h15m-6-6 6 6-6 6"], ["Précédent", "M5 5v14m14 0L8 12l11-7z"],
+    ["Suivant", "M19 5v14M5 5l11 7-11 7z"], ["Pause", "M9 5v14m6-14v14"], ["Lire", "m8 5 11 7-11 7z"]
+]);
+
+function buttonIcon(label: string) {
+    const path = buttonPaths.get(label);
+    if (path) return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+}
+
+function duration(elapsed: number) {
+    const seconds = Math.max(0, Math.floor(elapsed / 1_000));
+    const part = (seconds % 60).toString().padStart(2, "0");
+    const hours = Math.floor(seconds / 3_600);
+    return hours ? `${hours}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${part}`
+        : `${Math.floor(seconds / 60)}:${part}`;
+}
+
+export function registerDynamicIslande(host: Host, defaults: Preferences = {}, now = Date.now) {
+    const { ui } = host;
+    if (host.platform !== "windows" || typeof ui.currentPlace !== "function" || typeof ui.addUserPanel !== "function"
+        || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const place = ui.currentPlace.bind(ui);
+    const addPanel = ui.addUserPanel.bind(ui);
+    const sleep = host.sleep.bind(host);
+    let active = true;
+    let switched: string | null | undefined;
+    let selected: Activity["id"] | undefined;
+    let view: ReturnType<typeof addPanel> | undefined;
+    let voice: Voice | undefined;
+    let playback: IslandPlayback | undefined;
+    let pausedAt: number | undefined;
+    let cue: { label: string; until: number; } | undefined;
+    let wake: { at: number; } | undefined;
+    let presented: object | undefined;
+    let expanded = false;
+    let redrawPlayback: (() => void) | undefined;
+    const settings = host.settings.define({
+        dynamicIslandeEnabled: { type: "switch", default: defaults.enabled === true, title, onChange: change },
+        dynamicIslandeKeepVisible: { type: "switch", default: defaults.keepIslandVisible === true, title: "Garder Dynamic Island affichée au repos", onChange: change },
+        dynamicIslandeSpotify: { type: "switch", default: defaults.showSpotifyIsland !== false, title: "Afficher Spotify dans Dynamic Island", onChange: change },
+        dynamicIslandeSpotifyPanel: { type: "switch", default: defaults.showSpotifyPanel === true, title: "Garder aussi le lecteur Spotify séparé", onChange: change },
+        dynamicIslandeVoice: { type: "switch", default: defaults.showVoiceIsland !== false, title: "Afficher mon appel vocal dans Dynamic Island", onChange: change },
+        dynamicIslandeShare: { type: "switch", default: defaults.showScreenShareIsland !== false, title: "Afficher mon partage d’écran dans Dynamic Island", onChange: change },
+        dynamicIslandeNotifications: {
+            type: "switch", default: defaults.morphNotifications !== false,
+            title: "Afficher les alertes Midnightcord de mentions et de DM dans Dynamic Island", onChange: change
+        }
+    });
+
+    function foreground() {
+        if (!active || settings.dynamicIslandeEnabled !== true) return;
+        try {
+            const id = place().currentUserId;
+            if (isSnowflake(id) && (switched === undefined || switched === id)) return id;
+        } catch { }
+    }
+
+    function remove() {
+        const handle = view;
+        view = undefined;
+        presented = undefined;
+        wake = undefined;
+        try { handle?.(); } catch { }
+    }
+
+    function reset() {
+        voice = undefined;
+        playback = undefined;
+        cue = undefined;
+        pausedAt = undefined;
+        selected = undefined;
+        expanded = false;
+        remove();
+    }
+
+    function change() {
+        if (!foreground()) reset();
+        if (!settings.dynamicIslandeNotifications) cue = undefined;
+        redrawPlayback?.();
+        render();
+    }
+
+    function nextUpdate(at: number) {
+        if (wake && wake.at <= at) return;
+        const pending = wake = { at };
+        const cancel = () => { if (wake === pending) wake = undefined; };
+        try {
+            void sleep(Math.max(1, at - now())).then(() => {
+                if (wake !== pending) return;
+                wake = undefined;
+                render();
+            }, cancel);
+        } catch { cancel(); }
+    }
+
+    function render() {
+        const account = foreground();
+        if (!account) { reset(); return false; }
+        const at = now();
+        if (cue && cue.until <= at) cue = undefined;
+        const activities: Activity[] = [];
+        if (settings.dynamicIslandeShare && voice?.account === account && voice.startedAt !== undefined) activities.push({
+            id: "share", label: "Partage d’écran",
+            panel: { title: "Tu partages ton écran", subtitle: "En direct depuis " + duration(at - voice.startedAt) }
+        });
+        if (settings.dynamicIslandeSpotify && playback?.account === account && playback.service === "Spotify"
+            && (pausedAt === undefined || at - pausedAt < spotifyIdle)) {
+            const { buttons, ...design } = playback.panel;
+            activities.push({ id: "spotify", label: "Spotify", panel: design, controls: buttons });
+        }
+        if (settings.dynamicIslandeVoice && voice?.account === account) activities.push({
+            id: "voice", label: "Appel Discord",
+            panel: { title: "Appel Discord", subtitle: voice.deafened ? "Son coupé" : voice.muted ? "Micro coupé" : "Connecté en vocal" }
+        });
+        if (!activities.length && !cue && !settings.dynamicIslandeKeepVisible) {
+            expanded = false;
+            selected = undefined;
+            remove();
+            return true;
+        }
+        const position = Math.max(0, activities.findIndex(item => item.id === selected));
+        const activity = activities[position];
+        selected = activity?.id;
+        const stamp = new Date(at);
+        const idle = {
+            title: stamp.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }),
+            subtitle: stamp.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" })
+        };
+        const summary = cue ? { title: cue.label, subtitle: title } : activity?.panel ?? idle;
+        const subtitle = !cue && expanded && activities.length > 1
+            ? [summary.subtitle, activities.map(item => item.label).join(" · ")].filter(Boolean).join("\n") : summary.subtitle;
+        const token = presented = {};
+        const button = (label: string, press: () => void, icon = buttonIcon(label)): Button => ({ label, icon, onPress() {
+            if (presented === token && foreground() === account) press();
+        } });
+        const buttons: Button[] = [button(cue ? "Fermer l’alerte" : expanded ? "Réduire" : "Développer", () => {
+            if (cue) cue = undefined;
+            else expanded = !expanded;
+            render();
+        })];
+        if (!cue && activities.length > 1) buttons.push(button("Activité suivante", () => {
+            selected = activities[(position + 1) % activities.length].id;
+            render();
+        }));
+        if (!cue && expanded) {
+            buttons.push(...(activity?.controls ?? []).map(control => button(control.label, control.onPress, control.icon)));
+        }
+        try {
+            const panel = { ...summary, subtitle, buttons };
+            if (view) view.update(panel);
+            else view = addPanel(panel);
+        } catch {
+            remove();
+            return false;
+        }
+        if (cue) nextUpdate(cue.until);
+        if (activity?.id === "share") nextUpdate(at + shareTick);
+        if (!activity) nextUpdate(at + persistent - at % persistent);
+        if (pausedAt !== undefined && at - pausedAt < spotifyIdle) nextUpdate(pausedAt + spotifyIdle);
+        return true;
+    }
+
+    function observeVoice(event?: IslandVoice) {
+        if (!event) { voice = undefined; render(); return; }
+        if (foreground() !== event.account) return;
+        if (event.channel === null) {
+            if (voice?.session !== event.session) return;
+            voice = undefined;
+        } else {
+            const previous = voice?.session === event.session && voice.channel === event.channel ? voice : undefined;
+            voice = {
+                ...event, channel: event.channel,
+                muted: event.muted ?? previous?.muted, deafened: event.deafened ?? previous?.deafened,
+                startedAt: event.sharing === false ? undefined : previous?.startedAt ?? (event.sharing ? now() : undefined)
+            };
+        }
+        render();
+    }
+
+    function observeNotification(nativeTitle?: string) {
+        if (nativeTitle === undefined) {
+            if (cue) { cue = undefined; render(); }
+            return;
+        }
+        if (!foreground() || !settings.dynamicIslandeNotifications) return;
+        const label = cues.get(nativeTitle);
+        if (!label) return;
+        cue = { label, until: now() + cueTime };
+        render();
+    }
+
+    function presentPlayback(next?: IslandPlayback) {
+        if (next?.service !== "Spotify" || foreground() !== next.account) {
+            if (playback) { playback = undefined; pausedAt = undefined; render(); }
+            return false;
+        }
+        pausedAt = next.playing ? undefined : pausedAt ?? now();
+        playback = next;
+        const visible = render();
+        return visible && settings.dynamicIslandeSpotify && !settings.dynamicIslandeSpotifyPanel;
+    }
+
+    host.onAccountSwitch(account => { switched = account; reset(); render(); });
+    host.onUnload(() => { active = false; reset(); redrawPlayback = undefined; });
+    return {
+        title, description: "Réunit Spotify, ton appel, ton partage et les alertes Midnightcord dans un panneau Discord.",
+        refresh: render, observeVoice, observeNotification, presentPlayback,
+        presentsSpotify() { return Boolean(foreground()) && settings.dynamicIslandeSpotify; },
+        onPlaybackPresentationChange(redraw: () => void) { redrawPlayback = redraw; }
+    };
+}

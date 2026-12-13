@@ -19,8 +19,10 @@ import { registerChannelBadges } from "./channel-badges.mts";
 import { registerChannelTabs } from "./channel-tabs.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
+import { registerDynamicIslande } from "./dynamic-islande.mts";
 import { registerEventLogsMentions } from "./event-logs-mentions.mts";
 import { registerEventLogsMembers } from "./event-logs-members.mts";
+import { registerEventLogsModeration } from "./event-logs-moderation.mts";
 import { registerEventLogsRelationships } from "./event-logs-relationships.mts";
 import { registerEventLogsTimeouts } from "./event-logs-timeouts.mts";
 import { registerEventLogsVoice } from "./event-logs-voice.mts";
@@ -103,7 +105,10 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
-    const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield);
+    const island = registerDynamicIslande(host, preferences.DynamicIslande);
+    const musicControls = registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion, island);
+    if (musicControls) island?.onPlaybackPresentationChange(musicControls.refreshPresentation);
+    const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield, island);
     const quietHours = registerQuietHoursAlerts(host);
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl, quietHours?.allowAlert);
@@ -123,10 +128,12 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
+        [island, "dynamicIslandeEnabled"],
     ];
     const eventLogs = [
         [registerEventLogsMembers(host), "eventLogsMembersEnabled"],
         [registerEventLogsMentions(host), "eventLogsMentionsEnabled"],
+        [registerEventLogsModeration(host)],
         [registerEventLogsRelationships(host), "eventLogsRelationshipsEnabled"],
         [registerEventLogsTimeouts(host), "eventLogsTimeoutsEnabled"],
         [registerEventLogsVoice(host), "eventLogsVoiceEnabled"]
@@ -165,7 +172,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         }), "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert), "messageNotifierEnabled"],
         [ai, "midnightcordAIEnabled"],
-        [registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion), "musicControlsEnabled"],
+        [musicControls, "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],
         [registerPermissionsViewer(host, { ...preferences.PermissionsViewer, enabled: preferences.PermissionsViewer?.enabled === true }), "permissionsViewerEnabled"],
         [registerPetPet(host, preferences.PetPet), "petPetEnabled"],

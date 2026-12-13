@@ -223,7 +223,7 @@ test("periodically rechecks view witnesses and drops an export or filter respons
     f.press("Filtrer par catégorie");
     const count = f.pages.length;
     f.newest().onClose();
-    choice.resolve(5);
+    choice.resolve(6);
     await tick();
     assert.equal(f.pages.length, count);
 });

@@ -5,6 +5,7 @@
 
 import { createMusicLyrics } from "./music-lyrics.mts";
 import { isMusicLyricDelay, isSnowflake } from "./portable-settings.mjs";
+import type { IslandPlayback } from "./dynamic-islande.mts";
 
 type Action = "play" | "pause" | "previous" | "previousOrRestart" | "next";
 type Mutation = { kind: "control"; source: string; action: Action; revision: string; }
@@ -66,6 +67,7 @@ type Settings = {
 };
 type Session = { source: string; account: string; };
 type SeekView = { selected: Session; revision: string; page?: Page; };
+type IslandPresentation = { presentPlayback(playback?: IslandPlayback): boolean; presentsSpotify(): boolean; };
 interface Host {
     platform?: string;
     native?: Partial<Native>;
@@ -216,7 +218,7 @@ export function registerMusicControls(host: Host, library: Library | null | unde
     enabled?: boolean; showSpotifyControls?: boolean; showTidalControls?: boolean; previousButtonRestartsTrack?: boolean;
     showSpotifyLyrics?: boolean; showTidalLyrics?: boolean; showMusicNoteOnNoLyrics?: boolean; showFailedToasts?: boolean;
     lyricDelay?: number; lyricsPosition?: Position;
-} = {}, version?: string) {
+} = {}, version?: string, presentation?: IslandPresentation) {
     const { ui, native } = host;
     if (host.platform !== "windows" || !library || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-media-x64\.dll(?![\s\S])/i.test(library.url)
         || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
@@ -281,6 +283,7 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         snapshot = undefined;
         closeSeekPage();
         lyrics?.reset();
+        presentation?.presentPlayback();
         try { previous?.(); } catch { }
     }
 
@@ -299,8 +302,16 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         } catch { }
     }
 
+    function enabledSource(source: string) {
+        switch (service(source)) {
+            case "Spotify": return settings.musicControlsSpotify || presentation?.presentsSpotify() === true;
+            case "TIDAL": return settings.musicControlsTidal;
+            default: return true;
+        }
+    }
+
     function current(selected: Session) {
-        return selection === selected && foreground() === selected.account;
+        return selection === selected && foreground() === selected.account && enabledSource(selected.source);
     }
 
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
@@ -416,6 +427,12 @@ export function registerMusicControls(host: Host, library: Library | null | unde
         if (viewed.durationMs && viewed.positionMs !== null) {
             design.progress = { value: viewed.positionMs / viewed.durationMs, start: formatTime(viewed.positionMs), end: formatTime(viewed.durationMs) };
         }
+        if (presentation?.presentPlayback({ account: selected.account, service: service(selected.source), playing: viewed.playing, panel: design })) {
+            const previous = panel;
+            panel = undefined;
+            previous?.();
+            return;
+        }
         if (panel) panel.update(design);
         else panel = addPanel(design);
     }
@@ -459,17 +476,13 @@ export function registerMusicControls(host: Host, library: Library | null | unde
             const all = readSources(await transport.request({ kind: "sources" }, valid));
             if (!valid()) return;
             if (!all) return notice(unavailable);
-            const sources = all.filter(source => {
-                const app = service(source);
-                return app !== "Spotify" && app !== "TIDAL"
-                    || (app === "Spotify" ? settings.musicControlsSpotify : settings.musicControlsTidal);
-            });
+            const sources = all.filter(enabledSource);
             if (!sources.length) return notice("Aucun lecteur disponible dans les contrôles multimédias Windows.");
             const picked = await choose({ title: "Choisir un lecteur de cet appareil", options: sources.map(source => {
                 const app = service(source);
                 return app === source ? source : app + " · " + source;
             }) });
-            if (!valid() || !Number.isInteger(picked) || picked < 0 || !sources[picked]) return;
+            if (!valid() || !Number.isInteger(picked) || picked < 0 || !sources[picked] || !enabledSource(sources[picked])) return;
             const selected = selection = { source: sources[picked], account };
             void watch(selected);
         } catch { if (valid()) notice(unavailable); }
@@ -481,6 +494,10 @@ export function registerMusicControls(host: Host, library: Library | null | unde
     return {
         title,
         description: "Affiche et contrôle le lecteur choisi dans les contrôles multimédias Windows.",
+        refreshPresentation() {
+            if (selection && !enabledSource(selection.source)) invalidate();
+            else redraw();
+        },
         get buttons(): Button[] {
             if (!foreground()) return [];
             const buttons = [{ label: "Choisir un lecteur Windows", onPress() { void start(); } }];

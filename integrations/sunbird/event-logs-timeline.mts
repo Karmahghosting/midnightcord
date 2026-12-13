@@ -8,6 +8,7 @@ const title = "Journal des événements";
 const categories = {
     mentions: "Mentions",
     members: "Arrivées et départs",
+    moderation: "Modération du serveur",
     relationships: "Relations Discord",
     timeouts: "Exclusions temporaires",
     voice: "Appel vocal"

@@ -17,7 +17,7 @@ async function startFixture(entry, {
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice, userPanel
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -163,7 +163,7 @@ async function startFixture(entry, {
                 }
             }),
             addProfileTab(options) { profileTabs.push(options); return () => {}; },
-            addUserPanel() { assert.fail("Restoring a music option must not attach a player"); },
+            addUserPanel(options) { if (userPanel) return userPanel(options); assert.fail("Restoring a music option must not attach a player"); },
             addChannelDecoration() { registered.channelBadges++; return () => { registered.channelBadges--; }; },
             addServerTooltip() {
                 registered.serverTooltip++;
@@ -406,6 +406,7 @@ test("the built desktop bundle exposes the native event journals and restores La
     assert.equal(stock.descriptor.eventLogsRelationshipsEnabled, undefined);
     assert.equal(stock.descriptor.eventLogsVoiceEnabled, undefined);
     assert.equal(stock.descriptor.eventLogsTimelineOpen, undefined);
+    assert.equal(stock.descriptor.eventLogsModerationOpen, undefined);
     assert.equal(stock.descriptor.lastSeenEnabled, undefined);
     const storage = new Map();
     const f = await startFixture("desktop-suite-entry.mjs", { storage, cacheUi: true, profileSections: true, logEvents: true, voiceUpdates: true });
@@ -416,6 +417,7 @@ test("the built desktop bundle exposes the native event journals and restores La
     assert.ok(f.descriptor.eventLogsRelationshipsOpen.title.includes("relations"));
     assert.equal(f.descriptor.eventLogsVoiceOpen.title, "Journal de mon appel vocal");
     assert.equal(f.descriptor.eventLogsTimelineOpen.type, "button");
+    assert.equal(f.descriptor.eventLogsModerationOpen.type, "button");
     f.descriptor.eventLogsTimelineOpen.onPress();
     await new Promise(resolve => setImmediate(resolve));
     const timeline = f.privatePages.at(-1);
@@ -435,6 +437,32 @@ test("the built desktop bundle exposes the native event journals and restores La
         ?.render({ currentUserId: account, userId: "523456789012345678" }), null);
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
+});
+
+test("the built desktop bundle opens Dynamic Island from its native settings and follows the current voice state", async () => {
+    let panel, removed = 0;
+    const channelId = "223456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        voiceUpdates: true, managedMessageAlerts: true,
+        readPlace: () => ({ channelId, currentUserId: account }),
+        userPanel(options) {
+            panel = options;
+            return Object.assign(() => { removed++; panel = undefined; }, { update(next) { panel = next; } });
+        }
+    });
+    assert.equal(f.descriptor.dynamicIslandeEnabled.type, "switch");
+    assert.equal(panel, undefined);
+    f.values.dynamicIslandeEnabled = true;
+    f.descriptor.dynamicIslandeEnabled.onChange();
+    const voice = f.events.get("voiceStateUpdate");
+    voice({ user_id: "423456789012345678", channel_id: channelId, session_id: "another-account", self_stream: true }, true);
+    assert.equal(panel, undefined);
+    voice({ user_id: account, channel_id: channelId, session_id: "local-voice-session", self_stream: true }, true);
+    assert.equal(panel.title, "Tu partages ton écran");
+    assert.match(panel.buttons[0].icon, /^<svg/u);
+    f.switchAccount("423456789012345678");
+    assert.equal(panel, undefined);
+    assert.equal(removed, 1);
 });
 
 test("the built desktop bundle exposes the on-demand Discord history export in native settings", async () => {

@@ -13,7 +13,9 @@ const tidal = "TIDAL.exe";
 const hash = "a".repeat(64);
 const library = { url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: hash };
 
-function fixture(defaults, { choice = 0, pending, providedLibrary = library, omit, loadResult, lyrics, seek, seekInput = true } = {}) {
+function fixture(defaults, {
+    choice = 0, pending, providedLibrary = library, omit, loadResult, lyrics, seek, seekInput = true, presentation
+} = {}) {
     let identity = account;
     let switchAccount, unload, schema;
     let ticket = 0;
@@ -96,7 +98,7 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
         onUnload(fn) { unload = fn; }
     };
     if (omit) delete host.ui[omit];
-    const module = registerMusicControls(host, providedLibrary, defaults);
+    const module = registerMusicControls(host, providedLibrary, defaults, undefined, presentation);
     return {
         module, calls, settings,
         setRevision(value) { revision = value; },
@@ -106,6 +108,36 @@ function fixture(defaults, { choice = 0, pending, providedLibrary = library, omi
         unload() { unload(); }
     };
 }
+
+test("publishes the verified player's controls to Dynamic Island and restores the separate panel without another transport read", async () => {
+    const offered = [];
+    let useIsland = true;
+    const f = fixture({ enabled: true }, { presentation: {
+        presentsSpotify() { return true; },
+        presentPlayback(next) {
+            offered.push(next);
+            return useIsland && next?.service === "Spotify";
+        }
+    } });
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    assert.equal(f.calls.panels.length, 0);
+    assert.equal(offered.at(-1).service, "Spotify");
+    assert.equal(offered.at(-1).account, account);
+    assert.equal(offered.at(-1).playing, true);
+    assert.equal(offered.at(-1).panel.title, "Test");
+    const initialRequestCount = f.calls.requests.length;
+    useIsland = false;
+    f.module.refreshPresentation();
+    assert.equal(f.calls.panels[0].options.title, "Test");
+    assert.equal(f.calls.requests.length, initialRequestCount);
+    const pause = offered.at(-1).panel.buttons.find(button => button.label === "Pause");
+    f.switch(other);
+    assert.equal(f.calls.panels[0].removed, true);
+    assert.equal(offered.at(-1), undefined);
+    pause.onPress();
+    assert.equal(f.calls.requests.length, initialRequestCount);
+});
 
 test("opens only the selected reader and sends each native transport command on an explicit press", async () => {
     const f = fixture({ showSpotifyControls: true, showTidalControls: true }, { choice: 1 });

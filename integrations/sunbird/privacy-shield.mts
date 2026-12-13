@@ -5,6 +5,7 @@
  */
 
 import { isSnowflake } from "./portable-settings.mjs";
+import type { IslandVoice } from "./dynamic-islande.mts";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Settings = { privacyShieldEnabled: boolean; privacyShieldHideNotificationPreviews: boolean; };
@@ -53,7 +54,7 @@ function fullVoiceState(row: Record<string, unknown>) {
 
 export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>, preferences: {
     enabled?: boolean; hideNotificationPreviews?: boolean;
-} = {}) {
+} = {}, island?: { observeVoice(event?: IslandVoice): void; observeNotification(title?: string): void; }) {
     const { gateway, ui } = host;
     if (host.platform !== "windows" || gateway?.voiceStateUpdate == null || typeof host.hook !== "function"
         || typeof ui.currentPlace !== "function" || typeof ui.notify !== "function"
@@ -89,6 +90,7 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
         masked = hide;
         if (hide) {
             clearBanners();
+            island?.observeNotification();
         } else {
             const count = suppressed;
             suppressed = 0;
@@ -106,6 +108,12 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
         const { channel_id: channel, session_id: session, self_stream: sharing } = row;
         if ((channel !== null && !isSnowflake(channel)) || !sessionId(session)
             || (sharing !== undefined && typeof sharing !== "boolean")) return;
+        island?.observeVoice({
+            account, channel, session,
+            muted: typeof row.self_mute === "boolean" ? row.self_mute : undefined,
+            deafened: typeof row.self_deaf === "boolean" ? row.self_deaf : undefined,
+            sharing: sharing === true ? true : sharing === false || fullVoiceState(row) ? false : undefined
+        });
         const previous = stream?.account === account ? stream : undefined;
         if (channel === null) {
             if (previous?.session !== session) return;
@@ -166,6 +174,8 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
         masked = false;
         suppressed = 0;
         clearBanners();
+        island?.observeNotification();
+        island?.observeVoice();
     }
 
     function show(options: NotifyOptions): Dismiss {
@@ -186,6 +196,7 @@ export function registerPrivacyShield<NativeUi extends Ui>(host: Host<NativeUi>,
             ? { ...options, onPress() { if (close()) options.onPress?.(); } }
             : options);
         banners.add(close);
+        island?.observeNotification(options.title);
         return close;
     }
 
