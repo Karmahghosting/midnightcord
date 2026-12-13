@@ -15,14 +15,56 @@ pub(crate) enum SelectionError {
     NoChannel,
 }
 
-pub(crate) fn selected_channel(origin: Scope, foreground: Scope, selected: Option<u64>) -> Result<u64, SelectionError> {
-    if origin.guild.is_none_or(|id| id == 0) || origin.channel.is_none_or(|id| id == 0) {
-        return Err(SelectionError::NoServer);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub(crate) channel: u64,
+    pub(crate) selected: u64,
+    expected_guild: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CacheWitness {
+    guild: u64,
+    selected_is_voice: bool,
+}
+
+impl CacheWitness {
+    pub(crate) fn read(guild: &str, selected_is_voice: i64) -> Option<Self> {
+        let id = guild.parse::<u64>().ok().filter(|&id| id != 0 && id.to_string() == guild)?;
+        let selected_is_voice = match selected_is_voice {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self { guild: id, selected_is_voice })
     }
-    if origin != foreground {
-        return Err(SelectionError::ContextChanged);
+}
+
+impl Selection {
+    pub(crate) fn new(origin: Scope, foreground: Scope, selected: Option<u64>) -> Result<Self, SelectionError> {
+        let channel = origin.channel.filter(|&id| id != 0).ok_or(SelectionError::NoServer)?;
+        if origin.guild == Some(0) { return Err(SelectionError::NoServer); }
+        if foreground.channel != Some(channel) || foreground.guild == Some(0)
+            || origin.guild.zip(foreground.guild).is_some_and(|(origin, active)| origin != active)
+        {
+            return Err(SelectionError::ContextChanged);
+        }
+        let selected = selected.filter(|&id| id != 0).ok_or(SelectionError::NoChannel)?;
+        Ok(Self { channel, selected, expected_guild: origin.guild.or(foreground.guild) })
     }
-    selected.filter(|id| *id != 0).ok_or(SelectionError::NoChannel)
+
+    pub(crate) fn finish(self, current: Scope, witness: Option<CacheWitness>) -> Result<u64, SelectionError> {
+        if current.channel != Some(self.channel) || current.guild == Some(0)
+            || self.expected_guild.zip(current.guild).is_some_and(|(earlier, active)| earlier != active)
+        {
+            return Err(SelectionError::ContextChanged);
+        }
+        let witnessed = witness.ok_or(SelectionError::NoServer)?;
+        if [self.expected_guild, current.guild].into_iter().flatten().any(|id| id != witnessed.guild) {
+            return Err(SelectionError::ContextChanged);
+        }
+        witnessed.selected_is_voice.then_some(self.selected).ok_or(SelectionError::NoChannel)
+    }
 }
 
 #[cfg(test)]
@@ -30,6 +72,7 @@ mod tests {
     use super::*;
 
     const GUILD: Scope = Scope { guild: Some(31), channel: Some(32) };
+    const STOCK: Scope = Scope { guild: None, channel: Some(32) };
 
     #[test]
     fn picker_is_declared_for_guild_voice_and_stage_only() {
@@ -37,22 +80,38 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_explicit_value_only_in_the_current_server_and_channel() {
-        assert_eq!(selected_channel(GUILD, GUILD, Some(99)), Ok(99));
-        assert_eq!(selected_channel(GUILD, GUILD, None), Err(SelectionError::NoChannel));
-        assert_eq!(selected_channel(GUILD, GUILD, Some(0)), Err(SelectionError::NoChannel));
-
-        let changed_guild = Scope { guild: Some(41), ..GUILD };
-        let changed_channel = Scope { channel: Some(42), ..GUILD };
-        assert_eq!(selected_channel(GUILD, changed_guild, Some(99)), Err(SelectionError::ContextChanged));
-        assert_eq!(selected_channel(GUILD, changed_channel, Some(99)), Err(SelectionError::ContextChanged));
+    fn stock_foreground_can_omit_guild_with_or_without_an_explicit_invocation_guild() {
+        for origin in [GUILD, STOCK] {
+            let selection = Selection::new(origin, STOCK, Some(99)).unwrap();
+            assert_eq!(selection.finish(STOCK, CacheWitness::read("31", 1)), Ok(99));
+            assert_eq!(selection.finish(STOCK, None), Err(SelectionError::NoServer));
+            assert_eq!(selection.finish(STOCK, CacheWitness::read("31", 0)), Err(SelectionError::NoChannel));
+        }
     }
 
     #[test]
-    fn requires_a_real_server_context() {
-        let dm = Scope { guild: None, channel: Some(11) };
-        assert_eq!(selected_channel(dm, dm, Some(99)), Err(SelectionError::NoServer));
+    fn explicit_expected_guild_and_native_channel_conflicts_are_always_rejected() {
+        let changed_guild = Scope { guild: Some(41), ..GUILD };
+        let changed_channel = Scope { channel: Some(42), ..GUILD };
+        assert_eq!(Selection::new(GUILD, changed_guild, Some(99)), Err(SelectionError::ContextChanged));
+        assert_eq!(Selection::new(STOCK, changed_channel, Some(99)), Err(SelectionError::ContextChanged));
+        let selection = Selection::new(GUILD, STOCK, Some(99)).unwrap();
+        assert_eq!(selection.finish(changed_guild, CacheWitness::read("31", 1)), Err(SelectionError::ContextChanged));
+        assert_eq!(selection.finish(changed_channel, CacheWitness::read("31", 1)), Err(SelectionError::ContextChanged));
+        assert_eq!(selection.finish(STOCK, CacheWitness::read("41", 1)), Err(SelectionError::ContextChanged));
+        let initially_explicit = Selection::new(STOCK, GUILD, Some(99)).unwrap();
+        assert_eq!(initially_explicit.finish(STOCK, CacheWitness::read("41", 1)), Err(SelectionError::ContextChanged));
+    }
+
+    #[test]
+    fn requires_a_valid_channel_option_and_exact_witness() {
+        assert_eq!(Selection::new(GUILD, STOCK, None), Err(SelectionError::NoChannel));
+        assert_eq!(Selection::new(GUILD, STOCK, Some(0)), Err(SelectionError::NoChannel));
         let unknown_channel = Scope { channel: None, ..GUILD };
-        assert_eq!(selected_channel(unknown_channel, unknown_channel, Some(99)), Err(SelectionError::NoServer));
+        assert_eq!(Selection::new(unknown_channel, unknown_channel, Some(99)), Err(SelectionError::NoServer));
+        for invalid in ["", "0", "03", "+3", "3e1", "18446744073709551616"] {
+            assert!(CacheWitness::read(invalid, 1).is_none());
+        }
+        assert!(CacheWitness::read("31", 2).is_none());
     }
 }

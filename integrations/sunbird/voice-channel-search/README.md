@@ -8,7 +8,7 @@ Choisir un résultat ouvre le salon dans Discord après une seconde vérificatio
 
 Active le composant optionnel sur Windows x64, puis tape `/midnightcord-vocaux` dans un salon de serveur. L’option **salon** utilise le sélecteur natif de Discord, filtré sur les salons vocaux et les conférences. Tape une partie du nom pour retrouver le salon dans la liste du serveur courant. Valider affiche uniquement son identifiant dans une réponse locale.
 
-Le composant utilise le sélecteur du client pour respecter les salons affichés dans Discord. Il ne consulte pas la liste brute des salons, ne résout pas les identifiants saisis manuellement et ne déclenche pas d’appel. La recherche porte sur le serveur actif.
+Le composant utilise le sélecteur de Discord. Avant d’afficher le résultat, il vérifie dans le cache local du compte actif que le salon choisi est un salon vocal ou une conférence du même serveur. Cette vérification couvre aussi le cas où Sunbird fournit le salon affiché sans l’identifiant du serveur. L’action affiche le résultat dans une réponse locale et laisse à Discord les contrôles d’appel.
 
 ```powershell
 rustup target add wasm32-unknown-unknown
