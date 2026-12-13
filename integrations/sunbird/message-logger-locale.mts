@@ -102,13 +102,13 @@ const journal = {
         "Используй from:автор, in:канал или guild:сервер с именем или ID.",
         "使用 from:作者、in:频道 或 guild:服务器 加名称或 ID。"
     ],
-    authorNameSearchHelp: [
-        "Dans un salon de serveur, from:nom recherche aussi le nom d’utilisateur ou le nom affiché vérifié.",
-        "In server channels, from:name also searches a verified username or display name.",
-        "في قنوات الخوادم، يبحث from:name أيضًا باسم المستخدم أو الاسم الظاهر المؤكّد.",
-        "En canales de servidor, from:nombre también busca un nombre de usuario o un nombre visible verificado.",
-        "В каналах серверов from:имя также ищет по подтверждённому имени пользователя или отображаемому имени.",
-        "在服务器频道中，from:名称也支持搜索已验证的用户名或显示名称。"
+    nameSearchHelp: [
+        "Dans un salon de serveur, from:nom, in:salon et guild:serveur acceptent aussi les noms vérifiés.",
+        "In server channels, from:name, in:channel and guild:server also accept verified names.",
+        "في قنوات الخوادم، تقبل from:name وin:channel وguild:server الأسماء المؤكّدة أيضًا.",
+        "En canales de servidor, from:nombre, in:canal y guild:servidor también aceptan nombres verificados.",
+        "В каналах серверов from:имя, in:канал и guild:сервер также принимают подтверждённые имена.",
+        "在服务器频道中，from:名称、in:频道 和 guild:服务器 也接受已验证的名称。"
     ],
     searchHelp: [
         "Filtre par auteur (from:ID), message (message:ID), salon (in:ID), serveur (guild:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) ou contenu (has:attachment, has:image, has:video, has:embed, has:link). Ajoute ! devant un filtre pour exclure les correspondances vérifiables.",

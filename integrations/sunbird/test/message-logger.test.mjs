@@ -39,6 +39,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let onSwitch, onUnload, schema, command, prompt, wake, readBarrier, scopeReadBarrier, retry, inlineAccessory;
     let cacheAvailable = true;
     let timelinePermission, timelineBarrier;
+    let channelName = "atelier", guildName = "labo";
     let categoryExcluded = false;
     let writingFails = false;
     const module = registerMessageLogger({
@@ -81,7 +82,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
                 return timelinePermission === undefined ? [] : [{
                     owner: author, memberRoles: JSON.stringify([guild]), count: 1,
                     guildRoles: JSON.stringify([{ id: guild, permissions: timelinePermission }]),
-                    overwrites: "[]", channelName: "atelier", guildName: "labo", authors
+                    overwrites: "[]", channelName, guildName, authors
                 }];
             }
             if (messageId === undefined) {
@@ -178,6 +179,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         },
         setCacheAvailable(value) { cacheAvailable = value; },
         setTimelinePermission(value) { timelinePermission = value; },
+        setLocationNames(names) { ({ channelName, guildName } = names); },
         holdTimelinePermission(promise) { timelineBarrier = promise; },
         setCategoryExcluded(value) { categoryExcluded = value; },
         failStorageWrites(value) { writingFails = value; },
@@ -3189,6 +3191,98 @@ test("revoked author evidence cancels the named journal export before the file p
         await f.tick();
     }
     assert.equal(filtered.revoked, true);
+});
+
+test("the native live and per-channel saved journals search verified channel and server names", async t => {
+    const disk = new Map();
+    const f = fixture(undefined, disk, true, undefined, true, undefined, undefined, false);
+    t.after(f.unload);
+    f.setLocationNames({ channelName: "Échanges", guildName: "Labo" });
+    await f.start();
+    f.makeRecord("Texte issu du cache");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.openInSettings();
+    const search = async value => {
+        f.pages.at(-1).sections.find(row => row.type === "input").onSubmit(value);
+        await f.tick();
+        return JSON.stringify(f.pages.at(-1).sections);
+    };
+    assert.match(await search(`in:${channel} guild:${guild}`), /Texte issu du cache/u);
+    assert.doesNotMatch(await search("!in:absent"), /Texte issu du cache/u);
+    assert.equal(f.notices.length, 0);
+    f.setTimelinePermission("66560");
+    assert.match(await search("in:E\u0301CH guild:LAB"), /Texte issu du cache/u);
+    assert.match(await search("!channel:archive server:labo"), /Texte issu du cache/u);
+    assert.doesNotMatch(await search("channel:échanges !server:labo"), /Texte issu du cache/u);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.match(await search("channel:échanges server:labo"), /Texte issu du cache/u);
+    f.setLocationNames({ channelName: undefined, guildName: "Labo" });
+    assert.doesNotMatch(await search("!in:absent server:labo"), /Texte issu du cache/u);
+    assert.doesNotMatch(JSON.stringify([...disk.values()]), /Échanges|Labo/u);
+});
+
+test("location changes cancel native export and saved erase under a named filter", async t => {
+    const disk = new Map(), downloads = [];
+    const f = fixture(undefined, disk, true, async file => { downloads.push(file); return "saved"; });
+    t.after(f.unload);
+    f.setTimelinePermission("66560");
+    await f.start();
+    f.makeRecord("Texte issu du cache");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+
+    const search = async value => {
+        f.pages.at(-1).sections.find(row => row.type === "input").onSubmit(value);
+        await f.tick();
+        return f.pages.at(-1);
+    };
+    const live = await search("in:atelier");
+    liveExportButton(live).onPress();
+    await f.tick();
+    assert.equal(f.prompt.sheet.title, "Exporter le filtre en texte");
+    f.setLocationNames({ channelName: "studio", guildName: "labo" });
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(downloads, []);
+    assert.match(f.notices.at(-1), /filtre affiché ou l’accès au salon a changé/u);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    const [[key, stored]] = disk;
+    f.archiveInSettings("Open");
+    await f.tick();
+    const saved = await search("server:labo");
+    const runWithRenamedServer = async action => {
+        action.onPress();
+        await f.tick();
+        assert.ok(f.prompt.sheet);
+        f.setLocationNames({ channelName: "studio", guildName: "bibliothèque" });
+        f.prompt.decide(0);
+        await f.tick();
+        assert.match(f.notices.at(-1), /Impossible de vérifier l’accès/u);
+        f.setLocationNames({ channelName: "studio", guildName: "labo" });
+    };
+    await runWithRenamedServer(archiveExportButton(saved));
+    await runWithRenamedServer(archiveEraseButtons(saved)[0]);
+    assert.deepEqual(downloads, []);
+    assert.equal(disk.get(key), stored);
 });
 
 test("does not reopen the author search when its pending lookup returns for a previous account", async t => {

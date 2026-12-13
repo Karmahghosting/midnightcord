@@ -212,7 +212,11 @@ export function normalizeMessageLoggerQuery(value: unknown, options?: SearchOpti
 }
 
 export function messageLoggerQueryUsesAuthorName(value: unknown, options: SearchOptions) {
-    return parseSearch(value, options)?.usesAuthorName === true;
+    return messageLoggerQueryNames(value, options)?.authorNames === true;
+}
+
+export function messageLoggerQueryNames(value: unknown, options: SearchOptions) {
+    return parseSearch(value, options)?.names;
 }
 
 export function messageLoggerSearchableAuthor(entry: MessageLogEntry) {
@@ -227,7 +231,7 @@ function parseSearch(input: unknown, options: SearchOptions = {}) {
     if (query.length > messageLoggerMaxQueryLength) return;
     const filters: SearchPredicate[] = [];
     const words: string[] = [];
-    let usesAuthorName = false;
+    const names = { authorNames: false, channelName: false, guildName: false };
     for (const word of query.split(/\s+/u)) {
         const operator = /^(!*)(from|user|message|in|channel|guild|server|before|after|around|near|during|has):(.*)$/u.exec(word);
         if (!operator) { words.push(word); continue; }
@@ -236,12 +240,16 @@ function parseSearch(input: unknown, options: SearchOptions = {}) {
         const byAuthorName = (field === "from" || field === "user") && !isSnowflake(value) && options.namedAuthors === true;
         const predicate = searchPredicate(field, value, options.namedLocations === true, byAuthorName);
         if (!predicate) return;
-        usesAuthorName ||= byAuthorName;
+        names.authorNames ||= byAuthorName;
+        if (options.namedLocations && !isSnowflake(value)) {
+            if (field === "in" || field === "channel") names.channelName = true;
+            if (field === "guild" || field === "server") names.guildName = true;
+        }
         const desired = prefix !== "!";
         // An unknown value matches neither the positive nor the negative operator.
         filters.push((entry, scope) => predicate(entry, scope) === desired);
     }
-    return { query, text: filters.length ? words.join(" ") : query, filters, usesAuthorName };
+    return { query, text: filters.length ? words.join(" ") : query, filters, names };
 }
 
 function searchPredicate(field: string, value: string, namedLocations: boolean, byAuthorName: boolean): SearchPredicate | undefined {

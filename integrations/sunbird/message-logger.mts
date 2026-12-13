@@ -31,7 +31,7 @@ import {
 import {
     filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerInlineHistory,
     messageLoggerLiveExportText, messageLoggerLiveExportTitle, messageLoggerMaxQueryLength,
-    messageLoggerQueryUsesAuthorName, messageLoggerRedactedText, messageLoggerSearchableAuthor, normalizeMessageLoggerQuery,
+    messageLoggerQueryNames, messageLoggerRedactedText, messageLoggerSearchableAuthor, normalizeMessageLoggerQuery,
     type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -169,7 +169,7 @@ const maxEntries = 80;
 const maxPending = 64;
 const maxBatch = 100;
 const maxLiveExportBytes = 1_048_576;
-const namedAuthorSearch = { namedAuthors: true };
+const namedSearch = { namedAuthors: true, namedLocations: true };
 const exclusionsTitle = "Exclusions du journal";
 const inclusionsTitle = "Liste d’autorisation du journal";
 const inclusionFields = [{ key: "whitelistedIds", label: "Identifiants autorisés" }] as const;
@@ -688,30 +688,36 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const generation = view;
         const isCurrent = () => view === generation && stillOpen();
         const scope = live ? live.scope : stored.scope;
-        const search = scope.guildId !== null ? namedAuthorSearch : undefined;
+        const search = scope.guildId !== null ? namedSearch : undefined;
         const all = events();
         const entries = selection.messageId ? all.filter(entry => entry.messageId === selection.messageId) : [...all];
-        const named = search && messageLoggerQueryUsesAuthorName(selection.filter.query ?? "", search);
-        const authors = named
+        const names = search && messageLoggerQueryNames(selection.filter.query ?? "", search);
+        const namedLocation = names?.channelName || names?.guildName;
+        const authors = names?.authorNames
             ? [...new Set(entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))]
             : [];
         const hasEntries = () => live ? entries.every(entry => live.events.includes(entry)) : !!archive?.matchesStored(stored, Date.now());
-        const readNames = scope.guildId !== null && authors.length
+        const readNames = entries.length && (namedLocation || authors.length)
             ? () => archiveChannelLocation(scope, scope, authors)
             : undefined;
         if (readNames) {
             void readNames().then(location => {
                 if (!isCurrent()) return;
-                draw(location?.authorNames && hasEntries() ? location : undefined);
+                draw(hasEntries() ? location : undefined);
             }, () => { if (isCurrent()) draw(); });
         } else draw();
 
         function draw(location?: MessageLogLocation) {
             try {
-                const authorizeNames = location?.authorNames && readNames ? async () => {
+                const hasLocationNames = (!names?.channelName || location?.channelName !== undefined)
+                    && (!names?.guildName || location?.guildName !== undefined);
+                const authorizeNames = location && readNames ? async () => {
                     if (!isCurrent() || !hasEntries()) return false;
                     const current = await readNames();
-                    return isCurrent() && hasEntries() && !!current && sameMessageLogAuthorNames(location.authorNames, current.authorNames);
+                    return isCurrent() && hasEntries() && !!current
+                        && (!names?.channelName || current.channelName === location.channelName)
+                        && (!names?.guildName || current.guildName === location.guildName)
+                        && (!names?.authorNames || sameMessageLogAuthorNames(location.authorNames, current.authorNames));
                 } : undefined;
                 const refresh = (next: number, nextSelection = selection) => {
                     if (isCurrent()) render(events, stillOpen, next, nextSelection, source);
@@ -736,7 +742,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 };
                 const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                     ...diffOptions,
-                    scope: { ...scope, authorNames: location?.authorNames },
+                    scope: { ...scope, ...location },
                     search,
                     pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
                     eraseFrom: live ? "live" : undefined,
@@ -755,7 +761,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 };
                 if (ui.supportsRevocablePageInput === true) spec.sections.push({
                     type: "text", text: messageLoggerLabel(language, "searchHelp")
-                        + (search ? "\n" + messageLoggerLabel(language, "authorNameSearchHelp") : "")
+                        + (search ? "\n" + messageLoggerLabel(language, "nameSearchHelp") : "")
                 }, {
                     type: "input", label: messageLoggerLabel(language, "search"), maxLength: messageLoggerMaxQueryLength,
                     onSubmit(value) {
@@ -785,8 +791,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     refresh(0, { ...selection, filter: { kind: selection.filter.kind } });
                 } });
                 spec.sections.push({ type: "buttons", buttons: controls });
-                if (stored && offer) spec.sections.push({ type: "buttons", buttons: [{
-                    label: archiveExportTitle, onPress() { void exportSavedSnapshot({ snapshot: stored, isDisplayed: isCurrent }); }
+                if (stored && offer && hasLocationNames) spec.sections.push({ type: "buttons", buttons: [{
+                    label: archiveExportTitle, onPress() { void exportSavedSnapshot({ snapshot: stored, isDisplayed: isCurrent, authorizeNames }); }
                 }] });
                 if (archive && ui.supportsRevocablePageOnClose === true) spec.sections.push({ type: "buttons", buttons: [{
                     label: archiveClearAccountTitle, danger: true, onPress() { void clearAccountHistory(isCurrent); }
@@ -1011,14 +1017,18 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
     }
 
-    async function exportSavedSnapshot(request: Pick<SavedMessageExport, "snapshot" | "isDisplayed"> | SavedMessageExport) {
+    async function exportSavedSnapshot(request: (Pick<SavedMessageExport, "snapshot" | "isDisplayed"> & {
+        authorizeNames?(): Promise<boolean>;
+    }) | SavedMessageExport) {
         const { snapshot, isDisplayed } = request;
         const message = "messageId" in request ? request : undefined;
+        const authorizeNames = "authorizeNames" in request ? request.authorizeNames : undefined;
         if (!archive || !offer || liveExportOperation || archiveOperation || !isDisplayed()) return;
         const { scope } = snapshot;
         const ticket = archiveOperation = {};
         const current = () => archiveOperation === ticket && isDisplayed() && (!!message || sameLogScope(scope, selected()));
-        const verified = async () => current() && await (message ? message.authorize() : verifyMessageLogScope(cache, scope, true)) && current();
+        const verified = async () => current() && await (message ? message.authorize() : verifyMessageLogScope(cache, scope, true))
+            && (!authorizeNames || await authorizeNames()) && current();
         const notify = (text: string) => { if (current()) ui.toast?.(text); };
         const accessError = message ? "L’accès au salon ou la copie enregistrée a changé." : "Impossible de vérifier l’accès à ce salon.";
         let bytes: Uint8Array | undefined;
@@ -2014,7 +2024,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 case "afficher": {
                     if (!journal || !current(journal)) { context.reply("Démarre le journal pour ce salon."); break; }
                     const kind = context.options?.type ?? "all";
-                    const query = normalizeMessageLoggerQuery(context.options?.recherche ?? "", scope.guildId !== null ? namedAuthorSearch : undefined);
+                    const query = normalizeMessageLoggerQuery(context.options?.recherche ?? "", scope.guildId !== null ? namedSearch : undefined);
                     if (!isMessageLoggerHistoryKind(kind) || query === undefined) {
                         context.reply("Ce filtre est indisponible.");
                         break;
