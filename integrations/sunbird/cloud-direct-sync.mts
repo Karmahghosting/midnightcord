@@ -40,6 +40,7 @@ const settingsOnlyMode: Partial<Record<SunbirdCloudMode, SunbirdCloudMode>> = {
 type CloudSession = ReturnType<typeof createSunbirdCloudCrypto>;
 type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
 type DirectMode = SunbirdCloudMode | "manual";
+type AutomaticCheck = "synced" | "empty" | "retry";
 interface PendingWrite {
     plugins: SunbirdPreferences;
     canSend?(): boolean;
@@ -133,7 +134,9 @@ export function registerSunbirdCloudDirect<Baseline>(
         settings: Baseline;
         actionOpen?: boolean;
         cancelWasmRestore?(): void;
-        receiving?: Promise<boolean>;
+        receiving?: Promise<AutomaticCheck | undefined>;
+        lastAutomaticCheck?: { at: number; result: "synced" | "empty"; };
+        automaticRetry?: boolean;
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
         nonceSource?: SunbirdCloudNonceSource;
         unacknowledged?: { revision: string; pending: PendingWrite; };
@@ -520,10 +523,11 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function receive(current: Session) {
         const { entries } = await current.cloud.getManifest();
-        if (!isCurrent(current)) return true;
+        if (!isCurrent(current)) return;
 
         let success = true;
         const settingsEntry = entries.find(entry => entry.key === "settings");
+        const cssEntry = current.css ? entries.find(entry => entry.key === "quickCss") ?? null : null;
         if (settingsEntry) {
             try { await applySettings(current, settingsEntry); }
             catch (error) {
@@ -541,7 +545,6 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
 
         if (isCurrent(current) && current.css) {
-            const cssEntry = entries.find(entry => entry.key === "quickCss") ?? null;
             const active = () => isCurrent(current) && (!current.cssCheckpoint || ownsRememberedProfile(current));
             try { await current.css(current.cloud, current.crypto, cssEntry, current.nonceSource, active, undefined, current.cssCheckpoint); }
             catch (error) {
@@ -549,32 +552,46 @@ export function registerSunbirdCloudDirect<Baseline>(
                 success = false;
             }
         }
-        return success;
+        if (!success) return "retry";
+        return settingsEntry || cssEntry ? "synced" : "empty";
     }
 
-    async function poll(current: Session) {
-        let hadError = false;
-        while (isCurrent(current)) {
-            let success = current.actionOpen === true;
+    function checkAutomaticSync(current: Session) {
+        if (current.receiving) return current.receiving;
+        const receiving = (async () => {
+            let result: AutomaticCheck | undefined;
             try {
-                if (!success) {
-                    current.receiving = receive(current);
-                    success = await current.receiving;
-                }
-            }
-            catch (error) {
-                if (!isCurrent(current)) break;
+                result = await receive(current);
+            } catch (error) {
+                if (!isCurrent(current)) return;
                 if (isUnauthorized(error)) {
                     stop();
                     status("La clé a été refusée. La synchronisation Cloud directe est arrêtée.");
                     return;
                 }
+                result = "retry";
             }
-            finally { current.receiving = undefined; }
+            if (!isCurrent(current) || !result) return;
+            if (result === "retry") {
+                if (!current.automaticRetry) status("Certains échanges Cloud ont échoué. Nouvel essai automatique.");
+                current.automaticRetry = true;
+            } else {
+                current.lastAutomaticCheck = { at: Date.now(), result };
+                current.automaticRetry = false;
+            }
+            return result;
+        })().finally(() => {
+            if (current.receiving === receiving) current.receiving = undefined;
+        });
+        current.receiving = receiving;
+        return receiving;
+    }
+
+    async function poll(current: Session) {
+        while (isCurrent(current)) {
+            if (!current.actionOpen) await checkAutomaticSync(current);
             if (!isCurrent(current)) break;
-            if (!success && !hadError) status("Certains échanges Cloud ont échoué. Nouvel essai automatique.");
-            hadError = !success;
-            try { await host.sleep(Math.min(hadError ? pollMs * 2 : pollMs, Math.max(0, current.deadline - Date.now()))); }
+            try { await host.sleep(Math.min(current.automaticRetry ? pollMs * 2 : pollMs, Math.max(0, current.deadline - Date.now()))); }
             catch { break; }
         }
         if (session === current) {
@@ -591,6 +608,41 @@ export function registerSunbirdCloudDirect<Baseline>(
         const { ui } = host;
         return typeof ui.currentPlace === "function"
             && resolveSunbirdCommandAccount(ui, { currentUserId: current.accountId }) === current.accountId;
+    }
+
+    async function synchronizeNow(current: Session) {
+        const active = () => isCurrent(current) && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
+        if (current.manual || current.actionOpen || !active()) return;
+        const wasRetrying = current.automaticRetry;
+        current.actionOpen = true;
+        try {
+            const result = await checkAutomaticSync(current);
+            if (!active()) return;
+            if (result === "synced") status("Vérification Cloud terminée.");
+            if (result === "empty") status("Aucune sauvegarde disponible pour les éléments synchronisés.");
+            if (result === "retry" && wasRetrying) status("Cloud toujours indisponible. Un nouvel essai reste prévu.");
+        } finally {
+            current.actionOpen = false;
+        }
+    }
+
+    function describeSync(current: Session) {
+        if (current.manual) return "Les transferts manuels sont activés pour cette session.";
+        const direction = current.uploadOnly ? "Envoi automatique" : current.nonceSource ? "Envoi et réception automatiques" : "Réception automatique";
+        const scope = current.css ? "réglages et QuickCSS" : "réglages";
+        const lines = [direction + " · " + scope];
+        if (current.receiving) lines.push("Vérification Cloud en cours.");
+        else if (current.automaticRetry) lines.push("Dernière vérification incomplète. Nouvel essai automatique prévu.");
+        else if (!current.lastAutomaticCheck) lines.push("En attente de la première vérification Cloud.");
+        const last = current.lastAutomaticCheck;
+        if (last) {
+            const date = new Date(last.at).toISOString().slice(0, 19).replace("T", " ");
+            lines.push("Dernière vérification réussie · " + date + " UTC");
+            if (last.result === "empty" && !current.automaticRetry && !current.receiving) {
+                lines.push("Aucune sauvegarde disponible pour les éléments synchronisés.");
+            }
+        }
+        return lines.join("\n\n");
     }
 
     function canDownloadWasm(current: Session) {
@@ -1157,6 +1209,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
         const active = () => isCurrent(current) && isSessionForeground(current);
         const actions = [
+            ...(!current.manual ? [{ label: "Synchroniser maintenant", onPress: () => synchronizeNow(current) }] : []),
             controls.historyButton, ...controls.manageButtons, ...controls.manualButtons,
             ...(current.rememberedProfile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
             controls.stopButton
@@ -1166,7 +1219,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         try {
             const choice = await host.ui.showSheet({
                 title: "Cloud Midnightcord",
-                text: "Choisis une action pour la synchronisation Cloud de ton compte Discord actif.",
+                text: describeSync(current),
                 options: [...actions.map(item => item.label), "Fermer"]
             });
             if (active()) action = actions[choice];

@@ -452,7 +452,8 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
         async fetch(url, init) {
             const route = new URL(url);
             requests.push({ path: route.pathname, method: init.method, authorization: init.headers.Authorization });
-            return { status: 200, ok: true, text: () => JSON.stringify(route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload) };
+            const response = { status: 200, ok: true, text: () => JSON.stringify(route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload) };
+            return identity.respond?.(route.pathname, response) ?? response;
         },
         sleep: identity.sleep ?? (() => new Promise(() => {})),
         ui: {
@@ -568,6 +569,96 @@ test("a stale recovery action cannot use a different account or a replaced prote
         assert.equal(f.direct.isActive(), false);
         assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
         assert.deepEqual(f.storage.get(profileKey(owner)), ["replaced", "pending"].includes(change) ? replacement : f.stored);
+    }
+});
+
+test("native Cloud settings report an interrupted automatic check and retry immediately in the existing mode", async t => {
+    let remote = "offline";
+    const delays = [];
+    const f = nativeRecovery(t, undefined, undefined, {
+        sleep(ms) {
+            delays.push(ms);
+            return new Promise(() => {});
+        },
+        respond(path, response) {
+            if (remote === "offline") throw new Error("Offline fixture");
+            if (remote === "empty" && path === manifestPath) {
+                return { ...response, text: () => JSON.stringify({ schema: 1, entries: [] }) };
+            }
+            return response;
+        }
+    });
+    f.allowUnlock();
+    await f.direct.resumeOnStartup();
+    await pause();
+
+    const interrupted = f.direct.openNativeSettings();
+    const menu = f.prompts.at(-1);
+    assert.match(menu.sheet.text, /Envoi et réception automatiques · réglages/);
+    assert.match(menu.sheet.text, /Dernière vérification incomplète/);
+    assert.doesNotMatch(menu.sheet.text, /Dernière vérification réussie/);
+    assert.deepEqual(delays, [120_000]);
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath]);
+    remote = "available";
+    menu.choose(menu.sheet.options.indexOf("Synchroniser maintenant"));
+    await interrupted;
+
+    assert.equal(f.toasts.at(-1), "Vérification Cloud terminée.");
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, manifestPath, itemPath]);
+    assert.ok(f.requests.every(request => request.method === "GET" && request.authorization === authorization));
+    assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+    const successful = f.direct.openNativeSettings();
+    const success = f.prompts.at(-1);
+    assert.match(success.sheet.text, /Dernière vérification réussie · \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+    assert.doesNotMatch(success.sheet.text, /incomplète|Aucune sauvegarde/);
+
+    remote = "empty";
+    success.choose(success.sheet.options.indexOf("Synchroniser maintenant"));
+    await successful;
+    assert.match(f.toasts.at(-1), /Aucune sauvegarde disponible/);
+    const noBackup = f.direct.openNativeSettings();
+    assert.match(f.prompts.at(-1).sheet.text, /Aucune sauvegarde disponible/);
+    f.prompts.at(-1).choose(-1);
+    await noBackup;
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, manifestPath, itemPath, manifestPath]);
+    assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
+});
+
+test("an immediate native Cloud check reuses the active poll and reports only for the same foreground account", async t => {
+    for (const change of ["same account", "switch during request", "switch before selection", "replacement profile"]) {
+        await t.test(change, async t => {
+            const pending = Promise.withResolvers();
+            const f = nativeRecovery(t, undefined, undefined, {
+                async respond(path, response) {
+                    if (path === manifestPath) await pending.promise;
+                    return response;
+                }
+            });
+            f.allowUnlock();
+            await f.direct.resumeOnStartup();
+            await pause();
+            const opening = f.direct.openNativeSettings();
+            const menu = f.prompts.at(-1);
+            assert.match(menu.sheet.text, /Vérification Cloud en cours/);
+
+            if (change === "switch before selection") f.setAccount(other);
+            const replacement = { ...f.stored, protectedKey: "ff" };
+            if (change === "replacement profile") f.storage.set(profileKey(owner), replacement);
+            menu.choose(menu.sheet.options.indexOf("Synchroniser maintenant"));
+            await pause();
+            assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath]);
+            if (change === "switch during request") f.setAccount(other);
+            pending.resolve();
+            await opening;
+            await pause();
+
+            if (change === "same account") assert.equal(f.toasts.at(-1), "Vérification Cloud terminée.");
+            else assert.doesNotMatch(f.toasts.join("\n"), /Vérification Cloud terminée/);
+            assert.deepEqual(f.requests.map(({ path }) => path),
+                change.startsWith("switch") ? [manifestPath] : [manifestPath, itemPath]);
+            assert.deepEqual(f.storage.get(profileKey(owner)), change === "replacement profile" ? replacement : f.stored);
+            assert.equal(f.storage.get(profileKey(other)), undefined);
+        });
     }
 });
 
