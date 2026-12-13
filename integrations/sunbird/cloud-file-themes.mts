@@ -23,6 +23,44 @@ export type InstallLocalCss = (accountId: string, filename: string, css: Uint8Ar
 type Sheet = { title: string; text: string; options: string[]; };
 type Outcome = "applied" | "cancelled" | "stale" | "failed";
 
+export function prepareCloudBaseTheme(themes: Partial<VencordInstalledThemeHost> | undefined) {
+    if (typeof themes?.supported !== "function" || typeof themes.list !== "function" || typeof themes.apply !== "function") return;
+    const supported = themes.supported.bind(themes);
+    const list = themes.list.bind(themes);
+    const apply = themes.apply.bind(themes);
+    const clear = typeof themes.clear === "function" ? themes.clear.bind(themes) : undefined;
+
+    function read(active: () => boolean) {
+        if (!active() || !supported()) return;
+        const rows = list();
+        if (!Array.isArray(rows) || !active()) return;
+        const installed = new Set<string>();
+        let current: string | null = null;
+        for (const row of rows) {
+            if (!row || typeof row.id !== "string" || typeof row.active !== "boolean" || installed.has(row.id)) return;
+            installed.add(row.id);
+            if (!row.active) continue;
+            if (current !== null || !readSunbirdThemeSelection([row.id])?.length) return;
+            current = row.id;
+        }
+        return { current, installed };
+    }
+
+    return {
+        read,
+        apply(expected: string | null, id: string | null, active: () => boolean) {
+            const latest = read(active);
+            if (!latest || !active()) return "stale";
+            if (latest.current !== expected) return "local_changed";
+            if (id === expected) return "applied";
+            if (id === null ? !clear : !latest.installed.has(id)) return "unavailable";
+            if (id === null) clear!();
+            else apply(id);
+            return read(active)?.current === id ? "applied" : "unconfirmed";
+        }
+    };
+}
+
 export async function installVencordLocalThemes(
     files: readonly VencordSettingsFile[],
     accountId: string,

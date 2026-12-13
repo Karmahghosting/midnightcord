@@ -7,7 +7,7 @@ import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import { createSunbirdCloudCrypto, decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
-import type { InstallLocalCss, VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
+import { prepareCloudBaseTheme, type InstallLocalCss, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload, type SunbirdDownloadedSetting } from "./cloud-manual-download.mjs";
@@ -32,6 +32,8 @@ const manageTitle = "Gérer les sauvegardes Cloud";
 const pauseTitle = "Mettre la synchronisation en pause";
 const unlinkTitle = "Dissocier cet appareil";
 const quickCssOnlyTitle = "Recevoir uniquement le QuickCSS";
+const followThemesTitle = "Activer la réception automatique des thèmes";
+const stopThemesTitle = "Arrêter la réception automatique des thèmes";
 const lifetimeMs = 30 * 60_000;
 const pollMs = 60_000;
 const maxKeyFileBytes = 64;
@@ -45,6 +47,8 @@ type Cloud = ReturnType<typeof createSunbirdCloudJsonClient>;
 type DirectMode = SunbirdCloudMode | "manual";
 type AutomaticCheck = "synced" | "empty" | "retry";
 type ResumeResult = "waiting" | "settled";
+type ThemeRevision = Pick<CloudManifestEntry, "version" | "etag">;
+type ThemeFollow = ThemeRevision & { local: string | null; };
 interface PendingWrite {
     plugins: SunbirdPreferences;
     canSend?(): boolean;
@@ -144,6 +148,9 @@ export function registerSunbirdCloudDirect<Baseline>(
         deadline: number;
         settings?: { baseline: Baseline; };
         actionOpen?: boolean;
+        synchronizingFromSettings?: boolean;
+        themeFollow?: ThemeFollow;
+        themeFollowNotice?: string;
         cancelWasmRestore?(): void;
         receiving?: Promise<AutomaticCheck | undefined>;
         pinDmsReceiveEnabled?: boolean;
@@ -168,6 +175,7 @@ export function registerSunbirdCloudDirect<Baseline>(
     let startup: object | undefined;
     let setup: object | undefined;
     const remembered = host.remembered;
+    const baseTheme = prepareCloudBaseTheme(host.themes);
     const teamsListeners = new Set<(accountId: string) => void>();
     const teamsEndListeners = new Set<(accountId: string) => void>();
     const publicationRevocationListeners = new Set<(accountId: string) => void>();
@@ -580,6 +588,100 @@ export function registerSunbirdCloudDirect<Baseline>(
         current.unacknowledged = undefined;
     }
 
+    function themeFollowAvailable(current: Session) {
+        return Boolean(baseTheme && current.settings && !current.manual && !current.uploadOnly);
+    }
+
+    function themeFollowScope(current: Session) {
+        return themeFollowAvailable(current) && isCurrent(current) && isSessionForeground(current)
+            && (!current.rememberedProfile || ownsRememberedProfile(current));
+    }
+
+    function stopThemeFollow(current: Session, message: string) {
+        current.themeFollow = undefined;
+        current.themeFollowNotice = message;
+        status(message);
+    }
+
+    function sameThemeRevision(first: ThemeRevision | undefined, second: ThemeRevision) {
+        return first?.version === second.version && first.etag === second.etag;
+    }
+
+    async function applyAutomaticTheme(current: Session, entry: CloudManifestEntry | undefined) {
+        const follow = current.themeFollow;
+        if (!baseTheme || !follow) return;
+        const active = () => current.themeFollow === follow && themeFollowScope(current)
+            && (!current.actionOpen || current.synchronizingFromSettings === true);
+        if (!active()) return;
+        let local;
+        try { local = baseTheme.read(active); } catch { }
+        if (!active()) return;
+        if (!local || local.current !== follow.local) {
+            return stopThemeFollow(current, "Réception des thèmes arrêtée. Le thème local a changé ou n’a pas pu être vérifié.");
+        }
+        if (!entry || entry.version < follow.version || (entry.version === follow.version && entry.etag !== follow.etag)) {
+            return stopThemeFollow(current, "Réception des thèmes arrêtée. La version Cloud n’a pas pu être confirmée.");
+        }
+        if (sameThemeRevision(entry, follow)) return;
+        const snapshot = current.settingsSnapshot;
+        if (snapshot?.revision !== entry.etag) return;
+        const id = snapshot.baseThemeDisabled ? null : snapshot.singleBaseTheme;
+        if (id === undefined || (id !== null && !local.installed.has(id))) {
+            return stopThemeFollow(current, "Réception des thèmes arrêtée. Cette sauvegarde ne désigne pas un seul thème local installé.");
+        }
+        if (id !== follow.local) {
+            if (current.rememberedProfile && (!await checkRememberedOwner(current) || !active())) return;
+            // Confirm the exact current revision again before changing a native setting.
+            const latest = (await current.cloud.getManifest()).entries.find(item => item.key === "settings");
+            if (!active() || !sameThemeRevision(latest, entry)) return;
+            let result;
+            try { result = baseTheme.apply(follow.local, id, active); } catch { }
+            if (!active()) return;
+            if (result !== "applied") {
+                return stopThemeFollow(current, "Réception des thèmes arrêtée. Sunbird n’a pas confirmé le changement du thème local.");
+            }
+            status(id === null ? "Thème de base désactivé · Cloud v" + entry.version : "Thème Cloud activé · v" + entry.version);
+        }
+        current.themeFollow = { version: entry.version, etag: entry.etag, local: id };
+    }
+
+    async function enableThemeFollow(current: Session) {
+        const active = () => themeFollowScope(current);
+        if (!baseTheme || current.actionOpen || current.themeFollow || !active()) return;
+        current.actionOpen = true;
+        try {
+            await current.receiving;
+            if (!active()) return;
+            const initial = baseTheme.read(active);
+            if (!initial) return status("Impossible de vérifier le thème local dans Sunbird.");
+            const latest = (await current.cloud.getManifest()).entries.find(entry => entry.key === "settings");
+            if (!active()) return;
+            if (!latest) return status("Aucune sauvegarde de réglages Cloud n’est disponible.");
+            if (current.settingsSnapshot?.revision !== latest.etag) {
+                await readSunbirdCloudSettingsSnapshot(current.cloud, current.crypto, latest, current.accountId);
+            }
+            if (!active()) return;
+            const choice = await host.ui.showSheet({
+                title: followThemesTitle,
+                text: "À partir de la prochaine version après v" + latest.version
+                    + ", Midnightcord appliquera un thème déjà installé ou sa désactivation explicite. Le thème actuel est conservé jusqu’à cette prochaine version."
+                    + "\n\nCe choix s’arrête à la fermeture de cette session Cloud. Un changement local du thème arrête aussi la réception des thèmes.",
+                options: ["Activer pour cette session", "Annuler"]
+            });
+            if (choice !== 0 || !active()) return;
+            if (current.rememberedProfile && (!await checkRememberedOwner(current) || !active())) return;
+            const confirmed = (await current.cloud.getManifest()).entries.find(entry => entry.key === "settings");
+            if (!active()) return;
+            if (!sameThemeRevision(confirmed, latest) || baseTheme.read(active)?.current !== initial.current) {
+                return status("La sauvegarde ou le thème local a changé. Rouvre les réglages Cloud.");
+            }
+            current.themeFollow = { version: latest.version, etag: latest.etag, local: initial.current };
+            current.themeFollowNotice = undefined;
+            status("Réception automatique des thèmes activée à partir de la sauvegarde Cloud v" + latest.version + ".");
+        } catch { if (active()) status("Impossible de vérifier la sauvegarde pour la réception des thèmes."); }
+        finally { current.actionOpen = false; }
+    }
+
     async function receive(current: Session) {
         const { entries } = await current.cloud.getManifest();
         if (!isCurrent(current)) return;
@@ -600,6 +702,14 @@ export function registerSunbirdCloudDirect<Baseline>(
                 current.unacknowledged = undefined;
                 current.settingsCheckpoint?.progress.clear();
                 if (current.settingsCheckpoint && !await current.settingsCheckpoint.save()) success = false;
+            }
+        }
+
+        if (isCurrent(current) && current.themeFollow) {
+            try { await applyAutomaticTheme(current, settingsEntry); }
+            catch (error) {
+                if (isUnauthorized(error)) throw error;
+                success = false;
             }
         }
 
@@ -675,6 +785,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (current.manual || current.actionOpen || !active()) return;
         const wasRetrying = current.automaticRetry;
         current.actionOpen = true;
+        current.synchronizingFromSettings = true;
         try {
             const result = await checkAutomaticSync(current);
             if (!active()) return;
@@ -682,6 +793,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             if (result === "empty") status("Aucune sauvegarde disponible pour les éléments synchronisés.");
             if (result === "retry" && wasRetrying) status("Cloud toujours indisponible. Un nouvel essai reste prévu.");
         } finally {
+            current.synchronizingFromSettings = false;
             current.actionOpen = false;
         }
     }
@@ -691,6 +803,8 @@ export function registerSunbirdCloudDirect<Baseline>(
         const direction = current.uploadOnly ? "Envoi automatique" : current.nonceSource ? "Envoi et réception automatiques" : "Réception automatique";
         const scope = !current.settings ? "QuickCSS uniquement" : current.css ? "réglages et QuickCSS" : "réglages";
         const lines = [direction + " · " + scope];
+        if (current.themeFollow) lines.push("Thème de base · Réception automatique depuis la version " + current.themeFollow.version + ".");
+        else if (current.themeFollowNotice) lines.push(current.themeFollowNotice);
         if (current.receiving) lines.push("Vérification Cloud en cours.");
         else if (current.automaticRetry) lines.push("Dernière vérification incomplète. Nouvel essai automatique prévu.");
         else if (!current.lastAutomaticCheck) lines.push("En attente de la première vérification Cloud.");
@@ -1304,6 +1418,11 @@ export function registerSunbirdCloudDirect<Baseline>(
         const active = () => isCurrent(current) && isSessionForeground(current);
         const actions = [
             ...(!current.manual ? [{ label: "Synchroniser maintenant", onPress: () => synchronizeNow(current) }] : []),
+            ...(themeFollowAvailable(current) ? [current.themeFollow
+                ? { label: stopThemesTitle, onPress() {
+                    if (themeFollowScope(current)) stopThemeFollow(current, "Réception automatique des thèmes arrêtée.");
+                } }
+                : { label: followThemesTitle, onPress: () => enableThemeFollow(current) }] : []),
             controls.historyButton, ...controls.manageButtons, ...controls.manualButtons,
             ...(current.rememberedProfile ? [{ label: pauseTitle, onPress: () => pauseSync(current) }] : []),
             controls.stopButton

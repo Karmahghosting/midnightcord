@@ -97,17 +97,22 @@ function settingsSnapshot(backup: unknown, accountId?: string) {
         if (pins && "invalid" in pins) unsupportedSettings.push(pinDmsCloudField.key);
         else if (pins) (preferences.PinDMs ??= {})[pinDmsCloudField.option] = pins.serialized;
     }
-    const baseThemeDisabled = Object.hasOwn(settings, "enabledThemes") && Array.isArray(settings.enabledThemes)
-        && settings.enabledThemes.length === 0 && ["themeLinks", "enabledThemeLinks"].every(key => {
-            const links = settings[key];
-            return !Object.hasOwn(settings, key) || (Array.isArray(links) && links.length === 0);
-        });
+    const rawThemes = settings.enabledThemes;
+    const enabledThemes = readSunbirdThemeSelection(rawThemes);
+    const hasLocalSelection = Object.hasOwn(settings, "enabledThemes") && Array.isArray(rawThemes);
+    const noOnlineThemes = ["themeLinks", "enabledThemeLinks"].every(key => {
+        const links = settings[key];
+        return !Object.hasOwn(settings, key) || (Array.isArray(links) && links.length === 0);
+    });
+    const baseThemeDisabled = hasLocalSelection && rawThemes.length === 0 && noOnlineThemes;
+    const singleBaseTheme = hasLocalSelection && rawThemes.length === 1 && noOnlineThemes ? enabledThemes?.[0] : undefined;
     const equicordThemes = readEquicordThemeReferences(settings.enabledThemeLinks, settings.themeLinks);
     return {
         preferences,
-        enabledThemes: readSunbirdThemeSelection(settings.enabledThemes),
+        enabledThemes,
         ...(equicordThemes.length && { equicordThemes }),
         ...(baseThemeDisabled && { baseThemeDisabled: true as const }),
+        ...(singleBaseTheme && { singleBaseTheme }),
         ...(unsupportedSettings.length && { unsupportedSettings })
     };
 }
