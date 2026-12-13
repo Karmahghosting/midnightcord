@@ -700,6 +700,42 @@ test("the built desktop bundle restores FastPing and inserts a mention through t
     assert.deepEqual(changes, [{ accountId: account, channelId: "223456789012345678", text: "<@523456789012345678>" }]);
 });
 
+test("QuickMention is available in desktop settings without commands and only inserts the offered author", async () => {
+    const changes = [];
+    const channelId = "223456789012345678";
+    const guildId = "323456789012345678";
+    const messageId = "423456789012345678";
+    const authorId = "523456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false,
+        replyDrafts: { async insertComposerForForeground(change) { changes.push({ ...change }); return true; } }
+    });
+    const context = {
+        currentUserId: account, channelId, guildId, messageId,
+        message: { id: messageId, channel_id: channelId, guild_id: guildId, type: 0, author: { id: authorId } }
+    };
+    const action = f.messageActions.find(entry => entry.label === "Mentionner l’auteur");
+    const toggle = f.descriptor.quickMentionEnabled;
+    assert.equal(toggle.default, false);
+    assert.equal(action.visible(context), false);
+    f.values.quickMentionEnabled = true;
+    toggle.onChange();
+    assert.equal(action.visible({ ...context, message: { ...context.message, flags: 64 } }), false);
+    assert.equal(action.visible({ ...context, channelId: guildId }), false);
+    assert.equal(action.visible(context), true);
+    await action.onPress({ ...context, message: { ...context.message, author: { id: account } } });
+    assert.deepEqual(changes, []);
+    assert.equal(action.visible(context), true);
+    await action.onPress(context);
+    await action.onPress(context);
+    assert.deepEqual(changes, [{ accountId: account, channelId, text: "<@523456789012345678> " }]);
+    assert.equal(action.visible(context), true);
+    f.switchAccount(guildId);
+    f.switchAccount(account);
+    await action.onPress(context);
+    assert.equal(changes.length, 1);
+});
+
 test("the built desktop bundle restores the incoming translation settings without starting a session", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         cacheUi: true, nativePageInput: true,

@@ -65,6 +65,7 @@ import { registerPreviewMessage } from "./preview-message.mts";
 import { registerPrivacyShield } from "./privacy-shield.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerOpenInApp } from "./open-in-app.mts";
+import { registerQuickMention } from "./quick-mention.mts";
 import { registerQuickReply } from "./quick-reply.mts";
 import { registerQuietHoursAlerts } from "./quiet-hours-alerts.mts";
 import { registerQuoter } from "./quoter.mts";
@@ -204,6 +205,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [privacyShield?.module, "privacyShieldEnabled"],
+        [registerQuickMention(host, preferences.QuickMention), "quickMentionEnabled"],
         [registerQuickReply(host, preferences.QuickReply, noReplyMention?.defaultMention), "quickReplyEnabled"],
         [quietHours?.module, "quietHoursAlertsEnabled"],
         [noReplyMention, "noReplyMentionEnabled"],
