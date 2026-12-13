@@ -124,8 +124,11 @@ test("uses scoped voice and Spotify activity, with live share timing and stale c
     assert.equal(f.currentPanel().title, "Appel Discord");
     f.emit("voice", ownVoice({ channel_id: null }));
     assert.equal(f.currentPanel().title, "Test audio");
-    assert.equal(f.island.presentPlayback({ ...spotify, playing: false }), false);
+    f.set("dynamicIslandeSpotifyPanel", false);
+    assert.equal(f.island.presentPlayback({ ...spotify, playing: false }), true);
     await f.advance(30_000);
+    assert.equal(f.currentPanel(), undefined);
+    assert.equal(f.island.presentPlayback({ ...spotify, playing: false }), true);
     assert.equal(f.currentPanel(), undefined);
     f.switchTo(other);
     assert.equal(f.island.presentPlayback(spotify), false);
