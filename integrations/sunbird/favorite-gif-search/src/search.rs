@@ -264,6 +264,11 @@ pub fn canonical_public_url(url: &str) -> Option<String> {
     PublicLink::parse(url).map(|link| link.url)
 }
 
+pub fn favorite_position(gifs: &[Gif], picker_url: &str) -> Option<usize> {
+    let url = canonical_public_url(picker_url)?;
+    gifs.iter().position(|gif| gif.url() == url)
+}
+
 pub fn library<R>(rows: Vec<R>, convert: impl Fn(R) -> Option<Gif>) -> Result<Vec<Gif>, LibraryError> {
     if rows.len() > MAX_ROWS { return Err(LibraryError::TooMany); }
     let had_rows = !rows.is_empty();
@@ -371,6 +376,19 @@ mod tests {
         assert_eq!(results.iter().map(Gif::url).collect::<Vec<_>>(), ["https://x.com/1", "https://x.com/2"]);
         assert_eq!(library(vec!["https://localhost/fake"], convert), Err(LibraryError::NoPublicLinks));
         assert_eq!(library(vec!["https://x.com/1"; MAX_ROWS + 1], convert), Err(LibraryError::TooMany));
+    }
+
+    #[test]
+    fn picker_match_requires_the_favorite_post_url_and_ignores_preview_metadata() {
+        let gifs = [
+            Gif::new("https://tenor.com/view/cat", "https://media.tenor.com/cat.gif", 200, 100).unwrap(),
+            gif("https://tenor.com/view/dog?locale=fr"),
+        ];
+        assert_eq!(favorite_position(&gifs, "HTTPS://TENOR.COM./view/cat#picker"), Some(0));
+        assert_eq!(favorite_position(&gifs, "https://tenor.com/view/dog?locale=fr"), Some(1));
+        assert_eq!(favorite_position(&gifs, "https://tenor.com/view/dog?locale=en"), None);
+        assert_eq!(favorite_position(&gifs, "https://media.tenor.com/cat.gif"), None);
+        assert_eq!(favorite_position(&gifs, "https://cdn.discordapp.com/attachments/1/2/cat.gif?hm=secret"), None);
     }
 
     #[test]
