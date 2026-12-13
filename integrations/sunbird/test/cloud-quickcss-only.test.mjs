@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
@@ -14,6 +15,8 @@ const other = "223456789012345678";
 const cloudKey = cloudCrypto.createCloudKey();
 const authorization = "Bearer " + await cloudCrypto.deriveCloudAuthorization(cloudKey);
 const cloudMode = "Recevoir uniquement le QuickCSS";
+const sendMode = "Envoyer uniquement le QuickCSS";
+const syncMode = "Envoyer et recevoir uniquement le QuickCSS";
 const profileKey = id => "cloudDirectProfile.v1." + id;
 const blob = "af".repeat(278);
 const manifestPath = "/v1/cloud/manifest";
@@ -35,11 +38,21 @@ const settings = await item("settings", 4, '{"plugins":{"UnitConverter":{"myUnit
 const firstCss = await item("quickCss", 1, remoteCss);
 const secondCss = await item("quickCss", 2, resumedCss);
 
-function fixture(t, { records = new Map(), cssSupported = true, nativeSupported = true, initialCss = "local {}", remote = firstCss, waitForCss } = {}) {
-    const prompts = [], toasts = [], requests = [], writes = [], keys = [], teamsEvents = [];
+function fixture(t, {
+    records = new Map(), cssSupported = true, canApplyCss = true, nativeSupported = true, nativeWriteSupported = true,
+    writesEnabled = false, initialCss = "local {}", remote = firstCss, waitForCss, beforeNonce, beforeAccount
+} = {}) {
+    const prompts = [], toasts = [], requests = [], writes = [], keys = [], teamsEvents = [], uploads = [];
     const selected = [];
+    const history = new Map();
     let activeAccount = owner;
     let css = initialCss;
+    function setRemote(next) {
+        remote = next;
+        if (next) history.set(next.entry.version, next);
+    }
+    if (remote?.entry.version > 1) history.set(1, firstCss);
+    setRemote(remote);
     const native = createSunbirdNativeCloud({
         async load() { return 7; },
         call(id, name, argument) {
@@ -48,9 +61,13 @@ function fixture(t, { records = new Map(), cssSupported = true, nativeSupported 
                 keys.push([name]);
                 return nativeSupported ? "1" : undefined;
             }
+            if (name === "midnightcord_cloud_supports_quickcss_only_write") {
+                keys.push([name]);
+                return nativeWriteSupported ? "1" : undefined;
+            }
             const [account, mode, value] = argument.split(":");
             keys.push([name, account, mode]);
-            if (account !== owner || mode !== "cssOnly" || !nativeSupported) return;
+            if (account !== owner || (mode === "cssOnly" ? !nativeSupported : !nativeWriteSupported || !["pushCssOnly", "writeCssOnly"].includes(mode))) return;
             if (name === "midnightcord_cloud_protect" && value === cloudKey) return blob;
             if (name === "midnightcord_cloud_unprotect" && value === blob) return cloudKey;
         }
@@ -60,23 +77,32 @@ function fixture(t, { records = new Map(), cssSupported = true, nativeSupported 
         set: (key, value) => records.set(key, structuredClone(value)),
         delete: key => records.delete(key),
         keys: () => [...records.keys()]
-    }, native, async () => ({ id: activeAccount }));
+    }, native, async () => {
+        await beforeAccount?.();
+        return { id: activeAccount };
+    });
     const direct = registerSunbirdCloudDirect({
         remembered,
         commands: { register() {} },
         themes: cssSupported ? {
             supported: () => true,
             quickCss: () => css,
-            setQuickCss(value, expected) {
+            setQuickCss: canApplyCss ? (value, expected) => {
                 assert.equal(expected, css);
                 css = value;
                 writes.push(value);
                 return true;
-            },
+            } : undefined,
             list: () => assert.fail("This scope cannot access themes"),
             apply: () => assert.fail("This scope cannot activate a theme")
         } : undefined,
-        prepareNonceSource: () => assert.fail("This scope cannot prepare writes"),
+        async prepareNonceSource() {
+            assert.ok(writesEnabled, "This scope cannot prepare writes");
+            return () => {
+                beforeNonce?.();
+                return randomBytes(12);
+            };
+        },
         prepareInitialSettings: () => assert.fail("This scope cannot read settings"),
         prepareSettingsDownload: () => assert.fail("This scope cannot download settings"),
         prepareWasmRestore: () => assert.fail("This scope cannot restore WASM settings"),
@@ -84,14 +110,31 @@ function fixture(t, { records = new Map(), cssSupported = true, nativeSupported 
         async fetch(url, init) {
             const path = new URL(url).pathname;
             requests.push({ path, method: init.method, authorization: init.headers.Authorization });
+            let status = 200;
             let body;
-            if (path === manifestPath) body = { schema: 1, entries: [settings.entry, remote.entry] };
-            else if (path === historyPath) body = { key: "quickCss", entries: [remote.entry, firstCss.entry].filter((entry, index, list) => list.indexOf(entry) === index) };
+            if (init.method === "PUT") {
+                assert.equal(path, cssPath);
+                assert.ok(writesEnabled, "This scope cannot write");
+                const match = remote?.entry.etag ?? "*";
+                assert.equal(init.headers["If-Match"], match);
+                const { data } = JSON.parse(init.body);
+                const bytes = Buffer.from(data, "base64url");
+                const checksum = await cloudCrypto.checksumBytes(bytes);
+                assert.equal(init.headers["X-Midnightcord-Checksum"], checksum);
+                const decoded = await cloudCrypto.decryptCloudPayload(cloudKey, bytes);
+                const version = (remote?.entry.version ?? 0) + 1;
+                status = remote ? 200 : 201;
+                body = { key: "quickCss", version, checksum, size: bytes.length, etag: `"${version}-${checksum}"`, updatedAt: firstCss.entry.updatedAt };
+                uploads.push({ css: decoded, match });
+                setRemote({ entry: body, data });
+            } else if (path === manifestPath) body = { schema: 1, entries: remote ? [settings.entry, remote.entry] : [settings.entry] };
+            else if (path === historyPath) body = { key: "quickCss", entries: [...history.values()].map(({ entry }) => entry).reverse() };
+            else if (path.startsWith(historyPath + "/")) body = history.get(Number(path.slice(historyPath.length + 1)));
             else if (path === cssPath) {
                 await waitForCss?.();
                 body = remote;
             } else assert.fail("Unexpected Cloud route " + path);
-            return { status: 200, ok: true, text: () => JSON.stringify(body) };
+            return { status, ok: true, text: () => JSON.stringify(body) };
         },
         sleep: () => new Promise(() => {}),
         ui: {
@@ -114,7 +157,9 @@ function fixture(t, { records = new Map(), cssSupported = true, nativeSupported 
     t.after(() => direct.stop());
 
     return {
-        direct, prompts, toasts, requests, writes, keys, teamsEvents, records,
+        direct, prompts, toasts, requests, writes, keys, teamsEvents, records, uploads, setRemote,
+        getRemote: () => remote,
+        edit: value => { css = value; },
         setAccount: account => { activeAccount = account; },
         currentCss: () => css,
         async settings(...choices) {
@@ -213,4 +258,119 @@ test("a stale QuickCSS receive cannot apply after account switch or profile repl
             assert.deepEqual(f.teamsEvents, []);
         });
     }
+});
+
+test("native settings can send and receive only QuickCSS, restore its history, and preserve offline conflicts", async t => {
+    const f = fixture(t, { writesEnabled: true });
+    await f.settings("Associer une clé existante", syncMode, "Reprendre sur ce PC");
+    await f.settings("Synchroniser maintenant");
+    assert.deepEqual(f.writes, [remoteCss]);
+    assert.deepEqual(f.uploads, []);
+    assert.deepEqual(f.keys, [
+        ["midnightcord_cloud_supports_quickcss_only_write"], ["midnightcord_cloud_protect", owner, "writeCssOnly"]
+    ]);
+
+    f.edit("local change {}");
+    await f.settings("Synchroniser maintenant");
+    assert.deepEqual(f.uploads, [{ css: "local change {}", match: firstCss.entry.etag }]);
+    const saved = f.getRemote();
+    assert.equal(saved.entry.version, 2);
+    await f.settings("Historique Cloud", "v1 · 2026-12-11 00:00 UTC", "Restaurer");
+    assert.deepEqual(f.uploads, [
+        { css: "local change {}", match: firstCss.entry.etag }, { css: remoteCss, match: saved.entry.etag }
+    ]);
+    assert.deepEqual(f.writes, [remoteCss, remoteCss]);
+    assert.equal(f.currentCss(), remoteCss);
+    assert.deepEqual(Object.keys(f.records.get(profileKey(owner)).checkpoints), ["quickCss"]);
+    assert.deepEqual(f.teamsEvents, []);
+    assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+    f.direct.stop();
+
+    const awayCss = await item("quickCss", 4, "remote change {}");
+    const resumed = fixture(t, { writesEnabled: true, records: f.records, initialCss: "offline edit {}", remote: awayCss });
+    await resumed.direct.resumeOnStartup(owner);
+    await resumed.settings("Synchroniser maintenant");
+    assert.equal(resumed.currentCss(), "offline edit {}");
+    assert.deepEqual(resumed.writes, []);
+    assert.deepEqual(resumed.uploads, []);
+    assert.ok(resumed.toasts.some(value => /QuickCSS a divergé/.test(value)));
+    assert.deepEqual(resumed.keys, [["midnightcord_cloud_unprotect", owner, "writeCssOnly"]]);
+    assert.deepEqual(resumed.teamsEvents, []);
+});
+
+test("QuickCSS-only upload works without a theme writer and requires confirmation for the first backup", async t => {
+    const f = fixture(t, { writesEnabled: true, canApplyCss: false, remote: null });
+    await f.settings("Associer une clé existante", sendMode, "Reprendre sur ce PC");
+    await f.settings("Synchroniser maintenant");
+    assert.equal(f.getRemote(), null);
+    const menu = f.prompts.at(-1);
+    assert.match(menu.text, /Envoi automatique · QuickCSS uniquement/);
+    assert.deepEqual(menu.options, [
+        "Synchroniser maintenant", "Historique Cloud", "Envoyer le QuickCSS", "Mettre la synchronisation en pause",
+        "Arrêter la synchro Cloud directe", "Fermer"
+    ]);
+
+    await f.settings("Envoyer le QuickCSS", "Annuler");
+    assert.deepEqual(f.uploads, []);
+    await f.settings("Envoyer le QuickCSS", "Confirmer l’envoi");
+    assert.deepEqual(f.uploads, [{ css: "local {}", match: "*" }]);
+    const saved = f.getRemote();
+    f.edit("offline style {}");
+    f.direct.stop();
+
+    const resumed = fixture(t, {
+        writesEnabled: true, canApplyCss: false, records: f.records, initialCss: "offline style {}", remote: saved
+    });
+    await resumed.direct.resumeOnStartup(owner);
+    await resumed.settings("Synchroniser maintenant");
+    assert.deepEqual(resumed.keys, [["midnightcord_cloud_unprotect", owner, "pushCssOnly"]]);
+    assert.deepEqual(resumed.uploads, [{ css: "offline style {}", match: saved.entry.etag }]);
+    assert.deepEqual(resumed.writes, []);
+    assert.deepEqual(resumed.teamsEvents, []);
+    assert.deepEqual(Object.keys(f.records.get(profileKey(owner)).checkpoints), ["quickCss"]);
+    assert.doesNotMatch(JSON.stringify([...f.records]), /mcc1-|mc1\.|offline style|local \{\}/);
+});
+
+test("older DLL keeps QuickCSS writes session-only while its read-only profile remains separately protected", async t => {
+    const f = fixture(t, { writesEnabled: true, nativeWriteSupported: false });
+    await f.settings("Associer une clé existante", sendMode, "Annuler");
+    assert.deepEqual(f.prompts.at(-1).options, ["Pour cette session", "Annuler"]);
+    assert.deepEqual(f.requests, []);
+    await f.settings("Associer une clé existante", sendMode, "Pour cette session");
+    await f.settings("Synchroniser maintenant");
+    f.edit("temporary style {}");
+    await f.settings("Synchroniser maintenant");
+    assert.deepEqual(f.uploads, [{ css: "temporary style {}", match: firstCss.entry.etag }]);
+    assert.deepEqual(f.keys, Array.from({ length: 2 }, () => ["midnightcord_cloud_supports_quickcss_only_write"]));
+    assert.equal(f.records.size, 0);
+    f.direct.stop();
+    await f.settings("Associer une clé existante", cloudMode, "Reprendre sur ce PC");
+    assert.equal(f.records.get(profileKey(owner)).mode, "cssOnly");
+});
+
+test("the remembered QuickCSS writer rechecks local edits after its asynchronous account check", async t => {
+    let hold = false;
+    const accountCheck = Promise.withResolvers();
+    const continueCheck = Promise.withResolvers();
+    const f = fixture(t, {
+        writesEnabled: true,
+        beforeNonce() { hold = true; },
+        async beforeAccount() {
+            if (!hold) return;
+            accountCheck.resolve();
+            await continueCheck.promise;
+        }
+    });
+    await f.settings("Associer une clé existante", syncMode, "Reprendre sur ce PC");
+    await f.settings("Synchroniser maintenant");
+    f.edit("first revision {}");
+    const checking = f.settings("Synchroniser maintenant");
+    await accountCheck.promise;
+    f.edit("latest revision {}");
+    continueCheck.resolve();
+    await checking;
+    assert.deepEqual(f.uploads, []);
+    assert.ok(f.requests.every(({ method }) => method === "GET"));
+    await f.settings("Synchroniser maintenant");
+    assert.deepEqual(f.uploads, [{ css: "latest revision {}", match: firstCss.entry.etag }]);
 });

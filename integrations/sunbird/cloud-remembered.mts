@@ -9,11 +9,12 @@ export const maxSettingsCheckpointLength = 64 * 1024;
 export const maxPinDmsCheckpointLength = 1024;
 export const maxBaseThemeCheckpointLength = 160;
 
-export type SunbirdCloudMode = "receive" | "css" | "cssOnly" | "write" | "writeCss" | "push" | "pushCss";
+export type SunbirdCloudMode = "receive" | "css" | "cssOnly" | "write" | "writeCss" | "push" | "pushCss" | "writeCssOnly" | "pushCssOnly";
 export type SunbirdCloudCheckpointItem = "settings" | "quickCss" | "pinDms" | "baseTheme";
 
 export interface CloudKeyProtection {
     supportsQuickCssOnly?(): Promise<boolean>;
+    supportsQuickCssOnlyWrite?(): Promise<boolean>;
     protect(accountId: string, mode: SunbirdCloudMode, cloudKey: string, isCurrent: () => boolean): Promise<string>;
     unprotect(accountId: string, mode: SunbirdCloudMode, blob: string, isCurrent: () => boolean): Promise<string>;
 }
@@ -48,13 +49,17 @@ export function isProtectedCloudKey(value: unknown): value is string {
 
 export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
     return value === "receive" || value === "css" || value === "write" || value === "writeCss"
-        || value === "push" || value === "pushCss" || value === "cssOnly";
+        || value === "push" || value === "pushCss" || isQuickCssOnlyMode(value);
+}
+
+export function isQuickCssOnlyMode(value: unknown): value is "cssOnly" | "writeCssOnly" | "pushCssOnly" {
+    return value === "cssOnly" || value === "writeCssOnly" || value === "pushCssOnly";
 }
 
 function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointItem) {
     if (item === "pinDms") return mode === "receive" || mode === "css";
     if (item === "baseTheme") return mode === "receive" || mode === "css" || mode === "write" || mode === "writeCss";
-    if (mode === "cssOnly") return item === "quickCss";
+    if (isQuickCssOnlyMode(mode)) return item === "quickCss";
     if (mode === "writeCss" || mode === "pushCss") return item === "settings" || item === "quickCss";
     return item === "settings" && (mode === "write" || mode === "push");
 }
@@ -108,8 +113,10 @@ export function createSunbirdRememberedCloud(
         },
         currentAccount,
         read,
-        async supportsQuickCssOnly() {
-            try { return await protection.supportsQuickCssOnly?.() === true; } catch { return false; }
+        async supportsQuickCssOnly(write = false) {
+            try {
+                return (write ? await protection.supportsQuickCssOnlyWrite?.() : await protection.supportsQuickCssOnly?.()) === true;
+            } catch { return false; }
         },
         async setPaused(accountId: string, expected: SunbirdCloudProfile, paused: boolean, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isCurrent()) return false;

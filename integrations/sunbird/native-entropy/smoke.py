@@ -165,13 +165,19 @@ account = b"18446744073709551615"
 other_account = b"987654321098765432"
 legacy_modes = (b"receive", b"css", b"write", b"writeCss")
 push_modes = (b"push", b"pushCss")
-modes = legacy_modes + push_modes + (b"cssOnly",)
+quickcss_write_modes = (b"writeCssOnly", b"pushCssOnly")
+modes = legacy_modes + push_modes + (b"cssOnly",) + quickcss_write_modes
 
 css_only = library.midnightcord_cloud_supports_quickcss_only
 css_only.argtypes = [ctypes.c_void_p, ctypes.c_size_t, Reply, ctypes.c_void_p]
 css_only.restype = None
 assert call(css_only, b"") == b"1"
 assert call(css_only, b"unexpected") is None
+css_only_write = library.midnightcord_cloud_supports_quickcss_only_write
+css_only_write.argtypes = css_only.argtypes
+css_only_write.restype = None
+assert call(css_only_write, b"") == b"1"
+assert call(css_only_write, b"unexpected") is None
 
 
 def wire(owner, mode, payload):
@@ -184,6 +190,7 @@ for mode in modes:
     assert protected and len(protected) <= 2048 and len(protected) % 2 == 0
     assert re.fullmatch(rb"[0-9a-f]+", protected)
     blobs[mode] = protected
+    assert call(unprotect, wire(other_account, mode, protected)) is None
     for metadata_mode in modes:
         recovered = call(unprotect, wire(account, metadata_mode, protected))
         assert recovered == (key if metadata_mode == mode else None)
@@ -202,7 +209,7 @@ assert call(protect, b"12345678901234567x" + key) is None
 assert call(protect, account + b":" + key) is None
 assert call(unprotect, account + b":" + protected) is None
 for invalid_mode in (b"", b"READ", b"receive-extra", b"Write", b"writeCSS", b"manual", b"Push", b"pushCSS",
-                     b"pushCss-extra", b"push:css", b"css\x00", b"css:write", b"cssonly", b"cssOnly\n"):
+                     b"pushCss-extra", b"push:css", b"css\x00", b"css:write", b"cssonly", b"cssOnly\n", b"writeCssOnlyx", b"pushCssOnlY"):
     assert call(protect, wire(account, invalid_mode, key)) is None
     assert call(unprotect, wire(account, invalid_mode, protected)) is None
 
@@ -224,10 +231,19 @@ if len(sys.argv) > 2:
         assert call(legacy.midnightcord_cloud_unprotect, wire(account, mode, blobs[mode])) == key
         compatible.append(mode)
     assert tuple(mode for mode in compatible if mode in push_modes) in ((), push_modes)
-    assert not hasattr(legacy, "midnightcord_cloud_supports_quickcss_only")
-    assert call(legacy.midnightcord_cloud_protect, wire(account, b"cssOnly", key)) is None
-    assert call(legacy.midnightcord_cloud_unprotect, wire(account, b"cssOnly", blobs[b"cssOnly"])) is None
-    print(f"PASS: prior DLL interoperability in {len(compatible)} modes and rejection of QuickCSS-only")
+    if hasattr(legacy, "midnightcord_cloud_supports_quickcss_only"):
+        legacy_blob = call(legacy.midnightcord_cloud_protect, wire(account, b"cssOnly", key))
+        assert call(unprotect, wire(account, b"cssOnly", legacy_blob)) == key
+        assert call(legacy.midnightcord_cloud_unprotect, wire(account, b"cssOnly", blobs[b"cssOnly"])) == key
+        compatible.append(b"cssOnly")
+    else:
+        assert call(legacy.midnightcord_cloud_protect, wire(account, b"cssOnly", key)) is None
+        assert call(legacy.midnightcord_cloud_unprotect, wire(account, b"cssOnly", blobs[b"cssOnly"])) is None
+    assert not hasattr(legacy, "midnightcord_cloud_supports_quickcss_only_write")
+    for mode in quickcss_write_modes:
+        assert call(legacy.midnightcord_cloud_protect, wire(account, mode, key)) is None
+        assert call(legacy.midnightcord_cloud_unprotect, wire(account, mode, blobs[mode])) is None
+    print(f"PASS: prior DLL interoperability in {len(compatible)} modes and rejection of QuickCSS-only write modes")
 
 
 process_check = r"""

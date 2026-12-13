@@ -58,10 +58,10 @@ test("construction has no network side effects and reads only the authorized Clo
     assert.deepEqual(calls, [{ url: `${origin}/v1/cloud/manifest`, init: { method: "GET", headers: { Accept: mediaType, Authorization: `Bearer ${credential}` } } }]);
 });
 
-test("the QuickCSS-only client filters settings metadata and refuses every other data or mutation route", async () => {
+test("the read-only QuickCSS client filters settings metadata and refuses every other data or mutation route", async () => {
     const settings = entry();
     const css = entry("quickCss");
-    const { client, calls } = fixture(() => response({ schema: 1, entries: [settings, css] }), undefined, { readQuickCssOnly: true });
+    const { client, calls } = fixture(() => response({ schema: 1, entries: [settings, css] }), undefined, { quickCssOnly: "read" });
     assert.deepEqual(await client.getManifest(), { schema: 1, entries: [css] });
     const upload = { data, checksum, ifMatch: css.etag };
     for (const attempt of [
@@ -71,6 +71,23 @@ test("the QuickCSS-only client filters settings metadata and refuses every other
     ]) await assert.rejects(attempt, errorCode("invalid_request"));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, origin + "/v1/cloud/manifest");
+});
+
+test("the writable QuickCSS client allows an exact QuickCSS PUT and still excludes settings and deletions", async () => {
+    const settings = entry();
+    const css = entry("quickCss");
+    const saved = entry("quickCss", 2);
+    const { client, calls } = fixture((_url, init) => init.method === "PUT" ? response(saved)
+        : response({ schema: 1, entries: [settings, css] }), undefined, { quickCssOnly: "write" });
+    assert.deepEqual(await client.getManifest(), { schema: 1, entries: [css] });
+    const upload = { data, checksum, ifMatch: css.etag };
+    for (const attempt of [
+        () => client.getSettings(settings), () => client.getHistory("settings"), () => client.getHistoryRevision(settings),
+        () => client.putSettings(upload), () => client.deleteItem(settings), () => client.deleteItem(css), () => client.deleteAccount()
+    ]) await assert.rejects(attempt, errorCode("invalid_request"));
+    assert.deepEqual(await client.putQuickCss(upload), saved);
+    assert.deepEqual(calls.map(({ url, init }) => [url, init.method, init.headers["If-Match"]]),
+        [[origin + "/v1/cloud/manifest", "GET", undefined], [origin + "/v1/cloud/data/quickCss", "PUT", css.etag]]);
 });
 
 test("reads settings as canonical base64url and independently verifies its envelope and SHA-256", async () => {

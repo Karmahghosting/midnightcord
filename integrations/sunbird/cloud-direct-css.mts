@@ -28,7 +28,7 @@ type SyncQuickCss = ((
     isCurrent: () => boolean,
     restoredCss?: string,
     checkpoint?: SunbirdUploadItem
-) => Promise<void>) & { acknowledgeDownload?(revision: string, css: string): void; };
+) => Promise<void>) & { acknowledgeTransfer(revision: string, css: string): void; };
 
 function normalize(css: string) {
     return css.trim() ? css : "";
@@ -44,7 +44,7 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
     let unacknowledged: typeof last;
     let conflict = false;
 
-    return async function uploadQuickCss(cloud, crypto, entry, nonceSource, isCurrent, _restoredCss, checkpoint) {
+    const uploadQuickCss: SyncQuickCss = async (cloud, crypto, entry, nonceSource, isCurrent, _restoredCss, checkpoint) => {
         if (!isCurrent()) return;
         if (!entry) {
             // A missing item can only be created again through the explicit upload flow.
@@ -96,7 +96,8 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
 
         unacknowledged = { revision, css: local };
         try {
-            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, isCurrent);
+            const canSend = () => isCurrent() && normalize(quickCss()) === local;
+            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, canSend);
             if (!isCurrent()) return;
             baseline = local;
             last = { revision: saved, css: local };
@@ -109,6 +110,13 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
         }
         unacknowledged = undefined;
     };
+    uploadQuickCss.acknowledgeTransfer = (revision, css) => {
+        baseline = css;
+        last = { revision, css };
+        unacknowledged = undefined;
+        conflict = false;
+    };
+    return uploadQuickCss;
 }
 
 export function prepareSunbirdQuickCss(
@@ -209,7 +217,8 @@ export function prepareSunbirdQuickCss(
         last = incoming;
         unacknowledged = { revision, css: local };
         try {
-            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, isCurrent);
+            const canSend = () => isCurrent() && normalize(quickCss()) === local;
+            const saved = await writeSunbirdCloudJsonQuickCss(cloud, crypto, entry, local, nonceSource, canSend);
             if (!isCurrent()) return;
             baseline = local;
             last = { revision: saved, css: local };
@@ -222,7 +231,7 @@ export function prepareSunbirdQuickCss(
         }
         unacknowledged = undefined;
     };
-    syncQuickCss.acknowledgeDownload = (revision, css) => {
+    syncQuickCss.acknowledgeTransfer = (revision, css) => {
         baseline = css;
         last = { revision, css };
         unacknowledged = undefined;

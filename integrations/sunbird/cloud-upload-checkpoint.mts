@@ -4,7 +4,10 @@
  */
 
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
-import { isCloudAccountId, isProtectedCloudKey, maxPinDmsCheckpointLength, maxSettingsCheckpointLength, originalCheckpointLength } from "./cloud-remembered.mjs";
+import {
+    isCloudAccountId, isProtectedCloudKey, isQuickCssOnlyMode, maxPinDmsCheckpointLength, maxSettingsCheckpointLength,
+    originalCheckpointLength, type SunbirdCloudMode
+} from "./cloud-remembered.mjs";
 import { portableSettingFields } from "./portable-settings.mjs";
 import { tagField } from "./custom-command-tags.mts";
 import { pinDmsCloudField } from "./pin-dms-archive.mts";
@@ -12,12 +15,11 @@ import { textRuleFields } from "./text-replace-rule-settings.mts";
 
 type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
 
-export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss" | "cssOnly" | "receive" | "css";
 export type UploadCheckpointItem = "settings" | "quickCss" | "pinDms";
 
 export interface UploadCheckpointBinding {
     accountId: string;
-    mode: UploadCheckpointMode;
+    mode: SunbirdCloudMode;
     protectedKey: string;
     item?: UploadCheckpointItem;
 }
@@ -131,8 +133,8 @@ function isValue(value: unknown): value is boolean | number | string | null {
 
 export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, binding: UploadCheckpointBinding) {
     const { accountId, mode, protectedKey, item = "settings" } = binding;
-    const includesCss = mode === "cssOnly" || mode === "pushCss" || mode === "writeCss";
-    const includesSettings = mode === "push" || mode === "write" || (includesCss && mode !== "cssOnly");
+    const includesCss = mode === "pushCss" || mode === "writeCss" || isQuickCssOnlyMode(mode);
+    const includesSettings = mode === "push" || mode === "write" || mode === "pushCss" || mode === "writeCss";
     const pinReceive = item === "pinDms" && (mode === "receive" || mode === "css");
     if (!isCloudAccountId(accountId) || !isProtectedCloudKey(protectedKey)
         || !((item === "settings" && includesSettings) || (item === "quickCss" && includesCss) || pinReceive)) {

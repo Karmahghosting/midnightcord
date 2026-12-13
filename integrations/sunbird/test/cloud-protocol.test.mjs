@@ -113,6 +113,80 @@ test("Sunbird restores the separate encrypted QuickCSS item from the real loopba
     assert.deepEqual(reads, [manifestPath, quickCssPath]);
 });
 
+test("native QuickCSS-only sending creates and updates only its item in the real loopback API", { timeout: 5000 }, async t => {
+    const { request, transport } = await localCloud(t);
+    const key = createCloudKey();
+    const owner = "123456789012345678";
+    const authorization = "Bearer " + await deriveCloudAuthorization(key);
+    const settings = await encryptCloudPayload(key, '{"plugins":{"UnitConverter":{"myUnits":"metric"}}}');
+    const savedSettings = await request(settingsPath, {
+        method: "PUT",
+        headers: {
+            Authorization: authorization,
+            "Content-Type": "application/octet-stream",
+            "If-Match": "*",
+            "X-Midnightcord-Checksum": await checksumBytes(settings)
+        },
+        body: settings
+    });
+    assert.equal(savedSettings.status, 201);
+
+    const choices = [], requests = [];
+    let quickCss = "body { color: red; }";
+    const direct = registerSunbirdCloudDirect({
+        async fetch(url, init) {
+            const path = new URL(url).pathname;
+            assert.ok(path === manifestPath || path === quickCssPath);
+            assert.equal(init.headers.Authorization, authorization);
+            requests.push({ path, method: init.method, match: init.headers["If-Match"] });
+            const response = await transport(url, init);
+            const content = await response.text();
+            return { status: response.status, ok: response.ok, text: () => content };
+        },
+        sleep: () => new Promise(() => {}),
+        commands: { register() {} },
+        themes: { quickCss: () => quickCss },
+        async prepareNonceSource() { return () => randomBytes(12); },
+        prepareInitialSettings: () => assert.fail("This scope cannot access settings"),
+        ui: {
+            currentPlace: () => ({ currentUserId: owner }),
+            chooseLocalFile: () => new TextEncoder().encode(key),
+            async showSheet(sheet) {
+                const choice = choices.shift();
+                const index = sheet.options.indexOf(choice);
+                assert.notEqual(index, -1, "Missing " + choice);
+                return index;
+            },
+            toast() {}
+        }
+    }, id => id === owner, () => true, () => assert.fail("This scope cannot capture settings"),
+    () => assert.fail("This scope cannot reconcile settings"));
+    t.after(() => direct.stop());
+
+    async function choose(...options) {
+        choices.push(...options);
+        await direct.openNativeSettings();
+        assert.deepEqual(choices, []);
+    }
+
+    await choose("Associer une clé existante", "Envoyer uniquement le QuickCSS");
+    await choose("Synchroniser maintenant");
+    assert.deepEqual(requests.map(({ method }) => method), ["GET"]);
+    await choose("Envoyer le QuickCSS", "Confirmer l’envoi");
+    assert.equal(await readCloudQuickCss(key, transport), quickCss);
+    const manifest = await request(manifestPath, { headers: { Authorization: authorization } });
+    const first = (await manifest.json()).entries.find(({ key }) => key === "quickCss");
+    assert.equal(first.version, 1);
+    quickCss = "body { color: blue; }";
+    await choose("Synchroniser maintenant");
+    assert.equal(await readCloudQuickCss(key, transport), quickCss);
+    assert.deepEqual(requests.filter(({ method }) => method === "PUT").map(({ path, match }) => [path, match]),
+        [[quickCssPath, "*"], [quickCssPath, first.etag]]);
+    const storedSettings = await request(settingsPath, { headers: { Authorization: authorization } });
+    assert.deepEqual(new Uint8Array(await storedSettings.arrayBuffer()), settings);
+    assert.equal(direct.gifTeamsCloudAccess.get(owner), undefined);
+});
+
 test("the persisted QuickCSS overlay syncs encrypted edits and clears independently of the base theme", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const key = createCloudKey();

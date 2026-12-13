@@ -27,7 +27,7 @@ interface CloudRequest {
     body?: string;
 }
 
-type HostFetch = (url: string, init: CloudRequest) => Promise<{
+type HostFetch = (url: string, init: CloudRequest, isCurrent?: () => boolean) => Promise<{
     status: number;
     ok: boolean;
     text(): string;
@@ -104,7 +104,7 @@ function decodeCiphertext(data: unknown, badEncoding: "invalid_request" | "inval
 }
 
 export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential: () => string | null | undefined,
-    checksumBytes: ChecksumBytes = checksumSunbirdBytes, options?: { readQuickCssOnly?: true; }) {
+    checksumBytes: ChecksumBytes = checksumSunbirdBytes, options?: { quickCssOnly: "read" | "write"; }) {
     function currentCredential() {
         try {
             const value = getCredential();
@@ -131,14 +131,16 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
 
     async function authorizedRequest(credential: string, path: CloudPath, init: CloudRequest, isCurrent?: () => boolean) {
         requireCurrent(credential, isCurrent);
-        if (options?.readQuickCssOnly && (init.method !== "GET" || (
-            path !== "/v1/cloud/manifest" && path !== "/v1/cloud/data/quickCss" && path !== "/v1/cloud/history/quickCss"
-            && !path.startsWith("/v1/cloud/history/quickCss/")
-        ))) throw new SunbirdCloudJsonError("invalid_request");
+        if (options?.quickCssOnly) {
+            const allowedRead = init.method === "GET" && (path === "/v1/cloud/manifest" || path === "/v1/cloud/data/quickCss"
+                || path === "/v1/cloud/history/quickCss" || path.startsWith("/v1/cloud/history/quickCss/"));
+            const allowedWrite = options.quickCssOnly === "write" && init.method === "PUT" && path === "/v1/cloud/data/quickCss";
+            if (!allowedRead && !allowedWrite) throw new SunbirdCloudJsonError("invalid_request");
+        }
         const headers = { ...init.headers, Accept: mediaType, Authorization: `Bearer ${credential}` };
         let response: Awaited<ReturnType<HostFetch>>;
         try {
-            response = await hostFetch(origin + path, { ...init, headers });
+            response = await hostFetch(origin + path, { ...init, headers }, isCurrent);
         } catch (error) {
             requireCurrent(credential, isCurrent);
             if (error instanceof SunbirdCloudJsonError && error.code === "credential_changed") throw error;
@@ -240,7 +242,7 @@ export function createSunbirdCloudJsonClient(hostFetch: HostFetch, getCredential
                 if (!entry || entries.some(prior => prior.key === entry.key)) throw new SunbirdCloudJsonError("invalid_response");
                 entries.push(entry);
             }
-            return { schema: 1, entries: options?.readQuickCssOnly ? entries.filter(entry => entry.key === "quickCss") : entries };
+            return { schema: 1, entries: options?.quickCssOnly ? entries.filter(entry => entry.key === "quickCss") : entries };
         },
         async getSettings(expected?: CloudManifestEntry) {
             return readItem("settings", expected, maxItemBytes);

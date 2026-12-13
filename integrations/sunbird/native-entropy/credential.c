@@ -28,7 +28,7 @@ enum {
     min_account_bytes = 17,
     max_account_bytes = 20,
     min_mode_bytes = 3,
-    max_mode_bytes = 8,
+    max_mode_bytes = sizeof("writeCssOnly") - 1,
     max_binding_bytes = max_account_bytes + 1 + max_mode_bytes,
     key_bytes = 48,
     max_blob_bytes = 1024,
@@ -79,7 +79,9 @@ static int valid_mode(const unsigned char *mode, unsigned int length)
         || matches_mode(mode, length, "write", sizeof("write") - 1)
         || matches_mode(mode, length, "writeCss", sizeof("writeCss") - 1)
         || matches_mode(mode, length, "push", sizeof("push") - 1)
-        || matches_mode(mode, length, "pushCss", sizeof("pushCss") - 1);
+        || matches_mode(mode, length, "pushCss", sizeof("pushCss") - 1)
+        || matches_mode(mode, length, "writeCssOnly", sizeof("writeCssOnly") - 1)
+        || matches_mode(mode, length, "pushCssOnly", sizeof("pushCssOnly") - 1);
 }
 
 static int split_argument(const unsigned char *bytes, AbiSize length, Argument *parts)
@@ -168,6 +170,13 @@ static void finish_operation(DataBlob *output)
 }
 
 __declspec(dllexport) void midnightcord_cloud_supports_quickcss_only(const unsigned char *argument,
+    AbiSize argument_length, Reply reply, void *slot)
+{
+    (void)argument;
+    if (reply != 0 && argument_length == 0) reply(slot, (const unsigned char *)"1", 1);
+}
+
+__declspec(dllexport) void midnightcord_cloud_supports_quickcss_only_write(const unsigned char *argument,
     AbiSize argument_length, Reply reply, void *slot)
 {
     (void)argument;
