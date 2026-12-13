@@ -4,6 +4,7 @@ members = [
     "blur-nsfw",
     "call-timer",
     "copy-emoji-markdown",
+    "copy-sticker-links",
     "custom-folder-icons",
     "emoji-aliases",
     "event-logs",
