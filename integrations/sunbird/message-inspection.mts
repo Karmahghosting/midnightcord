@@ -7,6 +7,8 @@ import { base64 } from "@scure/base";
 
 import * as detectorModule from "../../src/midnightcordplugins/secretGuard/detector.ts";
 
+import { registerCopyStickerLink, stickerUrl, type StickerPlace } from "./copy-sticker-link.mts";
+
 const detectorCommonJs: Pick<typeof detectorModule, "scanSecrets"> | undefined = Reflect.get(detectorModule, "default");
 const { scanSecrets } = detectorCommonJs ?? detectorModule;
 const decodeBase64 = (value: string) => String.fromCharCode(...base64.decode(value));
@@ -32,17 +34,18 @@ interface CachedMessage {
     stickers?: StickerItem[];
 }
 
-interface MessageContext {
+interface MessageContext extends StickerPlace {
     messageId: string;
     currentUserId: string | null;
     message?: CachedMessage;
 }
 
 type SettingKey = "copyStickerLinksEnabled" | "viewRawEnabled";
-type Switch = { type: "switch"; title: string; default: boolean; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch>): Readonly<Record<SettingKey, boolean>>; };
     ui: {
+        currentPlace?(): StickerPlace;
         addMessageAction(action: {
             label: string;
             visible(context: MessageContext): boolean;
@@ -60,7 +63,6 @@ interface Host {
 
 type Preferences = Partial<Record<"CopyStickerLinks" | "ViewRaw", { enabled?: boolean; }>>;
 
-const formatExtensions = ["", "png", "png", "json", "gif"] as const;
 const linkPattern = /https?:\/\/[^\s<>"'()]+/gi;
 const signedQuery = /[?&](?:hm|sig(?:nature)?|x-amz-signature|x-goog-signature)=/i;
 const discordAttachment = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i;
@@ -88,15 +90,14 @@ function stickers(message: CachedMessage) {
     for (const list of [message.sticker_items, message.stickers]) {
         if (!Array.isArray(list)) continue;
         for (const item of list.slice(0, 10)) {
-            if (!isSnowflake(item?.id) || !Number.isInteger(item.format_type) || items.has(item.id)) continue;
-            const extension = formatExtensions[item.format_type];
-            if (!extension) continue;
-            const host = extension === "gif" ? "media.discordapp.net" : "cdn.discordapp.com";
+            if (!isSnowflake(item?.id) || items.has(item.id)) continue;
+            const format = item.format_type;
+            if (format !== 1 && format !== 2 && format !== 3 && format !== 4) continue;
             items.set(item.id, {
                 id: item.id,
                 name: safeText(item.name, 80),
-                format_type: item.format_type,
-                url: `https://${host}/stickers/${item.id}.${extension}`
+                format_type: format,
+                url: stickerUrl(item.id, format)
             });
         }
     }
@@ -130,9 +131,12 @@ function messageMetadata(message: CachedMessage) {
 }
 
 export function registerMessageInspection(host: Host, preferences: Preferences = {}, useRawVariant = () => false) {
+    let resetDirectStickerSelection: (() => void) | undefined;
     const settings = host.settings.define({
         copyStickerLinksEnabled: {
-            type: "switch", title: "Afficher les liens de stickers dans le menu des messages", default: preferences.CopyStickerLinks?.enabled === true
+            type: "switch", title: "Afficher les liens de stickers dans le menu des messages",
+            default: preferences.CopyStickerLinks?.enabled === true,
+            onChange() { resetDirectStickerSelection?.(); }
         },
         viewRawEnabled: {
             type: "switch", title: "Afficher les données du message dans son menu", default: preferences.ViewRaw?.enabled === true
@@ -168,6 +172,8 @@ export function registerMessageInspection(host: Host, preferences: Preferences =
             });
         }
     });
+
+    resetDirectStickerSelection = registerCopyStickerLink(host, () => settings.copyStickerLinksEnabled);
 
     async function showStickerLinks(context: MessageContext, message: CachedMessage, openedIn: number) {
         const items = stickers(message);
