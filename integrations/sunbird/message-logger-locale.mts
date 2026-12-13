@@ -51,12 +51,12 @@ const journal = {
     deletions: ["Suppressions", "Deletions", "عمليات الحذف", "Eliminaciones", "Удаления", "删除"],
     deletedMentions: ["Mentions supprimées", "Deleted mentions", "الإشارات المحذوفة", "Menciones eliminadas", "Удалённые упоминания", "已删除的提及"],
     librarySearchHelp: [
-        "Utilise in:salon ou guild:serveur avec un nom ou un identifiant.",
-        "Use in:channel or guild:server with a name or ID.",
-        "استخدم in:channel أو guild:server مع اسم أو معرّف.",
-        "Usa in:canal o guild:servidor con un nombre o identificador.",
-        "Используй in:канал или guild:сервер с названием или ID.",
-        "使用 in:频道 或 guild:服务器 加名称或 ID。"
+        "Utilise from:auteur, in:salon ou guild:serveur avec un nom ou un identifiant.",
+        "Use from:author, in:channel or guild:server with a name or ID.",
+        "استخدم from:author أو in:channel أو guild:server مع اسم أو معرّف.",
+        "Usa from:autor, in:canal o guild:servidor con un nombre o identificador.",
+        "Используй from:автор, in:канал или guild:сервер с именем или ID.",
+        "使用 from:作者、in:频道 或 guild:服务器 加名称或 ID。"
     ],
     searchHelp: [
         "Filtre par auteur (from:ID), message (message:ID), salon (in:ID), serveur (guild:ID), date UTC (after:AAAA-MM-JJ, before:AAAA-MM-JJ) ou contenu (has:attachment, has:image, has:video, has:embed, has:link). Ajoute ! devant un filtre pour exclure les correspondances vérifiables.",

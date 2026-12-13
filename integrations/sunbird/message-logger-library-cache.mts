@@ -2,26 +2,33 @@
 
 import { applyChannelOverwrites, type ChannelOverwrite } from "./discord-channel-permissions.mts";
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedLogChannel, type MessageLogScope, type MessageLogStores } from "./message-log-cache-scope.mts";
+import type { MessageLogAuthorName } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 
 export type CachedChannelPermissions = { owner: unknown; memberRoles: unknown; count: unknown; guildRoles: unknown; overwrites: unknown; };
-type Row = CachedChannelPermissions & { channelName: unknown; guildName: unknown; };
-export type MessageLogLocation = { label: string; channelName?: string; guildName?: string; };
+type Row = CachedChannelPermissions & { channelName: unknown; guildName: unknown; authors?: unknown; };
+type CachedAuthorNames = { id?: unknown; username?: unknown; displayName?: unknown; displayNameType?: unknown; };
+export type MessageLogLocation = {
+    label: string; channelName?: string; guildName?: string; authorNames?: ReadonlyMap<string, MessageLogAuthorName>;
+};
+const maxAuthors = 80;
 const maxRoles = 250;
 const maxOverwrites = 256;
 const allArchivePermissions = (1n << 10n) | (1n << 16n); // VIEW_CHANNEL and READ_MESSAGE_HISTORY
 const administrator = 1n << 3n;
 const permissionDecimal = /^(?:0|[1-9]\d{0,38})(?![\s\S])/u;
 
-export const cachePermissionSources = `, guild_doc AS (
+export function cachePermissionSourcesFor(memberSlot: "?1" | "?7") {
+    return `, guild_doc AS (
     SELECT ${logCacheDocument} AS doc FROM guilds WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
 ), member_doc AS (
     SELECT ${logCacheDocument} AS doc FROM members WHERE k = ?6 AND EXISTS (SELECT 1 FROM scope)
 ), membership AS (
     SELECT JSON_EXTRACT(doc, '$.roles') AS roles FROM member_doc
-    WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = ?1
-        AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), ?1) = ?1 AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), ?1) = ?1
+    WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = ${memberSlot}
+        AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), ${memberSlot}) = ${memberSlot}
+        AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), ${memberSlot}) = ${memberSlot}
         AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
         AND COALESCE(JSON_TYPE(doc, '$.pending'), 'null') IN ('null', 'false')
         AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
@@ -56,6 +63,9 @@ export const cachePermissionSources = `, guild_doc AS (
     FROM role_data WHERE id IN (SELECT id FROM assigned)
 )
 `;
+}
+
+export const cachePermissionSources = cachePermissionSourcesFor("?1");
 
 export const cachedChannelPermissionFields = `guild_data.owner AS owner,
     (SELECT JSON_GROUP_ARRAY(id) FROM assigned) AS memberRoles, JSON_ARRAY_LENGTH(membership.roles) + 1 AS count,
@@ -72,10 +82,34 @@ WHERE COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(channel.doc, '$.redacted'), 'null') IN ('null', 'false')
     AND COALESCE(JSON_TYPE(channel.doc, '$.unavailable'), 'null') IN ('null', 'false')`;
 
-const archivedChannelSql = verifiedLogChannel + cachePermissionSources + `
-SELECT guild_data.name AS guildName,
+const archivedChannelColumns = `guild_data.name AS guildName,
     CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text' THEN JSON_EXTRACT(channel.doc, '$.name') END AS channelName,
-    ${cachedChannelPermissionFields}
+    ${cachedChannelPermissionFields}`;
+const archivedChannelSql = verifiedLogChannel + cachePermissionSources + `
+SELECT ${archivedChannelColumns} ${cachePermissionChannel} LIMIT 1`;
+const archivedAuthorsSql = verifiedLogChannel + cachePermissionSources + `, requested_authors AS (
+    SELECT value AS id FROM JSON_EACH(?7)
+), author_docs AS (
+    SELECT requested_authors.id, ${logCacheDocument} AS doc FROM requested_authors
+    JOIN users ON users.k = SUBSTR('00000000000000000000' || requested_authors.id, -20)
+    WHERE EXISTS (SELECT 1 FROM scope)
+), author_names AS (
+    SELECT id,
+        CASE WHEN JSON_TYPE(doc, '$.username') = 'text' AND LENGTH(JSON_EXTRACT(doc, '$.username')) <= 128
+            THEN JSON_EXTRACT(doc, '$.username') END AS username,
+        CASE WHEN JSON_TYPE(doc, '$.global_name') = 'text' AND LENGTH(JSON_EXTRACT(doc, '$.global_name')) <= 128
+            THEN JSON_EXTRACT(doc, '$.global_name') END AS displayName,
+        JSON_TYPE(doc, '$.global_name') AS displayNameType
+    FROM author_docs
+    WHERE JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
+)
+SELECT ${archivedChannelColumns},
+    (SELECT JSON_GROUP_ARRAY(JSON_OBJECT('id', id, 'username', username, 'displayName', displayName,
+        'displayNameType', displayNameType)) FROM author_names) AS authors
 ${cachePermissionChannel} LIMIT 1`;
 
 function bits(value: unknown) {
@@ -121,19 +155,39 @@ export function effectiveCachedPermissions(scope: MessageLogScope, row: CachedCh
     return applyChannelOverwrites(base, scope.guildId, scope.accountId, new Set(assigned), checked);
 }
 
-export async function readMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope): Promise<MessageLogLocation | undefined> {
+function readVerifiedAuthorNames(value: unknown, authorIds: readonly string[]) {
+    const names = new Map<string, MessageLogAuthorName>();
+    const rows = decodeList<CachedAuthorNames>(value, maxAuthors, 144_000);
+    if (!rows) return names;
+    const expected = new Set(authorIds);
+    for (const row of rows) {
+        if (!isSnowflake(row?.id) || !expected.delete(row.id)) return new Map<string, MessageLogAuthorName>();
+        const username = safeProfileName(row.username) ?? undefined;
+        const displayName = safeProfileName(row.displayName) ?? undefined;
+        if (username || displayName) names.set(row.id, {
+            username, displayName,
+            complete: username !== undefined && (displayName !== undefined || row.displayNameType === "null")
+        });
+    }
+    return names;
+}
+
+export async function readMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope, authorIds: readonly string[] = []): Promise<MessageLogLocation | undefined> {
     const args = logScopeArgs(scope);
-    if (!args) return;
+    if (!args || authorIds.length > maxAuthors || !authorIds.every(isSnowflake)) return;
     try {
-        const rows = await stores.sql<Row>(archivedChannelSql, ...args,
-            scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
+        const includeAuthors = authorIds.length > 0;
+        const rows = await stores.sql<Row>(includeAuthors ? archivedAuthorsSql : archivedChannelSql, ...args,
+            scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId),
+            ...(includeAuthors ? [JSON.stringify(authorIds)] : []));
         const [row] = rows;
         const permissions = rows.length === 1 ? effectiveCachedPermissions(scope, row) : undefined;
         if (permissions !== undefined && (permissions & allArchivePermissions) === allArchivePermissions) {
             const channelName = safeProfileName(row.channelName) ?? undefined;
             const guildName = safeProfileName(row.guildName) ?? undefined;
             const label = [channelName ? "#" + channelName : "Salon " + scope.channelId, guildName].filter(Boolean).join(" · ");
-            return { label, channelName, guildName };
+            const authorNames = includeAuthors ? readVerifiedAuthorNames(row.authors, authorIds) : undefined;
+            return { label, channelName, guildName, ...(authorNames && { authorNames }) };
         }
     } catch { }
 }

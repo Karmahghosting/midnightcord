@@ -389,7 +389,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return rows.length === 1 && rows[0].result === "verified";
     }
 
-    async function archiveChannelLocation(scope: MessageLogPlace, place: { accountId: string; }) {
+    async function archiveChannelLocation(scope: MessageLogPlace, place: { accountId: string; }, authorIds?: readonly string[]) {
         if (scope.accountId !== place.accountId) return;
         const channels = readCaptureList(scope.accountId, "ignoreChannels");
         const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
@@ -402,7 +402,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (sameLogScope(scope, selected())) return { label: "Conversation privée active" };
             return;
         }
-        return readMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
+        return readMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId }, authorIds);
     }
 
     function selected(requireEnabled = true): MessageLogPlace | undefined {

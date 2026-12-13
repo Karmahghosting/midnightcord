@@ -20,6 +20,8 @@ const deniedChannel = "723456789012345678";
 const memberRole = "823456789012345678";
 const anotherRole = "923456789012345678";
 const author = "1312345678901234567";
+const secondAuthor = "1412345678901234567";
+const privateAuthor = "1512345678901234567";
 const activeDm = "1322345678901234567";
 const anotherDm = "1332345678901234567";
 const initial = Date.parse("2026-12-12T10:00:00Z");
@@ -36,14 +38,14 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     let clock = initial;
     t.mock.method(Date, "now", () => clock);
     const insert = {};
-    for (const table of ["meta", "guilds", "members", "channels"]) {
+    for (const table of ["meta", "guilds", "members", "channels", "users"]) {
         db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID");
         const put = db.prepare("INSERT OR REPLACE INTO " + table + " (k, v) VALUES (?, ?)");
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
     const chooses = [], sheets = [], downloads = [];
-    let barrier, onAccountSwitch, unload, schema, file, decision;
+    let barrier, authorBarrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
         get(key) { storageReads.push(key); return records.get(key); },
@@ -56,8 +58,9 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     const stores = { async sql(query, ...args) {
         const rows = db.prepare(query).all(Object.fromEntries(args.map((val, i) => [String(i + 1), val])));
         readCalls.push(args);
-        const gate = barrier;
-        barrier = undefined;
+        const gate = args.length === 7 && authorBarrier ? authorBarrier : barrier;
+        if (gate === authorBarrier) authorBarrier = undefined;
+        if (gate === barrier) barrier = undefined;
         if (gate) await gate;
         return rows;
     } };
@@ -136,6 +139,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         });
     }
     function setOwner(id = account) { insert.meta("me", { id }); }
+    function setAuthor(id, data) { insert.users(id.padStart(20, "0"), { id, ...data }); }
     setOwner();
     for (const scope of [first, next]) {
         setGuild(scope.guildId);
@@ -151,12 +155,13 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
             decision = choice;
             schema.messageLoggerRestoreSnapshot.onPress();
         },
-        save, setGuild, setMember, setChannel, setOwner, verify(scope) { return verifyMessageLogLibraryChannel(stores, scope); },
+        save, setGuild, setMember, setChannel, setOwner, setAuthor, verify(scope) { return verifyMessageLogLibraryChannel(stores, scope); },
         open() { schema.messageLoggerLibrary.onPress(); },
         usePrivate() { settings.messageLoggerPrivateChannels = true; schema.messageLoggerPrivateChannels.onChange(); },
         switchTo(id) { place.currentUserId = id; onAccountSwitch(id); },
         past(ms) { clock += ms; },
         pauseRead(promise) { barrier = promise; },
+        pauseAuthorRead(promise) { authorBarrier = promise; },
         page() { return pages.at(-1); },
         latestRows() { return pages.at(-1).sections.filter(section => section.type === "text" && section.title); },
         input() { return pages.at(-1).sections.find(section => section.type === "input"); },
@@ -206,6 +211,97 @@ test("searches retained copies across authorized server channels without activat
     f.press("Effacer la recherche");
     await tick();
     assert.deepEqual(f.latestRows().map(section => section.text), ["#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Texte enregistré auparavant"]);
+});
+
+test("searches by verified author names only in authorized saved server messages", async t => {
+    const f = fixture(t);
+    const unavailable = { ...next, channelId: deniedChannel };
+    const direct = { ...first, channelId: activeDm, guildId: null };
+    f.setChannel(unavailable, "inaccessible", { permission_overwrites: [{ id: secondGuild, type: 0, allow: "0", deny: blockedView }] });
+    f.setChannel(direct, "privé");
+    f.setAuthor(author, { username: "camille_42", global_name: "Élodie" });
+    f.setAuthor(secondAuthor, { username: "jules", global_name: null });
+    f.setAuthor(privateAuthor, { username: "elodie-private", global_name: null });
+    f.save(first, "Message d’Élodie", 1_000);
+    f.save(next, "Message de Jules", 2_000, { authorId: secondAuthor });
+    f.save(unavailable, "Message inaccessible", 3_000, { authorId: privateAuthor });
+    f.save(direct, "Message privé", 500, { authorId: privateAuthor });
+    f.place.channelId = activeDm;
+    f.place.guildId = null;
+    f.usePrivate();
+    f.open();
+    await tick();
+    assert.ok(f.readCalls.every(args => args.length !== 7));
+    f.input().onSubmit(`from:${author}`);
+    await tick();
+    assert.deepEqual(f.latestRows().slice(1).map(row => row.text), ["Message d’Élodie"]);
+    assert.ok(f.readCalls.every(args => args.length !== 7));
+    f.input().onSubmit("user:e\u0301LODiE in:travail");
+    await tick();
+    assert.deepEqual(f.latestRows().slice(1).map(row => row.text), ["Message d’Élodie"]);
+    assert.deepEqual(f.readCalls.filter(args => args.length === 7).map(args => [args[2], JSON.parse(args[6])]),
+        [[channel, [author]], [secondChannel, [secondAuthor]]]);
+    f.input().onSubmit("!from:camille");
+    await tick();
+    assert.deepEqual(f.latestRows().slice(1).map(row => row.text), ["Message de Jules"]);
+    assert.equal(f.records.size, 4);
+});
+
+test("unknown, masked and mismatched author names match neither a positive nor a negative filter", async t => {
+    const f = fixture(t);
+    f.setAuthor(author, { username: "camille", global_name: "c@example.com" });
+    f.setAuthor(secondAuthor, { id: privateAuthor, username: "cache_mismatch", global_name: null });
+    f.save(first, "Premier message conservé", 1_000);
+    f.save(next, "Second message conservé", 2_000, { authorId: secondAuthor });
+    f.open();
+    await tick();
+    f.input().onSubmit("from:camille");
+    await tick();
+    assert.deepEqual(f.latestRows().slice(1).map(row => row.text), ["Premier message conservé"]);
+    for (const query of ["from:example", "!from:example", "from:cache_mismatch", "!from:camille"]) {
+        f.input().onSubmit(query);
+        await tick();
+        assert.deepEqual(f.latestRows(), []);
+    }
+
+    f.setAuthor(author, { username: "camille", global_name: null });
+    f.save(first, "[texte sensible masqué]", 1_000);
+    const startingRead = f.readCalls.length;
+    f.input().onSubmit("from:camille");
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    assert.ok(f.readCalls.slice(startingRead).every(args => args.length !== 7 || args[2] !== channel));
+});
+
+test("revokes name-filtered views on a changed name or an account switch during lookup", async t => {
+    const f = fixture(t);
+    f.setAuthor(author, { username: "camille", global_name: null });
+    f.save(first, "Historique filtré", 1_000);
+    f.open();
+    await tick();
+    // Let the first view's watcher wake and see that the view closed.
+    const firstView = f.waits.shift();
+    f.input().onSubmit("from:camille");
+    await tick();
+    firstView.resolve();
+    await tick();
+    const namedView = f.page();
+    f.setAuthor(author, { username: "other_name", global_name: null });
+    await f.advance(5);
+    assert.equal(namedView.revoked, true);
+
+    f.open();
+    await tick();
+    const gate = Promise.withResolvers();
+    f.pauseAuthorRead(gate.promise);
+    f.input().onSubmit("from:other_name");
+    await tick();
+    const count = f.pages.length;
+    f.switchTo(owner);
+    gate.resolve();
+    await tick();
+    assert.equal(f.pages.length, count);
+    assert.equal(f.page().revoked, true);
 });
 
 test("resolves Discord server and channel permissions in overwrite order and refuses partial evidence", async t => {

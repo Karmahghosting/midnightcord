@@ -42,8 +42,11 @@ type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; c
 type MessageLoggerDiffOptions = {
     showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>; language?: MidnightcordLanguage;
 };
-type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId"> & { channelName?: string; guildName?: string; };
-type SearchOptions = { namedLocations?: boolean; };
+export type MessageLogAuthorName = { username?: string; displayName?: string; complete: boolean; };
+type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId"> & {
+    channelName?: string; guildName?: string; authorNames?: ReadonlyMap<string, MessageLogAuthorName>;
+};
+type SearchOptions = { namedLocations?: boolean; namedAuthors?: boolean; };
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
@@ -208,6 +211,15 @@ export function normalizeMessageLoggerQuery(value: unknown, options?: SearchOpti
     return parseSearch(value, options)?.query;
 }
 
+export function messageLoggerQueryUsesAuthorName(value: unknown, options: SearchOptions) {
+    return parseSearch(value, options)?.usesAuthorName === true;
+}
+
+export function messageLoggerSearchableAuthor(entry: MessageLogEntry) {
+    if (!entry.imported && isSnowflake(entry.authorId)
+        && entry.before !== messageLoggerRedactedText && entry.after !== messageLoggerRedactedText) return entry.authorId;
+}
+
 function parseSearch(input: unknown, options: SearchOptions = {}) {
     if (typeof input !== "string" || input.length > messageLoggerMaxQueryLength
         || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(input)) return;
@@ -215,21 +227,24 @@ function parseSearch(input: unknown, options: SearchOptions = {}) {
     if (query.length > messageLoggerMaxQueryLength) return;
     const filters: SearchPredicate[] = [];
     const words: string[] = [];
+    let usesAuthorName = false;
     for (const word of query.split(/\s+/u)) {
         const operator = /^(!*)(from|user|message|in|channel|guild|server|before|after|around|near|during|has):(.*)$/u.exec(word);
         if (!operator) { words.push(word); continue; }
         const [, prefix, field, value] = operator;
         if (prefix.length > 1) return;
-        const predicate = searchPredicate(field, value, options.namedLocations === true);
+        const byAuthorName = (field === "from" || field === "user") && !isSnowflake(value) && options.namedAuthors === true;
+        const predicate = searchPredicate(field, value, options.namedLocations === true, byAuthorName);
         if (!predicate) return;
+        usesAuthorName ||= byAuthorName;
         const desired = prefix !== "!";
         // An unknown value matches neither the positive nor the negative operator.
         filters.push((entry, scope) => predicate(entry, scope) === desired);
     }
-    return { query, text: filters.length ? words.join(" ") : query, filters };
+    return { query, text: filters.length ? words.join(" ") : query, filters, usesAuthorName };
 }
 
-function searchPredicate(field: string, value: string, namedLocations: boolean): SearchPredicate | undefined {
+function searchPredicate(field: string, value: string, namedLocations: boolean, byAuthorName: boolean): SearchPredicate | undefined {
     if (field === "has") {
         if (value === "link") return hasRetainedLink;
         if (!Object.hasOwn(messageLogMediaKinds, value)) return;
@@ -242,11 +257,20 @@ function searchPredicate(field: string, value: string, namedLocations: boolean):
     }
     const sameId = (id: unknown) => isSnowflake(id) ? id === value : undefined;
     const matchesLocation = (name: string | undefined) => name === undefined ? undefined : foldText(name).includes(value);
-    const byName = namedLocations && value.length > 0;
+    const hasName = value.length > 0;
+    const byName = namedLocations && hasName;
     switch (field) {
         case "from":
         case "user":
-            return isSnowflake(value) ? entry => sameId(entry.authorId) : undefined;
+            if (isSnowflake(value)) return entry => sameId(entry.authorId);
+            if (byAuthorName && hasName) return (entry, scope) => {
+                const author = messageLoggerSearchableAuthor(entry);
+                const name = author && scope?.authorNames?.get(author);
+                if (!name) return;
+                if ([name.username, name.displayName].some(part => part && foldText(part).includes(value))) return true;
+                if (name.complete) return false;
+            };
+            return;
         case "message":
             return isSnowflake(value) ? entry => sameId(entry.messageId) : undefined;
         case "in":
