@@ -746,6 +746,25 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     search,
                     pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
                     eraseFrom: live ? "live" : undefined,
+                    ...(copy && ui.supportsRevocablePageOnClose === true && {
+                        versionAction(entry: MessageLogEntry) {
+                            if (entry.imported) return;
+                            return {
+                                label: messageLoggerLabel(language, "copyVersion"),
+                                onPress() {
+                                    const retained = () => isCurrent() && (live
+                                        ? !inlineScopeCheck && live.events.includes(entry)
+                                        : !!archive?.matchesStored(stored, Date.now()));
+                                    void copyLogVersion(entry, scope, retained, async () => {
+                                        const allowed = live
+                                            ? await verifyMessageLoggerCapture(cache, scope, live.excludedChannels) === "verified"
+                                            : await verifyMessageLogScope(cache, scope, true);
+                                        return allowed && retained() && (!authorizeNames || await authorizeNames());
+                                    });
+                                }
+                            };
+                        }
+                    }),
                     ...(live && offer && ui.supportsRevocablePageOnClose === true && {
                         exportSelection(matches: readonly MessageLogEntry[]) {
                             void exportLiveSelection(live, matches, diffOptions, isCurrent, authorizeNames);
@@ -1067,12 +1086,19 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
     }
 
-    async function copySavedVersion(request: SavedMessageCopy) {
-        const { snapshot, entry, isDisplayed } = request;
-        if (!copy || !archive || archiveOperation || !isDisplayed() || !snapshot.entries.includes(entry)) return;
+    function copySavedVersion({ snapshot, entry, isDisplayed, authorize }: SavedMessageCopy) {
+        if (archive && snapshot.entries.includes(entry)) {
+            return copyLogVersion(entry, snapshot.scope, isDisplayed, authorize);
+        }
+    }
+
+    async function copyLogVersion(
+        entry: MessageLogEntry, scope: MessageLogPlace, isDisplayed: () => boolean, authorize: () => Promise<boolean>
+    ) {
+        if (!copy || archiveOperation || !isDisplayed()) return;
         const ticket = archiveOperation = {};
         const current = () => archiveOperation === ticket && isDisplayed();
-        const verified = async () => current() && await request.authorize() && current();
+        const verified = async () => current() && await authorize() && current();
         const language = journalLanguage();
         const label = (key: Parameters<typeof messageLoggerLabel>[1]) => messageLoggerLabel(language, key);
         const notice = (key: "copyVersionFailed" | "copiedVersionField") => { if (current()) ui.toast?.(label(key)); };
@@ -1092,9 +1118,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             if (author) fields.push({ label: label("authorId"), value: author });
             fields.push(
                 { label: label("messageId"), value: entry.messageId },
-                { label: label("channelId"), value: snapshot.scope.channelId }
+                { label: label("channelId"), value: scope.channelId }
             );
-            if (snapshot.scope.guildId) fields.push({ label: label("guildId"), value: snapshot.scope.guildId });
+            if (scope.guildId) fields.push({ label: label("guildId"), value: scope.guildId });
             const choice = await confirm({
                 title: label("copyVersion"), text: label("copyVersionField"),
                 options: [...fields.map(field => field.label), label("cancel")]

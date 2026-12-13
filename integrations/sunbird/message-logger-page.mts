@@ -341,7 +341,7 @@ export function filteredMessageLoggerHistoryPage(
     filter: MessageLoggerHistoryFilter,
     page: number,
     navigate: (nextPage: number) => void,
-    options: MessageLoggerPageOptions = {},
+    options: MessageLoggerPageOptions & { versionAction?(entry: MessageLogEntry): Button | undefined; } = {},
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
@@ -353,8 +353,9 @@ export function filteredMessageLoggerHistoryPage(
     if (!matches.length && (kind !== "all" || filter.query?.trim())) {
         return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "noMatches") }] };
     }
-    const result = messageLoggerHistoryPage(matches, page, navigate, options, eraseMessage, eraseDisplayed);
-    const exportSelection = options.exportSelection;
+    const { versionAction, exportSelection } = options;
+    const pageOptions = versionAction ? { ...options, messageAction: (index: number) => versionAction(matches[index]) } : options;
+    const result = messageLoggerHistoryPage(matches, page, navigate, pageOptions, eraseMessage, eraseDisplayed);
     if (matches.length && exportSelection) result.sections.push({
         type: "buttons", buttons: [{ label: messageLoggerLiveExportTitle, onPress() { exportSelection(matches); } }]
     });

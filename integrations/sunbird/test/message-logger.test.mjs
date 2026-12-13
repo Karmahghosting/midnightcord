@@ -30,7 +30,7 @@ const liveEraseButtons = page => page.sections.flatMap(section => section.button
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale, commandSupport = true) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale, commandSupport = true, copy) {
     const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
     const pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [], authorLookups = [];
@@ -110,6 +110,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             ...(supportsClose && { supportsRevocablePageOnClose: true }),
             offerFileDownload,
             chooseLocalFile,
+            copy,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             addMessageAccessory(spec) {
@@ -822,6 +823,94 @@ test("denies export after cache loss, physical changes, or revocation before nat
     await f.tick();
     assert.ok(history.revoked);
     assert.deepEqual(downloads, []);
+});
+
+const copyVersionButtons = page => page.sections.flatMap(section => section.buttons ?? [])
+    .filter(button => button.label === "Copier cette version");
+
+test("copies the selected filtered version from the live journal and its saved snapshot", async t => {
+    const disk = new Map(), copied = [];
+    const f = fixture(undefined, disk, true, undefined, true, undefined, undefined, true, text => copied.push(text));
+    t.after(f.unload);
+    await f.start();
+    assert.equal(copyVersionButtons(f.pages.at(-1)).length, 0);
+    f.makeRecord("Avant visible");
+    f.emit("create");
+    await f.tick();
+    const secret = "ghp_" + "Ab3C4d5E".repeat(5);
+    f.makeRecord("Jeton " + secret, edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord("Dernier texte visible", later);
+    f.emit("edit", { edited_timestamp: later });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.openInSettings();
+    const search = f.pages.at(-1).sections.find(section => section.type === "input");
+    search.onSubmit("Avant visible");
+    const [copyEdit, ...otherRows] = copyVersionButtons(f.pages.at(-1));
+    assert.deepEqual(otherRows, []);
+    copyEdit.onPress();
+    await f.tick();
+    assert.deepEqual(f.prompt.sheet.options, ["Avant", "Identifiant du message", "Identifiant du salon", "Identifiant du serveur", "Annuler"]);
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(copied, ["Avant visible"]);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.archiveInSettings("Open");
+    await f.tick();
+    const page = f.pages.at(-1);
+    page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Suppressions").onPress();
+    const [copyDeleted] = copyVersionButtons(f.pages.at(-1));
+    copyDeleted.onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(copied, ["Avant visible", "Dernier texte visible"]);
+
+    copyDeleted.onPress();
+    await f.tick();
+    disk.clear();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.deepEqual(copied, ["Avant visible", "Dernier texte visible"]);
+});
+
+test("revokes a live version clipboard choice after the filter, account, channel or cache changes", async t => {
+    for (const reason of ["closed", "filter", "account", "channel", "cache", "category"]) {
+        const copied = [];
+        const f = fixture({ ignoreChannels: "823456789012345678" }, undefined, true, undefined, true, undefined, undefined, true, text => copied.push(text));
+        t.after(f.unload);
+        await f.start();
+        f.makeRecord("Version anterieure");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("Version finale", edited);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.openInSettings();
+        const page = f.pages.at(-1);
+        copyVersionButtons(page)[0].onPress();
+        await f.tick();
+        const { prompt } = f;
+        assert.equal(prompt.sheet.title, "Copier cette version");
+        if (reason === "closed") page.onClose();
+        if (reason === "filter") page.sections.find(section => section.type === "input").onSubmit("nouveau filtre");
+        if (reason === "account") f.switchTo("923456789012345678");
+        if (reason === "channel") f.navigate("923456789012345678");
+        if (reason === "cache") f.setCacheAvailable(false);
+        if (reason === "category") f.setCategoryExcluded(true);
+        prompt.decide(0);
+        await f.tick();
+        assert.deepEqual(copied, [], reason);
+    }
 });
 
 test("exports exactly the live journal filter without a saved copy, later events or newly exposed metadata", async t => {
