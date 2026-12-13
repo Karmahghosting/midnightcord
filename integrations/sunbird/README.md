@@ -66,6 +66,8 @@ Le menu d’un utilisateur propose **Journaux enregistrés de cet auteur**. La r
 
 **Copier cette version** place le texte disponible ou un identifiant sélectionné dans le presse-papiers après vérification de la copie. Le texte copiable masque les secrets, les liens et les spoilers.
 
+Cette action est aussi disponible pour chaque version capturée dans le journal actif ou dans une copie locale du salon. Elle revérifie l’accès au salon et la ligne sélectionnée avant de copier.
+
 **Effacer les messages affichés** retire, après confirmation, toutes les versions locales des messages présents sur la page filtrée courante. L’accès aux salons et les copies sont vérifiés de nouveau avant l’effacement.
 
 Dans la bibliothèque, `in:annonces` et `guild:midnightcord` filtrent les copies par partie du nom vérifié du salon ou du serveur. `from:élodie` ou `user:camille` recherche un nom d’utilisateur ou un nom affiché vérifié dans les copies de salons de serveur. Les identifiants Discord restent acceptés par les mêmes opérateurs. La recherche combine ces filtres avec les dates, le texte et les types d’événements.
@@ -102,6 +104,8 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
 - **MessageLatency** affiche le délai estimé dans l’en-tête quand Discord fournit un nonce exploitable. Les sauvegardes incluent le seuil en secondes et l’option de détection des anciens clients Android. Le SDK Sunbird candidat permet de restaurer le seuil numérique en cours de session. **ReplyTimestamp** ajoute l’heure du message cité à l’en-tête de la réponse quand l’original est en cache.
 
   Le composant optionnel **Midnightcord-MessageLatency.wasm** affiche ce délai sous le message dans Sunbird de bureau. Active-le dans les réglages Sunbird pour régler le seuil, les millisecondes, la détection des anciens clients Android et l’affichage sur tes propres messages. Le délai utilise uniquement les métadonnées des messages visibles dans le cache du salon et du compte actifs. [Interface de décoration Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit)
+
+  **Midnightcord-ReplyTimestamp.wasm** affiche l’horodatage Discord du message cité sous la réponse. Le rendu utilise l’heure locale pour une réponse du même jour, puis la date et l’heure pour les autres réponses. Le composant lit uniquement les dates des messages visibles dans le cache du salon et du compte actifs.
 
 - **QuickCSS** copie la feuille enregistrée depuis Backpack. **Modifier le QuickCSS** dans les paramètres Midnightcord ou Backpack ouvre un brouillon natif. Tu peux modifier, insérer et supprimer des lignes, puis confirmer l’application de la feuille. La confirmation garde la feuille active si elle a changé entre-temps. **Importer une feuille QuickCSS** ouvre le sélecteur natif si tu préfères travailler dans un fichier. `/midnightcord-quickcss` reste disponible. L’édition et l’import utilisent `themes.setQuickCss` pour appliquer la feuille au-dessus du thème de base.
 - **ThemeLibrary** liste les thèmes installés dans les réglages Midnightcord et Backpack. Depuis le **Catalogue de thèmes Equicord**, recherche un thème ou un extrait public, filtre par apparence ou activation, ou trie par mentions J’aime. La fiche peut afficher un aperçu fourni par Equicord. Avec le SDK Windows compatible, **Installer dans les thèmes** l’ajoute à la bibliothèque après confirmation. La bibliothèque permet de l’activer ou de désactiver le thème courant. **Enregistrer le CSS** garde une copie du fichier. [Catalogue Equicord](https://themes.equicord.org/)
@@ -193,6 +197,8 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
   Dans le composant WASM, **Importer des dossiers GIF** lit le JSON collé d’un export GifCollections ou d’une sauvegarde DataStore Classic du compte actif, jusqu’à 1 Mio. Choisis un dossier ou tous les dossiers du fichier, vérifie l’aperçu puis confirme. Les dossiers existants sont conservés et les noms en double reçoivent un numéro. Les références admissibles restent dans le dossier jusqu’à ce que leurs GIF apparaissent dans tes favoris Discord. Le composant accepte jusqu’à 24 dossiers et 1 000 références par dossier, dans la limite de 512 Kio par compte.
 
   Active **Afficher le rangement dans le menu des GIF** dans les réglages du composant WASM. Sur les hôtes Sunbird qui exposent le menu du sélecteur, un clic droit sur un favori ouvre **Ranger dans un dossier GIF**. Choisis les dossiers à modifier, puis valide avec **Enregistrer le rangement**. Les modifications sont appliquées ensemble après vérification des dossiers et du favori du compte actif. [Menu GIF du SDK Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit)
+
+  Active **Afficher la copie de lien dans le menu des GIF** dans les réglages du même composant. Le menu natif propose alors **Copier le lien du GIF** quand son adresse publique peut être vérifiée.
 
   Dans un dossier, **Modifier la sélection** permet de rechercher dans les favoris et de préparer plusieurs ajouts ou retraits à travers les pages. **Enregistrer la sélection** vérifie les favoris natifs avant d’appliquer le lot. Si un GIF modifié a disparu entre-temps, la sélection enregistrée reste intacte.
 
@@ -553,6 +559,8 @@ Dans ce panneau, **Copier la clé de récupération** retrouve la clé enregistr
 Les réglages Cloud affichent l’empreinte Classic de ton association, composée de dix caractères. Si la synchronisation est en pause ou indisponible, **Vérifier l’identité Cloud** affiche l’empreinte de l’association enregistrée sans relancer la session.
 
 Pour une association enregistrée, **Consulter l’historique Cloud** permet aussi de voir les versions disponibles quand la synchronisation est en pause. L’action ouvre une lecture ponctuelle et conserve l’état de la synchronisation.
+
+Si l’association autorise les envois et les réceptions, choisis une ancienne révision de l’élément couvert par cette association et confirme sa restauration. La révision devient la version Cloud actuelle et les valeurs compatibles sont appliquées sur ce poste. La synchronisation automatique reste en pause. Un QuickCSS modifié pendant la restauration est conservé sur le poste.
 
 Pendant une session automatique, le panneau Cloud affiche le sens des transferts, les éléments synchronisés et l’heure du dernier contrôle réussi. **Synchroniser maintenant** relance la vérification avec les autorisations de la session en cours. Si une vérification est déjà en cours, l’action attend son résultat.
 
