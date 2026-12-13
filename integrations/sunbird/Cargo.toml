@@ -13,6 +13,7 @@ members = [
     "gif-paste",
     "icon-viewer",
     "message-click-actions",
+    "message-latency",
     "message-reminders",
     "more-quick-reactions",
     "no-f1",

@@ -4,6 +4,8 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { registerMessageLatency } from "../message-latency.mts";
@@ -11,6 +13,49 @@ import { registerMessageLatency } from "../message-latency.mts";
 const sent = 375_000_000_000;
 const legacyAndroidOffset = 1_471_228_928;
 const snowflake = time => (BigInt(time) << 22n).toString();
+const latencyCacheSql = readFileSync(new URL("../message-latency/src/cache.sql", import.meta.url), "utf8");
+
+test("the WASM badge reads only visible message metadata from the verified foreground cache", t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    for (const table of ["meta", "channels", "messages"]) db.exec(`CREATE TABLE ${table} (k TEXT PRIMARY KEY, v BLOB NOT NULL)`);
+    const account = "123456789012345679";
+    const guild = "223456789012345679";
+    const channel = "323456789012345679";
+    const author = "423456789012345679";
+    const alternateGuild = "523456789012345679";
+    const nonce = snowflake(sent);
+    const message = snowflake(sent + 2000);
+    const padded = id => id.padStart(20, "0");
+    const pair = (first, second) => padded(first) + ":" + padded(second);
+    const write = (table, key, data) => db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?, ?)`).run(key, Buffer.from(JSON.stringify(data)));
+    const read = db.prepare(latencyCacheSql);
+    read.setReturnArrays(true);
+    const checked = (activeGuild = guild, activeAccount = account) => read.all({
+        "?1": activeAccount, "?2": channel, "?3": activeGuild, "?4": JSON.stringify([message])
+    });
+    const server = { id: channel, guild_id: guild, type: 0 };
+    const original = { id: message, guild_id: guild, channel_id: channel, nonce, type: 0, author: { id: author }, content: "unread payload" };
+    write("meta", "me", { id: account });
+    write("channels", pair(guild, channel), server);
+    write("messages", pair(channel, message), original);
+    assert.deepEqual(checked(), [[message, nonce, author]]);
+    assert.deepEqual(checked(""), [[message, nonce, author]]);
+    assert.deepEqual(checked(alternateGuild), []);
+    assert.deepEqual(checked(guild, author), []);
+
+    for (const patch of [{ flags: 64 }, { flags: 8 }, { author: { id: author, bot: true } }, { type: 6 },
+        { channel_id: alternateGuild }, { guild_id: alternateGuild }, { nonce: "not a snowflake" }, { redacted: true }]) {
+        write("messages", pair(channel, message), { ...original, ...patch });
+        assert.deepEqual(checked(), []);
+    }
+    write("messages", pair(channel, message), original);
+    write("channels", pair(guild, channel), { ...server, hidden: true });
+    assert.deepEqual(checked(), []);
+    write("channels", pair(guild, channel), server);
+    write("channels", pair(alternateGuild, channel), { ...server, guild_id: alternateGuild });
+    assert.deepEqual(checked(), []);
+});
 
 function fixture(ui = {}) {
     let accessory;

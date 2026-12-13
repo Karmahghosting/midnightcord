@@ -215,6 +215,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-message-latency"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-message-reminders"
 version = "0.1.0"
 dependencies = [
