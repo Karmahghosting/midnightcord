@@ -20,6 +20,7 @@ const discordEpoch = 1_420_070_400_000;
 const snowflakeAt = time => (BigInt(time - discordEpoch) << 22n).toString();
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const privateReason = "RAISON PRIVÉE À NE JAMAIS AFFICHER";
+const actionTypes = [20, 22, 23, 24, 30, 31, 32];
 
 function payload(action, at, patch = {}, users = [{ id: target, username: "Camille" }]) {
     return { audit_log_entries: [{ id: snowflakeAt(at), target_id: target, action_type: action, user_id: owner,
@@ -43,7 +44,7 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
         [20, payload(20, clockStart - 3_000)],
         [22, payload(22, clockStart - 1_000)],
         [23, payload(23, clockStart - 2_000)],
-        [24, { audit_log_entries: [], users: [] }]
+        ...actionTypes.slice(3).map(action => [action, { audit_log_entries: [], users: [] }])
     ]);
     const statuses = new Map();
     const settings = {};
@@ -91,14 +92,14 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
     function setGuild(permissions = permission, patch = {}) {
         put.guilds(guild.padStart(20, "0"), {
             properties: { id: guild, owner_id: owner },
-            roles: { [guild]: { id: guild, permissions: "0" }, [role]: { id: role, permissions } }, ...patch
+            roles: { [guild]: { id: guild, permissions: "1024" }, [role]: { id: role, permissions } }, ...patch
         });
     }
     function setMember(patch = {}) {
         put.members(logCacheKey(guild, account), { user_id: account, guild_id: guild, roles: [role], ...patch });
     }
     function setChannel(patch = {}) {
-        put.channels(logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 0, ...patch });
+        put.channels(logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 0, permission_overwrites: [], ...patch });
     }
     function setOwner(id = account) { put.meta("me", { id }); }
     setOwner();
@@ -133,7 +134,7 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     f.open();
     await tick();
     assert.equal(f.sheets.length, 1);
-    assert.deepEqual(f.requests, [20, 22, 23, 24].map(action => ({
+    assert.deepEqual(f.requests, actionTypes.map(action => ({
         id: account, path: `/guilds/${guild}/audit-logs?action_type=${action}&limit=10`
     })));
     assert.ok(f.queries.every(args => args[0] === account && args[2] === channel && args[3] === guild));
@@ -145,7 +146,7 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     const snapshot = await f.module.timeline(account);
     assert.deepEqual(snapshot.rows.map(row => row.title), ["Bannissement", "Bannissement levé", "Expulsion"]);
     assert.equal(await snapshot.verify(), true);
-    assert.equal(f.requests.length, 4);
+    assert.equal(f.requests.length, actionTypes.length);
 
     const latest = f.latest();
     registerEventLogsTimeline(f.host, [f.module.timeline]);
@@ -153,14 +154,14 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     await tick();
     assert.equal(f.latest().title, "Journal des événements");
     assert.match(f.latest().sections[0].text, /^Modération du serveur · Camille/u);
-    assert.equal(f.requests.length, 4);
+    assert.equal(f.requests.length, actionTypes.length);
     f.setGuild("0");
     assert.equal(await snapshot.verify(), false);
     assert.equal(latest.revoked, true);
 });
 
 test("requires an exact guild cache and current moderator rights before opening any permission sheet", async t => {
-    for (const invalid of ["owner", "hidden", "deleted", "channel", "member", "pending", "role", "permission", "missing", "duplicate"]) {
+    for (const invalid of ["owner", "hidden", "deleted", "channel", "member", "pending", "role", "permission", "missing", "duplicate", "overwrite", "fabricated-audit"]) {
         await t.test(invalid, async subtest => {
             const f = fixture(subtest);
             if (invalid === "owner") f.setOwner(owner);
@@ -172,7 +173,14 @@ test("requires an exact guild cache and current moderator rights before opening 
             else if (invalid === "role") f.setGuild("16");
             else if (invalid === "permission") f.setGuild("0128");
             else if (invalid === "missing") f.setMember({ roles: [target] });
-            else f.setGuild("128", { roles: [{ id: guild, permissions: "0" }, { id: role, permissions: "128" }, { id: role, permissions: "128" }] });
+            else if (invalid === "duplicate") f.setGuild("128", { roles: [
+                { id: guild, permissions: "1024" }, { id: role, permissions: "128" }, { id: role, permissions: "128" }
+            ] });
+            else if (invalid === "overwrite") f.setChannel({ permission_overwrites: [{ id: account, type: 1, allow: "0", deny: "1024" }] });
+            else {
+                f.setGuild("0");
+                f.setChannel({ permission_overwrites: [{ id: account, type: 1, allow: "128", deny: "0" }] });
+            }
             f.open();
             await tick();
             assert.deepEqual(f.requests, []);
@@ -230,7 +238,7 @@ test("discards pending audit replies on account, selected channel, or refresh-pa
             if (lost === "dismissed") f.action("Actualiser depuis Discord");
             else f.open();
             await tick();
-            assert.equal(f.requests.length, lost === "dismissed" ? 5 : 1);
+            assert.equal(f.requests.length, lost === "dismissed" ? actionTypes.length + 1 : 1);
             if (lost === "account") { f.switchTo(owner); f.switchTo(account); }
             else if (lost === "channel") f.uiPlace.channelId = otherChannel;
             else f.latest().onClose();
@@ -253,7 +261,7 @@ test("revokes cached summaries at their original expiry and requires a fresh act
     assert.equal(snapshot.current(), false);
     assert.equal(f.latest().revoked, true);
     assert.equal(await f.module.timeline(account), undefined);
-    assert.equal(f.requests.length, 4);
+    assert.equal(f.requests.length, actionTypes.length);
 });
 
 const timeoutKey = "communication_disabled_until";
@@ -278,7 +286,7 @@ test("classifies only verified server member timeout changes in the native journ
     f.open();
     await tick();
     assert.match(f.sheets[0].text, /exclusions temporaires/u);
-    assert.deepEqual(f.requests.at(-1), { id: account, path: `/guilds/${guild}/audit-logs?action_type=24&limit=10` });
+    assert.deepEqual(f.requests[3], { id: account, path: `/guilds/${guild}/audit-logs?action_type=24&limit=10` });
     const rendered = f.latest().sections.filter(row => row.type === "text");
     assert.deepEqual(rendered.slice(3).map(row => row.title), [
         "Exclusion temporaire levée", "Échéance de l’exclusion modifiée", "Exclusion temporaire appliquée"
@@ -291,7 +299,7 @@ test("classifies only verified server member timeout changes in the native journ
     assert.deepEqual(snapshot.rows.slice(3).map(row => row.title), rendered.slice(3).map(row => row.title));
     assert.equal(snapshot.rows[4].detail, "Camille · Échéance enregistrée 2026-12-12T12:20:00.000Z");
     assert.equal(await snapshot.verify(), true);
-    assert.equal(f.requests.length, 4);
+    assert.equal(f.requests.length, actionTypes.length);
     f.setGuild("0");
     assert.equal(await snapshot.verify(), false);
 });
@@ -313,4 +321,76 @@ test("ignores unrelated, ambiguous, expired or out-of-range audit changes withou
     await tick();
     assert.deepEqual(f.latest().sections.filter(row => row.type === "text").map(row => row.title),
         ["Bannissement", "Bannissement levé", "Expulsion"]);
+});
+
+const oldRole = "823456789012345678";
+const createdRole = "923456789012345678";
+const foreignRole = "103456789012345678";
+const privateName = "https://private.example/secure";
+
+function roleRecord(action, offset, targetId, changes) {
+    return payload(action, clockStart - offset, { changes, target_id: targetId }).audit_log_entries[0];
+}
+
+test("classifies verified guild-role changes and adds only safe confirmed summaries to the unified view", async t => {
+    const f = fixture(t);
+    f.setGuild("128", { roles: [
+        { id: guild, permissions: "1024", name: "@everyone" },
+        { id: role, permissions: "128", name: "Archivistes" },
+        { id: createdRole, permissions: "0", name: "Lecteurs" }
+    ] });
+    const data = (audit_log_entries) => ({ audit_log_entries, users: [{ id: owner, username: "Modérateur confidentiel" }] });
+    f.replace(30, data([
+        roleRecord(30, 7_000, createdRole, [{ key: "name", new_value: "Lecteurs" }, { key: "permissions", new_value: "8" }]),
+        roleRecord(30, 7_500, foreignRole, [{ key: "name", new_value: "HORS CACHE" }])
+    ]));
+    f.replace(31, data([
+        roleRecord(31, 6_000, role, [{ key: "name", old_value: "ANCIEN NOM", new_value: "Archivistes" }]),
+        roleRecord(31, 5_000, role, [{ key: "name", old_value: "NOM RÉVOLU", new_value: "NOM DIFFÉRENT DU CACHE" }]),
+        roleRecord(31, 4_000, role, [{ key: "permissions", old_value: "0", new_value: "8" }, { key: "icon", new_value: privateName }]),
+        roleRecord(31, 8_000, role, [
+            { key: "name", old_value: "NOM RÉVOLU", new_value: privateName },
+            { key: "name", new_value: "DEUXIÈME VALEUR" }
+        ])
+    ]));
+    f.replace(32, data([roleRecord(32, 500, oldRole, [{ key: "name", old_value: "DÉTAIL SUPPRIMÉ" }])]));
+    f.open();
+    await tick();
+    assert.match(f.sheets[0].text, /changements de rôles/u);
+    assert.deepEqual(f.requests.slice(-3).map(({ path }) => path), [30, 31, 32].map(action =>
+        "/guilds/" + guild + "/audit-logs?action_type=" + action + "&limit=10"));
+    const snapshot = await f.module.timeline(account);
+    assert.equal(snapshot.category, "moderation");
+    const roleRows = snapshot.rows.filter(row => row.title.startsWith("Rôle"));
+    assert.deepEqual(roleRows.map(({ title, detail }) => [title, detail]), [
+        ["Rôle supprimé", undefined], ["Rôle modifié", "Archivistes"], ["Rôle renommé", undefined],
+        ["Rôle renommé", "Archivistes"], ["Rôle créé", "Lecteurs"], ["Rôle créé", undefined], ["Rôle modifié", undefined]
+    ]);
+    const rendered = f.latest().sections.filter(row => row.type === "text");
+    assert.equal(rendered[0].title, "Rôle supprimé");
+    assert.equal(rendered[0].text, "2026-12-12T11:59:59.500Z");
+    assert.doesNotMatch(JSON.stringify({ rendered, roleRows }), /HORS CACHE|CONFIDENTIEL|PRIVÉE|Modérateur|ANCIEN NOM|RÉVOLU|DIFFÉRENT|SUPPRIMÉ|DEUXIÈME|private\.example/u);
+    for (const id of [role, oldRole, foreignRole, owner]) assert.ok(!JSON.stringify(roleRows).includes(id));
+    const query = f.queries.find(args => args.length === 7);
+    assert.deepEqual(JSON.parse(query[6]).sort(), [role, createdRole, foreignRole].sort());
+    assert.equal(await snapshot.verify(), true);
+    f.setChannel({ permission_overwrites: [{ id: account, type: 1, allow: "0", deny: "1024" }] });
+    assert.equal(await snapshot.verify(), false);
+    assert.equal(f.latest().revoked, true);
+});
+
+test("discards a role reply without reading its body when the exact account loses access during the request", async t => {
+    const f = fixture(t);
+    const held = Promise.withResolvers();
+    f.holdResponse(action => action === 31 ? held.promise : undefined);
+    f.open();
+    await tick();
+    assert.match(f.requests.at(-1).path, /action_type=31/u);
+    f.onText(() => assert.fail("Revoked role data must remain unopened"));
+    f.setGuild("0");
+    held.resolve();
+    await tick();
+    assert.equal(f.pages.length, 0);
+    assert.equal(await f.module.timeline(account), undefined);
+    assert.equal(f.requests.length, 6);
 });

@@ -4,8 +4,11 @@
 import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import { classifyEventLogsTimeout, decodeEventLogsTimeout, eventLogsTimeoutLabels } from "./event-logs-timeouts.mts";
 import {
-    logCacheDocument, logCacheKey, logScopeArgs, sameLogScope, verifiedLogChannel, type MessageLogScope, type MessageLogStores
+    logCacheKey, logScopeArgs, sameLogScope, verifiedLogChannel, type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
+import {
+    cachePermissionChannel, cachePermissionSources, cachedChannelPermissionFields, effectiveCachedPermissions, type CachedChannelPermissions
+} from "./message-logger-library-cache.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 
@@ -33,93 +36,90 @@ interface Host {
 const title = "Journal de modération du serveur";
 const actions = { 20: "Expulsion", 22: "Bannissement", 23: "Bannissement levé" } as const;
 const memberUpdate = 24;
-type Action = keyof typeof actions | typeof memberUpdate;
+const roleActions = { 30: "Rôle créé", 31: "Rôle modifié", 32: "Rôle supprimé" } as const;
+type RoleAction = keyof typeof roleActions;
+type Action = keyof typeof actions | typeof memberUpdate | RoleAction;
 type Entry = { id: string; title: string; at: number; name?: string; deadline?: number; };
+type AuditEntry = Entry & { role?: { id: string; exactName?: string; }; };
 type Journal = { scope: MessageLogScope; expires: number; entries: Entry[]; };
 type View = { opened?: Page; };
-type PermissionRow = { owner: unknown; count: unknown; id: unknown; permissions: unknown; };
-const actionTypes = [20, 22, 23, memberUpdate] as const;
+const actionTypes = [20, 22, 23, memberUpdate, 30, 31, 32] as const;
 const discordEpoch = 1_420_070_400_000;
 const maxAge = 45 * 24 * 60 * 60_000;
 const maxTimeoutDuration = 28 * 24 * 60 * 60_000 + 5_000;
 const maxChanges = 32;
 const maxResponse = 128 * 1024;
 const requestLimit = 10;
-const maxRoles = 250;
 const lifetime = 5 * 60_000;
 const pageSize = 6;
 const moderationBits = (1n << 7n) | (1n << 3n); // VIEW_AUDIT_LOG or ADMINISTRATOR
-const permissionDecimal = /^(?:0|[1-9]\d{0,38})(?![\s\S])/u;
-
-const auditPermissionSql = verifiedLogChannel + `, guild_doc AS (
-    SELECT ${logCacheDocument} AS doc FROM guilds WHERE k = ?5 AND EXISTS (SELECT 1 FROM scope)
-), member_doc AS (
-    SELECT ${logCacheDocument} AS doc FROM members WHERE k = ?6 AND EXISTS (SELECT 1 FROM scope)
-), membership AS (
-    SELECT JSON_EXTRACT(doc, '$.roles') AS roles FROM member_doc
-    WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = ?1
-        AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), ?1) = ?1
-        AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), ?1) = ?1
-        AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4
-        AND COALESCE(JSON_TYPE(doc, '$.pending'), 'null') IN ('null', 'false')
-        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
-        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
-        AND EXISTS (SELECT 1 FROM scope CROSS JOIN channel
-            WHERE COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false')
-                AND COALESCE(JSON_TYPE(channel.doc, '$.deleted'), 'null') IN ('null', 'false')
-                AND COALESCE(JSON_TYPE(channel.doc, '$.deleted_at'), 'null') = 'null'
-                AND COALESCE(JSON_TYPE(channel.doc, '$.redacted'), 'null') IN ('null', 'false')
-                AND COALESCE(JSON_TYPE(channel.doc, '$.unavailable'), 'null') IN ('null', 'false'))
-        AND JSON_TYPE(doc, '$.roles') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.roles') <= ${maxRoles}
-), guild_data AS (
-    SELECT COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) AS owner,
-        CASE WHEN JSON_TYPE(doc, '$.roles') IN ('array', 'object') THEN JSON_EXTRACT(doc, '$.roles')
-            WHEN JSON_TYPE(doc, '$.properties.roles') IN ('array', 'object') THEN JSON_EXTRACT(doc, '$.properties.roles') END AS roles
-    FROM guild_doc
-    WHERE COALESCE(JSON_EXTRACT(doc, '$.properties.id'), JSON_EXTRACT(doc, '$.id')) = ?4
-        AND COALESCE(JSON_EXTRACT(doc, '$.properties.id'), ?4) = ?4 AND COALESCE(JSON_EXTRACT(doc, '$.id'), ?4) = ?4
-        AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false')
-        AND COALESCE(JSON_TYPE(doc, '$.properties.unavailable'), 'null') IN ('null', 'false')
-        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
-        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
-        AND COALESCE(JSON_EXTRACT(doc, '$.properties.owner_id'), JSON_EXTRACT(doc, '$.owner_id')) =
-            COALESCE(JSON_EXTRACT(doc, '$.owner_id'), JSON_EXTRACT(doc, '$.properties.owner_id'))
-), assigned AS (
-    SELECT ?4 AS id
-    UNION ALL SELECT CAST(item.value AS TEXT) FROM membership CROSS JOIN JSON_EACH(membership.roles) AS item
-        WHERE item.type IN ('text', 'integer') AND CAST(item.value AS TEXT) <> ?4
-), role_data AS (
-    SELECT CASE WHEN item.type = 'object' THEN item.value END AS doc
-    FROM guild_data CROSS JOIN JSON_EACH(guild_data.roles) AS item LIMIT 513
-)
-SELECT owner, JSON_ARRAY_LENGTH(membership.roles) + 1 AS count, NULL AS id, NULL AS permissions
-FROM membership CROSS JOIN guild_data
-UNION ALL SELECT NULL, NULL, assigned.id,
-    CASE WHEN JSON_TYPE(role_data.doc, '$.permissions') IN ('text', 'integer')
-        THEN CAST(JSON_EXTRACT(role_data.doc, '$.permissions') AS TEXT) END
-FROM assigned JOIN role_data ON CAST(JSON_EXTRACT(role_data.doc, '$.id') AS TEXT) = assigned.id
-WHERE EXISTS (SELECT 1 FROM membership) AND (SELECT COUNT(*) FROM role_data) < 513
-LIMIT ${maxRoles + 3}`;
+const viewChannel = 1n << 10n;
+const scopedPermissionSql = verifiedLogChannel + cachePermissionSources;
+const auditPermissionSql = scopedPermissionSql + `
+SELECT ${cachedChannelPermissionFields}
+${cachePermissionChannel} LIMIT 1`;
+const auditRoleNamesSql = scopedPermissionSql + `
+SELECT CAST(JSON_EXTRACT(role_data.doc, '$.id') AS TEXT) AS id,
+    CASE WHEN JSON_TYPE(role_data.doc, '$.name') = 'text'
+        AND LENGTH(CAST(JSON_EXTRACT(role_data.doc, '$.name') AS BLOB)) <= 512
+        THEN JSON_EXTRACT(role_data.doc, '$.name') END AS name
+FROM role_data
+WHERE EXISTS (SELECT 1 ${cachePermissionChannel}) AND (SELECT COUNT(*) FROM role_data) < 513
+    AND CAST(JSON_EXTRACT(role_data.doc, '$.id') AS TEXT) IN (SELECT value FROM JSON_EACH(?7))
+LIMIT ${2 * requestLimit + 1}`;
 
 async function canReadAudit(stores: MessageLogStores, scope: MessageLogScope) {
     const args = logScopeArgs(scope);
     if (!args) return false;
     try {
-        const rows = await stores.sql<PermissionRow>(auditPermissionSql, ...args,
+        const rows = await stores.sql<CachedChannelPermissions>(auditPermissionSql, ...args,
             scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
-        const [membership, ...roles] = rows;
-        if (!isSnowflake(membership?.owner) || membership.id !== null) return false;
-        if (membership.owner === scope.accountId) return true;
-        if (membership.count !== roles.length || !roles.length || roles.length > maxRoles + 1) return false;
-        const seen = new Set<string>();
-        let bits = 0n;
-        for (const { id, permissions } of roles) {
-            if (!isSnowflake(id) || seen.has(id) || typeof permissions !== "string" || !permissionDecimal.test(permissions)) return false;
-            seen.add(id);
-            bits |= BigInt(permissions);
-        }
-        return seen.has(scope.guildId) && (bits & moderationBits) !== 0n;
+        if (rows.length !== 1) return false;
+        const [row] = rows;
+        const guild = effectiveCachedPermissions(scope, { ...row, overwrites: "[]" });
+        const channel = effectiveCachedPermissions(scope, row);
+        return guild !== undefined && (guild & moderationBits) !== 0n && channel !== undefined && (channel & viewChannel) !== 0n;
     } catch { return false; }
+}
+
+function roleName(value: unknown) {
+    const name = safeProfileName(value);
+    if (name && !/[\p{Cf}]|https?:\/\/|discord\.gg\/|www\./iu.test(name)) return name;
+}
+
+async function currentRoleNames(stores: MessageLogStores, scope: MessageLogScope, entries: AuditEntry[]) {
+    const names = new Map<string, string>();
+    const ids = new Set(entries.flatMap(({ role }) => role ? [role.id] : []));
+    const args = logScopeArgs(scope);
+    if (!ids.size || !args) return names;
+    try {
+        const matches = await stores.sql<{ id: unknown; name: unknown; }>(auditRoleNamesSql, ...args,
+            scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId), JSON.stringify([...ids]));
+        const seen = new Set<string>();
+        for (const { id, name } of matches) {
+            if (typeof id !== "string" || !ids.has(id) || seen.has(id)) return new Map<string, string>();
+            seen.add(id);
+            const safe = roleName(name);
+            if (safe) names.set(id, safe);
+        }
+    } catch { return new Map<string, string>(); }
+    return names;
+}
+
+function isRoleAction(action: Action): action is RoleAction {
+    return Object.hasOwn(roleActions, action);
+}
+
+function auditRole(action: RoleAction, target: string, changes: unknown): Pick<AuditEntry, "role" | "title"> {
+    if (action === 32) return { title: roleActions[action] };
+    const matches = Array.isArray(changes) && changes.length <= maxChanges ? changes.filter(change => change?.key === "name") : [];
+    const named = matches.length === 1 ? matches[0] : undefined;
+    const before = roleName(named?.old_value);
+    const after = roleName(named?.new_value);
+    if (action === 31 && before && after && before !== after) return { title: "Rôle renommé", role: { id: target, exactName: after } };
+    // A name introduced or changed in an audit record is shown only when its current on-server role confirms it.
+    if (matches.length) return { title: roleActions[action], ...(after && { role: { id: target, exactName: after } }) };
+    return { title: roleActions[action], ...(action === 31 && { role: { id: target } }) };
 }
 
 function auditTimeout(changes: unknown, at: number) {
@@ -143,7 +143,7 @@ function detail(entry: Entry) {
     return [entry.name, deadline].filter(Boolean).join(" · ") || undefined;
 }
 
-function parse(response: Response, action: Action, accountId: string, now: number): Entry[] | undefined {
+function parse(response: Response, action: Action, accountId: string, now: number): AuditEntry[] | undefined {
     if (response.status !== 200 || !response.ok) return;
     const body = response.text();
     if (typeof body !== "string" || body.length > maxResponse) return;
@@ -151,7 +151,8 @@ function parse(response: Response, action: Action, accountId: string, now: numbe
     if (!Array.isArray(data?.audit_log_entries) || data.audit_log_entries.length > requestLimit
         || !Array.isArray(data.users) || data.users.length > requestLimit * 2) return;
     const ids = new Set<string>();
-    const entries: { entry: Entry; targetId: string; }[] = [];
+    const entries: AuditEntry[] = [];
+    const memberTargets = new Map<string, string>();
     for (const row of data.audit_log_entries) {
         if (row?.action_type !== action || !isSnowflake(row.id) || ids.has(row.id)) return;
         const at = Number(BigInt(row.id) >> 22n) + discordEpoch;
@@ -160,20 +161,26 @@ function parse(response: Response, action: Action, accountId: string, now: numbe
         if (action === memberUpdate) {
             if (!isSnowflake(row.target_id) || row.target_id === accountId) continue;
             const timeout = auditTimeout(row.changes, at);
-            if (timeout) entries.push({ entry: { id: row.id, at, ...timeout }, targetId: row.target_id });
+            if (!timeout) continue;
+            entries.push({ id: row.id, at, ...timeout });
         } else {
             if (!isSnowflake(row.target_id)) return;
-            entries.push({ entry: { id: row.id, at, title: actions[action] }, targetId: row.target_id });
+            if (isRoleAction(action)) {
+                entries.push({ id: row.id, at, ...auditRole(action, row.target_id, row.changes) });
+                continue;
+            }
+            entries.push({ id: row.id, at, title: actions[action] });
         }
+        memberTargets.set(row.id, row.target_id);
     }
-    const targets = new Set(entries.map(({ targetId }) => targetId));
+    const targets = new Set(memberTargets.values());
     const names = new Map<string, string | undefined>();
     for (const row of data.users) {
         if (!targets.has(row?.id)) continue;
         if (names.has(row.id)) return;
         names.set(row.id, safeProfileName(row.global_name) ?? safeProfileName(row.username) ?? undefined);
     }
-    return entries.map(({ entry, targetId }) => ({ ...entry, name: names.get(targetId) }));
+    return entries.map(entry => ({ ...entry, name: names.get(memberTargets.get(entry.id) ?? "") }));
 }
 
 export function registerEventLogsModeration(host: Host, now = Date.now) {
@@ -290,25 +297,32 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         try {
             if (!await verified()) return deny();
             const choice = await confirm({
-                title, text: "Lire les bannissements, débannissements, expulsions et exclusions temporaires récents du serveur actif depuis Discord ? Le résumé reste en mémoire pendant cinq minutes.",
+                title, text: "Lire les bannissements, débannissements, expulsions, exclusions temporaires et changements de rôles récents du serveur actif depuis Discord ? Le résumé reste en mémoire pendant cinq minutes.",
                 options: ["Lire le journal d’audit", "Annuler"]
             });
             if (choice !== 0 || !selectedNow()) return;
-            const collected: Entry[] = [];
+            if (!await verified()) return deny();
+            const collected: AuditEntry[] = [];
             for (const action of actionTypes) {
-                if (!await verified()) return deny();
                 const path = `/guilds/${scope.guildId}/audit-logs?action_type=${action}&limit=${requestLimit}`;
                 const response = await get(scope.accountId, path);
                 if (!selectedNow()) return;
-                if (response.status === 403 || response.status === 404) return deny();
+                if (response.status === 403 || response.status === 404 || !await verified()) return deny();
                 const entries = parse(response, action, scope.accountId, now());
                 if (!entries) return notify("Impossible de lire le journal d’audit dans Discord.");
                 collected.push(...entries);
             }
-            if (!await verified()) return deny();
             if (new Set(collected.map(entry => entry.id)).size !== collected.length) return;
+            const roles = await currentRoleNames(cache, scope, collected);
+            if (!await verified()) return deny();
+            const entries = collected.map(({ role, ...entry }) => {
+                if (!role) return entry;
+                const name = roles.get(role.id);
+                if (name && (role.exactName === undefined || name === role.exactName)) entry.name = name;
+                return entry;
+            });
             forget();
-            const expected = journal = { scope, expires: now() + lifetime, entries: collected.sort((left, right) => right.at - left.at) };
+            const expected = journal = { scope, expires: now() + lifetime, entries: entries.sort((left, right) => right.at - left.at) };
             render(expected, 0);
             void watch(expected);
         } catch { notify("Impossible de lire le journal d’audit dans Discord."); }
@@ -336,6 +350,6 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
     host.settings.define({ eventLogsModerationOpen: { type: "button", title, onPress: browse } });
     host.onAccountSwitch(next => { account = isSnowflake(next) ? next : null; stop(); });
     host.onUnload(() => { active = false; stop(); });
-    return { title, description: "Affiche les expulsions, bannissements, débannissements et exclusions temporaires confirmés du serveur actif.",
+    return { title, description: "Affiche les expulsions, bannissements, débannissements, exclusions temporaires et changements de rôles confirmés du serveur actif.",
         timeline, buttons: [{ label: title, onPress: browse }] };
 }
