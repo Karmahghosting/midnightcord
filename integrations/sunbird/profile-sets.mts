@@ -6,6 +6,7 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import { parseProfileSetsArchive } from "./profile-sets-archive.mts";
+import { serverProfileSets } from "./profile-sets-server.mts";
 import {
     encodeProfileSetsImage, maxProfileSetsFileBytes, maxProfileSetsImageBytes, maxProfileSetsNameLength, maxProfileSetsPresets,
     normalizeProfileSetsName, parseProfileSetsImport,
@@ -15,29 +16,32 @@ import {
 
 type ImageField = "avatar" | "banner";
 type CaptureImage = { field: ImageField; hash: string; format: "png" | "gif"; url: string; };
-type Response = { status: number; ok: boolean; text(): string; };
+export type ProfileSetsResponse = { status: number; ok: boolean; text(): string; };
 type Button = { label: string; onPress(): void; danger?: boolean; };
 type Section = { type: "text"; text: string; title?: string; }
     | { type: "buttons"; title?: string; buttons: Button[]; }
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
+export type ProfileSetsPage = { title: string; sections: Section[]; onClose(): void; };
 type View = { account: string; presets: ProfileSet[]; handle?: { revoke(): void; }; };
 type Confirmation = { title: string; text: string; options: string[]; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
-interface Host {
+type SettingsButton = { type: "button"; title: string; onPress(): void; };
+
+export interface ProfileSetsHost {
     discord?: {
-        getForForeground?(account: string, path: string): Promise<Response>;
-        patchForForeground?(account: string, path: string, body: Partial<Record<ImageField, string>>): Promise<Response>;
+        getForForeground?(account: string, path: string): Promise<ProfileSetsResponse>;
+        patchForForeground?(account: string, path: string, body: Partial<Record<ImageField | "nick" | "bio", string>>): Promise<ProfileSetsResponse>;
     };
-    settings: { define(schema: { profileSetsOpen: { type: "button"; title: string; onPress(): void; }; }): unknown; };
+    settings: { define(schema: { profileSetsOpen: SettingsButton; profileSetsServerOpen?: SettingsButton; }): unknown; };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     supportsDiscordBannerBytes?: true;
     ui: {
         supportsRevocablePageOnClose?: true;
         supportsRevocablePageInput?: true;
-        currentPlace?(): { currentUserId?: string | null; };
-        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): { revoke(): void; };
+        currentPlace?(): { currentUserId?: string | null; guildId?: string | null; };
+        openRevocablePage?(options: ProfileSetsPage): { revoke(): void; };
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         showSheet?(options: Confirmation): Promise<number>;
@@ -55,7 +59,7 @@ const imageFields = { avatar: "Avatar", banner: "Bannière" } as const;
 // The foreground write API accepts at most 256 KiB of serialized JSON.
 const maxProfilePatchBytes = 256 * 1024;
 
-function ownProfile(response: Response, account: string): Record<string, unknown> | undefined {
+function ownProfile(response: ProfileSetsResponse, account: string): Record<string, unknown> | undefined {
     if (!response.ok || response.status !== 200) return;
     const text = response.text();
     if (typeof text !== "string" || text.length > 65_536) return;
@@ -88,7 +92,7 @@ function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
     return validateProfileSets([...presets.values()]);
 }
 
-export function registerProfileSets(host: Host) {
+export function registerProfileSets(host: ProfileSetsHost) {
     const { discord, storage, ui } = host;
     if (typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
         || typeof storage?.get !== "function" || typeof storage.set !== "function"
@@ -471,9 +475,15 @@ export function registerProfileSets(host: Host) {
         }, "Impossible d’appliquer le profil d’images à Discord.");
     }
 
+    const server = serverProfileSets(host, account, () => {
+        if (pending || applying) return false;
+        clear();
+        return true;
+    });
     host.settings.define({
         profileSetsOpen: { type: "button", title: "Gérer mes profils d’images", onPress() {
             if (pending || applying) return;
+            server?.close();
             const owner = account();
             if (!owner) return notice("Compte Discord actif indisponible.");
             try {
@@ -481,9 +491,10 @@ export function registerProfileSets(host: Host) {
                 if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
                 render(owner, presets);
             } catch { notice("Impossible de relire les profils d’images de ce compte."); }
-        } }
+        } },
+        ...(server && { profileSetsServerOpen: server.control })
     });
-    host.onAccountSwitch(owner => { expectedAccount = owner; clear(); });
-    host.onUnload(() => { active = false; clear(); });
+    host.onAccountSwitch(owner => { expectedAccount = owner; clear(); server?.close(); });
+    host.onUnload(() => { active = false; clear(); server?.close(); });
     return { title };
 }

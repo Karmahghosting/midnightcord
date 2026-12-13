@@ -401,7 +401,7 @@ if (restoreJson) {
         {
             entry: "profile-sets-entry.mjs", name: "Midnightcord-ProfileSets.js",
             permissions: "discord-read discord-write http", platform: "windows-x86_64",
-            description: "Midnightcord · Profils d’images enregistrés"
+            description: "Midnightcord · Profils d’images et profils de serveur"
         },
         {
             entry: "pause-invites-forever-entry.mjs", name: "Midnightcord-PauseInvitesForever.js",

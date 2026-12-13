@@ -10,7 +10,10 @@ import { profileMediaArchive } from "../save-profile-media.mts";
 
 const A = "123456789012345678";
 const B = "223456789012345678";
+const guildId = "323456789012345678";
+const otherGuild = "423456789012345678";
 const prefix = "midnightcord.profile-images.v1:";
+const guildKey = (owner = A, guild = guildId) => "midnightcord.server-profiles.v1:" + owner + ":" + guild;
 const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
 const image = { name: "Jour", avatar: png, banner: png };
 const pngBytes = () => Uint8Array.from(Buffer.from(png.split(",")[1], "base64"));
@@ -27,11 +30,14 @@ const exportClassic = file([{ name: "Jour", avatarDataUrl: png, bannerDataUrl: p
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const profile = (account, fields = {}, status = 200) =>
     ({ status, ok: status === 200, text: () => JSON.stringify({ id: account, avatar: "a".repeat(32), banner: null, ...fields }) });
+const member = (account, fields = {}, status = 200) => ({ status, ok: status === 200, text: () => JSON.stringify({
+    user: { id: account }, guild_id: guildId, roles: [], nick: "Pseudo actuel", bio: "Bio actuelle", avatar: null, banner: null, ...fields
+}) });
 
 function fixture(options = {}) {
     const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [], exports = [], downloads = [];
     const storage = options.storage ?? new Map();
-    let actor = A, define, onSwitch, dispose;
+    let actor = A, guild, define, onSwitch, dispose;
     let read = account => profile(account);
     let update = (account, body) => profile(account, {
         ...(Object.hasOwn(body, "avatar") && { avatar: "b".repeat(32) }),
@@ -52,11 +58,11 @@ function fixture(options = {}) {
         discord: {
             async getForForeground(account, route) {
                 gets.push([account, route]);
-                return read(account);
+                return read(account, route);
             },
             async patchForForeground(account, route, body) {
                 patches.push([account, route, body]);
-                return update(account, body);
+                return update(account, body, route);
             }
         },
         ...(options.canCapture && { async fetchBytes(url, limits) {
@@ -67,7 +73,7 @@ function fixture(options = {}) {
         ...(options.canCaptureBanner && { supportsDiscordBannerBytes: true }),
         settings: { define(schema) { define = schema; } },
         ui: {
-            currentPlace: () => ({ currentUserId: actor }),
+            currentPlace: () => ({ currentUserId: actor, guildId: guild }),
             supportsRevocablePageOnClose: true,
             ...((options.canRename || options.canCapture) && options.supportsNameInput !== false && { supportsRevocablePageInput: true }),
             ...(options.canExport && { async offerFileDownload(file) {
@@ -104,6 +110,8 @@ function fixture(options = {}) {
     return {
         module, save: storage, pages, choices, gets, patches, writes, files, exports, downloads, notices, button, host,
         open() { define.profileSetsOpen.onPress(); },
+        openServer(id) { guild = id; define.profileSetsServerOpen.onPress(); },
+        viewGuild(id) { guild = id; },
         async press(label) { button(label).onPress(); await tick(); },
         async answer(choice) { choices.at(-1).resolve(choice); await tick(); },
         move(id, signal = true) { actor = id; if (signal) onSwitch(id); },
@@ -121,6 +129,104 @@ function fixture(options = {}) {
 
     };
 }
+
+test("native server settings capture my own nickname and bio without touching my global profile", async () => {
+    const f = fixture({ canCapture: true });
+    f.openServer(undefined);
+    assert.deepEqual(f.pages, []);
+    f.onGet(account => member(account));
+    f.openServer(guildId);
+    assert.equal(f.pages.at(-1).title, "Profils du serveur actuel");
+    assert.deepEqual(f.gets, []);
+    await f.press("Enregistrer mon pseudo et ma bio");
+    f.field().onSubmit("Pour le staff");
+    await tick();
+    assert.deepEqual(f.gets, [[A, "/users/@me/guilds/" + guildId + "/member"]]);
+    assert.deepEqual(f.save.get(guildKey()), [{ name: "Pour le staff", nick: "Pseudo actuel", bio: "Bio actuelle" }]);
+    assert.equal(f.save.get(prefix + A), undefined);
+    assert.deepEqual(f.patches, []);
+    f.openServer(otherGuild);
+    assert.equal(f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Pour le staff"), false);
+    f.move(B);
+    assert.equal(f.pages.at(-1).revoked, true);
+    f.openServer(guildId);
+    assert.equal(f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(button => button.label === "Pour le staff"), false);
+});
+
+test("imports and exports the Classic server format then applies the exact selected fields only after confirmation", async () => {
+    const f = fixture({ canExport: true });
+    const classic = file([{ name: "Soir", globalName: "Pseudo de nuit", bio: "Bio de nuit\nDeuxième ligne", avatarDataUrl: png,
+        bannerDataUrl: null, pronouns: "n’est pas importé" }, { name: "Sans image", globalName: "Un autre pseudo", bio: "" }]);
+    f.onFile(() => classic);
+    f.onGet(account => member(account));
+    f.onPatch((account, body) => member(account, { ...body, avatar: "a".repeat(32) }));
+    f.openServer(guildId);
+    await f.press("Importer des profils serveur Classic");
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    assert.deepEqual(f.writes, []);
+    assert.match(f.choices[0].text, new RegExp(guildId));
+    assert.ok(classic.every(byte => byte === 0));
+    await f.answer(0);
+    assert.deepEqual(f.save.get(guildKey()), [
+        { name: "Soir", nick: "Pseudo de nuit", bio: "Bio de nuit\nDeuxième ligne", avatar: png },
+        { name: "Sans image", nick: "Un autre pseudo" }
+    ]);
+    await f.press("Exporter les profils de ce serveur");
+    const exported = f.exports[0];
+    assert.equal(exported.name, "profile-presets-server.json");
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(exported.copy)), [
+        { name: "Soir", globalName: "Pseudo de nuit", bio: "Bio de nuit\nDeuxième ligne", avatarDataUrl: png },
+        { name: "Sans image", globalName: "Un autre pseudo" }
+    ]);
+    assert.ok(exported.bytes.every(byte => byte === 0));
+    await f.press("Soir");
+    await f.press("Appliquer tous les champs");
+    assert.deepEqual(f.patches, []);
+    assert.match(f.choices.at(-1).text, /Pseudo, Bio, Avatar/u);
+    await f.answer(0);
+    assert.deepEqual(f.gets, Array(2).fill([A, "/users/@me/guilds/" + guildId + "/member"]));
+    assert.deepEqual(f.patches, [[A, "/guilds/" + guildId + "/members/@me", {
+        nick: "Pseudo de nuit", bio: "Bio de nuit\nDeuxième ligne", avatar: png
+    }]]);
+    assert.match(f.notices.at(-1), /mis à jour/u);
+});
+
+test("stale server profiles and a changed account or guild prevent applying an already confirmed preset", async t => {
+    for (const change of ["guild", "account", "member", "preset", "unverified"]) await t.test(change, async () => {
+        const preset = { name: "Test", bio: "Présentation à appliquer" };
+        const f = fixture({ storage: new Map([[guildKey(), [preset]]]) });
+        f.onGet(account => member(account));
+        f.openServer(guildId);
+        await f.press("Test");
+        await f.press("Appliquer · Bio");
+        assert.deepEqual(f.patches, []);
+        if (change === "guild") f.viewGuild(otherGuild);
+        else if (change === "account") f.move(B);
+        else if (change === "member") f.onGet(account => member(account, { bio: "Autre bio" }));
+        else if (change === "preset") f.save.set(guildKey(), [{ ...preset, bio: "Autre modèle" }]);
+        else f.onGet(() => member(B));
+        await f.answer(0);
+        assert.deepEqual(f.patches, []);
+    });
+});
+
+test("server profile updates require a field confirmed by Discord and a changed hash for an imported image", async () => {
+    const f = fixture({ storage: new Map([[guildKey(), [{ name: "Test", bio: "Présentation", avatar: png }]]]) });
+    const currentAvatar = "b".repeat(32);
+    f.onGet(account => member(account, { bio: undefined, avatar: currentAvatar }));
+    f.onPatch(account => member(account, { avatar: currentAvatar }));
+    f.openServer(guildId);
+    await f.press("Test");
+    await f.press("Appliquer · Bio");
+    assert.deepEqual(f.choices, []);
+    assert.deepEqual(f.patches, []);
+    assert.match(f.notices.at(-1), /n’a pas confirmé ton profil/u);
+    await f.press("Appliquer · Avatar");
+    await f.answer(0);
+    assert.equal(f.patches.length, 1);
+    assert.match(f.notices.at(-1), /n’a pas confirmé la mise à jour/u);
+});
 
 test("imports a SaveProfile media archive into the native image presets before a separate explicit apply", async () => {
     const f = fixture({ storage: new Map([[prefix + A, [image]]]) });

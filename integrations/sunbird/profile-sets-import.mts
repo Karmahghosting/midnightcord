@@ -214,13 +214,13 @@ function importedImage(value: unknown, allowDefault: boolean) {
     return validateProfileSetsImage(value) ? value : null;
 }
 
-export function parseProfileSetsImport(data: Uint8Array): ProfileSetsImagePreset[] | undefined {
+export function readClassicProfileSets(data: Uint8Array) {
     if (!(data instanceof Uint8Array) || !data.length || data.length > maxProfileSetsFileBytes) return;
     let parsed: unknown;
     try { parsed = JSON.parse(decodeSunbirdCloudText(data)); } catch { return; }
     if (!Array.isArray(parsed) || parsed.length > maxProfileSetsPresets) return;
 
-    const presets: ProfileSetsImagePreset[] = [];
+    const records: { images: ProfileSetsImagePreset; row: Record<string, unknown>; }[] = [];
     const names = new Set<string>();
     for (const value of parsed) {
         const row = object(value);
@@ -233,9 +233,13 @@ export function parseProfileSetsImport(data: Uint8Array): ProfileSetsImagePreset
         const avatar = importedImage(own(row, "avatarDataUrl"), true);
         const banner = importedImage(own(row, "bannerDataUrl"), false);
         if (avatar === null || banner === null) return;
-        if (avatar || banner) presets.push({ name, ...(avatar && { avatar }), ...(banner && { banner }) });
+        records.push({ images: { name, ...(avatar && { avatar }), ...(banner && { banner }) }, row });
     }
-    return presets;
+    return records;
+}
+
+export function parseProfileSetsImport(data: Uint8Array): ProfileSetsImagePreset[] | undefined {
+    return readClassicProfileSets(data)?.flatMap(({ images }) => images.avatar || images.banner ? [images] : []);
 }
 
 export function profileSetsClassicExport(value: unknown) {
