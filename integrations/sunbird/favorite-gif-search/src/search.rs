@@ -61,6 +61,8 @@ impl Scope {
     }
 
     pub fn can_insert(self) -> bool { self.channel.is_some() }
+    #[cfg(target_arch = "wasm32")]
+    pub fn account(self) -> u64 { self.account }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,7 +91,7 @@ pub struct Image<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum LibraryError { TooMany, NoPublicLinks }
 
-fn unsafe_text(character: char) -> bool {
+pub fn unsafe_text(character: char) -> bool {
     character.is_control() || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -206,6 +208,18 @@ impl Gif {
         self.preview.as_ref().map(|link| link.url.as_str())
     }
 
+    pub fn share_preview(&self) -> Option<(&str, u32, u32, u8)> {
+        self.preview.iter().chain(self.link.media_host().then_some(&self.link)).find_map(|link| {
+            let extension = link.path.rsplit_once('.')?.1.to_ascii_lowercase();
+            let format = match extension.as_str() {
+                "mp4" | "webm" => 2,
+                ext if IMAGE_EXTENSIONS.contains(&ext) => 1,
+                _ => return None,
+            };
+            Some((&link.url[..], self.width.min(MAX_DIMENSION), self.height.min(MAX_DIMENSION), format))
+        })
+    }
+
     pub fn label(&self) -> String {
         let leaf = self.link.path.rsplit('/').next().unwrap_or_default().replace(['_', '-'], " ");
         let caption = leaf.trim().chars().take(68).collect::<String>();
@@ -240,6 +254,10 @@ impl Gif {
             Mode::HostAndPath => format!("{} {value}", link.host),
         }.replace("%20", " ").replace(['_', '-'], " ").to_lowercase()
     }
+}
+
+pub fn normalized_public_url(url: &str) -> bool {
+    PublicLink::parse(url).is_some_and(|link| link.url == url)
 }
 
 pub fn library<R>(rows: Vec<R>, convert: impl Fn(R) -> Option<Gif>) -> Result<Vec<Gif>, LibraryError> {
