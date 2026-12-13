@@ -867,6 +867,120 @@ test("a confirmed invitation is generated once, copied only on request, and can 
     assert.ok(f.replies.every(reply => !reply.includes(inviteCode)));
 });
 
+test("the owner can reopen a team, copy the last code, and renew or revoke it without reusing stale buttons", async () => {
+    const replacement = "mgt1." + teamId + "." + "T".repeat(43);
+    const codes = [inviteCode, replacement];
+    const methods = [];
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: ownerToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url.endsWith("/invites")) {
+            methods.push(init.method);
+            if (init.method === "DELETE") return response({}, 204);
+            return response({ code: codes.shift(), expiresAt: new Date(Date.now() + 60_000).toISOString() }, 201);
+        }
+    }, async sheet => sheet.title === "Code d’invitation" ? 1 : 0, undefined, undefined, undefined, undefined, { nativeCommands: true });
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    assert.deepEqual(f.copied, []);
+    await f.press("Mes teams");
+    await f.press(name);
+    const stale = f.button("Copier le code d’invitation");
+    const information = f.pages.at(-1).spec.sections.find(section => section.title === "Dernière invitation créée sur cet appareil");
+    assert.match(information.text, /^Expire le \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\.$/u);
+    await f.press("Copier le code d’invitation");
+    await f.press("Copier le code d’invitation");
+    assert.deepEqual(methods, ["POST"]);
+    await f.press("Renouveler l’invitation");
+    stale.onPress();
+    await f.press("Copier le code d’invitation");
+    const revoked = f.button("Copier le code d’invitation");
+    await f.press("Révoquer l’invitation");
+    revoked.onPress();
+    assert.deepEqual(f.copied, [inviteCode, inviteCode, replacement]);
+    assert.deepEqual(methods, ["POST", "POST", "DELETE"]);
+    assert.ok(f.button("Créer une invitation"));
+    assert.ok(!JSON.stringify(f.pages).includes(replacement));
+});
+
+test("an invitation expires in the open team and the old copy action cannot disclose it", async t => {
+    let now = Date.parse(updatedAt);
+    t.mock.method(Date, "now", () => now);
+    const expiry = Promise.withResolvers();
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: ownerToken, expiresAt: new Date(now + 120_000).toISOString() });
+        if (url.endsWith("/invites") && init.method === "POST") {
+            return response({ code: inviteCode, expiresAt: new Date(now + 30_000).toISOString() }, 201);
+        }
+    }, async sheet => sheet.title === "Code d’invitation" ? 1 : 0,
+    ms => ms === 30_000 ? expiry.promise : new Promise(() => {}), undefined, undefined, undefined, { nativeCommands: true });
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    const stale = f.button("Copier le code d’invitation");
+    now += 30_000;
+    expiry.resolve();
+    await f.flush();
+    assert.ok(f.button("Créer une invitation"));
+    stale.onPress();
+    assert.deepEqual(f.copied, []);
+});
+
+test("an uncertain renewal retires the old code immediately and a changed foreground cannot copy it", async () => {
+    let mutations = 0;
+    const renewal = Promise.withResolvers();
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) return response({ token: ownerToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        if (url.endsWith("/invites") && init.method === "POST") {
+            if (++mutations > 1) return renewal.promise;
+            return response({ code: inviteCode, expiresAt: new Date(Date.now() + 60_000).toISOString() }, 201);
+        }
+    }, async sheet => sheet.title === "Code d’invitation" ? 1 : 0, undefined, undefined, undefined, undefined, { nativeCommands: true });
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    const selected = f.button("Copier le code d’invitation");
+    f.place.currentUserId = "223456789012345678";
+    selected.onPress();
+    f.place.currentUserId = account;
+    assert.deepEqual(f.copied, []);
+    await f.press("Renouveler l’invitation");
+    assert.equal(mutations, 2);
+    selected.onPress();
+    renewal.resolve(response({}, 503));
+    await f.flush();
+    assert.ok(f.button("Créer une invitation"));
+    selected.onPress();
+    assert.deepEqual(f.copied, []);
+});
+
+test("an already issued invitation is discarded when the same account pairs again", async () => {
+    let tokens = 0;
+    const secondToken = "mct3." + "Q".repeat(43);
+    const f = fixture((url, init) => {
+        if (url.endsWith("/redeem")) {
+            return response({ token: ++tokens === 1 ? ownerToken : secondToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        }
+        if (url.endsWith("/invites") && init.method === "POST") {
+            return response({ code: inviteCode, expiresAt: new Date(Date.now() + 60_000).toISOString() }, 201);
+        }
+    }, async sheet => sheet.title === "Code d’invitation" ? 1 : 0, undefined, undefined, undefined, undefined, { nativeCommands: true });
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    await f.press("Créer une invitation");
+    const stale = f.button("Copier le code d’invitation");
+    await f.execute(ownerCode);
+    await f.open();
+    await f.press(name);
+    assert.ok(f.button("Créer une invitation"));
+    stale.onPress();
+    assert.deepEqual(f.copied, []);
+});
+
 test("an account switch discards an invitation created after confirmation", async () => {
     let finish;
     const f = fixture(url => {

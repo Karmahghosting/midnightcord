@@ -97,6 +97,7 @@ interface SessionLink {
     temporaryRecovery?: true;
 }
 interface BoundSession extends Session { accountId?: string; link: SessionLink; }
+interface IssuedInvite { session: BoundSession; viewerId: string; code: string; expiresAt: number; }
 interface RememberedPairing { accountId: string; reopenView?: number; wake?: () => void; }
 interface PublicationAuthority {
     accountId: string;
@@ -288,6 +289,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let restoringImports: BoundSession | undefined;
     let restoredImports: BoundSession | undefined;
     let retryAfter = 0;
+    const issuedInvites = new Map<string, IssuedInvite>();
 
     function retirePage(page: PageHandle | null) {
         try {
@@ -308,6 +310,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     function expireSession(renew = false) {
         const pausedImports = renew ? nativeImport?.pause() ?? [] : [];
         session = null;
+        issuedInvites.clear();
         restoringImports = undefined;
         restoredImports = undefined;
         if (!renew) {
@@ -925,6 +928,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 || upgradedRoles.size !== roles.size || [...roles].some(([id, role]) => upgradedRoles.get(id) !== role)) return changed();
 
             const paused = nativeImport?.pause() ?? [];
+            issuedInvites.clear();
             linked.token = next.token;
             linked.expiresAt = next.expiresAt;
             void watchExpiry(sessionVersion, next.expiresAt);
@@ -1059,15 +1063,51 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try { host.ui.toast(message); } catch { }
     }
 
-    async function manageInvite(teamId: string, revoke: boolean) {
+    function ownsTeam(team: TeamDetail, viewerId: string) {
+        return team.role === "owner" && team.ownerId === viewerId && team.members.some(member => member.id === viewerId && member.role === "owner");
+    }
+
+    function canManageInvitation(team: TeamDetail, viewerId: string, linked: BoundSession) {
+        return active && Boolean(linked.accountId) && canReadTeamsView(linked) && ownsTeam(team, viewerId)
+            && sunbirdGifTeamsAccess(getCredential()) >= 3 && session === linked;
+    }
+
+    function currentInvitation(team: TeamDetail, viewerId: string, linked: BoundSession) {
+        const fresh = issuedInvites.get(team.id);
+        if (fresh?.session !== linked) return;
+        if (fresh.viewerId !== viewerId || fresh.expiresAt <= Date.now() || !canManageInvitation(team, viewerId, linked)) {
+            issuedInvites.delete(team.id);
+            return;
+        }
+        return fresh;
+    }
+
+    function copyInvitation(invite: IssuedInvite) {
+        try { host.ui.copy(invite.code); toast("Code d’invitation copié."); }
+        catch { toast("Impossible de copier le code d’invitation."); }
+    }
+
+    async function watchInvitationExpiry(team: TeamDetail, viewerId: string, linked: BoundSession, selectedView: number, expiresAt: number) {
+        if (typeof host.sleep !== "function" || expiresAt >= linked.expiresAt) return;
+        try { await host.sleep(Math.max(0, expiresAt - Date.now())); } catch { return; }
+        if (!stillViewing(selectedView) || teamAction || !canManageInvitation(team, viewerId, linked) || Date.now() < expiresAt) return;
+        if (issuedInvites.get(team.id)?.expiresAt !== expiresAt) return;
+        issuedInvites.delete(team.id);
+        showTeam(team.id, viewerId, undefined, team);
+    }
+
+    async function manageInvite(team: TeamDetail, viewerId: string, revoke: boolean) {
+        const linked = session;
         const credential = getCredential();
         const selectedView = displayedView;
         const showSheet = host.ui.showSheet?.bind(host.ui);
-        if (!active || sunbirdGifTeamsAccess(credential) < 3 || !showSheet || !selectedView || selectedView !== view || teamAction) return;
+        if (!linked || !showSheet || !stillViewing(selectedView) || teamAction || !canManageInvitation(team, viewerId, linked)) return;
         const ticket = {};
         teamAction = ticket;
-        const valid = () => active && getCredential() === credential && selectedView === view && selectedView === displayedView && teamAction === ticket;
-        const action = revoke ? "Révoquer" : "Créer";
+        const authorized = () => teamAction === ticket && getCredential() === credential && canManageInvitation(team, viewerId, linked);
+        const valid = () => stillViewing(selectedView) && authorized();
+        const action = revoke ? "Révoquer" : currentInvitation(team, viewerId, linked) ? "Renouveler" : "Créer";
+        let changed = false;
         try {
             const choice = await showSheet({
                 title: action + " une invitation",
@@ -1076,12 +1116,17 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 options: [action, "Annuler"]
             });
             if (choice !== 0 || !valid()) return;
+            changed = issuedInvites.delete(team.id);
             if (revoke) {
-                await client.revokeInvite(teamId);
+                await client.revokeInvite(team.id);
                 if (valid()) toast("Invitation révoquée.");
                 return;
             }
-            const invite = await client.createInvite(teamId);
+            const invite = await client.createInvite(team.id);
+            if (!authorized()) return;
+            const issued = { session: linked, viewerId, code: invite.code, expiresAt: Date.parse(invite.expiresAt) };
+            issuedInvites.set(team.id, issued);
+            changed = true;
             if (!valid()) return;
             const selected = await showSheet({
                 title: "Code d’invitation",
@@ -1089,14 +1134,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 monospace: true,
                 options: ["Copier le code", "Fermer"]
             });
-            if (selected === 0 && valid()) host.ui.copy(invite.code);
+            if (selected === 0 && valid() && currentInvitation(team, viewerId, linked) === issued) copyInvitation(issued);
         } catch (error) {
             if (!valid()) return;
             if (error instanceof SunbirdGifTeamsError && error.code === "unauthorized") expireSession();
             toast(error instanceof SunbirdGifTeamsError && error.code !== "unavailable" && error.code !== "invalid_response"
                 ? error.message : "Impossible de confirmer l’action sur l’invitation.");
         } finally {
-            if (teamAction === ticket) teamAction = null;
+            if (teamAction === ticket) {
+                const redraw = changed && valid();
+                teamAction = null;
+                if (redraw) showTeam(team.id, viewerId, undefined, team);
+            }
         }
     }
 
@@ -1451,6 +1500,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             if (action !== "remove") {
                 autoShare?.stop(team.id);
                 nativeImport?.stop(team.id);
+                issuedInvites.delete(team.id);
                 const accountId = session?.accountId;
                 forgetPublication(accountId, team.id);
                 if (accountId) forgetImport(accountId, team.id);
@@ -1939,16 +1989,18 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    function showTeam(teamId: string, viewerId: string, refresh?: string) {
+    function showTeam(teamId: string, viewerId: string, refresh?: string, unchangedTeam?: TeamDetail) {
         const linkedSession = session;
-        void open(async () => {
+        void open(async resultView => {
             let team: TeamDetail;
-            try { team = await client.getTeam(teamId); }
+            try { team = unchangedTeam ?? await client.getTeam(teamId); }
             catch (error) {
+                if (error instanceof SunbirdGifTeamsError && error.code === "not_found" && session === linkedSession) issuedInvites.delete(teamId);
                 if (refresh) return teamsReadFailure(error, refresh, () => showTeam(teamId, viewerId, refresh), showTeamList);
                 throw error;
             }
             if (!team.members.some(member => member.id === viewerId)) {
+                if (session === linkedSession) issuedInvites.delete(teamId);
                 return teamsReadFailure(new SunbirdGifTeamsError("not_found"), refresh ?? title, () => showTeam(teamId, viewerId), showTeamList);
             }
             const back = () => showTeam(teamId, viewerId);
@@ -1964,10 +2016,21 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 })))
             ];
             const access = sunbirdGifTeamsAccess(getCredential());
-            if (team.role === "owner" && access >= 3 && typeof host.ui.showSheet === "function") {
+            const invite = linkedSession && currentInvitation(team, viewerId, linkedSession);
+            if (linkedSession && canManageInvitation(team, viewerId, linkedSession) && typeof host.ui.showSheet === "function") {
+                if (invite) {
+                    const expires = new Date(invite.expiresAt).toISOString().slice(0, 16).replace("T", " ");
+                    sections.push({ type: "text", title: "Dernière invitation créée sur cet appareil", text: `Expire le ${expires} UTC.` });
+                    void watchInvitationExpiry(team, viewerId, linkedSession, resultView, invite.expiresAt);
+                }
                 sections.push({ type: "buttons", title: "Invitation", buttons: [
-                    { label: "Créer une invitation", onPress() { void manageInvite(teamId, false); } },
-                    { label: "Révoquer l’invitation", onPress() { void manageInvite(teamId, true); } }
+                    ...(invite ? [{ label: "Copier le code d’invitation", onPress() {
+                        if (!stillViewing(resultView) || teamAction) return;
+                        if (currentInvitation(team, viewerId, linkedSession) === invite) copyInvitation(invite);
+                        else if (canManageInvitation(team, viewerId, linkedSession)) showTeam(teamId, viewerId, undefined, team);
+                    } }] : []),
+                    { label: invite ? "Renouveler l’invitation" : "Créer une invitation", onPress() { void manageInvite(team, viewerId, false); } },
+                    { label: "Révoquer l’invitation", onPress() { void manageInvite(team, viewerId, true); } }
                 ] });
             }
             if (access >= 4 && typeof host.ui.showSheet === "function") {
