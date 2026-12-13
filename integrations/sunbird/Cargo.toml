@@ -7,6 +7,7 @@ members = [
     "custom-folder-icons",
     "emoji-aliases",
     "event-logs",
+    "fast-discord",
     "favorite-gif-search",
     "favourite-anything",
     "gif-paste",
