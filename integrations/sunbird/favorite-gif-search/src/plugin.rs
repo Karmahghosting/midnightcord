@@ -7,7 +7,7 @@
 use super::{
     folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
         MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
-    picker::{Destination, Shortcut},
+    picker::{Destination, GifActionDestination, Shortcut},
     search::{self, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -31,6 +31,7 @@ const TITLE: &str = "GIF favoris Discord";
 const PICKER_BUTTON: &str = "favoriteGifSearchPicker";
 const PICKER_FOLDERS_BUTTON: &str = "favoriteGifSearchPickerFolders";
 const PICKER_FOLDER_ACTION: &str = "favoriteGifSearchFolderMenu";
+const PICKER_COPY_ACTION: &str = "favoriteGifSearchCopyLinkMenu";
 const OPEN_BUTTON: &str = "favoriteGifSearchOpen";
 const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
 const MODE: &str = "favoriteGifSearchOption";
@@ -87,14 +88,13 @@ enum OpenView<'a> {
     PickerFavorite(&'a str),
 }
 
-struct PickerFolderAction {
-    tag: u32,
-    account: u64,
+struct PickerGifAction {
+    shortcut: Shortcut<GifActionDestination>,
     _action: GifAction,
 }
 
 struct PickerButton {
-    shortcut: Shortcut,
+    shortcut: Shortcut<Destination>,
     _mount: Mounted,
     _node: Node,
 }
@@ -144,7 +144,7 @@ struct FolderImport {
 thread_local! {
     static NEXT_TAG: Cell<u32> = const { Cell::new(TAGS_PER_PAGE) };
     static PICKER: RefCell<Vec<PickerButton>> = const { RefCell::new(Vec::new()) };
-    static PICKER_FOLDER: RefCell<Option<PickerFolderAction>> = const { RefCell::new(None) };
+    static PICKER_ACTIONS: RefCell<Vec<PickerGifAction>> = const { RefCell::new(Vec::new()) };
     static LOADING: RefCell<Option<Page>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static EXPORTING: Cell<Option<u32>> = const { Cell::new(None) };
@@ -208,19 +208,30 @@ fn picker_buttons() {
     PICKER.set(mounted);
 }
 
-fn picker_folder_action() {
-    PICKER_FOLDER.take();
-    if matches!(get(PICKER_FOLDER_ACTION), Value::Switch(false)) { return; }
+fn picker_gif_actions() {
+    PICKER_ACTIONS.take();
     let Some(account) = current_user().filter(|&id| id != 0) else { return; };
-    let Some(tag) = next_tag() else { return; };
-    let row = MenuChoice {
-        label: "Ranger dans un dossier GIF".to_owned(),
-        icon: Some(Icon::Mana("Gif".to_owned())),
-        danger: false,
-    };
-    if let Ok(action) = add_gif_action(tag, &row) {
-        PICKER_FOLDER.set(Some(PickerFolderAction { tag, account, _action: action }));
+    let actions = [
+        (PICKER_FOLDER_ACTION, true, "Ranger dans un dossier GIF", Some(Icon::Mana("Gif".to_owned())), GifActionDestination::Arrange),
+        (PICKER_COPY_ACTION, false, "Copier le lien du GIF", None, GifActionDestination::CopyLink),
+    ];
+    let mut registered = Vec::new();
+    for (setting, default, label, icon, destination) in actions {
+        let enabled = match get(setting) {
+            Value::Switch(value) => value,
+            _ => default,
+        };
+        if !enabled { continue; }
+        let Some(tag) = next_tag() else { break; };
+        let row = MenuChoice { label: label.to_owned(), icon, danger: false };
+        if let Ok(action) = add_gif_action(tag, &row) {
+            registered.push(PickerGifAction {
+                shortcut: Shortcut { tag, account: Some(account), destination },
+                _action: action,
+            });
+        }
     }
+    PICKER_ACTIONS.set(registered);
 }
 
 fn label(text: &str, style: TextStyle) -> Result<Node, UiError> {
@@ -1192,6 +1203,10 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
+                key: PICKER_COPY_ACTION.to_owned(), title: "Afficher la copie de lien dans le menu des GIF".to_owned(),
+                description: None, kind: Kind::Switch(SwitchSpec { default: false, holds: None }),
+            },
+            Spec {
                 key: MODE.to_owned(), title: "Rechercher dans".to_owned(), description: None,
                 kind: Kind::Select(Select {
                     options: [("url", Mode::Url), ("path", Mode::Path), ("hostandpath", Mode::HostAndPath)].into_iter().map(|(value, mode)| {
@@ -1215,14 +1230,14 @@ impl Plugin for MidnightcordFavoriteGifSearch {
             },
         ]);
         picker_buttons();
-        picker_folder_action();
+        picker_gif_actions();
         Ok(())
     }
 
     async fn setting_changed(key: String, _value: Value) {
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS) { close(); }
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
-        if key == PICKER_FOLDER_ACTION { picker_folder_action(); }
+        if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
     }
 
     async fn setting_pressed(key: String) {
@@ -1252,19 +1267,29 @@ impl Plugin for MidnightcordFavoriteGifSearch {
     async fn gif_action(tag: u32, gif: PickedGif) {
         let place = current_place();
         let Some(scope) = scope_for(place) else { return; };
-        if !scope.can_insert() || !PICKER_FOLDER.with_borrow(|registered| registered.as_ref()
-            .is_some_and(|registered| registered.tag == tag && registered.account == scope.account())) {
-            return;
+        let destination = PICKER_ACTIONS.with_borrow(|actions|
+            actions.iter().find_map(|action| action.shortcut.pressed(tag, Some(scope.account()))));
+        match destination {
+            Some(GifActionDestination::Arrange) if scope.can_insert() => {
+                if search::canonical_public_url(&gif.url).is_none() {
+                    return toast("Ce GIF ne figure pas dans les favoris du compte actif.");
+                }
+                browse(Some(place), OpenView::PickerFavorite(&gif.url)).await;
+            }
+            Some(GifActionDestination::CopyLink) => {
+                let Some(url) = search::canonical_public_url(&gif.url) else {
+                    return toast("Ce GIF n’a pas de lien public compatible.");
+                };
+                copy(&url);
+                toast("Lien du GIF copié.");
+            }
+            _ => {}
         }
-        if search::canonical_public_url(&gif.url).is_none() {
-            return toast("Ce GIF ne figure pas dans les favoris du compte actif.");
-        }
-        browse(Some(place), OpenView::PickerFavorite(&gif.url)).await;
     }
 
     async fn account_switched(_user: u64) {
         close();
         picker_buttons();
-        picker_folder_action();
+        picker_gif_actions();
     }
 }
