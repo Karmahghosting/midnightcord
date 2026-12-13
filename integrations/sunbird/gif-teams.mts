@@ -32,6 +32,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 const title = "Teams GIF";
 const nativeSessionUrl = "https://api.midnightcord.fr/v1/cloud/gif-teams/native-session";
 const pageSize = 12;
+const thumbnailPageSize = 6;
 const maxSessionMs = 20 * 60_000;
 const restoreMembershipDelays = [0, 30_000, 60_000, 120_000] as const;
 const resumeAssociationDelays = [30_000, 90_000] as const;
@@ -59,8 +60,8 @@ interface Host {
     discord?: Partial<SunbirdNativeGifReader>;
     gifFavorites?: SunbirdGifFavoritesHost;
     storage?: Partial<SunbirdGifTeamsConsentStorage>;
-    commands: {
-        register(command: {
+    commands?: {
+        register?(command: {
             name: string;
             description: string;
             options: readonly (
@@ -125,6 +126,7 @@ interface GifBrowseOptions {
     history?: readonly number[];
     exportCollection?(destination: GifCollectionDestination): void;
     team?: TeamDetail;
+    thumbnails?: boolean;
 }
 
 type GifCollectionDestination = "clipboard" | "file";
@@ -938,7 +940,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     if (cloudAccess && typeof host.ui.showSheet === "function") {
-        host.commands.register({
+        host.commands?.register?.({
             name: "midnightcord-teams-cloud",
             description: "Associer Teams GIF à la session Cloud de ce compte",
             options: [],
@@ -972,7 +974,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-teams",
         description: "Associer Teams GIF à cette session Phoenix",
         options: [{ name: "code", description: "Code d’association Teams GIF", type: "text", required: true, minLength: 31, maxLength: 31 }],
@@ -1037,14 +1039,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         });
     }
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-team-creer",
         description: "Créer une team GIF",
         options: [{ name: "nom", description: "Nom de la team", type: "text", required: true, minLength: 1, maxLength: 64 }, displayOption],
         execute(_args, context) { return membershipCommand(context, "create", "nom"); }
     });
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-team-rejoindre",
         description: "Rejoindre une team GIF avec son invitation",
         options: [{ name: "invitation", description: "Code d’invitation à la team", type: "text", required: true, minLength: 71, maxLength: 71 }, displayOption],
@@ -1190,7 +1192,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     if (typeof host.ui.choose === "function" && typeof host.ui.showSheet === "function") {
-        host.commands.register({
+        host.commands?.register?.({
             name: "midnightcord-team-partager",
             description: "Partager dans une team les GIF d’un fichier de favoris",
             options: [{ name: "fichier", description: "Export SaveFavoriteGIFs (.txt) ou GifCollections (.json)", type: "attachment", required: true }],
@@ -1505,7 +1507,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     function closeTeamsView() { view++; closePage(); }
 
-    async function open(load: () => Promise<Page>, available = () => true, loadingTitle?: string) {
+    async function open(load: (resultView: number) => Promise<Page>, available = () => true, loadingTitle?: string) {
         if (!active || !available()) return;
         nativeGifSelection?.revoke();
         folderTools?.revokeManagement();
@@ -1522,12 +1524,16 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 ], onClose: closeTeamsView }, nextView, stillBound);
                 if (!stillBound() || !stillViewing(nextView)) return;
             }
-            const page = token ? await load() : {
+            const resultView = showLoading ? nextView + 1 : nextView;
+            const page = token ? await load(resultView) : {
                 title,
                 sections: pairingSections(),
                 onClose: closeTeamsView
             };
-            if (stillBound() && view === nextView) present(page, showLoading ? ++view : nextView, stillBound);
+            if (stillBound() && view === nextView) {
+                view = resultView;
+                present(page, resultView, stillBound);
+            }
             else if (showLoading && stillViewing(nextView)) closeTeamsView();
         } catch (error) {
             if (stillBound() && view === nextView) {
@@ -1630,9 +1636,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             return [{ type: "buttons", buttons: [...buttons, ...codeButton, ...folders] }];
         }
         if (codeButton.length) return [{ type: "buttons", buttons: [...codeButton, ...folders] }];
-        const text = cloudAccess && typeof host.ui.showSheet === "function"
-            ? "Utilisez la commande locale /midnightcord-teams-cloud avec une session Cloud directe, ou /midnightcord-teams avec un code d’association."
-            : "Utilisez la commande locale /midnightcord-teams dans le composeur avec un code d’association.";
+        let text = "L’association Teams GIF nécessite une version de Sunbird qui permet de saisir le code.";
+        if (typeof host.commands?.register === "function") {
+            text = cloudAccess && typeof host.ui.showSheet === "function"
+                ? "Utilisez la commande locale /midnightcord-teams-cloud avec une session Cloud directe, ou /midnightcord-teams avec un code d’association."
+                : "Utilisez la commande locale /midnightcord-teams dans le composeur avec un code d’association.";
+        }
         return [{ type: "text", text }, ...buttonList("Favoris Discord", folders)];
     }
 
@@ -2023,7 +2032,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         try { host.ui.copy(url); host.ui.toast("Lien du GIF copié."); } catch { }
     }
 
-    async function chooseGifLink(gif: GifPage["items"][number], current = () => true) {
+    async function chooseGifLink(gif: GifPage["items"][number], current: () => boolean) {
         const credential = getCredential();
         if (!credential || !current()) return;
         const hasDirectMedia = gif.src !== gif.url && /\.(?:gif|webp|avif|png|jpe?g|mp4|webm)$/i.test(gif.src.split("?", 1)[0]);
@@ -2120,7 +2129,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             present({
                 title: gif.title || "GIF partagé",
                 sections: [...(image ? [image] : []), { type: "buttons", buttons }],
-                ...((insert || favorite) && { onClose() { view++; closePage(); } })
+                ...(host.ui.supportsRevocablePageOnClose === true && { onClose() { view++; closePage(); } })
             }, expectedView, current);
         } catch {
             if (!current()) return;
@@ -2134,24 +2143,35 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const linked = session;
         const accountId = linked?.accountId;
         const openedDraft = foregroundDraft(accountId);
-        const bound = () => !accountId || typeof host.ui.currentPlace !== "function"
-            || (session === linked && currentAccount() === accountId);
+        const bound = () => canReadTeamsView(linked);
         const canShowTools = Boolean(accountId && currentAccount() === accountId && host.ui.supportsRevocablePageOnClose === true
             && typeof host.ui.openRevocablePage === "function");
+        const canShowThumbnails = canShowTools && host.ui.supportsPageImages === true;
+        const thumbnails = canShowThumbnails && options.thumbnails === true;
+        const limit = thumbnails ? thumbnailPageSize : pageSize;
         const choose = canShowTools && team && host.ui.choose?.bind(host.ui);
 
-        function render(result: GifPage, query: string): Page {
-            const expectedView = view;
+        function render(result: GifPage, query: string, expectedView: number): Page {
             const current = () => active && bound() && view === expectedView && displayedView === expectedView;
             const reopen = () => showGifs(teamId, pageTitle, offset, back, options, query);
             const navigation: Button[] = [{ label: "Retour", onPress: back }];
-            const previousOffset = history.at(-1);
+            const previousOffset = history.at(-1) ?? (offset > 0 ? Math.max(0, offset - limit) : undefined);
             if (previousOffset !== undefined) navigation.push({
                 label: "Page précédente", onPress: () => showGifs(teamId, pageTitle, previousOffset, back, { ...options, history: history.slice(0, -1) })
             });
             const { nextOffset } = result;
             if (nextOffset !== null) navigation.push({
                 label: "Page suivante", onPress: () => showGifs(teamId, pageTitle, nextOffset, back, { ...options, history: [...history, offset] })
+            });
+            if (canShowThumbnails) navigation.push({
+                label: thumbnails ? "Afficher la liste" : "Afficher les miniatures",
+                onPress() {
+                    if (!current()) return;
+                    const nextLimit = thumbnails ? pageSize : thumbnailPageSize;
+                    const firstMatch = query ? items[0]?.index ?? 0 : 0;
+                    const nextOffset = Math.floor((offset + firstMatch) / nextLimit) * nextLimit;
+                    showGifs(teamId, pageTitle, nextOffset, back, { ...options, history: [], thumbnails: !thumbnails }, query);
+                }
             });
             if (exportCollection && result.total && typeof host.ui.showSheet === "function") {
                 navigation.push({ label: "Copier les liens de cette collection", onPress: () => exportCollection("clipboard") });
@@ -2174,7 +2194,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                             if (!current() || !Number.isSafeInteger(selected) || selected < 0 || selected > team.members.length) return;
                             const member = selected === 0 ? undefined : team.members[selected - 1];
                             if (member?.id === memberId) return;
-                            showGifs(teamId, member?.displayName ?? team.name, 0, back, { team, viewerId, memberId: member?.id });
+                            showGifs(teamId, member?.displayName ?? team.name, 0, back, { team, viewerId, memberId: member?.id, thumbnails });
                         } catch {
                             if (current()) toast("Impossible d’afficher les membres de cette team.");
                         } finally { choosing = false; }
@@ -2190,7 +2210,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         return toast("Saisissez une recherche sur une seule ligne.");
                     }
                     const next = text.trim();
-                    if (next !== query) void open(async () => render(result, next), bound);
+                    if (next !== query) void open(async resultView => render(result, next, resultView), bound);
                 }
             });
             const needle = gifSearchKey(query);
@@ -2203,20 +2223,35 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 const supportsImages = host.ui.supportsPageImages === true && typeof host.ui.openRevocablePage === "function"
                     && Boolean(session?.accountId && currentAccount() === session.accountId);
                 const canAddFavorite = canShowTools && typeof host.ui.showSheet === "function" && nativeImportAccount(linked);
-                sections.push(...buttonList(supportsImages || draft || canAddFavorite ? "GIF partagés" : "Copier un lien de GIF", items.map(({ gif, index }) => {
+                const buttons: Button[] = [];
+                for (const { gif, index } of items) {
                     const image = supportsImages ? sunbirdGifPreview(gif) : undefined;
                     const favorite = canAddFavorite && viewerId && gif.memberId !== viewerId && normalizeSunbirdGifRows([gif]).gifs[0]?.src
                         ? { teamId, viewerId, offset: result.offset + index, memberId } : undefined;
-                    return {
+                    const button: Button = {
                         label: `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}`,
-                        onPress() { if (image || draft || favorite) showGifPreview(gif, image, reopen, draft, favorite); else void chooseGifLink(gif); }
+                        onPress() {
+                            if (!current()) return;
+                            if (image || draft || favorite) showGifPreview(gif, image, reopen, draft, favorite);
+                            else void chooseGifLink(gif, current);
+                        }
                     };
-                })));
+                    if (!thumbnails) buttons.push(button);
+                    else {
+                        const thumbnail = image && sunbirdGifPreview(gif, 144, 96);
+                        if (thumbnail) sections.push(thumbnail);
+                        sections.push({ type: "buttons", buttons: [button] });
+                    }
+                }
+                if (!thumbnails) sections.push(...buttonList(supportsImages || draft || canAddFavorite ? "GIF partagés" : "Copier un lien de GIF", buttons));
             }
             return { title: pageTitle, sections, ...(canShowTools && { onClose() { view++; closePage(); } }) };
         }
 
-        void open(async () => render(await client.getSharedGifs(teamId, { offset, limit: pageSize, memberId }), query), bound);
+        void open(async resultView => {
+            const result = await client.getSharedGifs(teamId, { offset, limit, memberId });
+            return render(result, query, resultView);
+        }, bound, thumbnails ? pageTitle : undefined);
     }
 
     return {

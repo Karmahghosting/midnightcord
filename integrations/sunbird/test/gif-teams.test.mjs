@@ -49,7 +49,7 @@ function response(data, status = 200) {
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, offerFileDownload,
-    nativePageInput = false, nativePageImages = false, nativePageClose = false, insertComposer
+    nativePageInput = false, nativePageImages = false, nativePageClose = false, installCommands = true, insertComposer
 } = {}) {
     const calls = [];
     const pages = [];
@@ -82,7 +82,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
         storage,
         onAccountSwitch(listener) { accountListeners.push(listener); },
         onUnload(listener) { cleanup.push(listener); },
-        commands: { register(registered) { commands.set(registered.name, registered); } },
+        ...(installCommands && { commands: { register(registered) { commands.set(registered.name, registered); } } }),
         ui: {
             ...(nativeCommands && { currentPlace: () => ({ ...place }) }),
             showSheet,
@@ -3080,6 +3080,30 @@ test("Teams settings can associate, create and join using scoped native inputs",
     assert.ok(!JSON.stringify({ pages: f.pages, confirmations, toasts: f.toasts }).includes(inviteCode));
 });
 
+test("teams can be associated through settings on a host without a command registry", async t => {
+    const f = fixture(undefined, undefined, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, revocablePages: true, nativePageInput: true, installCommands: false
+    });
+    t.after(f.unload);
+    assert.equal(f.commands.size, 0);
+    await f.openSettings();
+    await f.press("Associer avec un code");
+    pageInput(f, "Code d’association Teams GIF").onSubmit(code);
+    await f.flush();
+    assert.equal(f.calls[0].url, base + "/native-session/redeem");
+    assert.ok(f.toasts.includes("Teams GIF associé."));
+    await f.press(name);
+    assert.equal(f.pages.at(-1).spec.title, name);
+
+    const withoutInput = fixture(undefined, undefined, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, installCommands: false
+    });
+    t.after(withoutInput.unload);
+    await withoutInput.openSettings();
+    assert.match(withoutInput.pages.at(-1).spec.sections[0].text, /version de Sunbird qui permet de saisir le code/u);
+    assert.doesNotMatch(withoutInput.pages.at(-1).spec.sections[0].text, /\/midnightcord/u);
+});
+
 test("cancelled or stale membership confirmations do not write", async () => {
     let finish;
     const f = membershipPages(() => new Promise(resolve => { finish = resolve; }));
@@ -3525,6 +3549,104 @@ test("a native page can preview an explicitly selected FxTwitter WebP and return
     f.switchAccount("223456789012345678");
     assert.equal(another.revoked, true);
     assert.deepEqual(f.copied, []);
+});
+
+test("displays bounded native thumbnails for the selected GIF page and keeps its mode on navigation", async t => {
+    const webp = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
+    const rows = Array.from({ length: 14 }, (_, index) => ({
+        ...gif, id: String(index).padStart(43, "E"), title: `GIF ${index + 1}`,
+        url: `https://tenor.com/view/exemple-${index + 1}`, src: `https://media.tenor.com/exemple-${index}.gif`
+    }));
+    rows[0] = { ...rows[0], url: webp, src: "", width: 640, height: 360 };
+    rows[1] = { ...rows[1], src: "https://media.tenor.com/movie.mp4", format: 2 };
+    rows[2] = { ...rows[2], url: "https://example.com/image.gif", src: "" };
+    rows[3] = { ...rows[3], width: 4096, height: 4096 };
+    rows[4] = { ...rows[4], src: "https://cdn.discordapp.com/attachments/42/43/sample.gif?ex=fake&is=fake&hm=fake" };
+    const f = fixture(path => {
+        if (!path.startsWith(base + "/" + teamId + "/gifs?")) return;
+        const page = new URL(path);
+        const offset = Number(page.searchParams.get("offset"));
+        const limit = Number(page.searchParams.get("limit"));
+        const end = Math.min(rows.length, offset + limit);
+        return response({ items: rows.slice(offset, end), total: rows.length, offset, nextOffset: end < rows.length ? end : null });
+    }, undefined, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, revocablePages: true, nativePageImages: true, nativePageClose: true, nativePageInput: true
+    });
+    t.after(f.unload);
+    const images = () => f.pages.at(-1).spec.sections.filter(section => section.type === "image");
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    assert.deepEqual(images(), []);
+    await f.press("Afficher les miniatures");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=6`);
+    assert.deepEqual(images().map(({ url }) => url), [webp, rows[5].src]);
+    assert.deepEqual(images()[0], { type: "image", width: 144, height: 81, url: webp });
+    f.button("GIF 4 · Léon");
+    await f.press("Page suivante");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=6&limit=6`);
+    assert.deepEqual(images().map(({ url }) => url), rows.slice(6, 12).map(({ src }) => src));
+    await f.press("GIF 7 · Léon");
+    assert.equal(images().length, 1);
+    assert.equal(images()[0].url, rows[6].src);
+    await f.press("Revenir aux GIF");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=6&limit=6`);
+    const before = f.calls.length;
+    pageInput(f, "Rechercher dans cette page").onSubmit("GIF 10");
+    await f.flush();
+    assert.deepEqual(images().map(({ url }) => url), [rows[9].src]);
+    assert.equal(f.calls.length, before);
+    await f.press("Afficher la liste");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=12`);
+    assert.deepEqual(images(), []);
+    f.button("GIF 10 · Léon");
+    await f.press("Afficher les miniatures");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=6&limit=6`);
+    assert.deepEqual(images().map(({ url }) => url), [rows[9].src]);
+});
+
+test("the received member collection exposes thumbnails and revokes a late copy after closing the detail", async t => {
+    const confirmation = Promise.withResolvers();
+    const f = receivedSearchFixture(undefined, sheet => {
+        assert.equal(sheet.title, "Copier un lien de GIF");
+        return confirmation.promise;
+    });
+    t.after(f.unload);
+    await f.team();
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    await f.press("Afficher les miniatures");
+    assert.equal(f.calls.at(-1).url, `${base}/${teamId}/gifs?offset=0&limit=6&member=${"R".repeat(24)}`);
+    assert.equal(f.pages.at(-1).spec.sections.filter(section => section.type === "image").length, 1);
+    await f.press("Lune · Roxas");
+    await f.press("Copier le lien");
+    f.pages.at(-1).dismiss();
+    confirmation.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.copied, []);
+});
+
+test("a dismissed or switched native thumbnail page does not display a late result", async t => {
+    for (const reason of ["dismissed", "account switched"]) await t.test(reason, async t => {
+        const delayed = Promise.withResolvers();
+        const f = fixture(path => path.endsWith("limit=6") ? delayed.promise : undefined, undefined, undefined,
+            undefined, undefined, undefined, { nativeCommands: true, revocablePages: true, nativePageImages: true, nativePageClose: true });
+        t.after(f.unload);
+        await f.execute();
+        await f.open();
+        await f.press(name);
+        await f.press("Tous les GIF · 2");
+        await f.press("Afficher les miniatures");
+        f.button("Annuler l’actualisation");
+        const count = f.pages.length;
+        if (reason === "dismissed") f.pages.at(-1).dismiss();
+        else f.switchAccount("223456789012345678");
+        delayed.resolve(response({ items: [gif], total: 1, offset: 0, nextOffset: null }));
+        await f.flush();
+        assert.equal(f.pages.length, count);
+        assert.ok(f.pages.every(page => !page.open));
+    });
 });
 
 test("stock, video and oversized GIF rows keep the original copy action without opening an image", async t => {

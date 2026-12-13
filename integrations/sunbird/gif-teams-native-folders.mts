@@ -56,7 +56,7 @@ interface Host {
     storage?: Partial<Storage>;
     onAccountSwitch(listener: (userId: string) => void): void;
     onUnload(listener: () => void): void;
-    commands: { register(command: {
+    commands?: { register?(command: {
         name: string; description: string; options: readonly (NameOption | FileOption)[];
         execute(args: string, context: CommandContext): Promise<void>;
     }): void; };
@@ -1246,7 +1246,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
 
     function command(name: string, description: string, options: readonly (NameOption | FileOption)[],
         run: (accountId: string, valid: IsCurrent, options: Record<string, unknown>) => string | undefined | Promise<string | undefined>) {
-        host.commands.register({
+        host.commands?.register?.({
             name, description, options,
             async execute(_args, context) {
                 const accountId = resolveSunbirdCommandAccount(host.ui, context);
