@@ -1261,6 +1261,33 @@ test("CommandPalette opens real native actions from the shortcut and Backpack af
     assert.equal(launch().title, "Palette de commandes");
 });
 
+test("the built desktop bundle enables RepeatMessages reply from settings without sending", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678", target = "423456789012345678";
+    let replyTarget = null;
+    const writes = [], inserts = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        replyDrafts: {
+            async replyDraftForForeground() { return replyTarget; },
+            async setReplyDraftForForeground(change) { writes.push({ ...change }); replyTarget = change.messageId; return true; },
+            async insertComposerForForeground(options) { inserts.push({ ...options }); return true; }
+        }
+    });
+    const action = f.messageActions.find(entry => entry.label === "Répéter dans une réponse");
+    const text = "Un texte à relire";
+    const context = { currentUserId: account, channelId, messageId: target,
+        message: { id: target, channel_id: channelId, guild_id: guildId, type: 0, content: text } };
+    assert.equal(f.descriptor.repeatAndReplyEnabled.type, "switch");
+    assert.equal(action.visible(context), false);
+    f.values.repeatAndReplyEnabled = true;
+    f.descriptor.repeatAndReplyEnabled.onChange(true);
+    assert.equal(action.visible(context), true);
+    action.onPress(context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(writes, [{ accountId: account, channelId, expectedMessageId: null, messageId: target, mention: false }]);
+    assert.deepEqual(inserts, [{ accountId: account, channelId, text }]);
+});
+
 test("the desktop bundle restores and runs QuickReply through the scoped native draft API", async () => {
     const channelId = "223456789012345678", guildId = "323456789012345678", target = "423456789012345678";
     const reads = [], changes = [];

@@ -68,6 +68,7 @@ import { registerQuickReply } from "./quick-reply.mts";
 import { registerQuietHoursAlerts } from "./quiet-hours-alerts.mts";
 import { registerQuoter } from "./quoter.mts";
 import { registerRecentDmSwitcher } from "./recent-dm-switcher.mts";
+import { registerRepeatAndReply } from "./repeat-and-reply.mts";
 import { registerRelationshipNotifier } from "./relationship-notifier.mts";
 import { registerReviewDb } from "./review-db.mts";
 import { registerRoleColorEverywhere } from "./role-color-everywhere.mts";
@@ -201,6 +202,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerOpenInApp(host, preferences.OpenInApp), "openInAppEnabled"],
         [registerQuoter(host, preferences.Quoter), "quoterEnabled"],
         [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],
+        [registerRepeatAndReply(host), "repeatAndReplyEnabled"],
         [registerRelationshipNotifier(host, preferences.RelationshipNotifier), "relationshipNotifierEnabled"],
         [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
         [registerRoleColorEverywhere(host, preferences.RoleColorEverywhere), "roleColorEverywhereEnabled"],
