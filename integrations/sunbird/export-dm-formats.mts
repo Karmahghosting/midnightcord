@@ -19,7 +19,6 @@ export function isSunbirdExportDmExtraFormat(value: unknown): value is SunbirdEx
     return sunbirdExportDmExtraChoices.some(choice => choice.value === value);
 }
 
-const title = "Export de messages privés en cache";
 const htmlEntities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const spreadsheetControls = /^[\t\r\n]/u;
 const spreadsheetFormula = /^[\s\p{Cf}\p{Cc}]*[=+@\-＝＋＠－−]/u;
@@ -87,7 +86,7 @@ function countText(count: number) {
     return `${count} message${count === 1 ? "" : "s"}`;
 }
 
-function formatMarkdown(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
+function formatMarkdown(messages: readonly SunbirdExportDmRow[], exportedAt: string, title: string) {
     const lines = [`# ${title}`, "", `Exporté le ${inlineCode(exportedAt)} · ${countText(messages.length)}`, ""];
     for (const row of messages) {
         const { author, timestamp, content, attachments } = row;
@@ -104,7 +103,7 @@ function time(value: string) {
     return `<time datetime="${text}">${text}</time>`;
 }
 
-function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string) {
+function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string, title: string) {
     const entries = messages.map(row => {
         const { author, timestamp, content, attachments } = row;
         const media = formatSunbirdExportDmAttachments(attachments);
@@ -122,7 +121,7 @@ function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string)
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-  <title>${title}</title>
+  <title>${htmlText(title)}</title>
   <style>
     :root { color-scheme: light dark; }
     body { font: 1rem/1.5 system-ui, sans-serif; padding: 1rem; margin: 0; }
@@ -137,7 +136,7 @@ function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string)
 </head>
 <body>
   <main>
-    <header><h1>${title}</h1><p>Exporté le ${time(exportedAt)} · ${countText(messages.length)}</p></header>
+    <header><h1>${htmlText(title)}</h1><p>Exporté le ${time(exportedAt)} · ${countText(messages.length)}</p></header>
     <ol>
       ${entries.join("\n      ")}
     </ol>
@@ -147,10 +146,11 @@ function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string)
 `;
 }
 
-export function formatSunbirdExportDmExtra(messages: readonly SunbirdExportDmRow[], format: SunbirdExportDmExtraFormat, exportedAt: string): string {
+export function formatSunbirdExportDmExtra(messages: readonly SunbirdExportDmRow[], format: SunbirdExportDmExtraFormat,
+    exportedAt: string, title = "Export de messages privés en cache"): string {
     switch (format) {
         case "csv": return formatCsv(messages);
-        case "md": return formatMarkdown(messages, exportedAt);
-        case "html": return formatHtml(messages, exportedAt);
+        case "md": return formatMarkdown(messages, exportedAt, title);
+        case "html": return formatHtml(messages, exportedAt, title);
     }
 }

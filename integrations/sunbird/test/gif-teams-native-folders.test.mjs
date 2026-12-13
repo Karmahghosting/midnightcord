@@ -1197,6 +1197,92 @@ test("the native GIF context menu adds and removes an existing favorite only aft
     assert.deepEqual(tool.menuActions, []);
 });
 
+test("the native GIF menu edits multiple folder memberships in one account-scoped write", async () => {
+    const favorite = { ...gif(1, "?sample=private-label"), src: "https://media.tenor.com/gif-1.webp", format: 1 };
+    const old = [{ name: "À retrouver", selected: [fingerprint(favorite), fingerprint(gif(2))] },
+        ...Array.from({ length: 8 }, (_, index) => ({ name: `Dossier ${index}`, selected: [] })),
+        { name: "Équipe", selected: [] }];
+    const other = [{ name: "Autre compte", selected: [] }];
+    const tool = fixture({ [firstAccount]: old, [secondAccount]: other }, {
+        nativeMenu: true, nativeManager: "input", nativeClose: true, nativeImages: true
+    });
+    tool.setFavorites(firstAccount, [favorite, gif(2)]);
+
+    tool.menuActions[0].onPress(favorite);
+    await setImmediate();
+    const initial = tool.pages.at(-1);
+    assert.equal(initial.title, "Dossiers de ce GIF");
+    assert.equal(initial.sections.find(section => section.type === "image")?.url, favorite.src);
+    assert.doesNotMatch(JSON.stringify(initial.sections), /private-label/);
+    managerButton(initial, "Retirer de À retrouver").onPress();
+    assert.equal(initial.revoked, true);
+    managerButton(tool.pages.at(-1), "Page suivante").onPress();
+    managerButton(tool.pages.at(-1), "Ajouter à Équipe").onPress();
+    managerInput(tool.pages.at(-1), "Rechercher un dossier").onSubmit("equipe");
+    const filtered = tool.pages.at(-1);
+    assert.deepEqual(filtered.sections.flatMap(section => section.buttons ?? []).map(({ label }) => label), [
+        "Retirer de Équipe", "Vérifier mes changements", "Annuler"
+    ]);
+
+    managerButton(filtered, "Vérifier mes changements").onPress();
+    const review = await tool.takeDialog("confirmation", /^Confirmer les changements de dossiers$/);
+    assert.match(review.sheet.text, /Retirer de À retrouver\nAjouter à Équipe/);
+    assert.match(review.sheet.text, /dossiers synchronisés/);
+    assert.deepEqual(tool.writes, []);
+    assert.deepEqual(tool.folders(firstAccount), old);
+    const concurrent = old.map(folder => ({ ...folder }));
+    concurrent[1].selected = [fingerprint(gif(3))];
+    tool.replaceFolders(firstAccount, concurrent);
+    tool.select(review, "Enregistrer les changements");
+    await setImmediate();
+
+    assert.deepEqual(tool.writes.map(write => write.key), [storagePrefix + firstAccount]);
+    assert.deepEqual(tool.folders(firstAccount), [
+        { ...concurrent[0], selected: [fingerprint(gif(2))] }, ...concurrent.slice(1, -1), { ...concurrent.at(-1), selected: [fingerprint(favorite)] }
+    ]);
+    assert.deepEqual(tool.folders(secondAccount), other);
+    assert.equal(tool.favoriteReads.length, 2);
+    assert.doesNotMatch(JSON.stringify(tool.writes), /https:|tenor\.com/);
+    assert.equal(filtered.revoked, true);
+    assert.equal(tool.toasts.at(-1), "Dossiers de ce GIF mis à jour.");
+});
+
+test("cancelled and stale native GIF membership changes leave every folder intact", async t => {
+    for (const situation of ["cancel", "closed", "other account", "favorite changed", "folder changed"]) {
+        await t.test(situation, async () => {
+            const favorite = gif(1);
+            const old = [{ name: "Origine", selected: [fingerprint(favorite)] }, { name: "Destination", selected: [] }];
+            const tool = fixture({ [firstAccount]: old }, { nativeMenu: true, nativeManager: "buttons", nativeClose: true });
+            tool.setFavorites(firstAccount, [favorite]);
+            tool.menuActions[0].onPress(favorite);
+            await setImmediate();
+            managerButton(tool.pages.at(-1), "Retirer de Origine").onPress();
+            managerButton(tool.pages.at(-1), "Ajouter à Destination").onPress();
+            const page = tool.pages.at(-1);
+            managerButton(page, "Vérifier mes changements").onPress();
+            const review = await tool.takeDialog("confirmation", /^Confirmer les changements de dossiers$/);
+
+            let expected = old;
+            if (situation === "closed") page.onClose();
+            if (situation === "other account") tool.switchTo(secondAccount);
+            if (situation === "favorite changed") tool.setFavorites(firstAccount, [{ ...favorite, width: 140 }]);
+            if (situation === "folder changed") {
+                expected = [old[0], { ...old[1], selected: [fingerprint(gif(2))] }];
+                tool.replaceFolders(firstAccount, expected);
+            }
+            tool.select(review, situation === "cancel" ? "Annuler" : "Enregistrer les changements");
+            await setImmediate();
+
+            assert.deepEqual(tool.writes, []);
+            assert.deepEqual(tool.folders(firstAccount), expected);
+            assert.equal(tool.registry(secondAccount), undefined);
+            if (situation === "cancel") assert.equal(page.revoked, false);
+            if (situation === "favorite changed") assert.match(tool.toasts.at(-1), /Ce favori Discord a changé/);
+            if (situation === "folder changed") assert.match(tool.toasts.at(-1), /Un dossier a changé/);
+        });
+    }
+});
+
 test("the GIF menu ignores a non-favorite, a revoked favorite and a previous account's choice", async () => {
     const favorite = gif(1);
     const tool = fixture({}, { nativeMenu: true });

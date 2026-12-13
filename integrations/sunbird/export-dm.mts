@@ -2,7 +2,7 @@
 
 import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, formatSunbirdExportDmMetadata, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
     type SunbirdExportDmAttachment, type SunbirdExportDmExtraFormat, type SunbirdExportDmReaction, type SunbirdExportDmRow } from "./export-dm-formats.mts";
-import { logCacheDocument, logScopeArgs, nonVisibleLogMessageFlags, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
+import { logCacheDocument, logScopeArgs, nonVisibleLogMessageFlags, verifiedPrivateLogChannel, verifyMessageLogScope } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
 import { isVisibleAttachment } from "./uncompressed-images.mjs";
@@ -13,6 +13,9 @@ type CacheRow = {
     id?: unknown; channel?: unknown; author?: unknown; content?: unknown; attachments?: unknown;
     reactions?: unknown; editedAt?: unknown; pinned?: unknown;
 };
+type DiscordMessage = Record<string, unknown> & { id: string; channel_id: string; };
+type DiscordResponse = { ok: boolean; status: number; text(): string; };
+type ExportSource = "local-cache" | "discord-history";
 type ExtraFields = { attachments: boolean; reactions: boolean; messageDetails: boolean; };
 type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
@@ -27,12 +30,14 @@ interface Host {
         exportDmReactions: Switch;
         exportDmMessageDetails: Switch;
         exportDmOpen?: { type: "button"; title: string; onPress(): void; };
+        exportDmHistoryOpen?: { type: "button"; title: string; onPress(): void; };
         exportDmHeaderButton?: Switch;
     }): {
         readonly exportDmEnabled: boolean; readonly exportDmAttachmentInfo: boolean; readonly exportDmHeaderButton?: boolean;
         readonly exportDmReactions: boolean; readonly exportDmMessageDetails: boolean;
     }; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
+    discord?: { getForForeground?(account: string, path: string): Promise<DiscordResponse>; };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     commands?: { register(command: {
@@ -51,10 +56,13 @@ interface Host {
 }
 
 const title = "Exporter le DM en cache";
+const historyTitle = "Exporter l’historique Discord du DM";
 const formatChoices = [
     { name: "Texte", value: "txt" }, { name: "JSON", value: "json" }, ...sunbirdExportDmExtraChoices
 ] satisfies { name: string; value: Format; }[];
 const rowLimit = 100;
+const historyBatch = 500;
+const discordBodyLimit = 2 * 1024 * 1024;
 const contentLimit = 4000;
 const attachmentLimit = 10;
 const filenameLimit = 120;
@@ -62,6 +70,7 @@ const reactionLimit = 32;
 const reactionNameLimit = 64;
 const detailsFlags = { attachments: 1, reactions: 2, messageDetails: 4 };
 const byteLimit = 2 * 1024 * 1024;
+const historyByteLimit = 8 * 1024 * 1024;
 const discordEpochMs = 1_420_070_400_000;
 const attachmentLink = /https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i;
 const namedEmoji = /^[A-Za-z0-9_]{2,32}(?![\s\S])/u;
@@ -198,6 +207,71 @@ function editedTimestamp(value: unknown, created: Date) {
     return Number.isFinite(edited.getTime()) && edited >= created ? edited.toISOString() : undefined;
 }
 
+function object(value: unknown): Record<string, unknown> | undefined {
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function compareSnowflakes(left: string, right: string) {
+    return left.length - right.length || (left === right ? 0 : left < right ? -1 : 1);
+}
+
+function decodeDiscordPage(body: string, channel: string, before: string | undefined): DiscordMessage[] {
+    if (typeof body !== "string" || body.length > discordBodyLimit) throw new Error("Page Discord trop volumineuse.");
+    const parsed: unknown = JSON.parse(body);
+    if (!Array.isArray(parsed) || parsed.length > rowLimit) throw new Error("Liste Discord invalide.");
+    const page: DiscordMessage[] = [];
+    for (const value of parsed as unknown[]) {
+        const row = object(value);
+        if (!row || row.channel_id !== channel || !isSnowflake(row.id) || (before && compareSnowflakes(row.id, before) >= 0)) {
+            throw new Error("L’historique Discord reçu est incohérent.");
+        }
+        before = row.id;
+        page.push({ ...row, id: row.id, channel_id: channel });
+    }
+    return page;
+}
+
+function projectedList(value: unknown, limit: number, project: (row: Record<string, unknown>) => unknown) {
+    if (!Array.isArray(value) || value.length > limit) return;
+    return JSON.stringify((value as unknown[]).map(object).flatMap(row => {
+        if (!row) return [];
+        return [project(row)];
+    }));
+}
+
+function remoteCacheRow(message: DiscordMessage, fields: ExtraFields): CacheRow | undefined {
+    const { flags, pinned, content } = message;
+    if (message.guild_id != null || (message.channel_type != null && message.channel_type !== 1 && message.channel_type !== 3)
+        || (message.type !== 0 && message.type !== 19)
+        || (flags != null && (typeof flags !== "number" || !Number.isInteger(flags)
+            || flags < 0 || flags > 0xffffffff || (flags & nonVisibleLogMessageFlags) !== 0))
+        || message.deleted_at != null || [message.deleted, message.redacted, message.ephemeral].some(flag => flag != null && flag !== false)
+        || typeof content !== "string" || content.length > contentLimit * 2 || content.includes("\0")) return;
+    const author = object(message.author);
+    const attachments = fields.attachments && projectedList(message.attachments, attachmentLimit, file => ({
+        id: isSnowflake(file.id) ? file.id : undefined,
+        name: typeof file.filename === "string" && file.filename.length <= filenameLimit ? file.filename : undefined,
+        size: typeof file.size === "number" ? file.size : undefined,
+        flags: file.flags == null || typeof file.flags === "number" ? file.flags : -1,
+        private: [file.ephemeral, file.is_spoiler, file.spoiler, file.is_thumbnail].some(flag => flag != null && flag !== false) ? 1 : 0
+    }));
+    const reactions = fields.reactions && projectedList(message.reactions, reactionLimit, reaction => {
+        const emoji = object(reaction.emoji);
+        if (!emoji) return {};
+        return {
+            custom: emoji.id == null ? 0 : 1,
+            id: isSnowflake(emoji.id) ? emoji.id : undefined,
+            name: typeof emoji.name === "string" && emoji.name.length <= reactionNameLimit ? emoji.name : undefined,
+            count: typeof reaction.count === "number" ? reaction.count : undefined
+        };
+    });
+    return {
+        id: message.id, channel: message.channel_id, author: author?.global_name ?? author?.username,
+        content, attachments, reactions, editedAt: fields.messageDetails ? message.edited_timestamp : undefined,
+        pinned: fields.messageDetails && typeof pinned === "boolean" ? Number(pinned) : undefined
+    };
+}
+
 function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): SunbirdExportDmRow[] {
     const messages = new Map<string, SunbirdExportDmRow>();
     for (const row of rows.slice(0, rowLimit)) {
@@ -219,15 +293,15 @@ function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): Sun
             ...(editedAt !== undefined && { editedAt }), ...(pinned !== undefined && { pinned })
         });
     }
-    return [...messages.values()].sort((left, right) => left.id.length - right.id.length || (left.id < right.id ? -1 : 1));
+    return [...messages.values()].sort((left, right) => compareSnowflakes(left.id, right.id));
 }
 
-function encodeUtf8(text: string) {
+function encodeUtf8(text: string, limit: number) {
     const encoded = encodeURIComponent(text);
-    const bytes = new Uint8Array(Math.min(encoded.length, byteLimit + 1));
+    const bytes = new Uint8Array(Math.min(encoded.length, limit));
     let length = 0;
     for (let cursor = 0; cursor < encoded.length; cursor++) {
-        if (length === byteLimit) return;
+        if (length === limit) return;
         if (encoded[cursor] === "%") {
             bytes[length++] = parseInt(encoded.slice(cursor + 1, cursor + 3), 16);
             cursor += 2;
@@ -236,10 +310,11 @@ function encodeUtf8(text: string) {
     return bytes.subarray(0, length);
 }
 
-function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId: string, timestamp: string) {
-    if (format === "json") return JSON.stringify({ version: 1, channelId, source: "local-cache", exportedAt: timestamp, messages }, null, 2) + "\n";
-    if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp);
-    return [`Export de messages privés en cache · ${timestamp}`, ...messages.map(row => {
+function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId: string, timestamp: string, source: ExportSource) {
+    if (format === "json") return JSON.stringify({ version: 1, channelId, source, exportedAt: timestamp, messages }, null, 2) + "\n";
+    const heading = "Export de messages privés " + (source === "local-cache" ? "en cache" : "depuis Discord");
+    if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp, heading);
+    return [`${heading} · ${timestamp}`, ...messages.map(row => {
         const { timestamp, author, content, attachments } = row;
         const body = [content, formatSunbirdExportDmAttachments(attachments), formatSunbirdExportDmMetadata(row)].filter(Boolean).join("\n");
         return `[${timestamp}] ${author}\n  ${body.replaceAll("\n", "\n  ")}`;
@@ -247,12 +322,13 @@ function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId:
 }
 
 export function registerExportDm(host: Host, defaults: { enabled?: boolean; includeReactions?: boolean; includeMessageDetails?: boolean; } = {}, now = Date.now) {
-    const { ui, stores, commands } = host;
+    const { ui, stores, commands, discord } = host;
     if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.offerFileDownload !== "function" || typeof stores?.sql !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const nativeChoose = typeof ui.toast === "function" && typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
     const addHeader = nativeChoose && typeof ui.addHeaderButton === "function" ? ui.addHeaderButton.bind(ui) : undefined;
+    const getHistory = nativeChoose && typeof discord?.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     if (!nativeChoose && !registerCommand) return;
     const place = ui.currentPlace.bind(ui);
@@ -282,6 +358,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
             onChange() { revision++; }
         },
         ...(nativeChoose && { exportDmOpen: { type: "button", title: "Choisir un format d’export DM", onPress: openNative } }),
+        ...(getHistory && { exportDmHistoryOpen: { type: "button", title: historyTitle, onPress: openHistory } }),
         ...(addHeader && { exportDmHeaderButton: {
             type: "switch", title: "Afficher le bouton d’export dans la barre du salon",
             default: false, onChange: refresh
@@ -309,6 +386,14 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
         void exportConversation(selected, notice);
     }
 
+    function openHistory() {
+        if (!active || !getHistory) return;
+        if (!settings.exportDmEnabled) return notice("Active l’export des DM dans les réglages Midnightcord.");
+        const selected = foreground();
+        if (!selected) return notice("Ouvre la conversation privée à exporter.");
+        void exportConversation(selected, notice, undefined, true);
+    }
+
     function refresh() {
         if (!active || !settings.exportDmEnabled || settings.exportDmHeaderButton !== true) {
             const previous = header;
@@ -324,7 +409,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
         }
     }
 
-    async function exportConversation(selected: Selection, report: Report, format?: Format) {
+    async function exportConversation(selected: Selection, report: Report, format?: Format, history = false) {
         if (pending) return report("Un export est déjà en cours.");
         pending = true;
         const expected = revision;
@@ -347,7 +432,77 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
             if (!current()) return;
             return exportRows(raw, selected.channel, fields);
         };
-        let bytes: Uint8Array | undefined;
+        async function save(messages: SunbirdExportDmRow[], format: Format, source: ExportSource, before?: string) {
+            const timestamp = new Date(now()).toISOString();
+            const date = timestamp.slice(0, 10);
+            const portion = source === "local-cache" ? "" : `-historique-${before ?? "recent"}`;
+            const bytes = encodeUtf8(formatExport(messages, format, selected.channel, timestamp, source),
+                source === "local-cache" ? byteLimit : historyByteLimit);
+            if (!bytes) {
+                report(`L’export dépasse ${source === "local-cache" ? "2" : "8"} Mio.`);
+                return false;
+            }
+            try {
+                if (!current()) return false;
+                const result = await offer({ filename: `midnightcord-dm-${date}${portion}.${format}`, data: bytes });
+                if (!current() || result === "cancelled") return false;
+                if (result === "saved") report("Export du DM enregistré.");
+                else if (result === "exists") report("Le fichier existe déjà. Choisis un autre nom.");
+                else report("Impossible d’enregistrer l’export avec le sélecteur Sunbird.");
+                return result === "saved";
+            } finally { bytes.fill(0); }
+        }
+
+        async function exportHistory(readHistory: NonNullable<typeof getHistory>, format: Format) {
+            const scope = { accountId: selected.account, channelId: selected.channel, guildId: null };
+            const canRead = async () => current() && await verifyMessageLogScope({ sql: read }, scope, true) && current();
+            if (!await canRead()) {
+                if (current()) report("Impossible de confirmer la conversation privée dans Discord.");
+                return;
+            }
+            let before: string | undefined;
+            let finished = false;
+            while (current() && !finished) {
+                const pick = await confirm({
+                    title: historyTitle,
+                    text: `Discord va lire jusqu’à ${historyBatch} messages ${before ? "plus anciens" : "récents"} dans la conversation privée ouverte. `
+                        + "L’export est enregistré sur ce PC. Les spoilers et les données sensibles détectées seront masqués.",
+                    options: [before ? "Charger la tranche précédente" : "Lire cet historique", "Annuler"]
+                });
+                if (pick !== 0 || !current()) return;
+                const start = before;
+                const messages: SunbirdExportDmRow[] = [];
+                for (let loaded = 0; loaded < historyBatch; loaded += rowLimit) {
+                    if (!await canRead()) return;
+                    const path = `/channels/${selected.channel}/messages?limit=${rowLimit}` + (before ? `&before=${before}` : "");
+                    const response = await readHistory(selected.account, path);
+                    if (!current()) return;
+                    if (response.status === 429) return report("Discord limite la lecture. Attends avant de relancer l’export.");
+                    if (!response.ok || response.status !== 200) return report("Impossible de lire l’historique de ce DM dans Discord.");
+                    const page = decodeDiscordPage(response.text(), selected.channel, before);
+                    const rows = page.flatMap(message => remoteCacheRow(message, fields) ?? []);
+                    messages.push(...exportRows(rows, selected.channel, fields));
+                    before = page.at(-1)?.id ?? before;
+                    finished = page.length < rowLimit;
+                    if (finished) break;
+                }
+                if (!await canRead()) return;
+                if (!messages.length) {
+                    report(finished ? "Aucun autre message exportable dans ce DM." : "Cette tranche ne contient aucun message exportable.");
+                    continue;
+                }
+                messages.sort((left, right) => compareSnowflakes(left.id, right.id));
+                const count = messages.length;
+                const ready = await confirm({
+                    title: historyTitle,
+                    text: `${count} ${count === 1 ? "message sera enregistré" : "messages seront enregistrés"} en ${format.toUpperCase()}.`,
+                    options: ["Continuer vers l’enregistrement", "Annuler"]
+                });
+                if (ready !== 0 || !await canRead()) return;
+                if (!await save(messages, format, "discord-history", start)) return;
+            }
+        }
+
         try {
             if (format === undefined) {
                 if (!nativeChoose) return;
@@ -356,6 +511,10 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
                 format = formatChoices[index].value;
             }
 
+            if (history && getHistory) {
+                await exportHistory(getHistory, format);
+                return;
+            }
             const messages = await snapshot();
             if (!messages || !current()) return;
             if (!messages.length) return report("Aucun message récent exportable en cache dans ce DM.");
@@ -378,19 +537,10 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
             const checked = await snapshot();
             if (!checked || !current()) return;
             if (JSON.stringify(checked) !== JSON.stringify(messages)) return report("Le contenu en cache a changé. Relance l’export.");
-            const timestamp = new Date(now()).toISOString();
-            bytes = encodeUtf8(formatExport(checked, format, selected.channel, timestamp));
-            if (!bytes) return report("L’export texte dépasse 2 Mio.");
-            if (!current()) return;
-            const result = await offer({ filename: `midnightcord-dm-${timestamp.slice(0, 10)}.${format}`, data: bytes });
-            if (!current() || result === "cancelled") return;
-            if (result === "saved") report("Export du DM enregistré.");
-            else if (result === "exists") report("Le fichier existe déjà. Choisis un autre nom.");
-            else report("Impossible d’enregistrer l’export avec le sélecteur Sunbird.");
+            await save(checked, format, "local-cache");
         } catch {
-            if (current()) report("Impossible d’exporter les messages en cache de ce DM.");
+            if (current()) report(history ? "Impossible d’exporter l’historique de ce DM." : "Impossible d’exporter les messages en cache de ce DM.");
         } finally {
-            bytes?.fill(0);
             pending = false;
         }
     }
@@ -420,9 +570,10 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
     });
     return {
         title,
-        description: "Enregistre les messages récents en cache du DM ouvert.",
+        description: getHistory ? "Enregistre le cache ou l’historique Discord du DM ouvert." : "Enregistre les messages récents en cache du DM ouvert.",
         get buttons() {
-            return nativeChoose && active && settings.exportDmEnabled ? [{ label: title, onPress: openNative }] : [];
+            if (!nativeChoose || !active || !settings.exportDmEnabled) return [];
+            return [{ label: title, onPress: openNative }, ...(getHistory ? [{ label: historyTitle, onPress: openHistory }] : [])];
         },
         refresh
     };

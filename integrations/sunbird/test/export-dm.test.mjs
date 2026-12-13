@@ -17,7 +17,7 @@ const key = (prefix, id) => `${prefix.padStart(20, "0")}:${id.padStart(20, "0")}
 
 function fixture(t, {
     channelType = 1, save = true, enabled = true, choose, result = "saved",
-    native = false, pickFormat, withCommands = true, omitGuild = false
+    native = false, pickFormat, withCommands = true, omitGuild = false, getHistory
 } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
@@ -30,6 +30,7 @@ function fixture(t, {
     const opened = [];
     const saved = [];
     const queries = [];
+    const historyReads = [];
     const replies = [];
     const selections = [];
     const toasts = [];
@@ -47,6 +48,10 @@ function fixture(t, {
             queries.push({ args, plan: db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(binds).map(row => row.detail) });
             return db.prepare(query).all(binds);
         } },
+        ...(getHistory && { discord: { async getForForeground(id, path) {
+            historyReads.push({ id, path });
+            return getHistory(path, controls);
+        } } }),
         commands: withCommands ? { register(spec) { command = spec; return () => { removed++; }; } } : undefined,
         ui: {
             currentPlace: () => ({ ...place }),
@@ -84,7 +89,7 @@ function fixture(t, {
         assert.equal(returned, undefined, "a returned command result could publish to Discord");
     }
     return {
-        module, command, schema, run, opened, saved, queries, replies, controls, selections, toasts, headers,
+        module, command, schema, run, opened, saved, queries, historyReads, replies, controls, selections, toasts, headers,
         removed: () => removed, headersRemoved: () => headersRemoved,
         toggle(key, value) { settings[key] = value; schema[key].onChange(); }
     };
@@ -128,6 +133,98 @@ test("exports only the selected account's exact DM row and safe current text in 
     assert.deepEqual(f.queries[0].args, [account, key("0", channel), channel, "", channel.padStart(20, "0"), "0"]);
     assert.match(f.queries[0].plan.join("\n"), /SEARCH messages USING INDEX.*\(k>\? AND k<\?\)/);
     assert.ok(f.saved[0].handed.every(byte => byte === 0));
+});
+
+function remoteMessage(index, properties = {}) {
+    return {
+        id: String(725000000000000000n + BigInt(index)), channel_id: channel,
+        type: 0, content: "Cloud fixture " + index, author: { username: "test" }, ...properties
+    };
+}
+
+function historyResponse(page, status = 200) {
+    return { ok: status === 200, status, text() { return JSON.stringify(page); } };
+}
+
+test("the native history export reads older pages with the exact owning account and saves each confirmed tranche", async t => {
+    const messages = Array.from({ length: 503 }, (_, index) => remoteMessage(503 - index));
+    messages[2].content = "||this spoiler stays private||";
+    messages[3].flags = 64;
+    messages[4].attachments = [{ id: otherAccount, filename: "visible.png", size: 12, url: "https://example.test/never-export-link" }];
+    messages[5].reactions = [{ count: 2, emoji: { id: null, name: "👋" } }];
+    const f = fixture(t, {
+        native: true, withCommands: false, omitGuild: true, pickFormat: () => 1,
+        getHistory(path) {
+            const before = new URL("https://fixture.invalid" + path).searchParams.get("before");
+            return historyResponse(messages.filter(message => !before || message.id < before).slice(0, 100));
+        }
+    });
+    f.toggle("exportDmAttachmentInfo", true);
+    f.toggle("exportDmReactions", true);
+    assert.equal(f.schema.exportDmHistoryOpen.type, "button");
+    f.module.buttons[1].onPress();
+    await setImmediate();
+    assert.equal(f.saved.length, 2);
+    const files = f.saved.map(file => JSON.parse(file.copied.toString()));
+    assert.deepEqual(files.map(file => [file.source, file.channelId, file.messages.length]), [
+        ["discord-history", channel, 499], ["discord-history", channel, 3]
+    ]);
+    assert.deepEqual(files[1].messages.map(message => message.id), [remoteMessage(1).id, remoteMessage(2).id, remoteMessage(3).id]);
+    assert.equal(files[0].messages[0].id, remoteMessage(4).id);
+    assert.equal(files[0].messages.at(-1).id, remoteMessage(503).id);
+    assert.equal(files[0].messages.find(message => message.id === messages[2].id).content, "[message contenant un spoiler masqué]");
+    assert.deepEqual(files[0].messages.find(message => message.id === messages[4].id).attachments, [{ filename: "visible.png", size: 12 }]);
+    assert.deepEqual(files[0].messages.find(message => message.id === messages[5].id).reactions, [{ emoji: "👋", count: 2 }]);
+    assert.doesNotMatch(f.saved[0].copied.toString(), /never-export-link|stays private/u);
+    assert.match(f.saved[1].filename, /historique-725000000000000004\.json$/u);
+    assert.deepEqual(f.historyReads, [undefined, 404, 304, 204, 104, 4].map(before => ({
+        id: account, path: `/channels/${channel}/messages?limit=100` + (before ? `&before=${remoteMessage(before).id}` : "")
+    })));
+    assert.deepEqual(f.opened.map(sheet => sheet.options[0]), [
+        "Lire cet historique", "Continuer vers l’enregistrement", "Charger la tranche précédente", "Continuer vers l’enregistrement"
+    ]);
+    assert.ok(f.saved.every(file => file.handed.every(byte => byte === 0)));
+});
+
+test("history needs a verified private channel and explicit consent before any Discord request", async t => {
+    for (const reason of ["cancel", "wrong cached account", "unverified channel", "move before dispatch"]) await t.test(reason, async sub => {
+        const f = fixture(sub, {
+            native: true, channelType: reason === "unverified channel" ? 0 : 1,
+            choose(controls) {
+                if (reason === "move before dispatch") controls.place.channelId = otherChannel;
+                return reason === "cancel" ? 1 : 0;
+            },
+            getHistory() { throw new Error("Unverified request"); }
+        });
+        if (reason === "wrong cached account") f.controls.updateIdentity(otherAccount);
+        f.schema.exportDmHistoryOpen.onPress();
+        await setImmediate();
+        assert.deepEqual(f.historyReads, []);
+        assert.deepEqual(f.saved, []);
+    });
+});
+
+test("malformed history, a changed account, or rate limiting never saves a partial tranche", async t => {
+    for (const reason of ["wrong-channel", "repeated-cursor", "account-switch", "rate-limit"]) await t.test(reason, async sub => {
+        let requests = 0;
+        const f = fixture(sub, {
+            native: true,
+            getHistory(_, controls) {
+                requests++;
+                if (requests === 1) return historyResponse(Array.from({ length: 100 }, (_, index) => remoteMessage(200 - index)));
+                if (reason === "rate-limit") return historyResponse({}, 429);
+                if (reason === "wrong-channel") return historyResponse([remoteMessage(99, { channel_id: otherChannel })]);
+                if (reason === "repeated-cursor") return historyResponse([remoteMessage(101)]);
+                controls.switchAccount(otherAccount);
+                return historyResponse([remoteMessage(99)]);
+            }
+        });
+        f.schema.exportDmHistoryOpen.onPress();
+        await setImmediate();
+        assert.equal(f.historyReads.length, 2);
+        assert.equal(f.saved.length, 0);
+        if (reason === "rate-limit") assert.match(f.toasts.at(-1), /limite la lecture/u);
+    });
 });
 
 test("reaction counts and edit/pin metadata are independently opt-in and appear in all confirmed export formats", async t => {
