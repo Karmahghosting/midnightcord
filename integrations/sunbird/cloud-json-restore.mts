@@ -12,6 +12,7 @@ import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
 import { readClassicTagSettings, tagField } from "./custom-command-tags.mts";
+import { pinDmsCloudField, readClassicPinDmsAccount } from "./pin-dms-archive.mts";
 import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
 import { readClassicUrlPatternSetting, urlPatternField } from "./url-highlighter-settings.mjs";
 
@@ -69,11 +70,12 @@ export async function readSunbirdCloudJsonSettings(cloud: Pick<Cloud, "getSettin
     return (await readSunbirdCloudSettingsSnapshot(cloud, session, entry)).preferences;
 }
 
-export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry) {
-    return settingsSnapshot(await readSettingsBackup(cloud, session, entry));
+export async function readSunbirdCloudSettingsSnapshot(cloud: Pick<Cloud, "getSettings">, session: DecryptSession, entry: CloudManifestEntry,
+    accountId?: string) {
+    return settingsSnapshot(await readSettingsBackup(cloud, session, entry), accountId);
 }
 
-function settingsSnapshot(backup: unknown) {
+function settingsSnapshot(backup: unknown, accountId?: string) {
     let preferences: SunbirdPreferences;
     try { preferences = readSunbirdDirectPreferences(backup); }
     catch { throw new Error("Les réglages de la sauvegarde Cloud sont invalides."); }
@@ -87,6 +89,12 @@ function settingsSnapshot(backup: unknown) {
     if (patterns && !patterns.incoming) {
         delete preferences.UrlHighlighter?.patterns;
         unsupportedSettings.push(urlPatternField.key);
+    }
+    if (accountId) {
+        const plugins = settings.plugins as Record<string, Record<string, unknown>>;
+        const pins = readClassicPinDmsAccount(plugins?.PinDMs?.[pinDmsCloudField.option], accountId);
+        if (pins && "invalid" in pins) unsupportedSettings.push(pinDmsCloudField.key);
+        else if (pins) (preferences.PinDMs ??= {})[pinDmsCloudField.option] = pins.serialized;
     }
     const baseThemeDisabled = Object.hasOwn(settings, "enabledThemes") && Array.isArray(settings.enabledThemes)
         && settings.enabledThemes.length === 0 && ["themeLinks", "enabledThemeLinks"].every(key => {

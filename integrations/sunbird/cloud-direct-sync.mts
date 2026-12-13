@@ -18,6 +18,7 @@ import { createUploadCheckpoint } from "./cloud-upload-checkpoint.mjs";
 import { createSunbirdUploadProgress, type SunbirdUploadItem, type SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
+import { pinDmsCloudField } from "./pin-dms-archive.mts";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferences } from "./preferences.ts";
 import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
@@ -81,6 +82,7 @@ interface Host {
     >>;
     prepareWasmRestore?: Parameters<typeof runManualCloudDownload>[0]["prepareWasmRestore"];
     automaticWasmSettings?: SunbirdWasmAutomaticSettings;
+    pinDmsReceiveEnabled?(accountId: string): boolean;
     remembered?: ReturnType<typeof createSunbirdRememberedCloud>;
     ui: {
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
@@ -118,10 +120,11 @@ export function registerSunbirdCloudDirect<Baseline>(
     reconcileSettings: (
         preferences: SunbirdPreferences, baseline: Baseline, canWrite: boolean, applyIncoming?: boolean,
         checkpoint?: SunbirdUploadItem, queueWasm?: (change: PendingWasmSetting) => void, unsupportedSettings?: readonly string[],
-        restoreHistory?: boolean
+        restoreHistory?: boolean, pinDmsCheckpoint?: SunbirdUploadItem
     ) => PendingWrite | undefined,
     recordSettingsUpload?: (preferences: SunbirdPreferences, progress: SunbirdUploadProgress, initial?: Baseline, historical?: boolean) => void,
-    recordSettingsDownload?: (changes: readonly SunbirdDownloadedSetting[], baseline: Baseline, progress?: SunbirdUploadProgress) => void
+    recordSettingsDownload?: (changes: readonly SunbirdDownloadedSetting[], baseline: Baseline, progress?: SunbirdUploadProgress,
+        pinDmsProgress?: SunbirdUploadProgress) => void
 ) {
     interface Session {
         accountId: string;
@@ -136,6 +139,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         actionOpen?: boolean;
         cancelWasmRestore?(): void;
         receiving?: Promise<AutomaticCheck | undefined>;
+        pinDmsReceiveEnabled?: boolean;
         lastAutomaticCheck?: { at: number; result: "synced" | "empty"; };
         automaticRetry?: boolean;
         settingsSnapshot?: { revision: string; } & Awaited<ReturnType<typeof readSunbirdCloudSettingsSnapshot>>;
@@ -146,6 +150,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         css?: ReturnType<typeof prepareSunbirdQuickCss>;
         settingsCheckpoint?: SunbirdUploadItem;
         cssCheckpoint?: SunbirdUploadItem;
+        pinDmsCheckpoint?: SunbirdUploadItem;
     }
     interface Pairing { accountId: string; crypto?: CloudSession; isForeground?(): boolean; }
     interface ResumeSelection { profile: SunbirdCloudProfile; isForeground(): boolean; }
@@ -206,7 +211,9 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     function syncCheckpoint(current: Session, item: SunbirdCloudCheckpointItem, fresh: boolean): SunbirdUploadItem | undefined {
         const profile = current.rememberedProfile;
-        if (!remembered || !profile || profile.mode === "receive" || profile.mode === "css") return;
+        if (!remembered || !profile) return;
+        const receiveOnly = profile.mode === "receive" || profile.mode === "css";
+        if (receiveOnly !== (item === "pinDms")) return;
         if (profile.mode === "cssOnly" && item !== "quickCss") return;
         let persisted = profile.checkpoints?.[item];
         const progress = createSunbirdUploadProgress(createUploadCheckpoint(current.crypto, {
@@ -310,6 +317,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             deadline: persistent ? Number.POSITIVE_INFINITY : Date.now() + lifetimeMs
         };
         started.settingsCheckpoint = syncCheckpoint(started, "settings", fresh);
+        if (host.pinDmsReceiveEnabled) started.pinDmsCheckpoint = syncCheckpoint(started, "pinDms", fresh);
         if (started.css && (rememberedProfile?.mode === "cssOnly" || rememberedProfile?.mode === "pushCss" || rememberedProfile?.mode === "writeCss")) {
             started.cssCheckpoint = syncCheckpoint(started, "quickCss", fresh);
         }
@@ -482,20 +490,25 @@ export function registerSunbirdCloudDirect<Baseline>(
         const settings = current.settings;
         if (!settings) return;
         const nonceSource = current.nonceSource;
+        const pinReceiveEnabled = !current.uploadOnly && host.pinDmsReceiveEnabled?.(current.accountId) === true;
         let snapshot = current.settingsSnapshot;
         if (snapshot?.revision !== entry.etag) {
             current.settingsSnapshot = undefined;
-            const incoming = await readSunbirdCloudSettingsSnapshot(current.cloud, current.crypto, entry);
+            const incoming = await readSunbirdCloudSettingsSnapshot(current.cloud, current.crypto, entry, current.accountId);
             snapshot = { revision: entry.etag, ...incoming };
-        } else if (!nonceSource && !host.automaticWasmSettings?.anyReady()) {
+        } else if (!nonceSource && !host.automaticWasmSettings?.anyReady() && current.pinDmsReceiveEnabled === pinReceiveEnabled) {
             return;
         }
         if (!isCurrent(current)) return;
         const checkpoint = current.settingsCheckpoint;
-        if (checkpoint && !current.uploadOnly && (!await checkpoint.checkOwner() || !ownsRememberedProfile(current))) {
+        const pinCheckpoint = pinReceiveEnabled && snapshot.preferences.PinDMs?.[pinDmsCloudField.option] !== undefined
+            ? current.pinDmsCheckpoint : undefined;
+        const ownerCheck = checkpoint ?? pinCheckpoint;
+        if (ownerCheck && !current.uploadOnly && (!await ownerCheck.checkOwner() || !ownsRememberedProfile(current))) {
             throw new SunbirdCloudJsonError("credential_changed");
         }
         const reseeded = checkpoint?.progress.begin(entry.etag);
+        pinCheckpoint?.progress.begin(entry.etag);
         const unacknowledged = current.unacknowledged;
         if (unacknowledged) {
             if (!reseeded && entry.etag !== unacknowledged.revision && includesSunbirdPreferences(snapshot.preferences, unacknowledged.pending.plugins)) {
@@ -506,13 +519,16 @@ export function registerSunbirdCloudDirect<Baseline>(
         const wasmChanges: PendingWasmSetting[] = [];
         const queueWasm = host.automaticWasmSettings?.anyReady() && isWasmSyncActive(current) ? (change: PendingWasmSetting) => wasmChanges.push(change) : undefined;
         const pending = reconcileSettings(snapshot.preferences, settings.baseline, Boolean(nonceSource), !current.uploadOnly,
-            checkpoint, queueWasm, snapshot.unsupportedSettings);
+            checkpoint, queueWasm, snapshot.unsupportedSettings, false, current.pinDmsCheckpoint);
         current.settingsSnapshot = snapshot;
+        current.pinDmsReceiveEnabled = pinReceiveEnabled;
         if (wasmChanges.length) {
             await applyWasmSettings(current, entry, wasmChanges);
             if (!isCurrent(current)) return;
         }
         if (checkpoint && !await checkpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
+        if (pinCheckpoint?.progress.has(pinDmsCloudField.key) && host.pinDmsReceiveEnabled?.(current.accountId)
+            && !await pinCheckpoint.save(entry.etag)) throw new SunbirdCloudJsonError("credential_changed");
         if (!nonceSource || !pending) return;
         const canSend = () => isCurrent(current) && pending.canSend?.() !== false;
         if (!canSend()) return;
@@ -692,6 +708,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         try {
             await current.receiving;
             if (!active()) return;
+            if (download && current.pinDmsCheckpoint && (!await current.pinDmsCheckpoint.checkOwner() || !active())) return;
             const { cloud, crypto } = current;
             const { themes, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, ui } = host;
             if (direction === "upload" || onlyTheme) {
@@ -723,6 +740,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             } else {
                 const result = await runManualCloudDownload({
                     cloud, crypto, themes: current.manual || current.css ? themes : undefined, prepareWasmRestore, onlyWasm,
+                    accountId: current.accountId,
                     ...(!current.settings && { onlyQuickCss: true }),
                     installedThemes: isSessionForeground(current) ? themes : undefined,
                     prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, current.accountId),
@@ -736,7 +754,13 @@ export function registerSunbirdCloudDirect<Baseline>(
                 if (result.item === "settings") {
                     if (!current.settings) return;
                     current.unacknowledged = undefined;
-                    recordSettingsDownload?.(result.settings, current.settings.baseline, checkpoint?.progress);
+                    const pinCheckpoint = current.pinDmsCheckpoint;
+                    const reviewedPins = result.settings.some(({ key }) => key === pinDmsCloudField.key) ? pinCheckpoint : undefined;
+                    reviewedPins?.progress.begin(result.revision);
+                    recordSettingsDownload?.(result.settings, current.settings.baseline, checkpoint?.progress, reviewedPins?.progress);
+                    if (reviewedPins?.progress.has(pinDmsCloudField.key) && !await reviewedPins.save(result.revision) && active()) {
+                        status("La réception locale a réussi. Le point de reprise PinDMs n’a pas pu être enregistré.");
+                    }
                 } else {
                     current.css?.acknowledgeDownload?.(result.revision, result.css);
                     checkpoint?.progress.record("quickCss", result.css);

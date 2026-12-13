@@ -510,9 +510,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     if (canRegisterCloud) {
         const readOnlySettings = Object.assign({}, ...desktopTools.map(([module]) => module?.readOnlySettings));
         const wasmModule = desktopTools.find(([module]) => module?.automaticWasmSettings || module?.prepareWasmRestore)?.[0];
+        const pinDms = desktopTools.find(([module]) => module?.cloudPins)?.[0]?.cloudPins;
         const cloud = registerCloudSettingsImport(
             host, definitions, storedSettings, nativeCloud, () => !stealthMode?.isHidden(), readOnlySettings,
-            wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings, customCommands?.cloudTags
+            wasmModule?.prepareWasmRestore, wasmModule?.automaticWasmSettings, customCommands?.cloudTags, pinDms
         );
         teamsCloudAccess = cloud.gifTeamsCloudAccess;
         openCloudSettings = cloud.openCloudSettings;

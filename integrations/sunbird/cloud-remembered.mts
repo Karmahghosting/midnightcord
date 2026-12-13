@@ -6,9 +6,10 @@
 const profilePrefix = "cloudDirectProfile.v1.";
 export const originalCheckpointLength = 32 * 1024;
 export const maxSettingsCheckpointLength = 64 * 1024;
+export const maxPinDmsCheckpointLength = 1024;
 
 export type SunbirdCloudMode = "receive" | "css" | "cssOnly" | "write" | "writeCss" | "push" | "pushCss";
-export type SunbirdCloudCheckpointItem = "settings" | "quickCss";
+export type SunbirdCloudCheckpointItem = "settings" | "quickCss" | "pinDms";
 
 export interface CloudKeyProtection {
     supportsQuickCssOnly?(): Promise<boolean>;
@@ -50,13 +51,15 @@ export function isSunbirdCloudMode(value: unknown): value is SunbirdCloudMode {
 }
 
 function allowsCheckpoint(mode: SunbirdCloudMode, item: SunbirdCloudCheckpointItem) {
+    if (item === "pinDms") return mode === "receive" || mode === "css";
     if (mode === "cssOnly") return item === "quickCss";
     if (mode === "writeCss" || mode === "pushCss") return item === "settings" || item === "quickCss";
     return item === "settings" && (mode === "write" || mode === "push");
 }
 
 function isCheckpoint(value: unknown, item: SunbirdCloudCheckpointItem): value is string {
-    const limit = item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
+    const limit = item === "pinDms" ? maxPinDmsCheckpointLength
+        : item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
     return typeof value === "string" && value.length > 0 && value.length <= limit && !/[^!-~]/.test(value);
 }
 
@@ -82,7 +85,7 @@ export function createSunbirdRememberedCloud(
         if (Object.hasOwn(value, "paused") && "paused" in value && value.paused === true) profile.paused = true;
         const checkpoints = "checkpoints" in value ? value.checkpoints : undefined;
         if (checkpoints && typeof checkpoints === "object" && !Array.isArray(checkpoints)) {
-            for (const item of ["settings", "quickCss"] as const) {
+            for (const item of ["settings", "quickCss", "pinDms"] as const) {
                 if (!allowsCheckpoint(mode, item) || !Object.hasOwn(checkpoints, item)) continue;
                 const checkpoint: unknown = Reflect.get(checkpoints, item);
                 if (isCheckpoint(checkpoint, item)) (profile.checkpoints ??= {})[item] = checkpoint;

@@ -4,15 +4,16 @@
  */
 
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
-import { isCloudAccountId, isProtectedCloudKey, maxSettingsCheckpointLength, originalCheckpointLength } from "./cloud-remembered.mjs";
+import { isCloudAccountId, isProtectedCloudKey, maxPinDmsCheckpointLength, maxSettingsCheckpointLength, originalCheckpointLength } from "./cloud-remembered.mjs";
 import { portableSettingFields } from "./portable-settings.mjs";
 import { tagField } from "./custom-command-tags.mts";
+import { pinDmsCloudField } from "./pin-dms-archive.mts";
 import { textRuleFields } from "./text-replace-rule-settings.mts";
 
 type UploadCheckpointCrypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "signUploadCheckpoint">;
 
-export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss" | "cssOnly";
-export type UploadCheckpointItem = "settings" | "quickCss";
+export type UploadCheckpointMode = "push" | "pushCss" | "write" | "writeCss" | "cssOnly" | "receive" | "css";
+export type UploadCheckpointItem = "settings" | "quickCss" | "pinDms";
 
 export interface UploadCheckpointBinding {
     accountId: string;
@@ -38,8 +39,9 @@ const denseVersion = 3;
 type CheckpointVersion = typeof legacyVersion | typeof compactVersion | typeof denseVersion;
 const fingerprintLength = 43;
 const maxValueLength = 256 * 1024;
-const settingsKeys = new Set([...portableSettingFields, ...textRuleFields, tagField].map(({ key }) => key));
+const settingsKeys = new Set([...portableSettingFields, ...textRuleFields, tagField, pinDmsCloudField].map(({ key }) => key));
 const quickCssKeys = new Set(["quickCss"]);
+const pinDmsKeys = new Set<string>([pinDmsCloudField.key]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -131,14 +133,15 @@ export function createUploadCheckpoint(cloudCrypto: UploadCheckpointCrypto, bind
     const { accountId, mode, protectedKey, item = "settings" } = binding;
     const includesCss = mode === "cssOnly" || mode === "pushCss" || mode === "writeCss";
     const includesSettings = mode === "push" || mode === "write" || (includesCss && mode !== "cssOnly");
+    const pinReceive = item === "pinDms" && (mode === "receive" || mode === "css");
     if (!isCloudAccountId(accountId) || !isProtectedCloudKey(protectedKey)
-        || !((item === "settings" && includesSettings) || (item === "quickCss" && includesCss))) {
+        || !((item === "settings" && includesSettings) || (item === "quickCss" && includesCss) || pinReceive)) {
         throw new Error("Association Cloud invalide.");
     }
     // DPAPI randomizes its blob, so re-pairing the same Cloud key cannot reuse this checkpoint.
     const scope = JSON.stringify([accountId, mode, protectedKey, item]);
-    const allowed = item === "settings" ? settingsKeys : quickCssKeys;
-    const maxLength = item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
+    const allowed = pinReceive ? pinDmsKeys : item === "settings" ? settingsKeys : quickCssKeys;
+    const maxLength = pinReceive ? maxPinDmsCheckpointLength : item === "settings" ? maxSettingsCheckpointLength : originalCheckpointLength;
 
     function sign(kind: "value" | "snapshot", payload: string) {
         return cloudCrypto.signUploadCheckpoint(kind + ":" + scope + ":" + payload);

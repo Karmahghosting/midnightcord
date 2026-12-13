@@ -34,6 +34,7 @@ interface DownloadOptions {
     installedThemes?: Partial<VencordInstalledThemeHost>;
     onlyWasm?: boolean;
     onlyQuickCss?: true;
+    accountId?: string;
     prepareSettingsDownload?(preferences: SunbirdPreferences): SunbirdManualSettingsDownload | undefined;
     prepareWasmRestore?: PrepareSunbirdWasmRestore;
     isWasmActive?(): boolean;
@@ -95,7 +96,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
 }
 
 export async function runManualCloudDownload({
-    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, onlyQuickCss,
+    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, onlyQuickCss, accountId,
     isWasmActive, setWasmCleanup, ui, active
 }: DownloadOptions): Promise<DownloadReceipt | void> {
     let restoringWasm = onlyWasm;
@@ -154,7 +155,7 @@ export async function runManualCloudDownload({
         let wasmPlans: SunbirdWasmRestore[] = [];
         let css: string | undefined;
         if (entry.key === "settings") {
-            const { preferences, enabledThemes, baseThemeDisabled } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry);
+            const { preferences, enabledThemes, baseThemeDisabled } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry, accountId);
             if (!activeForSelection()) return;
             if (kind === "themes") {
                 const theme = prepareVencordThemeImport(installedThemes, {

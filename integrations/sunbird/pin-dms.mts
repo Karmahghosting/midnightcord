@@ -8,7 +8,7 @@ import { readPrivateConversations } from "./private-dm-cache.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import {
     categoryName, defaultCategory, encodePinDmsBackup, maxCategories, maxName, maxPinDmsBackupBytes, maxPins,
-    readPinDmsBackup, readPinDmsCategories as readCategories, type PinCategory as Category
+    readNativePinDmsSetting, readPinDmsBackup, readPinDmsCategories as readCategories, type PinCategory as Category, type SunbirdPinDmsCloudStore
 } from "./pin-dms-archive.mts";
 
 type Details = { name: string; last: string; };
@@ -37,6 +37,7 @@ interface Host {
         pinDmsOpen: SettingsButton;
         pinDmsImport?: SettingsButton;
         pinDmsExport?: SettingsButton;
+        pinDmsCloud?: SettingsButton;
     }): { readonly pinDmsEnabled: boolean; readonly pinDmsPinOrder: Order; }; };
     ui: {
         currentPlace?(): { channelId?: string | null; guildId?: string | null; currentUserId?: string | null; };
@@ -57,7 +58,9 @@ const title = "Conversations épinglées";
 const openLabel = "Gérer les conversations épinglées";
 const importLabel = "Importer mes conversations épinglées";
 const exportLabel = "Sauvegarder mes conversations épinglées";
+const cloudLabel = "Recevoir mes épingles depuis le Cloud";
 const prefix = "midnightcord.pin-dms.v1:";
+const cloudPrefix = "midnightcord.pin-dms.cloud-receive.v1:";
 const unavailable = "Cette conversation n’est plus disponible dans le cache du compte actif.";
 const pageSize = 6;
 const home: Destination = { type: "home" };
@@ -94,7 +97,8 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
         },
         pinDmsOpen: { type: "button", title: openLabel, onPress: browse },
         ...(chooseArchive && { pinDmsImport: { type: "button", title: importLabel, onPress: importPins } }),
-        ...(saveArchive && { pinDmsExport: { type: "button", title: exportLabel, onPress: exportPins } })
+        ...(saveArchive && { pinDmsExport: { type: "button", title: exportLabel, onPress: exportPins } }),
+        ...(confirmArchive && { pinDmsCloud: { type: "button", title: cloudLabel, onPress: configureCloudReceive } })
     });
 
     function capture(): Scope | undefined {
@@ -142,6 +146,46 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
     function browse() {
         const scope = capture();
         if (scope) run(scope, async valid => load(scope, readCategories(get(prefix + scope.account)), home, valid));
+    }
+
+    const cloudPins: SunbirdPinDmsCloudStore = {
+        read(accountId) {
+            if (capture()?.account !== accountId) return;
+            try { return JSON.stringify(readCategories(get(prefix + accountId))); } catch { }
+        },
+        acceptsAutomaticReceive(accountId) {
+            try { return capture()?.account === accountId && get(cloudPrefix + accountId) === true; }
+            catch { return false; }
+        },
+        compareAndSet(accountId, previous, next) {
+            const parsed = readNativePinDmsSetting(next);
+            if (!parsed || cloudPins.read(accountId) !== previous || capture()?.account !== accountId) return false;
+            try {
+                set(prefix + accountId, parsed.categories);
+                if (cloudPins.read(accountId) !== next) return false;
+                invalidate();
+                return true;
+            } catch { return false; }
+        }
+    };
+
+    function configureCloudReceive() {
+        const scope = capture();
+        if (!scope || !confirmArchive) return;
+        run(scope, async valid => {
+            const key = cloudPrefix + scope.account;
+            const enabled = get(key) === true;
+            const answer = await confirmArchive({
+                title: cloudLabel,
+                text: enabled
+                    ? "Arrêter la réception automatique sur cet appareil ? Les épingles locales sont conservées."
+                    : "Recevoir automatiquement les catégories et épingles sauvegardées dans le Cloud pour ce compte Discord ? Active aussi la réception des réglages dans le Cloud Midnightcord. Les épingles locales modifiées restent en place en cas de conflit.",
+                options: [enabled ? "Arrêter la réception" : "Activer la réception", "Annuler"]
+            });
+            if (answer !== 0 || !valid() || (get(key) === true) !== enabled) return;
+            set(key, !enabled);
+            if (get(key) === !enabled) note(enabled ? "Réception des épingles arrêtée." : "Réception des épingles activée pour ce compte.");
+        });
     }
 
     function importPins() {
@@ -356,7 +400,7 @@ export function registerPinDms(host: Host, defaults: { enabled?: boolean; pinOrd
 
     host.onAccountSwitch(account => { trackedAccount = account; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); });
-    return { title, description: "Épingle et classe tes conversations privées depuis Midnightcord.",
+    return { title, description: "Épingle et classe tes conversations privées depuis Midnightcord.", cloudPins,
         get buttons() { return capture() ? [{ label: openLabel, onPress: browse }] : []; }
     };
 }

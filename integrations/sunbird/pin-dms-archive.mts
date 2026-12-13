@@ -14,6 +14,17 @@ export const maxCategories = 8;
 export const maxPins = 48;
 export const maxName = 36;
 export const defaultCategory = "Sans catégorie";
+export const pinDmsCloudField = {
+    plugin: "PinDMs", option: "userBasedCategoryList", key: "pinDmsCategories",
+    label: "Conversations épinglées", pinList: true
+} as const;
+export const emptyPinDmsCategories = '[{"name":null,"ids":[]}]';
+const maxSerializedPinList = 8 * 1024;
+export interface SunbirdPinDmsCloudStore {
+    read(accountId: string): string | undefined;
+    acceptsAutomaticReceive(accountId: string): boolean;
+    compareAndSet(accountId: string, previous: string, next: string): boolean;
+}
 const format = "midnightcord-pin-dms";
 const unsafeText = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
 
@@ -57,6 +68,29 @@ export function readPinDmsCategories(data: unknown): PinCategory[] {
     });
 }
 
+export function readNativePinDmsSetting(input: unknown) {
+    if (typeof input !== "string" || input.length > maxSerializedPinList) return;
+    try {
+        const categories = readPinDmsCategories(JSON.parse(input));
+        if (input === JSON.stringify(categories)) return { categories, serialized: input };
+    } catch { }
+}
+
+export function readClassicPinDmsAccount(perAccount: unknown, account: string) {
+    if (!isSnowflake(account) || !isObject(perAccount) || !Object.hasOwn(perAccount, account)) return;
+    const selected = perAccount[account];
+    if (!Array.isArray(selected) || selected.length > maxCategories - 1) return { invalid: true } as const;
+    try {
+        const categories = readPinDmsCategories([{ name: null, ids: [] }, ...(selected as unknown[]).map(category => {
+            if (!isObject(category) || !Array.isArray(category.channels)) throw new Error();
+            return { name: categoryName(category.name), ids: category.channels, classic: readClassicCategory(category) };
+        })]);
+        const serialized = JSON.stringify(categories);
+        if (serialized.length <= maxSerializedPinList) return { categories, serialized } as const;
+    } catch { }
+    return { invalid: true } as const;
+}
+
 export function readPinDmsBackup(data: Uint8Array, account: string) {
     if (!isSnowflake(account) || !data.length || data.length > maxPinDmsBackupBytes) throw new Error();
     const raw: unknown = JSON.parse(decodeSunbirdCloudText(data).replace(/^\uFEFF/u, ""));
@@ -67,13 +101,9 @@ export function readPinDmsBackup(data: Uint8Array, account: string) {
     }
 
     const { settings } = parseBackupObject(raw);
-    const perAccount = settings.plugins.PinDMs?.userBasedCategoryList;
-    const selected = isObject(perAccount) && Object.hasOwn(perAccount, account) ? perAccount[account] : undefined;
-    if (!Array.isArray(selected) || selected.length > maxCategories - 1) throw new Error();
-    return readPinDmsCategories([{ name: null, ids: [] }, ...(selected as unknown[]).map(category => {
-        if (!isObject(category) || !Array.isArray(category.channels)) throw new Error();
-        return { name: categoryName(category.name), ids: category.channels, classic: readClassicCategory(category) };
-    })]);
+    const matching = readClassicPinDmsAccount(settings.plugins.PinDMs?.userBasedCategoryList, account);
+    if (!matching || "invalid" in matching) throw new Error();
+    return matching.categories;
 }
 
 export function encodePinDmsBackup(categories: readonly PinCategory[], account: string) {
