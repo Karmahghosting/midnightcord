@@ -14,6 +14,15 @@ const journal = {
         "Journaux enregistrés de ce serveur", "Saved logs for this server", "السجلات المحفوظة لهذا الخادم", "Registros guardados de este servidor",
         "Сохранённые журналы этого сервера", "此服务器的已保存日志"
     ],
+    authorArchives: [
+        "Journaux enregistrés de cet auteur", "Saved logs for this author", "السجلات المحفوظة لهذا الكاتب", "Registros guardados de este autor",
+        "Сохранённые журналы этого автора", "此作者的已保存日志"
+    ],
+    noAuthorArchives: [
+        "Aucun message enregistré de cet auteur dans les salons accessibles.", "No saved messages from this author in accessible channels.",
+        "لا توجد رسائل محفوظة لهذا الكاتب في القنوات التي يمكنك الوصول إليها.", "No hay mensajes guardados de este autor en canales accesibles.",
+        "В доступных каналах нет сохранённых сообщений этого автора.", "可访问的频道中没有此作者的已保存消息。"
+    ],
     noServerArchives: [
         "Aucune copie encore disponible dans les salons accessibles de ce serveur.", "No copies are available in accessible channels on this server.",
         "لا توجد نسخ متاحة في القنوات التي يمكنك الوصول إليها في هذا الخادم.", "No hay copias disponibles en canales accesibles de este servidor.",

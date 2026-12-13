@@ -1,7 +1,7 @@
 /* Midnightcord retained MessageLoggerEnhanced history library. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { type MessageLogPlace } from "./message-log-cache-scope.mts";
+import type { MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { createMessageLogArchive, MessageLogEraseTarget, MessageLogSnapshot } from "./message-logger-archive.mts";
 import { sameMessageLogAuthorNames, type MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
@@ -10,15 +10,17 @@ import {
     messageLoggerQueryUsesAuthorName, messageLoggerSearchableAuthor, normalizeMessageLoggerQuery,
     type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogEntry, type MessageLogSection
 } from "./message-logger-page.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 type Archive = ReturnType<typeof createMessageLogArchive>;
 type Place = Omit<MessageLogPlace, "channelId"> & { channelId: string | null; };
 type Section = MessageLogSection
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
-type Copy = { snapshot: MessageLogSnapshot; location: MessageLogLocation; authorIds?: readonly string[]; };
+type Copy = { snapshot: MessageLogSnapshot; entries: readonly MessageLogEntry[]; location: MessageLogLocation; authorIds?: readonly string[]; };
 type View = { place: Place; copies: readonly Copy[]; page?: Page; selectionRevision: number; };
-type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; guildId?: string; };
+type Scope = { kind: "guild" | "author"; id: string; };
+type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; scope?: Scope; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
 type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
 type ReviewedSavedCopy = {
@@ -60,6 +62,11 @@ function sameLocation(saved: MessageLogLocation, live: MessageLogLocation | unde
 
 function sameCopyLocation(copy: Copy, live: MessageLogLocation | undefined) {
     return sameLocation(copy.location, live) && sameMessageLogAuthorNames(copy.location.authorNames, live.authorNames);
+}
+
+function includesAllVersions(copy: Copy, messageId: string, scope?: Scope) {
+    return scope?.kind !== "author"
+        || copy.snapshot.entries.every(entry => entry.messageId !== messageId || messageLoggerSearchableAuthor(entry) === scope.id);
 }
 
 function groupMessages(matches: LibraryMatch[]) {
@@ -132,18 +139,22 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                 if (stillSelected()) host.toast("Impossible de vérifier les copies locales du compte.");
                 return;
             }
-            const inScope = selection.guildId === undefined ? scopes : scopes.filter(scope => scope.guildId === selection.guildId);
+            const target = selection.scope;
+            const inScope = target?.kind === "guild" ? scopes.filter(scope => scope.guildId === target.id) : scopes;
             const includeAuthors = messageLoggerQueryUsesAuthorName(selection.filter.query ?? "", searchOptions);
             const available = await Promise.all(inScope.map(async (scope): Promise<Copy | undefined> => {
                 const location = await host.channelLocation(scope, place);
                 if (!location || !stillSelected()) return;
-                const snapshot = archive.open(scope, now(), { pruneAccount: selection.guildId === undefined });
+                const snapshot = archive.open(scope, now(), { pruneAccount: target === undefined });
                 if (!snapshot || !archive.matchesStored(snapshot, now())) return;
-                if (!includeAuthors || scope.guildId === null) return { location, snapshot };
-                const authorIds = [...new Set(snapshot.entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))];
-                if (!authorIds.length) return { location, snapshot };
+                const entries = target?.kind === "author"
+                    ? snapshot.entries.filter(entry => messageLoggerSearchableAuthor(entry) === target.id) : snapshot.entries;
+                if (target?.kind === "author" && !entries.length) return;
+                if (!includeAuthors || scope.guildId === null) return { location, snapshot, entries };
+                const authorIds = [...new Set(entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))];
+                if (!authorIds.length) return { location, snapshot, entries };
                 const named = await host.channelLocation(scope, place, authorIds);
-                if (sameLocation(location, named) && stillSelected()) return { location: named, snapshot, authorIds };
+                if (sameLocation(location, named) && stillSelected()) return { location: named, snapshot, entries, authorIds };
             }));
             if (!await verified()) return;
             const copies = available.flatMap(copy => copy && archive.matchesStored(copy.snapshot, now()) ? [copy] : []);
@@ -156,29 +167,32 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
     function render(place: Place, copies: readonly Copy[], selection: Selection) {
         const options = host.displayOptions();
         const language = options.language ?? "fr";
+        const scope = selection.scope;
         const matches = copies.flatMap(copy =>
-            (filterMessageLoggerEntries(copy.snapshot.entries, selection.filter,
+            (filterMessageLoggerEntries(copy.entries, selection.filter,
                 { ...copy.snapshot.scope, ...copy.location }, searchOptions) ?? [])
                 .map(entry => ({ entry, copy })));
         matches.sort((left, right) => selection.newest ? right.entry.timestamp - left.entry.timestamp
             : left.entry.timestamp - right.entry.timestamp);
         const listed = selection.grouped ? groupMessages(matches) : matches;
-        const title = selection.guildId === undefined ? messageLoggerLibraryTitle : messageLoggerLabel(language, "serverArchives");
+        const title = scope ? messageLoggerLabel(language, scope.kind === "author" ? "authorArchives" : "serverArchives")
+            : messageLoggerLibraryTitle;
         present(place, copies, title, expected => {
             const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
             const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.location.label }));
             const visible = new Map<Copy, Set<string>>();
+            let canErase = true;
             const rendered = messageLoggerHistoryPage(entries, selection.page, page => change({ page }), {
                 ...options,
                 messageAction(index) {
                     const { entry, copy } = listed[index];
-                    if (host.eraseDisplayed) {
+                    if (host.eraseDisplayed && canErase && includesAllVersions(copy, entry.messageId, scope)) {
                         let messages = visible.get(copy);
                         if (!messages) visible.set(copy, messages = new Set());
                         messages.add(entry.messageId);
-                    }
+                    } else canErase = false;
                     if (!selection.grouped) return copyVersionButton(expected, copy, entry, language);
-                    const count = copy.snapshot.entries.filter(item => item.messageId === entry.messageId).length;
+                    const count = copy.entries.filter(item => item.messageId === entry.messageId).length;
                     return {
                         label: messageLoggerLabel(language, "messageVersions") + " · " + count,
                         onPress() { void inspect(expected, { copy, messageId: entry.messageId, origin: selection, page: 0 }); }
@@ -187,10 +201,10 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             });
             const sections: Section[] = listed.length ? rendered.sections : [{
                 type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
-                    : selection.guildId !== undefined ? messageLoggerLabel(language, "noServerArchives")
+                    : scope ? messageLoggerLabel(language, scope.kind === "author" ? "noAuthorArchives" : "noServerArchives")
                         : "Aucune copie encore disponible dans les salons accessibles de ce compte."
             }];
-            if (visible.size) sections.push({
+            if (canErase && visible.size) sections.push({
                 type: "buttons",
                 buttons: [{
                     label: messageLoggerLabel(language, "eraseDisplayedSavedMessages"), danger: true,
@@ -289,7 +303,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             }
             const options = host.displayOptions();
             const language = options.language ?? "fr";
-            const entries = copy.snapshot.entries.filter(entry => entry.messageId === messageId);
+            const entries = copy.entries.filter(entry => entry.messageId === messageId);
             if (!entries.length) return;
             entries.sort(origin.newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
             present(place, [copy], messageLoggerLabel(language, "messageVersions"), expected => {
@@ -301,7 +315,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                 });
                 return [...details.sections, {
                     type: "buttons", buttons: [
-                        ...(host.exportMessage ? [{
+                        ...(host.exportMessage && includesAllVersions(copy, messageId, origin.scope) ? [{
                             label: messageLoggerLabel(language, "exportMessage"),
                             onPress() {
                                 const isDisplayed = () => current(expected);
@@ -346,9 +360,9 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         } catch { if (displayed === expected) close(); }
     }
 
-    function openSelection(place: Place, guildId?: string) {
+    function openSelection(place: Place, scope?: Scope) {
         close();
-        void read(place, { page: 0, filter: { kind: "all" }, newest: host.displayOptions().newest, guildId });
+        void read(place, { page: 0, filter: { kind: "all" }, newest: host.displayOptions().newest, scope });
     }
 
     function browse() {
@@ -358,8 +372,12 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
     }
 
     function browseGuild(scope: MessageLogPlace) {
-        if (scope.guildId !== null && sameContext(scope)) openSelection(scope, scope.guildId);
+        if (scope.guildId !== null && sameContext(scope)) openSelection(scope, { kind: "guild", id: scope.guildId });
     }
 
-    return { browse, browseGuild, close };
+    function browseAuthor(place: Place, authorId: string) {
+        if (isSnowflake(authorId) && sameContext(place)) openSelection(place, { kind: "author", id: authorId });
+    }
+
+    return { browse, browseGuild, browseAuthor, close };
 }

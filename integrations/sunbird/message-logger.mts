@@ -1730,9 +1730,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         discardCaptures(expected, ids);
     }
 
-    function authorMenuTarget(context: MenuContext, scope: MessageLogPlace) {
+    function authorMenuTarget(context: MenuContext, accountId: string) {
         return context?.target === "user" && isSnowflake(context.id) && context.userId === context.id
-            && context.currentUserId === scope.accountId ? context.id : undefined;
+            && context.currentUserId === accountId ? context.id : undefined;
     }
 
     function hasAuthorHistory(entries: readonly MessageLogEntry[], author: string) {
@@ -1747,7 +1747,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     function selectAuthorHistory(context: MenuContext): AuthorHistorySelection | undefined {
         const scope = selected();
-        const author = scope && authorMenuTarget(context, scope);
+        const author = scope && authorMenuTarget(context, scope.accountId);
         if (!scope || !author) return;
         const saved = savedView;
         if (archive && saved && eligibleSavedAuthor(saved, scope, author)) return { scope, author, saved };
@@ -1758,7 +1758,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     async function openAuthorHistory(context: MenuContext) {
         const choice = authorMenuSelection;
         authorMenuSelection = undefined;
-        if (!choice || choice.author !== authorMenuTarget(context, choice.scope) || !sameLogScope(choice.scope, selected())) return;
+        if (!choice || choice.author !== authorMenuTarget(context, choice.scope.accountId) || !sameLogScope(choice.scope, selected())) return;
         const { scope, author } = choice;
         const ticket = authorMenuRequest = {};
         const stillSelected = () => authorMenuRequest === ticket && sameLogScope(scope, selected());
@@ -1842,6 +1842,27 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         });
     }
 
+    function savedAuthorAction(savedLibrary: NonNullable<typeof library>) {
+        let offered: { place: NonNullable<ReturnType<typeof archivePlace>>; authorId: string; generation: number; } | undefined;
+        return ui.addMenuAction?.({
+            target: "user",
+            label: messageLoggerLabel(journalLanguage(), "authorArchives"),
+            visible(context) {
+                const place = archivePlace();
+                const authorId = place && authorMenuTarget(context, place.accountId);
+                offered = place && authorId ? { place, authorId, generation: view } : undefined;
+                return offered !== undefined;
+            },
+            onPress(context) {
+                const choice = offered;
+                offered = undefined;
+                if (choice?.generation === view && authorMenuTarget(context, choice.place.accountId) === choice.authorId) {
+                    savedLibrary.browseAuthor(choice.place, choice.authorId);
+                }
+            }
+        });
+    }
+
     function captureListMenuAction(
         { target, identity, key, label }: typeof exclusionMenuTargets[number], remove: boolean, inclusions = false
     ) {
@@ -1894,7 +1915,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ]) : []),
         channelHistoryAction(false),
         ...(archive ? [channelHistoryAction(true)] : []),
-        ...(library ? [guildHistoryAction(library)] : []),
+        ...(library ? [guildHistoryAction(library), savedAuthorAction(library)] : []),
         ui.addMenuAction?.({
             target: "user", label: "Historique de cet auteur dans ce salon",
             visible(context) {

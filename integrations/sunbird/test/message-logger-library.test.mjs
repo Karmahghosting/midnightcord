@@ -620,6 +620,109 @@ function saveVersions(f, scope, rows, lifetime) {
     return snapshot;
 }
 
+const authorLogsTitle = "Journaux enregistrés de cet auteur";
+const authorMenu = { target: "user", id: author, userId: author, currentUserId: account };
+
+test("the native author menu opens verified saved logs across servers with a fixed author filter", async t => {
+    const f = fixture(t, { nativeMenus: true, erase: true });
+    const hidden = { ...first, channelId: deniedChannel };
+    const direct = { ...first, guildId: null, channelId: activeDm };
+    f.setChannel(hidden, "restricted", { permission_overwrites: [{ id: guild, type: 0, allow: "0", deny: blockedView }] });
+    f.setChannel(direct, "DM");
+    saveVersions(f, first, [
+        version(repeatedMessage, 2_000, "Message de cet auteur dans ce serveur"),
+        { ...version(otherMessage, 1_000, "Message d’un autre auteur"), authorId: secondAuthor }
+    ]);
+    f.save(next, "Message de cet auteur dans un second serveur", 3_000);
+    f.save(hidden, "Message dans le salon restreint", 500);
+    f.save(direct, "Message dans un DM inactif", 750);
+    f.storageReads.length = 0;
+
+    const menu = f.menuActions.find(action => action.label === authorLogsTitle);
+    assert.equal(menu.target, "user");
+    assert.equal(menu.visible({ ...authorMenu, userId: secondAuthor }), false);
+    assert.equal(menu.visible({ ...authorMenu, currentUserId: owner }), false);
+    assert.deepEqual(f.readCalls, []);
+    assert.equal(menu.visible(authorMenu), true);
+    menu.onPress(authorMenu);
+    await tick();
+    assert.equal(f.page().title, authorLogsTitle);
+    const expected = [
+        "#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Message de cet auteur dans ce serveur",
+        "#projets · Laboratoire · 12/12/2026 à 09:59:57 UTC", "Message de cet auteur dans un second serveur"
+    ];
+    assert.deepEqual(f.latestRows().map(section => section.text), expected);
+    assert.ok(f.storageReads.length > 0);
+    assert.ok(f.storageReads.every(key => !key.includes(deniedChannel) && !key.includes(activeDm)));
+
+    f.input().onSubmit(`from:${secondAuthor}`);
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    f.press("Effacer la recherche");
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), expected);
+    f.press("Effacer les messages affichés");
+    await tick();
+    assert.deepEqual(f.archive.open(first, initial)?.entries.map(entry => entry.authorId), [secondAuthor]);
+    assert.ok(f.page().sections.some(section => section.text === "Aucun message enregistré de cet auteur dans les salons accessibles."));
+});
+
+test("author versions stay scoped when another or unverified author occupies the same recorded message ID", async t => {
+    const f = fixture(t, { nativeMenus: true, download: true, erase: true, clipboard: true });
+    saveVersions(f, first, [
+        version(repeatedMessage, 2_000, "Version attribuée à cet auteur"),
+        { ...version(repeatedMessage, 3_000, "Version attribuée à un autre auteur"), authorId: secondAuthor },
+        { ...version(repeatedMessage, 4_000, "Version importée"), imported: true }
+    ]);
+    const menu = f.menuActions.find(action => action.label === authorLogsTitle);
+    assert.equal(menu.visible(authorMenu), true);
+    menu.onPress(authorMenu);
+    await tick();
+    f.press("Regrouper par message");
+    await tick();
+    const labels = () => f.page().sections.flatMap(section => (section.buttons ?? []).map(button => button.label));
+    assert.ok(!labels().includes("Effacer les messages affichés"));
+    f.press("Versions enregistrées · 1");
+    await tick();
+    assert.equal(f.page().title, "Versions enregistrées");
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#travail · Atelier · 12/12/2026 à 09:59:58 UTC", "Version attribuée à cet auteur"
+    ]);
+    assert.ok(labels().includes("Copier cette version"));
+    assert.ok(!labels().includes("Exporter ce message en JSON"));
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.equal(f.page().title, authorLogsTitle);
+    assert.ok(labels().includes("Versions enregistrées · 1"));
+});
+
+test("the native author menu rejects a changed target, place, or foreground account before reading saved copies", async t => {
+    const f = fixture(t, { nativeMenus: true });
+    f.save(first, "Historique privé du compte", 500);
+    f.storageReads.length = 0;
+    const menu = f.menuActions.find(action => action.label === authorLogsTitle);
+    assert.equal(menu.visible(authorMenu), true);
+    menu.onPress({ ...authorMenu, id: secondAuthor, userId: secondAuthor });
+    assert.equal(menu.visible(authorMenu), true);
+    f.place.channelId = deniedChannel;
+    menu.onPress(authorMenu);
+    assert.deepEqual(f.readCalls, []);
+
+    f.place.channelId = null;
+    f.place.guildId = null;
+    const witness = Promise.withResolvers();
+    f.pauseRead(witness.promise);
+    assert.equal(menu.visible(authorMenu), true);
+    menu.onPress(authorMenu);
+    assert.deepEqual(f.readCalls, [[account]]);
+    f.switchTo(owner);
+    f.switchTo(account);
+    witness.resolve();
+    await tick();
+    assert.deepEqual(f.pages, []);
+    assert.deepEqual(f.storageReads, []);
+});
+
 test("groups filtered history by message and exact copy and reopens its versions with the original library filter", async t => {
     const f = fixture(t);
     const original = saveVersions(f, first, [
