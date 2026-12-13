@@ -14,7 +14,7 @@ type Response = { status: number; ok: boolean; text(): string; };
 type SortOrder = "0" | "1";
 type Selection = { target: MenuTarget; id: string; account: string; foregroundGuild: string | null; foregroundChannel: string | null; };
 type Role = { id: string; name: string; position: number; permissions: bigint; };
-type Member = { name: string; roleIds: Set<string>; timeout?: number | null; pending: boolean; };
+type Member = { name: string; roleIds: Set<string>; timeout?: number | null; pending: boolean; bot: boolean; };
 type MemberRoles = Omit<Member, "roleIds"> & { owner: boolean; roles: Role[]; };
 type PageButton = { label: string; onPress(): void; };
 type TextSection = { type: "text"; title?: string; text: string; };
@@ -117,11 +117,16 @@ const guildChannelTypes = new Set([0, 2, 4, 5, 13, 15, 16]);
 const obfuscatedChannelFlag = 1 << 17;
 const textChannelTypes = new Set([0, 5]);
 const textActions = [10, 16, 11, 6, 12, 14, 15, 17, 18, 31, 37] as const;
+const voiceActions = [20, 21, 9, 25, 8, 22, 23, 24, 39, 42, 45, 48, 4, ...textActions] as const;
+const stageActions = [20, 32, 9, 22, 23, 24, 4, ...textActions] as const;
+const voiceChannelTypes = new Set([2, 13]);
 const viewChannel = 1n << 10n;
 const sendMessages = 1n << 11n;
 const readHistory = 1n << 16n;
+const connect = 1n << 20n;
 const requiresSendMessages = (1n << 12n) | (1n << 14n) | (1n << 15n) | (1n << 17n);
 const administrator = 1n << 3n;
+const stageModerator = (1n << 4n) | (1n << 22n) | (1n << 24n);
 
 function roleName(value: string) {
     return [...value.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ").trim()].slice(0, 100).join("");
@@ -183,10 +188,11 @@ function decodeChannel(text: string, channel: string, guild: string | null) {
 
 function decodeMember(data: unknown, userId: string, guildId: string): Member | undefined {
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    const row = data as { user?: { id?: unknown; global_name?: unknown; username?: unknown; }; guild_id?: unknown; nick?: unknown; roles?: unknown;
+    const row = data as { user?: { id?: unknown; global_name?: unknown; username?: unknown; bot?: unknown; }; guild_id?: unknown; nick?: unknown; roles?: unknown;
         pending?: unknown; communication_disabled_until?: unknown; };
     if (row.user?.id !== userId || (row.guild_id !== undefined && row.guild_id !== guildId)
         || !Array.isArray(row.roles) || row.roles.length > maxRoles
+        || (row.user.bot !== undefined && typeof row.user.bot !== "boolean")
         || (row.pending != null && typeof row.pending !== "boolean")) return;
     const roles = new Set<string>();
     for (const id of row.roles) {
@@ -195,7 +201,7 @@ function decodeMember(data: unknown, userId: string, guildId: string): Member | 
     }
     const names = [row.nick, row.user.global_name, row.user.username];
     const name = names.map(value => typeof value === "string" && value.length <= 200 ? roleName(value) : "").find(Boolean);
-    return { name: name ?? `Membre ${userId}`, roleIds: roles, pending: row.pending === true,
+    return { name: name ?? `Membre ${userId}`, roleIds: roles, pending: row.pending === true, bot: row.user.bot === true,
         timeout: decodeEventLogsTimeout(row.communication_disabled_until) };
 }
 
@@ -205,7 +211,7 @@ function decodeMemberRoles(data: unknown, guildId: string, userId: string, membe
     if (guild.id !== guildId || !isSnowflake(guild.owner_id) || guild.unavailable === true) return;
     const roles = decodeRoles(guild.roles, guildId)?.filter(role => role.id === guildId || member.roleIds.has(role.id));
     if (roles?.length === member.roleIds.size + 1) {
-        return { name: member.name, pending: member.pending, timeout: member.timeout, owner: guild.owner_id === userId, roles };
+        return { name: member.name, pending: member.pending, bot: member.bot, timeout: member.timeout, owner: guild.owner_id === userId, roles };
     }
 }
 
@@ -258,6 +264,27 @@ function textChannelPermissions(
         : deadline === undefined ? "Discord n’a pas fourni l’état de l’exclusion temporaire."
             : "Rôles du membre et autorisations de ce salon.";
     return { bits, note, confirmed: deadline !== undefined };
+}
+
+function voiceChannelPermissions(member: MemberRoles, response: Response, stage: boolean, now: number) {
+    const data = parseResponse(response, 4_096) as { permissions?: unknown; } | undefined;
+    const reported = permissionBits(data?.permissions);
+    if (member.pending || reported === undefined) return;
+    const admin = member.owner || member.roles.some(role => (role.permissions & administrator) !== 0n);
+    const deadline = member.timeout;
+    const timedOut = !admin && typeof deadline === "number" && deadline > now;
+    let bits = timedOut ? reported & (viewChannel | readHistory) : reported;
+    if ((bits & sendMessages) === 0n) bits &= ~requiresSendMessages;
+
+    const source = stage ? "Droits calculés par Discord pour cette scène." : "Droits calculés par Discord pour ce salon vocal.";
+    const details = [source];
+    if (timedOut) details.push("Exclusion temporaire active · " + new Date(deadline).toISOString());
+    else if (!admin && deadline === undefined) details.push("Discord n’a pas fourni l’état de l’exclusion temporaire.");
+    if (member.bot) details.push("Pour les bots, Discord renvoie aussi les droits soumis aux conditions implicites d’accès.");
+    if (stage) details.push("La prise de parole dépend aussi de l’état vocal du membre.");
+    else details.push("Le statut du salon dépend aussi de la connexion du membre.");
+    const masked = !member.bot || (bits & (viewChannel | connect)) === (viewChannel | connect);
+    return { bits, note: details.join("\n"), confirmed: masked && (admin || deadline !== undefined) };
 }
 
 export function registerPermissionsViewer(host: Host, defaults: { enabled?: boolean; permissionsSortOrder?: number; } = {}) {
@@ -425,7 +452,7 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
                 button("Rôles attribués", () => showRoles(current, member.roles, () => showMember(current, member))),
                 button("Origine des permissions", () => showMemberGrants(current, member)),
                 ...(getForForeground && current.selection.foregroundChannel ? [
-                    button("Permissions dans ce salon", () => { void readTextChannelPermissions(current, getForForeground); })
+                    button("Permissions dans ce salon", () => { void readChannelPermissions(current, getForForeground); })
                 ] : [])
             ] }
         ]);
@@ -462,7 +489,7 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
         else unavailable(current);
     }
 
-    async function readTextChannelPermissions(current: View, read: NonNullable<typeof getForForeground>) {
+    async function readChannelPermissions(current: View, read: NonNullable<typeof getForForeground>) {
         const { id, account, foregroundGuild: guild, foregroundChannel: channel } = current.selection;
         if (current.loading || !guild || !channel || !isCurrent(current)) return;
         const origin = frame;
@@ -475,8 +502,8 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
             const response = await read(account, `/channels/${channel}`);
             if (!valid()) return;
             const selected = response.ok && response.status === 200 && decodeChannel(response.text(), channel, guild);
-            if (!selected || !textChannelTypes.has(selected.type)) {
-                return notice("Ouvre un salon textuel visible pour vérifier les permissions du membre.");
+            if (!selected || (!textChannelTypes.has(selected.type) && !voiceChannelTypes.has(selected.type))) {
+                return notice("Ouvre un salon textuel, vocal ou une scène visible pour vérifier les permissions du membre.");
             }
             const base = `/guilds/${guild}`;
             const memberResponse = await read(account, `${base}/members/${id}`);
@@ -499,15 +526,27 @@ export function registerPermissionsViewer(host: Host, defaults: { enabled?: bool
                 })) {
                 return notice("Les règles du salon ont changé. Ouvre à nouveau les permissions du membre.");
             }
-            const summary = textChannelPermissions(roles, guild, id, checked.overwrites, Date.now());
+            const voice = voiceChannelTypes.has(checked.type);
+            const stage = checked.type === 13;
+            const actions: readonly number[] = stage ? stageActions : voice ? voiceActions : textActions;
+            let summary;
+            if (voice) {
+                const permissionResponse = await read(account, `/channels/${channel}/permissions/member/${id}?implicit=true`);
+                if (!valid()) return;
+                if (permissionResponse.status === 403) return notice("Discord exige l’accès au salon vocal pour consulter ces permissions.");
+                summary = voiceChannelPermissions(roles, permissionResponse, stage, Date.now());
+            } else summary = textChannelPermissions(roles, guild, id, checked.overwrites, Date.now());
             if (!summary) return notice("Impossible de confirmer les permissions de ce membre dans ce salon.");
-            const available = textActions.filter(bit => (summary.bits & (1n << BigInt(bit))) !== 0n);
-            const denied = textActions.filter(bit => !available.includes(bit));
+            const { bits, note, confirmed } = summary;
+            const available = actions.filter(bit => (bits & (1n << BigInt(bit))) !== 0n);
+            const denied = actions.filter(bit => !available.includes(bit));
             const sections = (button: (label: string, next: () => void) => PageButton): Section[] => [
-                { type: "text", title: roles.name, text: summary.note },
-                ...(available.length ? [{ type: "text" as const, title: summary.confirmed ? "Autorisées" : "Autorisées selon les rôles et le salon",
+                { type: "text", title: roles.name, text: note },
+                ...(available.length ? [{ type: "text" as const, title: confirmed ? "Autorisées" : "Autorisées selon les rôles et le salon",
                     text: available.map(permissionLabel).join("\n") }] : []),
                 ...(denied.length ? [{ type: "text" as const, title: "Refusées", text: denied.map(permissionLabel).join("\n") }] : []),
+                ...(stage && confirmed && (bits & stageModerator) === stageModerator ? [{ type: "text" as const,
+                    title: "Modération de scène", text: "Gérer les salons, couper le micro des membres et déplacer les membres sont autorisés." }] : []),
                 { type: "buttons", buttons: [button("Retour au membre", () => showMember(current, roles))] }
             ];
             render(current, "Permissions dans ce salon", sections);

@@ -468,6 +468,101 @@ test("applies implicit write dependencies, timeouts and the administrator exempt
     });
 });
 
+const activeMemberPermissionsPath = `${activeChannelPath}/permissions/member/${selectedUser}?implicit=true`;
+
+test("uses Discord’s exact computed permissions for the active voice or stage channel", async t => {
+    for (const [type, bits, title, labels] of [
+        [2, mask(10, 11, 16, 20, 21, 42, 48, 32), "salon vocal", ["Parler dans les salons vocaux", "Utiliser la boîte à sons", "Définir le statut d’un salon vocal"]],
+        [13, mask(10, 20, 32, 4, 22, 24, 21, 42), "scène", ["Demander à parler", "Gérer les salons", "Déplacer les membres en vocal"]]
+    ]) await t.test(title, async () => {
+        const f = fixture({ scopedResponder: (_account, path) => {
+            if (path === memberPath) return ok({ ...member, communication_disabled_until: null });
+            if (path === guildPath) return ok(guild);
+            if (path === activeMemberPermissionsPath) return ok({ permissions: bits });
+            assert.equal(path, activeChannelPath);
+            return ok({ ...channel(), type });
+        } });
+        await f.pressUser(memberContext);
+        await clickChannelSummary(f);
+        const summary = f.pages.at(-1);
+        assert.equal(summary.title, "Permissions dans ce salon");
+        assert.match(summary.sections[0].text, new RegExp(title, "u"));
+        const allowed = summary.sections.find(section => section.title === "Autorisées").text;
+        for (const label of labels) assert.ok(allowed.split("\n").includes(label), label);
+        const shown = summary.sections.map(section => section.text).join("\n");
+        if (type === 2) {
+            assert.doesNotMatch(shown, /Demander à parler/u);
+            assert.ok(!summary.sections.some(section => section.title === "Modération de scène"));
+        } else {
+            assert.doesNotMatch(shown, /Parler dans les salons vocaux|Utiliser la boîte/u);
+            assert.match(summary.sections.find(section => section.title === "Modération de scène").text, /Gérer les salons/u);
+            assert.match(summary.sections[0].text, /état vocal du membre/u);
+        }
+        assert.deepEqual(f.scopedRequests.map(([, path]) => path), [
+            memberPath, guildPath, activeChannelPath, memberPath, guildPath, activeChannelPath, activeMemberPermissionsPath
+        ]);
+        assert.ok(f.scopedRequests.every(([actor]) => actor === owner));
+    });
+});
+
+test("voice permissions honor Discord’s reported denies and qualify pending, timeout and bot cases", async t => {
+    const until = new Date(Date.now() + 120_000).toISOString();
+    for (const item of [
+        { name: "no connect", data: { ...member, communication_disabled_until: null }, value: mask(10, 16), expected: "Voir les salons\nLire l’historique des messages" },
+        { name: "timed out", data: { ...member, communication_disabled_until: until }, value: mask(10, 16, 20, 21), expected: "Voir les salons\nLire l’historique des messages", notice: /Exclusion temporaire active/u },
+        { name: "unmasked bot", data: { ...member, user: { ...member.user, bot: true }, communication_disabled_until: null },
+            value: mask(10, 9), expected: "Diffuser une vidéo ou un écran\nVoir les salons", notice: /conditions implicites/u, bot: true },
+        { name: "pending member", data: { ...member, pending: true }, value: mask(10, 20), unavailable: true }
+    ]) await t.test(item.name, async () => {
+        const f = fixture({ scopedResponder: (_account, path) => {
+            if (path === memberPath) return ok(item.data);
+            if (path === guildPath) return ok(guild);
+            if (path === activeMemberPermissionsPath) return ok({ permissions: item.value });
+            return ok({ ...channel(), type: 2 });
+        } });
+        await f.pressUser(memberContext);
+        await clickChannelSummary(f);
+        const summary = f.pages.at(-1);
+        if (item.unavailable) {
+            assert.equal(summary.title, "Permissions du membre");
+            assert.match(f.toasts.at(-1), /Impossible de confirmer/u);
+        } else {
+            assert.equal(summary.title, "Permissions dans ce salon");
+            const label = item.bot ? "Autorisées selon les rôles et le salon" : "Autorisées";
+            assert.equal(summary.sections.find(section => section.title === label).text, item.expected);
+            assert.match(summary.sections.find(section => section.title === "Refusées").text, /Se connecter aux salons vocaux/u);
+            if (item.notice) assert.match(summary.sections[0].text, item.notice);
+        }
+    });
+});
+
+test("does not show unverified voice permissions on a denied route, a malformed response or a changed foreground", async t => {
+    for (const variant of ["denied", "malformed", "channel-changed", "account-changed"]) await t.test(variant, async () => {
+        const wait = Promise.withResolvers();
+        let consumed = false;
+        const f = fixture({ scopedResponder: (_account, path) => {
+            if (path === memberPath) return ok({ ...member, communication_disabled_until: null });
+            if (path === guildPath) return ok(guild);
+            if (path === activeMemberPermissionsPath) {
+                if (variant === "denied") return { status: 403, ok: false, text() { assert.fail(); } };
+                if (variant === "malformed") return ok({ permissions: "10extra" });
+                return wait.promise;
+            }
+            return ok({ ...channel(), type: 13 });
+        } });
+        await f.pressUser(memberContext);
+        await clickChannelSummary(f);
+        if (variant === "channel-changed" || variant === "account-changed") {
+            if (variant === "channel-changed") f.place.channelId = id(4);
+            else { f.place.currentUserId = otherAccount; f.switchAccount(otherAccount); }
+            wait.resolve({ status: 200, ok: true, text() { consumed = true; return JSON.stringify({ permissions: mask(10, 20) }); } });
+            await setImmediate();
+            assert.equal(consumed, false);
+        } else assert.equal(f.toasts.length, 1);
+        assert.equal(f.pages.length, 1);
+    });
+});
+
 test("declines a changed or unverified channel and never displays stale permissions after leaving the view", async t => {
     for (const variant of ["wrong-channel", "changed", "thread", "pending", "member-as-role",
         "role-as-member", "closed-during-request"]) await t.test(variant, async () => {
