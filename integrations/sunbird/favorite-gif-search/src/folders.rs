@@ -4,7 +4,7 @@
  */
 
 use super::search::{self, Gif};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const MAX_STORAGE_BYTES: usize = 512 * 1024;
 pub const MAX_IMPORT_BYTES: usize = MAX_STORAGE_BYTES * 2;
@@ -264,6 +264,19 @@ impl Folders {
         Ok(())
     }
 
+    pub fn arrange_gif(&mut self, url: &str, changes: &BTreeSet<usize>, current: &[Gif]) -> Result<(), Error> {
+        if changes.is_empty() || !search::normalized_public_url(url) { return Err(Error::Invalid); }
+        if !current.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritesChanged); }
+        for &index in changes {
+            let folder = self.0.get(index).ok_or(Error::FolderChanged)?;
+            if !folder.can_toggle(url) { return Err(Error::Full); }
+        }
+        for &index in changes {
+            self.toggle(index, url)?;
+        }
+        Ok(())
+    }
+
     pub fn apply_selection(&mut self, index: usize, selection: &Selection, current: &[Gif]) -> Result<(), Error> {
         let folder = self.0.get_mut(index).ok_or(Error::FolderChanged)?;
         if folder != &selection.original {
@@ -379,6 +392,10 @@ impl Selection {
 }
 
 impl Folder {
+    pub fn can_toggle(&self, url: &str) -> bool {
+        self.urls.len() < MAX_GIFS || self.urls.iter().any(|saved| saved == url)
+    }
+
     pub fn visible_results(&self, gifs: &[Gif], indices: &mut Vec<usize>) {
         let urls: HashSet<_> = self.urls.iter().map(String::as_str).collect();
         indices.retain(|&index| gifs.get(index).is_some_and(|gif| urls.contains(gif.url())));
@@ -661,6 +678,41 @@ mod tests {
         assert_eq!(folders.move_gif(0, 2, alpha.url(), std::slice::from_ref(&alpha)), Err(Error::FolderChanged));
         assert_eq!(folders.move_gif(0, 1, alpha.url(), &[]), Err(Error::FavoritesChanged));
         assert_eq!(folders.move_gif(0, 1, alpha.url(), std::slice::from_ref(&alpha)), Err(Error::Full));
+        assert_eq!(folders, original);
+    }
+
+    #[test]
+    fn arranging_a_favorite_saves_all_toggled_memberships_and_keeps_other_gifs() {
+        let alpha = gif("alpha");
+        let bravo = gif("bravo");
+        let mut folders = Folders::from_storage(vec![
+            Folder { name: "Premier".into(), urls: vec![alpha.url().into(), bravo.url().into()] },
+            Folder { name: "Second".into(), urls: vec![bravo.url().into()] },
+            Folder { name: "Autre".into(), urls: vec![alpha.url().into()] },
+        ]).unwrap();
+
+        folders.arrange_gif(alpha.url(), &BTreeSet::from([0, 1]), std::slice::from_ref(&alpha)).unwrap();
+
+        assert_eq!(folders.0[0].urls, [bravo.url()]);
+        assert_eq!(folders.0[1].urls, [bravo.url(), alpha.url()]);
+        assert_eq!(folders.0[2].urls, [alpha.url()]);
+    }
+
+    #[test]
+    fn invalid_arrangements_do_not_change_any_folder() {
+        let alpha = gif("alpha");
+        let similar = gif("alpha-similar");
+        let mut folders = Folders::from_storage(vec![
+            Folder { name: "Source".into(), urls: vec![alpha.url().into()] },
+            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect() },
+        ]).unwrap();
+        let original = folders.clone();
+        let favorites = std::slice::from_ref(&alpha);
+
+        assert_eq!(folders.arrange_gif(alpha.url(), &BTreeSet::new(), favorites), Err(Error::Invalid));
+        assert_eq!(folders.arrange_gif(alpha.url(), &BTreeSet::from([0, 2]), favorites), Err(Error::FolderChanged));
+        assert_eq!(folders.arrange_gif(alpha.url(), &BTreeSet::from([0, 1]), favorites), Err(Error::Full));
+        assert_eq!(folders.arrange_gif(alpha.url(), &BTreeSet::from([0]), &[similar]), Err(Error::FavoritesChanged));
         assert_eq!(folders, original);
     }
 
