@@ -54,6 +54,8 @@ Dans le menu du salon actif, **Historique de ce salon** rouvre le journal de la 
 
 **Bibliothèque des journaux enregistrés** permet de rechercher dans les copies locales depuis les réglages Midnightcord ou Backpack. Les modifications et suppressions sont réunies par date pour les salons de serveur que le compte actif peut toujours consulter. Une copie de DM ou de groupe privé apparaît uniquement lorsque cette conversation est à l’écran et que le journal privé est autorisé. L’ouverture de la bibliothèque ne lance aucun nouveau suivi. [Permissions des salons Discord](https://docs.discord.com/developers/topics/permissions#permission-overwrites)
 
+Le clic droit sur le serveur actif propose **Journaux enregistrés de ce serveur**. La recherche, le regroupement et l’effacement restent limités aux copies des salons accessibles de ce serveur, même quand tu effaces le filtre.
+
 **Regrouper par message** rassemble les résultats d’une même copie. **Versions enregistrées** ouvre les révisions du message sélectionné après vérification de l’accès au salon. Le retour conserve les filtres et la page de la bibliothèque.
 
 **Copier cette version** place le texte disponible ou un identifiant sélectionné dans le presse-papiers après vérification de la copie. Le texte copiable masque les secrets, les liens et les spoilers.
@@ -177,7 +179,7 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
 
   Dans le composant WASM, **Importer des dossiers GIF** lit le JSON collé d’un export GifCollections ou d’une sauvegarde DataStore Classic du compte actif, jusqu’à 1 Mio. Choisis un dossier ou tous les dossiers du fichier, vérifie l’aperçu puis confirme. Les dossiers existants sont conservés et les noms en double reçoivent un numéro. Les références admissibles restent dans le dossier jusqu’à ce que leurs GIF apparaissent dans tes favoris Discord. Le composant accepte jusqu’à 24 dossiers et 1 000 références par dossier, dans la limite de 512 Kio par compte.
 
-  Active **Afficher le rangement dans le menu des GIF** dans les réglages du composant WASM. Sur les hôtes Sunbird qui exposent le menu du sélecteur, un clic droit sur un favori ouvre **Ranger dans un dossier GIF**. Le composant vérifie le favori du compte actif avant d’ouvrir les dossiers et avant d’enregistrer le rangement local. [Menu GIF du SDK Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit)
+  Active **Afficher le rangement dans le menu des GIF** dans les réglages du composant WASM. Sur les hôtes Sunbird qui exposent le menu du sélecteur, un clic droit sur un favori ouvre **Ranger dans un dossier GIF**. Choisis les dossiers à modifier, puis valide avec **Enregistrer le rangement**. Les modifications sont appliquées ensemble après vérification des dossiers et du favori du compte actif. [Menu GIF du SDK Sunbird](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit)
 
   Dans un dossier, **Modifier la sélection** permet de rechercher dans les favoris et de préparer plusieurs ajouts ou retraits à travers les pages. **Enregistrer la sélection** vérifie les favoris natifs avant d’appliquer le lot. Si un GIF modifié a disparu entre-temps, la sélection enregistrée reste intacte.
 
@@ -437,7 +439,7 @@ Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règl
 
 Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Dans les réglages du composant, **Gérer les alias d’émojis** permet d’ajouter, de consulter et de retirer ceux de ton compte. Les commandes `/midnightcord-emoji-alias ajouter`, `lister` et `retirer` restent disponibles. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
 
-Le composant optionnel *dist/sunbird/Midnightcord-QuickMention.wasm* ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. L’action insère la mention dans le brouillon pour que tu puisses l’envoyer quand tu le souhaites.
+**QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
 
 Le composant optionnel *dist/sunbird/Midnightcord-RepeatMessages.wasm* ajoute **Répéter dans le brouillon** au menu d’un message texte visible dans le salon actif. Tu peux relire le brouillon avant de l’envoyer.
 
@@ -586,7 +588,7 @@ En réception seule, une modification locale d’un réglage WASM reste en confl
 
 Fournis la clé Cloud sur l’entrée standard de `corepack pnpm --silent run buildSunbird --cloud-key-stdin --cloud-loopback` depuis ton gestionnaire de secrets. Garde le compagnon ouvert. Il écoute sur `127.0.0.1:43919` et affiche un code temporaire.
 
-Sélectionne la commande locale `/midnightcord-cloud-demarrer` dans la section Sunbird, saisis le code du compagnon, puis confirme. Le plugin vérifie les réglages environ chaque minute. Il ignore les réglages non modifiables et préserve les changements locaux qu’il détecte pendant la session. Le compagnon déchiffre la sauvegarde en mémoire et transmet seulement les préférences prises en charge au plugin.
+Ouvre **Compagnon Cloud local** dans les réglages Midnightcord ou Backpack, saisis le code du compagnon, puis confirme. Si le SDK ne fournit pas la saisie native, utilise `/midnightcord-cloud-demarrer`. Le plugin vérifie les réglages environ chaque minute. Il préserve les changements locaux détectés pendant la session et ignore les réglages dont le SDK n’autorise pas l’écriture. Le compagnon déchiffre la sauvegarde en mémoire et transmet les préférences prises en charge au plugin.
 
 Pour recevoir et envoyer, ajoute `--cloud-loopback-write` à la commande du compagnon et confirme le mode bidirectionnel dans Sunbird. La première lecture applique les réglages compatibles de la sauvegarde existante. Ensuite, le compagnon chiffre et envoie uniquement les champs modifiés dans Sunbird. Si le même réglage diverge entre les deux appareils, la synchro conserve les deux valeurs et signale le conflit. Les autres réglages continuent à se synchroniser.
 
