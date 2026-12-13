@@ -163,6 +163,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-declutter"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
+name = "midnightcord-disable-call-idle"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-emoji-aliases"
 version = "0.1.0"
 dependencies = [
@@ -249,6 +263,13 @@ name = "midnightcord-no-f1"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639)",
+]
+
+[[package]]
+name = "midnightcord-no-pending-count"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
 ]
 
 [[package]]

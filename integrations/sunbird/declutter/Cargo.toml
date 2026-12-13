@@ -1,0 +1,13 @@
+[package]
+name = "midnightcord-declutter"
+description = "Midnightcord Declutter for Sunbird"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "2282a20fdf4fae8c2e643df545e6d4b140d5b497" }
