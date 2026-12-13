@@ -5,7 +5,7 @@
  */
 
 use super::{
-    folders::{Folder, Folders, MAX_STORAGE_BYTES},
+    folders::{Error as FolderError, Folder, Folders, MAX_GIFS, MAX_STORAGE_BYTES, Selection},
     search::{self, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -32,7 +32,7 @@ const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
 const PICKER_TAG: u32 = 1;
-const TAGS_PER_PAGE: u32 = 32;
+const TAGS_PER_PAGE: u32 = 64;
 const SEARCH: u32 = 1;
 const PREVIOUS: u32 = 2;
 const NEXT: u32 = 3;
@@ -53,6 +53,9 @@ const SHOW_ALL: u32 = 22;
 const FIRST_FOLDER: u32 = 23;
 const SEARCH_NOW: u32 = 29;
 const SAVE_NAME: u32 = 30;
+const EDIT_SELECTION: u32 = 31;
+const SAVE_SELECTION: u32 = 32;
+const FILTER_SELECTION: u32 = 33;
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
 const IMAGE_PAGE_SIZE: usize = 4;
@@ -78,6 +81,7 @@ struct Browser {
     folders: Option<Folders>,
     folder: Option<usize>,
     management: Option<FolderPage>,
+    editor: Option<Selection>,
     page: Option<Page>,
 }
 
@@ -95,6 +99,7 @@ thread_local! {
     static LOADING: RefCell<Option<Page>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static EXPORTING: Cell<Option<u32>> = const { Cell::new(None) };
+    static SAVING_SELECTION: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 fn next_tag() -> Option<u32> {
@@ -215,7 +220,7 @@ impl Browser {
         self.refresh_results();
     }
 
-    fn save_folders(&mut self, change: impl FnOnce(&mut Folders) -> Result<(), super::folders::Error>) -> bool {
+    fn save_folders(&mut self, change: impl FnOnce(&mut Folders) -> Result<(), FolderError>) -> bool {
         let owner = self.scope.account();
         let fresh = read_folders(owner);
         if fresh != self.folders {
@@ -268,6 +273,7 @@ impl Browser {
         if self.offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
         if self.offset + limit < count { add_button(&root, tag + NEXT, "Suivante")?; }
         if let Some(folder) = self.selected_folder() {
+            add_button(&root, tag + EDIT_SELECTION, "Modifier la sélection")?;
             add_button(&root, tag + EXPORT, "Copier l’export de ce dossier")?;
             add_button(&root, tag + RENAME, "Renommer le dossier")?;
             add_button(&root, tag + DELETE, "Supprimer le dossier…")?;
@@ -278,6 +284,38 @@ impl Browser {
             add_button(&root, tag + FOLDERS, "Mes dossiers GIF")?;
             open(root, TITLE, tag)
         }
+    }
+
+    fn selection_page(&self, tag: u32, editor: &Selection) -> Result<Page, UiError> {
+        let root = column(tag)?;
+        let name = self.selected_folder().map_or("Dossier GIF", |folder| folder.name.as_str());
+        root.insert(&label(&format!("{} GIF dans la sélection", editor.len()), TextStyle::Muted)?, None);
+        root.insert(&Node::create(tag + SEARCH, &Component::Input(Input {
+            initial: editor.input.clone().unwrap_or_default(), placeholder: "Rechercher parmi mes favoris…".to_owned(),
+            style: InputStyle::Search, multiline: false,
+        }))?, None);
+        add_button(&root, tag + SEARCH_NOW, "Rechercher")?;
+        add_button(&root, tag + FILTER_SELECTION, if editor.selected_only { "Tous les favoris" } else { "GIF sélectionnés seulement" })?;
+        if editor.changed() { add_button(&root, tag + SAVE_SELECTION, "Enregistrer la sélection")?; }
+        add_button(&root, tag + BACK, "Annuler les modifications")?;
+
+        let count = editor.matching.len();
+        let limit = self.page_size();
+        let summary = if count == 0 { "Aucun favori ne correspond à la recherche.".to_owned() }
+            else { format!("{count} GIF · page {}/{}", editor.offset / limit + 1, count.div_ceil(limit)) };
+        root.insert(&label(&summary, TextStyle::Muted)?, None);
+        for (row, &index) in editor.matching.iter().skip(editor.offset).take(limit).enumerate() {
+            let gif = &self.collection[index];
+            let active = editor.contains(gif.url());
+            if self.previews { add_image(&root, gif, 144, 96); }
+            let action = if active { "Sélectionné" } else { "Sélectionner" };
+            root.insert(&Node::create(tag + FIRST_ROW + row as u32, &Component::Button(Button {
+                label: format!("{action} · {}", gif.label()), icon: None, style: ButtonStyle::Secondary, active, disabled: false,
+            }))?, None);
+        }
+        if editor.offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
+        if editor.offset + limit < count { add_button(&root, tag + NEXT, "Suivante")?; }
+        open(root, &format!("Modifier la sélection · {name}"), tag)
     }
 
     fn detail_page(&self, tag: u32, index: usize) -> Result<Page, UiError> {
@@ -343,9 +381,10 @@ fn present(mut browser: Browser) {
     if active_scope() != Some(browser.scope) { return; }
     browser.page = None;
     let Some(tag) = next_tag() else { return; };
-    let page = match (browser.management, browser.selection) {
-        (Some(page), _) => browser.folder_page(tag, page),
-        (_, Some(index)) => browser.detail_page(tag, index),
+    let page = match (&browser.editor, browser.management, browser.selection) {
+        (Some(editor), _, _) => browser.selection_page(tag, editor),
+        (_, Some(page), _) => browser.folder_page(tag, page),
+        (_, _, Some(index)) => browser.detail_page(tag, index),
         _ => browser.results_page(tag),
     };
     if active_scope() != Some(browser.scope) { return; }
@@ -362,6 +401,7 @@ fn close() {
     LOADING.take();
     BROWSER.take();
     EXPORTING.set(None);
+    SAVING_SELECTION.set(None);
 }
 
 async fn browse(event_place: Option<Place>, open_folders: bool) {
@@ -397,7 +437,7 @@ async fn browse(event_place: Option<Place>, open_folders: bool) {
         scope, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
         mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
         offset: 0, selection: None, folders: read_folders(scope.account()), folder: None,
-        management: open_folders.then_some(FolderPage::List(0)), page: None,
+        management: open_folders.then_some(FolderPage::List(0)), editor: None, page: None,
     });
 }
 
@@ -480,6 +520,85 @@ fn folder_offset(browser: &Browser, offset: usize, direction: u32) -> Option<usi
     }
 }
 
+fn selection_event(browser: &mut Browser, delta: u32, event: Event) -> bool {
+    let limit = browser.page_size();
+    let Some(editor) = browser.editor.as_mut() else { return false; };
+    let (delta, event) = match (delta, event) {
+        (SEARCH, Event::Input(value)) => {
+            editor.input = bounded_draft(&value);
+            return false;
+        }
+        (SEARCH_NOW, Event::Press) => {
+            let Some(query) = editor.input.clone() else {
+                toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+                return false;
+            };
+            (SEARCH, Event::Submit(query))
+        }
+        other => other,
+    };
+    match (delta, event) {
+        (SEARCH, Event::Submit(query)) => {
+            if !editor.search(&query, &browser.collection, browser.mode) {
+                toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+                return false;
+            }
+        }
+        (FILTER_SELECTION, Event::Press) => editor.toggle_selected_only(&browser.collection, browser.mode),
+        (PREVIOUS, Event::Press) if editor.offset > 0 => editor.offset = editor.offset.saturating_sub(limit),
+        (NEXT, Event::Press) if editor.offset + limit < editor.matching.len() => editor.offset += limit,
+        (row, Event::Press) if (FIRST_ROW..FIRST_ROW + limit as u32).contains(&row) => {
+            if let Err(error) = editor.toggle_row((row - FIRST_ROW) as usize, limit, &browser.collection, browser.mode) {
+                if error == FolderError::Full { toast(&format!("Un dossier peut contenir jusqu’à {MAX_GIFS} GIF.")); }
+                else { toast(error.label()); }
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn cancel_selection_save(tag: u32) {
+    if SAVING_SELECTION.get() == Some(tag) { SAVING_SELECTION.set(None); }
+}
+
+async fn save_selection(browser: Browser, tag: u32) {
+    let scope = browser.scope;
+    BROWSER.set(Some(browser));
+    if SAVING_SELECTION.get().is_some() { return; }
+    SAVING_SELECTION.set(Some(tag));
+    let result = favorite_gifs().await;
+    if SAVING_SELECTION.get() != Some(tag) { return; }
+    SAVING_SELECTION.set(None);
+    let Some(mut browser) = BROWSER.take() else { return; };
+    if browser.scope != scope || browser.page.as_ref().is_none_or(|page| page.tag != tag) {
+        return BROWSER.set(Some(browser));
+    }
+    if active_scope() != Some(scope) { return; }
+    let Some(favorites) = result.ok().and_then(|rows| {
+        search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)).ok()
+    }) else {
+        toast("Impossible de vérifier les GIF favoris avant d’enregistrer la sélection.");
+        return BROWSER.set(Some(browser));
+    };
+    let (Some(index), Some(editor)) = (browser.folder, browser.editor.take()) else { return present(browser); };
+    let mut favorites_changed = false;
+    let saved = browser.save_folders(|folders| {
+        let update = folders.apply_selection(index, &editor, &favorites);
+        favorites_changed = update == Err(FolderError::FavoritesChanged);
+        update
+    });
+    if saved || favorites_changed {
+        browser.collection = favorites;
+        browser.refresh_results();
+        if saved { toast("Sélection du dossier enregistrée."); }
+    } else if browser.management.is_none() {
+        browser.editor = Some(editor);
+    }
+    present(browser);
+}
+
 async fn copy_folder(browser: Browser, tag: u32) {
     let Some(folder) = browser.selected_folder().cloned() else { return BROWSER.set(Some(browser)); };
     let scope = browser.scope;
@@ -518,11 +637,34 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         return;
     }
     let Some(mut browser) = BROWSER.take() else { return; };
-    if active_scope() != Some(browser.scope) { return; }
+    if active_scope() != Some(browser.scope) {
+        if let Some(page) = &browser.page { cancel_selection_save(page.tag); }
+        return;
+    }
     let Some(delta) = browser.page.as_ref().and_then(|page| tag.checked_sub(page.tag)).filter(|&tag| tag < TAGS_PER_PAGE) else {
         return BROWSER.set(Some(browser));
     };
-    if delta == 0 && matches!(event, Event::Dismissed) { return; }
+    if delta == 0 && matches!(event, Event::Dismissed) {
+        cancel_selection_save(tag);
+        return;
+    }
+    if let Some(editor) = &browser.editor {
+        let page_tag = tag - delta;
+        if scope_for(place) != Some(browser.scope) { return BROWSER.set(Some(browser)); }
+        if delta == BACK && matches!(event, Event::Press) {
+            cancel_selection_save(page_tag);
+            browser.editor = None;
+            return present(browser);
+        }
+        if SAVING_SELECTION.get() == Some(page_tag) && !matches!((delta, &event), (SEARCH, Event::Input(_))) {
+            return BROWSER.set(Some(browser));
+        }
+        if delta == SAVE_SELECTION && matches!(event, Event::Press) && editor.changed() {
+            return save_selection(browser, page_tag).await;
+        }
+        return if selection_event(&mut browser, delta, event) { present(browser) }
+            else { BROWSER.set(Some(browser)) };
+    }
     let editing_name = matches!(browser.management, Some(FolderPage::Name { .. }));
     let searching = browser.management.is_none() && browser.selection.is_none();
     let (delta, event) = match (delta, event) {
@@ -569,6 +711,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         (SHOW_ALL, Event::Press) if browser.selection.is_none() && browser.folder.is_some() => {
             browser.folder = None;
             browser.reset_search();
+        }
+        (EDIT_SELECTION, Event::Press) if browser.selection.is_none() && scope_for(place) == Some(browser.scope) => {
+            browser.editor = browser.selected_folder().map(|folder| Selection::new(folder, &browser.collection, browser.mode));
         }
         (RENAME, Event::Press) if browser.selection.is_none() && browser.folder.is_some() => {
             browser.begin_folder_name(browser.folder, None);
