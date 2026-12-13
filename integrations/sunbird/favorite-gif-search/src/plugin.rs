@@ -7,6 +7,7 @@
 use super::{
     folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
         MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
+    picker::{Destination, Shortcut},
     search::{self, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -28,12 +29,12 @@ use sunbird_sdk::Slot;
 
 const TITLE: &str = "GIF favoris Discord";
 const PICKER_BUTTON: &str = "favoriteGifSearchPicker";
+const PICKER_FOLDERS_BUTTON: &str = "favoriteGifSearchPickerFolders";
 const PICKER_FOLDER_ACTION: &str = "favoriteGifSearchFolderMenu";
 const OPEN_BUTTON: &str = "favoriteGifSearchOpen";
 const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
-const PICKER_TAG: u32 = 1;
 const TAGS_PER_PAGE: u32 = 64;
 const SEARCH: u32 = 1;
 const PREVIOUS: u32 = 2;
@@ -92,6 +93,12 @@ struct PickerFolderAction {
     _action: GifAction,
 }
 
+struct PickerButton {
+    shortcut: Shortcut,
+    _mount: Mounted,
+    _node: Node,
+}
+
 struct Browser {
     scope: Scope,
     library_available: bool,
@@ -136,7 +143,7 @@ struct FolderImport {
 
 thread_local! {
     static NEXT_TAG: Cell<u32> = const { Cell::new(TAGS_PER_PAGE) };
-    static PICKER: RefCell<Option<(Mounted, Node)>> = const { RefCell::new(None) };
+    static PICKER: RefCell<Vec<PickerButton>> = const { RefCell::new(Vec::new()) };
     static PICKER_FOLDER: RefCell<Option<PickerFolderAction>> = const { RefCell::new(None) };
     static LOADING: RefCell<Option<Page>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
@@ -174,14 +181,31 @@ fn button(tag: u32, label: &str, icon: Option<Icon>, style: ButtonStyle) -> Resu
     Node::create(tag, &Component::Button(Button { label: label.to_owned(), icon, style, active: false, disabled: false }))
 }
 
-fn picker_button() {
+fn picker_buttons() {
     PICKER.take();
-    if matches!(get(PICKER_BUTTON), Value::Switch(false)) { return; }
-    let icon = Some(Icon::Mana("MagnifyingGlass".to_owned()));
-    let Ok(node) = button(PICKER_TAG, "Rechercher dans les GIF favoris", icon, ButtonStyle::Icon) else { return; };
-    if let Ok(placement) = mount(Slot::GifPicker.name(), &node) {
-        PICKER.set(Some((placement, node)));
+    let account = current_user().filter(|&id| id != 0);
+    let buttons = [
+        (
+            PICKER_BUTTON, "Rechercher dans les GIF favoris", Some(Icon::Mana("MagnifyingGlass".to_owned())),
+            ButtonStyle::Icon, Destination::Search,
+        ),
+        (
+            PICKER_FOLDERS_BUTTON, "Mes dossiers GIF", None,
+            ButtonStyle::Secondary, Destination::Folders,
+        ),
+    ];
+    let mut mounted = Vec::new();
+    for (setting, label, icon, style, destination) in buttons {
+        if matches!(get(setting), Value::Switch(false)) { continue; }
+        let Some(tag) = next_tag() else { break; };
+        let Ok(node) = button(tag, label, icon, style) else { continue; };
+        if let Ok(placement) = mount(Slot::GifPicker.name(), &node) {
+            mounted.push(PickerButton {
+                shortcut: Shortcut { tag, account, destination }, _mount: placement, _node: node,
+            });
+        }
     }
+    PICKER.set(mounted);
 }
 
 fn picker_folder_action() {
@@ -1156,7 +1180,11 @@ impl Plugin for MidnightcordFavoriteGifSearch {
     async fn init() -> Result<(), String> {
         define(&[
             Spec {
-                key: PICKER_BUTTON.to_owned(), title: "Afficher le bouton dans le sélecteur GIF".to_owned(),
+                key: PICKER_BUTTON.to_owned(), title: "Afficher la recherche dans le sélecteur GIF".to_owned(),
+                description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+            },
+            Spec {
+                key: PICKER_FOLDERS_BUTTON.to_owned(), title: "Afficher les dossiers dans le sélecteur GIF".to_owned(),
                 description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
@@ -1186,14 +1214,14 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 description: None, kind: Kind::Button(None),
             },
         ]);
-        picker_button();
+        picker_buttons();
         picker_folder_action();
         Ok(())
     }
 
     async fn setting_changed(key: String, _value: Value) {
-        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS) { close(); }
-        if key == PICKER_BUTTON { picker_button(); }
+        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS) { close(); }
+        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
         if key == PICKER_FOLDER_ACTION { picker_folder_action(); }
     }
 
@@ -1206,9 +1234,19 @@ impl Plugin for MidnightcordFavoriteGifSearch {
     }
 
     async fn ui_event(tag: u32, event: Event, place: Place) {
-        if tag == PICKER_TAG && matches!(event, Event::Press) {
-            if PICKER.with_borrow(Option::is_some) { browse(Some(place), OpenView::Results).await; }
-        } else { dispatch(tag, event, place).await; }
+        if matches!(event, Event::Press) {
+            let account = current_user();
+            let destination = PICKER.with_borrow(|buttons|
+                buttons.iter().find_map(|button| button.shortcut.pressed(tag, account)));
+            if let Some(destination) = destination {
+                let view = match destination {
+                    Destination::Search => OpenView::Results,
+                    Destination::Folders => OpenView::Folders,
+                };
+                return browse(Some(place), view).await;
+            }
+        }
+        dispatch(tag, event, place).await;
     }
 
     async fn gif_action(tag: u32, gif: PickedGif) {
@@ -1226,6 +1264,7 @@ impl Plugin for MidnightcordFavoriteGifSearch {
 
     async fn account_switched(_user: u64) {
         close();
+        picker_buttons();
         picker_folder_action();
     }
 }

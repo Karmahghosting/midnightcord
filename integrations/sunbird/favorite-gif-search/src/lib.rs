@@ -7,6 +7,8 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 mod folders;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod picker;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod search;
 
 #[cfg(target_arch = "wasm32")]
