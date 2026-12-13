@@ -38,6 +38,11 @@ function fixture(t, options = {}) {
     const gateway = options.gateway ?? { relationshipAdd: "add", relationshipUpdate: "update", relationshipRemove: "remove" };
     const host = {
         gateway,
+        ...(options.saved && { storage: {
+            get: key => options.saved.get(key),
+            set: (key, value) => options.saved.set(key, value),
+            delete: key => options.saved.delete(key)
+        } }),
         hook(signal, handler) { hooks.set(signal, handler); },
         settings: { define(schema) {
             installed = schema;
@@ -82,6 +87,10 @@ function fixture(t, options = {}) {
             states.eventLogsRelationshipsEnabled = enabled;
             installed.eventLogsRelationshipsEnabled.onChange();
         },
+        keep(enabled = true) {
+            states.eventLogsRelationshipsKeep = enabled;
+            installed.eventLogsRelationshipsKeep.onChange();
+        },
         decide(next) { choose = next; },
         delayQuery(next) { beforeQuery = next; },
         fire(name, payload, ok = true) { hooks.get(name)?.after(payload, ok); },
@@ -101,6 +110,95 @@ function statuses(page) {
     return page.sections.flatMap(section => section.type === "text" && section.title
         ? [{ status: section.title, text: section.text }] : []);
 }
+
+test("the opt-in Classic relationship history survives restart for only the verified account", async t => {
+    const saved = new Map();
+    const first = fixture(t, { saved });
+    first.enable();
+    assert.equal(first.schema.eventLogsRelationshipsKeep.default, false);
+    first.keep();
+    first.show();
+    await tick();
+    assert.match(first.confirmations[0].text, /stockage local Sunbird/);
+    first.change(firstContact, 1, "Mina");
+    first.fire("add", { id: firstContact, type: 1 });
+    await tick();
+    const key = "midnightcord.event-logs-relationships.v1:" + owner;
+    assert.deepEqual(JSON.parse(saved.get(key)), {
+        version: 1, account: owner,
+        entries: [{ id: firstContact, at: Date.parse("2026-12-12T12:00:00Z"), type: 1, removed: false, name: "Mina" }]
+    });
+    first.unload();
+
+    const reopened = fixture(t, { saved });
+    reopened.enable();
+    reopened.keep();
+    reopened.show();
+    await tick();
+    assert.deepEqual(statuses(reopened.current()).map(row => row.status), ["Ami ajouté"]);
+    const timeline = await reopened.plugin.timeline(owner);
+    assert.deepEqual(timeline.rows.map(row => row.unread?.()), [false]);
+    reopened.switch(secondOwner);
+    reopened.setCacheOwner(secondOwner);
+    reopened.show();
+    await tick();
+    assert.deepEqual(statuses(reopened.current()), []);
+    assert.equal(saved.size, 1);
+});
+
+test("refreshing the saved archive rejects an unconfirmed clear and a cross-account confirmation", async t => {
+    const saved = new Map();
+    const f = fixture(t, { saved });
+    f.enable();
+    f.keep();
+    f.show();
+    await tick();
+    f.change(firstContact, 3, "Mina");
+    f.fire("add", { id: firstContact, type: 3 });
+    await tick();
+    f.decide(async () => 1);
+    act(f.current(), "Effacer l’historique enregistré");
+    await tick();
+    assert.equal(saved.size, 1);
+    const delayed = Promise.withResolvers();
+    f.decide(() => delayed.promise);
+    act(f.current(), "Effacer l’historique enregistré");
+    await tick();
+    f.switch(secondOwner);
+    f.setCacheOwner(secondOwner);
+    delayed.resolve(0);
+    await tick();
+    assert.equal(saved.size, 1);
+    f.switch(owner);
+    f.setCacheOwner(owner);
+    f.decide(async () => 0);
+    f.show();
+    await tick();
+    act(f.current(), "Effacer l’historique enregistré");
+    await tick();
+    assert.equal(saved.size, 0);
+    assert.deepEqual(statuses(f.current()), []);
+});
+
+test("switches to in-memory capture if another session replaces the saved relationship log", async t => {
+    const saved = new Map();
+    const f = fixture(t, { saved });
+    f.enable();
+    f.keep();
+    f.show();
+    await tick();
+    const key = "midnightcord.event-logs-relationships.v1:" + owner;
+    const replacement = JSON.stringify({ version: 1, account: owner, entries: [] });
+    saved.set(key, replacement);
+    f.change(firstContact, 1, "Mina");
+    f.fire("add", { id: firstContact, type: 1 });
+    await tick();
+    assert.equal(saved.get(key), replacement);
+    assert.match(f.issues.at(-1), /Le suivi reste en mémoire/);
+    act(f.current(), "Actualiser");
+    await tick();
+    assert.deepEqual(statuses(f.current()).map(row => row.status), ["Ami ajouté"]);
+});
 
 test("EventLogs offers the native relationship journal only with required SDK capabilities", t => {
     const unavailable = fixture(t, { gateway: {} });

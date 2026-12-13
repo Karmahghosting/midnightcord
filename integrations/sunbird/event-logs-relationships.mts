@@ -3,6 +3,7 @@
 
 import { logCacheDocument, messageLogCacheRetryMs, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
+import type { MessageLogArchiveStorage } from "./message-logger-archive.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 
@@ -22,16 +23,19 @@ type Journal = {
     pending: Map<string, object>;
     entries: JournalEntry[];
     filter: Filter;
+    saved?: { value: string | undefined; };
 };
 
 interface Host {
     settings: { define(schema: {
         eventLogsRelationshipsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        eventLogsRelationshipsKeep?: { type: "switch"; title: string; default: boolean; onChange(): void; };
         eventLogsRelationshipsOpen: { type: "button"; title: string; onPress(): void; };
-    }): { readonly eventLogsRelationshipsEnabled: boolean; }; };
+    }): { readonly eventLogsRelationshipsEnabled: boolean; readonly eventLogsRelationshipsKeep?: boolean; }; };
     gateway?: { relationshipAdd?: unknown; relationshipUpdate?: unknown; relationshipRemove?: unknown; };
     hook?(signal: unknown, hooks: { after(payload: Event, ok: boolean): void; }): void;
     stores?: MessageLogStores;
+    storage?: Pick<MessageLogArchiveStorage, "get" | "set" | "delete">;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
@@ -50,6 +54,8 @@ const maxRelationships = 1_500;
 const maxPending = 24;
 const maxEntries = 48;
 const pageSize = 6;
+const maxSavedLength = 16_384;
+const savedKey = (account: string) => "midnightcord.event-logs-relationships.v1:" + account;
 
 const ownerSql = `owner AS (
     SELECT ?1 AS account FROM meta WHERE k = 'me' AND JSON_EXTRACT(${logCacheDocument}, '$.id') = ?1
@@ -108,6 +114,21 @@ function decode(account: string, rows: Row[], exact?: string) {
     return { relations, count: first.count };
 }
 
+function readSavedEntries(raw: unknown, account: string, now: number): JournalEntry[] | undefined {
+    if (raw === undefined) return [];
+    if (typeof raw !== "string" || raw.length > maxSavedLength) return;
+    const saved: { version?: unknown; account?: unknown; entries?: unknown; } | null = JSON.parse(raw);
+    if (saved?.version !== 1 || saved.account !== account || !Array.isArray(saved.entries) || saved.entries.length > maxEntries) return;
+    const entries: JournalEntry[] = [];
+    for (const entry of saved.entries) {
+        if (!entry || !isSnowflake(entry.id) || entry.id === account || !isRelationshipType(entry.type)
+            || typeof entry.removed !== "boolean" || !Number.isSafeInteger(entry.at) || entry.at <= 0 || entry.at > now) return;
+        entries.push({ id: entry.id, type: entry.type, removed: entry.removed, at: entry.at,
+            name: safeProfileName(entry.name) ?? undefined, unread: false });
+    }
+    return entries;
+}
+
 export function registerEventLogsRelationships(host: Host, now = Date.now) {
     const { ui, gateway, stores } = host;
     if (!gateway || typeof host.hook !== "function" || typeof stores?.sql !== "function" || typeof host.sleep !== "function"
@@ -126,6 +147,8 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
     const open = ui.openRevocablePage.bind(ui);
     const sql = stores.sql.bind(stores);
     const wait = host.sleep.bind(host);
+    const storage = host.storage;
+    const canStore = typeof storage?.get === "function" && typeof storage.set === "function" && typeof storage.delete === "function";
     let active = true;
     let knownAccount: string | null | undefined;
     let journal: Journal | undefined;
@@ -141,6 +164,9 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
     } catch { return; }
     const settings = host.settings.define({
         eventLogsRelationshipsEnabled: { type: "switch", title: "Autoriser un journal local de mes relations Discord", default: false, onChange: stop },
+        ...(canStore && { eventLogsRelationshipsKeep: {
+            type: "switch", title: "Conserver le journal des relations sur cet appareil", default: false, onChange: stop
+        } }),
         eventLogsRelationshipsOpen: { type: "button", title, onPress: browse }
     });
     acceptsEvents = true;
@@ -201,16 +227,33 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
             if (!await ownsCache(account) || !stillSelected()) return;
             if (journal && current(journal)) return display(journal);
             if (!stillSelected()) return;
+            const keep = canStore && settings.eventLogsRelationshipsKeep === true;
             const choice = await showSheet({
-                title, text: "Suivre pendant 30 minutes les changements de tes amis, demandes et blocages ? Le journal reste en mémoire.",
+                title, text: "Suivre pendant 30 minutes les changements de tes amis, demandes et blocages ? "
+                    + (keep ? "Les 48 derniers événements confirmés restent dans le stockage local Sunbird de ce compte après la session."
+                        : "Le journal reste en mémoire."),
                 options: ["Démarrer le journal", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
             const baseline = decode(account, await sql<Row>(baselineSql, account));
             if (!stillSelected()) return;
             if (!baseline) return ui.toast?.("Sunbird ne peut pas vérifier les relations de ce compte.");
+            let stored: Journal["saved"];
+            let entries: JournalEntry[] = [];
+            if (keep) {
+                try {
+                    const value = storage.get(savedKey(account));
+                    const saved = readSavedEntries(value, account, now());
+                    if (saved && (value === undefined || typeof value === "string")) {
+                        stored = { value };
+                        entries = saved;
+                    }
+                } catch { }
+                if (!stillSelected()) return;
+                if (!stored) ui.toast?.("Impossible de relire le journal enregistré. Le suivi reste en mémoire.");
+            }
             const expected = journal = {
-                account, expires: now() + lifetime, baseline: baseline.relations, pending: new Map(), entries: [], filter: "all"
+                account, expires: now() + lifetime, baseline: baseline.relations, pending: new Map(), entries, filter: "all", saved: stored
             };
             display(expected);
             void watch(expected);
@@ -222,6 +265,55 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         try {
             while (current(expected)) await wait(Math.min(1_000, Math.max(1, expected.expires - now())));
         } catch { if (journal === expected) stop(); }
+    }
+
+    function save(expected: Journal) {
+        const saved = expected.saved;
+        if (!canStore || !saved || !current(expected)) return;
+        try {
+            const key = savedKey(expected.account);
+            if (storage.get(key) !== saved.value) throw new Error("Saved relationship journal changed");
+            if (!current(expected)) return;
+            const entries = expected.entries.map(({ id, type, at, removed, name }) => ({ id, type, at, removed, name }));
+            const value = JSON.stringify({ version: 1, account: expected.account, entries });
+            if (value.length > maxSavedLength) throw new Error("Saved relationship journal exceeds the size limit");
+            storage.set(key, value);
+            if (storage.get(key) !== value) throw new Error("Saved relationship journal could not be written");
+            saved.value = value;
+        } catch {
+            if (current(expected)) {
+                expected.saved = undefined;
+                ui.toast?.("Impossible d’enregistrer le journal. Le suivi reste en mémoire.");
+            }
+        }
+    }
+
+    async function eraseSaved(expected: Journal, visible: () => boolean) {
+        if (!canStore || !visible() || dialog) return;
+        const ticket = dialog = {};
+        const allowed = () => dialog === ticket && visible();
+        try {
+            if (!await ownsCache(expected.account) || !allowed()) return;
+            const key = savedKey(expected.account);
+            const previous = storage.get(key);
+            if (!allowed()) return;
+            if (previous === undefined) return ui.toast?.("Aucun journal enregistré pour ce compte.");
+            const choice = await showSheet({
+                title: "Effacer l’historique enregistré", text: "Supprimer les événements de relations conservés sur cet appareil pour ce compte ?",
+                options: ["Effacer l’historique", "Annuler"]
+            });
+            if (choice !== 0 || !allowed() || !await ownsCache(expected.account) || !allowed()) return;
+            if (storage.get(key) !== previous) return ui.toast?.("Le journal enregistré a changé. Relance l’effacement.");
+            if (!allowed()) return;
+            storage.delete(key);
+            if (storage.get(key) !== undefined || !allowed()) return;
+            if (expected.saved) {
+                expected.saved.value = undefined;
+                expected.entries.length = 0;
+            }
+            display(expected);
+        } catch { if (allowed()) ui.toast?.("Impossible d’effacer le journal enregistré."); }
+        finally { if (dialog === ticket) dialog = undefined; }
     }
 
     function display(expected: Journal, requestedPage = 0) {
@@ -249,7 +341,8 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         const actions: Button[] = [{ label: "Actualiser", onPress() { void goto(0); } }];
         if (position > 0) actions.push({ label: "Plus récents", onPress() { void goto(position - 1); } });
         if (position < last) actions.push({ label: "Plus anciens", onPress() { void goto(position + 1); } });
-        actions.push({ label: "Arrêter et effacer", onPress() { if (visible()) stop(); } });
+        if (canStore) actions.push({ label: "Effacer l’historique enregistré", onPress() { void eraseSaved(expected, visible); } });
+        actions.push({ label: expected.saved ? "Arrêter le suivi" : "Arrêter et effacer", onPress() { if (visible()) stop(); } });
         sections.push({ type: "buttons", buttons: filters.filter(filter => filter !== expected.filter)
             .map(filter => ({ label: filterLabels[filter], onPress() { void goto(0, filter); } })) });
         sections.push({ type: "buttons", buttons: actions });
@@ -300,6 +393,7 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
             }
             expected.entries.unshift({ ...verified, id, at, removed, unread: true });
             if (expected.entries.length > maxEntries) expected.entries.pop();
+            save(expected);
         } catch { }
         finally { if (expected.pending.get(id) === ticket) expected.pending.delete(id); }
     }
