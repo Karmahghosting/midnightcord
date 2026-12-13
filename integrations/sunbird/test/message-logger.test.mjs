@@ -167,9 +167,12 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         barrier(next) { readBarrier = next; },
         scopeBarrier(next) { scopeReadBarrier = next; },
         unload() { onUnload(); wake?.(); },
-        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind, mediaMask, webhookId) {
+        makeRecord(content, stamp = null, messageId = id, authorId = author, bot = 0, mentionKind, mediaMask, webhookId, attachments) {
             if (content === undefined) records.delete(messageId);
-            else records.set(messageId, { state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind, mediaMask, webhookId });
+            else records.set(messageId, {
+                state: "present", authorId, bot, content, editedTimestamp: stamp, mentionKind, mediaMask, webhookId,
+                ...(attachments && { attachments: JSON.stringify(attachments) })
+            });
         },
         emit(kind, payload = {}, ok = true) {
             hooks.get(kind)({ id, guild_id: guild, channel_id: channel, author: { id: author }, ...payload }, ok);
@@ -2315,7 +2318,7 @@ test("media indexing requires local consent and uses the last witnessed version"
         assert.equal(f.settings.messageLoggerIndexMedia, false);
         f.setIndexMedia(enabled);
         await f.start();
-        assert.equal(f.prompt.sheet.text.includes("type des pièces jointes"), enabled);
+        assert.equal(f.prompt.sheet.text.includes("nom, le type et la taille disponibles des pièces jointes"), enabled);
         f.makeRecord("Première version", null, id, author, 0, undefined, 3);
         f.emit("create");
         await f.tick();
@@ -2342,7 +2345,9 @@ test("a partial accepted edit revokes a pending media witness before a tracked d
     f.setIndexMedia(true);
     await f.start();
     const gate = Promise.withResolvers();
-    f.makeRecord("Première version", null, id, author, 0, undefined, 3);
+    f.makeRecord("Première version", null, id, author, 0, undefined, 3, undefined, [
+        { kind: "image", name: "ancienne-capture.png", size: 2_500 }
+    ]);
     f.barrier(gate.promise);
     f.emit("create");
     f.emit("edit", { author: undefined, guild_id: undefined, edited_timestamp: undefined });
@@ -2357,6 +2362,7 @@ test("a partial accepted edit revokes a pending media witness before a tracked d
     assert.ok(f.pages.at(-1).sections.some(section => section.text === "Aucun message ne correspond au filtre."));
     f.run("afficher");
     assert.ok(f.pages.at(-1).sections.some(section => section.title === "Message supprimé"));
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /ancienne-capture\.png/u);
 });
 
 test("applies the native settings page size to live and saved filtered rows and revokes older actions", async t => {
@@ -3224,4 +3230,49 @@ test("refuses local import before invoking the chooser in a DM, excluded categor
         assert.equal(f.pages.length, pages);
         assert.ok(f.notices.length > 0);
     }
+});
+
+test("shows and searches only the verified attachment revision in the active journal and archive", async t => {
+    const disk = new Map(), downloads = [];
+    const f = fixture({}, disk, true, async file => {
+        downloads.push(new TextDecoder().decode(file.data));
+        return "saved";
+    });
+    t.after(f.unload);
+    f.setIndexMedia(true);
+    await f.start();
+    f.makeRecord("Avant", null, id, author, 0, undefined, 3, undefined, [
+        { kind: "image", name: "ancien.png", size: 100 }
+    ]);
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après", edited, id, author, 0, undefined, 5, undefined, [
+        { kind: "video", name: "final.webm", size: 1_536 }
+    ]);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    f.run("afficher", { options: { recherche: "has:video final.webm" } });
+    const rows = f.pages.at(-1).sections.filter(section => section.title === "Pièces jointes enregistrées");
+    assert.deepEqual(rows.map(row => row.text), ["final.webm · Vidéo · 1536 B", "final.webm · Vidéo · 1536 B"]);
+    assert.doesNotMatch(JSON.stringify(f.pages.at(-1).sections), /ancien\.png|https?:\/\//u);
+    liveExportButton(f.pages.at(-1)).onPress();
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.match(downloads[0], /final\.webm · Vidéo · 1536 B/u);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    f.run("effacer");
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.equal(f.pages.at(-1).title, "Historique enregistré de ce salon");
+    assert.deepEqual(f.pages.at(-1).sections.filter(section => section.title === "Pièces jointes enregistrées").map(section => section.text),
+        ["final.webm · Vidéo · 1536 B", "final.webm · Vidéo · 1536 B"]);
 });

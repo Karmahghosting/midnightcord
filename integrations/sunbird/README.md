@@ -35,6 +35,8 @@ Sur Discord pour Windows, la suite complète les accessoires avec les champs né
 
 **Afficher les anciennes versions sous les messages** se règle dans MessageLogger. Après le démarrage du journal du salon, jusqu’à quatre versions vérifiées s’affichent sous le message qui a été modifié. Les options de différences du journal s’appliquent à l’aperçu. **Masquer les différences de ce message** dans le menu affiche les versions sans marques de modification dans l’aperçu, le journal actif et son export. Le même menu permet de réafficher les différences et d’ouvrir **Historique de ce message**. Arrêter le journal, changer de salon ou de compte efface l’aperçu.
 
+Lorsque l’option d’indexation des médias est activée et confirmée pour le salon, le journal peut afficher le nom, le type et la taille des pièces jointes visibles. La recherche retrouve ces noms dans le journal actif et les copies locales. Les exports reprennent les métadonnées affichées lorsque tu choisis de les enregistrer. Les liens de téléchargement et le contenu des fichiers sont exclus.
+
 Depuis le menu d’un utilisateur, du salon actif ou du serveur actif, utilise **Exclure du journal** ou **Retirer des exclusions du journal**. La modification s’applique au compte actif. Son enregistrement arrête la session du journal en cours. **Ouvrir le journal des messages** propose de confirmer sa reprise.
 
 **Liste d’autorisation du journal** accepte les identifiants Classic séparés par des virgules. Dans le salon confirmé, une liste renseignée limite le suivi aux auteurs autorisés. L’ajout du salon ou du serveur autorise les auteurs de ce salon. Les exclusions restent prioritaires. Une modification se fait dans les réglages, Backpack ou un menu natif, puis demande de confirmer à nouveau le salon.

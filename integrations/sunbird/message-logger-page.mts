@@ -5,7 +5,7 @@ import type { MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { ConfirmedMention } from "./message-logger-cache.mts";
 import { maximumMessageLoggerDiffText, messageLoggerTextDiff } from "./message-logger-diff.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
-import { messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
+import { messageLogMediaKinds, messageLogMediaMask, type MessageLogAttachment } from "./message-logger-media.mts";
 import { isMessageLoggerPageSize, messageLoggerPageSizes } from "./message-logger-options.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -16,6 +16,7 @@ export type MessageLogEntry = {
     timestamp: number;
     ghostPing?: ConfirmedMention;
     media?: number;
+    attachments?: readonly MessageLogAttachment[];
     imported?: true;
     before: string;
     after?: string;
@@ -58,6 +59,7 @@ const maximumInlineVersions = 4;
 const maximumInlineLength = 1_800;
 const maximumMarkers = 64;
 const existingMarkers = /\[[+-]|[+-]\]/u;
+const attachmentLabels = { file: "attachmentFile", image: "attachmentImage", video: "attachmentVideo", audio: "attachmentAudio" } as const;
 const webLink = /(?:^|[\s([<])(?:https?:\/\/|www\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?(?=$|[/?#\s)>\]]|[.,!;:](?:$|\s))/i;
 
 function preview(text: string, limit = maximumPreview, language: MidnightcordLanguage = "fr") {
@@ -121,6 +123,12 @@ function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions)
         if (edit) sections.push({ type: "text", title: messageLoggerLabel(language, "after"),
             text: entry.after === undefined ? messageLoggerLabel(language, "unavailableEdit") : preview(entry.after, maximumPreview, language) });
     }
+    if (entry.attachments?.length) sections.push({
+        type: "text", title: messageLoggerLabel(language, "attachments"),
+        text: entry.attachments.map(({ kind, name, size }) => [
+            name, messageLoggerLabel(language, attachmentLabels[kind]), size === undefined ? undefined : size + " B"
+        ].filter(Boolean).join(" · ")).join("\n")
+    });
     return sections;
 }
 
@@ -283,7 +291,8 @@ export function filterMessageLoggerEntries(
     return entries.filter(entry => (kind === "all" || entry.kind === kind
         || (kind === "ghost" && entry.kind === "delete" && (entry.ghostPing === "direct" || entry.ghostPing === "general")))
         && filters.every(matchesFilter => matchesFilter(entry, scope))
-        && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))));
+        && (!text || matchesRetainedText(entry.before, text) || (entry.kind === "edit" && matchesRetainedText(entry.after, text))
+            || entry.attachments?.some(attachment => matchesRetainedText(attachment.name, text))));
 }
 
 export function filteredMessageLoggerHistoryPage(

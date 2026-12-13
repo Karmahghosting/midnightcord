@@ -4,14 +4,19 @@ import {
     logCacheDocument, logCacheKey, logScopeArgs, nonVisibleLogMessageFlags, verifiedLogChannel, verifiedPrivateLogChannel,
     verifyMessageLogScope, type MessageLogPlace, type MessageLogStores
 } from "./message-log-cache-scope.mts";
-import { messageLogMediaMask, messageLogMediaProjection } from "./message-logger-media.mts";
+import {
+    decodeMessageLogAttachments, messageLogMediaKinds, messageLogMediaMask, messageLogMediaProjection, type MessageLogAttachment
+} from "./message-logger-media.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export type ConfirmedMention = "direct" | "general";
-type Present = { state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null; mention?: ConfirmedMention; media?: number; };
+type Present = {
+    state: "present"; authorId: string; bot: boolean; content: string; editedTimestamp: string | null;
+    mention?: ConfirmedMention; media?: number; attachments?: readonly MessageLogAttachment[];
+};
 type Snapshot = { state: "absent" | "excluded"; } | Present;
 type WebhookWitness = { id: string; authorId: string; };
-type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; mediaMask?: unknown; };
+type Row = { state: unknown; authorId: unknown; bot: unknown; content: unknown; editedTimestamp: unknown; mentionKind?: unknown; mediaMask?: unknown; attachments?: unknown; };
 
 const maxContentBytes = 4_000 * 4;
 const maxContentUnits = 4_000 * 2;
@@ -34,7 +39,7 @@ function permittedLogChannel(exclusionsParam: "?5" | "?7", privateChannel: boole
 // A missing message is a deletion witness only while the current channel remains permitted.
 function snapshotQuery(checkMentions: boolean, checkMedia: boolean, privateChannel: boolean) {
     const mentionColumn = checkMentions ? ", e.mentionKind" : "";
-    const mediaColumn = checkMedia ? ", e.mediaMask" : "";
+    const mediaColumn = checkMedia ? ", e.mediaMask, e.attachments" : "";
     const mediaProjection = checkMedia ? messageLogMediaProjection : "";
     const mentionKind = checkMentions ?
         ", CASE WHEN EXISTS ("
@@ -148,9 +153,11 @@ export function createMessageLoggerCache(stores: MessageLogStores) {
             const mention = checkMentions && row.authorId !== scope.accountId
                 && (row.mentionKind === "direct" || row.mentionKind === "general") ? row.mentionKind : undefined;
             const media = checkMedia ? messageLogMediaMask(row.mediaMask) : undefined;
+            const attachments = media !== undefined && (media & messageLogMediaKinds.attachment) !== 0
+                ? decodeMessageLogAttachments(row.attachments) : undefined;
             return {
                 state: "present", authorId: row.authorId, bot: row.bot === 1, content: row.content, editedTimestamp: row.editedTimestamp,
-                ...(mention && { mention }), ...(media !== undefined && { media })
+                ...(mention && { mention }), ...(media !== undefined && { media }), ...(attachments && { attachments })
             };
         } catch { }
     };

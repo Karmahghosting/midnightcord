@@ -273,7 +273,7 @@ test("projects verified direct mentions and only strict Boolean general mentions
     assert.equal(await readWithMentions(), undefined);
 });
 
-test("projects only opt-in attachment and preview type bits from the exact visible message", async t => {
+test("projects opt-in attachment metadata and preview type bits from the exact visible message", async t => {
     const f = fixture(t);
     const withMedia = () => f.read(scope, messageId, [], false, false, true);
     const attachment = { id: differentId, filename: "fixture-private-name.png", content_type: "image/png", url: "https://example.invalid/fixture" };
@@ -281,9 +281,12 @@ test("projects only opt-in attachment and preview type bits from the exact visib
     f.message({ attachments: [attachment, "invalid-item"], embeds: [42, embed] });
     assert.equal((await f.read(scope, messageId)).media, undefined);
     assert.equal(Object.hasOwn(f.rows()[0], "mediaMask"), false);
-    assert.equal((await withMedia()).media, 15);
+    assert.equal(Object.hasOwn(f.rows()[0], "attachments"), false);
+    const indexed = await withMedia();
+    assert.equal(indexed.media, 15);
+    assert.deepEqual(indexed.attachments, [{ name: "fixture-private-name.png", kind: "image" }]);
     assert.equal(f.rows()[0].mediaMask, 15);
-    assert.doesNotMatch(JSON.stringify(f.rows()), /fixture-private-name|fixture-preview|example\.invalid/);
+    assert.doesNotMatch(JSON.stringify(f.rows()), /fixture-preview|example\.invalid/);
 
     f.message({ attachments: [{ ...attachment, content_type: "video/webm" }], flags: 1 << 2, embeds: [embed] });
     assert.equal((await withMedia()).media, 5);
@@ -310,6 +313,10 @@ test("hidden media, suppressed previews and malformed lists do not add type bits
         { attachments: [{ ...attachment, spoiler: true }] },
         { attachments: [{ ...attachment, is_spoiler: true }] },
         { attachments: [{ ...attachment, is_thumbnail: true }] },
+        { attachments: [{ ...attachment, expired: true }] },
+        { attachments: [{ ...attachment, deleted: true }] },
+        { attachments: [{ ...attachment, expires_at: "2026-12-10T00:00:00Z" }] },
+        { attachments: [attachment, { ...attachment, hidden: true }] },
         { attachments: [{ ...attachment, flags: 1 << 3 }] },
         { attachments: [{ ...attachment, flags: "0" }] },
         { attachments: [{ ...attachment, id: "junk" }] },
@@ -324,6 +331,7 @@ test("hidden media, suppressed previews and malformed lists do not add type bits
         const snapshot = await read();
         assert.equal(snapshot.state, "present");
         assert.equal(snapshot.media, undefined, JSON.stringify(fields));
+        assert.equal(snapshot.attachments, undefined, JSON.stringify(fields));
     }
 });
 
@@ -393,4 +401,38 @@ test("records zero media only for an opted-in snapshot with both explicitly empt
     assert.equal(f.rows()[0].mediaMask, 0);
     assert.equal((await f.read(scope, messageId)).media, undefined);
     assert.equal(Object.hasOwn(f.rows()[0], "mediaMask"), false);
+});
+
+test("attachment details exclude hidden, expired and ambiguous objects without projecting URLs or identifiers", async t => {
+    const f = fixture(t);
+    const id = "1334567890123456789";
+    const file = (offset, filename, patch) => ({
+        id: (BigInt(id) + BigInt(offset)).toString(), filename, url: "https://cdn.invalid/file?secret=fixture-signature",
+        proxy_url: "https://proxy.invalid/fixture", ...patch
+    });
+    f.message({ attachments: [
+        file(0, "plan.png", { content_type: "image/png", size: 2_500 }),
+        file(1, "brief.ogg", { content_type: "audio/ogg", size: "1" }),
+        file(2, "SPOILER_hidden.png", { size: 2 }),
+        file(3, "cached-expired.txt", { expired: true }),
+        file(4, "cached-unavailable.txt", { unavailable: true }),
+        file(5, "retired-by-timestamp.txt", { expires_at: "2026-12-10T00:00:00Z" }),
+        file(6, "duplicate-a.pdf", { size: 3 }),
+        file(6, "duplicate-b.pdf", { hidden: true }),
+        file(7, "name@example.invalid", { size: 4 }),
+        file(8, "clip.webm", { content_type: "video/webm", size: 0 })
+    ] });
+    const read = () => f.read(scope, messageId, [], false, false, true);
+    assert.deepEqual((await read()).attachments, [
+        { kind: "image", name: "plan.png", size: 2_500 },
+        { kind: "audio", name: "brief.ogg" },
+        { kind: "file", size: 4 },
+        { kind: "video", name: "clip.webm", size: 0 }
+    ]);
+    const result = JSON.stringify(f.rows());
+    assert.doesNotMatch(result, /SPOILER|cached-expired|cached-unavailable|retired-by|duplicate-|proxy\.invalid|cdn\.invalid|signature|1334567890123456789/u);
+    assert.equal((await f.read(scope, messageId)).attachments, undefined);
+    f.message({ deleted: true, attachments: [file(1, "safe.png", { size: 4 })] });
+    assert.equal(await read(), undefined);
+    assert.equal(f.rows()[0].attachments, null);
 });

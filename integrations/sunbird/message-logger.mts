@@ -51,7 +51,10 @@ type CaptureEvent = MessageOrigin & { id: string; bot?: boolean; } & (
     { kind: "create" | "edit"; edited: string | null; metadataRevision?: object; } | { kind: "watch"; }
 );
 type JournalEvent = CaptureEvent | { kind: "delete"; id: string; };
-type Tracked = MessageOrigin & { bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number; metadataRevision?: object; };
+type Tracked = MessageOrigin & {
+    bot: boolean; text: string; edited: string | null; mention?: ConfirmedMention; media?: number;
+    attachments?: MessageLogEntry["attachments"]; metadataRevision?: object;
+};
 type JournalRead = { event: JournalEvent; revoked: boolean; };
 type Journal = {
     scope: MessageLogPlace;
@@ -877,7 +880,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const count = entries.length;
             const choice = await confirm({
                 title: messageLoggerLiveExportTitle,
-                text: `Enregistrer ${count === 1 ? "l’événement affiché" : `les ${count} événements de ce filtre`} dans un fichier texte local en clair ?`,
+                text: `Enregistrer ${count === 1 ? "l’événement affiché" : `les ${count} événements de ce filtre`} dans un fichier texte local en clair ?`
+                    + (entries.some(entry => entry.attachments?.length) ? " Le fichier reprend les détails affichés des pièces jointes." : ""),
                 options: ["Choisir où enregistrer", "Annuler"]
             });
             if (choice !== 0) return;
@@ -916,6 +920,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             const choice = await confirm({
                 title: archiveExportTitle,
                 text: "Enregistrer tous les événements de cette copie et leurs identifiants Discord dans un fichier JSON local en clair ? "
+                    + (snapshot.entries.some(entry => entry.attachments?.length) ? "Le fichier reprend aussi les détails des pièces jointes. " : "")
                     + "Le fichier restera sur l’appareil jusqu’à ce que tu l’effaces.",
                 options: ["Choisir où enregistrer", "Annuler"]
             });
@@ -1309,9 +1314,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 const verifiedMetadata = expected.metadataUpdates.get(event.id) === previous.metadataRevision;
                 const ghostPing = expected.detectGhostPings && verifiedMetadata ? previous.mention : undefined;
                 const media = expected.indexMedia && verifiedMetadata ? previous.media : undefined;
+                const attachments = expected.indexMedia && verifiedMetadata ? previous.attachments : undefined;
                 append(expected, {
                     kind: "delete", messageId: event.id, timestamp: Date.now(), before: previous.text,
-                    ...(!previous.webhookId && { authorId: previous.author }), ...(ghostPing && { ghostPing }), ...(media !== undefined && { media })
+                    ...(!previous.webhookId && { authorId: previous.author }), ...(ghostPing && { ghostPing }),
+                    ...(media !== undefined && { media }), ...(attachments && { attachments })
                 });
             }
             return;
@@ -1328,6 +1335,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         expected.tracked.set(event.id, {
             author: event.author, webhookId: event.webhookId, bot: witness.bot, text, edited: witness.editedTimestamp,
             ...(witness.mention && { mention: witness.mention }), ...(witness.media !== undefined && { media: witness.media }),
+            ...(witness.attachments && { attachments: witness.attachments }),
             metadataRevision: event.kind === "edit" ? event.metadataRevision : undefined
         });
         if (expected.tracked.size > expected.cacheLimit) {
@@ -1339,10 +1347,12 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if (event.kind === "watch") ui.toast?.("Ce message est suivi pendant la session du journal.");
         if (event.kind === "edit" && previous && text !== previous.text && settings.messageLoggerLogEdits
             && (!settings.messageLoggerIgnoreSelfEdits || event.author !== expected.scope.accountId)) {
-            const media = expected.indexMedia && expected.metadataUpdates.get(event.id) === event.metadataRevision ? witness.media : undefined;
+            const verifiedMetadata = expected.indexMedia && expected.metadataUpdates.get(event.id) === event.metadataRevision;
+            const media = verifiedMetadata ? witness.media : undefined;
+            const attachments = verifiedMetadata ? witness.attachments : undefined;
             append(expected, {
                 kind: "edit", messageId: event.id, timestamp: Date.now(), before: previous.text, after: text,
-                ...(!webhook && { authorId: witness.authorId }), ...(media !== undefined && { media })
+                ...(!webhook && { authorId: witness.authorId }), ...(media !== undefined && { media }), ...(attachments && { attachments })
             });
         } else if (event.kind === "edit" && inlineAccessory && hasHistory(expected, event.id)) {
             redrawInline(event.id);

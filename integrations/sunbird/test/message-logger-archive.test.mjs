@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveMaxBytes } from "../message-logger-archive.mts";
-import { parseMessageLoggerImport } from "../message-logger-import.mts";
+import { parseMessageLoggerImport, parseMessageLoggerRestore } from "../message-logger-import.mts";
 
 const scope = { accountId: "123456789012345678", guildId: "223456789012345678", channelId: "323456789012345678" };
 const now = Date.parse("2026-12-12T10:00:00Z");
@@ -403,4 +403,32 @@ test("stores the first expiry when the existing archive ends before the imported
     assert.equal(merged.expiresAt, short.expiresAt);
     assert.equal(merged.expiresAt - merged.savedAt, 60 * 60_000 - 30_000);
     assert.equal(archive.open(scope, short.expiresAt), undefined);
+});
+
+test("round-trips approved attachment metadata and matches exact nested retained values", () => {
+    const { archive, records } = fixture();
+    const attachments = [
+        { name: "capture.png", kind: "image", size: 12, url: "https://example.invalid/fixture" },
+        { name: "name@example.invalid", kind: "file", size: -1 }
+    ];
+    const saved = archive.prepare(scope, [{ ...event, media: 3, attachments }, event], now);
+    assert.equal(archive.save(saved, now), "saved");
+    const opened = archive.open(scope, now);
+    assert.deepEqual(opened.entries[0].attachments, [{ kind: "image", name: "capture.png", size: 12 }, { kind: "file" }]);
+    assert.deepEqual(opened.entries[1], event);
+    assert.equal(archive.matchesStored(opened, now), true);
+    const exported = archive.exportSnapshot(opened, now);
+    const text = new TextDecoder().decode(exported);
+    assert.doesNotMatch(text, /example\.invalid/u);
+    const restored = parseMessageLoggerRestore(exported, scope.accountId, now, value => value);
+    assert.ok(restored.entries.every(entry => !Object.hasOwn(entry, "attachments")));
+    assert.deepEqual(parseMessageLoggerImport(exported, scope, now, value => value), [
+        { kind: "edit", timestamp: event.timestamp, before: event.before, after: event.after },
+        { kind: "edit", timestamp: event.timestamp, before: event.before, after: event.after }
+    ]);
+    const [[key, raw]] = records;
+    raw.entries[0].attachments[0].size = 13;
+    records.set(key, raw);
+    assert.equal(archive.matchesStored(opened, now), false);
+    assert.equal(archive.exportSnapshot(opened, now), undefined);
 });

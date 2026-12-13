@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { logScopeArgs, type MessageLogPlace } from "./message-log-cache-scope.mts";
-import { messageLogMediaMask } from "./message-logger-media.mts";
+import { messageLogAttachments, messageLogMediaKinds, messageLogMediaMask } from "./message-logger-media.mts";
 import type { MessageLogEntry } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -91,7 +91,13 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
     if (value.imported === true) entry.imported = true;
     else if (isSnowflake(value.authorId)) entry.authorId = value.authorId;
     const media = messageLogMediaMask(value.media);
-    if (!entry.imported && media !== undefined) entry.media = media;
+    if (!entry.imported && media !== undefined) {
+        entry.media = media;
+        if ((media & messageLogMediaKinds.attachment) !== 0) {
+            const attachments = messageLogAttachments(value.attachments);
+            if (attachments) entry.attachments = attachments;
+        }
+    }
     if (value.kind === "delete") {
         if (!entry.imported && (value.ghostPing === "direct" || value.ghostPing === "general")) entry.ghostPing = value.ghostPing;
         return entry;
@@ -99,11 +105,16 @@ function projectEntry(raw: unknown, savedAt: number, sanitize: (value: string) =
     if (typeof value.after === "string" && value.after.length <= maxText) return { ...entry, after: sanitize(value.after) };
 }
 
-function sameFields(raw: unknown, expected: object) {
+function sameFields(raw: unknown, expected: object): boolean {
     const value = record(raw);
     const fields = Object.entries(expected);
-    return value && Object.keys(value).length === fields.length
-        && fields.every(([key, field]) => Object.hasOwn(value, key) && value[key] === field);
+    return !!value && Object.keys(value).length === fields.length && fields.every(([key, field]) => {
+        if (!Object.hasOwn(value, key)) return false;
+        const actual = value[key];
+        if (!Array.isArray(field)) return actual === field;
+        return Array.isArray(actual) && actual.length === field.length
+            && field.every((item, index) => sameFields(actual[index], item));
+    });
 }
 
 function exportJsonBytes(text: string) {

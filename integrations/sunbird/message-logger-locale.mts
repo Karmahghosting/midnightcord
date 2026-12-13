@@ -28,6 +28,11 @@ const journal = {
     deleted: ["Message supprimé", "Deleted message", "رسالة محذوفة", "Mensaje eliminado", "Удалённое сообщение", "已删除的消息"],
     directMentionDeleted: ["Mention directe supprimée", "Deleted direct mention", "إشارة مباشرة محذوفة", "Mención directa eliminada", "Удалённое личное упоминание", "已删除的直接提及"],
     generalMentionDeleted: ["Mention générale supprimée", "Deleted general mention", "إشارة عامة محذوفة", "Mención general eliminada", "Удалённое общее упоминание", "已删除的全体提及"],
+    attachments: ["Pièces jointes enregistrées", "Recorded attachments", "المرفقات المسجّلة", "Adjuntos registrados", "Сохранённые вложения", "已记录的附件"],
+    attachmentFile: ["Fichier", "File", "ملف", "Archivo", "Файл", "文件"],
+    attachmentImage: ["Image", "Image", "صورة", "Imagen", "Изображение", "图片"],
+    attachmentVideo: ["Vidéo", "Video", "فيديو", "Vídeo", "Видео", "视频"],
+    attachmentAudio: ["Audio", "Audio", "صوت", "Audio", "Аудио", "音频"],
     lastText: ["Dernier texte enregistré", "Last recorded text", "آخر نص مسجّل", "Último texto registrado", "Последний сохранённый текст", "最近一次记录的文本"],
     noText: ["Aucun texte.", "No text.", "لا يوجد نص.", "Sin texto.", "Нет текста.", "没有文本。"],
     unavailableDate: ["Date indisponible.", "Date unavailable.", "التاريخ غير متاح.", "Fecha no disponible.", "Дата недоступна.", "日期不可用。"],
@@ -89,12 +94,12 @@ const journalConsent = {
         "已删除的消息可能标注直接提及或全体提及。"
     ],
     media: [
-        "Le journal conserve le type des pièces jointes et aperçus visibles pour la recherche.",
-        "The log keeps the type of visible attachments and previews for filtering.",
-        "يحتفظ السجل بنوع المرفقات والمعاينات الظاهرة لاستخدامه في التصفية.",
-        "El registro conserva el tipo de adjuntos y vistas previas visibles para filtrarlos.",
-        "Журнал сохраняет тип видимых вложений и предпросмотров для поиска.",
-        "日志会保留可见附件和预览的类型，以便筛选。"
+        "Le journal conserve le nom, le type et la taille disponibles des pièces jointes visibles, ainsi que le type des aperçus.",
+        "The log keeps the available name, type and size of visible attachments, as well as preview types.",
+        "يحتفظ السجل بالاسم والنوع والحجم المتاح للمرفقات الظاهرة، وبأنواع المعاينات.",
+        "El registro conserva el nombre, el tipo y el tamaño disponibles de los adjuntos visibles, y el tipo de las vistas previas.",
+        "Журнал сохраняет доступные имя, тип и размер видимых вложений, а также типы предпросмотров.",
+        "日志会保留可见附件的名称、类型和大小（如可用），以及预览类型。"
     ],
     allowlist: [
         "Le suivi est limité aux auteurs de la liste d’autorisation.",
