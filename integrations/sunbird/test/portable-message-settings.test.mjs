@@ -8,7 +8,7 @@ import { encryptedMessageIterations } from "../encrypted-message-options.mjs";
 import { ghostedAgeChoices } from "../ghosted-options.mjs";
 import { registerMessageLatency } from "../message-latency.mts";
 import { registerPolishWording } from "../polish-wording.mts";
-import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
+import { isPortableSettingValue, maxPortableSettingsBytes, portableSettingFields, slowCallThresholds, writePortableSetting } from "../portable-settings.mjs";
 import preferencesModule from "../preferences.ts";
 import { registerSendTimestamps } from "../send-timestamps.mts";
 import { registerShowMeYourName } from "../show-me-your-name.mts";
@@ -311,6 +311,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "messageLoggerCacheLimit") value = 128;
         else if (field.key === "permissionsViewerSortOrder" || field.key === "pinDmsPinOrder") value = 1;
         else if (field.key === "recentDmSwitcherHistoryLimit") value = 50;
+        else if (field.key === "clientDiagnosticsSlowThreshold") value = Math.max(...slowCallThresholds);
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "keywordNotifyAmount") value = 200;

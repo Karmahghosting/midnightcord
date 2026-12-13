@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { registerClientDiagnostics } from "../client-diagnostics.mts";
+import { createClientPerformance } from "../client-performance.mts";
 
 function fixture() {
     const calls = [];
@@ -29,8 +30,8 @@ function fixture() {
         storage: { get: forbidden, set: forbidden },
         fetch: forbidden,
         settings: {
-            define({ clientDiagnosticsEnabled }) {
-                settings.clientDiagnosticsEnabled = clientDiagnosticsEnabled.default;
+            define(definitions) {
+                for (const [key, spec] of Object.entries(definitions)) if ("default" in spec) settings[key] = spec.default;
                 return settings;
             }
         },
@@ -136,4 +137,60 @@ test("omits the module without the public sheet and clipboard", () => {
     const { host } = fixture();
     delete host.ui.copy;
     assert.equal(registerClientDiagnostics(host), undefined);
+});
+
+test("the optional performance report sorts opt-in synchronous callback measurements and clears them on request", async () => {
+    const { host, copied, settings, sheets } = fixture();
+    let time = 0;
+    let clocks = 0;
+    const monitor = createClientPerformance(() => settings.clientDiagnosticsMeasureCalls === true, () => 16, () => {
+        clocks++;
+        return time;
+    });
+    const first = monitor.wrap("Rendu A", "Rendu des messages", value => { time += 20; return value; }, () => true);
+    const second = monitor.wrap("Rendu B", "Texte sortant", value => { time += 6; return value; }, () => true);
+    const disabledModule = monitor.wrap("Module désactivé", "Texte sortant", () => {}, () => false);
+    const secret = "contenu non inclus";
+    assert.equal(first(secret), secret);
+    assert.equal(clocks, 0);
+
+    let choice = 0;
+    host.ui.showSheet = async options => { sheets.push(options); return choice; };
+    const module = registerClientDiagnostics(host, { enabled: true, sortBy: "calls", slowCallThresholdMs: 16 },
+        undefined, undefined, monitor);
+    assert.equal(settings.clientDiagnosticsMeasureCalls, false);
+    settings.clientDiagnosticsMeasureCalls = true;
+    first(secret);
+    second(secret);
+    second(secret);
+    disabledModule();
+    assert.deepEqual(monitor.rows("cpu").map(row => row.name), ["Rendu A", "Rendu B"]);
+    assert.equal(clocks, 6);
+    await module.buttons[1].onPress();
+    assert.equal(sheets[0].title, "Performances des modules");
+    assert.ok(sheets[0].text.indexOf("Rendu B") < sheets[0].text.indexOf("Rendu A"));
+    assert.match(sheets[0].text, /1 appel\(s\) · 1 lent\(s\) · 20.0 ms au total/);
+    assert.doesNotMatch(sheets[0].text, /contenu non inclus|Module désactivé/);
+    assert.deepEqual(copied, [sheets[0].text]);
+    choice = 1;
+    await module.buttons[1].onPress();
+    assert.deepEqual(monitor.rows("slow"), []);
+});
+
+test("performance measurements preserve promise identity, exceptions and resets in the middle of a callback", async () => {
+    let time = 0;
+    const monitor = createClientPerformance(() => true, () => 16, () => time);
+    const pending = Promise.resolve("terminé");
+    const task = monitor.wrap("Task", "Texte sortant", () => { time += 4; return pending; }, () => true);
+    assert.equal(task(), pending);
+    time += 100;
+    assert.equal(await pending, "terminé");
+    assert.equal(monitor.rows("max")[0].peak, 4);
+
+    const error = new Error("contenu privé de test");
+    const failure = monitor.wrap("Failure", "Texte sortant", () => { time += 17; throw error; }, () => true);
+    assert.throws(failure, value => value === error);
+    assert.equal(monitor.rows("slow")[0].slow, 1);
+    monitor.wrap("Reset", "Texte sortant", () => { monitor.reset(); time++; }, () => true)();
+    assert.deepEqual(monitor.rows("calls"), []);
 });

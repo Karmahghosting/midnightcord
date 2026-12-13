@@ -34,7 +34,7 @@ const { outputFiles } = await build({
     }
 });
 
-function start(t, initialSettings, { direct = false, approveJournal = false, readProfile } = {}) {
+function start(t, initialSettings, { direct = false, approveJournal = false, readProfile, diagnose = false } = {}) {
     const db = new DatabaseSync(":memory:");
     for (const table of ["meta", "guilds", "channels", "messages"]) {
         db.exec(`CREATE TABLE ${table} (k TEXT NOT NULL PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`);
@@ -61,8 +61,9 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
         ready: "ready", messageCreate: "messageCreate", messageUpdate: "messageUpdate",
         messageDelete: "messageDelete", messageDeleteBulk: "messageDeleteBulk"
     };
-    let schema, pauseRead;
+    let schema, pauseRead, send;
     let queryCount = 0, redraws = 0;
+    const diagnostics = [];
     const listeners = new Map();
     const noop = () => () => {};
     const phoenix = {
@@ -73,6 +74,7 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
             return Object.fromEntries(Object.entries(spec).map(([field, setting]) => [field, initialSettings[field] ?? setting.default]));
         } },
         commands: { register: noop },
+        ...(diagnose && { messages: { onSend(handler) { send = handler; return noop(); } } }),
         ...(readProfile && { discord: { getForForeground: readProfile } }),
         gateway,
         on(signal, callback) {
@@ -114,6 +116,10 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
                 return { revoke() {} };
             },
             async showSheet(sheet) {
+                if (diagnose && sheet.title === "Performances des modules") {
+                    diagnostics.push(sheet.text);
+                    return 2;
+                }
                 assert.equal(approveJournal, true, "Drawing a message accessory must not open a modal");
                 assert.equal(sheet.title, "Journal des messages");
                 return 0;
@@ -130,7 +136,8 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
 
     return {
-        schema, place,
+        schema, place, diagnostics,
+        sendText(text) { return send(text, place) ?? text; },
         get queryCount() { return queryCount; },
         get redraws() { return redraws; },
         emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event, true); },
@@ -209,6 +216,20 @@ test("the built Desktop bundle renders opted-in pronouns in the native header fr
     assert.deepEqual(await f.draw(foreignMessage, "header"), []);
     assert.deepEqual(await f.draw(hiddenMessage, "header"), []);
     assert.deepEqual(calls, [[account, `/users/${author}/profile?with_mutual_guilds=false&guild_id=${guild}`]]);
+});
+
+test("the built Desktop bundle measures actual native renders and outgoing transforms from the diagnostic settings", async t => {
+    const f = start(t, {
+        clientDiagnosticsEnabled: true, clientDiagnosticsMeasureCalls: true, realtimeTimestampsEnabled: true, clearUrlsEnabled: true
+    }, { diagnose: true });
+    f.message(messageId, "Aucun contenu de message dans les mesures");
+    assert.equal(f.sendText("https://example.com/?utm_source=trace"), "https://example.com/");
+    assert.ok((await f.draw(messageId, "header")).length);
+    f.schema.clientDiagnosticsOpenPerformance.onPress();
+    await waitForImmediate();
+    assert.match(f.diagnostics[0], /RealtimeTimestamps · Rendu des messages/);
+    assert.match(f.diagnostics[0], /ClearURLs · Texte sortant/);
+    assert.doesNotMatch(f.diagnostics[0], /contenu de message|example\.com|utm_source/);
 });
 
 const colors = { messageColorsEnabled: true };

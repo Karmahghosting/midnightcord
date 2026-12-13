@@ -390,7 +390,8 @@ export function createNativeMessageAccessoryCache(host: CacheHost) {
 
 export function withNativeMessageAccessory<
     Host extends { ui: { addMessageAccessory?: (spec: AccessorySpec) => Accessory; }; }
->(host: Host, cache: ReturnType<typeof createNativeMessageAccessoryCache>, enabled: () => boolean, projection: Projection) {
+>(host: Host, cache: ReturnType<typeof createNativeMessageAccessoryCache>, enabled: () => boolean, projection: Projection,
+    measure?: (render: AccessorySpec["render"]) => AccessorySpec["render"]) {
     const raw = host.ui;
     const add = raw.addMessageAccessory?.bind(raw);
     const ui = new Proxy(Object.create(null) as Host["ui"], {
@@ -400,7 +401,8 @@ export function withNativeMessageAccessory<
             if (key === "addMessageAccessory" && add && cache) {
                 return (spec: AccessorySpec) => {
                     const { shouldHydrate, ...nativeSpec } = spec;
-                    return cache.track(add({ ...nativeSpec, render: context => cache.render(spec, enabled, projection, context) }));
+                    const measured = measure ? { ...spec, render: measure(spec.render) } : spec;
+                    return cache.track(add({ ...nativeSpec, render: context => cache.render(measured, enabled, projection, context) }));
                 };
             }
             return Reflect.get(raw, key);

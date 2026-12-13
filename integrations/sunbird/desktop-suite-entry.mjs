@@ -6,6 +6,7 @@
 import moment from "moment-timezone";
 
 import { registerAnonymiseFileNames } from "./anonymise-file-names.mts";
+import { registerAntiNickname } from "./anti-nickname.mts";
 import { registerAutoCorrect } from "./auto-correct.mts";
 import { registerAutoZipper } from "./auto-zipper.mts";
 import { registerBetterBlockedUsers } from "./better-blocked-users.mts";
@@ -128,6 +129,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
     const desktopTools = [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
+        [registerAntiNickname(host, preferences.AntiNickname), "antiNicknameEnabled"],
         [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerBetterBlockedUsers(host, preferences.BetterBlockedUsers), "betterBlockedUsersEnabled"],

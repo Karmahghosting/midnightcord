@@ -10,6 +10,7 @@ import { registerBackpack } from "./backpack.mjs";
 import { registerBetterGifAltText } from "./better-gif-alt-text.mts";
 import { registerClearUrls } from "./clear-urls.mts";
 import { registerClientDiagnostics } from "./client-diagnostics.mts";
+import { createClientPerformance } from "./client-performance.mts";
 import { createSunbirdNativeCloud } from "./cloud-native-entropy.mts";
 import { registerCloudSettingsImport } from "./cloud-settings-import.mts";
 import { registerCommandPaletteCalculator } from "./command-palette-calculator.mts";
@@ -47,7 +48,7 @@ import { registerNormalizeMessageLinks } from "./normalize-message-links.mts";
 import { registerOutgoingTextTools } from "./outgoing-text.mts";
 import { registerPinIcon } from "./pin-icon.mts";
 import { registerPolishWording } from "./polish-wording.mts";
-import { portableSettingFields } from "./portable-settings.mjs";
+import { portableSettingFields, slowCallThresholds } from "./portable-settings.mjs";
 import { registerQuickCss } from "./quick-css.mts";
 import { registerQuickCssEditor } from "./quick-css-editor.mts";
 import { registerRealtimeTimestamps } from "./realtime-timestamps.mts";
@@ -155,6 +156,12 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         })
     };
     let storedSettings;
+    let profilingAvailable = true;
+    const performance = createClientPerformance(
+        () => profilingAvailable && storedSettings?.clientDiagnosticsEnabled === true && storedSettings?.clientDiagnosticsMeasureCalls === true,
+        () => slowCallThresholds.find(value => String(value) === storedSettings?.clientDiagnosticsSlowThreshold) ?? 16
+    );
+    host.onUnload?.(() => { profilingAvailable = false; });
     let settingsLanguage;
     const defaultLanguage = readMidnightcordLanguage(preferences.AutoTranslateMidnightcord?.language) ?? "fr";
     const writableSettings = new Map();
@@ -264,8 +271,14 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     }
 
     const nativeMessageCache = registerDesktopTools && createNativeMessageAccessoryCache(host);
-    const withMessage = (target, key, projection) => registerDesktopTools
-        ? withNativeMessageAccessory(target, nativeMessageCache, () => storedSettings?.[key] === true, projection) : target;
+    const settingEnabled = key => storedSettings?.[key] === true;
+    function withMessage(target, key, projection) {
+        if (!registerDesktopTools) return target;
+        const enabled = () => settingEnabled(key);
+        const name = classicPluginNames.get(key);
+        return withNativeMessageAccessory(target, nativeMessageCache, enabled, projection,
+            name ? render => performance.wrap(name, "Rendu des messages", render, enabled) : undefined);
+    }
     const desktopTools = registerDesktopTools?.(pluginHost, () => {
         if (storedSettings?.viewIconsEnabled !== true) return;
         return { format: storedSettings.viewIconsFormat, imgSize: storedSettings.viewIconsImgSize };
@@ -403,7 +416,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(customCommands, "customCommandsEnabled");
     const fontLoader = registerFontLoader(pluginHost, preferences.FontLoader);
     addModule(fontLoader, "fontLoaderEnabled");
-    const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules, readModuleState);
+    const diagnostics = registerClientDiagnostics(pluginHost, preferences.ClientDiagnostics, () => modules, readModuleState, performance);
     addModule(diagnostics, "clientDiagnosticsEnabled");
     addModule(registerReportServer(pluginHost, preferences.ReportServer), "reportServerEnabled");
 
@@ -427,16 +440,26 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         const ington = registerIngtoninator(pluginHost, preferences.Ingtoninator);
         ingtoninator = ington;
         signature = registerSignature(pluginHost, preferences.Signature);
+        const measureText = (key, callback, enabled = () => settingEnabled(key), name = classicPluginNames.get(key)) =>
+            name ? performance.wrap(name, "Texte sortant", callback, enabled) : callback;
+        const replaceText = measureText("textReplaceEnabled", text => regexReplace.transform(textReplace.transform(text)));
+        const expandText = measureText("abbreviationEnabled", abbreviation.transform);
+        const polishText = measureText("polishWordingEnabled", polishWording.transform);
+        const uppercaseText = measureText("writeUpperCaseEnabled", upperCase.transform);
+        const applyTimestamps = measureText("sendTimestampsEnabled", timestamps.transform);
+        const formatCode = measureText("unindentEnabled", outgoingText.transform,
+            () => settingEnabled("unindentEnabled") || settingEnabled("talkInReverseEnabled"), "Unindent / TalkInReverse");
+        const applyIngton = measureText("ingtoninatorEnabled", ington.transform);
+        const signText = measureText("signatureEnabled", signature.transform);
+        const cleanLinks = measureText("clearUrlsEnabled", clearUrls.transform);
+        const applyBullets = measureText("midnightcordHelperNoBulletPoints", noBulletPoints.transform,
+            () => settingEnabled("midnightcordHelperNoBulletPoints"), "MidnightcordHelper");
         const transform = (text, context) => {
             if (encryptedMessage && parseEncryptedMessage(text)) return text;
-            const replaced = textReplaceExemptChannels.has(context?.channelId)
-                ? text
-                : regexReplace.transform(textReplace.transform(text));
-            const expanded = abbreviation.transform(replaced);
-            const formatted = timestamps.transform(upperCase.transform(polishWording.transform(expanded)));
-            const outgoing = ington.transform(outgoingText.transform(formatted, context));
-            const signed = signature.transform(outgoing, context);
-            return noBulletPoints.transform(clearUrls.transform(signed));
+            const replaced = textReplaceExemptChannels.has(context?.channelId) ? text : replaceText(text);
+            const formatted = applyTimestamps(uppercaseText(polishText(expandText(replaced))));
+            const outgoing = applyIngton(formatCode(formatted, context));
+            return applyBullets(cleanLinks(signText(outgoing, context)));
         };
         for (const module of outgoingText.modules) addModule(module);
         addModule(timestamps.module, "sendTimestampsEnabled");

@@ -3,15 +3,27 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import type { ClientPerformance, PerformanceOrder } from "./client-performance.mts";
+import { slowCallThresholds } from "./portable-settings.mjs";
+
 type SupportProbe = { supported?(): boolean; };
 type Feature = { title: string; };
 type RegisteredFeatures = () => readonly Feature[];
 type ReadModuleState = (feature: Feature) => boolean | undefined;
+type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
+type Select = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange?(): void; };
+type Defaults = { enabled?: boolean; sortBy?: string; slowCallThresholdMs?: number; };
 
 interface Host {
     platform?: unknown;
     settings: {
-        define(schema: { clientDiagnosticsEnabled: { type: "switch"; title: string; default: boolean; }; }): { clientDiagnosticsEnabled: boolean; };
+        define(schema: {
+            clientDiagnosticsEnabled: Switch;
+            clientDiagnosticsMeasureCalls?: Switch;
+            clientDiagnosticsOrder?: Select;
+            clientDiagnosticsSlowThreshold?: Select;
+            clientDiagnosticsOpenPerformance?: { type: "button"; title: string; onPress(): void; };
+        }): { clientDiagnosticsEnabled: boolean; clientDiagnosticsMeasureCalls?: boolean; clientDiagnosticsOrder?: string; clientDiagnosticsSlowThreshold?: string; };
     };
     ui: {
         showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
@@ -39,6 +51,13 @@ interface Host {
 }
 
 const title = "Diagnostic client";
+const performanceTitle = "Performances des modules";
+const orders = [
+    { label: "Temps JavaScript cumulé", value: "cpu" },
+    { label: "Nombre d’appels", value: "calls" },
+    { label: "Appels lents", value: "slow" },
+    { label: "Appel le plus long", value: "max" }
+] satisfies { label: string; value: PerformanceOrder; }[];
 const platforms = new Map<string, string>([
     ["windows", "Windows"], ["linux", "Linux"], ["macos", "macOS"], ["android", "Android"], ["ios", "iOS"]
 ]);
@@ -121,17 +140,67 @@ function report(host: Host, registeredFeatures?: RegisteredFeatures, readModuleS
 }
 
 export function registerClientDiagnostics(
-    host: Host, defaults: { enabled?: boolean; } = {},
-    registeredFeatures?: RegisteredFeatures, readModuleState?: ReadModuleState
+    host: Host, defaults: Defaults = {},
+    registeredFeatures?: RegisteredFeatures, readModuleState?: ReadModuleState, performance?: ClientPerformance
 ) {
     const { ui } = host;
     if (typeof ui.showSheet !== "function" || typeof ui.copy !== "function") return;
-    const settings = host.settings.define({
-        clientDiagnosticsEnabled: { type: "switch", title: "Activer le diagnostic local Sunbird", default: defaults.enabled === true }
-    });
     let active = true;
     let pending = false;
-    host.onUnload?.(() => { active = false; });
+    let revision = 0;
+    function resetMeasurements() {
+        revision++;
+        performance?.reset();
+    }
+    const settings = host.settings.define({
+        clientDiagnosticsEnabled: {
+            type: "switch", title: "Activer le diagnostic local Sunbird", default: defaults.enabled === true,
+            ...(performance && { onChange: resetMeasurements })
+        },
+        ...(performance && {
+            clientDiagnosticsMeasureCalls: {
+                type: "switch", title: "Mesurer les appels des modules pris en charge", default: false, onChange: resetMeasurements
+            },
+            clientDiagnosticsOrder: {
+                type: "select", title: "Ordre des mesures", options: orders,
+                default: orders.find(({ value }) => value === defaults.sortBy)?.value ?? "cpu"
+            },
+            clientDiagnosticsSlowThreshold: {
+                type: "select", title: "Seuil d’un appel lent", onChange: resetMeasurements,
+                options: slowCallThresholds.map(ms => ({ label: ms + " ms", value: String(ms) })),
+                default: String(slowCallThresholds.find(ms => ms === defaults.slowCallThresholdMs) ?? 16)
+            },
+            clientDiagnosticsOpenPerformance: { type: "button", title: performanceTitle, onPress() { void openPerformance(); } }
+        })
+    });
+    host.onUnload?.(() => { active = false; resetMeasurements(); });
+
+    async function openPerformance() {
+        if (!performance || !active || pending) return;
+        if (settings.clientDiagnosticsEnabled !== true || settings.clientDiagnosticsMeasureCalls !== true) {
+            ui.toast?.("Active la mesure des appels dans les réglages Midnightcord.");
+            return;
+        }
+        const order = orders.find(({ value }) => value === settings.clientDiagnosticsOrder)?.value ?? "cpu";
+        const rows = performance.rows(order);
+        const format = (ms: number) => ms.toFixed(ms < 10 ? 2 : 1) + " ms";
+        const text = [
+            "Temps JavaScript synchrone mesuré dans les appels de rendu et de transformation du texte.",
+            "",
+            ...rows.map(({ name, surface, count, total, peak, slow }) =>
+                `${name} · ${surface}\n${count} appel(s) · ${slow} lent(s) · ${format(total)} au total · ${format(peak)} au maximum`),
+            ...(!rows.length ? ["Aucun appel mesuré dans cette session."] : [])
+        ].join("\n");
+        pending = true;
+        const expected = revision;
+        try {
+            const choice = await ui.showSheet?.({ title: performanceTitle, text, options: ["Copier les mesures", "Réinitialiser", "Fermer"] });
+            if (!active || expected !== revision || settings.clientDiagnosticsEnabled !== true || settings.clientDiagnosticsMeasureCalls !== true) return;
+            if (choice === 0) ui.copy?.(text);
+            if (choice === 1) { resetMeasurements(); ui.toast?.("Mesures réinitialisées."); }
+        } catch { if (active) ui.toast?.("Impossible d’afficher les performances."); }
+        finally { pending = false; }
+    }
 
     return {
         title,
@@ -153,6 +222,6 @@ export function registerClientDiagnostics(
                     if (active) ui.toast?.("Impossible d’afficher le diagnostic Sunbird.");
                 } finally { pending = false; }
             }
-        }]
+        }, ...(performance ? [{ label: performanceTitle, onPress: openPerformance }] : [])]
     };
 }

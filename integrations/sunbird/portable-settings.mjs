@@ -66,6 +66,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     FastPing: "fastPingEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
+    AntiNickname: "antiNicknameEnabled",
     AutoZipper: "autoZipperEnabled",
     FixFileExtensions: "fixFileExtensionsEnabled",
     ForceOwnerCrown: "forceOwnerCrownEnabled",
@@ -172,6 +173,8 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ReverseImageSearch: "reverseImageSearchEnabled"
 }));
 
+export const slowCallThresholds = Object.freeze([8, 16, 33, 50, 100]);
+
 export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
     ServerInfo: { sorting: ["displayname", "username", "none"] },
@@ -185,6 +188,7 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     Translate: { receivedOutput: ["fr", "en", "es", "de", "it", "pt", "nl", "pl", "ja", "ko", "zh-CN", "zh"] },
     LastSeen: { language: ["en", "fr"] },
     UserMessagesPronouns: { pronounsFormat: ["LOWERCASE", "CAPITALIZED"] },
+    ClientDiagnostics: { sortBy: ["cpu", "calls"] },
     Quoter: { quoteFont: ["M PLUS Rounded 1c", "Open Sans", "Momo Signature", "Lora", "Merriweather"] },
     GoogleThat: { defaultEngine: [
         "Google", "Bing", "Yahoo", "DuckDuckGo", "Baidu", "Yandex", "Ecosia", "Ask", "AOL", "LetMeGoogleThatForYou"
@@ -258,6 +262,9 @@ export function isPortableMessageNotifierUsers(value) {
 
 /** @type {PortableSettingField[]} */
 export const portableSettingFields = [
+    { plugin: "ClientDiagnostics", option: "sortBy", key: "clientDiagnosticsOrder", choices: portableChoices.ClientDiagnostics.sortBy },
+    { plugin: "ClientDiagnostics", option: "slowCallThresholdMs", key: "clientDiagnosticsSlowThreshold",
+        validateNumber: value => slowCallThresholds.includes(value), nativeNumericSelect: true },
     { plugin: "UnitConverter", option: "enabled", key: "unitConverterEnabled" },
     { plugin: "UnitConverter", option: "myUnits", key: "unitConverterUnits", choices: portableChoices.UnitConverter.myUnits },
     ...Object.entries(booleanSettingKeys).map(([plugin, key]) => ({ plugin, option: "enabled", key })),
@@ -410,6 +417,7 @@ export const portableSettingFields = [
     { plugin: "AnonymiseFileNames", option: "consistent", key: "anonymiseFileNamesConsistent", validateText: isSafeFilenameStem },
     { plugin: "AnonymiseFileNames", option: "dateFormat", key: "anonymiseFileNamesDateFormat", validateText: isFilenameDateFormat },
     { plugin: "AnonymiseFileNames", option: "spoilerMessages", key: "anonymiseFileNamesSpoilerMessages" },
+    { plugin: "AntiNickname", option: "showToast", key: "antiNicknameShowToast" },
     { plugin: "MidnightcordAI", option: "temperature", key: "midnightcordAITemperature",
         validateNumber: value => [0, 0.2, 0.5, 0.7, 1].includes(value), nativeNumericSelect: true },
     { plugin: "Signature", option: "isEnabled", key: "signatureActive" },

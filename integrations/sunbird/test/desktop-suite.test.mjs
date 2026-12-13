@@ -15,7 +15,7 @@ async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
     nativeBridge, nativePageInput, visibleVoiceRows = false,
-    onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
+    onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice, userPanel
@@ -65,7 +65,7 @@ async function startFixture(entry, {
     const accountListeners = [];
     const registered = { channelBadges: 0, serverTooltip: 0 };
     function registerEvent(signal, listener) {
-        const previous = managedMessageAlerts ? events.get(signal) : undefined;
+        const previous = managedMessageAlerts || scopedDiscordPatch ? events.get(signal) : undefined;
         events.set(signal, previous ? (...args) => { previous(...args); listener(...args); } : listener);
     }
     const phoenix = {
@@ -121,7 +121,8 @@ async function startFixture(entry, {
             })
         },
         on(signal, listener) {
-            if (signal === "voiceStateUpdate" || (managedMessageAlerts && signal === "messageCreate")) registerEvent(signal, listener);
+            if (signal === "voiceStateUpdate" || (managedMessageAlerts && signal === "messageCreate")
+                || (scopedDiscordPatch && signal === "guildMemberUpdate")) registerEvent(signal, listener);
         },
         ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts || visibleVoiceRows) && {
             hook(signal, handlers) { registerEvent(signal, handlers.after); }
@@ -135,6 +136,7 @@ async function startFixture(entry, {
                 assert.ok(scopedDiscordRead, "The fixture must not consult Discord without a native action");
                 return scopedDiscordRead(...args);
             },
+            ...(scopedDiscordPatch && { patchForForeground: scopedDiscordPatch }),
             ...(cacheUi && { async reactingUsers() { assert.fail("The fixture must not read reactions without a choice"); } }),
             async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
         },
@@ -1459,6 +1461,38 @@ test("the native EventLogs settings start and display only verified timeouts of 
     await new Promise(resolve => setImmediate(resolve));
     refresh();
     assert.equal(f.privatePages.at(-1).sections[0].title, "Exclusion temporaire appliquée");
+});
+
+test("the built desktop bundle enrolls AntiNickname from native settings before any account-scoped write", async () => {
+    const guild = "323456789012345678";
+    const calls = [];
+    const records = new Map();
+    const currentNick = "Un pseudo de fixture";
+    const member = nick => ({ ok: true, status: 200, text: () => JSON.stringify({ user: { id: account }, nick }) });
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        guildUpdates: true, initialPreferences: { AntiNickname: { enabled: true, showToast: false } },
+        storage: { get(key) { return records.get(key); }, set(key, value) { records.set(key, value); } },
+        async scopedDiscordRead(id, path) { calls.push(["GET", id, path]); return member(currentNick); },
+        async scopedDiscordPatch(id, path, body) { calls.push(["PATCH", id, path, { ...body }]); return member(null); }
+    });
+    const event = { guild_id: guild, user: { id: account }, nick: currentNick };
+    assert.equal(f.values.antiNicknameEnabled, true);
+    assert.equal(f.values.antiNicknameShowToast, false);
+    assert.equal(f.descriptor.antiNicknameConfigureGuild.type, "button");
+    const menu = f.menuActions.find(entry => entry.label === "Configurer AntiNickname pour ce serveur");
+    assert.ok(menu?.visible({ target: "guild", id: guild, currentUserId: account }));
+    f.events.get("guildMemberUpdate")(event);
+    f.descriptor.antiNicknameConfigureGuild.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    assert.deepEqual([...records.get("anti-nickname:v1:" + account).guilds], [guild]);
+
+    f.events.get("guildMemberUpdate")(event);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [
+        ["GET", account, `/guilds/${guild}/members/${account}`],
+        ["PATCH", account, `/guilds/${guild}/members/@me`, { nick: null }]
+    ]);
 });
 
 test("the native role and stream actions use the account-bound reader after activating the restored modules", async () => {
