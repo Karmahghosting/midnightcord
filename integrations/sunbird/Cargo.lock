@@ -301,6 +301,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-reply-timestamp"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-secret-guard"
 version = "0.1.0"
 dependencies = [

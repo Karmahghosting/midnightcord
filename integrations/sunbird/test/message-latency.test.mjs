@@ -13,7 +13,8 @@ import { registerMessageLatency } from "../message-latency.mts";
 const sent = 375_000_000_000;
 const legacyAndroidOffset = 1_471_228_928;
 const snowflake = time => (BigInt(time) << 22n).toString();
-const latencyCacheSql = readFileSync(new URL("../message-latency/src/cache.sql", import.meta.url), "utf8");
+const latencyCacheSql = readFileSync(new URL("../rendered-message-scope.sql", import.meta.url), "utf8")
+    + readFileSync(new URL("../message-latency/src/cache.sql", import.meta.url), "utf8");
 
 test("the WASM badge reads only visible message metadata from the verified foreground cache", t => {
     const db = new DatabaseSync(":memory:");

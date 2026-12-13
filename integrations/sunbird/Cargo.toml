@@ -25,6 +25,7 @@ members = [
     "quick-mention",
     "quiet-hours",
     "repeat-messages",
+    "reply-timestamp",
     "secret-guard",
     "server-info",
     "silent-message-prefix",
