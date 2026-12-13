@@ -113,7 +113,7 @@ test("Sunbird restores the separate encrypted QuickCSS item from the real loopba
     assert.deepEqual(reads, [manifestPath, quickCssPath]);
 });
 
-test("native QuickCSS-only sending creates and updates only its item in the real loopback API", { timeout: 5000 }, async t => {
+test("native QuickCSS-only sending without commands creates and updates only its item in the real loopback API", { timeout: 5000 }, async t => {
     const { request, transport } = await localCloud(t);
     const key = createCloudKey();
     const owner = "123456789012345678";
@@ -144,7 +144,6 @@ test("native QuickCSS-only sending creates and updates only its item in the real
             return { status: response.status, ok: response.ok, text: () => content };
         },
         sleep: () => new Promise(() => {}),
-        commands: { register() {} },
         themes: { quickCss: () => quickCss },
         async prepareNonceSource() { return () => randomBytes(12); },
         prepareInitialSettings: () => assert.fail("This scope cannot access settings"),

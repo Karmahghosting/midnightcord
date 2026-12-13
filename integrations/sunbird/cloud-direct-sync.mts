@@ -78,8 +78,8 @@ interface Host {
     fetch: Parameters<typeof createSunbirdCloudJsonClient>[0];
     fetchBytes?: ThemeCatalogueHost["fetchBytes"];
     sleep(ms: number): Promise<void>;
-    commands: {
-        register(command: {
+    commands?: {
+        register?(command: {
             name: string;
             description: string;
             options: { name: string; type: "attachment"; required: true; description: string; }[];
@@ -1463,13 +1463,18 @@ export function registerSunbirdCloudDirect<Baseline>(
             const profile = accountId ? remembered?.read(accountId) : undefined;
             const canCreate = Boolean(!profile && remembered && host.createKey && host.prepareNonceSource && host.ui.copy);
             const primary = profile ? "Reprendre la synchronisation" : canCreate ? "Créer une clé" : undefined;
+            const choose = host.ui.chooseLocalFile;
+            const pairingCommand = typeof host.commands?.register === "function";
+            const associate = typeof choose === "function" || pairingCommand
+                ? (profile ? "Associer une autre clé" : "Associer une clé existante") : undefined;
             const options = [
-                ...(primary ? [primary] : []), profile ? "Associer une autre clé" : "Associer une clé existante",
+                ...(primary ? [primary] : []), ...(associate ? [associate] : []),
                 ...(profile?.paused ? [unlinkTitle] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
             if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
             else if (profile) description = "Une clé Cloud est enregistrée pour ce compte Discord. Tu peux reprendre la synchronisation sur cet appareil.";
+            else if (!associate && !primary) description = "Cette version de Sunbird ne permet pas encore de choisir un fichier de clé Cloud.";
             const selection = await host.ui.showSheet({
                 title: "Configurer le Cloud",
                 text: description,
@@ -1482,13 +1487,13 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await unlinkPaused(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
-            } else if (selection === (primary ? 1 : 0)) {
+            } else if (associate && selection === options.indexOf(associate)) {
                 const selectedAccount = accountId ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
-                const choose = host.ui.chooseLocalFile;
                 if (selectedAccount && typeof choose === "function") {
                     await chooseExistingKey(ticket, selectedAccount, choose.bind(host.ui));
                     return;
                 }
+                if (!pairingCommand) return status("Compte Discord indisponible.");
                 const copyCommand = await host.ui.showSheet({
                     title: "Associer une clé existante",
                     text: "Utilise la commande locale /midnightcord-cloud-direct et sélectionne un fichier contenant uniquement ta clé de récupération.",
@@ -1537,7 +1542,7 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (active() && action) await action.onPress();
     }
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-cloud-direct",
         description: "Synchroniser les réglages chiffrés directement avec Midnightcord Cloud",
         options: [{ name: "fichier", type: "attachment", required: true, description: "Fichier local contenant uniquement la clé Cloud Midnightcord" }],

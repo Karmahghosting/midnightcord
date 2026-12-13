@@ -33,8 +33,8 @@ interface CommandContext {
     reply(text: string): string;
 }
 interface Host {
-    commands: {
-        register(command: {
+    commands?: {
+        register?(command: {
             name: string;
             description: string;
             options: { name: string; type: "text"; required: true; minLength: number; maxLength: number; description: string; }[];
@@ -161,7 +161,7 @@ export function registerSunbirdCloudLoopback<Baseline>(
         }
     }
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-cloud-demarrer",
         description: "Associer le compagnon Cloud local à cette session Sunbird",
         options: [{ name: "code", type: "text", required: true, minLength: 48, maxLength: 48, description: "Code de session du compagnon local" }],

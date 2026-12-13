@@ -24,7 +24,7 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false } = {}) {
+function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false, commandsAvailable = true } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -63,7 +63,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
             for (const [key, option] of Object.entries(schema)) if (option.type === "switch") settings[key] = option.default;
             return settings;
         } },
-        commands: { register(spec) { command = spec; return () => { removed++; }; } },
+        ...(commandsAvailable && { commands: { register(spec) { command = spec; return () => { removed++; }; } } }),
         stores: { async sql(query, ...args) {
             const rows = db.prepare(query).all(...args).map(row => ({ ...row }));
             queries.push({ args, rows });
@@ -134,7 +134,8 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
     owner();
     setChannel();
     return {
-        settings, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor, run, flush, owner, setChannel, event, cache,
+        settings, schema, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor,
+        run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
         push(eventOptions = event(), ok = true) { hooks.get(gateway.messageCreate)(eventOptions, ok); },
@@ -993,6 +994,21 @@ test("mounts the optional EventLogs header shortcut only while enabled and revok
     third.onPress();
     await f.flush();
     assert.equal(f.sheets.length, 1);
+});
+
+test("starts and reads an authenticated native mention journal from Settings without local commands", async t => {
+    const f = fixture(t, { commandsAvailable: false });
+    f.set(true);
+    f.schema.eventLogsMentionsOpen.onPress();
+    await f.flush();
+    assert.equal(f.sheets.length, 1);
+    assert.equal(f.last().title, "Journal des mentions");
+    const mention = f.event();
+    f.cache(mention);
+    f.push(mention);
+    await f.flush();
+    const snapshot = await f.descriptor.timeline(account);
+    assert.deepEqual(snapshot.rows.map(row => row.title), ["Mention directe"]);
 });
 
 test("acknowledges only a rendered unread page and exports the remaining verified mentions", async t => {

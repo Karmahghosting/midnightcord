@@ -58,8 +58,8 @@ type SaveLocalFile = (file: { filename: string; data: Uint8Array; }) => Promise<
     "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed"
 >;
 interface Host {
-    commands: {
-        register(command: {
+    commands?: {
+        register?(command: {
             name: string;
             description: string;
             options: ({
@@ -712,7 +712,7 @@ export function registerCloudSettingsImport(
     } : undefined;
     let direct: ReturnType<typeof registerSunbirdCloudDirect> | undefined;
     let firstRun: ReturnType<typeof registerSunbirdCloudFirstRun>;
-    const sync = cloudHost
+    const sync = cloudHost && typeof cloudHost.commands?.register === "function"
         ? registerSunbirdCloudLoopback(cloudHost, isActiveAccount, () => capture(false, portableSettingFields), reconcile,
             () => !direct?.isActive() && !pending)
         : undefined;
@@ -1027,7 +1027,7 @@ export function registerCloudSettingsImport(
         } finally { restore.finish(); }
     } : undefined;
 
-    host.commands.register({
+    host.commands?.register?.({
         name: "midnightcord-restaurer",
         description: "Restaurer des réglages, du QuickCSS ou un thème déjà installé depuis un export JSON",
         options: [{ name: "fichier", type: "attachment", description: "Export JSON Midnightcord ou Vencord", required: true }],
@@ -1054,7 +1054,9 @@ export function registerCloudSettingsImport(
     return {
         title,
         description: importExport ? "Sélectionne Importer un export dans les paramètres Midnightcord pour restaurer un export JSON."
-            : "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord.",
+            : typeof host.commands?.register === "function"
+                ? "Sélectionne /midnightcord-restaurer dans Sunbird pour ouvrir un export JSON Midnightcord ou Vencord."
+                : "Ouvre les réglages Cloud ou copie les réglages compatibles de cette installation.",
         importExport,
         saveExport,
         migrateVencord,

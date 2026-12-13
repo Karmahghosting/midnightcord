@@ -37,7 +37,7 @@ interface Host {
         eventLogsMentionsOpen: { type: "button"; title: string; onPress(): void; };
         eventLogsMentionsClear: { type: "button"; title: string; onPress(): void; };
     }): { readonly eventLogsMentionsEnabled: boolean; readonly eventLogsMentionsHeader?: boolean; }; };
-    commands?: { register(command: {
+    commands?: { register?(command: {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
     }): void | (() => void); };
@@ -229,7 +229,7 @@ LIMIT 1`;
 export function registerEventLogsMentions(host: Host) {
     const { gateway, ui, commands, stores } = host;
     if (!gateway?.messageCreate || typeof host.hook !== "function" || typeof stores?.sql !== "function"
-        || typeof commands?.register !== "function" || typeof ui.currentPlace !== "function"
+        || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
@@ -751,7 +751,7 @@ export function registerEventLogsMentions(host: Host) {
         }
     }
 
-    const removeCommand = commands.register({
+    const removeCommand = commands?.register?.({
         name: "midnightcord-mentions", description: "Gérer le journal des mentions directes du salon actif",
         subcommands: [
             { name: "demarrer", description: "Démarrer le journal du salon actif" },

@@ -114,8 +114,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let migrateVencord;
     let openGifTeams;
     let commandPalette;
-    const canRegisterCloud = typeof host.commands?.register === "function" && typeof host.onAccountSwitch === "function"
-        && typeof host.onUnload === "function";
+    const canRegisterCloud = typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function";
     const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
     const definitions = {
         midnightcordPlugins: {
