@@ -267,23 +267,27 @@ test("a denied final theme revision check reaches the Cloud session owner", asyn
     assert.deepEqual(f.toasts, []);
 });
 
-async function checkNativeThemeDownload(t, disabled) {
+async function checkNativeThemeDownload(t, disabled, online = false) {
     const { checksumBytes, createCloudKey, deriveCloudAuthorization, encryptCloudPayload } = classicCrypto;
     const account = "123456789012345678";
     const key = createCloudKey();
     const authorization = "Bearer " + await deriveCloudAuthorization(key);
     const candidate = "Forest.theme.css";
     const ciphertext = await encryptCloudPayload(key, JSON.stringify({
-        settings: { enabledThemes: disabled ? [] : [candidate], plugins: { UnitConverter: { myUnits: "metric" } } }
+        settings: {
+            enabledThemes: disabled ? [] : [candidate], plugins: { UnitConverter: { myUnits: "metric" } },
+            ...(online && { enabledThemeLinks: ["https://themes.equicord.org/api/42"] })
+        }
     }));
     const checksum = await checksumBytes(ciphertext);
     const reviewed = { ...settings, checksum, size: ciphertext.byteLength, etag: `"${settings.version}-${checksum}"` };
     const paths = [];
     const toasts = [];
     const applied = [];
+    const installed = [];
     let activeAccount = account;
     let activeTheme = "Ocean.theme.css";
-    const action = disabled ? "Désactiver le thème de base" : "Activer " + candidate;
+    const action = online ? "Installer le thème n°42" : disabled ? "Désactiver le thème de base" : "Activer " + candidate;
     const expectedTheme = disabled ? null : candidate;
     let keyCommand;
     const direct = registerSunbirdCloudDirect({
@@ -302,18 +306,27 @@ async function checkNativeThemeDownload(t, disabled) {
                 ? { schema: 1, entries: [reviewed] }
                 : { entry: reviewed, data: Buffer.from(ciphertext).toString("base64url") }) };
         },
+        ...(online && { async fetchBytes(url, options) {
+            assert.equal(url, "https://themes.equicord.org/api/download/42");
+            assert.deepEqual(options, { maxBytes: 1024 * 1024 });
+            return { status: 200, body: Buffer.from("body { color: red; }") };
+        } }),
         themes: {
             supported: () => true,
             list: () => ["Ocean.theme.css", candidate].map(id => ({ id, name: id, active: id === activeTheme })),
             apply(id) { activeTheme = id; applied.push(id); },
-            clear() { activeTheme = null; applied.push(null); }
+            clear() { activeTheme = null; applied.push(null); },
+            ...(online && { async installLocalCssForForeground(owner, filename, data) {
+                installed.push([owner, filename, Buffer.from(data).toString()]);
+                return "installed";
+            } })
         },
         prepareSettingsDownload() { assert.fail("Only a local theme was chosen."); },
         ui: {
             currentPlace: () => ({ currentUserId: activeAccount }),
             toast: message => toasts.push(message),
             async showSheet({ options }) {
-                for (const label of ["Transferts manuels", "Thèmes installés", action]) {
+                for (const label of ["Transferts manuels", online ? "Thèmes Equicord" : "Thèmes installés", action]) {
                     if (options.includes(label)) return options.indexOf(label);
                 }
                 assert.fail("Unexpected Cloud dialog");
@@ -327,18 +340,58 @@ async function checkNativeThemeDownload(t, disabled) {
     assert.ok(receive);
     assert.deepEqual(paths, []);
     await receive.onPress();
-    assert.deepEqual(paths, ["/v1/cloud/manifest", "/v1/cloud/data/settings", "/v1/cloud/manifest"]);
-    assert.deepEqual(applied, [expectedTheme]);
-    assert.match(toasts.at(-1), disabled ? /Thème de base désactivé.*v4/u : /Thème activé.*v4/u);
+    const expectedPaths = ["/v1/cloud/manifest", "/v1/cloud/data/settings", "/v1/cloud/manifest"];
+    if (online) expectedPaths.push("/v1/cloud/manifest");
+    assert.deepEqual(paths, expectedPaths);
+    assert.deepEqual(applied, online ? [] : [expectedTheme]);
+    assert.deepEqual(installed, online ? [[account, "equicord-42.theme.css", "body { color: red; }"]] : []);
+    assert.match(toasts.at(-1), online ? /Thème Equicord installé/u : disabled ? /Thème de base désactivé.*v4/u : /Thème activé.*v4/u);
     activeAccount = "223456789012345678";
     await receive.onPress();
-    assert.equal(paths.length, 3);
-    assert.deepEqual(applied, [expectedTheme]);
+    assert.deepEqual(paths, expectedPaths);
+    assert.deepEqual(applied, online ? [] : [expectedTheme]);
 }
 
 test("the native Cloud download action restores an installed theme independently of QuickCSS and settings", async t => {
     await t.test("activates an installed theme", child => checkNativeThemeDownload(child, false));
     await t.test("clears the base theme from an authenticated disabled snapshot", child => checkNativeThemeDownload(child, true));
+    await t.test("installs a published Equicord link from the encrypted Classic backup", child => checkNativeThemeDownload(child, false, true));
+});
+
+test("Cloud restores only exact Equicord references and rechecks the revision and foreground after downloading", async t => {
+    const account = "123456789012345678";
+    for (const mode of ["success", "cancel", "account", "revision", "invalid"]) await t.test(mode, async () => {
+        const f = themeFixture({
+            themeSettings: {
+                enabledThemeLinks: [
+                    "https://themes.equicord.org/api/42", "https://themes.equicord.org/api/download/42",
+                    "https://themes.equicord.org/api/12?unsigned=fixture", "https://themes.equicord.org.evil.test/api/92",
+                    "https://example.test/api/96"
+                ],
+                themeLinks: ["https://themes.equicord.org/api/71"]
+            },
+            revisions: mode === "revision" ? [[settings], [settings], [entry("settings", 5)]] : [[settings]],
+            answers: [2, mode === "cancel" ? 2 : 1]
+        });
+        const fetched = [], installed = [];
+        let foreground = true;
+        f.options.accountId = account;
+        f.options.onlineThemes = {
+            async fetchBytes(url) {
+                fetched.push(url);
+                if (mode === "account") foreground = false;
+                return { status: 200, body: Buffer.from(mode === "invalid" ? "<html>Error" : "body { color: red; }") };
+            },
+            async install(...args) { installed.push(args); return "installed"; },
+            foreground: () => foreground
+        };
+        assert.equal(await f.run(), undefined);
+        assert.deepEqual(f.sheets[1].options, ["Installer le thème n°42", "Installer le thème n°71", "Annuler"]);
+        assert.deepEqual(fetched, mode === "cancel" ? [] : ["https://themes.equicord.org/api/download/71"]);
+        assert.deepEqual(installed.map(([owner, filename]) => [owner, filename]), mode === "success" ? [[account, "equicord-71.theme.css"]] : []);
+        assert.equal(f.readTheme(), "Ocean.theme.css");
+        if (mode === "revision") assert.match(f.toasts.at(-1), /sauvegarde Cloud a changé/u);
+    });
 });
 
 test("receiving QuickCSS previews the remote sheet and writes it against the original local bytes only", async () => {

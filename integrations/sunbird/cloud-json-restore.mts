@@ -11,6 +11,7 @@ import { createSunbirdCloudJsonClient, maxSunbirdCloudQuickCssBytes, SunbirdClou
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
+import { readEquicordThemeReferences } from "./theme-library-catalogue.mts";
 import { readClassicTagSettings, tagField } from "./custom-command-tags.mts";
 import { mergeClassicPinDmsAccount, pinDmsCloudField, readClassicPinDmsAccount, readCloudPinDmsSetting } from "./pin-dms-archive.mts";
 import { readTextReplaceFileSettings } from "./text-replace-rule-settings.mts";
@@ -101,9 +102,11 @@ function settingsSnapshot(backup: unknown, accountId?: string) {
             const links = settings[key];
             return !Object.hasOwn(settings, key) || (Array.isArray(links) && links.length === 0);
         });
+    const equicordThemes = readEquicordThemeReferences(settings.enabledThemeLinks, settings.themeLinks);
     return {
         preferences,
         enabledThemes: readSunbirdThemeSelection(settings.enabledThemes),
+        ...(equicordThemes.length && { equicordThemes }),
         ...(baseThemeDisabled && { baseThemeDisabled: true as const }),
         ...(unsupportedSettings.length && { unsupportedSettings })
     };

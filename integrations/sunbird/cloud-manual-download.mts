@@ -6,10 +6,11 @@
 import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import type { createSunbirdCloudCrypto } from "./cloud-crypto.mjs";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
-import { prepareVencordThemeImport, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
+import { prepareVencordThemeImport, type InstallLocalCss, type VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { type createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { readSunbirdCloudJsonQuickCss, readSunbirdCloudSettingsSnapshot } from "./cloud-json-restore.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
+import { fetchEquicordThemeCss, type ThemeCatalogueHost } from "./theme-library-catalogue.mts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
 import { clockMinutes, isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
 
@@ -32,6 +33,11 @@ interface DownloadOptions {
     crypto: Crypto;
     themes?: Partial<SunbirdQuickCssHost>;
     installedThemes?: Partial<VencordInstalledThemeHost>;
+    onlineThemes?: {
+        fetchBytes: NonNullable<ThemeCatalogueHost["fetchBytes"]>;
+        install: InstallLocalCss;
+        foreground(): boolean;
+    };
     onlyWasm?: boolean;
     onlyQuickCss?: true;
     accountId?: string;
@@ -48,6 +54,51 @@ interface DownloadOptions {
 
 const title = "Recevoir maintenant";
 const changedRemote = "La sauvegarde Cloud a changé. Relance la réception pour examiner la nouvelle version.";
+const onlineThemesLabel = "Thèmes Equicord";
+const onlineThemePageSize = 6;
+
+async function restoreOnlineTheme(
+    accountId: string, ids: string[], host: NonNullable<DownloadOptions["onlineThemes"]>, ui: DownloadOptions["ui"],
+    active: () => boolean, verifyLatest: () => Promise<boolean>, version: string
+) {
+    const pageTitle = onlineThemesLabel + " Cloud · " + version;
+    const current = () => active() && host.foreground();
+    if (!current()) return;
+    if (!ids.length) return ui.toast("Cette sauvegarde ne contient aucun thème du catalogue Equicord.");
+    let offset = 0;
+    while (current()) {
+        const page = ids.slice(offset, offset + onlineThemePageSize);
+        const options = page.map(id => "Installer le thème n°" + id);
+        const previous = offset > 0 ? options.push("Page précédente") - 1 : -1;
+        const next = offset + page.length < ids.length ? options.push("Page suivante") - 1 : -1;
+        const choice = await ui.showSheet({
+            title: pageTitle,
+            text: "Choisis une référence de la sauvegarde à télécharger depuis themes.equicord.org. Le thème sera disponible dans la bibliothèque pour être activé.",
+            options: [...options, "Annuler"]
+        });
+        if (!current()) return;
+        const id = page[choice];
+        if (id) {
+            if (!await verifyLatest() || !current()) return;
+            const css = await fetchEquicordThemeCss(host.fetchBytes, id, current);
+            if (!current()) return;
+            if (!css) return ui.toast("Impossible de lire ce thème Equicord.");
+            if (!await verifyLatest() || !current()) return;
+            const result = await host.install(accountId, "equicord-" + id + ".theme.css", css);
+            if (!current() || result === "cancelled") return;
+            ui.toast({
+                installed: "Thème Equicord installé. Tu peux l’activer depuis la bibliothèque.",
+                exists: "Un thème est déjà installé sous ce nom.",
+                invalid: "Ce fichier CSS n’est pas compatible avec Sunbird.",
+                failed: "Impossible d’installer le thème Equicord."
+            }[result]);
+            return;
+        }
+        if (choice >= 0 && choice === previous) offset -= onlineThemePageSize;
+        else if (choice >= 0 && choice === next) offset += onlineThemePageSize;
+        else return;
+    }
+}
 const maxCssPreview = 1_200;
 
 function getQuickCssHost(themes: DownloadOptions["themes"]) {
@@ -96,7 +147,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
 }
 
 export async function runManualCloudDownload({
-    cloud, crypto, themes, installedThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, onlyQuickCss, accountId,
+    cloud, crypto, themes, installedThemes, onlineThemes, prepareSettingsDownload, prepareWasmRestore, onlyWasm = false, onlyQuickCss, accountId,
     isWasmActive, setWasmCleanup, ui, active
 }: DownloadOptions): Promise<DownloadReceipt | void> {
     let restoringWasm = onlyWasm;
@@ -115,7 +166,8 @@ export async function runManualCloudDownload({
             { label: "Réglages", entry: settingsEntry, kind: "settings" as const },
             { label: "QuickCSS", entry: quickCss && entries.find(entry => entry.key === "quickCss"), kind: "css" as const },
             wasmChoice,
-            { label: "Thèmes installés", entry: themeEntry, kind: "themes" as const }
+            { label: "Thèmes installés", entry: themeEntry, kind: "themes" as const },
+            { label: onlineThemesLabel, entry: accountId && onlineThemes?.foreground() ? settingsEntry : undefined, kind: "onlineThemes" as const }
         ]).flatMap(({ label, entry, kind }) => entry ? [{ label, entry, kind }] : []);
         if (!choices.length) {
             if (onlyWasm) return ui.toast("Aucune sauvegarde de réglages Cloud disponible pour les modules Rust.");
@@ -155,8 +207,11 @@ export async function runManualCloudDownload({
         let wasmPlans: SunbirdWasmRestore[] = [];
         let css: string | undefined;
         if (entry.key === "settings") {
-            const { preferences, enabledThemes, baseThemeDisabled } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry, accountId);
+            const { preferences, enabledThemes, baseThemeDisabled, equicordThemes } = await readSunbirdCloudSettingsSnapshot(cloud, session, entry, accountId);
             if (!activeForSelection()) return;
+            if (kind === "onlineThemes" && accountId && onlineThemes) {
+                return await restoreOnlineTheme(accountId, equicordThemes ?? [], onlineThemes, ui, activeForSelection, verifyLatest, version);
+            }
             if (kind === "themes") {
                 const theme = prepareVencordThemeImport(installedThemes, {
                     ids: enabledThemes ?? [], malformed: false, online: false, baseThemeDisabled

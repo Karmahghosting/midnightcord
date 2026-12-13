@@ -75,6 +75,7 @@ interface Host {
     fetch?(url: string, init: { method: "GET" | "PUT" | "DELETE"; headers: Record<string, string>; body?: string; }): Promise<{
         status: number; ok: boolean; text(): string;
     }>;
+    fetchBytes?: Parameters<typeof registerSunbirdCloudDirect>[0]["fetchBytes"];
     sleep?(ms: number): Promise<void>;
     themes?: Parameters<typeof registerSunbirdCloudDirect>[0]["themes"] & Partial<VencordInstalledThemeHost> & {
         installLocalCssForForeground?: InstallLocalCss;
@@ -711,6 +712,7 @@ export function registerCloudSettingsImport(
         direct = registerSunbirdCloudDirect(
             {
                 ...cloudHost, themes: host.themes, prepareNonceSource: nativeCloud?.prepareNonceSource, createKey: nativeCloud?.createKey,
+                fetchBytes: host.fetchBytes?.bind(host),
                 remembered, prepareInitialSettings, prepareSettingsDownload, prepareWasmRestore, automaticWasmSettings,
                 pinDmsReceiveEnabled: pinDms && shouldReceivePins,
                 onConfigured: () => firstRun?.markHandled()

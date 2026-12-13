@@ -7,7 +7,7 @@ import type { CloudManifestEntry } from "../../src/api/SettingsSync/types.js";
 import { createSunbirdCloudCrypto, decodeSunbirdCloudText } from "./cloud-crypto.mjs";
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { prepareSunbirdQuickCss, type SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
-import type { VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
+import type { InstallLocalCss, VencordInstalledThemeHost } from "./cloud-file-themes.mjs";
 import { createSunbirdCloudJsonClient, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
 import { createSunbirdCloudJsonSettings, readSunbirdCloudSettingsSnapshot, restoreSunbirdCloudJsonRevision, writeSunbirdCloudJsonSettings } from "./cloud-json-restore.mjs";
 import { runManualCloudDownload, type SunbirdDownloadedSetting } from "./cloud-manual-download.mjs";
@@ -21,6 +21,7 @@ import type { SunbirdGifTeamsCloudAccess } from "./gif-teams-cloud.mjs";
 import { pinDmsCloudField } from "./pin-dms-archive.mts";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferences } from "./preferences.ts";
+import type { ThemeCatalogueHost } from "./theme-library-catalogue.mts";
 import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
 
 const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
@@ -64,6 +65,7 @@ interface CommandContext {
 
 interface Host {
     fetch: Parameters<typeof createSunbirdCloudJsonClient>[0];
+    fetchBytes?: ThemeCatalogueHost["fetchBytes"];
     sleep(ms: number): Promise<void>;
     commands: {
         register(command: {
@@ -73,7 +75,7 @@ interface Host {
             execute(args: string, context: CommandContext): Promise<void>;
         }): void;
     };
-    themes?: Partial<SunbirdQuickCssHost & VencordInstalledThemeHost>;
+    themes?: Partial<SunbirdQuickCssHost & VencordInstalledThemeHost> & { installLocalCssForForeground?: InstallLocalCss; };
     prepareNonceSource?(): Promise<SunbirdCloudNonceSource>;
     createKey?(isCurrent: () => boolean): Promise<string>;
     onConfigured?(): void;
@@ -767,11 +769,19 @@ export function registerSunbirdCloudDirect<Baseline>(
                 else checkpoint.progress.record("quickCss", result.css);
                 await checkpoint.save(result.revision);
             } else {
+                const onlineThemes = typeof host.fetchBytes === "function" && typeof themes?.installLocalCssForForeground === "function"
+                    ? {
+                        fetchBytes: host.fetchBytes.bind(host),
+                        install: themes.installLocalCssForForeground.bind(themes),
+                        foreground: () => isSessionForeground(current)
+                    }
+                    : undefined;
                 const result = await runManualCloudDownload({
                     cloud, crypto, themes: current.manual || current.css ? themes : undefined, prepareWasmRestore, onlyWasm,
                     accountId: current.accountId,
                     ...(!current.settings && { onlyQuickCss: true }),
                     installedThemes: isSessionForeground(current) ? themes : undefined,
+                    onlineThemes,
                     prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, current.accountId),
                     isWasmActive: () => isSessionForeground(current),
                     setWasmCleanup(close) { current.cancelWasmRestore = close; },

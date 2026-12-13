@@ -33,6 +33,7 @@ export interface ThemeCatalogueHost {
 const origin = "https://themes.equicord.org";
 const maxCatalogueBytes = 8 * 1024 * 1024;
 const maxCssBytes = 1024 * 1024;
+const equicordThemeId = /^[1-9]\d{0,14}(?![\s\S])/u;
 const pageSize = 6;
 const maxQuery = 80;
 const categories: [string, Filter][] = [["Tout", "all"], ["Thèmes", "theme"], ["Extraits CSS", "snippet"], ["Les plus aimés", "popular"]];
@@ -41,6 +42,31 @@ const activationFilters: [string, Filter][] = [["Actifs", "active"], ["Inactifs"
 
 function fields(value: unknown) {
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function readEquicordThemeReferences(...sources: unknown[]) {
+    const ids = new Set<string>();
+    for (const list of sources) {
+        if (!Array.isArray(list) || list.length > 100) continue;
+        for (const url of list) {
+            if (typeof url !== "string" || url.length > 80) continue;
+            const match = /^https:\/\/themes\.equicord\.org\/api\/(?:download\/)?([1-9]\d{0,14})(?![\s\S])/u.exec(url);
+            if (match) ids.add(match[1]);
+            if (ids.size >= 100) return [...ids];
+        }
+    }
+    return [...ids];
+}
+
+export async function fetchEquicordThemeCss(
+    fetchBytes: NonNullable<ThemeCatalogueHost["fetchBytes"]>, id: string, active: () => boolean
+) {
+    if (!active() || !equicordThemeId.test(id)) return;
+    const { status, body } = await fetchBytes(origin + "/api/download/" + id, { maxBytes: maxCssBytes });
+    if (!active() || status !== 200 || !(body instanceof Uint8Array) || !body.length || body.length > maxCssBytes) return;
+    const text = decodeSunbirdCloudText(body).trim();
+    if (!text || text.includes("\0") || text.startsWith("<")) return;
+    return body;
 }
 
 function displayText(value: unknown, limit: number) {
@@ -243,11 +269,9 @@ export function createSunbirdThemeCatalogue(
                         text: "Ajouter « " + theme.name + " » à la bibliothèque de thèmes installés ? Tu pourras l’activer depuis cette bibliothèque.",
                         options: ["Installer", "Annuler"]
                     }) !== 0 || !visible())) return;
-                    const { status, body } = await fetch(origin + "/api/download/" + theme.id, { maxBytes: maxCssBytes });
+                    const body = await fetchEquicordThemeCss(fetch, theme.id, visible);
                     if (!visible()) return;
-                    if (status !== 200 || !(body instanceof Uint8Array) || !body.length || body.length > maxCssBytes) throw new Error();
-                    const text = decodeSunbirdCloudText(body).trim();
-                    if (!text || text.includes("\0") || text.startsWith("<")) throw new Error();
+                    if (!body) throw new Error();
                     const filename = "equicord-" + theme.id + ".theme.css";
                     if (install) {
                         const result = await install.run(install.account, filename, body);

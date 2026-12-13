@@ -491,6 +491,8 @@ Choisis **Transferts manuels** dans `/midnightcord-cloud-direct` pour ouvrir une
 
 Dans **Télécharger du Cloud**, choisis **Thèmes installés** pour activer un thème de base qui figure déjà sur cet appareil et dans la sauvegarde. Si la sauvegarde indique explicitement qu’aucun thème n’était actif, tu peux désactiver le thème de base après confirmation. Midnightcord revérifie la version chiffrée et le thème local avant le changement. Les réglages et le QuickCSS se restaurent depuis leurs propres options.
 
+Sur Windows avec le SDK qui fournit l’installation native, **Thèmes Equicord** retrouve les références du catalogue dans la sauvegarde Classic. Choisis le thème à télécharger et à installer dans Sunbird. Midnightcord vérifie la version Cloud et le compte actif avant l’installation. Active ensuite le thème depuis la bibliothèque.
+
 **Sauvegarder ma sélection de thème** affiche les fichiers de thèmes activés dans la sauvegarde avant de remplacer cette liste par le thème installé et actif sur cet appareil, ou par une liste vide. Les thèmes en ligne et le QuickCSS restent dans la sauvegarde.
 
 **Historique Cloud** liste les révisions disponibles pour les réglages et, si la session l’inclut, pour le QuickCSS. En mode bidirectionnel, tu peux restaurer une ancienne révision après confirmation. Toute la sauvegarde sélectionnée devient la nouvelle version du Cloud. Sunbird applique les réglages pris en charge sur cet appareil. Si un autre appareil modifie la sauvegarde pendant la confirmation, la restauration s’arrête.
