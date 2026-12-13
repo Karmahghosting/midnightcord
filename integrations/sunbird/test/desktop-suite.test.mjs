@@ -17,7 +17,7 @@ async function startFixture(entry, {
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -189,7 +189,7 @@ async function startFixture(entry, {
                 return () => { notification.dismissed = true; };
             },
             toast() {},
-            choose() { assert.fail("This fixture must not open a file choice"); },
+            choose(options) { if (nativeChoice) return nativeChoice(options); assert.fail("This fixture must not open a file choice"); },
             copy(value) { clipboard.push(value); if (value.startsWith("{")) copies.push(JSON.parse(value)); },
             async showSheet(options) { sheets.push(options); return 0; }
         }
@@ -435,6 +435,46 @@ test("the built desktop bundle exposes the native event journals and restores La
         ?.render({ currentUserId: account, userId: "523456789012345678" }), null);
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
+});
+
+test("the built desktop bundle exposes the on-demand Discord history export in native settings", async () => {
+    const channelId = "223456789012345678";
+    const requests = [];
+    const files = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        initialSettings: { exportDmEnabled: true },
+        readPlace: () => ({ channelId, currentUserId: account }),
+        nativeChoice(options) {
+            assert.equal(options.title, "Format de l’export du DM");
+            return 1;
+        },
+        readStore(sql, id, key, channel, guild) {
+            assert.match(sql, /SELECT 'verified' AS result FROM scope/u);
+            assert.deepEqual([id, key, channel, guild], [account, "0".repeat(20) + ":" + channelId.padStart(20, "0"), channelId, ""]);
+            return [{ result: "verified" }];
+        },
+        scopedDiscordRead(id, path) {
+            requests.push([id, path]);
+            return { status: 200, ok: true, text: () => JSON.stringify([{
+                id: "323456789012345678", channel_id: channelId, type: 0, content: "Bonjour du DM",
+                author: { username: "fixture" }
+            }]) };
+        },
+        saveLocalFile(file) {
+            files.push({ name: file.filename, document: JSON.parse(Buffer.from(file.data).toString()) });
+            return "saved";
+        }
+    });
+    assert.equal(f.descriptor.exportDmHistoryOpen.type, "button");
+    assert.equal(f.queryCalls.length, 0);
+    assert.equal(requests.length, 0);
+    f.descriptor.exportDmHistoryOpen.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [[account, `/channels/${channelId}/messages?limit=100`]]);
+    assert.match(files[0].name, /^midnightcord-dm-\d{4}-\d{2}-\d{2}-historique-recent\.json$/u);
+    assert.equal(files[0].document.source, "discord-history");
+    assert.equal(files[0].document.channelId, channelId);
+    assert.equal(files[0].document.messages[0].content, "Bonjour du DM");
 });
 
 test("the built desktop bundle restores FastPing and inserts a mention through the scoped native draft API", async () => {
