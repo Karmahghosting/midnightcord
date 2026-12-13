@@ -33,6 +33,7 @@ members = [
     "typing-indicator",
     "user-voice-show",
     "valid-user",
+    "view-raw",
     "voice-channel-log",
     "voice-channel-search",
     "voice-chat-double-click",
