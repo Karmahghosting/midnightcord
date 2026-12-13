@@ -186,6 +186,11 @@ Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du clie
     .\integrations\sunbird\native-mic-loopback\build.ps1 -OutputDirectory .\dist\sunbird\native
     corepack pnpm buildSunbird --native-mic-loopback-library-url "https://ton-hebergement.example/Midnightcord-Mic-Loopback-x64.dll"
 
+**VoiceDictation** ajoute **Dictée vocale** dans les réglages natifs et près du composeur compatible. Après confirmation, un moteur Microsoft installé sur le PC transcrit jusqu’à dix secondes de dictée à partir du microphone Windows par défaut. Choisis une langue installée ou garde celle par défaut. La fenêtre affiche le texte avant la copie ou l’insertion dans le brouillon du salon d’origine. L’insertion demande le SDK qui expose le brouillon du compte actif. La dictée en continu de Classic reste à porter.
+
+    .\integrations\sunbird\native-voice-dictation\build.ps1 -OutputDirectory .\dist\sunbird\native
+    corepack pnpm buildSunbird --native-voice-dictation-library-url "https://ton-hebergement.example/Midnightcord-Voice-Dictation-x64.dll"
+
 ### Étiquettes et fuseaux horaires
 
 **FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur. **Gérer les étiquettes de contacts**, dans les réglages Midnightcord ou Backpack, permet de créer, renommer et supprimer des étiquettes, de modifier les contacts d’une liste et de rechercher par étiquette. Les fonctions de saisie nécessitent un SDK qui fournit des pages révocables avec champs natifs. Les étiquettes sont locales et séparées par compte. `/midnightcord-etiquettes` reste disponible.

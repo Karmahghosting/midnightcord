@@ -53,6 +53,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MusicControls: "musicControlsEnabled",
     DynamicIslande: "dynamicIslandeEnabled",
     MicLoopbackTester: "micLoopbackTesterEnabled",
+    VoiceDictation: "voiceDictationEnabled",
     FindReply: "findReplyEnabled",
     JumpTo: "jumpToEnabled",
     LastActive: "lastActiveEnabled",

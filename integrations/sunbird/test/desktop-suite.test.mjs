@@ -13,7 +13,8 @@ const account = "123456789012345678";
 
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
-    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
+    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
+    nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -32,6 +33,8 @@ async function startFixture(entry, {
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: "b".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK: nativeMic
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Mic-Loopback-x64.dll", sha256: "c".repeat(64) }) : "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION: nativeDictation
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Voice-Dictation-x64.dll", sha256: "d".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
@@ -74,7 +77,7 @@ async function startFixture(entry, {
         ...(spotify && { spotify }),
         ...(themes && { themes }),
         ...(onSend && { messages: { onSend } }),
-        ...((native || nativeMedia || nativeMic) && { native: {
+        ...((native || nativeMedia || nativeMic || nativeDictation) && { native: {
             load() { assert.fail("Restoring a preference must never load a native DLL"); },
             call() { assert.fail("Restoring a preference must never call native code"); }
         } }),
@@ -459,6 +462,22 @@ test("the built desktop bundle exposes the microphone tester only with its pinne
     f.values.micLoopbackTesterEnabled = false;
     f.descriptor.micLoopbackTesterEnabled.onChange();
     assert.equal(f.accountButtons.length, 0);
+});
+
+test("the built desktop bundle exposes the local dictation controls when the matching library is pinned", async () => {
+    const without = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(without.descriptor.voiceDictationEnabled, undefined);
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        nativeDictation: true,
+        replyDrafts: { insertComposerForForeground() { assert.fail("Enabling dictation must not modify the composer"); } }
+    });
+    assert.equal(f.descriptor.voiceDictationEnabled.type, "switch");
+    assert.equal(f.descriptor.voiceDictationToggle.type, "button");
+    assert.equal(f.descriptor.voiceDictationLanguage.type, "select");
+    assert.equal(f.composer.some(button => button.label === "Dictée vocale"), false);
+    f.values.voiceDictationEnabled = true;
+    f.descriptor.voiceDictationEnabled.onChange();
+    assert.equal(f.composer.some(button => button.label === "Dictée vocale"), true);
 });
 
 test("the built desktop bundle opens Dynamic Island from its native settings and follows the current voice state", async () => {

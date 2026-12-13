@@ -85,6 +85,7 @@ import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
+import { registerVoiceDictation } from "./voice-dictation.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
 import { registerWordBomb } from "./word-bomb.mts";
@@ -105,6 +106,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
+    const voiceDictationLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     const island = registerDynamicIslande(host, preferences.DynamicIslande);
@@ -208,6 +210,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
+        [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
