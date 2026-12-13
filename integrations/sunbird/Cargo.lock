@@ -172,6 +172,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-favorite-gif-search"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-favourite-anything"
 version = "0.1.0"
 dependencies = [

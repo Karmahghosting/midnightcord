@@ -1,0 +1,367 @@
+/*
+ * Midnightcord port of FavoriteGifSearch by Aria.
+ * Copyright (c) 2023 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+use std::collections::HashSet;
+
+const MAX_ROWS: usize = 5_000;
+const MAX_URL: usize = 2_048;
+const MAX_DIMENSION: u32 = 16_384;
+const MAX_QUERY: usize = 120;
+const PRIVATE_SUFFIXES: &[&str] = &[
+    "localhost", "local", "localdomain", "internal", "test", "invalid", "example", "onion", "lan", "home.arpa",
+];
+const PREVIEW_HOSTS: &[&str] = &[
+    "media.tenor.com", "c.tenor.com", "giphy.com", "cdn.discordapp.com", "media.discordapp.net",
+    "i.imgur.com", "gif.fxtwitter.com",
+];
+const ATTACHMENT_KEYS: &[&str] = &["ex", "is", "hm", "signature", "token"];
+const IMAGE_EXTENSIONS: &[&str] = &["gif", "webp", "avif", "png", "jpg", "jpeg"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    Url,
+    Path,
+    #[default]
+    HostAndPath,
+}
+
+impl Mode {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "url" => Self::Url,
+            "path" => Self::Path,
+            _ => Self::HostAndPath,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Url => "URL entière",
+            Self::Path => "Chemin",
+            Self::HostAndPath => "Hôte et chemin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope {
+    account: u64,
+    channel: Option<u64>,
+    guild: Option<u64>,
+}
+
+impl Scope {
+    pub fn new(account: Option<u64>, channel: Option<u64>, guild: Option<u64>) -> Option<Self> {
+        let account = account.filter(|&account| account != 0)?;
+        if channel == Some(0) || guild == Some(0) { return None; }
+        Some(Self { account, channel, guild })
+    }
+
+    pub fn can_insert(self) -> bool { self.channel.is_some() }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PublicLink {
+    url: String,
+    host: String,
+    encoded_path: String,
+    path: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gif {
+    link: PublicLink,
+    preview: Option<PublicLink>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Image<'a> {
+    pub url: &'a str,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LibraryError { TooMany, NoPublicLinks }
+
+fn unsafe_text(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn query(input: &str) -> Option<String> {
+    if input.encode_utf16().take(MAX_QUERY + 1).count() > MAX_QUERY || input.chars().any(unsafe_text) {
+        return None;
+    }
+    Some(input.trim().to_lowercase())
+}
+
+fn decode(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let first = char::from(bytes.next()?).to_digit(16)?;
+            let second = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push(((first << 4) + second) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn dns_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= 63
+        && !label.starts_with('-') && !label.ends_with('-')
+        && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn discord_asset(host: &str) -> bool {
+    let Some((kind, domain)) = host.split_once('.') else { return false; };
+    matches!(domain, "discordapp.com" | "discordapp.net" | "discord.com" | "discord.net")
+        && (matches!(kind, "cdn" | "media")
+            || kind.strip_prefix("images-ext-").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+            }))
+}
+
+fn signed_attachment(host: &str, path: &str, query: &str) -> bool {
+    if !discord_asset(host) { return false; }
+    let path = path.to_ascii_lowercase();
+    let contains_segment = |name| path.split('/').any(|segment| segment.split('?').next() == Some(name));
+    if contains_segment("ephemeral-attachments") { return true; }
+    if !contains_segment("attachments") { return false; }
+    let embedded_query = if host.starts_with("images-ext-") {
+        path.split_once('?').map_or("", |(_, query)| query)
+    } else { "" };
+    [query, embedded_query].iter().any(|parameters| parameters.split(['&', ';']).any(|parameter| {
+        let key = parameter.split('=').next().unwrap_or_default();
+        decode(key).is_none_or(|key| ATTACHMENT_KEYS.contains(&key.to_ascii_lowercase().as_str()))
+    }))
+}
+
+impl PublicLink {
+    fn parse(value: &str) -> Option<Self> {
+        if value.len() > MAX_URL { return None; }
+        let value = value.split('#').next()?;
+        if !value.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'<' | b'>' | b'"' | b'`')) {
+            return None;
+        }
+        let (scheme, address) = value.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") { return None; }
+        let host_len = address.find(['/', '?']).unwrap_or(address.len());
+        let host = address[..host_len].to_ascii_lowercase();
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        let (_, tld) = host.rsplit_once('.')?;
+        if host.len() > 253 || !tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !host.split('.').all(dns_label) || PRIVATE_SUFFIXES.iter().any(|suffix| domain_or_subdomain(host, suffix))
+        { return None; }
+
+        let tail = &address[host_len..];
+        let (encoded_path, raw_query) = tail.split_once('?').map_or((tail, None), |(path, query)| (path, Some(query)));
+        let encoded_path = if encoded_path.is_empty() { "/" } else { encoded_path };
+        let path = decode(encoded_path)?;
+        let quoted_query = raw_query.unwrap_or_default();
+        if path.chars().chain(decode(quoted_query)?.chars()).any(|character| unsafe_text(character) || character == '\\')
+            || path.split('/').any(|segment| matches!(segment, "." | ".."))
+            || signed_attachment(host, &path, quoted_query)
+        { return None; }
+        let mut url = format!("https://{host}{encoded_path}");
+        if let Some(raw_query) = raw_query {
+            url.push('?');
+            url.push_str(raw_query);
+        }
+        (url.len() <= MAX_URL).then_some(Self { url, host: host.to_owned(), encoded_path: encoded_path.to_owned(), path })
+    }
+
+    fn media_host(&self) -> bool {
+        PREVIEW_HOSTS.contains(&self.host.as_str()) || domain_or_subdomain(&self.host, "giphy.com")
+    }
+
+    fn image(&self) -> bool {
+        self.path.rsplit_once('.').is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    }
+}
+
+impl Gif {
+    pub fn new(url: &str, src: &str, width: u32, height: u32) -> Option<Self> {
+        let link = PublicLink::parse(url)?;
+        let preview = PublicLink::parse(src).filter(PublicLink::media_host);
+        Some(Self { link, preview, width, height })
+    }
+
+    pub fn url(&self) -> &str { &self.link.url }
+
+    pub fn preview_url(&self) -> Option<&str> {
+        self.preview.as_ref().map(|link| link.url.as_str())
+    }
+
+    pub fn label(&self) -> String {
+        let leaf = self.link.path.rsplit('/').next().unwrap_or_default().replace(['_', '-'], " ");
+        let caption = leaf.trim().chars().take(68).collect::<String>();
+        if caption.is_empty() || caption == self.link.host { return self.link.host.clone(); }
+        let ellipsis = if leaf.trim().chars().count() > 68 { "…" } else { "" };
+        format!("{caption}{ellipsis} · {}", self.link.host)
+    }
+
+    pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Option<Image<'_>> {
+        let link = self.preview.iter().chain(self.link.media_host().then_some(&self.link)).find(|link| link.image())?;
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
+            || width * height > 8_000_000
+        { return None; }
+        let scale = (f64::from(max_width) / f64::from(width))
+            .min(f64::from(max_height) / f64::from(height)).min(1.0);
+        Some(Image {
+            url: &link.url,
+            width: (f64::from(width) * scale).round().max(1.0) as u32,
+            height: (f64::from(height) * scale).round().max(1.0) as u32,
+        })
+    }
+
+    fn search_value(&self, mode: Mode) -> String {
+        let link = &self.link;
+        let value = if matches!(link.host.as_str(), "media.discordapp.net" | "tenor.com") {
+            link.encoded_path.rsplit('/').next().unwrap_or_default()
+        } else { &link.encoded_path };
+        match mode {
+            Mode::Url => link.url.clone(),
+            Mode::Path => value.to_owned(),
+            Mode::HostAndPath => format!("{} {value}", link.host),
+        }.replace("%20", " ").replace(['_', '-'], " ").to_lowercase()
+    }
+}
+
+pub fn library<R>(rows: Vec<R>, convert: impl Fn(R) -> Option<Gif>) -> Result<Vec<Gif>, LibraryError> {
+    if rows.len() > MAX_ROWS { return Err(LibraryError::TooMany); }
+    let had_rows = !rows.is_empty();
+    let mut seen = HashSet::new();
+    let gifs: Vec<Gif> = rows.into_iter().filter_map(convert).filter(|gif| seen.insert(gif.url().to_owned())).collect();
+    if had_rows && gifs.is_empty() { return Err(LibraryError::NoPublicLinks); }
+    Ok(gifs)
+}
+
+fn score(term: &str, candidate: &str) -> Option<i32> {
+    let mut expected = term.encode_utf16();
+    let mut next = expected.next()?;
+    let mut matches = 0;
+    for (index, character) in candidate.encode_utf16().enumerate() {
+        if character == next {
+            matches += 1;
+            match expected.next() {
+                Some(needed) => next = needed,
+                None => return Some(2 * matches - index as i32 - 1),
+            }
+        }
+    }
+    None
+}
+
+pub fn results(gifs: &[Gif], term: &str, mode: Mode) -> Vec<usize> {
+    if term.is_empty() { return (0..gifs.len()).collect(); }
+    let mut ranked: Vec<_> = gifs.iter().enumerate().filter_map(|(index, gif)| {
+        score(term, &gif.search_value(mode)).map(|rank| (std::cmp::Reverse(rank), index))
+    }).collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gif(url: &str) -> Gif { Gif::new(url, "", 200, 100).unwrap() }
+
+    #[test]
+    fn preserves_classic_ranking_and_search_modes() {
+        let gifs = [
+            gif("https://tenor.com/view/sad-cat?occasion=birthday"),
+            gif("https://other.invalidated.com/tenor/slow-cat"),
+            gif("https://tenor.com/view/cat_dance"),
+            gif("https://tenor.com/view/cat%20party"),
+        ];
+        assert_eq!(results(&gifs, "", Mode::HostAndPath), [0, 1, 2, 3]);
+        assert_eq!(results(&gifs, "cat", Mode::Path), [2, 3, 0, 1]);
+        assert_eq!(results(&gifs, "birthday", Mode::Url), [0]);
+        assert!(results(&gifs, "birthday", Mode::HostAndPath).is_empty());
+        assert_eq!(results(&gifs, "tenor", Mode::Path), [1]);
+        assert_eq!(results(&gifs, "CAT PARTY".to_lowercase().as_str(), Mode::Path), [3]);
+        assert_eq!(gifs[0].label(), "sad cat · tenor.com");
+        assert_eq!(Mode::from_setting("unknown"), Mode::HostAndPath);
+        assert_eq!(Mode::from_setting("path").label(), "Chemin");
+    }
+
+    #[test]
+    fn bounds_queries_and_rejects_bidi_or_multiline_input() {
+        assert_eq!(query("  CAFÉ  ").as_deref(), Some("café"));
+        assert!(query(&"😀".repeat(60)).is_some());
+        assert!(query(&"😀".repeat(61)).is_none());
+        assert!(query("query\nextra").is_none());
+        assert!(query("query\u{202e}hidden").is_none());
+    }
+
+    #[test]
+    fn validates_forwarded_links_and_never_uses_private_or_signed_media() {
+        for unsafe_url in [
+            "http://tenor.com/view/cat", "https://user@tenor.com/cat", "https://tenor.com:8443/cat",
+            "https://localhost/cat", "https://127.0.0.1/cat", "https://room.home.arpa/cat",
+            "https://tenor.com/%2e%2e/cat", "https://tenor.com/%0acat.gif", "https://tenor.com/%zz.gif",
+            "https://cdn.discordapp.com/attachments/1/2/cat.gif?h%6D=secret",
+            "https://media.discordapp.net/ephemeral-attachments/1/2/cat.gif",
+            "https://images-ext-1.discordapp.net/external/xyz/https/cdn.discordapp.com/attachments/1/2/cat.gif%3fhm%3dsecret",
+        ] {
+            assert!(Gif::new(unsafe_url, "", 20, 20).is_none(), "{unsafe_url}");
+        }
+        let safe = Gif::new("HTTPS://TENOR.COM./view/hello#discard", "https://cdn.example.com/cat.gif", 300, 100).unwrap();
+        assert_eq!(safe.url(), "https://tenor.com/view/hello");
+        assert_eq!(safe.preview_url(), None);
+        assert_eq!(safe.thumbnail(144, 96), None);
+    }
+
+    #[test]
+    fn only_approved_images_with_bounded_dimensions_are_previewed() {
+        let url = "https://x.com/status/1";
+        let webp = "https://gif.fxtwitter.com/tweet_video/example.webp";
+        let allowed = Gif::new(url, webp, 720, 360).unwrap();
+        assert_eq!(allowed.preview_url(), Some(webp));
+        assert_eq!(allowed.thumbnail(144, 96), Some(Image { url: webp, width: 144, height: 72 }));
+        let video = Gif::new(url, "https://media.tenor.com/cat.mp4", 720, 360).unwrap();
+        assert!(video.preview_url().is_some());
+        assert!(video.thumbnail(144, 96).is_none());
+        assert!(Gif::new(url, webp, 0, 360).unwrap().thumbnail(144, 96).is_none());
+        assert!(Gif::new(url, webp, 10_000, 10_000).unwrap().thumbnail(144, 96).is_none());
+    }
+
+    #[test]
+    fn the_library_bounds_and_deduplicates_before_search() {
+        let convert = |url| Gif::new(url, "", 40, 20);
+        let results = library(vec!["https://x.com/1", "https://x.com/1#again", "https://x.com/2"], convert).unwrap();
+        assert_eq!(results.iter().map(Gif::url).collect::<Vec<_>>(), ["https://x.com/1", "https://x.com/2"]);
+        assert_eq!(library(vec!["https://localhost/fake"], convert), Err(LibraryError::NoPublicLinks));
+        assert_eq!(library(vec!["https://x.com/1"; MAX_ROWS + 1], convert), Err(LibraryError::TooMany));
+    }
+
+    #[test]
+    fn binding_requires_the_same_verified_account_and_composer_place() {
+        let place = Scope::new(Some(101), Some(42), None).unwrap();
+        assert!(place.can_insert());
+        assert_ne!(Some(place), Scope::new(Some(102), Some(42), None));
+        assert_ne!(Some(place), Scope::new(Some(101), Some(43), None));
+        assert_ne!(Some(place), Scope::new(Some(101), Some(42), Some(7)));
+        assert!(!Scope::new(Some(101), None, None).unwrap().can_insert());
+        assert!(Scope::new(None, Some(42), None).is_none());
+        assert!(Scope::new(Some(0), Some(42), None).is_none());
+        assert!(Scope::new(Some(101), Some(0), None).is_none());
+        assert!(Scope::new(Some(101), Some(42), Some(0)).is_none());
+    }
+}

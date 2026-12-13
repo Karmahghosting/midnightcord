@@ -1,0 +1,341 @@
+/*
+ * Midnightcord port of FavoriteGifSearch by Aria.
+ * Copyright (c) 2023 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+use super::search::{self, Gif, LibraryError, Mode, Scope};
+use exports::sunbird::plugin::ui_handler::Event;
+use std::cell::{Cell, RefCell};
+use sunbird::plugin::{
+    discord::{FavoritesError, favorite_gifs},
+    host::current_user,
+    settings::{Choice, Kind, Select, Spec, SwitchSpec, Value, define, get},
+    types::{Icon, Place},
+    ui::{
+        Align, Button, ButtonStyle, Component, Image, Input, InputStyle, Mounted, Node, Space,
+        Stack, Text, TextStyle, UiError, copy, current_place, insert_composer, mount, open_page,
+        open_url, toast,
+    },
+};
+use sunbird_sdk::Slot;
+
+const TITLE: &str = "GIF favoris Discord";
+const PICKER_BUTTON: &str = "favoriteGifSearchPicker";
+const OPEN_BUTTON: &str = "favoriteGifSearchOpen";
+const MODE: &str = "favoriteGifSearchOption";
+const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
+const PICKER_TAG: u32 = 1;
+const TAGS_PER_PAGE: u32 = 16;
+const SEARCH: u32 = 1;
+const PREVIOUS: u32 = 2;
+const NEXT: u32 = 3;
+const BACK: u32 = 4;
+const INSERT: u32 = 5;
+const COPY: u32 = 6;
+const OPEN_PREVIEW: u32 = 7;
+const FIRST_ROW: u32 = 8;
+const IMAGE_PAGE_SIZE: usize = 4;
+const TEXT_PAGE_SIZE: usize = 6;
+
+struct Page {
+    tag: u32,
+    _mount: Mounted,
+    _root: Node,
+}
+
+struct Browser {
+    scope: Scope,
+    collection: Vec<Gif>,
+    matches: Vec<usize>,
+    term: String,
+    mode: Mode,
+    previews: bool,
+    offset: usize,
+    selection: Option<usize>,
+    page: Option<Page>,
+}
+
+thread_local! {
+    static NEXT_TAG: Cell<u32> = const { Cell::new(TAGS_PER_PAGE) };
+    static PICKER: RefCell<Option<(Mounted, Node)>> = const { RefCell::new(None) };
+    static LOADING: RefCell<Option<Page>> = const { RefCell::new(None) };
+    static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
+}
+
+fn next_tag() -> Option<u32> {
+    let tag = NEXT_TAG.get();
+    NEXT_TAG.set(tag.checked_add(TAGS_PER_PAGE)?);
+    Some(tag)
+}
+
+fn scope_for(place: Place) -> Option<Scope> {
+    Scope::new(current_user(), place.channel, place.guild)
+}
+
+fn active_scope() -> Option<Scope> { scope_for(current_place()) }
+
+fn search_mode() -> Mode {
+    match get(MODE) {
+        Value::Text(value) => Mode::from_setting(&value),
+        _ => Mode::default(),
+    }
+}
+
+fn button(tag: u32, label: &str, icon: Option<Icon>, style: ButtonStyle) -> Result<Node, UiError> {
+    Node::create(tag, &Component::Button(Button { label: label.to_owned(), icon, style, active: false, disabled: false }))
+}
+
+fn picker_button() {
+    PICKER.take();
+    if matches!(get(PICKER_BUTTON), Value::Switch(false)) { return; }
+    let icon = Some(Icon::Mana("MagnifyingGlass".to_owned()));
+    let Ok(node) = button(PICKER_TAG, "Rechercher dans les GIF favoris", icon, ButtonStyle::Icon) else { return; };
+    if let Ok(placement) = mount(Slot::GifPicker.name(), &node) {
+        PICKER.set(Some((placement, node)));
+    }
+}
+
+fn label(text: &str, style: TextStyle) -> Result<Node, UiError> {
+    Node::create(0, &Component::Text(Text { value: text.to_owned(), style, color: None }))
+}
+
+fn column(tag: u32) -> Result<Node, UiError> {
+    Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))
+}
+
+fn add_button(root: &Node, tag: u32, text: &str) -> Result<(), UiError> {
+    root.insert(&button(tag, text, None, ButtonStyle::Secondary)?, None);
+    Ok(())
+}
+
+fn add_image(root: &Node, gif: &Gif, width: u32, height: u32) {
+    // The host can independently refuse this preview's domain. A text result
+    // remains usable without the image grant.
+    if let Some(image) = gif.thumbnail(width, height)
+        && let Ok(node) = Node::create(0, &Component::Image(Image {
+            url: image.url.to_owned(), width: image.width, height: image.height,
+        }))
+    {
+        root.insert(&node, None);
+    }
+}
+
+fn open(root: Node, title: &str, tag: u32) -> Result<Page, UiError> {
+    let placement = open_page(title, &root)?;
+    Ok(Page { tag, _mount: placement, _root: root })
+}
+
+impl Browser {
+    fn page_size(&self) -> usize { if self.previews { IMAGE_PAGE_SIZE } else { TEXT_PAGE_SIZE } }
+
+    fn results_page(&self, tag: u32) -> Result<Page, UiError> {
+        let root = column(tag)?;
+        root.insert(&Node::create(tag + SEARCH, &Component::Input(Input {
+            initial: self.term.clone(), placeholder: "Rechercher dans les favoris…".to_owned(),
+            style: InputStyle::Search, multiline: false,
+        }))?, None);
+        let count = self.matches.len();
+        let limit = self.page_size();
+        let summary = if count == 0 {
+            if self.collection.is_empty() { "Aucun GIF dans tes favoris Discord." } else { "Aucun favori ne correspond à cette recherche." }.to_owned()
+        } else {
+            format!("{count} GIF · page {}/{} · {}", self.offset / limit + 1, count.div_ceil(limit), self.mode.label())
+        };
+        root.insert(&label(&summary, TextStyle::Muted)?, None);
+        for (row, &index) in self.matches.iter().skip(self.offset).take(limit).enumerate() {
+            let gif = &self.collection[index];
+            if self.previews { add_image(&root, gif, 144, 96); }
+            add_button(&root, tag + FIRST_ROW + row as u32, &gif.label())?;
+        }
+        if self.offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
+        if self.offset + limit < count { add_button(&root, tag + NEXT, "Suivante")?; }
+        open(root, TITLE, tag)
+    }
+
+    fn detail_page(&self, tag: u32, index: usize) -> Result<Page, UiError> {
+        let root = column(tag)?;
+        let gif = &self.collection[index];
+        if self.previews { add_image(&root, gif, 320, 240); }
+        if self.scope.can_insert() { add_button(&root, tag + INSERT, "Insérer dans le brouillon")?; }
+        add_button(&root, tag + COPY, "Copier le lien")?;
+        if gif.preview_url().is_some() { add_button(&root, tag + OPEN_PREVIEW, "Ouvrir l’aperçu public")?; }
+        add_button(&root, tag + BACK, "Retour aux résultats")?;
+        open(root, &gif.label(), tag)
+    }
+}
+
+fn present(mut browser: Browser) {
+    if active_scope() != Some(browser.scope) { return; }
+    browser.page = None;
+    let Some(tag) = next_tag() else { return; };
+    let page = match browser.selection {
+        Some(index) => browser.detail_page(tag, index),
+        None => browser.results_page(tag),
+    };
+    if active_scope() != Some(browser.scope) { return; }
+    match page {
+        Ok(page) => {
+            browser.page = Some(page);
+            BROWSER.set(Some(browser));
+        }
+        Err(_) => toast("Impossible d’afficher les GIF favoris."),
+    }
+}
+
+fn close() {
+    LOADING.take();
+    BROWSER.take();
+}
+
+async fn browse(event_place: Option<Place>) {
+    let Some(scope) = active_scope() else { return toast("Compte Discord actif indisponible."); };
+    if event_place.is_some_and(|place| scope_for(place) != Some(scope)) { return; }
+    if LOADING.with_borrow(Option::is_some) { return; }
+    close();
+    let Some(tag) = next_tag() else { return; };
+    let page = column(tag).and_then(|root| {
+        root.insert(&label("Lecture des favoris Discord…", TextStyle::Muted)?, None);
+        open(root, TITLE, tag)
+    });
+    let Ok(page) = page else { return toast("Impossible d’afficher les GIF favoris."); };
+    if active_scope() != Some(scope) { return; }
+    LOADING.set(Some(page));
+    let result = favorite_gifs().await;
+    if !LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag)) { return; }
+    LOADING.take();
+    if active_scope() != Some(scope) { return; }
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(FavoritesError::NoSessionYet) => return toast("Discord n’a pas encore ouvert la session de ce compte."),
+        Err(_) => return toast("Impossible de lire les GIF favoris Discord."),
+    };
+    let collection = match search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)) {
+        Ok(gifs) => gifs,
+        Err(LibraryError::TooMany) => return toast("La liste dépasse la limite de 5 000 GIF."),
+        Err(LibraryError::NoPublicLinks) => return toast("Aucun lien public valide dans ces favoris."),
+    };
+    let mode = search_mode();
+    let matches = search::results(&collection, "", mode);
+    present(Browser {
+        scope, collection, matches, term: String::new(), mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
+        offset: 0, selection: None, page: None,
+    });
+}
+
+fn dispatch(tag: u32, event: Event, place: Place) {
+    if LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag))
+        && matches!(event, Event::Dismissed)
+    {
+        LOADING.take();
+        return;
+    }
+    let Some(mut browser) = BROWSER.take() else { return; };
+    if active_scope() != Some(browser.scope) { return; }
+    let Some(delta) = browser.page.as_ref().and_then(|page| tag.checked_sub(page.tag)).filter(|&tag| tag < TAGS_PER_PAGE) else {
+        return BROWSER.set(Some(browser));
+    };
+    match (delta, event) {
+        (0, Event::Dismissed) => return,
+        (SEARCH, Event::Submit(value)) if browser.selection.is_none() => {
+            let Some(term) = search::query(&value) else {
+                toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+                return BROWSER.set(Some(browser));
+            };
+            browser.matches = search::results(&browser.collection, &term, browser.mode);
+            browser.term = term;
+            browser.offset = 0;
+        }
+        (PREVIOUS, Event::Press) if browser.selection.is_none() => browser.offset = browser.offset.saturating_sub(browser.page_size()),
+        (NEXT, Event::Press) if browser.selection.is_none() && browser.offset + browser.page_size() < browser.matches.len() => {
+            browser.offset += browser.page_size();
+        }
+        (BACK, Event::Press) if browser.selection.is_some() => browser.selection = None,
+        (row, Event::Press) if browser.selection.is_none() && (FIRST_ROW..FIRST_ROW + browser.page_size() as u32).contains(&row) => {
+            browser.selection = browser.matches.get(browser.offset + (row - FIRST_ROW) as usize).copied();
+        }
+        (action @ (INSERT | COPY | OPEN_PREVIEW), Event::Press) => {
+            let Some(gif) = browser.selection.map(|index| &browser.collection[index]) else { return BROWSER.set(Some(browser)); };
+            match action {
+                INSERT if browser.scope.can_insert() && scope_for(place) == Some(browser.scope) => {
+                    let text = format!("{} ", gif.url());
+                    let scope = browser.scope;
+                    drop(browser);
+                    if active_scope() == Some(scope) && insert_composer(&text).is_err() {
+                        toast("Impossible d’insérer le GIF dans ce brouillon.");
+                    }
+                    return;
+                }
+                COPY => { copy(gif.url()); toast("Lien du GIF copié."); }
+                OPEN_PREVIEW => {
+                    if let Some(url) = gif.preview_url() && open_url(url).is_err() {
+                        toast("Impossible d’ouvrir l’aperçu du GIF.");
+                    }
+                }
+                _ => {}
+            }
+            return BROWSER.set(Some(browser));
+        }
+        _ => return BROWSER.set(Some(browser)),
+    }
+    present(browser);
+}
+
+struct MidnightcordFavoriteGifSearch;
+
+#[sunbird_sdk::plugin(
+    grants: [discord_read],
+    platform: "desktop",
+    description: "Recherche dans les favoris depuis le sélecteur GIF et les réglages natifs de Discord.",
+    version: "0.1.0",
+    author: "Midnightcord",
+    enabled: false,
+    min_sunbird: "2026.12.11.0121",
+)]
+impl Plugin for MidnightcordFavoriteGifSearch {
+    async fn init() -> Result<(), String> {
+        define(&[
+            Spec {
+                key: PICKER_BUTTON.to_owned(), title: "Afficher le bouton dans le sélecteur GIF".to_owned(),
+                description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+            },
+            Spec {
+                key: MODE.to_owned(), title: "Rechercher dans".to_owned(), description: None,
+                kind: Kind::Select(Select {
+                    options: [("url", Mode::Url), ("path", Mode::Path), ("hostandpath", Mode::HostAndPath)].into_iter().map(|(value, mode)| {
+                        Choice { value: value.to_owned(), label: mode.label().to_owned() }
+                    }).collect(),
+                    default: "hostandpath".to_owned(),
+                }),
+            },
+            Spec {
+                key: PREVIEWS.to_owned(), title: "Afficher les aperçus dans les résultats GIF".to_owned(),
+                description: Some("Sunbird peut demander un accord avant d’afficher les GIF de certains hébergeurs.".to_owned()),
+                kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+            },
+            Spec {
+                key: OPEN_BUTTON.to_owned(), title: "Parcourir mes GIF favoris".to_owned(),
+                description: None, kind: Kind::Button(None),
+            },
+        ]);
+        picker_button();
+        Ok(())
+    }
+
+    async fn setting_changed(key: String, _value: Value) {
+        if matches!(key.as_str(), PICKER_BUTTON | MODE | PREVIEWS) { close(); }
+        if key == PICKER_BUTTON { picker_button(); }
+    }
+
+    async fn setting_pressed(key: String) {
+        if key == OPEN_BUTTON { browse(None).await; }
+    }
+
+    async fn ui_event(tag: u32, event: Event, place: Place) {
+        if tag == PICKER_TAG && matches!(event, Event::Press) {
+            if PICKER.with_borrow(Option::is_some) { browse(Some(place)).await; }
+        } else { dispatch(tag, event, place); }
+    }
+
+    async fn account_switched(_user: u64) { close(); }
+}
