@@ -1021,10 +1021,12 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                 const available = new Set(items.map(item => item.id));
                 let query = "";
                 let selectedOnly = false;
+                let draftName = target.name;
 
                 async function saveSelection(viewIsCurrent: IsCurrent) {
                     const added = items.filter(item => selected.has(item.id) && !original.has(item.id)).map(item => item.gif);
                     const removedAbsent = new Set(initial.filter(id => !available.has(id) && !selected.has(id)));
+                    const name = draftName;
                     const saved = [...selected];
                     let updated: string | undefined;
                     await runForAccount(accountId, viewIsCurrent, async valid => {
@@ -1037,16 +1039,19 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                             }
                         }
                         if (!folder) {
-                            updated = createFolder(accountId, target.name, saved);
+                            updated = createFolder(accountId, name, saved);
                             return "Dossier créé.";
                         }
                         const registry = load(accountId);
                         const existing = unchangedFolder(registry.folders, folder);
                         if (!existing) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
+                        const duplicate = matchingFolder(registry.folders, name);
+                        if (duplicate && duplicate !== existing) return "Un dossier porte déjà ce nom.";
+                        existing.name = name;
                         existing.selected = saved;
                         save(accountId, registry);
                         updated = folder.id;
-                        return "Sélection du dossier enregistrée.";
+                        return name === folder.name ? "Sélection du dossier enregistrée." : "Dossier enregistré.";
                     }, report);
                     if (updated && viewIsCurrent()) {
                         if (folder) back();
@@ -1066,10 +1071,20 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                     const matches = items.filter(item => (!selectedOnly || selected.has(item.id)) && item.search.includes(needle));
                     const missing = [...selected].filter(id => !available.has(id));
                     const start = Math.min(offset, Math.max(0, Math.ceil(matches.length / gifsPerBrowsePage) - 1) * gifsPerBrowsePage);
-                    const changed = selected.size !== original.size || initial.some(id => !selected.has(id));
-                    const title = folder ? `Modifier la sélection · ${target.name}` : `Nouveau dossier · ${target.name}`;
+                    const renamed = draftName !== target.name;
+                    const changed = renamed || selected.size !== original.size || initial.some(id => !selected.has(id));
+                    const saveLabel = !folder ? "Créer le dossier" : renamed ? "Enregistrer le dossier" : "Enregistrer la sélection";
+                    const title = folder ? `Modifier la sélection · ${draftName}` : `Nouveau dossier · ${draftName}`;
                     present(title, ({ visible, button, guard }) => {
                         const sections: FolderSection[] = [
+                            { type: "input", label: "Nom du dossier", maxLength: maxName, initial: draftName,
+                                onSubmit: guard(value => {
+                                    const name = folderName(value);
+                                    if (!name) return report(invalidFolderName);
+                                    if (name === draftName) return;
+                                    draftName = name;
+                                    show(start);
+                                }) },
                             { type: "text", text: `${selected.size} GIF sélectionné${selected.size === 1 ? "" : "s"}` },
                             { type: "input", label: "Rechercher parmi mes favoris", maxLength: maxBrowseSearchLength, initial: query,
                                 onSubmit: guard(value => {
@@ -1085,7 +1100,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                                     for (const id of missing) selected.delete(id);
                                     show(start);
                                 })] : []),
-                                ...(!folder || changed ? [button(folder ? "Enregistrer la sélection" : "Créer le dossier", () => { void saveSelection(visible); })] : []),
+                                ...(!folder || changed ? [button(saveLabel, () => { void saveSelection(visible); })] : []),
                                 button("Annuler les modifications", back)
                             ] }
                         ];

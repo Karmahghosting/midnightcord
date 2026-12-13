@@ -245,21 +245,47 @@ test("the native folder editor searches and previews actual favorites and persis
     search.onSubmit("fete");
     assert.equal(managerInput(tool.pages.at(-1), "Rechercher parmi mes favoris").initial, "fete");
     assert.ok(!labels().includes("Sélectionner tenor.com/view/gif-7"));
+    managerInput(tool.pages.at(-1), "Nom du dossier").onSubmit(" Soire\u0301e ");
+    assert.equal(managerInput(tool.pages.at(-1), "Nom du dossier").initial, "Soirée");
+    assert.equal(managerInput(tool.pages.at(-1), "Rechercher parmi mes favoris").initial, "fete");
     managerButton(tool.pages.at(-1), "Aperçu tenor.com/view/fête-dossier").onPress();
     assert.deepEqual(tool.pages.at(-1).sections[0], { type: "image", url: picked.src, width: 120, height: 80 });
     managerButton(tool.pages.at(-1), "Sélectionner ce GIF").onPress();
     assert.deepEqual(tool.favoriteReads, [firstAccount]);
     assert.deepEqual(tool.writes, []);
-    managerButton(tool.pages.at(-1), "Enregistrer la sélection").onPress();
+    assert.deepEqual(tool.folders(firstAccount), own);
+    managerButton(tool.pages.at(-1), "Enregistrer le dossier").onPress();
     await setImmediate();
     assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
     assert.equal(tool.writes.length, 1);
     assert.equal(tool.writes[0].key, storagePrefix + firstAccount);
-    assert.deepEqual(tool.folders(firstAccount)[0].selected, [fingerprint(first), fingerprint(missing), fingerprint(picked)]);
+    assert.deepEqual(tool.folders(firstAccount)[0], { name: "Soirée", selected: [fingerprint(first), fingerprint(missing), fingerprint(picked)] });
     assert.deepEqual(tool.folders(secondAccount), other);
-    assert.equal(tool.pages.at(-1).title, "Dossier");
+    assert.equal(tool.pages.at(-1).title, "Soirée");
     old.onClose();
     assert.equal(tool.pages.at(-1).revoked, false);
+});
+
+test("native folder drafts discard name changes and reject duplicate names without changing GIF membership", async t => {
+    for (const situation of ["cancel", "duplicate name"]) {
+        await t.test(situation, async () => {
+            const first = gif(1), other = gif(2);
+            const own = [{ name: "Dossier", selected: [fingerprint(first)] }, { name: "Soirée", selected: [] }];
+            const tool = fixture({ [firstAccount]: own }, { nativeManager: "input", nativeClose: true });
+            tool.setFavorites(firstAccount, [first, other]);
+            await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+            managerButton(tool.pages.at(-1), "Dossier · 1 GIF").onPress();
+            managerButton(tool.pages.at(-1), "Modifier la sélection").onPress();
+            await setImmediate();
+            managerInput(tool.pages.at(-1), "Nom du dossier").onSubmit("soirée");
+            managerButton(tool.pages.at(-1), "Sélectionner tenor.com/view/gif-2").onPress();
+            managerButton(tool.pages.at(-1), situation === "cancel" ? "Annuler les modifications" : "Enregistrer le dossier").onPress();
+            await setImmediate();
+            assert.deepEqual(tool.folders(firstAccount), own);
+            assert.deepEqual(tool.writes, []);
+            if (situation === "duplicate name") assert.equal(tool.toasts.at(-1), "Un dossier porte déjà ce nom.");
+        });
+    }
 });
 
 test("native folder creation stages the initial GIF selection and saves it with the name", async t => {
