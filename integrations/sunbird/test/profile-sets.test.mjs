@@ -69,7 +69,7 @@ function fixture(options = {}) {
         ui: {
             currentPlace: () => ({ currentUserId: actor }),
             supportsRevocablePageOnClose: true,
-            ...((options.canRename || options.canCapture) && { supportsRevocablePageInput: true }),
+            ...((options.canRename || options.canCapture) && options.supportsNameInput !== false && { supportsRevocablePageInput: true }),
             ...(options.canExport && { async offerFileDownload(file) {
                 exports.push({ name: file.filename, copy: file.data.slice(), bytes: file.data });
                 return offer();
@@ -204,6 +204,48 @@ test("saves selected verified profile images locally after confirming the captur
     assert.deepEqual(f.save.get(prefix + A), [{ name: "Profil actuel", avatar: png, banner: gif }]);
     assert.deepEqual(f.patches, []);
     assert.match(f.notices.at(-1), /enregistrées sur cet appareil/u);
+});
+
+test("refreshes only the chosen image of an existing profile, even without the native text-input capability", async () => {
+    const neighbor = { name: "Nuit", avatar: gif };
+    const storage = new Map([[prefix + A, [image, neighbor]], [prefix + B, [neighbor]]]);
+    const f = fixture({ storage, canCapture: true, canCaptureBanner: true, supportsNameInput: false });
+    f.onGet(id => profile(id, { banner: "a_" + "b".repeat(32) }));
+    f.onDownload(url => {
+        assert.match(url, /\/banners\/123456789012345678\/a_b{32}\.gif\?size=512$/u);
+        return { status: 200, body: gifBytes() };
+    });
+    f.open();
+    assert.ok(!f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(item => item.label === "Enregistrer mes images actuelles"));
+    await f.press("Jour");
+    await f.press("Actualiser depuis mon profil Discord");
+    assert.deepEqual(f.choices[0].options, ["Actualiser l’avatar et la bannière", "Actualiser l’avatar", "Actualiser la bannière", "Annuler"]);
+    assert.equal(f.writes.length, 0);
+    await f.answer(2);
+    assert.deepEqual(f.save.get(prefix + A), [{ ...image, banner: gif }, neighbor]);
+    assert.deepEqual(f.save.get(prefix + B), [neighbor]);
+    assert.deepEqual(f.patches, []);
+    assert.ok(f.downloads[0].bytes.every(byte => byte === 0));
+    assert.equal(f.pages.at(-1).title, "Jour");
+});
+
+test("retains another preset edit made during a refresh and clears the downloaded bytes", async () => {
+    const f = fixture({ storage: new Map([[prefix + A, [image]]]), canCapture: true });
+    const loading = Promise.withResolvers();
+    const bytes = pngBytes();
+    f.onDownload(() => loading.promise);
+    f.open();
+    await f.press("Jour");
+    await f.press("Actualiser depuis mon profil Discord");
+    await f.answer(0);
+    const updated = { ...image, banner: gif };
+    f.save.set(prefix + A, [updated]);
+    loading.resolve({ status: 200, body: bytes });
+    await tick();
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.save.get(prefix + A), [updated]);
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.match(f.notices.at(-1), /profil enregistré a changé/u);
 });
 
 test("keeps capture optional and rejects foreign owners, invalid hashes, duplicate names and cancellation", async () => {

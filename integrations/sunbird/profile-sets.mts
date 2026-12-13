@@ -103,7 +103,8 @@ export function registerProfileSets(host: Host) {
     const chooseFile = ui.chooseLocalFile.bind(ui);
     const offerFile = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const supportsNameEdit = ui.supportsRevocablePageInput === true;
-    const readImage = supportsNameEdit && typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
+    const readImage = typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
+    const canCapture = supportsNameEdit && readImage !== undefined;
     const supportsBannerCapture = host.supportsDiscordBannerBytes === true;
     const confirm = ui.showSheet.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
@@ -154,7 +155,7 @@ export function registerProfileSets(host: Host) {
             label, onPress() { if (current(next) && !pending && !applying) onPress(); }, ...(danger && { danger: true })
         });
         const sections: Section[] = [];
-        if (editor === "capture" && readImage) {
+        if (editor === "capture" && canCapture) {
             sections.push({
                 type: "input", label: "Nom du profil à enregistrer", initial: "", maxLength: maxProfileSetsNameLength,
                 onSubmit(text) { capturePreset(next, text); }
@@ -178,6 +179,7 @@ export function registerProfileSets(host: Host) {
                     ? [button("Appliquer l’avatar et la bannière", () => applyImages(next, selected, ["avatar", "banner"]))]
                     : []),
                 ...images,
+                ...(readImage ? [button("Actualiser depuis mon profil Discord", () => capturePreset(next, selected.name, selected))] : []),
                 ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, "rename"))] : []),
                 button("Retirer ce profil", () => removePreset(next, selected), true),
                 button("Retour", () => render(owner, presets))
@@ -194,7 +196,7 @@ export function registerProfileSets(host: Host) {
             if (!presets.length) sections.push({ type: "text", text: "Aucun profil d’images sur cet appareil." });
             sections.push({ type: "buttons", buttons: [
                 ...presets.map(preset => button(preset.name, () => render(owner, presets, preset))),
-                ...(readImage ? [button("Enregistrer mes images actuelles", () => render(owner, presets, undefined, "capture"))] : []),
+                ...(canCapture ? [button("Enregistrer mes images actuelles", () => render(owner, presets, undefined, "capture"))] : []),
                 button("Importer des profils Classic", () => importPresets(next)),
                 button("Importer une archive SaveProfile", () => importPresets(next, true)),
                 ...(offerFile && presets.length ? [button("Exporter les profils d’images", () => exportPresets(next))] : [])
@@ -209,36 +211,43 @@ export function registerProfileSets(host: Host) {
         } catch { if (view === next) { clear(); notice("Impossible d’afficher les profils d’images."); } }
     }
 
-    function presetsForCapture(owner: string, name: string) {
+    function presetsForCapture(owner: string, name: string, previous?: ProfileSet) {
         const presets = readPresets(owner);
         if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
         const key = profileSetsNameKey(name);
-        if (presets.some(item => profileSetsNameKey(item.name) === key)) return notice("Un profil porte déjà ce nom.");
+        const index = presets.findIndex(item => profileSetsNameKey(item.name) === key);
+        if (previous) {
+            if (!samePreset(presets[index], previous)) return notice("Le profil enregistré a changé. Ouvre-le à nouveau pour l’actualiser.");
+            return { presets, index };
+        }
+        if (index >= 0) return notice("Un profil porte déjà ce nom.");
         if (presets.length >= maxProfileSetsPresets) return notice("Retire un profil enregistré avant d’en créer un autre.");
-        return presets;
+        return { presets, index: presets.length };
     }
 
-    function capturePreset(selected: View, text: string) {
+    function capturePreset(selected: View, text: string, previous?: ProfileSet) {
         if (!readImage) return;
         const read = readImage;
         run(selected, async isCurrent => {
             const name = normalizeProfileSetsName(text);
             if (!name) return notice("Entre un nom de profil valide de 64 caractères maximum.");
             const owner = selected.account;
-            if (!presetsForCapture(owner, name)) return;
+            if (!presetsForCapture(owner, name, previous)) return;
             const profile = ownProfile(await get(owner, path), owner);
             if (!isCurrent()) return;
             if (!profile) return notice("Impossible de vérifier les images de ton profil Discord.");
             const avatar = captureImage(profile, owner, "avatar");
             const banner = supportsBannerCapture ? captureImage(profile, owner, "banner") : undefined;
             const options: { label: string; images: CaptureImage[]; }[] = [];
-            if (avatar && banner) options.push({ label: "Enregistrer l’avatar et la bannière", images: [avatar, banner] });
-            if (avatar) options.push({ label: "Enregistrer l’avatar", images: [avatar] });
-            if (banner) options.push({ label: "Enregistrer la bannière", images: [banner] });
+            const action = previous ? "Actualiser" : "Enregistrer";
+            if (avatar && banner) options.push({ label: action + " l’avatar et la bannière", images: [avatar, banner] });
+            if (avatar) options.push({ label: action + " l’avatar", images: [avatar] });
+            if (banner) options.push({ label: action + " la bannière", images: [banner] });
             if (!options.length) return notice("Aucune image personnalisée compatible sur ton profil.");
             const answer = await confirm({
-                title: "Enregistrer les images de ton profil ?",
-                text: "Les images choisies seront conservées sur cet appareil dans « " + name + " ».",
+                title: previous ? "Actualiser ce profil enregistré ?" : "Enregistrer les images de ton profil ?",
+                text: previous ? "Les images choisies remplaceront celles de « " + name + " » sur cet appareil."
+                    : "Les images choisies seront conservées sur cet appareil dans « " + name + " ».",
                 options: [...options.map(option => option.label), "Annuler"]
             });
             const chosen = options[answer]?.images;
@@ -251,8 +260,9 @@ export function registerProfileSets(host: Host) {
             const stillMatches = await matchesCurrentProfile();
             if (!isCurrent()) return;
             if (!stillMatches) return notice("Tes images de profil ont changé. Relance l’enregistrement.");
+            if (previous && !presetsForCapture(owner, name, previous)) return;
 
-            const preset: ProfileSet = { name };
+            const preset: ProfileSet = previous ? { ...previous } : { name };
             for (const image of chosen) {
                 if (!isCurrent()) return;
                 const result = await read(image.url, { maxBytes: maxProfileSetsImageBytes });
@@ -270,11 +280,13 @@ export function registerProfileSets(host: Host) {
             const matchesAfterDownload = await matchesCurrentProfile();
             if (!isCurrent()) return;
             if (!matchesAfterDownload) return notice("Tes images de profil ont changé. Relance l’enregistrement.");
-            const latest = presetsForCapture(owner, name);
+            const latest = presetsForCapture(owner, name, previous);
             if (!latest || !isCurrent()) return;
-            save(localPrefix + owner, [...latest, preset]);
-            render(owner, [...latest, preset], preset);
-            notice("Images de profil enregistrées sur cet appareil.");
+            const next = latest.presets.slice();
+            next[latest.index] = preset;
+            save(localPrefix + owner, next);
+            render(owner, next, preset);
+            notice(previous ? "Profil d’images actualisé." : "Images de profil enregistrées sur cet appareil.");
         }, "Impossible d’enregistrer les images actuelles de ton profil.");
     }
 
