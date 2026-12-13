@@ -345,5 +345,16 @@ export function createMemberVoiceCount(host: MemberVoiceCountHost, enabled: () =
         return { count: expected.counts.get(channel) ?? 0, joined: expected.participants.get(scope.accountId) === channel };
     }
 
-    return { refresh, occupancy };
+    function joinedRoomMembers(scope: Scope, channel: string, limit: number) {
+        const expected = realm;
+        const state = occupancy(scope, channel);
+        if (!expected || !state?.joined || state.count < 1 || state.count - 1 > limit) return;
+        const members: string[] = [];
+        for (const [user, room] of expected.participants) {
+            if (room === channel && user !== scope.accountId) members.push(user);
+        }
+        if (members.length === state.count - 1) return members.sort();
+    }
+
+    return { refresh, occupancy, joinedRoomMembers };
 }

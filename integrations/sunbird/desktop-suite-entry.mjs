@@ -91,6 +91,7 @@ import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
+import { registerVoiceChatUtilities } from "./voice-chat-utilities.mts";
 import { registerVoiceDictation } from "./voice-dictation.mts";
 import { registerWaitForSlot } from "./wait-for-slot.mts";
 import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
@@ -230,6 +231,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
+        [registerVoiceChatUtilities(host, preferences.VoiceChatUtilities), "voiceChatUtilitiesEnabled"],
         [registerVoiceDictation(host, voiceDictationLibrary, preferences.VoiceDictation), "voiceDictationEnabled"],
         [registerWaitForSlot(host, preferences.WaitForSlot), "waitForSlotEnabled"],
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
