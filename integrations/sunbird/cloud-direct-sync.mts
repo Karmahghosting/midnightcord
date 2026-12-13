@@ -1521,28 +1521,90 @@ export function registerSunbirdCloudDirect<Baseline>(
             });
             const item = choices[choice];
             if (!item || !await ownsProfile() || !active()) return;
+            const themes = host.themes;
+            const canRestore = item.key === "settings"
+                ? profile.mode === "write" || profile.mode === "writeCss"
+                : (profile.mode === "writeCss" || profile.mode === "writeCssOnly") && themes?.supported?.() === true
+                    && typeof themes.quickCss === "function" && typeof themes.setQuickCss === "function";
+            let confirmed = false;
             crypto = createSunbirdCloudCrypto(await remembered.unlock(accountId, profile, active));
-            const cloud = createSunbirdCloudJsonClient(async (url, init) => {
-                if (init.method !== "GET") throw new SunbirdCloudJsonError("invalid_request");
-                if (!await ownsProfile() || !active()) throw new SunbirdCloudJsonError("credential_changed");
-                return host.fetch(url, init, active);
-            }, () => active() ? crypto?.getAuthorization() : null, undefined, quickCssOnly ? { quickCssOnly: "read" } : undefined);
+            const cloud = createSunbirdCloudJsonClient(async (url, init, requestCurrent) => {
+                if (init.method !== "GET" && (!confirmed || init.method !== "PUT"
+                    || !url.endsWith("/v1/cloud/data/" + item.key))) throw new SunbirdCloudJsonError("invalid_request");
+                if (!await ownsProfile() || !active() || requestCurrent?.() === false) throw new SunbirdCloudJsonError("credential_changed");
+                return host.fetch(url, init, requestCurrent ?? active);
+            }, () => active() ? crypto?.getAuthorization() : null, undefined,
+            quickCssOnly ? { quickCssOnly: canRestore ? "write" : "read" } : undefined);
 
             const { entries } = await cloud.getManifest();
             if (!await ownsProfile() || !active()) return;
             const latest = entries.find(entry => entry.key === item.key);
-            let description = "Aucune sauvegarde disponible pour cet élément.";
-            if (latest) {
-                const history = await cloud.getHistory(item.key, active);
-                if (!await ownsProfile() || !active()) return;
-                const previous = history.filter(entry => entry.version < latest.version).map(versionLabel);
-                description = "Version actuelle · " + versionLabel(latest) + "\n\n" + (previous.join("\n") || "Aucune version précédente.");
+            const title = historyTitle + " · " + item.label;
+            const history = latest ? await cloud.getHistory(item.key, active) : [];
+            if (!await ownsProfile() || !active()) return;
+            const previous = latest ? history.filter(entry => entry.version < latest.version) : [];
+            const summary = latest ? "Version actuelle · " + versionLabel(latest) : "Aucune sauvegarde disponible pour cet élément.";
+            if (!latest || !previous.length || !canRestore) {
+                const description = latest ? summary + "\n\n" + (previous.map(versionLabel).join("\n") || "Aucune version précédente.") : summary;
+                crypto.close();
+                crypto = undefined;
+                await host.ui.showSheet({ title, text: description, options: ["Fermer"] });
+                return;
             }
-            crypto.close();
-            crypto = undefined;
-            await host.ui.showSheet({ title: historyTitle + " · " + item.label, text: description, options: ["Fermer"] });
-        } catch {
-            if (await ownsProfile().catch(() => false) && active()) status("Impossible de consulter l’historique Cloud.");
+            const selected = previous[await host.ui.showSheet({
+                title, text: summary + "\n\nSélectionne la version à restaurer.",
+                options: [...previous.map(versionLabel), "Fermer"]
+            })];
+            if (!selected || !await ownsProfile() || !active()) return;
+            const confirmation = await host.ui.showSheet({
+                title,
+                text: "Restaurer " + versionLabel(selected) + " comme nouvelle version Cloud ?"
+                    + "\n\nCette version remplace la sauvegarde actuelle et sera disponible sur tes autres appareils."
+                    + "\n" + (item.key === "settings" ? "Les réglages compatibles seront appliqués sur cet appareil." : "Ton QuickCSS sera remplacé sur cet appareil.")
+                    + "\nLa synchronisation automatique reste arrêtée.",
+                options: ["Restaurer", "Annuler"]
+            });
+            if (confirmation !== 0 || !await ownsProfile() || !active()) return;
+            const baseline = item.key === "settings" ? { value: capture(false, accountId) } : undefined;
+            const cssBeforeRestore = item.key === "quickCss" ? themes?.quickCss?.() : undefined;
+            if (item.key === "quickCss" && typeof cssBeforeRestore !== "string") return status("Le QuickCSS local est indisponible.");
+            confirmed = true;
+            const result = await restoreSunbirdCloudJsonRevision(cloud, crypto, latest, selected, active);
+            if (!await ownsProfile() || !active()) return;
+
+            let keptLocalCss = false;
+            try {
+                const progress = createSunbirdUploadProgress(createUploadCheckpoint(crypto, {
+                    accountId, mode: profile.mode, protectedKey: profile.protectedKey, item: result.key
+                }), undefined);
+                if (result.key === "settings" && baseline) {
+                    reconcileSettings(result.snapshot.preferences, baseline.value, false, true, undefined, undefined,
+                        result.snapshot.unsupportedSettings, true);
+                    recordSettingsUpload?.(result.snapshot.preferences, progress, baseline.value, true);
+                } else if (result.key === "quickCss" && cssBeforeRestore !== undefined) {
+                    if (themes?.supported?.() !== true) throw new Error("Le QuickCSS local est indisponible.");
+                    const applied = themes.setQuickCss?.(result.css, cssBeforeRestore);
+                    const css = themes.quickCss?.();
+                    if (typeof css !== "string") throw new Error("Le QuickCSS local est indisponible.");
+                    const normalized = css.trim() ? css : "";
+                    keptLocalCss = normalized !== result.css;
+                    if (keptLocalCss && (applied || css === cssBeforeRestore)) throw new Error("Échec de l’application du QuickCSS.");
+                    progress.record("quickCss", normalized, result.css, keptLocalCss);
+                }
+                const saved = await remembered.persistCheckpoint(accountId, profile, result.key, progress.snapshot(result.restored.etag), active,
+                    { checkpoint: profile.checkpoints?.[result.key], paused: profile.paused });
+                if (!active()) return;
+                if (!saved) status("Version Cloud restaurée. Le point de reprise n’a pas pu être enregistré.");
+                else if (keptLocalCss) status("Version Cloud restaurée. Le QuickCSS modifié pendant la restauration est conservé sur cet appareil.");
+                else status("Version Cloud restaurée · v" + result.restored.version);
+            } catch {
+                if (active()) status("Version Cloud restaurée. Certains réglages locaux n’ont pas pu être appliqués.");
+            }
+        } catch (error) {
+            if (!await ownsProfile().catch(() => false) || !active()) return;
+            status(error instanceof SunbirdCloudJsonError && error.code === "version_conflict"
+                ? "La sauvegarde a changé sur un autre appareil. Rouvre l’historique avant de réessayer."
+                : "Impossible de consulter ou de restaurer cette version Cloud.");
         } finally { crypto?.close(); }
     }
 

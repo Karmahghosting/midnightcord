@@ -447,7 +447,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
         }
     }, identity.cached ?? (async () => ({ id: activeAccount })));
     const direct = registerSunbirdCloudDirect({
-        remembered,
+        remembered, themes: identity.themes,
         createKey: () => assert.fail("Retrying Cloud must not generate a key"),
         async prepareNonceSource() {
             await waitForNonceSource();
@@ -458,7 +458,7 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
             const route = new URL(url);
             requests.push({ path: route.pathname, method: init.method, authorization: init.headers.Authorization });
             const response = { status: 200, ok: true, text: () => JSON.stringify(route.pathname === manifestPath ? { schema: 1, entries: [entry] } : payload) };
-            return identity.respond?.(route.pathname, response) ?? response;
+            return identity.respond?.(route.pathname, response, init) ?? response;
         },
         sleep: identity.sleep ?? (() => new Promise(() => {})),
         ui: {
@@ -472,7 +472,8 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
             toast: value => toasts.push(value),
             copy: identity.copy ?? (() => assert.fail("Retrying Cloud must not expose the recovery key"))
         }
-    }, id => id === activeAccount, identity.canBegin ?? (() => true), () => ({}), () => undefined);
+    }, id => id === activeAccount, identity.canBegin ?? (() => true), identity.capture ?? (() => ({})),
+    identity.reconcileSettings ?? (() => undefined), identity.recordSettingsUpload);
     t.after(() => { direct.stop(); crypto.close(); });
     return {
         direct, crypto, stored, storage, prompts, toasts, accesses, requests,
@@ -812,7 +813,9 @@ test("an obsolete protected link cannot show its Cloud identity after an asynchr
 });
 
 test("native Cloud settings can read settings and QuickCSS history without resuming sync", async t => {
-    for (const [mode, key, keyName] of [["write", "settings", "Réglages"], ["cssOnly", "quickCss", "QuickCSS"]]) {
+    for (const [mode, key, keyName] of [
+        ["receive", "settings", "Réglages"], ["push", "settings", "Réglages"], ["cssOnly", "quickCss", "QuickCSS"]
+    ]) {
         const latest = { ...entry, key, version: 2, etag: '"2-' + checksum + '"', updatedAt: "2026-12-12T00:00:00.000Z" };
         const historyPath = "/v1/cloud/history/" + key;
         const f = nativeRecovery(t, undefined, undefined, {
@@ -845,6 +848,144 @@ test("native Cloud settings can read settings and QuickCSS history without resum
         assert.equal(f.direct.isActive(), false);
         assert.deepEqual(f.storage.get(profileKey(owner)), profile);
         assert.deepEqual(f.requests, [manifestPath, historyPath].map(path => ({ path, method: "GET", authorization })));
+    }
+});
+
+function historyResponse(body, status = 200) {
+    return { status, ok: status === 200, text: () => JSON.stringify(body) };
+}
+
+async function openRememberedRestore(f, label) {
+    const finished = f.direct.openNativeSettings();
+    const menu = f.prompts.at(-1);
+    menu.choose(menu.sheet.options.indexOf(historyAction));
+    await pause();
+    const scope = f.prompts.at(-1);
+    scope.choose(scope.sheet.options.indexOf(label));
+    await pause();
+    const revisions = f.prompts.at(-1);
+    assert.ok(revisions.sheet.options[0].startsWith("v1 ·"));
+    revisions.choose(0);
+    await pause();
+    const confirmation = f.prompts.at(-1);
+    assert.deepEqual(confirmation.sheet.options, ["Restaurer", "Annuler"]);
+    assert.match(confirmation.sheet.text, /synchronisation automatique reste arrêtée/);
+    return { finished, confirmation };
+}
+
+test("a confirmed settings restore authenticates the historical payload while automatic sync is stopped", async t => {
+    for (const decision of ["cancel", "confirmed", "stalled", "conflict", "replaced"]) {
+        const latest = { ...entry, version: 2, etag: '"2-' + checksum + '"' };
+        const restored = { ...entry, version: 3, etag: '"3-' + checksum + '"' };
+        let reconciliations = 0;
+        const f = nativeRecovery(t, () => assert.fail("History reuses the authenticated revision without creating a nonce"), undefined, {
+            respond(path, _response, init) {
+                if (path === manifestPath) return historyResponse({ schema: 1, entries: [latest] });
+                if (path === "/v1/cloud/history/settings") return historyResponse({ key: "settings", entries: [entry] });
+                if (path === "/v1/cloud/history/settings/1") return historyResponse(payload);
+                assert.equal(path, itemPath);
+                assert.equal(init.method, "PUT");
+                assert.equal(init.headers["If-Match"], latest.etag);
+                assert.equal(init.headers["X-Midnightcord-Checksum"], entry.checksum);
+                assert.deepEqual(JSON.parse(init.body), { data: payload.data });
+                return historyResponse(restored, decision === "conflict" ? 412 : 200);
+            },
+            capture(uploadOnly, accountId) {
+                assert.equal(uploadOnly, false);
+                assert.equal(accountId, owner);
+                return { units: "imperial" };
+            },
+            reconcileSettings(preferences, baseline, canWrite, apply, _checkpoint, _queueWasm, _unsupported, historical) {
+                assert.deepEqual({ ...preferences.UnitConverter }, { myUnits: "metric" });
+                assert.deepEqual(baseline, { units: "imperial" });
+                assert.equal(canWrite, false);
+                assert.equal(apply, true);
+                assert.equal(historical, true);
+                reconciliations++;
+            }
+        });
+        const inactive = decision === "stalled" ? f.stored : { ...f.stored, paused: true };
+        f.storage.set(profileKey(owner), inactive);
+        f.allowUnlock();
+
+        const { finished, confirmation } = await openRememberedRestore(f, "Réglages");
+        assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "GET"]);
+        const replacement = { ...inactive, protectedKey: "ab" };
+        if (decision === "replaced") f.storage.set(profileKey(owner), replacement);
+        confirmation.choose(decision === "cancel" ? 1 : 0);
+        await finished;
+        assert.equal(f.direct.isActive(), false);
+        assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+        assert.ok(f.requests.every(request => request.authorization === authorization));
+        if (decision === "confirmed" || decision === "stalled") {
+            assert.equal(reconciliations, 1);
+            assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "GET", "GET", "PUT"]);
+            const profile = f.storage.get(profileKey(owner));
+            const codec = createUploadCheckpoint(f.crypto, { accountId: owner, mode: profile.mode, protectedKey: blob, item: "settings" });
+            assert.equal(codec.decode(profile.checkpoints.settings)?.etag, restored.etag);
+            assert.equal(profile.paused, inactive.paused);
+            assert.match(f.toasts.at(-1), /Version Cloud restaurée · v3/);
+        } else {
+            assert.equal(reconciliations, 0);
+            assert.deepEqual(f.storage.get(profileKey(owner)), decision === "replaced" ? replacement : inactive);
+            if (decision === "conflict") assert.match(f.toasts.at(-1), /sauvegarde a changé sur un autre appareil/);
+            else assert.deepEqual(f.requests.map(({ method }) => method), ["GET", "GET"]);
+        }
+    }
+});
+
+test("a paused QuickCSS-only restore writes only QuickCSS and preserves an edit made during the request", async t => {
+    const encrypted = await cloudCrypto.encryptCloudPayload(cloudKey, ".historique{}");
+    const cssChecksum = await cloudCrypto.checksumBytes(encrypted);
+    const historical = { ...entry, key: "quickCss", size: encrypted.length, checksum: cssChecksum, etag: '"1-' + cssChecksum + '"' };
+    const latest = { ...historical, version: 2, etag: '"2-' + cssChecksum + '"' };
+    const restored = { ...historical, version: 3, etag: '"3-' + cssChecksum + '"' };
+    for (const localEdited of [false, true]) {
+        let local = ".locale{}";
+        const f = nativeRecovery(t, () => assert.fail("History needs no nonce"), undefined, {
+            themes: {
+                supported: () => true,
+                quickCss: () => local,
+                setQuickCss(css, expected) {
+                    if (expected !== local) return false;
+                    local = css;
+                    return true;
+                }
+            },
+            respond(path, _response, init) {
+                if (path === manifestPath) return historyResponse({ schema: 1, entries: [entry, latest] });
+                if (path === "/v1/cloud/history/quickCss") return historyResponse({ key: "quickCss", entries: [historical] });
+                if (path === "/v1/cloud/history/quickCss/1") {
+                    return historyResponse({ entry: historical, data: Buffer.from(encrypted).toString("base64url") });
+                }
+                assert.equal(path, "/v1/cloud/data/quickCss");
+                assert.equal(init.method, "PUT");
+                assert.equal(init.headers["If-Match"], latest.etag);
+                if (localEdited) local = ".edit{}";
+                return historyResponse(restored);
+            },
+            capture: () => assert.fail("QuickCSS-only restore cannot read settings"),
+            reconcileSettings: () => assert.fail("QuickCSS-only restore cannot apply settings")
+        });
+        const paused = { mode: "writeCssOnly", protectedKey: blob, paused: true };
+        f.storage.set(profileKey(owner), paused);
+        f.allowUnlock();
+        const { finished, confirmation } = await openRememberedRestore(f, "QuickCSS");
+        confirmation.choose(0);
+        await finished;
+
+        assert.equal(f.direct.isActive(), false);
+        assert.deepEqual(f.requests.map(({ path }) => path), [
+            manifestPath, "/v1/cloud/history/quickCss", "/v1/cloud/history/quickCss/1", "/v1/cloud/data/quickCss"
+        ]);
+        assert.equal(local, localEdited ? ".edit{}" : ".historique{}");
+        const profile = f.storage.get(profileKey(owner));
+        const codec = createUploadCheckpoint(f.crypto, { accountId: owner, mode: profile.mode, protectedKey: blob, item: "quickCss" });
+        const checkpoint = codec.decode(profile.checkpoints.quickCss);
+        assert.equal(checkpoint?.etag, restored.etag);
+        assert.equal(checkpoint?.fields.quickCss.conflict === true, localEdited);
+        assert.equal(profile.paused, true);
+        if (localEdited) assert.match(f.toasts.at(-1), /QuickCSS modifié pendant la restauration est conservé/);
     }
 });
 

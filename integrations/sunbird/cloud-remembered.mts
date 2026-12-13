@@ -138,7 +138,7 @@ export function createSunbirdRememberedCloud(
             item: SunbirdCloudCheckpointItem,
             checkpoint: string | undefined,
             isCurrent: () => boolean,
-            previous?: { checkpoint: string | undefined; }
+            previous?: { checkpoint: string | undefined; paused?: true; }
         ) {
             if (!expected || !isCloudAccountId(accountId)) return false;
             const { mode, protectedKey } = expected;
@@ -148,16 +148,19 @@ export function createSunbirdRememberedCloud(
 
             // Re-read after the await. The other item may have been saved while the account was being checked.
             const current = read(accountId);
-            if (current?.mode !== mode || current.protectedKey !== protectedKey || current.paused || !isCurrent()) return false;
+            if (current?.mode !== mode || current.protectedKey !== protectedKey || current.paused !== previous?.paused || !isCurrent()) return false;
             if (previous && current.checkpoints?.[item] !== previous.checkpoint) return false;
             if (current.checkpoints?.[item] === checkpoint) return true;
 
             const checkpoints = { ...current.checkpoints };
             if (checkpoint === undefined) delete checkpoints[item];
             else checkpoints[item] = checkpoint;
-            set(profilePrefix + accountId, { mode, protectedKey, ...(Object.keys(checkpoints).length ? { checkpoints } : {}) });
+            set(profilePrefix + accountId, {
+                mode, protectedKey, ...(current.paused && { paused: true }), ...(Object.keys(checkpoints).length ? { checkpoints } : {})
+            });
             const saved = read(accountId);
-            return saved?.mode === mode && saved.protectedKey === protectedKey && !saved.paused && saved.checkpoints?.[item] === checkpoint;
+            return saved?.mode === mode && saved.protectedKey === protectedKey && saved.paused === current.paused
+                && saved.checkpoints?.[item] === checkpoint;
         },
         async unlock(accountId: string, profile: SunbirdCloudProfile, isCurrent: () => boolean) {
             if (!isCloudAccountId(accountId) || !isSunbirdCloudMode(profile?.mode) || !isProtectedCloudKey(profile?.protectedKey)) {
