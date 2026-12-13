@@ -62,6 +62,10 @@ const IMPORT_INPUT: u32 = 35;
 const READ_IMPORT: u32 = 36;
 const IMPORT_ALL: u32 = 37;
 const SAVE_IMPORT: u32 = 38;
+const MOVE: u32 = 39;
+const SAVE_MOVE: u32 = 40;
+const OPEN_BACKUP: u32 = 41;
+const COPY_BACKUP: u32 = 42;
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
 const IMAGE_PAGE_SIZE: usize = 4;
@@ -97,11 +101,14 @@ struct Browser {
 enum FolderPage {
     List(usize),
     AddFavorite { gif: usize, offset: usize },
+    Move { gif: usize, offset: usize },
+    MoveConfirm { gif: usize, offset: usize, target: usize },
     Name { rename: Option<usize>, gif: Option<usize> },
     Delete(usize),
     ImportPaste,
     ImportChoose(usize),
     ImportConfirm(usize),
+    Backup(usize),
 }
 
 #[derive(Default)]
@@ -117,7 +124,7 @@ thread_local! {
     static LOADING: RefCell<Option<Page>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static EXPORTING: Cell<Option<u32>> = const { Cell::new(None) };
-    static SAVING_SELECTION: Cell<Option<u32>> = const { Cell::new(None) };
+    static FOLDER_WRITE: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 fn next_tag() -> Option<u32> {
@@ -195,6 +202,16 @@ impl Browser {
 
     fn selected_folder(&self) -> Option<&Folder> {
         self.folder.and_then(|index| self.folders.as_ref()?.0.get(index))
+    }
+
+    fn move_targets(&self) -> impl Iterator<Item = (usize, &Folder)> + '_ {
+        self.folders.iter().flat_map(|folders| folders.0.iter().enumerate())
+            .filter(|(index, _)| Some(*index) != self.folder)
+    }
+
+    fn can_move(&self, gif: &Gif) -> bool {
+        self.selected_folder().is_some_and(|folder| folder.urls.iter().any(|url| url == gif.url()))
+            && self.move_targets().next().is_some()
     }
 
     fn refresh_results(&mut self) {
@@ -375,6 +392,7 @@ impl Browser {
         if self.scope.can_insert() { add_button(&root, tag + INSERT, "Insérer dans le brouillon")?; }
         add_button(&root, tag + COPY, "Copier le lien")?;
         if self.folders.is_some() { add_button(&root, tag + ARRANGE, "Ranger dans un dossier")?; }
+        if self.can_move(gif) { add_button(&root, tag + MOVE, "Déplacer dans un autre dossier")?; }
         if gif.preview_url().is_some() { add_button(&root, tag + OPEN_PREVIEW, "Ouvrir l’aperçu public")?; }
         add_button(&root, tag + BACK, "Retour aux résultats")?;
         open(root, &gif.label(), tag)
@@ -404,8 +422,39 @@ impl Browser {
                 if offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
                 if offset + FOLDERS_PER_PAGE < folders.0.len() { add_button(&root, tag + NEXT, "Suivante")?; }
                 add_button(&root, tag + CREATE, if gif.is_some() { "Ranger dans un nouveau dossier" } else { "Nouveau dossier" })?;
-                if gif.is_none() { add_button(&root, tag + OPEN_IMPORT, "Importer des dossiers GIF")?; }
+                if gif.is_none() {
+                    add_button(&root, tag + OPEN_IMPORT, "Importer des dossiers GIF")?;
+                    if !folders.0.is_empty() { add_button(&root, tag + OPEN_BACKUP, "Sauvegarder tous mes dossiers GIF")?; }
+                }
                 if gif.is_some() { "Ranger le GIF" } else { "Mes dossiers GIF" }
+            }
+            FolderPage::Move { gif, offset } => {
+                if let Some(gif) = self.collection.get(gif) {
+                    for (row, (_, folder)) in self.move_targets().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
+                        let exists = folder.urls.iter().any(|url| url == gif.url());
+                        let full = !exists && folder.urls.len() >= MAX_GIFS;
+                        let name = if exists { format!("{} · GIF déjà présent", folder.name) }
+                            else if full { format!("{} · Dossier plein", folder.name) }
+                            else { folder.name.clone() };
+                        root.insert(&Node::create(tag + FIRST_FOLDER + row as u32, &Component::Button(Button {
+                            label: name, icon: None, style: ButtonStyle::Secondary, active: false, disabled: full,
+                        }))?, None);
+                    }
+                    if offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
+                    if offset + FOLDERS_PER_PAGE < self.move_targets().count() { add_button(&root, tag + NEXT, "Suivante")?; }
+                }
+                "Choisir le dossier de destination"
+            }
+            FolderPage::MoveConfirm { gif, target, .. } => {
+                if let (Some(gif), Some(source), Some(target)) = (self.collection.get(gif), self.selected_folder(), folders.0.get(target)) {
+                    root.insert(&label(&gif.label(), TextStyle::Heading)?, None);
+                    let summary = if target.urls.iter().any(|url| url == gif.url()) {
+                        format!("Ce GIF est déjà dans « {} ». Le déplacement le retire de « {} ».", target.name, source.name)
+                    } else { format!("Déplacer ce GIF de « {} » vers « {} » ?", source.name, target.name) };
+                    root.insert(&label(&summary, TextStyle::Body)?, None);
+                    add_button(&root, tag + SAVE_MOVE, "Confirmer le déplacement")?;
+                }
+                "Déplacer le GIF"
             }
             FolderPage::Name { rename, .. } => {
                 root.insert(&Node::create(tag + NAME, &Component::Input(Input {
@@ -461,6 +510,15 @@ impl Browser {
                 }
                 "Confirmer l’import des dossiers GIF"
             }
+            FolderPage::Backup(_) => {
+                let count = folders.0.len();
+                let references: usize = folders.0.iter().map(|folder| folder.urls.len()).sum();
+                root.insert(&label(&format!("{count} dossier(s) · {references} référence(s) GIF"), TextStyle::Body)?, None);
+                root.insert(&label("Le JSON contient les noms et les liens de tes dossiers, y compris les GIF absents des favoris. Réimporte-le avec ce même compte Discord.",
+                    TextStyle::Muted)?, None);
+                add_button(&root, tag + COPY_BACKUP, "Copier la sauvegarde")?;
+                "Sauvegarder les dossiers GIF"
+            }
         };
         add_button(&root, tag + BACK, "Retour")?;
         open(root, title, tag)
@@ -491,7 +549,7 @@ fn close() {
     LOADING.take();
     BROWSER.take();
     EXPORTING.set(None);
-    SAVING_SELECTION.set(None);
+    FOLDER_WRITE.set(None);
 }
 
 async fn browse(event_place: Option<Place>, open_folders: bool) {
@@ -545,6 +603,8 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
                     if let Some(import) = &mut browser.import { import.plan = None; }
                     Some(FolderPage::ImportChoose(offset))
                 }
+                FolderPage::MoveConfirm { gif, offset, .. } => Some(FolderPage::Move { gif, offset }),
+                FolderPage::Backup(offset) => Some(FolderPage::List(offset)),
                 _ => None,
             };
         }
@@ -552,6 +612,29 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
         (FolderPage::List(_), OPEN_IMPORT, Event::Press) => {
             browser.import = Some(FolderImport::default());
             browser.management = Some(FolderPage::ImportPaste);
+        }
+        (FolderPage::List(offset), OPEN_BACKUP, Event::Press) if browser.folders.as_ref().is_some_and(|folders| !folders.0.is_empty()) => {
+            browser.management = Some(FolderPage::Backup(offset));
+        }
+        (FolderPage::Backup(offset), COPY_BACKUP, Event::Press) => {
+            let account = browser.scope.account();
+            let fresh = read_folders(account);
+            if fresh != browser.folders {
+                browser.folder_changed(fresh);
+                toast("Les dossiers GIF ont changé. Vérifie la liste avant de copier la sauvegarde.");
+                return true;
+            }
+            let Some(fresh) = fresh else { return false; };
+            if active_scope() != Some(browser.scope) { return false; }
+            match fresh.to_datastore_backup(account) {
+                Ok(text) => {
+                    if active_scope() != Some(browser.scope) { return false; }
+                    copy(&text);
+                    toast("Sauvegarde des dossiers GIF copiée.");
+                    browser.management = Some(FolderPage::List(offset));
+                }
+                Err(error) => { toast(error.label()); return false; }
+            }
         }
         (FolderPage::ImportPaste, IMPORT_INPUT, Event::Input(input) | Event::Submit(input)) => {
             if let Some(import) = &mut browser.import { import.draft = (input.len() <= MAX_IMPORT_BYTES).then_some(input); }
@@ -617,6 +700,18 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             if let Some(next) = folder_offset(browser, offset, direction) {
                 browser.management = Some(FolderPage::AddFavorite { gif, offset: next });
             }
+        }
+        (FolderPage::Move { gif, offset }, PREVIOUS, Event::Press) if offset != 0 => {
+            browser.management = Some(FolderPage::Move { gif, offset: offset.saturating_sub(FOLDERS_PER_PAGE) });
+        }
+        (FolderPage::Move { gif, offset }, NEXT, Event::Press) if offset + FOLDERS_PER_PAGE < browser.move_targets().count() => {
+            browser.management = Some(FolderPage::Move { gif, offset: offset + FOLDERS_PER_PAGE });
+        }
+        (FolderPage::Move { gif, offset }, row, Event::Press) if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
+            let Some(link) = browser.collection.get(gif).map(Gif::url) else { return false; };
+            let Some((target, folder)) = browser.move_targets().nth(offset + (row - FIRST_FOLDER) as usize) else { return false; };
+            if folder.urls.len() >= MAX_GIFS && !folder.urls.iter().any(|url| url == link) { return false; }
+            browser.management = Some(FolderPage::MoveConfirm { gif, offset, target });
         }
         (FolderPage::List(offset), row, Event::Press) if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
             let index = offset + (row - FIRST_FOLDER) as usize;
@@ -695,29 +790,36 @@ fn selection_event(browser: &mut Browser, delta: u32, event: Event) -> bool {
     true
 }
 
-fn cancel_selection_save(tag: u32) {
-    if SAVING_SELECTION.get() == Some(tag) { SAVING_SELECTION.set(None); }
+fn cancel_folder_write(tag: u32) {
+    if FOLDER_WRITE.get() == Some(tag) { FOLDER_WRITE.set(None); }
 }
 
-async fn save_selection(browser: Browser, tag: u32) {
+async fn fresh_favorites_for_write(browser: Browser, tag: u32) -> Option<(Browser, Vec<Gif>)> {
     let scope = browser.scope;
     BROWSER.set(Some(browser));
-    if SAVING_SELECTION.get().is_some() { return; }
-    SAVING_SELECTION.set(Some(tag));
+    if FOLDER_WRITE.get().is_some() { return None; }
+    FOLDER_WRITE.set(Some(tag));
     let result = favorite_gifs().await;
-    if SAVING_SELECTION.get() != Some(tag) { return; }
-    SAVING_SELECTION.set(None);
-    let Some(mut browser) = BROWSER.take() else { return; };
+    if FOLDER_WRITE.get() != Some(tag) { return None; }
+    FOLDER_WRITE.set(None);
+    let browser = BROWSER.take()?;
     if browser.scope != scope || browser.page.as_ref().is_none_or(|page| page.tag != tag) {
-        return BROWSER.set(Some(browser));
+        BROWSER.set(Some(browser));
+        return None;
     }
-    if active_scope() != Some(scope) { return; }
+    if active_scope() != Some(scope) { return None; }
     let Some(favorites) = result.ok().and_then(|rows| {
         search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)).ok()
     }) else {
-        toast("Impossible de vérifier les GIF favoris avant d’enregistrer la sélection.");
-        return BROWSER.set(Some(browser));
+        toast("Impossible de vérifier les GIF favoris avant de modifier le dossier.");
+        BROWSER.set(Some(browser));
+        return None;
     };
+    Some((browser, favorites))
+}
+
+async fn save_selection(browser: Browser, tag: u32) {
+    let Some((mut browser, favorites)) = fresh_favorites_for_write(browser, tag).await else { return; };
     let (Some(index), Some(editor)) = (browser.folder, browser.editor.take()) else { return present(browser); };
     let mut favorites_changed = false;
     let saved = browser.save_folders(|folders| {
@@ -731,6 +833,30 @@ async fn save_selection(browser: Browser, tag: u32) {
         if saved { toast("Sélection du dossier enregistrée."); }
     } else if browser.management.is_none() {
         browser.editor = Some(editor);
+    }
+    present(browser);
+}
+
+async fn save_move(browser: Browser, tag: u32) {
+    let Some((mut browser, favorites)) = fresh_favorites_for_write(browser, tag).await else { return; };
+    let (Some(source), Some(FolderPage::MoveConfirm { gif, target, .. })) = (browser.folder, browser.management) else {
+        return present(browser);
+    };
+    let Some(url) = browser.collection.get(gif).map(|gif| gif.url().to_owned()) else { return present(browser); };
+    let mut favorites_changed = false;
+    let saved = browser.save_folders(|folders| {
+        let update = folders.move_gif(source, target, &url, &favorites);
+        favorites_changed = update == Err(FolderError::FavoritesChanged);
+        update
+    });
+    if saved || favorites_changed {
+        browser.collection = favorites;
+        if saved {
+            browser.folder = Some(target);
+            toast("GIF déplacé.");
+        }
+        browser.management = None;
+        browser.reset_search();
     }
     present(browser);
 }
@@ -774,25 +900,25 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
     }
     let Some(mut browser) = BROWSER.take() else { return; };
     if active_scope() != Some(browser.scope) {
-        if let Some(page) = &browser.page { cancel_selection_save(page.tag); }
+        if let Some(page) = &browser.page { cancel_folder_write(page.tag); }
         return;
     }
     let Some(delta) = browser.page.as_ref().and_then(|page| tag.checked_sub(page.tag)).filter(|&tag| tag < TAGS_PER_PAGE) else {
         return BROWSER.set(Some(browser));
     };
     if delta == 0 && matches!(event, Event::Dismissed) {
-        cancel_selection_save(tag);
+        cancel_folder_write(tag);
         return;
     }
     if let Some(editor) = &browser.editor {
         let page_tag = tag - delta;
         if scope_for(place) != Some(browser.scope) { return BROWSER.set(Some(browser)); }
         if delta == BACK && matches!(event, Event::Press) {
-            cancel_selection_save(page_tag);
+            cancel_folder_write(page_tag);
             browser.editor = None;
             return present(browser);
         }
-        if SAVING_SELECTION.get() == Some(page_tag) && !matches!((delta, &event), (SEARCH, Event::Input(_))) {
+        if FOLDER_WRITE.get() == Some(page_tag) && !matches!((delta, &event), (SEARCH, Event::Input(_))) {
             return BROWSER.set(Some(browser));
         }
         if delta == SAVE_SELECTION && matches!(event, Event::Press) && editor.changed() {
@@ -829,9 +955,20 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         other => other,
     };
     if let Some(folder_page) = browser.management {
-        if matches!(folder_page, FolderPage::ImportPaste | FolderPage::ImportChoose(_) | FolderPage::ImportConfirm(_))
+        if (matches!(folder_page, FolderPage::ImportPaste | FolderPage::ImportChoose(_) | FolderPage::ImportConfirm(_)
+            | FolderPage::Backup(_) | FolderPage::Move { .. } | FolderPage::MoveConfirm { .. }) || delta == OPEN_BACKUP)
             && scope_for(place) != Some(browser.scope) {
             return BROWSER.set(Some(browser));
+        }
+        if matches!(folder_page, FolderPage::MoveConfirm { .. }) {
+            let page_tag = tag - delta;
+            if FOLDER_WRITE.get() == Some(page_tag) {
+                if delta == BACK && matches!(event, Event::Press) { cancel_folder_write(page_tag); }
+                else { return BROWSER.set(Some(browser)); }
+            }
+            if delta == SAVE_MOVE && matches!(event, Event::Press) {
+                return save_move(browser, page_tag).await;
+            }
         }
         if folder_event(&mut browser, folder_page, delta, event) { present(browser); }
         else { BROWSER.set(Some(browser)); }
@@ -866,6 +1003,11 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         }
         (ARRANGE, Event::Press) if browser.folders.is_some() => {
             browser.management = browser.selection.map(|gif| FolderPage::AddFavorite { gif, offset: 0 });
+        }
+        (MOVE, Event::Press) if scope_for(place) == Some(browser.scope) => {
+            if let Some(gif) = browser.selection.filter(|&index| browser.collection.get(index).is_some_and(|gif| browser.can_move(gif))) {
+                browser.management = Some(FolderPage::Move { gif, offset: 0 });
+            }
         }
         (PREVIOUS, Event::Press) if browser.selection.is_none() => browser.offset = browser.offset.saturating_sub(browser.page_size()),
         (NEXT, Event::Press) if browser.selection.is_none() && browser.offset + browser.page_size() < browser.matches.len() => {

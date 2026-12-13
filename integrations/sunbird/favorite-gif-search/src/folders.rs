@@ -278,6 +278,32 @@ impl Folders {
         Ok(())
     }
 
+    pub fn move_gif(&mut self, source: usize, target: usize, url: &str, current: &[Gif]) -> Result<(), Error> {
+        if source == target { return Err(Error::Invalid); }
+        let origin = self.0.get(source).ok_or(Error::FolderChanged)?;
+        let destination = self.0.get(target).ok_or(Error::FolderChanged)?;
+        let position = origin.urls.iter().position(|saved| saved == url).ok_or(Error::FolderChanged)?;
+        if !current.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritesChanged); }
+        let append = !destination.urls.iter().any(|saved| saved == url);
+        if append && destination.urls.len() >= MAX_GIFS { return Err(Error::Full); }
+        if append { self.0[target].urls.push(url.to_owned()); }
+        self.0[source].urls.remove(position);
+        Ok(())
+    }
+
+    pub fn to_datastore_backup(&self, account: u64) -> Result<String, Error> {
+        if account < 10_000_000_000_000_000 || self.0.is_empty() { return Err(Error::Invalid); }
+        let folders: Vec<_> = self.0.iter().enumerate().map(|(index, folder)| serde_json::json!({
+            "id": format!("sunbird-{index}"),
+            "name": folder.name,
+            "urls": folder.urls,
+        })).collect();
+        let key = format!("midnightcord-gif-folders-v1:{account}");
+        let backup = serde_json::json!({ "dataStore": [[key, { "version": 1, "folders": folders, "bindings": [] }]] }).to_string();
+        if backup.len() > MAX_IMPORT_BYTES { return Err(Error::Full); }
+        Ok(backup)
+    }
+
     pub fn to_storage(&self) -> Result<String, Error> {
         let parts = self.0.iter().map(|folder| {
             let urls = folder.urls.iter().map(|url| quote(url)).collect::<Vec<_>>().join(",");
@@ -599,6 +625,63 @@ mod tests {
         let imported = read_import(&export, 1_234_567_890_123_456_789).unwrap();
         assert_eq!(imported[0].folder.name, "Sélection");
         assert_eq!(imported[0].folder.urls, ["https://example.com/alpha"]);
+    }
+
+    #[test]
+    fn moves_a_current_favorite_and_keeps_other_memberships_and_order() {
+        let alpha = gif("alpha");
+        let bravo = gif("bravo");
+        let charlie = gif("charlie");
+        let missing = "https://example.com/absent";
+        let mut folders = Folders::from_storage(vec![
+            Folder { name: "Premier".into(), urls: vec![missing.into(), alpha.url().into()] },
+            Folder { name: "Second".into(), urls: vec![bravo.url().into()] },
+            Folder { name: "Autre".into(), urls: vec![alpha.url().into(), charlie.url().into()] },
+        ]).unwrap();
+        let available = [alpha, bravo, charlie];
+        let url = available[0].url();
+        folders.move_gif(0, 1, url, &available).unwrap();
+        assert_eq!(folders.0[0].urls, [missing]);
+        assert_eq!(folders.0[1].urls, [available[1].url(), url]);
+        assert_eq!(folders.0[2].urls, [url, available[2].url()]);
+        folders.move_gif(1, 2, url, &available).unwrap();
+        assert_eq!(folders.0[1].urls, [available[1].url()]);
+        assert_eq!(folders.0[2].urls, [url, available[2].url()]);
+    }
+
+    #[test]
+    fn a_rejected_move_leaves_the_source_and_destination_intact() {
+        let alpha = gif("alpha");
+        let mut folders = Folders::from_storage(vec![
+            Folder { name: "Source".into(), urls: vec![alpha.url().into()] },
+            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect() },
+        ]).unwrap();
+        let original = folders.clone();
+        assert_eq!(folders.move_gif(0, 0, alpha.url(), std::slice::from_ref(&alpha)), Err(Error::Invalid));
+        assert_eq!(folders.move_gif(0, 2, alpha.url(), std::slice::from_ref(&alpha)), Err(Error::FolderChanged));
+        assert_eq!(folders.move_gif(0, 1, alpha.url(), &[]), Err(Error::FavoritesChanged));
+        assert_eq!(folders.move_gif(0, 1, alpha.url(), std::slice::from_ref(&alpha)), Err(Error::Full));
+        assert_eq!(folders, original);
+    }
+
+    #[test]
+    fn all_folders_backup_round_trips_for_the_same_account_without_team_bindings() {
+        let account = 1_234_567_890_123_456_789;
+        let alpha = gif("alpha");
+        let missing = "https://example.com/absent";
+        let mut initial = Folders::default();
+        initial.create("Avec liens", Some(alpha.url())).unwrap();
+        initial.toggle(0, missing).unwrap();
+        initial.create("Vide", None).unwrap();
+        let raw = initial.to_datastore_backup(account).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["dataStore"].as_array().unwrap().len(), 1);
+        assert_eq!(value["dataStore"][0][1]["bindings"], serde_json::json!([]));
+        assert_eq!(read_import(&raw, account + 1), Err(Error::Invalid));
+        let imported = read_import(&raw, account).unwrap();
+        assert_eq!(imported.iter().map(|row| row.skipped).sum::<usize>(), 0);
+        assert_eq!(Folders::default().plan_import(&imported).unwrap().after, initial);
+        assert_eq!(initial.to_datastore_backup(0), Err(Error::Invalid));
     }
 
     #[test]
