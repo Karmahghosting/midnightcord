@@ -81,6 +81,7 @@ function response(data, status = 200) {
 }
 
 function fixture(preferences = { enabled: true }, capabilities = {}) {
+    const { nativePairing = false, commandsAvailable = true, ...overrides } = capabilities;
     let activeAccount = accountId;
     let activeChannel = channelId;
     let time = 0;
@@ -91,6 +92,7 @@ function fixture(preferences = { enabled: true }, capabilities = {}) {
     let offered;
     const calls = { render: [], avatar: [], offer: [], sheet: [], reply: [], toast: [] };
     const settings = {};
+    const pages = [];
     let schema;
     const host = {
         platform: "windows",
@@ -99,7 +101,7 @@ function fixture(preferences = { enabled: true }, capabilities = {}) {
             for (const [key, option] of Object.entries(spec)) settings[key] = option.default;
             return settings;
         } },
-        commands: { register(spec) { command = spec; return () => { command = undefined; }; } },
+        ...(commandsAvailable && { commands: { register(spec) { command = spec; return () => { command = undefined; }; } } }),
         async fetch(url, init) {
             calls.render.push({ url, ...init });
             return render(url, init);
@@ -110,6 +112,15 @@ function fixture(preferences = { enabled: true }, capabilities = {}) {
         },
         ui: {
             currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
+            ...(nativePairing && {
+                supportsRevocablePageInput: true,
+                supportsRevocablePageOnClose: true,
+                openRevocablePage(spec) {
+                    const shown = { ...spec, revoked: false };
+                    pages.push(shown);
+                    return { revoke() { shown.revoked = true; } };
+                }
+            }),
             addMessageAction(spec) { action = spec; return () => { action = undefined; }; },
             async showSheet(sheet) { calls.sheet.push(sheet); return shown(sheet); },
             async offerFileDownload(file) {
@@ -122,10 +133,11 @@ function fixture(preferences = { enabled: true }, capabilities = {}) {
         onAccountSwitch(handler) { accountSwitch = handler; },
         onUnload(handler) { unload = handler; }
     };
-    Object.assign(host, capabilities);
+    Object.assign(host, overrides);
     const module = registerQuoter(host, preferences, () => time);
     return {
-        module, calls, settings,
+        module, calls, settings, pages, schema,
+        get command() { return command; },
         get action() { return action; },
         link(code = localCode, currentUserId = null, accountChannel = channelId) {
             command.execute("", {
@@ -147,6 +159,48 @@ function fixture(preferences = { enabled: true }, capabilities = {}) {
 }
 
 const endpoint = "http://127.0.0.1:" + quoteCardPort + "/v1/quote";
+
+test("pairs Quoter from native settings without commands and rejects closed or stale code prompts", async () => {
+    const unavailable = fixture({ enabled: true }, { commandsAvailable: false });
+    assert.equal(unavailable.module, undefined);
+    const f = fixture({ enabled: true }, { nativePairing: true, commandsAvailable: false });
+    assert.equal(f.command, undefined);
+    const button = f.schema.quoterPairCompanion;
+    assert.equal(button.type, "button");
+    button.onPress();
+    const first = f.pages.at(-1);
+    assert.equal(first.sections[0].maxLength, 48);
+    first.sections[0].onSubmit("wrong-code");
+    assert.match(f.calls.toast.at(-1), /invalide/);
+    first.onClose();
+    first.sections[0].onSubmit(localCode);
+    f.action.onPress(message());
+    await setImmediate();
+    assert.deepEqual(f.calls.render, []);
+
+    button.onPress();
+    const stale = f.pages.at(-1);
+    f.changeAccount(otherAccount);
+    f.reportSwitch(otherAccount);
+    assert.equal(stale.revoked, true);
+    f.changeAccount(accountId);
+    f.reportSwitch(accountId);
+    stale.sections[0].onSubmit(localCode);
+    f.action.onPress(message());
+    await setImmediate();
+    assert.deepEqual(f.calls.render, []);
+
+    button.onPress();
+    const current = f.pages.at(-1);
+    current.sections[0].onSubmit(localCode);
+    assert.equal(current.revoked, true);
+    assert.deepEqual(f.calls.render, []);
+    f.action.onPress(message());
+    await setImmediate();
+    assert.equal(f.calls.render.length, 1);
+    assert.equal(f.calls.render[0].url, endpoint);
+    assert.equal(f.calls.offer[0].filename, "midnightcord-citation.png");
+});
 
 test("the selected quote is previewed before any request and only its displayed fields are sent to the local renderer", async () => {
     const f = fixture({ enabled: true, showWatermark: true, watermark: "Crédit local" });
@@ -344,7 +398,7 @@ test("policy rejects oversized, ambiguous spoiler or secret text and prevents un
     assert.equal(prepareQuoteCard(selected.message, settings).avatar, undefined);
 });
 
-test("the native adapter saves real offline PNG and GIF cards from the loopback companion", {
+test("native pairing without commands saves real offline PNG and GIF cards from the loopback companion", {
     skip: !process.env.MIDNIGHTCORD_QUOTER_RENDER,
     timeout: 30_000
 }, async t => {
@@ -352,8 +406,9 @@ test("the native adapter saves real offline PNG and GIF cards from the loopback 
     t.after(() => runtime.close());
     const companion = await startQuoterCompanion(runtime, { port: 0 });
     t.after(() => companion.close());
-    const native = fixture({ enabled: true }, { fetchBytes: undefined });
-    native.link(companion.code);
+    const native = fixture({ enabled: true }, { fetchBytes: undefined, nativePairing: true, commandsAvailable: false });
+    native.schema.quoterPairCompanion.onPress();
+    native.pages.at(-1).sections[0].onSubmit(companion.code);
     native.onRender(async (url, init) => {
         assert.equal(url, endpoint);
         const reply = await fetch(`http://127.0.0.1:${companion.port}/v1/quote`, { ...init, signal: t.signal });

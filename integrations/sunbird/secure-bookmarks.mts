@@ -55,8 +55,8 @@ interface Host {
             secureBookmarksManage?: { type: "button"; title: string; onPress(): void; };
         }): { readonly secureBookmarksEnabled: boolean; };
     };
-    commands: {
-        register(command: {
+    commands?: {
+        register?(command: {
             name: string;
             description: string;
             subcommands: { name: string; description: string; options: { name: string; description: string; type: "attachment"; required: true; }[]; }[];
@@ -156,7 +156,7 @@ interface Lease { account: string; native?: true; password?: Uint8Array; session
 
 export function registerSecureBookmarks(host: Host, prepareStore: () => Store | Promise<Store>, defaults: { enabled?: boolean; } = {}) {
     const { ui } = host;
-    if (typeof host.currentAccount !== "function" || typeof host.commands?.register !== "function"
+    if (typeof host.currentAccount !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function"
         || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
         || typeof ui.openPage !== "function" || typeof ui.showSheet !== "function") return;
@@ -165,6 +165,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
         && typeof ui.currentPlace === "function" ? openRevocablePage : undefined;
     const chooseFile = typeof ui.chooseLocalFile === "function" && typeof ui.currentPlace === "function"
         ? ui.chooseLocalFile.bind(ui) : undefined;
+    if (!chooseFile && typeof host.commands?.register !== "function") return;
     const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
     let active = true;
     let account: string | undefined;
@@ -532,7 +533,7 @@ export function registerSecureBookmarks(host: Host, prepareStore: () => Store | 
     }
 
     const passwordOption = { name: "fichier", description: "Fichier texte local contenant le mot de passe", type: "attachment", required: true } as const;
-    host.commands.register({
+    host.commands?.register?.({
         name: commandName, description: "Créer ou ouvrir le coffre de favoris chiffrés",
         subcommands: [
             { name: "creer", description: "Créer le coffre de ce compte", options: [passwordOption] },

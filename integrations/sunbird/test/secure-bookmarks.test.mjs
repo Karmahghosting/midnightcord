@@ -31,7 +31,8 @@ const context = {
     }
 };
 
-function fixture(enabled = true, { revocable = false, nativePicker = false, nativeSearch = false, nativeClose = nativeSearch, sleep, stores } = {}) {
+function fixture(enabled = true, { revocable = false, nativePicker = false, nativeSearch = false, nativeClose = nativeSearch,
+    commandsAvailable = true, sleep, stores } = {}) {
     let activeAccount = account;
     let activeChannel = channelId;
     let now = timestamp;
@@ -80,7 +81,7 @@ function fixture(enabled = true, { revocable = false, nativePicker = false, nati
                 return values;
             }
         },
-        commands: { register(value) { command = value; } },
+        ...(commandsAvailable && { commands: { register(value) { command = value; } } }),
         ui: {
             choose: input(chooses),
             showSheet: input(sheets),
@@ -346,7 +347,8 @@ test("a channel label arriving after navigation is discarded while the selected 
 });
 
 test("settings create, open and lock the vault with a bounded local picker and no command", async () => {
-    const f = fixture(false, { nativePicker: true });
+    const f = fixture(false, { nativePicker: true, commandsAvailable: false });
+    assert.equal(f.command, undefined);
     const { secureBookmarksManage } = f.settingsSpec;
     assert.equal(secureBookmarksManage.type, "button");
     secureBookmarksManage.onPress();

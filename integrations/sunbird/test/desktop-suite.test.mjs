@@ -974,6 +974,26 @@ test("Cloud setup offers no command fallback when neither commands nor the local
     assert.deepEqual(f.clipboard, []);
 });
 
+test("the built desktop bundle exposes the companion panels and encrypted vault through native settings without commands", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        native: true, cacheUi: true, nativePageInput: true, commandsAvailable: false, storage: new Map(),
+        initialPreferences: { Quoter: { enabled: true }, MidnightcordAI: { enabled: true } },
+        fetch() { assert.fail("Opening companion settings must not make a request."); },
+        fetchLoopback() { assert.fail("The AI companion needs a code before any request."); },
+        chooseLocalFile() { assert.fail("Opening companion settings must not open the vault file picker."); }
+    });
+    assert.equal(f.commands.size, 0);
+    assert.equal(f.descriptor.secureBookmarksManage.title, "Gérer le coffre des favoris chiffrés");
+    f.descriptor.quoterPairCompanion.onPress();
+    const quoter = f.privatePages.at(-1);
+    assert.equal(quoter.title, "Associer le compagnon de citation");
+    assert.equal(quoter.sections[0].label, "Code de citation local");
+    f.descriptor.midnightcordAIOpen.onPress();
+    const ai = f.privatePages.at(-1);
+    assert.equal(ai.title, "Midnightcord AI");
+    assert.ok(ai.sections.some(section => section.label === "Code de connexion local"));
+});
+
 test("the built desktop bundle opens a verified message search only after native review", async () => {
     const urls = [];
     const f = await startFixture("desktop-suite-entry.mjs", {

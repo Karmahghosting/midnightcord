@@ -18,7 +18,7 @@ type SettingSpec = {
     default: string | boolean;
     options?: { value: string; label: string; }[];
     onChange?(enabled: boolean): void;
-};
+} | { type: "button"; title: string; onPress(): void; };
 type Place = { currentUserId: string | null; channelId?: string | null; };
 type MessageContext = Place & {
     messageId: string;
@@ -27,11 +27,12 @@ type MessageContext = Place & {
 type CommandContext = Place & { options?: Record<string, unknown>; reply(text: string): void; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Session = { code: string; account: string; expiry: number; };
+type PairingPage = { revoke(): void; };
 
 interface Host {
     platform?: string;
     settings: { define(schema: Record<string, SettingSpec>): Record<string, unknown>; };
-    commands?: { register(options: {
+    commands?: { register?(options: {
         name: string; description: string;
         options: { name: string; description: string; type: "text"; required: boolean; minLength: number; maxLength: number; }[];
         execute(args: string, context: CommandContext): void;
@@ -42,6 +43,13 @@ interface Host {
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     ui: {
         currentPlace?(): Place;
+        supportsRevocablePageInput?: boolean;
+        supportsRevocablePageOnClose?: boolean;
+        openRevocablePage?(options: {
+            title: string;
+            sections: { type: "input"; label: string; maxLength: number; onSubmit(code: string): void; }[];
+            onClose(): void;
+        }): PairingPage;
         addMessageAction?(options: { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; }): (() => void) | void;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
@@ -55,12 +63,16 @@ const title = "Créer une citation";
 const endpoint = "http://127.0.0.1:" + quoteCardPort + quoteCardRoute;
 const maxOutputText = Math.ceil(maxQuoteCardBytes * 4 / 3) + 32;
 const sessionLifetime = 30 * 60_000;
+const pairingTitle = "Associer le compagnon de citation";
+const pairingSuccess = "Code local enregistré pour cette session. Utilise le menu d’un message pour créer une citation.";
 
 export function registerQuoter(host: Host, preferences: Preferences = {}, now = Date.now) {
     const { commands, ui } = host;
+    const openPairingPage = ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
+        && typeof ui.openRevocablePage === "function" ? ui.openRevocablePage.bind(ui) : undefined;
     if ((host.platform && host.platform !== "windows") || typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.offerFileDownload !== "function"
-        || typeof commands?.register !== "function" || typeof host.fetch !== "function"
+        || (!openPairingPage && typeof commands?.register !== "function") || typeof host.fetch !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const fetch = host.fetch.bind(host);
     const show = ui.showSheet.bind(ui);
@@ -68,7 +80,13 @@ export function registerQuoter(host: Host, preferences: Preferences = {}, now = 
     let active = true;
     let pending: object | undefined;
     let session: Session | undefined;
-    const reset = () => { session = undefined; pending = undefined; };
+    let pairing: { page?: PairingPage; } | undefined;
+    function closePairing() {
+        const previous = pairing;
+        pairing = undefined;
+        try { previous?.page?.revoke(); } catch { }
+    }
+    const reset = () => { session = undefined; pending = undefined; closePairing(); };
     const settings = host.settings.define({
         quoterEnabled: { type: "switch", title, default: preferences.enabled === true, onChange(enabled) { if (!enabled) reset(); } },
         quoterFont: { type: "select", title: "Police de la citation",
@@ -77,7 +95,8 @@ export function registerQuoter(host: Host, preferences: Preferences = {}, now = 
         quoterGrayscale: { type: "switch", title: "Portrait de citation en noir et blanc", default: preferences.grayscale !== false },
         quoterShowWatermark: { type: "switch", title: "Afficher un crédit sur la citation", default: preferences.showWatermark === true },
         quoterWatermark: { type: "text", title: "Crédit de la citation", default: preferences.watermark ?? "Midnightcord" },
-        quoterSaveAsGif: { type: "switch", title: "Préférer le format GIF pour les citations", default: preferences.saveAsGif === true }
+        quoterSaveAsGif: { type: "switch", title: "Préférer le format GIF pour les citations", default: preferences.saveAsGif === true },
+        ...(openPairingPage && { quoterPairCompanion: { type: "button", title: pairingTitle, onPress: openPairing } })
     });
 
     function selected(context: MessageContext) {
@@ -97,11 +116,46 @@ export function registerQuoter(host: Host, preferences: Preferences = {}, now = 
     }
 
     const notice = (message: string) => { try { ui.toast?.(message); } catch { } };
+    function connect(account: string | null, code: unknown) {
+        if (!account || typeof code !== "string" || !quoteCardCode.test(code)) return false;
+        reset();
+        session = { code, account, expiry: now() + sessionLifetime };
+        return true;
+    }
+
+    function openPairing() {
+        if (!openPairingPage || !active) return;
+        if (settings.quoterEnabled !== true) return notice("Active les citations dans les réglages Midnightcord.");
+        const currentAccount = () => resolveSunbirdCommandAccount(ui, { currentUserId: null });
+        const account = currentAccount();
+        if (!account) return notice("Compte Discord indisponible.");
+        closePairing();
+        const expected: NonNullable<typeof pairing> = pairing = {};
+        const current = () => active && settings.quoterEnabled === true && pairing === expected && currentAccount() === account;
+        try {
+            const page = openPairingPage({
+                title: pairingTitle,
+                sections: [{
+                    type: "input", label: "Code de citation local", maxLength: 48, onSubmit(code) {
+                        if (!current()) return;
+                        if (connect(account, code)) notice(pairingSuccess);
+                        else notice("Ce code local est invalide.");
+                    }
+                }],
+                onClose() { if (pairing === expected) pairing = undefined; }
+            });
+            if (current()) expected.page = page;
+            else page.revoke();
+        } catch { if (current()) { closePairing(); notice("Impossible d’ouvrir l’association du compagnon."); } }
+    }
+
     async function save(context: MessageContext) {
         const target = selected(context);
         if (!target || pending) return;
         const lease = session;
-        if (!lease || lease.account !== target.account || now() >= lease.expiry) return notice("Associe le compagnon local avec /midnightcord-quoter-local.");
+        if (!lease || lease.account !== target.account || now() >= lease.expiry) return notice(openPairingPage
+            ? "Associe le compagnon de citation dans les réglages Midnightcord."
+            : "Associe le compagnon local avec /midnightcord-quoter-local.");
         const quote = prepareQuoteCard(target.message, snapshotSettings());
         if (!quote) return notice("Ce texte ne peut pas être utilisé pour une citation.");
         const token = pending = {};
@@ -165,18 +219,15 @@ export function registerQuoter(host: Host, preferences: Preferences = {}, now = 
         }
     }
 
-    const removeCommand = commands.register({
+    const removeCommand = commands?.register?.({
         name: "midnightcord-quoter-local",
         description: "Associer le compagnon local qui crée les images de citation",
         options: [{ name: "code", description: "Code temporaire donné par le compagnon local", type: "text", required: true, minLength: 48, maxLength: 48 }],
         execute(_args, context) {
             if (!active || settings.quoterEnabled !== true) return context.reply("Active les citations dans les réglages Midnightcord.");
             const account = resolveSunbirdCommandAccount(ui, context);
-            const code = context.options?.code;
-            if (!account || typeof code !== "string" || !quoteCardCode.test(code)) return context.reply("Ce code local est invalide.");
-            reset();
-            session = { code, account, expiry: now() + sessionLifetime };
-            context.reply("Code local enregistré pour cette session. Utilise le menu d’un message pour créer une citation.");
+            if (!connect(account, context.options?.code)) return context.reply("Ce code local est invalide.");
+            context.reply(pairingSuccess);
         }
     });
     const removeAction = ui.addMessageAction({
@@ -189,5 +240,8 @@ export function registerQuoter(host: Host, preferences: Preferences = {}, now = 
     });
     host.onAccountSwitch(reset);
     host.onUnload(() => { active = false; reset(); removeCommand?.(); removeAction?.(); });
-    return { title, description: "Transforme le texte d’un message choisi en image PNG ou GIF avec le compagnon local." };
+    return {
+        title, description: "Transforme le texte d’un message choisi en image PNG ou GIF avec le compagnon local.",
+        ...(openPairingPage && { buttons: [{ label: pairingTitle, onPress: openPairing }] })
+    };
 }

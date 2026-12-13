@@ -38,7 +38,8 @@ async function until(predicate) {
     assert.fail("The native fixture did not reach the expected state");
 }
 
-function fixture({ enabled = true, keepHistory = false, storage = new Map(), input = true } = {}) {
+function fixture({ enabled = true, keepHistory = false, storage = new Map(), input = true, commandsAvailable = true,
+    nativeClose = false } = {}) {
     let activeAccount = alice;
     let activeChannel = channel;
     let time = 10_000;
@@ -88,11 +89,12 @@ function fixture({ enabled = true, keepHistory = false, storage = new Map(), inp
     };
     mock.host = {
         settings: { define(schema) { mock.schema = schema; return state; } },
-        commands: { register(command) { mock.registration = command; return () => { mock.commandRemoved = true; }; } },
+        ...(commandsAvailable && { commands: { register(command) { mock.registration = command; return () => { mock.commandRemoved = true; }; } } }),
         storage: { get(key) { return storage.get(key); }, set(key, value) { storage.set(key, structuredClone(value)); } },
         ui: {
             currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
             supportsRevocablePageInput: input,
+            supportsRevocablePageOnClose: nativeClose,
             openRevocablePage(spec) {
                 const page = { spec, revoked: false, revoke() { this.revoked = true; } };
                 pages.push(page);
@@ -152,8 +154,9 @@ test("Midnightcord AI gates on public native capabilities and previews the provi
 });
 
 test("native settings can connect the companion without a chat command", async () => {
-    const f = fixture();
+    const f = fixture({ commandsAvailable: false });
     f.mount();
+    assert.equal(f.registration, undefined);
     f.schema.midnightcordAIOpen.onPress();
     const entry = f.pages.at(-1).spec.sections.find(section => section.type === "input");
     assert.equal(entry.label, "Code de connexion local");
@@ -168,6 +171,55 @@ test("native settings can connect the companion without a chat command", async (
     entry.onSubmit(code);
     await nextTurn();
     assert.equal(f.requests.length, 1);
+});
+
+test("the native AI panel edits or clears session instructions and disconnects without local commands", async () => {
+    const f = fixture({ commandsAvailable: false, nativeClose: true });
+    f.mount();
+    f.schema.midnightcordAIOpen.onPress();
+    f.pages.at(-1).spec.sections.find(section => section.type === "input").onSubmit(code);
+    await until(() => f.pages.length === 2);
+
+    f.press("Modifier la consigne de la session");
+    const editor = f.pages.at(-1);
+    const instruction = editor.spec.sections.find(section => section.type === "input");
+    assert.equal(instruction.initial, "");
+    assert.equal(instruction.maxLength, 1024);
+    instruction.onSubmit("Réponds en français.");
+    assert.deepEqual(f.requests.map(({ path }) => path), [route]);
+    f.pages.at(-1).spec.sections.find(section => section.type === "input").onSubmit("Quel jour sommes-nous ?");
+    await until(() => f.requests.some(({ path }) => path === poll));
+    await nextTurn();
+    assert.equal(f.requests.find(({ path }) => path === post).body.system, "Réponds en français.");
+
+    f.press("Actualiser");
+    f.press("Modifier la consigne de la session");
+    assert.equal(f.pages.at(-1).spec.sections.find(section => section.type === "input").initial, "Réponds en français.");
+    f.press("Réinitialiser la consigne");
+    f.press("Déconnecter le compagnon");
+    const fresh = f.pages.at(-1);
+    assert.equal(fresh.spec.sections.find(section => section.type === "input").label, "Code de connexion local");
+    instruction.onSubmit("Une consigne périmée");
+    fresh.spec.onClose();
+    fresh.spec.sections.find(section => section.type === "input").onSubmit(code);
+    await nextTurn();
+    assert.equal(f.requests.filter(({ path }) => path === route).length, 1);
+});
+
+test("dismissing the native pairing page prevents a late provider description from asking for consent", async () => {
+    const f = fixture({ commandsAvailable: false, nativeClose: true });
+    const result = deferred();
+    f.response = () => result.promise;
+    f.mount();
+    f.schema.midnightcordAIOpen.onPress();
+    const setup = f.pages.at(-1).spec;
+    setup.sections.find(section => section.type === "input").onSubmit(code);
+    await until(() => f.requests.length === 1);
+    setup.onClose();
+    result.resolve(encoded(200, provider));
+    await nextTurn();
+    assert.deepEqual(f.sheets, []);
+    assert.equal(f.action.visible(f.message()), false);
 });
 
 test("the translation bridge owns one validated Ollama job and cancels only its own id", async () => {

@@ -14,7 +14,7 @@ type MessageContext = Place & { messageId: string; message?: { id: string; chann
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text" | "code"; title?: string; text: string; }
     | { type: "buttons"; buttons: Button[]; }
-    | { type: "input"; label: string; maxLength: number; onSubmit(text: string): void; };
+    | { type: "input"; label: string; initial?: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Select = { type: "select"; title: string; default: string; options: { value: string; label: string; }[]; };
@@ -33,7 +33,7 @@ interface Host {
         readonly midnightcordAIKeepHistory: boolean;
         readonly midnightcordAITemperature: string;
     }; };
-    commands?: { register(command: {
+    commands?: { register?(command: {
         name: string;
         description: string;
         subcommands: { name: string; description: string; options?: CommandOption[]; }[];
@@ -42,8 +42,9 @@ interface Host {
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui: {
         currentPlace?(): Place;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         supportsRevocablePageInput?: boolean;
+        supportsRevocablePageOnClose?: boolean;
         showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
         addMessageAction?(options: {
             label: string;
@@ -64,17 +65,22 @@ const companion = "http://127.0.0.1:" + aiCompanionPort + aiRoute;
 const linkLifetime = 30 * 60_000;
 const maxWait = 46_000;
 const maxPolls = 48;
+const maxNativeSystem = Math.min(aiMaxSystem, 1024);
 const temperatures = ["0", "0.2", "0.5", "0.7", "1"];
 const invalidPrompt = "Entre un texte valide sans clé ni jeton.";
 const unavailable = "Impossible de joindre le compagnon Midnightcord AI.";
-const unconnected = "Démarre le compagnon puis utilise /midnightcord-ai connecter avec son code local.";
 
 export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean; temperature?: number; } = {}, now = Date.now) {
     const { commands, ui } = host;
+    const nativeInput = () => ui.supportsRevocablePageInput === true;
     if (typeof host.fetchLoopback !== "function" || typeof host.sleep !== "function"
         || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
-        || typeof ui.showSheet !== "function" || typeof ui.toast !== "function" || typeof commands?.register !== "function"
+        || typeof ui.showSheet !== "function" || typeof ui.toast !== "function"
+        || (!nativeInput() && typeof commands?.register !== "function")
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const unconnected = () => nativeInput()
+        ? "Ouvre Midnightcord AI dans les réglages pour saisir le code local du compagnon."
+        : "Démarre le compagnon puis utilise /midnightcord-ai connecter avec son code local.";
 
     const fetch = host.fetchLoopback.bind(host);
     const sleep = host.sleep.bind(host);
@@ -205,12 +211,12 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         }
     }
 
-    async function pair(raw: unknown, selected: Scope) {
+    async function pair(raw: unknown, selected: Scope, stillOpen = () => true) {
         if (typeof raw !== "string" || !aiPairPattern.test(raw)) return toast("Entre le code local fourni par le compagnon.");
         if (linking || job) return toast("Une action Midnightcord AI est en cours.");
         linking = true;
         const expected = generation;
-        const stillHere = () => valid(selected) && expected === generation;
+        const stillHere = () => valid(selected) && expected === generation && stillOpen();
         try {
             const { status, payload } = await request(raw, "");
             if (!stillHere()) return;
@@ -238,7 +244,18 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         if (selected) show(selected);
     }
 
-    function show(selected: Scope, pendingText?: string) {
+    function setSystem(value: unknown) {
+        const clean = value === undefined ? undefined : aiText(value, aiMaxSystem);
+        if (value !== undefined && !clean) {
+            toast(invalidPrompt);
+            return false;
+        }
+        system = clean;
+        toast(clean ? "Consigne enregistrée pour cette session." : "Consigne réinitialisée.");
+        return true;
+    }
+
+    function show(selected: Scope, pendingText?: string, editSystem = false) {
         if (!valid(selected)) return;
         closePage();
         const ticket = pageTicket = {};
@@ -250,12 +267,30 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         const send = (text: string) => { if (ready()) void submit(text, selected); };
 
         if (!current) {
-            if (ui.supportsRevocablePageInput === true) {
+            if (nativeInput()) {
                 sections.push({ type: "text", text: "Démarre le compagnon et saisis son code pour connecter le fournisseur." },
                     { type: "input", label: "Code de connexion local", maxLength: 48, onSubmit(code) {
-                        if (ready()) void pair(code, selected);
+                        if (ready()) void pair(code, selected, ready);
                     } });
-            } else sections.push({ type: "text", text: unconnected });
+            } else sections.push({ type: "text", text: unconnected() });
+        } else if (editSystem) {
+            const finish = (value: string | undefined) => {
+                if (!ready() || connection(selected) !== current) return;
+                if (typeof value === "string" && value.length > maxNativeSystem) return toast(invalidPrompt);
+                if (setSystem(value)) show(selected);
+            };
+            const tooLong = (system?.length ?? 0) > maxNativeSystem;
+            if (tooLong) sections.push({ type: "text",
+                text: "La consigne actuelle dépasse la capacité de ce champ. Saisis une nouvelle consigne pour la remplacer."
+            });
+            sections.push({ type: "input", label: "Consigne de la session", initial: tooLong ? "" : system ?? "", maxLength: maxNativeSystem,
+                onSubmit(value) { finish(value); }
+            }, {
+                type: "buttons", buttons: [
+                    { label: "Réinitialiser la consigne", onPress() { finish(undefined); } },
+                    { label: "Retour", onPress() { if (ready()) show(selected); } }
+                ]
+            });
         } else {
             const provider = aiProviders[current.provider.provider].label + " · " + current.provider.model;
             sections.push({ type: "text", text: provider });
@@ -266,7 +301,7 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
                 });
             }
             if (pending) sections.push({ type: "text", text: "Demande lancée. Actualise le panneau quand la réponse est prête." });
-            else if (!pendingText && ui.supportsRevocablePageInput === true) sections.push({
+            else if (!pendingText && nativeInput()) sections.push({
                 type: "input", label: "Écrire une demande", maxLength: 1024, onSubmit: send
             });
             if (history.length) {
@@ -276,6 +311,17 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
             }
             const last = history.at(-1)?.content;
             const buttons: Button[] = [{ label: "Actualiser", onPress() { if (ready()) show(selected); } }];
+            if (nativeInput() && !pending && !pendingText) buttons.push({
+                label: "Modifier la consigne de la session", onPress() { if (ready()) show(selected, undefined, true); }
+            });
+            buttons.push({
+                label: "Déconnecter le compagnon", onPress() {
+                    if (!ready() || connection(selected) !== current) return;
+                    reset();
+                    toast("Compagnon déconnecté de Midnightcord AI.");
+                    show(selected);
+                }
+            });
             if (last && typeof ui.copy === "function") buttons.push({
                 label: "Copier la dernière réponse",
                 onPress() { if (ready() && connection(selected) === current) ui.copy?.(last); }
@@ -296,13 +342,22 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
             });
             if (buttons.length) sections.push({ type: "buttons", buttons });
         }
-        try { page = open({ title, sections }); }
-        catch { closePage(); }
+        try {
+            const opened = open({ title, sections, ...(ui.supportsRevocablePageOnClose === true && {
+                onClose() {
+                    if (pageTicket !== ticket) return;
+                    pageTicket = undefined;
+                    page = undefined;
+                }
+            }) });
+            if (ready()) page = opened;
+            else opened.revoke();
+        } catch { if (pageTicket === ticket) closePage(); }
     }
 
     async function submit(raw: unknown, selected: Scope) {
         const current = connection(selected);
-        if (!current) return toast(unconnected);
+        if (!current) return toast(unconnected());
         const text = aiText(raw, aiMaxPrompt);
         if (!text) return toast(invalidPrompt);
         if (job || linking) return toast("Une demande est déjà en cours.");
@@ -355,7 +410,7 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
         }
     }
 
-    const removeCommand = commands.register({
+    const removeCommand = commands?.register?.({
         name: "midnightcord-ai", description: "Ouvrir ou utiliser Midnightcord AI en privé",
         subcommands: [
             { name: "ouvrir", description: "Afficher le panneau et la dernière réponse" },
@@ -378,11 +433,7 @@ export function registerMidnightcordAI(host: Host, defaults: { enabled?: boolean
                 case "connecter": await pair(context.options?.code, selected); break;
                 case "message": await submit(context.options?.texte, selected); break;
                 case "consigne": {
-                    const value = context.options?.texte;
-                    const clean = value === undefined ? undefined : aiText(value, aiMaxSystem);
-                    if (value !== undefined && !clean) return toast(invalidPrompt);
-                    system = clean;
-                    toast(clean ? "Consigne enregistrée pour cette session." : "Consigne réinitialisée.");
+                    setSystem(context.options?.texte);
                     break;
                 }
                 case "deconnecter": reset(); toast("Compagnon déconnecté de Midnightcord AI."); break;
