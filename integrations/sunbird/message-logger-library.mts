@@ -6,7 +6,7 @@ import type { createMessageLogArchive, MessageLogSnapshot } from "./message-logg
 import { messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     filterMessageLoggerEntries, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength, normalizeMessageLoggerQuery,
-    type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogSection
+    type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogEntry, type MessageLogSection
 } from "./message-logger-page.mts";
 
 type Archive = ReturnType<typeof createMessageLogArchive>;
@@ -16,7 +16,9 @@ type Section = MessageLogSection
 type Page = { revoke(): void; };
 type Copy = { snapshot: MessageLogSnapshot; label: string; };
 type View = { place: Place; copies: readonly Copy[]; page?: Page; };
-type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; };
+type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
+type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
+type Versions = { copy: Copy; messageId: string; origin: Selection; page: number; };
 interface Host {
     archive: Archive;
     place(): Place | undefined;
@@ -31,6 +33,17 @@ interface Host {
 
 export const messageLoggerLibraryTitle = "Bibliothèque des journaux enregistrés";
 const filters = { all: "all", edit: "edits", delete: "deletions", ghost: "deletedMentions" } as const;
+
+function groupMessages(matches: LibraryMatch[]) {
+    const seen = new Map<Copy, Set<string>>();
+    return matches.filter(({ copy, entry }) => {
+        let messages = seen.get(copy);
+        if (!messages) seen.set(copy, messages = new Set());
+        if (messages.has(entry.messageId)) return false;
+        messages.add(entry.messageId);
+        return true;
+    });
+}
 
 export function createMessageLoggerLibrary(host: Host, now = Date.now) {
     const { archive } = host;
@@ -104,52 +117,115 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
     }
 
     function render(place: Place, copies: readonly Copy[], selection: Selection) {
+        const options = host.displayOptions();
+        const language = options.language ?? "fr";
+        const matches = copies.flatMap(copy =>
+            (filterMessageLoggerEntries(copy.snapshot.entries, selection.filter, copy.snapshot.scope) ?? [])
+                .map(entry => ({ entry, copy })));
+        matches.sort((left, right) => selection.newest ? right.entry.timestamp - left.entry.timestamp
+            : left.entry.timestamp - right.entry.timestamp);
+        const listed = selection.grouped ? groupMessages(matches) : matches;
+        present(place, copies, messageLoggerLibraryTitle, expected => {
+            const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
+            const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.label }));
+            const rendered = messageLoggerHistoryPage(entries, selection.page, page => change({ page }), {
+                ...options,
+                ...(selection.grouped && {
+                    messageAction(index: number) {
+                        const { entry, copy } = listed[index];
+                        const count = copy.snapshot.entries.filter(item => item.messageId === entry.messageId).length;
+                        return {
+                            label: messageLoggerLabel(language, "messageVersions") + " · " + count,
+                            onPress() { void inspect(expected, { copy, messageId: entry.messageId, origin: selection, page: 0 }); }
+                        };
+                    }
+                })
+            });
+            const sections: Section[] = listed.length ? rendered.sections : [{
+                type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
+                    : "Aucune copie encore disponible dans les salons accessibles de ce compte."
+            }];
+            sections.push({
+                type: "input", label: messageLoggerLabel(language, "search"), initial: selection.filter.query ?? "",
+                maxLength: messageLoggerMaxQueryLength,
+                onSubmit(value) {
+                    if (!current(expected)) return;
+                    const query = normalizeMessageLoggerQuery(value);
+                    if (query === undefined) return host.toast(messageLoggerLabel(language, "invalidSearch"));
+                    change({ page: 0, filter: { ...selection.filter, query } });
+                }
+            }, {
+                type: "buttons",
+                buttons: messageLoggerHistoryOptions.map(({ value }) => ({
+                    label: messageLoggerLabel(language, filters[value]),
+                    onPress() { change({ page: 0, filter: { ...selection.filter, kind: value } }); }
+                }))
+            }, {
+                type: "buttons", buttons: [
+                    { label: messageLoggerLabel(language, "refresh"), onPress() { change({ page: 0 }); } },
+                    {
+                        label: messageLoggerLabel(language, selection.grouped ? "showEvents" : "groupMessages"),
+                        onPress() { change({ page: 0, grouped: !selection.grouped }); }
+                    },
+                    {
+                        label: messageLoggerLabel(language, selection.newest ? "oldestFirst" : "newestFirst"),
+                        onPress() { change({ page: 0, newest: !selection.newest }); }
+                    },
+                    ...(selection.filter.query ? [{
+                        label: messageLoggerLabel(language, "clearSearch"),
+                        onPress() { change({ page: 0, filter: { kind: selection.filter.kind } }); }
+                    }] : [])
+                ]
+            });
+            return sections;
+        });
+    }
+
+    async function inspect(previous: View, versions: Versions) {
+        if (!current(previous)) return;
+        const { copy, messageId, origin } = versions;
+        const { place } = previous;
+        const ticket = pending = {};
+        const stillSelected = () => pending === ticket && current(previous);
+        try {
+            const label = await host.channelLabel(copy.snapshot.scope, place);
+            if (!stillSelected()) return;
+            const owned = label === copy.label && await host.ownsCache(place.accountId);
+            if (!stillSelected()) return;
+            if (!owned || !archive.matchesStored(copy.snapshot, now())) {
+                close();
+                host.toast("L’accès au salon ou la copie enregistrée a changé.");
+                return;
+            }
+            const options = host.displayOptions();
+            const language = options.language ?? "fr";
+            const entries = copy.snapshot.entries.filter(entry => entry.messageId === messageId)
+                .map(entry => ({ ...entry, channelLabel: copy.label }));
+            if (!entries.length) return;
+            entries.sort(origin.newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
+            present(place, [copy], messageLoggerLabel(language, "messageVersions"), expected => {
+                const details = messageLoggerHistoryPage(entries, versions.page, page => {
+                    void inspect(expected, { ...versions, page });
+                }, options);
+                return [...details.sections, {
+                    type: "buttons", buttons: [{
+                        label: messageLoggerLabel(language, "backToLibrary"),
+                        onPress() { if (current(expected)) void read(place, origin, expected); }
+                    }]
+                }];
+            });
+        } catch {
+            if (stillSelected()) host.toast("Impossible d’ouvrir les versions enregistrées de ce message.");
+        } finally { if (pending === ticket) pending = undefined; }
+    }
+
+    function present(place: Place, copies: readonly Copy[], title: string, renderSections: (expected: View) => Section[]) {
         close();
         host.dismissHistoryPage();
         const expected: View = displayed = { place, copies };
-        const options = host.displayOptions();
-        const language = options.language ?? "fr";
-        const matches = copies.flatMap(({ snapshot, label }) =>
-            (filterMessageLoggerEntries(snapshot.entries, selection.filter, snapshot.scope) ?? [])
-                .map(entry => ({ ...entry, channelLabel: label })));
-        matches.sort(selection.newest ? (left, right) => right.timestamp - left.timestamp
-            : (left, right) => left.timestamp - right.timestamp);
-        const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
-        const rendered = messageLoggerHistoryPage(matches, selection.page, page => change({ page }), options);
-        const sections: Section[] = matches.length ? rendered.sections : [{
-            type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
-                : "Aucune copie encore disponible dans les salons accessibles de ce compte."
-        }];
-        sections.push({
-            type: "input", label: messageLoggerLabel(language, "search"), initial: selection.filter.query ?? "",
-            maxLength: messageLoggerMaxQueryLength,
-            onSubmit(value) {
-                if (!current(expected)) return;
-                const query = normalizeMessageLoggerQuery(value);
-                if (query === undefined) return host.toast(messageLoggerLabel(language, "invalidSearch"));
-                change({ page: 0, filter: { ...selection.filter, query } });
-            }
-        }, {
-            type: "buttons",
-            buttons: messageLoggerHistoryOptions.map(({ value }) => ({
-                label: messageLoggerLabel(language, filters[value]),
-                onPress() { change({ page: 0, filter: { ...selection.filter, kind: value } }); }
-            }))
-        }, {
-            type: "buttons", buttons: [
-                { label: messageLoggerLabel(language, "refresh"), onPress() { change({ page: 0 }); } },
-                {
-                    label: messageLoggerLabel(language, selection.newest ? "oldestFirst" : "newestFirst"),
-                    onPress() { change({ page: 0, newest: !selection.newest }); }
-                },
-                ...(selection.filter.query ? [{
-                    label: messageLoggerLabel(language, "clearSearch"),
-                    onPress() { change({ page: 0, filter: { kind: selection.filter.kind } }); }
-                }] : [])
-            ]
-        });
+        if (!current(expected)) return close();
         try {
-            const page = host.open({ title: messageLoggerLibraryTitle, sections, onClose() {
+            const page = host.open({ title, sections: renderSections(expected), onClose() {
                 if (displayed === expected) {
                     displayed = undefined;
                     pending = undefined;

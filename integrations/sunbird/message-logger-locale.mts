@@ -9,6 +9,10 @@ const journal = {
     journal: ["Journal des messages", "Message log", "سجل الرسائل", "Registro de mensajes", "Журнал сообщений", "消息日志"],
     history: ["Historique des messages", "Message history", "سجل تعديلات الرسائل", "Historial de mensajes", "История сообщений", "消息记录"],
     archive: ["Historique enregistré de ce salon", "Saved history for this channel", "السجل المحفوظ لهذه القناة", "Historial guardado de este canal", "Сохранённая история канала", "此频道的已保存记录"],
+    groupMessages: ["Regrouper par message", "Group by message", "التجميع حسب الرسالة", "Agrupar por mensaje", "Группировать по сообщениям", "按消息分组"],
+    showEvents: ["Afficher chaque événement", "Show each event", "عرض كل حدث", "Mostrar cada evento", "Показывать каждое событие", "显示每个事件"],
+    messageVersions: ["Versions enregistrées", "Saved versions", "النسخ المحفوظة", "Versiones guardadas", "Сохранённые версии", "已保存的版本"],
+    backToLibrary: ["Retour à la bibliothèque", "Back to the library", "العودة إلى المكتبة", "Volver a la biblioteca", "Назад в библиотеку", "返回资料库"],
     imported: ["Copie issue d’un fichier local", "Copy from a local file", "نسخة من ملف محلي", "Copia de un archivo local", "Копия из локального файла", "本地文件副本"],
     description: [
         "Suit les modifications et suppressions observées dans le salon actif, après confirmation.",

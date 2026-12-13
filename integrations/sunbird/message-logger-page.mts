@@ -47,6 +47,7 @@ type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean 
 export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
     exportSelection?(entries: readonly MessageLogEntry[]): void;
+    messageAction?(index: number): Button | undefined;
 };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
@@ -170,8 +171,10 @@ export function messageLoggerHistoryPage(
 
     if (lastPage > 0) sections.push({ type: "text", text: messageLoggerLabel(language, "page")
         .replace("{page}", String(current + 1)).replace("{total}", String(lastPage + 1)) });
-    for (const entry of entries.slice(start, start + pageSize)) {
+    for (const [index, entry] of entries.slice(start, start + pageSize).entries()) {
         sections.push(...messageSections(entry, options));
+        const messageAction = options.messageAction?.(start + index);
+        if (messageAction) sections.push({ type: "buttons", buttons: [messageAction] });
         const { messageId } = entry;
         if (eraseMessage && isSnowflake(messageId) && !displayedMessages.has(messageId)) {
             displayedMessages.add(messageId);

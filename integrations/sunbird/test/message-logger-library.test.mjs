@@ -413,3 +413,117 @@ test("requires foreground owner and an authorized destination before permitting 
     assert.deepEqual(f.sheets, []);
     assert.deepEqual([...f.records], []);
 });
+
+const repeatedMessage = "1512345678901234567";
+const otherMessage = "1522345678901234567";
+
+function version(messageId, offset, before, after) {
+    return { kind: after === undefined ? "delete" : "edit", timestamp: initial - offset,
+        messageId, authorId: author, before, ...(after !== undefined && { after }) };
+}
+
+function saveVersions(f, scope, rows, lifetime) {
+    const snapshot = f.archive.prepare(scope, rows, initial, lifetime);
+    assert.equal(f.archive.save(snapshot, initial), "saved");
+    return snapshot;
+}
+
+test("groups filtered history by message and exact copy and reopens its versions with the original library filter", async t => {
+    const f = fixture(t);
+    const original = saveVersions(f, first, [
+        version(repeatedMessage, 4_000, "Version initiale de l’atelier", "Texte intermédiaire"),
+        version(repeatedMessage, 1_000, "Texte final à retrouver")
+    ]);
+    saveVersions(f, next, [version(repeatedMessage, 2_000, "Même identifiant dans un autre salon")]);
+    f.open();
+    await tick();
+    f.press("Regrouper par message");
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#travail · Atelier · 12/12/2026 à 09:59:59 UTC", "Texte final à retrouver",
+        "#projets · Laboratoire · 12/12/2026 à 09:59:58 UTC", "Même identifiant dans un autre salon"
+    ]);
+
+    f.input().onSubmit("à retrouver");
+    await tick();
+    f.press("Versions enregistrées · 2");
+    await tick();
+    assert.equal(f.page().title, "Versions enregistrées");
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#travail · Atelier · 12/12/2026 à 09:59:59 UTC", "Texte final à retrouver",
+        "#travail · Atelier · 12/12/2026 à 09:59:56 UTC", "Version initiale de l’atelier", "Texte intermédiaire"
+    ]);
+    assert.ok(!f.input());
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.equal(f.page().title, messageLoggerLibraryTitle);
+    assert.equal(f.input().initial, "à retrouver");
+    assert.deepEqual(f.latestRows().map(section => section.text), ["#travail · Atelier · 12/12/2026 à 09:59:59 UTC", "Texte final à retrouver"]);
+    assert.deepEqual(f.archive.open(first, initial), original);
+    assert.deepEqual(f.sheets, []);
+});
+
+test("paginates grouped messages and versions separately with the saved date sort", async t => {
+    const f = fixture(t);
+    const reopened = [1_000, 2_000, 3_000, 4_000].map((offset, index) =>
+        version(repeatedMessage, offset, "Avant " + index, "Après " + index));
+    saveVersions(f, first, [
+        ...reopened,
+        version(otherMessage, 5_000, "Cinquième"),
+        version("1532345678901234567", 6_000, "Sixième"),
+        version("1542345678901234567", 7_000, "Septième")
+    ]);
+    f.open();
+    await tick();
+    f.press("Regrouper par message");
+    await tick();
+    assert.ok(f.latestRows().some(section => section.text === "Après 0"));
+    assert.ok(!f.latestRows().some(section => section.text === "Septième"));
+    f.press("Page suivante");
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), ["#travail · Atelier · 12/12/2026 à 09:59:53 UTC", "Septième"]);
+    f.press("Plus anciens d’abord");
+    await tick();
+    assert.ok(f.latestRows().some(section => section.text === "Septième"));
+    f.press("Page suivante");
+    await tick();
+    f.press("Versions enregistrées · 4");
+    await tick();
+    assert.deepEqual(f.latestRows().filter(section => section.title === "Après").map(section => section.text),
+        ["Après 3", "Après 2", "Après 1"]);
+    f.press("Page suivante");
+    await tick();
+    assert.deepEqual(f.latestRows().filter(section => section.title === "Après").map(section => section.text), ["Après 0"]);
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.ok(f.latestRows().some(section => section.text === "Après 3"));
+});
+
+test("rechecks the exact stored group on drill-down and rejects changed permissions, copies and account", async t => {
+    for (const reason of ["permission", "changed", "account", "expired"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest);
+            saveVersions(f, next, [version(repeatedMessage, 1_000, "Copie plus ancienne")], 60 * 60_000);
+            f.open();
+            await tick();
+            f.press("Regrouper par message");
+            await tick();
+            const prior = f.page();
+            const cache = Promise.withResolvers();
+            if (reason === "account" || reason === "expired") f.pauseRead(cache.promise);
+            else if (reason === "permission") f.setGuild(secondGuild, { permissions: "0" });
+            else f.save(next, "Autre copie", 2_000, { messageId: repeatedMessage });
+            f.press("Versions enregistrées · 1");
+            if (reason === "account") { f.switchTo(owner); f.switchTo(account); }
+            if (reason === "expired") f.past(60 * 60_000);
+            cache.resolve();
+            await tick();
+            assert.equal(f.page(), prior);
+            assert.equal(f.pages.some(page => page.title === "Versions enregistrées"), false);
+            if (reason === "permission" || reason === "changed") {
+                assert.equal(prior.revoked, true);
+                assert.match(f.toasts.at(-1), /copie enregistrée a changé/u);
+            }
+        });
+    }
+});
