@@ -262,6 +262,49 @@ test("the native folder editor searches and previews actual favorites and persis
     assert.equal(tool.pages.at(-1).revoked, false);
 });
 
+test("native folder creation stages the initial GIF selection and saves it with the name", async t => {
+    for (const situation of ["save", "cancel", "favorite removed", "duplicate name", "closed draft", "account changed"]) {
+        await t.test(situation, async () => {
+            const first = gif(1), other = gif(2);
+            const otherFolders = [{ name: "Autre compte", selected: [fingerprint(first)] }];
+            const tool = fixture({ [firstAccount]: [], [secondAccount]: otherFolders }, { nativeManager: "input", nativeClose: true });
+            tool.setFavorites(firstAccount, [first, other]);
+            await tool.controller.manageFolders(firstAccount, () => true, message => tool.toasts.push(message));
+            managerButton(tool.pages.at(-1), "Créer un dossier avec des GIF").onPress();
+            managerInput(tool.pages.at(-1), "Nom du nouveau dossier").onSubmit("  Choix du jour  ");
+            await setImmediate();
+            assert.equal(tool.pages.at(-1).title, "Nouveau dossier · Choix du jour");
+            managerButton(tool.pages.at(-1), "Sélectionner tenor.com/view/gif-2").onPress();
+            const draft = tool.pages.at(-1);
+            assert.deepEqual(tool.writes, []);
+            assert.deepEqual(tool.folders(firstAccount), []);
+
+            if (situation === "cancel") managerButton(draft, "Annuler les modifications").onPress();
+            if (situation === "favorite removed") tool.setFavorites(firstAccount, [first]);
+            const competing = [{ name: "choix du jour", selected: [fingerprint(first)] }];
+            if (situation === "duplicate name") tool.replaceFolders(firstAccount, competing);
+            if (situation === "closed draft") draft.onClose();
+            if (situation === "account changed") {
+                tool.switchTo(secondAccount);
+                tool.switchTo(firstAccount);
+            }
+            if (situation !== "cancel") managerButton(draft, "Créer le dossier").onPress();
+            await setImmediate();
+            if (situation === "save") {
+                assert.equal(tool.pages.at(-1).title, "Choix du jour");
+                assert.deepEqual(tool.favoriteReads, [firstAccount, firstAccount]);
+                assert.equal(tool.writes.length, 1);
+                assert.equal(tool.writes[0].key, storagePrefix + firstAccount);
+                assert.deepEqual(tool.folders(firstAccount), [{ name: "Choix du jour", selected: [fingerprint(other)] }]);
+            } else {
+                assert.deepEqual(tool.writes, []);
+                assert.deepEqual(tool.folders(firstAccount), situation === "duplicate name" ? competing : []);
+            }
+            assert.deepEqual(tool.folders(secondAccount), otherFolders);
+        });
+    }
+});
+
 test("the native folder draft can remove absent GIFs explicitly and discard or reject stale edits", async t => {
     for (const situation of ["remove absent", "favorite reappeared", "discard", "folder changed", "favorite removed", "preview changed", "account changed", "closed before save"]) {
         await t.test(situation, async () => {

@@ -282,9 +282,11 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
     function createFolder(accountId: string, name: string, selected: string[] = []) {
         const registry = load(accountId);
         checkNewFolder(registry, name);
-        registry.folders.push({ id: "f" + registry.nextId, name, selected });
+        const id = "f" + registry.nextId;
+        registry.folders.push({ id, name, selected });
         registry.nextId++;
         save(accountId, registry);
+        return id;
     }
 
     function accountAvailable(accountId: string, generation: number) {
@@ -1001,13 +1003,16 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
             });
         }
 
-        function editSelection(folder: Folder, visible: IsCurrent, back: () => void) {
+        function editSelection(target: Folder | { name: string; }, visible: IsCurrent, back: () => void) {
+            const folder = "id" in target ? target : undefined;
             void runForAccount(accountId, visible, async valid => {
+                if (!folder) checkNewFolder(load(accountId), target.name);
                 const snapshot = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
                 if (!snapshot || !valid()) return;
-                if (!unchangedFolder(load(accountId).folders, folder)) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
+                if (folder && !unchangedFolder(load(accountId).folders, folder)) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
 
-                const original = new Set(folder.selected);
+                const initial = folder?.selected ?? [];
+                const original = new Set(initial);
                 const selected = new Set(original);
                 const items = snapshot.gifs.map(gif => {
                     const name = label(gif);
@@ -1019,9 +1024,9 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
 
                 async function saveSelection(viewIsCurrent: IsCurrent) {
                     const added = items.filter(item => selected.has(item.id) && !original.has(item.id)).map(item => item.gif);
-                    const removedAbsent = new Set(folder.selected.filter(id => !available.has(id) && !selected.has(id)));
+                    const removedAbsent = new Set(initial.filter(id => !available.has(id) && !selected.has(id)));
                     const saved = [...selected];
-                    let updated = false;
+                    let updated: string | undefined;
                     await runForAccount(accountId, viewIsCurrent, async valid => {
                         if (added.length || removedAbsent.size) {
                             const latest = await readSunbirdNativeGifRows(reader, accountId, valid, maxSunbirdNativeFavoriteRows);
@@ -1031,15 +1036,22 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                                 return "Les favoris Discord ont changé. Rouvrez le dossier pour vérifier vos choix.";
                             }
                         }
+                        if (!folder) {
+                            updated = createFolder(accountId, target.name, saved);
+                            return "Dossier créé.";
+                        }
                         const registry = load(accountId);
-                        const target = unchangedFolder(registry.folders, folder);
-                        if (!target) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
-                        target.selected = saved;
+                        const existing = unchangedFolder(registry.folders, folder);
+                        if (!existing) return "Le dossier a changé. Rouvrez-le pour modifier la sélection.";
+                        existing.selected = saved;
                         save(accountId, registry);
-                        updated = true;
+                        updated = folder.id;
                         return "Sélection du dossier enregistrée.";
                     }, report);
-                    if (updated && viewIsCurrent()) back();
+                    if (updated && viewIsCurrent()) {
+                        if (folder) back();
+                        else render(updated);
+                    }
                 }
 
                 function toggle(id: string, offset: number) {
@@ -1054,8 +1066,9 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                     const matches = items.filter(item => (!selectedOnly || selected.has(item.id)) && item.search.includes(needle));
                     const missing = [...selected].filter(id => !available.has(id));
                     const start = Math.min(offset, Math.max(0, Math.ceil(matches.length / gifsPerBrowsePage) - 1) * gifsPerBrowsePage);
-                    const changed = selected.size !== original.size || folder.selected.some(id => !selected.has(id));
-                    present(`Modifier la sélection · ${folder.name}`, ({ visible, button, guard }) => {
+                    const changed = selected.size !== original.size || initial.some(id => !selected.has(id));
+                    const title = folder ? `Modifier la sélection · ${target.name}` : `Nouveau dossier · ${target.name}`;
+                    present(title, ({ visible, button, guard }) => {
                         const sections: FolderSection[] = [
                             { type: "text", text: `${selected.size} GIF sélectionné${selected.size === 1 ? "" : "s"}` },
                             { type: "input", label: "Rechercher parmi mes favoris", maxLength: maxBrowseSearchLength, initial: query,
@@ -1072,7 +1085,7 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                                     for (const id of missing) selected.delete(id);
                                     show(start);
                                 })] : []),
-                                ...(changed ? [button("Enregistrer la sélection", () => { void saveSelection(visible); })] : []),
+                                ...(!folder || changed ? [button(folder ? "Enregistrer la sélection" : "Créer le dossier", () => { void saveSelection(visible); })] : []),
                                 button("Annuler les modifications", back)
                             ] }
                         ];
@@ -1100,6 +1113,18 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
 
                 show();
             }, report);
+        }
+
+        function startFolderDraft(offset: number) {
+            const back = () => render(undefined, offset);
+            present("Créer un dossier avec des GIF", ({ visible, guard, button }) => [
+                { type: "input", label: "Nom du nouveau dossier", maxLength: maxName, initial: "", onSubmit: guard(input => {
+                    const name = folderName(input);
+                    if (!name) return report(invalidFolderName);
+                    editSelection({ name }, visible, back);
+                }) },
+                { type: "buttons", buttons: [button("Annuler", back)] }
+            ]);
         }
 
         function render(folderId?: string, offset = 0) {
@@ -1159,6 +1184,9 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
                         type: "buttons", buttons: [button(`${item.name} · ${item.selected.length} GIF`, () => render(item.id, start))]
                     });
                     const actions: FolderButton[] = [];
+                    if (canEnterName && host.ui.supportsRevocablePageOnClose === true && folders.length < maxFolders) {
+                        actions.push(button("Créer un dossier avec des GIF", () => startFolderDraft(start)));
+                    }
                     if (offerFile && folders.length) actions.push(button(exportAllTitle, () => {
                         void runForAccount(accountId, visible, valid => exportFolders(accountId, valid), report);
                     }));
