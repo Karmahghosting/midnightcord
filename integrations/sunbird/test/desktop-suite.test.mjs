@@ -249,6 +249,24 @@ test("first-install Cloud waits for a verified native foreground account before 
     assert.deepEqual(f.sheets.slice(0, 2).map(sheet => sheet.title), ["Activer Midnightcord Cloud ?", "Configurer le Cloud"]);
 });
 
+test("the desktop bundle starts overdue reminders from the persisted native setting", async () => {
+    const overdue = Date.now() - 60_000;
+    const key = "MessageReminders:v1:" + account;
+    const storage = new Map([[key, {
+        version: 1,
+        reminders: [{
+            id: "saved-reminder", guildId: "323456789012345678", channelId: "223456789012345678", messageId: "423456789012345678",
+            preview: "", author: "", createdAt: overdue - 1000, dueAt: overdue, notifiedAt: null
+        }]
+    }]]);
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        managedMessageAlerts: true, initialSettings: { messageRemindersEnabled: true }, storage
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.notifications[0]?.options.title, "Rappel Midnightcord");
+    assert.ok(storage.get(key).reminders[0].notifiedAt > overdue);
+});
+
 test("the desktop bundle reads the native interface language when Backpack opens", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         redefineSettings: true, cacheUi: true, nativePageInput: true, initialSettings: { copyUserMentionEnabled: true }

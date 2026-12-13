@@ -15,6 +15,7 @@ const { localDateTime, MAX_DELAY, ReminderService, tomorrowMorning } = fallback 
 const title = "Rappels de messages";
 const hour = 60 * 60_000;
 const pollInterval = 15_000;
+const foregroundCheckDelays = [500, 1_000, 2_000, 4_000, 8_000];
 const pageSize = 8;
 const customDateCommand = "midnightcord-rappel-date";
 const customDateWindow = 5 * 60_000;
@@ -56,6 +57,8 @@ interface CustomDateSelection {
 }
 
 interface Host {
+    gateway?: { ready?: unknown; };
+    on?(signal: unknown, handler: () => void): void;
     settings: {
         define(schema: { messageRemindersEnabled: {
             type: "switch"; title: string; description: string; default: boolean; onChange(value: boolean): void;
@@ -151,6 +154,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     let page: PageHandle | undefined;
     let activation = Promise.resolve();
     let waiting = false;
+    let waitingForAccount = false;
     let sequence = 0;
     let scheduleRequest = 0;
     let customDate: CustomDateSelection | undefined;
@@ -187,7 +191,8 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     }
 
     function current(expected: number) {
-        return enabled() && account !== null && generation === expected && service.accountId === account;
+        return enabled() && account !== null && generation === expected && service.accountId === account
+            && (typeof ui.currentPlace !== "function" || resolveSunbirdCommandAccount(ui, {}) === account);
     }
 
     function toast(text: string) {
@@ -268,16 +273,26 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
 
     function restart() {
         generation++;
+        waitingForAccount = false;
         customDate = undefined;
         closePage();
         for (const dismiss of dismissNotices.splice(0)) {
             try { dismiss(); } catch { }
         }
         activation = Promise.resolve();
-        if (!enabled() || !account) {
+        if (!enabled()) {
             service.stop();
             return;
         }
+        if (typeof ui.currentPlace === "function" && !confirmForeground()) {
+            service.stop();
+            if (!accountKnown || account !== null) {
+                waitingForAccount = true;
+                void waitForForeground(generation);
+            }
+            return;
+        }
+        if (!account) return;
         const expected = generation;
         activation = service.activate(account).then(async () => {
             if (!current(expected)) return;
@@ -287,6 +302,27 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         }).catch(() => {
             if (current(expected)) toast("Impossible de charger les rappels.");
         });
+    }
+
+    function confirmForeground() {
+        const owner = resolveSunbirdCommandAccount(ui, {});
+        if (!owner || (accountKnown && owner !== account)) return false;
+        account = owner;
+        accountKnown = true;
+        return true;
+    }
+
+    async function waitForForeground(expected: number) {
+        try {
+            for (const delay of foregroundCheckDelays) {
+                await host.sleep(delay);
+                if (generation !== expected || !enabled()) return;
+                if (confirmForeground()) {
+                    restart();
+                    return;
+                }
+            }
+        } catch { }
     }
 
     function setAccount(next: string | null) {
@@ -559,6 +595,9 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         onPress(context) { void openSchedule(context); }
     });
     host.onAccountSwitch(userId => setAccount(isSnowflake(userId) ? userId : null));
+    if (host.gateway?.ready != null) host.on?.(host.gateway.ready, () => {
+        if (waitingForAccount && enabled() && confirmForeground()) restart();
+    });
     host.onUnload(() => {
         unloaded = true;
         restart();
@@ -568,6 +607,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         title,
         description: "Programme des rappels privés depuis le menu d’un message.",
         buttons: [{ label: "Mes rappels", onPress() { void openManager(); } }],
+        refresh: restart,
         observeAccount
     };
 }

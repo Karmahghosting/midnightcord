@@ -458,11 +458,17 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             });
         }
     }
+    let messageReminders;
     if (typeof host.ui.notify === "function"
         && typeof host.storage?.get === "function" && typeof host.storage.set === "function"
         && pluginHost.sleep && pluginHost.onAccountSwitch && pluginHost.onUnload) {
-        const reminderHost = typeof registerDesktopTools === "function" ? { ...pluginHost, stores: host.stores } : pluginHost;
-        addModule(registerMessageReminders(reminderHost, preferences.MessageReminders), "messageRemindersEnabled");
+        const reminderHost = {
+            ...pluginHost, gateway: host.gateway,
+            on: typeof host.on === "function" ? host.on.bind(host) : undefined,
+            ...(typeof registerDesktopTools === "function" && { stores: host.stores })
+        };
+        messageReminders = registerMessageReminders(reminderHost, preferences.MessageReminders);
+        addModule(messageReminders, "messageRemindersEnabled");
     }
     defineNativeSettings(defaultLanguage);
     defineNativeSettings(locale().language);
@@ -474,6 +480,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
             });
         }
     }
+    messageReminders?.refresh();
     for (const [module] of desktopTools) module?.refresh?.();
     compactMode?.refresh();
     hideChatButtons?.refresh();

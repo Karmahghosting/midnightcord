@@ -35,6 +35,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
     let settingsManager;
     let switchAccount;
     let unload;
+    let ready;
     let actionRemovals = 0;
     const values = { messageRemindersEnabled: undefined };
     const storage = initialStorage;
@@ -46,6 +47,8 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
     const links = [];
     const sleeps = [];
     const module = registerMessageReminders({
+        gateway: { ready: "ready" },
+        on(_signal, listener) { ready = listener; },
         settings: {
             define(definition) {
                 schema = definition.messageRemindersEnabled;
@@ -123,7 +126,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
     return {
         module, schema, action: registered, command, storage, reads, writes, pages, toasts, notices, links, sleeps, menu, button, press, manager, wake,
         async openSettingsManager() { settingsManager.onPress(); await setImmediate(); return pages.at(-1); },
-        switchAccount, unload, removals: () => actionRemovals,
+        switchAccount, unload, ready, removals: () => actionRemovals,
         setPlace(value) { place = value; },
         async date(value, context = valid) {
             const replies = [];
@@ -167,6 +170,65 @@ test("reminders are opt-in, respect stored preferences and keep an unconfirmed a
     assert.equal(persistedOff.action.visible(valid), false);
     persistedOff.toggle(true);
     assert.equal(persistedOff.action.visible(valid), true);
+});
+
+function overdueStorage() {
+    const stored = account => ({
+        version: 1,
+        reminders: [{
+            id: "saved-" + account, channelId, guildId, messageId, preview: "", author: "",
+            createdAt: start - hour * 2, dueAt: start - hour, notifiedAt: null
+        }]
+    });
+    return new Map([[ "MessageReminders:v1:" + accountA, stored(accountA)], ["MessageReminders:v1:" + accountB, stored(accountB)]]);
+}
+
+test("resumes stored reminders when a native account comes to the foreground after startup", async () => {
+    const f = fixture({ persisted: true, initialPlace: { currentUserId: null }, initialStorage: overdueStorage() });
+    f.module.refresh();
+    assert.deepEqual(f.reads, []);
+    f.setPlace({ currentUserId: accountA });
+    await f.wake();
+    assert.deepEqual(f.reads, ["MessageReminders:v1:" + accountA]);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.state()[0].notifiedAt, start);
+    assert.equal(f.state(accountB)[0].notifiedAt, null);
+    f.ready();
+    await setImmediate();
+    assert.equal(f.notices.length, 1);
+});
+
+test("resumes on a late native ready event after the bounded startup wait expires", async () => {
+    const f = fixture({ enabled: true, initialPlace: { currentUserId: null }, initialStorage: overdueStorage() });
+    f.module.refresh();
+    for (let attempt = 0; attempt < 5; attempt++) await f.wake();
+    assert.equal(f.sleeps.length, 0);
+    assert.deepEqual(f.reads, []);
+    f.setPlace({ currentUserId: accountA });
+    f.ready();
+    await setImmediate();
+    assert.equal(f.notices.length, 1);
+});
+
+test("a native account switch waits for agreement and disabling cancels all startup probes", async () => {
+    const f = fixture({ enabled: true, initialPlace: { currentUserId: null }, initialStorage: overdueStorage() });
+    f.module.refresh();
+    f.switchAccount(accountB);
+    f.setPlace({ currentUserId: accountA });
+    f.ready();
+    await f.wake();
+    await f.wake();
+    assert.deepEqual(f.reads, []);
+    f.setPlace({ currentUserId: accountB });
+    f.toggle(false);
+    f.ready();
+    await f.wake();
+    assert.deepEqual(f.reads, []);
+    f.toggle(true);
+    await setImmediate();
+    assert.deepEqual(f.reads, ["MessageReminders:v1:" + accountB]);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.state()[0].notifiedAt, null);
 });
 
 test("stores the selected message's verified coordinates and keeps message content out of storage", async () => {
