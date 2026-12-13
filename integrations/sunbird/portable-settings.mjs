@@ -11,7 +11,8 @@ import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name
 import { readClassicUrlPatterns, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
-export const maxPortableSettingsBytes = 32 * 1024;
+// The authenticated loopback companion uses the same bound for requests and responses.
+export const maxPortableSettingsBytes = 40 * 1024;
 
 /** @param {string} text */
 export function isWithinPortableSettingsLimit(text) {

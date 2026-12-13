@@ -298,6 +298,8 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "signatureHeader") value = "時".repeat(32);
         else if (field.key === "showMeYourNameIncludedNames") value = "{nick}" + "　".repeat(244) + "{user}";
         else if (field.key === "showMeYourNameNameSeparator") value = "時".repeat(16);
+        else if (field.key === "smartPingFiltersBlockedKeywords") value = [...Array(12).fill("時".repeat(80)), "時".repeat(52)].join(",");
+        else if (field.key === "smartPingFiltersBlockedUsers") value = longestText.ReplyPingControl;
         else if (field.validateText) value = longestText[field.plugin];
         else if (field.key === "anonymiseFileNamesMethod") value = 3;
         else if (field.key === "anonymiseFileNamesRandomisedLength") value = 32;
