@@ -4,6 +4,7 @@ import { createKeywordNotifyRuleEditor, type KeywordNotifyPageSection, keywordRu
 import { keywordEmbedText, matchingKeywordText, parseKeywordRules, readableKeywordText } from "./keyword-notify-rules.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
+import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mjs";
 
 type Settings = { keywordNotifyEnabled: boolean; keywordNotifyRules: string; keywordNotifyIgnoreBots: boolean; keywordNotifyAmount: number; };
@@ -88,7 +89,8 @@ function readEntry(value: unknown): Entry | undefined {
     return { id, channelId, guildId, author: readableKeywordText(author, 121) || "Utilisateur Discord", snippet: clean };
 }
 
-export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean; amountToKeep?: number; ignoreBots?: boolean; } = {}, allowAlert?: AllowMessageAlert) {
+export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean; amountToKeep?: number; ignoreBots?: boolean; } = {},
+    allowAlert?: AllowMessageAlert, suppressMention?: SuppressMentionAlert) {
     const { gateway, stores, storage, ui } = host;
     if (!gateway?.messageCreate || typeof host.on !== "function" || typeof stores?.sql !== "function"
         || typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof ui.currentPlace !== "function"
@@ -209,6 +211,7 @@ export function registerKeywordNotify(host: Host, defaults: { enabled?: boolean;
             }
             historyStore.set(historyKey(account), [{ id, channelId, guildId: guildId ?? undefined, author, snippet }, ...previous]
                 .slice(0, historyLimit(settings.keywordNotifyAmount)));
+            if (suppressMention && (await suppressMention({ accountId: account, channelId, guildId: guildId ?? null }, id, row.authorId) || !current())) return;
             if (allowAlert?.(account, row.authorId, id) === false) return;
             const dismissNotification = notify({
                 title, body: "Un message reçu correspond à tes règles.",

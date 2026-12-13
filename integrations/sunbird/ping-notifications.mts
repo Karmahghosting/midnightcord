@@ -6,6 +6,7 @@
 import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
+import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
 
 type Incoming = {
     id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; };
@@ -121,7 +122,7 @@ const sources = {
 
 export function registerPingNotifications(host: Host, defaults: {
     enabled?: boolean; mentions?: boolean; dms?: boolean; showInActive?: boolean; ignoreMuted?: boolean;
-} = {}, replyDefaults: ReplyPreferences = {}, allowAlert?: AllowMessageAlert) {
+} = {}, replyDefaults: ReplyPreferences = {}, allowAlert?: AllowMessageAlert, suppressMention?: SuppressMentionAlert) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
     if (!messageCreate || typeof host.on !== "function" || typeof stores?.sql !== "function" || typeof ui.currentPlace !== "function"
@@ -206,12 +207,13 @@ export function registerPingNotifications(host: Host, defaults: {
         const ticket = {};
         const then = generation;
         pending.set(key, ticket);
+        const current = () => generation === then && foreground(channel) === owner && pending.get(key) === ticket;
         const scope = [logCacheKey(channel, id), logCacheKey(guild ?? "0", channel), id, channel, guild ?? "", authorId, owner];
         try {
             const rows = replyId
                 ? await sql<Match>(findAlertWithReply, ...scope, replyId, logCacheKey(channel, replyId))
                 : await sql<Match>(findAlert, ...scope);
-            if (generation !== then || foreground(channel) !== owner || pending.get(key) !== ticket || rows.length !== 1) return;
+            if (!current() || rows.length !== 1) return;
             const { type, mentioned, ownReply } = rows[0];
             const reply = ownReply === 1 && settings.replyPingControlEnabled === true;
             const blocked = reply ? parseReplyMentionIds(settings.replyPingControlBlacklist) : undefined;
@@ -221,6 +223,7 @@ export function registerPingNotifications(host: Host, defaults: {
             const direct = !reply && ordinary && mentioned === 1 && settings.pingNotificationsMentions === true;
             const dm = ordinary && (type === 1 || type === 3) && settings.pingNotificationsDms === true;
             if (!forced && !direct && !dm) return;
+            if (suppressMention && (await suppressMention({ accountId: owner, guildId: guild ?? null, channelId: channel }, id, authorId) || !current())) return;
             if (allowAlert?.(owner, authorId, id) === false) return;
             const close = notify({
                 title: forced ? "Nouvelle réponse Discord" : direct ? "Nouvelle mention Discord" : "Nouveau message privé Discord",

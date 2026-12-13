@@ -17,7 +17,7 @@ const alternate = "523456789012345678";
 const padded = id => id.padStart(20, "0");
 const rule = { regex: "\\blivraison\\b|mise à jour", ignoreCase: true };
 
-function fixture(t, { enabled = true, onRead, nativeInput = false, writable = nativeInput, rules = [rule] } = {}) {
+function fixture(t, { enabled = true, onRead, nativeInput = false, writable = nativeInput, rules = [rule], suppressMention } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     for (const table of ["messages", "channels", "meta"]) db.exec("CREATE TABLE " + table + " (k TEXT UNIQUE, v BLOB)");
@@ -68,7 +68,7 @@ function fixture(t, { enabled = true, onRead, nativeInput = false, writable = na
         },
         onAccountSwitch(fn) { switchAccount = fn; },
         onUnload(fn) { unload = fn; }
-    });
+    }, {}, undefined, suppressMention);
     put("meta", "me", { id: me, email: "private-fixture" });
     put("channels", padded(guild) + ":" + padded(channel), { id: channel, guild_id: guild, type: 0 });
     return { module, put, write, copies, notices, pages, storage, settings, schema, queries, settingWrites, toasts,
@@ -122,6 +122,19 @@ test("alerts from actual cached messages are deduplicated and links copy only fr
     assert.equal(f.pages[0].closed, true);
     f.pages[0].sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier le lien").onPress();
     assert.equal(f.copies.length, 1);
+});
+
+test("suppressing a verified mention banner preserves the local keyword match history", async t => {
+    const f = fixture(t, { async suppressMention(scope, id, authorId) {
+        assert.deepEqual(scope, { accountId: me, guildId: guild, channelId: channel });
+        assert.equal(id, message);
+        assert.equal(authorId, author);
+        return true;
+    } });
+    f.write("Livraison demain");
+    await f.event();
+    assert.equal(f.notices.length, 0);
+    assert.match(JSON.stringify([...f.storage.values()]), /Livraison demain/u);
 });
 
 test("edits and visible embed fields can match, but hidden, bot or spoiler text cannot", async t => {

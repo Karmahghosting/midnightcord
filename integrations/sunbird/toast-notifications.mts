@@ -11,6 +11,7 @@ import {
 import { isSnowflake, parseReplyMentionIds } from "./portable-settings.mjs";
 import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
 import { inspectSecretText } from "./secret-guard-detector.mts";
+import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
 
 type Preferences = {
     timeout?: number;
@@ -110,7 +111,7 @@ function defaultIds(value: string | undefined) {
     return value !== undefined && parseReplyMentionIds(value) ? value : "";
 }
 
-export function registerToastNotifications(host: Host, defaults: Preferences = {}, allowAlert?: AllowMessageAlert) {
+export function registerToastNotifications(host: Host, defaults: Preferences = {}, allowAlert?: AllowMessageAlert, suppressMention?: SuppressMentionAlert) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
     if (messageCreate == null || typeof host.on !== "function" || typeof stores?.sql !== "function"
@@ -228,6 +229,7 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
             const { type, author, body } = message;
             const source = typeof type === "number" && contextLabel.get(type);
             if (!source || (type === 1 && !settings.toastNotificationsDirect) || (type === 3 && !settings.toastNotificationsGroups)) return;
+            if (suppressMention && (await suppressMention(scope, id, authorId) || !current())) return;
             if (allowAlert?.(owner, authorId, id) === false) return;
             recent.add(key);
             if (recent.size > maxRecent) recent.delete(recent.values().next().value!);

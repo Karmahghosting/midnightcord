@@ -6,6 +6,7 @@ import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { isGhostedAge } from "./ghosted-options.mjs";
 import { isMessageLoggerCacheLimit, isMessageLoggerPageSize } from "./message-logger-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
+import { isPortableSmartPingKeywords } from "./smart-ping-rules.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { readClassicUrlPatterns, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
@@ -40,6 +41,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     PrivacyShield: "privacyShieldEnabled",
     RelationshipNotifier: "relationshipNotifierEnabled",
     PingNotifications: "pingNotificationsEnabled",
+    SmartPingFilters: "smartPingFiltersEnabled",
     ReplyPingControl: "replyPingControlEnabled",
     MutualGroupDMs: "mutualGroupDmsEnabled",
     FriendTags: "friendTagsEnabled",
@@ -413,6 +415,9 @@ export const portableSettingFields = [
     { plugin: "PingNotifications", option: "dms", key: "pingNotificationsDms" },
     { plugin: "PingNotifications", option: "showInActive", key: "pingNotificationsShowInActive" },
     { plugin: "PingNotifications", option: "ignoreMuted", key: "pingNotificationsIgnoreMuted" },
+    { plugin: "SmartPingFilters", option: "blockedKeywords", key: "smartPingFiltersBlockedKeywords", validateText: isPortableSmartPingKeywords },
+    { plugin: "SmartPingFilters", option: "blockedUsers", key: "smartPingFiltersBlockedUsers", validateText: isPortableReplyMentionIds },
+    { plugin: "SmartPingFilters", option: "blockEveryone", key: "smartPingFiltersBlockEveryone" },
     { plugin: "ToastNotifications", option: "timeout", key: "toastNotificationsTimeout", validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 15 },
     { plugin: "ToastNotifications", option: "maxNotifications", key: "toastNotificationsMax", validateNumber: value => Number.isInteger(value) && value >= 1 && value <= 5 },
     { plugin: "ToastNotifications", option: "directMessages", key: "toastNotificationsDirect" },

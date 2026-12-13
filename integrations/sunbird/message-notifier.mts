@@ -6,6 +6,7 @@
 
 import { isPortableMessageNotifierUsers, isSnowflake } from "./portable-settings.mjs";
 import type { AllowMessageAlert } from "./quiet-hours-alerts.mts";
+import type { SuppressMentionAlert } from "./smart-ping-filters.mts";
 
 type Settings = { readonly messageNotifierEnabled: boolean; readonly messageNotifierUsers: string; };
 type Incoming = {
@@ -54,7 +55,8 @@ function label(value: unknown) {
     return typeof value === "string" ? value.slice(0, 100).replace(/[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF]/gu, " ").trim() : "";
 }
 
-export function registerMessageNotifier(host: Host, defaults: { enabled?: boolean; users?: string; } = {}, allowAlert?: AllowMessageAlert) {
+export function registerMessageNotifier(host: Host, defaults: { enabled?: boolean; users?: string; } = {},
+    allowAlert?: AllowMessageAlert, suppressMention?: SuppressMentionAlert) {
     const { messageCreate } = host.gateway ?? {};
     const { ui } = host;
     if (!messageCreate || typeof host.on !== "function" || typeof ui.currentPlace !== "function"
@@ -133,17 +135,20 @@ export function registerMessageNotifier(host: Host, defaults: { enabled?: boolea
         const token = generation;
         const username = label(author?.global_name) || label(author?.username) || "Utilisateur Discord";
         const guildId = guild ?? null;
+        const current = () => {
+            const latest = getPlace();
+            return canNotify(authorId) && token === generation && latest?.account === start.account && latest.channelId !== channel;
+        };
         pending.add(id);
-        const location = await readLocation(id, channel, guildId, authorId, start.account);
-        pending.delete(id);
-        const latest = getPlace();
-        if (!location || !canNotify(authorId) || token !== generation || !latest || latest.channelId === channel || latest.account !== start.account) return;
-        if (allowAlert?.(start.account, authorId, id) === false) return;
-        const channelName = label(location.channelName);
-        const guildName = label(location.guildName);
-        const destination = guildName && channelName ? `${guildName} #${channelName}` : channelName;
-        const body = destination ? "Ouvrir " + destination : guildId ? "Ouvrir le salon" : "Ouvrir la conversation";
         try {
+            const location = await readLocation(id, channel, guildId, authorId, start.account);
+            if (!location || !current()) return;
+            if (suppressMention && (await suppressMention({ accountId: start.account, guildId, channelId: channel }, id, authorId) || !current())) return;
+            if (allowAlert?.(start.account, authorId, id) === false) return;
+            const channelName = label(location.channelName);
+            const guildName = label(location.guildName);
+            const destination = guildName && channelName ? `${guildName} #${channelName}` : channelName;
+            const body = destination ? "Ouvrir " + destination : guildId ? "Ouvrir le salon" : "Ouvrir la conversation";
             const close = notify({
                 title: `${username} a envoyé un message`,
                 body,
@@ -158,6 +163,7 @@ export function registerMessageNotifier(host: Host, defaults: { enabled?: boolea
             visible.set(id, close);
             if (visible.size > maxNotifications) dismiss(visible.keys().next().value!);
         } catch { }
+        finally { pending.delete(id); }
     }
 
     host.onAccountSwitch(id => {

@@ -75,6 +75,7 @@ import { registerSaveVideos } from "./save-videos.mts";
 import { registerServerInfoFriends } from "./server-info-friends.mts";
 import { registerServerSearch } from "./server-search.mts";
 import { registerShowConnections } from "./show-connections.mts";
+import { registerSmartPingFilters } from "./smart-ping-filters.mts";
 import { registerSongLink } from "./song-link.mts";
 import { registerStreaks } from "./streaks.mts";
 import { registerTimezones } from "./timezones.mts";
@@ -115,8 +116,10 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     if (musicControls) island?.onPlaybackPresentationChange(musicControls.refreshPresentation);
     const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield, island);
     const quietHours = registerQuietHoursAlerts(host);
+    const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
-    const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications, preferences.ReplyPingControl, quietHours?.allowAlert);
+    const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications,
+        preferences.ReplyPingControl, quietHours?.allowAlert, smartPing?.suppressAlert);
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
     const desktopTools = [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
@@ -162,8 +165,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
-        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert), "keywordNotifyEnabled"],
-        [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications, quietHours?.allowAlert), "toastNotificationsEnabled"],
+        [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert, smartPing?.suppressAlert), "keywordNotifyEnabled"],
+        [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications, quietHours?.allowAlert, smartPing?.suppressAlert), "toastNotificationsEnabled"],
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
@@ -175,7 +178,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
-        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert), "messageNotifierEnabled"],
+        [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],
         [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
         [ai, "midnightcordAIEnabled"],
         [musicControls, "musicControlsEnabled"],
@@ -202,6 +205,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerServerInfoFriends(host, { sorting: preferences.ServerInfo?.sorting }), "serverInfoFriendsEnabled"],
         [registerServerSearch(host, preferences.ServerSearch), "serverSearchEnabled"],
         [registerShowConnections(host, preferences.ShowConnections), "showConnectionsEnabled"],
+        [smartPing?.module, "smartPingFiltersEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],

@@ -377,6 +377,40 @@ test("QuietHours filters native Midnightcord alerts after the user enables it in
     assert.equal(f.notifications.length, 2);
 });
 
+test("the desktop bundle restores SmartPingFilters and filters verified mentions from its notification path", async () => {
+    const authorId = "423456789012345678";
+    const dm = "523456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        managedMessageAlerts: true,
+        initialPreferences: {
+            SmartPingFilters: { enabled: true, blockedUsers: authorId, blockedKeywords: "mise à jour", blockEveryone: true, blockMode: "ghost" }
+        },
+        initialSettings: { pingNotificationsEnabled: true, pingNotificationsIgnoreMuted: false },
+        readStore(query) {
+            if (query.includes("matched_message AS")) return [{ general: 0 }];
+            assert.match(query, /AS mentioned/u);
+            return [{ type: 1, mentioned: 1 }];
+        }
+    });
+    const emit = async id => {
+        f.events.get("messageCreate")({ type: 0, channel_id: dm, id, author: { id: authorId } });
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.equal(f.descriptor.smartPingFiltersEnabled.type, "switch");
+    assert.equal(f.values.smartPingFiltersEnabled, true);
+    assert.equal(f.values.smartPingFiltersBlockedUsers, authorId);
+    assert.equal(f.values.smartPingFiltersBlockedKeywords, "mise à jour");
+    assert.equal(f.values.smartPingFiltersBlockEveryone, true);
+    assert.equal(f.descriptor.smartPingFiltersBlockMode, undefined);
+    await emit("623456789012345678");
+    assert.ok(f.queryCalls.some(([query]) => query.includes("matched_message AS")));
+    assert.equal(f.notifications.length, 0);
+    f.values.smartPingFiltersEnabled = false;
+    f.descriptor.smartPingFiltersEnabled.onChange();
+    await emit("723456789012345678");
+    assert.equal(f.notifications[0]?.options.title, "Nouvelle mention Discord");
+});
+
 test("the built desktop bundle mounts the timestamp picker next to the compose controls at startup", async () => {
     const channelId = "223456789012345678";
     const contributions = [];
