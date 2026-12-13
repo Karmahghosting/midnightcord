@@ -3,6 +3,7 @@
 
 import { type MessageLogPlace } from "./message-log-cache-scope.mts";
 import type { createMessageLogArchive, MessageLogSnapshot } from "./message-logger-archive.mts";
+import type { MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     filterMessageLoggerEntries, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength, normalizeMessageLoggerQuery,
@@ -14,7 +15,7 @@ type Place = Omit<MessageLogPlace, "channelId"> & { channelId: string | null; };
 type Section = MessageLogSection
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
-type Copy = { snapshot: MessageLogSnapshot; label: string; };
+type Copy = { snapshot: MessageLogSnapshot; location: MessageLogLocation; };
 type View = { place: Place; copies: readonly Copy[]; page?: Page; };
 type Selection = { page: number; filter: MessageLoggerHistoryFilter; newest: boolean; grouped?: boolean; };
 type LibraryMatch = { entry: MessageLogEntry; copy: Copy; };
@@ -29,7 +30,7 @@ interface Host {
     archive: Archive;
     place(): Place | undefined;
     ownsCache(accountId: string): Promise<boolean>;
-    channelLabel(scope: MessageLogPlace, place: Place): Promise<string | undefined>;
+    channelLocation(scope: MessageLogPlace, place: Place): Promise<MessageLogLocation | undefined>;
     exportMessage?(request: SavedMessageExport): void;
     open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
     dismissHistoryPage(): void;
@@ -40,6 +41,11 @@ interface Host {
 
 export const messageLoggerLibraryTitle = "Bibliothèque des journaux enregistrés";
 const filters = { all: "all", edit: "edits", delete: "deletions", ghost: "deletedMentions" } as const;
+const searchOptions = { namedLocations: true };
+
+function sameLocation(saved: MessageLogLocation, live: MessageLogLocation | undefined) {
+    return live !== undefined && saved.label === live.label && saved.channelName === live.channelName && saved.guildName === live.guildName;
+}
 
 function groupMessages(matches: LibraryMatch[]) {
     const seen = new Map<Copy, Set<string>>();
@@ -81,9 +87,9 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             while (current(expected)) {
                 for (let tick = 0; tick < 5 && current(expected); tick++) await host.sleep(1_000);
                 if (!current(expected)) break;
-                const witnesses = await Promise.all(expected.copies.map(({ snapshot }) => host.channelLabel(snapshot.scope, expected.place)));
-                if (!current(expected) || expected.copies.some(({ snapshot, label }, index) =>
-                    label !== witnesses[index] || !archive.matchesStored(snapshot, now()))) break;
+                const witnesses = await Promise.all(expected.copies.map(({ snapshot }) => host.channelLocation(snapshot.scope, expected.place)));
+                if (!current(expected) || expected.copies.some(({ snapshot, location }, index) =>
+                    !sameLocation(location, witnesses[index]) || !archive.matchesStored(snapshot, now()))) break;
             }
         } catch { }
         finally { if (displayed === expected) close(); }
@@ -110,10 +116,10 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                 return;
             }
             const available = await Promise.all(scopes.map(async scope => {
-                const label = await host.channelLabel(scope, place);
-                if (!label || !stillSelected()) return;
+                const location = await host.channelLocation(scope, place);
+                if (!location || !stillSelected()) return;
                 const snapshot = archive.open(scope, now());
-                if (snapshot && archive.matchesStored(snapshot, now())) return { label, snapshot };
+                if (snapshot && archive.matchesStored(snapshot, now())) return { location, snapshot };
             }));
             if (!await verified()) return;
             const copies = available.flatMap(copy => copy && archive.matchesStored(copy.snapshot, now()) ? [copy] : []);
@@ -127,14 +133,15 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         const options = host.displayOptions();
         const language = options.language ?? "fr";
         const matches = copies.flatMap(copy =>
-            (filterMessageLoggerEntries(copy.snapshot.entries, selection.filter, copy.snapshot.scope) ?? [])
+            (filterMessageLoggerEntries(copy.snapshot.entries, selection.filter,
+                { ...copy.snapshot.scope, ...copy.location }, searchOptions) ?? [])
                 .map(entry => ({ entry, copy })));
         matches.sort((left, right) => selection.newest ? right.entry.timestamp - left.entry.timestamp
             : left.entry.timestamp - right.entry.timestamp);
         const listed = selection.grouped ? groupMessages(matches) : matches;
         present(place, copies, messageLoggerLibraryTitle, expected => {
             const change = (next: Partial<Selection>) => { if (current(expected)) void read(place, { ...selection, ...next }, expected); };
-            const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.label }));
+            const entries = listed.map(({ entry, copy }) => ({ ...entry, channelLabel: copy.location.label }));
             const rendered = messageLoggerHistoryPage(entries, selection.page, page => change({ page }), {
                 ...options,
                 ...(selection.grouped && {
@@ -152,12 +159,12 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                 type: "text", text: copies.length ? messageLoggerLabel(language, "noMatches")
                     : "Aucune copie encore disponible dans les salons accessibles de ce compte."
             }];
-            sections.push({
+            sections.push({ type: "text", text: messageLoggerLabel(language, "librarySearchHelp") }, {
                 type: "input", label: messageLoggerLabel(language, "search"), initial: selection.filter.query ?? "",
                 maxLength: messageLoggerMaxQueryLength,
                 onSubmit(value) {
                     if (!current(expected)) return;
-                    const query = normalizeMessageLoggerQuery(value);
+                    const query = normalizeMessageLoggerQuery(value, searchOptions);
                     if (query === undefined) return host.toast(messageLoggerLabel(language, "invalidSearch"));
                     change({ page: 0, filter: { ...selection.filter, query } });
                 }
@@ -190,8 +197,8 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
 
     async function verifyCopy(place: Place, copy: Copy, stillSelected: () => boolean) {
         if (!stillSelected()) return false;
-        const label = await host.channelLabel(copy.snapshot.scope, place);
-        if (label !== copy.label || !stillSelected()) return false;
+        const location = await host.channelLocation(copy.snapshot.scope, place);
+        if (!sameLocation(copy.location, location) || !stillSelected()) return false;
         return await host.ownsCache(place.accountId) && stillSelected() && archive.matchesStored(copy.snapshot, now());
     }
 
@@ -212,7 +219,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             const options = host.displayOptions();
             const language = options.language ?? "fr";
             const entries = copy.snapshot.entries.filter(entry => entry.messageId === messageId)
-                .map(entry => ({ ...entry, channelLabel: copy.label }));
+                .map(entry => ({ ...entry, channelLabel: copy.location.label }));
             if (!entries.length) return;
             entries.sort(origin.newest ? (left, right) => right.timestamp - left.timestamp : (left, right) => left.timestamp - right.timestamp);
             present(place, [copy], messageLoggerLabel(language, "messageVersions"), expected => {

@@ -7,6 +7,7 @@ import { safeProfileName } from "./save-profile-fields.mts";
 
 export type CachedChannelPermissions = { owner: unknown; memberRoles: unknown; count: unknown; guildRoles: unknown; overwrites: unknown; };
 type Row = CachedChannelPermissions & { channelName: unknown; guildName: unknown; };
+export type MessageLogLocation = { label: string; channelName?: string; guildName?: string; };
 const maxRoles = 250;
 const maxOverwrites = 256;
 const allArchivePermissions = (1n << 10n) | (1n << 16n); // VIEW_CHANNEL and READ_MESSAGE_HISTORY
@@ -120,7 +121,7 @@ export function effectiveCachedPermissions(scope: MessageLogScope, row: CachedCh
     return applyChannelOverwrites(base, scope.guildId, scope.accountId, new Set(assigned), checked);
 }
 
-export async function verifyMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope) {
+export async function readMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope): Promise<MessageLogLocation | undefined> {
     const args = logScopeArgs(scope);
     if (!args) return;
     try {
@@ -129,9 +130,14 @@ export async function verifyMessageLogLibraryChannel(stores: MessageLogStores, s
         const [row] = rows;
         const permissions = rows.length === 1 ? effectiveCachedPermissions(scope, row) : undefined;
         if (permissions !== undefined && (permissions & allArchivePermissions) === allArchivePermissions) {
-            const channel = safeProfileName(row.channelName);
-            const guild = safeProfileName(row.guildName);
-            return [channel ? "#" + channel : "Salon " + scope.channelId, guild].filter(Boolean).join(" · ");
+            const channelName = safeProfileName(row.channelName) ?? undefined;
+            const guildName = safeProfileName(row.guildName) ?? undefined;
+            const label = [channelName ? "#" + channelName : "Salon " + scope.channelId, guildName].filter(Boolean).join(" · ");
+            return { label, channelName, guildName };
         }
     } catch { }
+}
+
+export async function verifyMessageLogLibraryChannel(stores: MessageLogStores, scope: MessageLogScope) {
+    return (await readMessageLogLibraryChannel(stores, scope))?.label;
 }

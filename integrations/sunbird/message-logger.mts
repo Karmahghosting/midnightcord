@@ -20,7 +20,7 @@ import {
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
 import { createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageExport } from "./message-logger-library.mts";
-import { verifyMessageLogLibraryChannel } from "./message-logger-library-cache.mts";
+import { readMessageLogLibraryChannel, verifyMessageLogLibraryChannel } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
@@ -354,7 +354,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     if (archive && supportsLibrary) library = createMessageLoggerLibrary({
         archive, sleep, open,
         place: archivePlace, ownsCache: ownsArchiveCache,
-        channelLabel: archiveChannelLabel,
+        channelLocation: archiveChannelLocation,
         ...(offer && { exportMessage(request: SavedMessageExport) {
             void exportSavedSnapshot(request);
         } }),
@@ -389,7 +389,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return rows.length === 1 && rows[0].result === "verified";
     }
 
-    async function archiveChannelLabel(scope: MessageLogPlace, place: { accountId: string; }) {
+    async function archiveChannelLocation(scope: MessageLogPlace, place: { accountId: string; }) {
         if (scope.accountId !== place.accountId) return;
         const channels = readCaptureList(scope.accountId, "ignoreChannels");
         const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
@@ -399,10 +399,10 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if ((scope.guildId === null || channels.ids.size > 0)
             && await verifyMessageLoggerCapture(cache, scope, [...channels.ids]) !== "verified") return;
         if (scope.guildId === null) {
-            if (sameLogScope(scope, selected())) return "Conversation privée active";
+            if (sameLogScope(scope, selected())) return { label: "Conversation privée active" };
             return;
         }
-        return verifyMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
+        return readMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
     }
 
     function selected(requireEnabled = true): MessageLogPlace | undefined {
@@ -988,7 +988,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             bytes.fill(0);
             bytes = null;
             if (!restored) return notice("La copie n’est pas valide pour ce compte ou sa conservation a expiré.");
-            const label = await archiveChannelLabel(restored.scope, place);
+            const label = (await archiveChannelLocation(restored.scope, place))?.label;
             if (!label || !await verified()) return notice("Impossible de vérifier l’accès au salon de cette copie.");
             const plan = archive.prepareRestore(restored, Date.now());
             if (plan.status === "duplicate") return notice("Les événements de cette copie sont déjà enregistrés.");
@@ -1003,7 +1003,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 options: ["Restaurer sur cet appareil", "Annuler"]
             });
             if (choice !== 0 || !current()) return;
-            if (!await archiveChannelLabel(restored.scope, place) || !await verified()) {
+            if (!await archiveChannelLocation(restored.scope, place) || !await verified()) {
                 return notice("L’accès au salon de cette copie a changé.");
             }
             const result = plan.save(Date.now());

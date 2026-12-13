@@ -42,7 +42,8 @@ type DisplayEntry = Omit<MessageLogEntry, "messageId"> & { messageId?: string; c
 type MessageLoggerDiffOptions = {
     showEditDiffs?: boolean; separatedDiffs?: boolean; disabledDiffs?: ReadonlySet<string>; language?: MidnightcordLanguage;
 };
-type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId">;
+type SearchScope = Pick<MessageLogPlace, "channelId" | "guildId"> & { channelName?: string; guildName?: string; };
+type SearchOptions = { namedLocations?: boolean; };
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope;
@@ -203,11 +204,11 @@ function foldText(value: string) {
     return value.normalize("NFC").toLowerCase().normalize("NFC");
 }
 
-export function normalizeMessageLoggerQuery(value: unknown): string | undefined {
-    return parseSearch(value)?.query;
+export function normalizeMessageLoggerQuery(value: unknown, options?: SearchOptions): string | undefined {
+    return parseSearch(value, options)?.query;
 }
 
-function parseSearch(input: unknown) {
+function parseSearch(input: unknown, options: SearchOptions = {}) {
     if (typeof input !== "string" || input.length > messageLoggerMaxQueryLength
         || /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(input)) return;
     const query = foldText(input.trim());
@@ -219,7 +220,7 @@ function parseSearch(input: unknown) {
         if (!operator) { words.push(word); continue; }
         const [, prefix, field, value] = operator;
         if (prefix.length > 1) return;
-        const predicate = searchPredicate(field, value);
+        const predicate = searchPredicate(field, value, options.namedLocations === true);
         if (!predicate) return;
         const desired = prefix !== "!";
         // An unknown value matches neither the positive nor the negative operator.
@@ -228,7 +229,7 @@ function parseSearch(input: unknown) {
     return { query, text: filters.length ? words.join(" ") : query, filters };
 }
 
-function searchPredicate(field: string, value: string): SearchPredicate | undefined {
+function searchPredicate(field: string, value: string, namedLocations: boolean): SearchPredicate | undefined {
     if (field === "has") {
         if (value === "link") return hasRetainedLink;
         if (!Object.hasOwn(messageLogMediaKinds, value)) return;
@@ -240,6 +241,8 @@ function searchPredicate(field: string, value: string): SearchPredicate | undefi
         };
     }
     const sameId = (id: unknown) => isSnowflake(id) ? id === value : undefined;
+    const matchesLocation = (name: string | undefined) => name === undefined ? undefined : foldText(name).includes(value);
+    const byName = namedLocations && value.length > 0;
     switch (field) {
         case "from":
         case "user":
@@ -248,10 +251,12 @@ function searchPredicate(field: string, value: string): SearchPredicate | undefi
             return isSnowflake(value) ? entry => sameId(entry.messageId) : undefined;
         case "in":
         case "channel":
-            return isSnowflake(value) ? (_entry, scope) => sameId(scope?.channelId) : undefined;
+            return isSnowflake(value) ? (_entry, scope) => sameId(scope?.channelId)
+                : byName ? (_entry, scope) => matchesLocation(scope?.channelName) : undefined;
         case "guild":
         case "server":
-            return isSnowflake(value) ? (_entry, scope) => scope?.guildId === null ? false : sameId(scope?.guildId) : undefined;
+            return isSnowflake(value) ? (_entry, scope) => scope?.guildId === null ? false : sameId(scope?.guildId)
+                : byName ? (_entry, scope) => matchesLocation(scope?.guildName) : undefined;
     }
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return;
     const date = new Date(value + "T00:00:00Z");
@@ -284,10 +289,11 @@ function matchesRetainedText(text: string | undefined, query: string) {
 export function filterMessageLoggerEntries(
     entries: readonly MessageLogEntry[],
     filter: MessageLoggerHistoryFilter,
-    scope?: SearchScope
+    scope?: SearchScope,
+    options?: SearchOptions
 ) {
     const { kind } = filter;
-    const search = parseSearch(filter.query === undefined ? "" : filter.query);
+    const search = parseSearch(filter.query === undefined ? "" : filter.query, options);
     if (!search || !isMessageLoggerHistoryKind(kind)) return;
     if (kind === "all" && !search.query) return entries;
     const { filters, text } = search;

@@ -621,3 +621,98 @@ test("rechecks the exact stored group on drill-down and rejects changed permissi
         });
     }
 });
+
+test("finds authorized saved copies by verified current channel and server names as well as IDs", async t => {
+    const f = fixture(t);
+    const hidden = { ...next, channelId: deniedChannel };
+    f.setChannel(next, "Projets-Été");
+    f.setChannel(hidden, "Projets-Été", { permission_overwrites: [{ id: secondGuild, type: 0, allow: "0", deny: blockedView }] });
+    f.setGuild(secondGuild, { properties: { id: secondGuild, owner_id: owner, name: "Laboratoire d’Essai" } });
+    saveVersions(f, next, [
+        version(repeatedMessage, 4_000, "Version rangée du projet", "Après modification"),
+        version(repeatedMessage, 1_000, "Résultat enregistré")
+    ]);
+    f.save(first, "Résultat dans un autre serveur", 900);
+    f.save(hidden, "Résultat dans un salon retiré", 500);
+    f.open();
+    await tick();
+    assert.ok(f.page().sections.some(section => section.text?.includes("in:salon")));
+    f.input().onSubmit("IN:PROJETS-E\u0301TE\u0301 guild:LABORA résultat");
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#Projets-Été · Laboratoire d’Essai · 12/12/2026 à 09:59:59 UTC", "Résultat enregistré"
+    ]);
+    f.press("Regrouper par message");
+    await tick();
+    f.press("Versions enregistrées · 2");
+    await tick();
+    assert.ok(f.latestRows().some(section => section.text === "Version rangée du projet"));
+    f.press("Retour à la bibliothèque");
+    await tick();
+    assert.equal(f.input().initial, "in:projets-été guild:labora résultat");
+
+    f.input().onSubmit("channel:projets server:" + secondGuild);
+    await tick();
+    assert.equal(f.latestRows().some(section => section.text === "Résultat enregistré"), true);
+    f.input().onSubmit("in:" + secondChannel + " server:projets");
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+    f.input().onSubmit("!in:projets");
+    await tick();
+    assert.deepEqual(f.latestRows().filter(section => section.title === "Dernier texte enregistré").map(section => section.text),
+        ["Résultat dans un autre serveur"]);
+});
+
+test("unknown, masked and private display names do not satisfy positive or negative named filters", async t => {
+    const f = fixture(t);
+    const direct = { accountId: account, channelId: activeDm, guildId: null };
+    f.setChannel(direct, "Privé-sensible");
+    f.setChannel(next, "staff@example.net");
+    f.setGuild(secondGuild, { properties: { id: secondGuild, owner_id: owner, name: "contact@example.net" } });
+    f.save(direct, "Journal privé", 500);
+    f.save(next, "Salon au nom masqué", 1_000);
+    f.save(first, "Salon au nom attesté", 1_500);
+    f.place.channelId = activeDm;
+    f.place.guildId = null;
+    f.usePrivate();
+    f.open();
+    await tick();
+    assert.equal(f.latestRows().filter(section => section.title === "Dernier texte enregistré").length, 3);
+
+    for (const search of ["in:privé", "in:conversation", "channel:salon", "in:staff", "guild:contact"]) {
+        f.input().onSubmit(search);
+        await tick();
+        assert.deepEqual(f.latestRows(), [], search);
+    }
+    for (const search of ["!channel:projets", "!server:laboratoire"]) {
+        f.input().onSubmit(search);
+        await tick();
+        assert.deepEqual(f.latestRows().filter(section => section.title === "Dernier texte enregistré").map(section => section.text),
+            ["Salon au nom attesté"]);
+    }
+    f.input().onSubmit("in:" + activeDm);
+    await tick();
+    assert.deepEqual(f.latestRows().filter(section => section.title === "Dernier texte enregistré").map(section => section.text), ["Journal privé"]);
+});
+
+test("revokes the named search when the location changes, even if its combined display label stays the same", async t => {
+    const f = fixture(t);
+    f.setChannel(next, "projets · équipe");
+    f.setGuild(secondGuild, { properties: { id: secondGuild, owner_id: owner, name: "Laboratoire" } });
+    f.save(next, "Texte enregistré", 500);
+    f.open();
+    await tick();
+    f.input().onSubmit("in:équipe guild:labo");
+    await tick();
+    const previous = f.page();
+    assert.equal(f.latestRows().some(section => section.text === "Texte enregistré"), true);
+    f.setChannel(next, "projets");
+    f.setGuild(secondGuild, { properties: { id: secondGuild, owner_id: owner, name: "équipe · Laboratoire" } });
+    await f.advance(6);
+    assert.equal(previous.revoked, true);
+    f.open();
+    await tick();
+    f.input().onSubmit("in:équipe guild:labo");
+    await tick();
+    assert.deepEqual(f.latestRows(), []);
+});
