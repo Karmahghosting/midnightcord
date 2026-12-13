@@ -14,11 +14,11 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativeBridge, nativePageInput, visibleVoiceRows = false,
+    nativeBridge, nativePageInput, visibleVoiceRows = false, commandsAvailable = true,
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice, userPanel
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice, userPanel, openExternalUrl
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -105,7 +105,7 @@ async function startFixture(entry, {
                 return storage;
             }
         },
-        commands: { register(command) { commands.set(command.name, command); } },
+        ...(commandsAvailable && { commands: { register(command) { commands.set(command.name, command); } } }),
         onAccountSwitch(handler) { accountListeners.push(handler); },
         onUnload() {},
         gateway: {
@@ -197,7 +197,7 @@ async function startFixture(entry, {
             ...(chooseLocalFiles && { chooseLocalFiles }),
             ...(nativePageInput && { supportsRevocablePageInput: true }),
             ...(supportsFileDownloads && { offerFileDownload: saveLocalFile ?? (() => assert.fail("Unexpected file export")) }),
-            openUrl() { assert.fail("The fixture must not open a URL"); },
+            openUrl(url) { if (openExternalUrl) return openExternalUrl(url); assert.fail("The fixture must not open a URL"); },
             notify(options) {
                 if (!managedMessageAlerts) assert.fail("The fixture has no gateway messages");
                 const notification = { options, dismissed: false };
@@ -936,9 +936,75 @@ test("Cloud is reachable from native settings and discovers the local picker whe
     assert.deepEqual(candidate.clipboard, []);
 });
 
+test("Cloud and Teams GIF remain usable through native settings without local commands", async () => {
+    const sizes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false, nativePageInput: true,
+        fetch() { assert.fail("Opening Cloud and Teams GIF must not make a request."); },
+        async chooseLocalFile(options) { sizes.push(options.maxBytes); return null; }
+    });
+    assert.equal(f.commands.size, 0);
+    f.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sizes, [64]);
+    assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
+    assert.deepEqual(f.clipboard, []);
+
+    f.descriptor.midnightcordGifTeams.onPress();
+    const teams = f.privatePages.at(-1);
+    assert.equal(teams.title, "Teams GIF");
+    const pair = teams.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Associer avec un code");
+    assert.ok(pair);
+    pair.onPress();
+    const form = f.privatePages.at(-1);
+    assert.notEqual(form, teams);
+    assert.ok(form.sections.some(section => section.type === "input"));
+});
+
+test("Cloud setup offers no command fallback when neither commands nor the local picker is available", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false,
+        fetch() { assert.fail("Opening Cloud settings must not make a request."); }
+    });
+    f.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.sheets.length, 1);
+    assert.deepEqual(Array.from(f.sheets[0].options), ["Fermer"]);
+    assert.match(f.sheets[0].text, /choisir un fichier de clé Cloud/);
+    assert.deepEqual(f.clipboard, []);
+});
+
+test("the built desktop bundle opens a verified message search only after native review", async () => {
+    const urls = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false, cacheUi: true, nativePageInput: true,
+        initialPreferences: { ReplaceGoogleSearch: { enabled: true, replacementEngine: "DuckDuckGo" } },
+        openExternalUrl(url) { urls.push(url); }
+    });
+    const channelId = "223456789012345678";
+    const guildId = "323456789012345678";
+    const messageId = "423456789012345678";
+    const message = { id: messageId, channel_id: channelId, guild_id: guildId, content: "Bonjour les aurores" };
+    const context = { currentUserId: account, channelId, guildId, messageId, message };
+    const search = f.messageActions.find(action => action.label === "Rechercher le texte sur le Web");
+    assert.equal(f.descriptor.replaceGoogleSearchEngine.default, "DuckDuckGo");
+    assert.ok(search.visible(context));
+    search.onPress(context);
+    const input = f.privatePages.at(-1).sections.find(section => section.type === "input");
+    assert.equal(input.initial, message.content);
+    input.onSubmit("aurores boréales");
+    assert.deepEqual(urls, []);
+    const review = f.privatePages.at(-1);
+    assert.match(review.sections[0].text, /DuckDuckGo.*duckduckgo.com/s);
+    assert.match(review.sections[0].text, /aurores boréales/);
+    review.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Ouvrir la recherche").onPress();
+    assert.deepEqual(urls, ["https://duckduckgo.com/?q=aurores%20bor%C3%A9ales"]);
+});
+
 test("the built desktop bundle saves a restorable local JSON backup from settings without connecting to Cloud", async () => {
     const saved = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false,
         initialSettings: { previewMessageEnabled: true },
         async saveLocalFile({ filename, data }) {
             saved.push({ filename, backup: JSON.parse(new TextDecoder().decode(data)), data });
