@@ -3103,6 +3103,7 @@ for (const remembered of [false, true]) {
         let logVideo = true;
         let closes = 0;
         let replaceOnce;
+        let beforeManifest;
         let nextPoll = Promise.withResolvers();
         const calls = [];
         const approvals = [];
@@ -3143,6 +3144,7 @@ for (const remembered of [false, true]) {
             async fetch(url, init) {
                 assert.equal(init.method, "GET", "receiving native settings must not write the Cloud");
                 const response = await transport(url, init);
+                if (new URL(url).pathname === manifestPath) await beforeManifest?.();
                 if (new URL(url).pathname === settingsPath && replaceOnce) {
                     const replace = replaceOnce;
                     replaceOnce = undefined;
@@ -3197,8 +3199,43 @@ for (const remembered of [false, true]) {
         await poll();
         assert.equal(logVideo, true);
         assert.deepEqual(calls.at(-1), ["logVideo", false, true]);
+
+        revision = await putRemote(source(false), revision);
+        const writesBeforeReplacement = calls.length;
+        let manifests = 0;
+        beforeManifest = async () => {
+            if (++manifests !== 2) return;
+            beforeManifest = undefined;
+            automatic.buttons.find(button => button.label === "Arrêter la synchronisation automatique · Journal vocal").onPress();
+            approve.onPress();
+            approvals.at(-1).resolve(true);
+            await Promise.resolve();
+        };
+        await poll();
+        assert.equal(logVideo, true);
+        assert.equal(calls.length, writesBeforeReplacement, "a queued write must never borrow a later grant");
+        await poll();
+        assert.equal(logVideo, false);
+        assert.deepEqual(calls.at(-1), ["logVideo", true, false]);
+
+        if (!remembered) {
+            const writesBeforeEdit = calls.length;
+            logVideo = true;
+            await poll();
+            await poll();
+            await poll();
+            assert.equal(logVideo, true);
+            assert.equal(calls.length, writesBeforeEdit, "the current remote value must not reapply after a local change");
+
+            revision = await putRemote(source(true), revision);
+            await poll();
+            assert.equal(calls.length, writesBeforeEdit);
+            await putRemote(source(false), revision);
+            await poll();
+            assert.equal(logVideo, false, "matching values clear the conflict for later remote changes");
+        }
         module.buttons.find(button => button.label === "Arrêter la synchro Cloud directe").onPress();
-        assert.equal(closes, 1);
+        assert.equal(closes, 2);
         assert.deepEqual(automatic.buttons, []);
     });
 }

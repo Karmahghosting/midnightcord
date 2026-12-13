@@ -517,14 +517,15 @@ export function registerSunbirdCloudDirect<Baseline>(
         let saveFailed = false;
         for (const change of changes) {
             if (!isWasmSyncActive(current)) return;
-            if (!automatic.canReceive(change.key)) continue;
+            if (!automatic.canReceive(change.key, change.consent)) continue;
             // Each native change must still target the revision read before reconciliation.
             const { entries } = await current.cloud.getManifest();
             if (!isWasmSyncActive(current)) return;
             const latest = entries.find(candidate => candidate.key === "settings");
             if (latest?.etag !== entry.etag || latest.size !== entry.size || latest.updatedAt !== entry.updatedAt || latest.version !== entry.version) break;
-            const outcome = await automatic.compareAndSet(change.key, change.previous, change.next);
+            const outcome = await automatic.compareAndSet(change.key, change.previous, change.next, change.consent);
             if (!isWasmSyncActive(current)) return;
+            if (!automatic.canReceive(change.key, change.consent)) continue;
             if (outcome === "applied" || outcome === "unchanged" || outcome === "callback-failed") change.acknowledge();
             if (outcome === "callback-failed") restart = true;
             if (outcome === "save-failed") saveFailed = true;

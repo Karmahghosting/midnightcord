@@ -72,6 +72,34 @@ test("a quiet-hours consent accepts only whole minutes inside the local day", as
     assert.deepEqual(writes, [["quietStart", 0, 1439]]);
 });
 
+test("a replacement approval cannot apply a change authorized by an earlier lease", async () => {
+    const calls = [];
+    const key = "sunbirdNotificationVolume";
+    const module = createWasmSettingsSync(() => ({
+        approved: Promise.resolve(true),
+        read: () => ({ notificationVolume: 42 }),
+        async compareAndSet(option, previous, next) { calls.push([option, previous, next]); return "applied"; },
+        close() {}
+    }), () => account, () => {});
+    module.setScope({ accountId: account, active: () => true });
+    module.buttons[0].onPress();
+    await Promise.resolve();
+    const earlier = module.consentFor(key);
+    assert.ok(earlier);
+    module.buttons[0].onPress();
+    module.buttons[0].onPress();
+    await Promise.resolve();
+    const current = module.consentFor(key);
+    assert.ok(current);
+    assert.notEqual(current, earlier);
+    assert.equal(module.canReceive(key, earlier), false);
+    assert.equal(module.canReceive(key, current), true);
+    assert.equal(await module.compareAndSet(key, 42, 0, earlier), "unavailable");
+    assert.deepEqual(calls, []);
+    assert.equal(await module.compareAndSet(key, 42, 0, current), "applied");
+    assert.deepEqual(calls, [["notificationVolume", 42, 0]]);
+});
+
 test("CallTimer shares only its three approved Boolean preferences", async () => {
     const writes = [];
     const module = createWasmSettingsSync(id => {

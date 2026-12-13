@@ -8,6 +8,7 @@ export interface PendingWasmSetting {
     key: string;
     previous: Value;
     next: Value;
+    consent: object;
     acknowledge(): void;
     conflict(): void;
 }
@@ -82,13 +83,13 @@ export function createWasmSettingsSync(
         if (isSharedSettingValue(field.kind, value)) return value;
     }
 
-    async function compareAndSet(key: string, expected: Value, next: Value): Promise<SunbirdWasmWriteStatus> {
+    async function compareAndSet(key: string, expected: Value, next: Value, consent?: object): Promise<SunbirdWasmWriteStatus> {
         const match = fields.get(key);
         if (!match) return "unavailable";
         const { provider, field } = match;
         if (!isSharedSettingValue(field.kind, expected) || !isSharedSettingValue(field.kind, next)) return "unavailable";
         const grant = readyGrant(provider);
-        if (!grant) return "unavailable";
+        if (!grant || (consent && grant.token !== consent)) return "unavailable";
         if (grant.writing) return "busy";
         const local = read(key);
         if (readyGrant(provider) !== grant || local === undefined) return "unavailable";
@@ -140,7 +141,10 @@ export function createWasmSettingsSync(
         setScope,
         read,
         consentFor,
-        canReceive: (key: string) => Boolean(consentFor(key)),
+        canReceive(key: string, consent?: object) {
+            const current = consentFor(key);
+            return current !== undefined && (!consent || current === consent);
+        },
         anyReady() {
             if (!currentScope()) return false;
             return [...grants.values()].some(grant => grant.approved);

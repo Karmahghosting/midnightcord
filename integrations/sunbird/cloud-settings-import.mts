@@ -442,10 +442,10 @@ export function registerCloudSettingsImport(
 
     function queueWasmChange(
         queue: ((change: PendingWasmSetting) => void) | undefined,
-        key: string, previous: Value, next: Value | null | undefined, acknowledge: () => void, conflict: () => void
+        key: string, previous: Value, next: Value | null | undefined, consent: object, acknowledge: () => void, conflict: () => void
     ) {
         if (queue && (typeof previous === "number" || typeof previous === "boolean") && typeof next === typeof previous
-            && (typeof next === "number" || typeof next === "boolean")) queue({ key, previous, next, acknowledge, conflict });
+            && (typeof next === "number" || typeof next === "boolean")) queue({ key, previous, next, consent, acknowledge, conflict });
     }
 
     function reconcileRemembered(
@@ -513,7 +513,7 @@ export function registerCloudSettingsImport(
                 if (pins && typeof remote === "string" && state.accountId && !pinDms?.canApply(state.accountId, remote)) {
                     progress.record(key, local, remote, true);
                     pinsConflict = true;
-                } else if (consent && remote !== null) queueWasmChange(queueWasm, key, local, remote, () => {
+                } else if (consent && remote !== null) queueWasmChange(queueWasm, key, local, remote, consent, () => {
                     progress.record(key, remote);
                     state.baseline.set(key, remote);
                     state.wasmConsents.set(key, consent);
@@ -583,6 +583,7 @@ export function registerCloudSettingsImport(
         let newConflict = false;
         let changedBeforeVerification = false;
         let pinsConflict = false;
+        let wasmLocalConflict = false;
         for (const field of state.fields) {
             const { plugin, key } = field;
             if (pinDmsCheckpoint && field === pinDmsCloudField) continue;
@@ -594,12 +595,13 @@ export function registerCloudSettingsImport(
             if (remote !== undefined) incoming.set(key, remote);
             if (pins && remote !== undefined) state.pins.seenRemote = true;
             const shared = sharedSettingTitles.has(key);
-            const canReceive = pins ? receivePins : applyIncoming && (!shared || Boolean(queueWasm && automaticWasmSettings?.canReceive(key)));
+            const consent = shared && applyIncoming && queueWasm ? automaticWasmSettings?.consentFor(key) : undefined;
+            const canReceive = pins ? receivePins : applyIncoming && (!shared || Boolean(consent));
             if ((!shared && field !== pinDmsCloudField && applyIncoming && !baseline.has(key))
                 || (applyIncoming && !canReceive && !canWrite)) continue;
             const value = readSyncSetting(field, !applyIncoming, state.accountId);
             if (!value || (pins && !sendPins && !receivePins)) {
-                baseline.delete(key);
+                if (!shared || canWrite) baseline.delete(key);
                 continue;
             }
             const { local, stored } = value;
@@ -610,7 +612,14 @@ export function registerCloudSettingsImport(
                 if (!canReceive && !sendPins) continue;
             }
             if (local !== baseline.get(key) && (!canWrite || !state.remote)) {
-                if (canReceive) {
+                if (consent) {
+                    baseline.set(key, local);
+                    if (local === remote) conflicts.delete(key);
+                    else if (!conflicts.has(key)) {
+                        conflicts.add(key);
+                        wasmLocalConflict = true;
+                    }
+                } else if (canReceive) {
                     baseline.delete(key);
                 } else if (local === remote) {
                     baseline.set(key, local);
@@ -642,8 +651,8 @@ export function registerCloudSettingsImport(
                 continue;
             }
             if (local === baseline.get(key)) {
-                if (shared && canReceive && remote !== undefined) {
-                    queueWasmChange(queueWasm, key, local, remote, () => baseline.set(key, remote), () => conflicts.add(key));
+                if (consent && remote !== undefined) {
+                    queueWasmChange(queueWasm, key, local, remote, consent, () => baseline.set(key, remote), () => conflicts.add(key));
                 }
                 if (receivePins && typeof remote === "string" && state.accountId && !pinDms?.canApply(state.accountId, remote)) {
                     conflicts.add(key);
@@ -675,6 +684,7 @@ export function registerCloudSettingsImport(
         state.remote = incoming;
         if (changedBeforeVerification) host.ui.toast?.("Des réglages ont changé avant la première vérification. Vérifie leur aperçu avant de les envoyer.");
         if (newConflict) host.ui.toast?.("Des réglages ont été modifiés des deux côtés. Les valeurs en conflit ont été gardées sur chaque appareil.");
+        if (wasmLocalConflict) host.ui.toast?.("Un réglage Rust a été modifié. Sa valeur locale est conservée.");
         if (pinsConflict) host.ui.toast?.(pinDmsLocalConflict);
         if (needsRestart) host.ui.toast?.("Redémarre le plugin pour terminer l’application des réglages Cloud.");
         if (!sent.size) return;
