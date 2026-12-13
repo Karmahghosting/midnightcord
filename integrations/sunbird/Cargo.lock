@@ -222,6 +222,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-home-typing"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-icon-viewer"
 version = "0.1.0"
 dependencies = [
