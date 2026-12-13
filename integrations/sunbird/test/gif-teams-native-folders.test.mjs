@@ -817,33 +817,37 @@ function recover(result, read, current = () => true) {
         { teamId: recoveryTeamId, suggestedName: "GIF de ma team", read }, text => result.replies.push(text));
 }
 
-test("restores only already favorited published GIFs to a new folder after review and exact revision re-read", async () => {
+test("recovers every eligible published reference in order after an exact revision re-read", async () => {
     const already = { name: "GIF de ma team", selected: [fingerprint(gif(4))] };
     const result = fixture({ [firstAccount]: [already] });
     result.setFavorites(firstAccount, [gif(1), gif(4), gif(3)]);
-    const readCollection = previousSharing([gif(3), gif(1), gif(2)], { skipped: 2 });
+    const privateRow = { ...gif(5), url: "https://cdn.discordapp.com/attachments/42/43/demo.gif?hm=fixture" };
+    const readCollection = previousSharing([gif(3), gif(1), privateRow, gif(2), gif(1)], { skipped: 2 });
     let reads = 0;
     const pending = recover(result, async () => { reads++; return readCollection; });
     const review = await result.takeDialog("confirmation", /^GIF de ma team \(2\)$/);
+    assert.match(review.sheet.text, /3 GIF publiés/);
     assert.match(review.sheet.text, /2 GIF déjà dans vos favoris/);
-    assert.match(review.sheet.text, /3 GIF absents ou non partageables/);
+    assert.match(review.sheet.text, /1 GIF absent sera visible quand il figurera dans vos favoris Discord/);
+    assert.match(review.sheet.text, /4 liens en double ou non partageables seront ignorés/);
     assert.ok(!review.sheet.text.includes("https://"));
     assert.equal(reads, 1);
     assert.deepEqual(result.writes, []);
     result.select(review, "Créer le dossier");
     await pending;
     assert.equal(reads, 2);
-    assert.deepEqual(result.favoriteReads, [firstAccount, firstAccount]);
+    assert.deepEqual(result.favoriteReads, [firstAccount]);
     assert.deepEqual(result.folders(firstAccount), [
         already,
-        { name: "GIF de ma team (2)", selected: [fingerprint(gif(3)), fingerprint(gif(1))] }
+        { name: "GIF de ma team (2)", selected: [fingerprint(gif(3)), fingerprint(gif(1)), fingerprint(gif(2))] }
     ]);
+    assert.doesNotMatch(JSON.stringify(result.writes), /https:|fixture/);
     assert.equal(result.writes.length, 1);
     assert.match(result.replies.at(-1), /Dossier créé/);
 });
 
-test("recovery suppresses writes if the team, revision, or matching local favorites change after review", async () => {
-    for (const changed of ["wrong team", "new revision", "different URLs", "new favorites"]) {
+test("recovery suppresses writes if the team, publication or local folder registry changes after review", async () => {
+    for (const changed of ["wrong team", "new revision", "different URLs", "local folders"]) {
         const result = fixture();
         result.setFavorites(firstAccount, [gif(1), gif(2)]);
         const before = previousSharing([gif(1)]);
@@ -853,7 +857,7 @@ test("recovery suppresses writes if the team, revision, or matching local favori
             if (changed === "wrong team") return previousSharing([gif(1)], { teamId: "I".repeat(22) });
             if (changed === "new revision") return previousSharing([gif(1)], { revision: 13 });
             if (changed === "different URLs") return previousSharing([gif(2)]);
-            result.setFavorites(firstAccount, [gif(2)]);
+            result.replaceFolders(firstAccount, [{ name: "Un autre dossier", selected: [fingerprint(gif(2))] }]);
             return before;
         });
         const review = await result.takeDialog("confirmation", /^GIF de ma team$/);
@@ -866,7 +870,7 @@ test("recovery suppresses writes if the team, revision, or matching local favori
 });
 
 test("recovery cancels on explicit cancellation, view loss, or account switches across the second GET", async () => {
-    for (const interrupted of ["cancel", "view", "account"]) {
+    for (const interrupted of ["cancel", "view", "account", "native account"]) {
         const result = fixture();
         result.setFavorites(firstAccount, [gif(1)]);
         const before = previousSharing([gif(1)]);
@@ -888,24 +892,51 @@ test("recovery cancels on explicit cancellation, view loss, or account switches 
             result.switchTo(firstAccount);
             secondRead.resolve(before);
         }
+        if (interrupted === "native account") {
+            await secondReadStarted.promise;
+            result.setNativeAccount(secondAccount);
+            secondRead.resolve(before);
+        }
         await pending;
-        assert.equal(reads, interrupted === "account" ? 2 : 1);
+        assert.equal(reads, interrupted.endsWith("account") ? 2 : 1);
         assert.deepEqual(result.favoriteReads, [firstAccount]);
         assert.deepEqual(result.writes, []);
         assert.deepEqual(result.replies, []);
     }
 });
 
-test("recovery never creates a folder for disabled publishing or without native favorites already matched", async () => {
+test("recovery never creates a folder for disabled publishing", async () => {
     const result = fixture();
     result.setFavorites(firstAccount, [gif(1)]);
     await recover(result, async () => previousSharing([], { mode: "off" }));
     assert.match(result.replies.at(-1), /aucun GIF publié/);
     assert.deepEqual(result.favoriteReads, []);
-    await recover(result, async () => previousSharing([gif(2)]));
-    assert.match(result.replies.at(-1), /ne figure dans les favoris/);
     assert.deepEqual(result.dialogs, []);
     assert.deepEqual(result.writes, []);
+});
+
+test("recovery keeps absent favorites when the picker is empty, temporarily unreadable, or changes during review", async t => {
+    for (const situation of ["empty", "unreadable", "changed"]) await t.test(situation, async () => {
+        const result = fixture();
+        const recovered = gif(2);
+        result.setFavorites(firstAccount, situation === "unreadable" ? { unavailable: true } : situation === "changed" ? [recovered] : []);
+        const pending = recover(result, async () => previousSharing([recovered]));
+        const review = await result.takeDialog("confirmation", /^GIF de ma team$/);
+        if (situation === "unreadable") assert.match(review.sheet.text, /quand ils figureront dans vos favoris Discord/);
+        else if (situation === "changed") {
+            assert.match(review.sheet.text, /1 GIF déjà dans vos favoris Discord/);
+            result.setFavorites(firstAccount, []);
+        } else assert.match(review.sheet.text, /1 GIF absent sera visible/);
+        result.select(review, "Créer le dossier");
+        await pending;
+        const [folder] = result.registry(firstAccount).folders;
+        assert.deepEqual(folder.selected, [fingerprint(recovered)]);
+        assert.deepEqual(result.favoriteReads, [firstAccount]);
+        const source = result.controller.resumeAutomaticSharing(firstAccount, folder.id);
+        assert.deepEqual(source.select([gif(1)]), []);
+        assert.deepEqual(source.select([gif(1), recovered]), [recovered]);
+        assert.equal(result.folders(secondAccount), undefined);
+    });
 });
 
 function moveRegistry(source, destination) {

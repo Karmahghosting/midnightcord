@@ -600,33 +600,58 @@ export function registerSunbirdGifFolders(host: Host, reader: SunbirdNativeGifRe
         if (!valid()) return;
         if (before.teamId !== teamId) return "Ce partage ne correspond plus à la team sélectionnée.";
         if (before.mode === "off" || !before.gifs.length) return "Vous n’avez aucun GIF publié à récupérer dans cette team.";
-        const initial = await matchingFavorites(accountId, valid, before.gifs);
-        if (!initial || !valid()) return;
-        if (!initial.length) return "Aucun de ces GIF publiés ne figure dans les favoris Discord de ce compte.";
-
+        if (before.gifs.length > maxSunbirdGifShareItems) return "Ce partage dépasse la limite de 1 000 GIF par dossier.";
+        const { gifs, skipped, duplicates } = normalizeSunbirdGifRows(before.gifs);
+        if (!gifs.length) return "Vous n’avez aucun GIF publié à récupérer dans cette team.";
+        const publishedUrls = before.gifs.map(gif => gif.url);
+        const selected = gifs.map(favoriteFingerprint);
         const registry = load(accountId);
+        const baseline = JSON.stringify(registry);
         const name = newPublishedFolderName(registry.folders, suggestedName);
         checkNewFolder(registry, name);
-        const omitted = before.gifs.length + before.skipped - initial.length;
+        if (registry.folders.reduce((count, folder) => count + folder.selected.length, selected.length) > maxStoredSelections) {
+            return "Vos dossiers ont atteint la limite de sélections enregistrées.";
+        }
+
+        let available: number | undefined;
+        try {
+            const matches = await matchingFavorites(accountId, valid, gifs);
+            if (!matches) return;
+            available = matches.length;
+        } catch (error) {
+            if (!(error instanceof SunbirdNativeGifError)) throw error;
+        }
+        if (!valid()) return;
+        const changed = "Vos dossiers ont changé. Relancez la récupération avant de créer le dossier.";
+        if (JSON.stringify(load(accountId)) !== baseline) return changed;
+        const omitted = before.skipped + skipped + duplicates;
+        const absent = available === undefined ? undefined : selected.length - available;
         const choice = await showSheet({
             title: name,
-            text: `${initial.length} GIF déjà dans vos favoris Discord seront rangés dans un nouveau dossier sur cet appareil.`
-                + (omitted ? `\n${omitted} GIF absents ou non partageables seront ignorés.` : ""),
+            text: [
+                selected.length === 1 ? "Un GIF publié sera conservé dans un nouveau dossier sur cet appareil."
+                    : `${selected.length} GIF publiés seront conservés dans un nouveau dossier sur cet appareil.`,
+                available === 1 ? "1 GIF déjà dans vos favoris Discord est disponible immédiatement."
+                    : available ? `${available} GIF déjà dans vos favoris Discord sont disponibles immédiatement.` : "",
+                absent === undefined ? "Les GIF seront visibles dans le dossier quand ils figureront dans vos favoris Discord."
+                    : absent === 1 ? "1 GIF absent sera visible quand il figurera dans vos favoris Discord."
+                        : absent ? `${absent} GIF absents seront visibles quand ils figureront dans vos favoris Discord.` : "",
+                omitted === 1 ? "1 lien en double ou non partageable sera ignoré."
+                    : omitted ? `${omitted} liens en double ou non partageables seront ignorés.` : ""
+            ].filter(Boolean).join("\n"),
             options: ["Créer le dossier", "Annuler"]
         });
         if (choice !== 0 || !valid()) return;
         const latest = await read();
         if (!valid()) return;
         if (latest.teamId !== teamId || latest.revision !== before.revision || latest.mode !== before.mode
-            || latest.skipped !== before.skipped || latest.gifs.length !== before.gifs.length
-            || latest.gifs.some((gif, index) => gif.url !== before.gifs[index].url)) {
+            || latest.skipped !== before.skipped || latest.gifs.length !== publishedUrls.length
+            || latest.gifs.some((gif, index) => gif.url !== publishedUrls[index])) {
             return "Votre partage a changé. Relancez la récupération pour vérifier la sélection.";
         }
-        const selected = await matchingFavorites(accountId, valid, latest.gifs);
-        if (!selected || !valid()) return;
-        if (selected.length !== initial.length || selected.some((fingerprint, index) => fingerprint !== initial[index])) {
-            return "Les favoris Discord ont changé. Relancez la récupération pour vérifier la sélection.";
-        }
+        // The confirmation covers the published collection's fingerprints, not its temporary availability in the picker.
+        if ((await reader.me())?.id !== accountId || !valid()) return;
+        if (JSON.stringify(load(accountId)) !== baseline) return changed;
         createFolder(accountId, name, selected);
         return `Dossier créé · ${selected.length} GIF.`;
     }

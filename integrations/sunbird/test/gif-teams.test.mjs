@@ -1581,14 +1581,16 @@ test("a team member can create a local folder from their own published favorites
     const storage = new Map();
     const sharing = [];
     const savedGif = { url: gif.url, src: gif.src, width: gif.width, height: gif.height, format: 1 };
+    const missingGif = { ...savedGif, url: "https://tenor.com/view/restored-from-own-sharing" };
     const f = fixture((url, init) => {
         if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });
         if (url === `${base}/${teamId}/sharing`) {
             sharing.push(init.method);
-            return response({ mode: "manual", gifs: [savedGif], revision: 1 });
+            return response({ mode: "manual", gifs: [savedGif, missingGif], revision: 1 });
         }
     }, async sheet => {
         assert.match(sheet.text, /1 GIF déjà dans vos favoris Discord/);
+        assert.match(sheet.text, /1 GIF absent sera visible/);
         return 0;
     }, undefined, async () => -1, undefined, storage, {
         enableNativeGifSharing: true,
@@ -1600,7 +1602,9 @@ test("a team member can create a local folder from their own published favorites
     await f.press(name);
     await f.press("Récupérer mon partage en dossier GIF");
     assert.deepEqual(sharing, ["GET", "GET"]);
-    assert.equal(f.toasts.at(-1), "Dossier créé · 1 GIF.");
+    assert.equal(f.toasts.at(-1), "Dossier créé · 2 GIF.");
+    assert.deepEqual([...storage.values()][0].folders[0].selected,
+        [savedGif, missingGif].map(row => createHash("sha256").update(row.url, "ascii").digest("base64url")));
     assert.match(JSON.stringify([...storage.values()]), /Les amis/);
     assert.doesNotMatch(JSON.stringify([...storage.values()]), /https:/);
     f.unload();
