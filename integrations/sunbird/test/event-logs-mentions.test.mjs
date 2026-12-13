@@ -17,6 +17,7 @@ const otherChannel = "723456789012345678";
 const editedAt = "2026-01-02T03:04:05.001+00:00";
 const privateFixture = "Test body must never be shown or copied";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
+const archiveKey = id => `midnightcord.event-logs-mentions.v1:${id}`;
 
 function deferred() {
     let resolve;
@@ -24,7 +25,8 @@ function deferred() {
     return { promise, resolve };
 }
 
-function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false, commandsAvailable = true } = {}) {
+function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false,
+    commandsAvailable = true, archives } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -45,6 +47,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
     const downloads = [];
     const headers = [];
     const sleeps = [];
+    const storageReads = [];
     const gateway = { messageCreate: {}, ...(edits && { messageUpdate: {} }), ...(deletes && { messageDelete: {}, messageDeleteBulk: {} }) };
     const hooks = new Map();
     let schema, command, switched, unloaded;
@@ -64,6 +67,11 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
             return settings;
         } },
         ...(commandsAvailable && { commands: { register(spec) { command = spec; return () => { removed++; }; } } }),
+        ...(archives && { storage: {
+            get(id) { storageReads.push(id); return archives.get(id); },
+            set(id, content) { archives.set(id, content); },
+            delete(id) { archives.delete(id); }
+        } }),
         stores: { async sql(query, ...args) {
             const rows = db.prepare(query).all(...args).map(row => ({ ...row }));
             queries.push({ args, rows });
@@ -134,7 +142,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
     owner();
     setChannel();
     return {
-        settings, schema, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor,
+        settings, schema, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor, storageReads,
         run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
@@ -145,6 +153,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
         },
         set(enabled) { settings.eventLogsMentionsEnabled = enabled; schema.eventLogsMentionsEnabled.onChange(); },
         setHeader(visible) { settings.eventLogsMentionsHeader = visible; schema.eventLogsMentionsHeader.onChange(); },
+        keep(enabled) { settings.eventLogsMentionsKeep = enabled; schema.eventLogsMentionsKeep.onChange(); },
         switchTo(id) { place.currentUserId = id; switched(id); },
         unload() { unloaded(); },
         removed: () => removed,
@@ -164,6 +173,113 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
         pauseDownload() { const gate = deferred(); nextDownloadGate = gate.promise; return gate; }
     };
 }
+
+test("keeps verified mention metadata on request and restores it without copying a stale link or notifying", async t => {
+    const archives = new Map();
+    const original = fixture(t, { archives, deletes: true, commandsAvailable: false });
+    original.set(true);
+    original.keep(true);
+    original.schema.eventLogsMentionsOpen.onPress();
+    await original.flush();
+    assert.match(original.sheets[0].text, /80 dernières mentions vérifiées/);
+    original.cache();
+    original.push();
+    await original.flush();
+    const recorded = JSON.parse(archives.get(archiveKey(account)));
+    assert.equal(recorded.accountId, account);
+    const [savedChannel] = recorded.channels;
+    const [entry] = savedChannel.entries;
+    assert.deepEqual(savedChannel, { guildId: guild, channelId: channel,
+        entries: [{ id: message, authorId: peer, receivedAt: entry.receivedAt, kind: "received" }] });
+    assert.doesNotMatch(archives.get(archiveKey(account)), new RegExp(privateFixture));
+    original.unload();
+
+    const reopened = fixture(t, { archives, deletes: true });
+    reopened.set(true);
+    reopened.keep(true);
+    const denied = reopened.pauseConsent();
+    reopened.run("demarrer");
+    await reopened.flush();
+    denied.resolve(1);
+    await reopened.flush();
+    assert.deepEqual(reopened.storageReads, []);
+    reopened.run("demarrer");
+    await reopened.flush();
+    assert.match(reopened.last().sections[0].text, /^Mention directe/);
+    assert.doesNotMatch(reopened.last().sections[0].text, /Nouvelle/);
+    reopened.click("Copier le lien");
+    await reopened.flush();
+    assert.deepEqual(reopened.copies, []);
+    reopened.pushDelete();
+    await reopened.flush();
+    assert.ok(JSON.parse(archives.get(archiveKey(account))).channels[0].entries[0].deletedAt >= entry.receivedAt);
+    reopened.click("Actualiser");
+    assert.match(reopened.last().sections[0].text, /Message supprimé/);
+    assert.ok(!reopened.last().sections.flatMap(row => row.buttons ?? []).some(button => button.label === "Copier le lien"));
+});
+
+test("erases only the verified channel archive after confirmation and preserves a newer copy", async t => {
+    const entry = { id: message, authorId: peer, kind: "received", receivedAt: Date.now() - 1000 };
+    const elsewhere = { guildId: guild, channelId: otherChannel, entries: [entry] };
+    const raw = { version: 1, accountId: account, channels: [{ guildId: guild, channelId: channel, entries: [entry] }, elsewhere] };
+    const archives = new Map([[archiveKey(account), JSON.stringify(raw)], [archiveKey(another), "unrelated"]]);
+    const f = fixture(t, { archives });
+    f.set(true);
+    f.keep(true);
+    f.run("demarrer");
+    await f.flush();
+    const pending = f.pauseConsent();
+    f.click("Effacer les mentions enregistrées de ce salon");
+    await f.flush();
+    const newer = JSON.stringify({ ...raw, channels: [raw.channels[0], { ...elsewhere, entries: [{ ...entry, kind: "edited" }] }] });
+    archives.set(archiveKey(account), newer);
+    pending.resolve(0);
+    await f.flush();
+    assert.equal(archives.get(archiveKey(account)), newer);
+    assert.match(f.toasts.at(-1), /ont changé/);
+    f.click("Effacer les mentions enregistrées de ce salon");
+    await f.flush();
+    assert.deepEqual(JSON.parse(archives.get(archiveKey(account))).channels, [JSON.parse(newer).channels[1]]);
+    assert.equal(archives.get(archiveKey(another)), "unrelated");
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+});
+
+test("ignores a foreign-account or wrong-server archive and late mentions from the prior account", async t => {
+    const archive = { version: 1, accountId: another, channels: [{ guildId: guild, channelId: channel,
+        entries: [{ id: message, authorId: peer, kind: "received", receivedAt: Date.now() - 1000 }] }] };
+    const archives = new Map([[archiveKey(account), JSON.stringify(archive)]]);
+    const f = fixture(t, { archives });
+    f.set(true);
+    f.keep(true);
+    f.run("demarrer");
+    await f.flush();
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+    assert.match(f.toasts.at(-1), /Impossible de relire/);
+    f.run("effacer");
+    const wrongServer = JSON.stringify({ ...archive, accountId: account, channels: [{ ...archive.channels[0], guildId: otherChannel }] });
+    archives.set(archiveKey(account), wrongServer);
+    f.run("demarrer");
+    await f.flush();
+    assert.match(f.last().sections[0].text, /Aucune mention/);
+    assert.match(f.toasts.at(-1), /Impossible de relire/);
+    f.cache();
+    f.push();
+    await f.flush();
+    f.click("Actualiser");
+    assert.match(f.last().sections[0].text, /^Mention directe/);
+    assert.equal(archives.get(archiveKey(account)), wrongServer);
+
+    const second = f.event("823456789012345678");
+    f.cache(second);
+    const gate = f.pauseNextRead();
+    f.push(second);
+    f.switchTo(another);
+    gate.resolve();
+    await f.flush();
+    assert.equal(archives.get(archiveKey(account)), wrongServer);
+    assert.equal(archives.has(archiveKey(another)), false);
+    assert.ok(f.last().revoked);
+});
 
 test("logs only a positively matched and explicitly approved direct mention and copies its scoped source", async t => {
     const f = fixture(t);

@@ -7,6 +7,7 @@ import {
     logCacheDocument, logCacheKey, logScopeArgs, messageLogCacheRetryMs, nonVisibleLogMessageFlags, sameLogScope,
     verifiedLogChannel, verifyMessageLogScope, type MessageLogScope, type MessageLogStores
 } from "./message-log-cache-scope.mts";
+import type { MessageLogArchiveStorage } from "./message-logger-archive.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
 type Place = { currentUserId: string | null; guildId?: string | null; channelId: string | null; };
@@ -23,9 +24,12 @@ type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKi
 type Preview = { entry: Entry; expiresAt?: number; };
 type CopyRequest = { entry: Entry; invalidated?: true; };
 type PendingReceipt = { deleted?: true; };
+type SavedChannel = Pick<MessageLogScope, "guildId" | "channelId"> & { entries: Entry[]; };
+type Archive = { value: string | undefined; channels: SavedChannel[]; };
 type Session = {
     scope: MessageLogScope; expiresAt: number; filter: Filter; search: MentionSearch;
     pending: Map<string, PendingReceipt>; entries: Map<string, Entry | undefined>;
+    archive?: Archive;
 };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Header = { remove?(): void; };
@@ -34,9 +38,10 @@ interface Host {
     settings: { define(schema: {
         eventLogsMentionsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
         eventLogsMentionsHeader?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        eventLogsMentionsKeep?: { type: "switch"; title: string; default: boolean; onChange(): void; };
         eventLogsMentionsOpen: { type: "button"; title: string; onPress(): void; };
         eventLogsMentionsClear: { type: "button"; title: string; onPress(): void; };
-    }): { readonly eventLogsMentionsEnabled: boolean; readonly eventLogsMentionsHeader?: boolean; }; };
+    }): { readonly eventLogsMentionsEnabled: boolean; readonly eventLogsMentionsHeader?: boolean; readonly eventLogsMentionsKeep?: boolean; }; };
     commands?: { register?(command: {
         name: string; description: string; subcommands: { name: string; description: string; }[];
         execute(args: string, context: Context): void;
@@ -44,6 +49,7 @@ interface Host {
     gateway?: { messageCreate?: unknown; messageUpdate?: unknown; messageDelete?: unknown; messageDeleteBulk?: unknown; };
     hook?(signal: unknown, hooks: { after(payload: Incoming, ok: boolean): void; }): void;
     stores?: MessageLogStores;
+    storage?: Pick<MessageLogArchiveStorage, "get" | "set" | "delete">;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
         currentPlace?(): Place;
@@ -63,6 +69,7 @@ interface Host {
 const title = "Journal des mentions";
 const exportTitle = "Exporter les mentions";
 const clearFilterTitle = "Effacer les mentions du filtre";
+const eraseArchiveTitle = "Effacer les mentions enregistrées de ce salon";
 const copyInformationTitle = "Copier des informations";
 const copyInformationOptions = [
     { field: "author", label: "Copier l’identifiant de l’auteur" },
@@ -71,6 +78,9 @@ const copyInformationOptions = [
 ] as const;
 const durationMs = 30 * 60_000;
 const maxEntries = 80;
+const maxSavedChannels = 8;
+const maxArchiveLength = 100_000;
+const archiveKey = (accountId: string) => `midnightcord.event-logs-mentions.v1:${accountId}`;
 const maxPending = 8;
 const pageSize = 3;
 const maxSearchLength = 120;
@@ -154,6 +164,35 @@ function sortedEntries(expected: Session) {
             || right.id.length - left.id.length || (right.id > left.id ? 1 : -1));
 }
 
+function readArchive(value: unknown, accountId: string, now: number): Archive | undefined {
+    if (value === undefined) return { value, channels: [] };
+    if (typeof value !== "string" || value.length > maxArchiveLength) return;
+    const raw = JSON.parse(value);
+    if (raw?.version !== 1 || raw.accountId !== accountId || !Array.isArray(raw.channels) || raw.channels.length > maxSavedChannels) return;
+    const channels: SavedChannel[] = [];
+    for (const channel of raw.channels) {
+        if (!isSnowflake(channel?.guildId) || !isSnowflake(channel.channelId) || !Array.isArray(channel.entries)
+            || !channel.entries.length || channel.entries.length > maxEntries
+            || channels.some(item => item.channelId === channel.channelId)) return;
+        const entries: Entry[] = [];
+        for (const entry of channel.entries) {
+            if (!isSnowflake(entry?.id) || !isSnowflake(entry.authorId) || entry.authorId === accountId
+                || entries.some(item => item.id === entry.id) || (entry.kind !== "received" && entry.kind !== "edited")
+                || !Number.isSafeInteger(entry.receivedAt) || entry.receivedAt <= 0 || entry.receivedAt > now
+                || (entry.deletedAt !== undefined && (!Number.isSafeInteger(entry.deletedAt)
+                    || entry.deletedAt < entry.receivedAt || entry.deletedAt > now))) return;
+            const { id, authorId, receivedAt, kind, deletedAt } = entry;
+            entries.push({ id, authorId, receivedAt, kind, deletedAt, unread: false });
+        }
+        channels.push({ guildId: channel.guildId, channelId: channel.channelId, entries });
+    }
+    return { value, channels };
+}
+
+function matchesChannel(channel: SavedChannel, scope: MessageLogScope) {
+    return channel.channelId === scope.channelId && channel.guildId === scope.guildId;
+}
+
 function availableEntry(expected: Session, entry: Entry) {
     return entry.deletedAt === undefined && expected.entries.get(entry.id) === entry;
 }
@@ -227,7 +266,7 @@ WHERE JSON_TYPE(doc, '$.author.username') = 'text'
 LIMIT 1`;
 
 export function registerEventLogsMentions(host: Host) {
-    const { gateway, ui, commands, stores } = host;
+    const { gateway, ui, commands, stores, storage } = host;
     if (!gateway?.messageCreate || typeof host.hook !== "function" || typeof stores?.sql !== "function"
         || typeof ui.currentPlace !== "function"
         || typeof ui.showSheet !== "function" || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
@@ -242,6 +281,8 @@ export function registerEventLogsMentions(host: Host) {
     const logStore: MessageLogStores = stores;
     const sql = logStore.sql.bind(logStore);
     const sleep = host.sleep.bind(host);
+    const canStore = typeof storage?.get === "function" && typeof storage.set === "function" && typeof storage.delete === "function";
+    const stoppedText = canStore ? "Suivi des mentions arrêté." : "Journal des mentions effacé.";
     let account: string | null | undefined;
     let active = true;
     let session: Session | undefined;
@@ -267,11 +308,14 @@ export function registerEventLogsMentions(host: Host) {
                 type: "switch" as const, title: "Afficher le journal des mentions dans l’en-tête", default: false, onChange: refreshHeader
             }
         }),
+        ...(canStore && { eventLogsMentionsKeep: {
+            type: "switch" as const, title: "Conserver les mentions sur cet appareil", default: false, onChange: stop
+        } }),
         eventLogsMentionsOpen: { type: "button", title: "Ouvrir le journal des mentions", onPress: openMentions },
         eventLogsMentionsClear: {
-            type: "button", title: "Arrêter et effacer le journal des mentions", onPress() {
+            type: "button", title: canStore ? "Arrêter le suivi des mentions" : "Arrêter et effacer le journal des mentions", onPress() {
                 stop();
-                ui.toast?.("Journal des mentions effacé.");
+                ui.toast?.(stoppedText);
             }
         }
     });
@@ -303,8 +347,11 @@ export function registerEventLogsMentions(host: Host) {
         consent = undefined;
         const previous = session;
         session = undefined;
-        previous?.entries.clear();
-        previous?.pending.clear();
+        if (previous) {
+            previous.entries.clear();
+            previous.pending.clear();
+            previous.archive = undefined;
+        }
         close();
     }
 
@@ -391,17 +438,29 @@ export function registerEventLogsMentions(host: Host) {
         const stillSelected = () => consent === ticket && sameLogScope(scope, selected());
         try {
             if (!await verifyMessageLogScope(logStore, scope) || !stillSelected()) return;
+            const keep = canStore && settings.eventLogsMentionsKeep === true;
             const choice = await confirm({
                 title, text: (editsAvailable
                     ? "Garder les liens des mentions directes reçues dans ce salon, y compris dans les messages modifiés, pendant 30 minutes ? "
                     : "Garder les liens des mentions directes de ce salon pendant 30 minutes ? ")
                     + (deletionsAvailable ? "Après une suppression, le journal garde seulement les identifiants et les heures, sans lien ni texte. " : "")
-                    + "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin.",
+                    + (keep ? "Les 80 dernières mentions vérifiées du salon restent sur cet appareil après la session, sans le texte des messages."
+                        : "Le journal reste en mémoire et s’efface si tu quittes le salon, changes de compte ou arrêtes le plugin."),
                 options: ["Démarrer pour ce salon", "Annuler"]
             });
             if (choice !== 0 || !stillSelected()) return;
+            let archive: Archive | undefined;
+            if (keep) {
+                if (!await verifyMessageLogScope(logStore, scope) || !stillSelected()) return;
+                try { archive = readArchive(storage.get(archiveKey(scope.accountId)), scope.accountId, Date.now()); } catch { }
+                if (!stillSelected()) return;
+                if (archive?.channels.some(channel => channel.channelId === scope.channelId && !matchesChannel(channel, scope))) archive = undefined;
+                if (!archive) ui.toast?.("Impossible de relire les mentions enregistrées. Le suivi reste en mémoire.");
+            }
+            const saved = archive?.channels.find(channel => matchesChannel(channel, scope));
             const next: Session = {
-                scope, expiresAt: Date.now() + durationMs, filter: "all", search: { query: "" }, entries: new Map(), pending: new Map()
+                scope, expiresAt: Date.now() + durationMs, filter: "all", search: { query: "" },
+                entries: new Map(saved?.entries.map(entry => [entry.id, { ...entry }])), pending: new Map(), archive
             };
             session = next;
             void watch(next);
@@ -413,6 +472,42 @@ export function registerEventLogsMentions(host: Host) {
     function rememberEntry(expected: Session, id: string, entry: Entry | undefined) {
         expected.entries.set(id, entry);
         if (expected.entries.size > maxEntries) expected.entries.delete(expected.entries.keys().next().value!);
+    }
+
+    function writeArchive(scope: MessageLogScope, channels: readonly SavedChannel[]) {
+        if (!canStore) throw new Error("Unavailable mention storage");
+        const key = archiveKey(scope.accountId);
+        if (!channels.length) {
+            storage.delete(key);
+            if (storage.get(key) !== undefined) throw new Error("Mention archive could not be removed");
+            return;
+        }
+        const value = JSON.stringify({ version: 1, accountId: scope.accountId, channels: channels.map(({ guildId, channelId, entries }) => ({
+            guildId, channelId, entries: entries.map(({ id, authorId, receivedAt, kind, deletedAt }) => ({ id, authorId, receivedAt, kind, deletedAt }))
+        })) });
+        if (value.length > maxArchiveLength) throw new Error("Mention archive exceeds the size limit");
+        storage.set(key, value);
+        if (storage.get(key) !== value) throw new Error("Mention archive could not be written");
+        return value;
+    }
+
+    function save(expected: Session) {
+        const { archive, scope } = expected;
+        if (!canStore || !archive || !current(expected)) return;
+        try {
+            if (storage.get(archiveKey(scope.accountId)) !== archive.value) throw new Error("Mention archive changed");
+            if (!current(expected)) return;
+            const entries = Array.from(expected.entries.values()).filter((entry): entry is Entry => entry !== undefined);
+            const channels = archive.channels.filter(channel => !matchesChannel(channel, scope));
+            if (entries.length) channels.unshift({ guildId: scope.guildId, channelId: scope.channelId, entries });
+            archive.channels = channels.slice(0, maxSavedChannels);
+            archive.value = writeArchive(scope, archive.channels);
+        } catch {
+            if (current(expected)) {
+                expected.archive = undefined;
+                ui.toast?.("Impossible d’enregistrer les mentions. Le suivi reste en mémoire.");
+            }
+        }
     }
 
     async function record(expected: Session, id: string, authorId: string, edited?: string) {
@@ -430,6 +525,7 @@ export function registerEventLogsMentions(host: Host) {
             }
             if (witness !== "verified" || !current(expected) || pending.deleted) return;
             rememberEntry(expected, id, { id, authorId, receivedAt, kind: edited ? "edited" : "received", unread: true });
+            save(expected);
         } catch { }
         finally { expected.pending.delete(id); }
     }
@@ -518,6 +614,7 @@ export function registerEventLogsMentions(host: Host) {
         const ids = bulk ? message.ids : [message.id];
         if (!Array.isArray(ids) || !ids.length || ids.length > 100) return;
         const deletedAt = Date.now();
+        let changed = false;
         for (const id of ids) {
             if (!isSnowflake(id)) continue;
             const pending = expected.pending.get(id);
@@ -528,8 +625,12 @@ export function registerEventLogsMentions(host: Host) {
             const entry = expected.entries.get(id);
             if (!entry || entry.deletedAt !== undefined) continue;
             entry.deletedAt = deletedAt;
+            changed = true;
             invalidateEntryActions(entry);
         }
+        if (changed && expected.archive) void verifyMessageLogScope(logStore, expected.scope).then(verified => {
+            if (verified) save(expected);
+        });
     }
 
     function invalidateEntryActions(entry: Entry) {
@@ -616,8 +717,44 @@ export function registerEventLogsMentions(host: Host) {
                 // Keep only the ID in the existing bounded map so a replay cannot recreate the cleared row.
                 expected.entries.set(entry.id, undefined);
             }
+            save(expected);
             display(expected);
         } catch { notify("Impossible d’effacer les mentions du filtre."); }
+        finally { if (clearInFlight === ticket) clearInFlight = undefined; }
+    }
+
+    async function eraseArchive(expected: Session, isVisible: () => boolean) {
+        if (!canStore || clearInFlight || !isVisible() || !current(expected)) return;
+        const ticket = clearInFlight = {};
+        const permitted = () => clearInFlight === ticket && isVisible() && current(expected);
+        const verified = async () => permitted() && await verifyMessageLogScope(logStore, expected.scope) && permitted();
+        const notify = (text: string) => { if (permitted()) ui.toast?.(text); };
+        try {
+            if (!await verified()) return;
+            const { scope } = expected;
+            const key = archiveKey(scope.accountId);
+            const archive = readArchive(storage.get(key), scope.accountId, Date.now());
+            if (!archive) return notify("Impossible de vérifier les mentions enregistrées.");
+            const previous = archive.channels.find(channel => matchesChannel(channel, scope));
+            if (!previous) return notify("Aucune mention enregistrée dans ce salon.");
+            const choice = await confirm({
+                title: eraseArchiveTitle, text: "Supprimer les mentions enregistrées de ce compte dans le salon actif ? Le suivi continue.",
+                options: ["Effacer les mentions enregistrées", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            if (storage.get(key) !== archive.value) return notify("Les mentions enregistrées ont changé. Relance l’effacement.");
+            if (!permitted()) return;
+            const channels = archive.channels.filter(channel => channel !== previous);
+            const value = writeArchive(scope, channels);
+            if (!permitted()) return;
+            for (const { id } of previous.entries) {
+                if (expected.entries.has(id)) expected.entries.set(id, undefined);
+                const pending = expected.pending.get(id);
+                if (pending) pending.deleted = true;
+            }
+            if (expected.archive) expected.archive = { value, channels };
+            display(expected);
+        } catch { notify("Impossible d’effacer les mentions enregistrées."); }
         finally { if (clearInFlight === ticket) clearInFlight = undefined; }
     }
 
@@ -701,6 +838,9 @@ export function registerEventLogsMentions(host: Host) {
         if (entries.length) sections.push({ type: "buttons", buttons: [{
             label: clearFilterTitle, danger: true, onPress() { void clearFilteredMentions(expected, entries, isVisible); }
         }] });
+        if (canStore) sections.push({ type: "buttons", buttons: [{
+            label: eraseArchiveTitle, danger: true, onPress() { void eraseArchive(expected, isVisible); }
+        }] });
         if (offer && expected.filter !== "deleted") {
             sections.push({ type: "buttons", buttons: [{ label: exportTitle, onPress() { void exportMentions(expected, isVisible); } }] });
         }
@@ -756,7 +896,7 @@ export function registerEventLogsMentions(host: Host) {
         subcommands: [
             { name: "demarrer", description: "Démarrer le journal du salon actif" },
             { name: "afficher", description: "Afficher les mentions de ce salon" },
-            { name: "effacer", description: "Arrêter et effacer le journal des mentions" }
+            { name: "effacer", description: "Arrêter le suivi et vider le journal de la session" }
         ],
         execute(_args, context) {
             const scope = selected();
@@ -770,7 +910,7 @@ export function registerEventLogsMentions(host: Host) {
                     break;
                 case "effacer":
                     stop();
-                    context.reply("Journal des mentions effacé.");
+                    context.reply(stoppedText);
                     break;
             }
         }
