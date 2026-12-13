@@ -31,6 +31,8 @@ type Preferences = {
 };
 interface Host {
     platform?: string;
+    gateway?: { ready?: unknown; };
+    on?(signal: unknown, handler: () => void): void;
     settings: { define(schema: Record<keyof Settings, Switch>): Readonly<Settings>; };
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
@@ -53,6 +55,7 @@ const persistent = 60_000;
 const shareTick = 1_000;
 const cueTime = 6_000;
 const spotifyIdle = 30_000;
+const startupDelays = [250, 500, 1_000, 2_000, 4_000];
 const buttonPaths = new Map([
     ["Développer", "m6 9 6 6 6-6"], ["Réduire", "m6 15 6-6 6 6"], ["Fermer l’alerte", "m6 6 12 12M6 18 18 6"],
     ["Activité suivante", "M4 12h15m-6-6 6 6-6 6"], ["Précédent", "M5 5v14m14 0L8 12l11-7z"],
@@ -86,8 +89,9 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     let voice: Voice | undefined;
     let playback: IslandPlayback | undefined;
     let pausedAt: number | undefined;
-    let cue: { label: string; until: number; } | undefined;
+    let cue: { account: string; label: string; until: number; } | undefined;
     let wake: { at: number; } | undefined;
+    let idleStartup: object | undefined;
     let presented: object | undefined;
     let expanded = false;
     let redrawPlayback: (() => void) | undefined;
@@ -134,7 +138,25 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         if (!foreground()) reset();
         if (!settings.dynamicIslandeNotifications) cue = undefined;
         redrawPlayback?.();
-        render();
+        renderWhenReady();
+    }
+
+    function renderWhenReady() {
+        if (render() || !active || switched === null || !settings.dynamicIslandeEnabled || !settings.dynamicIslandeKeepVisible) {
+            idleStartup = undefined;
+            return;
+        }
+        if (idleStartup) return;
+        const pending = idleStartup = {};
+        void (async () => {
+            try {
+                for (const delay of startupDelays) {
+                    await sleep(delay);
+                    if (idleStartup !== pending || render()) return;
+                }
+            } catch { }
+            finally { if (idleStartup === pending) idleStartup = undefined; }
+        })();
     }
 
     function nextUpdate(at: number) {
@@ -154,7 +176,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         const account = foreground();
         if (!account) { reset(); return false; }
         const at = now();
-        if (cue && cue.until <= at) cue = undefined;
+        if (cue && (cue.account !== account || cue.until <= at)) cue = undefined;
         const activities: Activity[] = [];
         if (settings.dynamicIslandeShare && voice?.account === account && voice.startedAt !== undefined) activities.push({
             id: "share", label: "Partage d’écran",
@@ -239,10 +261,11 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
             if (cue) { cue = undefined; render(); }
             return;
         }
-        if (!foreground() || !settings.dynamicIslandeNotifications) return;
+        const account = foreground();
+        if (!account || !settings.dynamicIslandeNotifications) return;
         const label = cues.get(nativeTitle);
         if (!label) return;
-        cue = { label, until: now() + cueTime };
+        cue = { account, label, until: now() + cueTime };
         render();
     }
 
@@ -257,8 +280,12 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         return visible && settings.dynamicIslandeSpotify && !settings.dynamicIslandeSpotifyPanel;
     }
 
-    host.onAccountSwitch(account => { switched = account; reset(); render(); });
-    host.onUnload(() => { active = false; reset(); redrawPlayback = undefined; });
+    host.onAccountSwitch(account => { idleStartup = undefined; switched = account; reset(); renderWhenReady(); });
+    host.onUnload(() => { active = false; idleStartup = undefined; reset(); redrawPlayback = undefined; });
+    if (host.gateway?.ready != null) host.on?.(host.gateway.ready, () => {
+        if (!view && settings.dynamicIslandeKeepVisible) renderWhenReady();
+    });
+    renderWhenReady();
     return {
         title, description: "Réunit Spotify, ton appel, ton partage et les alertes Midnightcord dans un panneau Discord.",
         refresh: render, observeVoice, observeNotification, presentPlayback,

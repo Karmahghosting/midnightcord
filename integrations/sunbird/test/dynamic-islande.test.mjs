@@ -17,7 +17,7 @@ function fixture(defaults, configure = () => {}) {
     let active = owner;
     let now = start;
     const panels = [], sleepers = [], switches = [], unloads = [], shown = [];
-    const hooks = new Map(), definitions = {}, settings = {};
+    const hooks = new Map(), listeners = new Map(), definitions = {}, settings = {};
     const host = {
         platform: "windows",
         settings: { define(schema) {
@@ -36,6 +36,7 @@ function fixture(defaults, configure = () => {}) {
         },
         gateway: { voiceStateUpdate: "voice", voiceStateUpdateBatch: "batch", ready: "ready" },
         hook(signal, handler) { hooks.set(signal, handler); },
+        on(signal, handler) { listeners.set(signal, handler); },
         onAccountSwitch(fn) { switches.push(fn); },
         onUnload(fn) { unloads.push(fn); },
         sleep(ms) { return new Promise(resolve => sleepers.push({ resolve, at: now + ms })); }
@@ -57,6 +58,8 @@ function fixture(defaults, configure = () => {}) {
             await setImmediate();
         },
         emit(signal, event, ok = true) { hooks.get(signal).after(event, ok); },
+        ready() { listeners.get("ready")?.(); },
+        moveTo(account) { active = account; },
         switchTo(account) { active = account; for (const switched of switches) switched(account); },
         unload() { for (const unload of unloads) unload(); }
     };
@@ -83,6 +86,58 @@ test("settings toggle mounts the optional idle clock and closes it on disable or
     assert.equal(f.currentPanel(), undefined);
     f.switchTo(owner);
     f.set("dynamicIslandeEnabled", false);
+    assert.equal(f.currentPanel(), undefined);
+});
+
+test("the persisted idle panel mounts when the foreground account becomes available after startup", async () => {
+    let signedIn = false;
+    const f = fixture({ enabled: true, keepIslandVisible: true }, host => {
+        const currentPlace = host.ui.currentPlace;
+        host.ui.currentPlace = () => signedIn ? currentPlace() : { currentUserId: null };
+    });
+    assert.equal(f.currentPanel(), undefined);
+    await f.advance(250);
+    signedIn = true;
+    await f.advance(500);
+    assert.match(f.currentPanel().title, /^\d{2}:\d{2}$/u);
+    f.unload();
+    assert.equal(f.currentPanel(), undefined);
+});
+
+test("native readiness restarts an exhausted idle wait and switches discard old account cues", async () => {
+    let signedIn = false;
+    const f = fixture({ enabled: true, keepIslandVisible: true }, host => {
+        const currentPlace = host.ui.currentPlace;
+        host.ui.currentPlace = () => signedIn ? currentPlace() : { currentUserId: null };
+    });
+    for (const delay of [250, 500, 1_000, 2_000, 4_000]) await f.advance(delay);
+    signedIn = true;
+    assert.equal(f.currentPanel(), undefined);
+    f.ready();
+    f.island.observeNotification("Nouvelle mention Discord");
+    assert.equal(f.currentPanel().title, "Nouvelle mention");
+    f.moveTo(other);
+    f.island.refresh();
+    assert.match(f.currentPanel().title, /^\d{2}:\d{2}$/u);
+    f.switchTo(null);
+    assert.equal(f.currentPanel(), undefined);
+});
+
+test("disable and unload cancel an idle retry before it can draw", async () => {
+    let signedIn = false;
+    const f = fixture({ enabled: true, keepIslandVisible: true }, host => {
+        const currentPlace = host.ui.currentPlace;
+        host.ui.currentPlace = () => signedIn ? currentPlace() : { currentUserId: null };
+    });
+    f.set("dynamicIslandeEnabled", false);
+    signedIn = true;
+    await f.advance(300);
+    assert.equal(f.currentPanel(), undefined);
+    signedIn = false;
+    f.set("dynamicIslandeEnabled", true);
+    f.unload();
+    signedIn = true;
+    await f.advance(300);
     assert.equal(f.currentPanel(), undefined);
 });
 
