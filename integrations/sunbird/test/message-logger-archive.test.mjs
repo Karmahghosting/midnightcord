@@ -338,3 +338,69 @@ test("rejects unsupported, malformed and expired lifetimes in stored and prepare
         assert.equal(archive.exportSnapshot(short, now), undefined);
     }
 });
+
+test("restores and merges without replacing captured rows, increasing retention, or trusting file metadata", () => {
+    const { archive, records, writes, deletes } = fixture();
+    const captured = archive.prepare(scope, [event], now, 6 * 60 * 60_000);
+    assert.equal(archive.save(captured, now), "saved");
+    const start = now + 1000;
+    const extra = { ...event, timestamp: now + 500, kind: "delete", before: "SECRET de fichier",
+        authorId: "623456789012345678", media: 3, ghostPing: "direct" };
+    const incoming = {
+        ...archive.prepare(scope, [{ ...event, before: "Conflict with local event" }, extra], start, 60 * 60_000),
+        entries: [{ ...event, before: "Conflict with local event" }, extra]
+    };
+    const plan = archive.prepareRestore(incoming, start);
+    assert.equal(plan.status, "ready");
+    assert.equal(plan.added, 1);
+    assert.equal(plan.expiresAt, incoming.expiresAt);
+    assert.equal(writes.length, 1);
+    assert.equal(deletes.length, 0);
+    assert.equal(plan.save(start + 1_000), "saved");
+    const merged = archive.open(scope, start + 1_000);
+    assert.equal(merged.restored, true);
+    assert.equal(merged.expiresAt, incoming.expiresAt);
+    assert.equal(merged.savedAt, start);
+    assert.deepEqual(merged.entries, [
+        { kind: "delete", timestamp: extra.timestamp, messageId: extra.messageId, before: "[masqué] de fichier", imported: true },
+        event
+    ]);
+    const serialized = JSON.parse(new TextDecoder().decode(archive.exportSnapshot(merged, start + 1_000)));
+    assert.equal(serialized.restored, true);
+    assert.equal(serialized.expiresAt, incoming.expiresAt);
+    assert.equal(archive.prepareRestore(incoming, start).status, "duplicate");
+    assert.equal(archive.open(scope, incoming.expiresAt), undefined);
+    assert.equal(records.size, 0);
+});
+
+test("rejects a stale planned restore and refuses to discard existing entries when the merge exceeds capacity", () => {
+    const { archive, writes } = fixture();
+    const u = { ...event, kind: "delete", timestamp: now - 2, messageId: "623456789012345678" };
+    const incoming = archive.prepare(scope, [u], now);
+    const first = archive.prepareRestore(incoming, now);
+    assert.equal(first.status, "ready");
+    const different = archive.prepare(scope, [{ ...event, before: "Nouvelle copie" }], now);
+    assert.equal(archive.save(different, now), "saved");
+    assert.equal(first.save(now), "changed");
+    const full = archive.prepare(scope, Array.from({ length: 80 }, (_, i) => ({ ...event, timestamp: now - i - 1 })), now);
+    assert.equal(archive.save(full, now), "saved");
+    assert.equal(archive.prepareRestore(incoming, now).status, "limit");
+    assert.equal(writes.length, 2);
+    assert.equal(archive.open(scope, now).entries.length, 80);
+});
+
+test("stores the first expiry when the existing archive ends before the imported file", () => {
+    const { archive } = fixture();
+    const short = archive.prepare(scope, [event], now, 60 * 60_000);
+    assert.equal(archive.save(short, now), "saved");
+    const next = now + 30_000;
+    const incoming = archive.prepare(scope, [{ ...event, timestamp: next, messageId: "623456789012345678" }], next);
+    const plan = archive.prepareRestore(incoming, next);
+    assert.equal(plan.status, "ready");
+    assert.equal(plan.expiresAt, short.expiresAt);
+    assert.equal(plan.save(next), "saved");
+    const merged = archive.open(scope, next);
+    assert.equal(merged.expiresAt, short.expiresAt);
+    assert.equal(merged.expiresAt - merged.savedAt, 60 * 60_000 - 30_000);
+    assert.equal(archive.open(scope, short.expiresAt), undefined);
+});

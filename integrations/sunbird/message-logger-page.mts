@@ -16,6 +16,7 @@ export type MessageLogEntry = {
     timestamp: number;
     ghostPing?: ConfirmedMention;
     media?: number;
+    imported?: true;
     before: string;
     after?: string;
 };
@@ -110,7 +111,7 @@ function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions)
         : entry.ghostPing === "general" ? "generalMentionDeleted" : "deleted";
     const sections: MessageLogTextSection[] = [{
         type: "text", title: messageLoggerLabel(language, label),
-        text: [entry.channelLabel, dateLabel(entry.timestamp, language)].filter(Boolean).join(" · ")
+        text: [entry.channelLabel, dateLabel(entry.timestamp, language), entry.imported && messageLoggerLabel(language, "imported")].filter(Boolean).join(" · ")
     }];
     const differences = diffSections(entry, options);
     if (differences) sections.push(...differences);

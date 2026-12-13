@@ -11,7 +11,9 @@ import {
     createMessageLogArchive, messageLogArchiveLifetimeMs, messageLogArchiveRetentions, type MessageLogArchiveStorage, type MessageLogSnapshot
 } from "./message-logger-archive.mts";
 import { createMessageLoggerCache, verifyMessageLoggerCapture, type ConfirmedMention } from "./message-logger-cache.mts";
-import { messageLogImportMaxBytes, parseMessageLoggerImport, type ImportedLogEntry } from "./message-logger-import.mts";
+import {
+    messageLogImportMaxBytes, messageLogRestoreMaxBytes, parseMessageLoggerImport, parseMessageLoggerRestore, type ImportedLogEntry
+} from "./message-logger-import.mts";
 import {
     messageLoggerExclusionFields, messageLoggerMaxExcludedIds, messageLoggerMaxExclusionLength,
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
@@ -101,7 +103,7 @@ type Select = { type: "select"; title: string; default: string; options: { label
 type SettingButton = { type: "button"; title: string; onPress(): void; };
 type LocalSetting =
     | "messageLoggerSaveSnapshot" | "messageLoggerOpenSnapshot" | "messageLoggerDeleteSnapshot" | "messageLoggerEditExclusions"
-    | "messageLoggerEditInclusions" | "messageLoggerImportHistory" | "messageLoggerClearAccountHistory" | "messageLoggerLibrary";
+    | "messageLoggerEditInclusions" | "messageLoggerImportHistory" | "messageLoggerClearAccountHistory" | "messageLoggerLibrary" | "messageLoggerRestoreSnapshot";
 type ArchiveAction = "save" | "open" | "erase";
 type FileDownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type HistoryPage = {
@@ -174,6 +176,7 @@ const verifiedArchiveAccount = `WITH owner AS (
 )
 SELECT 'verified' AS result FROM owner WHERE CAST(JSON_EXTRACT(doc, '$.id') AS TEXT) = ?1 LIMIT 1`;
 const importAction = "Ouvrir un fichier d’historique";
+const restoreAction = "Restaurer une copie Midnightcord";
 const localizedLogFilters = { all: "all", edit: "edits", delete: "deletions", ghost: "deletedMentions" } as const;
 const importedLifetime = 2 * 60_000;
 const exclusionsPrefix = "midnightcord.message-journal-exclusions.v1:";
@@ -321,6 +324,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ...(supportsLibrary && { messageLoggerLibrary: {
                 type: "button" as const, title: messageLoggerLibraryTitle, onPress() { library?.browse(); }
             } }),
+            ...(choose && { messageLoggerRestoreSnapshot: {
+                type: "button" as const, title: restoreAction, onPress() { void restoreArchive(); }
+            } }),
             messageLoggerDeleteSnapshot: {
                 type: "button" as const, title: "Effacer l’historique enregistré de ce salon", onPress() { void manageArchive("erase"); }
             },
@@ -332,34 +338,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
 
     if (archive && supportsLibrary) library = createMessageLoggerLibrary({
         archive, sleep, open,
-        place() {
-            if (!active || !settings.messageLoggerEnabled) return;
-            try {
-                const { currentUserId, channelId = null, guildId = null } = getPlace();
-                if (!isSnowflake(currentUserId) || (account !== undefined && account !== currentUserId)
-                    || (channelId !== null && !isSnowflake(channelId)) || (guildId !== null && !isSnowflake(guildId))) return;
-                return { accountId: currentUserId, channelId, guildId };
-            } catch { }
-        },
-        async ownsCache(accountId) {
-            const rows = await cache.sql<{ result: unknown; }>(verifiedArchiveAccount, accountId);
-            return rows.length === 1 && rows[0].result === "verified";
-        },
-        async channelLabel(scope, place) {
-            if (scope.accountId !== place.accountId) return;
-            const channels = readCaptureList(scope.accountId, "ignoreChannels");
-            const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
-            if (!channels || !guilds || channels.ids.has(scope.channelId)
-                || (scope.guildId !== null && guilds.ids.has(scope.guildId))) return;
-            if (scope.guildId === null && !sameLogScope(scope, selected())) return;
-            if ((scope.guildId === null || channels.ids.size > 0)
-                && await verifyMessageLoggerCapture(cache, scope, [...channels.ids]) !== "verified") return;
-            if (scope.guildId === null) {
-                if (sameLogScope(scope, selected())) return "Conversation privée active";
-                return;
-            }
-            return verifyMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
-        },
+        place: archivePlace, ownsCache: ownsArchiveCache,
+        channelLabel: archiveChannelLabel,
         dismissHistoryPage() {
             savedView = undefined;
             dismissHistoryPage();
@@ -375,6 +355,37 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         },
         toast(message) { ui.toast?.(message); }
     });
+
+    function archivePlace() {
+        if (!active || !settings.messageLoggerEnabled) return;
+        try {
+            const { currentUserId, channelId = null, guildId = null } = getPlace();
+            if (!isSnowflake(currentUserId) || (account !== undefined && account !== currentUserId)
+                || (channelId !== null && !isSnowflake(channelId)) || (guildId !== null && !isSnowflake(guildId))) return;
+            return { accountId: currentUserId, channelId, guildId };
+        } catch { }
+    }
+
+    async function ownsArchiveCache(accountId: string) {
+        const rows = await cache.sql<{ result: unknown; }>(verifiedArchiveAccount, accountId);
+        return rows.length === 1 && rows[0].result === "verified";
+    }
+
+    async function archiveChannelLabel(scope: MessageLogPlace, place: { accountId: string; }) {
+        if (scope.accountId !== place.accountId) return;
+        const channels = readCaptureList(scope.accountId, "ignoreChannels");
+        const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
+        if (!channels || !guilds || channels.ids.has(scope.channelId)
+            || (scope.guildId !== null && guilds.ids.has(scope.guildId))) return;
+        if (scope.guildId === null && !sameLogScope(scope, selected())) return;
+        if ((scope.guildId === null || channels.ids.size > 0)
+            && await verifyMessageLoggerCapture(cache, scope, [...channels.ids]) !== "verified") return;
+        if (scope.guildId === null) {
+            if (sameLogScope(scope, selected())) return "Conversation privée active";
+            return;
+        }
+        return verifyMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId });
+    }
 
     function selected(requireEnabled = true): MessageLogPlace | undefined {
         if (!active || (requireEnabled && !settings.messageLoggerEnabled)) return;
@@ -924,6 +935,59 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             else if (result === "exists") notify("Ce fichier existe déjà. Choisis un autre nom.");
             else notify("Impossible d’enregistrer la copie avec le sélecteur Sunbird.");
         } catch { notify("Impossible d’exporter la copie du journal."); }
+        finally {
+            bytes?.fill(0);
+            if (archiveOperation === ticket) archiveOperation = undefined;
+        }
+    }
+
+    async function restoreArchive() {
+        if (!choose || !archive || archiveOperation || importOperation) return;
+        const place = archivePlace();
+        if (!place) return ui.toast?.("Active le journal depuis ton compte Discord pour restaurer une copie.");
+        const ticket = archiveOperation = {};
+        const current = () => {
+            const currentPlace = archivePlace();
+            return archiveOperation === ticket && currentPlace?.accountId === place.accountId
+                && currentPlace.channelId === place.channelId && currentPlace.guildId === place.guildId;
+        };
+        const notice = (text: string) => { if (current()) ui.toast?.(text); };
+        const verified = async () => current() && await ownsArchiveCache(place.accountId) && current();
+        let bytes: Uint8Array | null = null;
+        try {
+            if (!await verified()) return notice("Impossible de vérifier le compte des journaux enregistrés.");
+            bytes = await choose({ maxBytes: messageLogRestoreMaxBytes });
+            if (!bytes || !await verified()) return;
+            const restored = parseMessageLoggerRestore(bytes, place.accountId, Date.now(), safeText);
+            bytes.fill(0);
+            bytes = null;
+            if (!restored) return notice("La copie n’est pas valide pour ce compte ou sa conservation a expiré.");
+            const label = await archiveChannelLabel(restored.scope, place);
+            if (!label || !await verified()) return notice("Impossible de vérifier l’accès au salon de cette copie.");
+            const plan = archive.prepareRestore(restored, Date.now());
+            if (plan.status === "duplicate") return notice("Les événements de cette copie sont déjà enregistrés.");
+            if (plan.status === "limit") return notice("La fusion dépasserait la limite de stockage du journal.");
+            if (plan.status !== "ready") return notice("Impossible de vérifier la copie enregistrée dans ce salon.");
+            const count = plan.added === 1 ? "un événement" : `${plan.added} événements`;
+            const expiration = new Date(plan.expiresAt).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+            const choice = await confirm({
+                title: restoreAction,
+                text: `Ajouter ${count} de ce fichier à ${label} ? Les lignes déjà enregistrées sont conservées. `
+                    + `La copie restera en clair sur cet appareil jusqu’au ${expiration}.`,
+                options: ["Restaurer sur cet appareil", "Annuler"]
+            });
+            if (choice !== 0 || !current()) return;
+            if (!await archiveChannelLabel(restored.scope, place) || !await verified()) {
+                return notice("L’accès au salon de cette copie a changé.");
+            }
+            const result = plan.save(Date.now());
+            if (result === "saved") {
+                if (savedView && sameLogScope(restored.scope, savedView.scope)) { savedView = undefined; close(); }
+                else library?.close();
+                notice(library ? "Copie du journal restaurée. Elle est disponible dans la bibliothèque." : "Copie du journal restaurée.");
+            } else if (result === "limit") notice("La fusion dépasserait la limite de stockage du journal.");
+            else notice("La copie enregistrée a changé ou sa conservation a expiré.");
+        } catch { notice("Impossible de restaurer ce fichier d’historique."); }
         finally {
             bytes?.fill(0);
             if (archiveOperation === ticket) archiveOperation = undefined;
@@ -1750,6 +1814,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             ...(canStoreExclusions && ui.supportsRevocablePageInput === true && ui.supportsRevocablePageOnClose === true
                 ? [{ label: inclusionsTitle, onPress: openInclusions }] : []),
             ...(choose ? [{ label: importAction, onPress() { void importHistory(); } }] : []),
+            ...(choose && archive ? [{ label: restoreAction, onPress() { void restoreArchive(); } }] : []),
             ...(library ? [{ label: messageLoggerLibraryTitle, onPress: library.browse }] : []),
             ...(archive ? [{ label: archiveClearAccountTitle, onPress() { void clearAccountHistory(); } }] : [])
         ]

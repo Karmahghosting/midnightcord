@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { messageLogImportMaxBytes, parseMessageLoggerImport } from "../message-logger-import.mts";
+import { messageLogImportMaxBytes, parseMessageLoggerImport, parseMessageLoggerRestore } from "../message-logger-import.mts";
 
 const scope = { accountId: "123456789012345678", guildId: "223456789012345678", channelId: "323456789012345678" };
 const messageId = "423456789012345678";
@@ -113,4 +113,23 @@ test("opens older native files after their separate in-app archive date without 
     } finally {
         if (dec) Object.defineProperty(globalThis, "TextDecoder", dec);
     }
+});
+
+test("persistent restoration retains only unexpired native exports for the current account and marks file provenance", () => {
+    const savedAt = now - 60 * 60_000;
+    const valid = { ...native, savedAt, expiresAt: savedAt + 6 * 60 * 60_000, entries: [nativeEvent({
+        authorId: alternate, media: 3, ghostPing: "direct", before: `Salut <@${alternate}>`, after: "https://exemple.invalid/"
+    })] };
+    const restore = input => parseMessageLoggerRestore(bytes(input), scope.accountId, now, text => text);
+    assert.deepEqual(restore(valid)?.entries, [{
+        kind: "edit", messageId, timestamp: Date.parse(edited), before: "Salut [mention masquée]",
+        after: "[texte sensible masqué]", imported: true
+    }]);
+    assert.equal(restore({ ...valid, expiresAt: now }), undefined);
+    assert.equal(restore({ ...valid, scope: { ...scope, accountId: alternate } }), undefined);
+    assert.equal(restore({ messages: [classicRecord()] }), undefined);
+    assert.equal(restore({ ...valid, expiresAt: now + 250 }), undefined);
+    const reexported = { ...valid, restored: true, expiresAt: now + 250 };
+    assert.deepEqual(restore(reexported)?.expiresAt, now + 250);
+    assert.equal(restore({ ...reexported, entries: [nativeEvent({ imported: false })] }), undefined);
 });

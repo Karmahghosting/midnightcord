@@ -30,7 +30,7 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -42,7 +42,8 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true } = {})
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
-    let barrier, onAccountSwitch, unload, schema;
+    const chooses = [], sheets = [];
+    let barrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
         get(key) { storageReads.push(key); return records.get(key); },
@@ -79,7 +80,16 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true } = {})
                 pages.push(shown);
                 return { revoke() { shown.revoked = true; shown.onClose?.(); } };
             },
-            showSheet() { assert.fail("Browsing a previously authorized snapshot must not start a log or an export"); },
+            ...(restore && { async chooseLocalFile(options) {
+                chooses.push(options);
+                return file;
+            } }),
+            async showSheet(sheet) {
+                assert.equal(restore, true, "Browsing a previously authorized snapshot must not start a log or an export");
+                assert.equal(sheet.title, "Restaurer une copie Midnightcord");
+                sheets.push(sheet);
+                return decision ?? 0;
+            },
             toast(message) { toasts.push(message); }
         },
         sleep(ms) {
@@ -127,7 +137,12 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true } = {})
     setChannel(first, "travail");
     setChannel(next, "projets");
     return {
-        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts,
+        module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets,
+        restoreFile(bytes, choice) {
+            file = bytes;
+            decision = choice;
+            schema.messageLoggerRestoreSnapshot.onPress();
+        },
         save, setGuild, setMember, setChannel, setOwner, verify(scope) { return verifyMessageLogLibraryChannel(stores, scope); },
         open() { schema.messageLoggerLibrary.onPress(); },
         usePrivate() { settings.messageLoggerPrivateChannels = true; schema.messageLoggerPrivateChannels.onChange(); },
@@ -312,4 +327,89 @@ test("never inspects local archive values before an exact owner-cache witness", 
     assert.deepEqual(f.pages, []);
     assert.deepEqual(f.readCalls, [[account]]);
     assert.match(f.toasts[0], /vérifier le compte/u);
+});
+
+function nativeArchiveFile(scope, text, savedAt = initial - 60_000) {
+    return new TextEncoder().encode(JSON.stringify({
+        format: "midnightcord.sunbird.message-journal", version: 1, scope,
+        savedAt, expiresAt: savedAt + 60 * 60_000,
+        entries: [{
+            kind: "delete", timestamp: savedAt - 500, messageId: "1312345678901234599",
+            authorId: author, before: text, ghostPing: "direct", media: 31
+        }]
+    }));
+}
+
+test("restores a user-confirmed native file for an accessible off-channel scope and reads it in the library", async t => {
+    const f = fixture(t, { restore: true });
+    const original = f.save(next, "Version enregistrée localement", 1_000);
+    const file = nativeArchiveFile(next, "Version du fichier");
+    const approval = Promise.withResolvers();
+    f.restoreFile(file, approval.promise);
+    await tick();
+    assert.equal(f.sheets.length, 1);
+    assert.match(f.sheets[0].text, /#projets · Laboratoire/u);
+    assert.match(f.sheets[0].text, /jusqu’au 2026-12-12 10:59:00 UTC/u);
+    assert.ok(file.every(byte => byte === 0));
+    assert.deepEqual(f.archive.open(next, initial), original);
+    approval.resolve(0);
+    await tick();
+
+    const saved = f.archive.open(next, initial);
+    assert.equal(saved.entries.length, 2);
+    assert.equal(saved.expiresAt, initial + 59 * 60_000);
+    assert.equal(saved.entries[1].before, "Version du fichier");
+    assert.equal(saved.entries[1].imported, true);
+    assert.ok(!Object.hasOwn(saved.entries[1], "authorId") && !Object.hasOwn(saved.entries[1], "ghostPing") && !Object.hasOwn(saved.entries[1], "media"));
+    f.open();
+    await tick();
+    assert.deepEqual(f.latestRows().map(section => section.text), [
+        "#projets · Laboratoire · 12/12/2026 à 09:59:59 UTC", "Version enregistrée localement",
+        "#projets · Laboratoire · 12/12/2026 à 09:58:59 UTC · Copie issue d’un fichier local", "Version du fichier"
+    ]);
+    assert.deepEqual(f.place, { currentUserId: account, channelId: channel, guildId: guild });
+});
+
+test("persistent restore cancels before writing on deny, lost role, changed foreground or different stored archive", async t => {
+    for (const reason of ["cancel", "role", "account", "channel", "archive"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { restore: true });
+            const saved = f.save(next, "Original", 1_000);
+            const gate = Promise.withResolvers();
+            f.restoreFile(nativeArchiveFile(next, "Ancienne copie"), gate.promise);
+            await tick();
+            assert.equal(f.sheets.length, 1);
+            let final = saved;
+            if (reason === "role") f.setGuild(secondGuild, { permissions: "0" });
+            if (reason === "account") { f.switchTo(owner); f.switchTo(account); }
+            if (reason === "channel") f.place.channelId = secondChannel;
+            if (reason === "archive") final = f.save(next, "Copie plus récente", 2_000);
+            gate.resolve(reason === "cancel" ? 1 : 0);
+            await tick();
+            assert.deepEqual(f.archive.open(next, initial), final);
+        });
+    }
+});
+
+test("requires foreground owner and an authorized destination before permitting archival restoration", async t => {
+    const f = fixture(t, { restore: true });
+    f.setOwner(owner);
+    f.restoreFile(nativeArchiveFile(next, "N’a pas été lu"));
+    await tick();
+    assert.deepEqual(f.chooses, []);
+    f.setOwner();
+    f.restoreFile(nativeArchiveFile({ ...next, accountId: owner }, "Copie d’un autre compte"));
+    await tick();
+    assert.deepEqual(f.sheets, []);
+    f.setGuild(secondGuild, { permissions: "0" });
+    f.restoreFile(nativeArchiveFile(next, "Salon indisponible"));
+    await tick();
+    assert.deepEqual(f.sheets, []);
+    const dm = { ...first, channelId: activeDm, guildId: null };
+    f.usePrivate();
+    f.setChannel(dm, "privé");
+    f.restoreFile(nativeArchiveFile(dm, "Conversation privée en arrière-plan"));
+    await tick();
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual([...f.records], []);
 });

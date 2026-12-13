@@ -2,20 +2,19 @@
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mts";
 import { logScopeArgs, nonVisibleLogMessageFlags, type MessageLogPlace } from "./message-log-cache-scope.mts";
-import { messageLogArchiveMaxBytes, messageLogArchiveRetentions } from "./message-logger-archive.mts";
+import { isMessageLogArchiveLifetime, messageLogArchiveFormat, messageLogArchiveMaxBytes, type MessageLogSnapshot } from "./message-logger-archive.mts";
 import { messageLoggerRedactedText, type MessageLogEntry } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 export const messageLogImportMaxBytes = 2 * 1_024 * 1_024;
 export type ImportedLogEntry = Pick<MessageLogEntry, "kind" | "timestamp" | "before" | "after">;
 
-const archiveFormat = "midnightcord.sunbird.message-journal";
 const maxEntries = 80;
 const maxClassicRecords = 1_024;
 const maxClassicVersions = 80;
 const maxText = 4_000;
 const maxSourceText = 8_000;
-const archiveKeys = new Set(["kind", "messageId", "timestamp", "before", "after", "authorId", "ghostPing", "media"]);
+const archiveKeys = new Set(["kind", "messageId", "timestamp", "before", "after", "authorId", "ghostPing", "media", "imported"]);
 const classicRecordKeys = new Set(["message", "message_id", "channel_id", "status"]);
 const timestampPattern = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/u;
 const urlLike = /\b[a-z][a-z\d+.-]*:\S|\/\/\S|[\p{L}\p{M}\p{N}-][.\u3002\uff61][\p{L}\p{M}\p{N}-]{2}|\b(?:\d{1,3}\.){3}\d{1,3}\b|\[[a-f\d]*:[a-f\d:.]+\]/iu;
@@ -53,35 +52,40 @@ function safeImportedText(value: unknown, sanitize: (value: string) => string) {
         .replace(/(?<!\d)[1-9]\d{16,19}(?!\d)/gu, "[identifiant masqué]");
 }
 
-function readArchive(value: Record<string, unknown>, scope: MessageLogPlace, now: number, sanitize: (text: string) => string) {
-    if (!exactKeys(value, ["format", "version", "scope", "savedAt", "expiresAt", "entries"]) || value.format !== archiveFormat || value.version !== 1) return;
+function readArchive(value: Record<string, unknown>, scope: MessageLogPlace, now: number, sanitize: (text: string) => string): MessageLogSnapshot | undefined {
+    const restored = value.restored === true;
+    const keys = ["format", "version", "scope", "savedAt", "expiresAt", "entries"];
+    if (restored) keys.push("restored");
+    if (!exactKeys(value, keys) || value.format !== messageLogArchiveFormat || value.version !== 1) return;
     const savedScope = record(value.scope);
     if (!savedScope || !exactKeys(savedScope, ["accountId", "channelId", "guildId"])
         || savedScope.accountId !== scope.accountId || savedScope.channelId !== scope.channelId || savedScope.guildId !== scope.guildId
         || !numericDate(value.savedAt, now) || typeof value.expiresAt !== "number" || !Number.isSafeInteger(value.expiresAt)
         || !Number.isFinite(new Date(value.expiresAt).getTime())) return;
     const duration = value.expiresAt - value.savedAt;
-    if (!messageLogArchiveRetentions.some(retention => duration === retention.milliseconds) || !Array.isArray(value.entries)
+    if (!isMessageLogArchiveLifetime(duration, restored) || !Array.isArray(value.entries)
         || value.entries.length < 1 || value.entries.length > maxEntries) return;
-    const entries: ImportedLogEntry[] = [];
+    const entries: MessageLogEntry[] = [];
     for (const raw of value.entries) {
         const entry = record(raw);
         if (!entry || !Object.keys(entry).every(key => archiveKeys.has(key))
             || !isSnowflake(entry.messageId) || !numericDate(entry.timestamp, value.savedAt)
             || (entry.kind !== "edit" && entry.kind !== "delete")
             || (entry.kind === "delete" && Object.hasOwn(entry, "after"))
+            || (entry.imported !== undefined && entry.imported !== true)
             || typeof entry.before !== "string" || entry.before.length > maxText) return;
         const before = safeImportedText(entry.before, sanitize);
         if (before === undefined) return;
-        if (entry.kind === "delete") entries.push({ kind: "delete", timestamp: entry.timestamp, before });
+        const row = { messageId: entry.messageId, timestamp: entry.timestamp, before, imported: true as const };
+        if (entry.kind === "delete") entries.push({ ...row, kind: "delete" });
         else {
             if (typeof entry.after !== "string" || entry.after.length > maxText) return;
             const after = safeImportedText(entry.after, sanitize);
             if (after === undefined) return;
-            entries.push({ kind: "edit", timestamp: entry.timestamp, before, after });
+            entries.push({ ...row, kind: "edit", after });
         }
     }
-    return entries;
+    return { version: 1, scope, savedAt: value.savedAt, expiresAt: value.expiresAt, entries, ...(restored && { restored: true }) };
 }
 
 function readClassicMessage(message: Record<string, unknown>, status: unknown, now: number, sanitize: (text: string) => string) {
@@ -152,6 +156,20 @@ function readClassic(value: Record<string, unknown>, scope: MessageLogPlace, now
     if (entries.length) return entries;
 }
 
+export const messageLogRestoreMaxBytes = messageLogArchiveMaxBytes + 1_024;
+
+export function parseMessageLoggerRestore(bytes: Uint8Array, accountId: string, now: number, sanitize: (value: string) => string) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > messageLogRestoreMaxBytes || !isSnowflake(accountId)) return;
+    try {
+        const value = record(JSON.parse(decodeSunbirdCloudText(bytes)));
+        const scope = record(value?.scope);
+        if (!value || scope?.accountId !== accountId || !isSnowflake(scope.channelId)
+            || (scope.guildId !== null && !isSnowflake(scope.guildId))) return;
+        const archive = readArchive(value, { accountId, channelId: scope.channelId, guildId: scope.guildId }, now, sanitize);
+        if (archive && archive.expiresAt > now) return archive;
+    } catch { }
+}
+
 export function parseMessageLoggerImport(bytes: Uint8Array, scope: MessageLogPlace, now: number, sanitize: (value: string) => string) {
     if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > messageLogImportMaxBytes
         || !logScopeArgs(scope, true)) return;
@@ -159,8 +177,10 @@ export function parseMessageLoggerImport(bytes: Uint8Array, scope: MessageLogPla
         const value = record(JSON.parse(decodeSunbirdCloudText(bytes)));
         if (!value) return;
         if (Object.hasOwn(value, "format")) {
-            if (bytes.length > messageLogArchiveMaxBytes + 1_024) return;
-            return readArchive(value, scope, now, sanitize);
+            if (bytes.length > messageLogRestoreMaxBytes) return;
+            return readArchive(value, scope, now, sanitize)?.entries.map(({ kind, timestamp, before, after }) => ({
+                kind, timestamp, before, ...(after !== undefined && { after })
+            }));
         }
         return readClassic(value, scope, now, sanitize);
     } catch { }
