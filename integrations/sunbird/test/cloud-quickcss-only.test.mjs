@@ -188,7 +188,7 @@ test("native Settings narrowly associates and applies QuickCSS, and remembered r
     assert.match(menu.text, /Réception automatique · QuickCSS uniquement/);
     assert.deepEqual(menu.options, [
         "Synchroniser maintenant", "Historique Cloud", "Télécharger du Cloud", "Mettre la synchronisation en pause",
-        "Arrêter la synchro Cloud directe", "Fermer"
+        "Dissocier cet appareil", "Fermer"
     ]);
     assert.equal(f.direct.readThemeSelection(), undefined);
     const stored = f.records.get(profileKey(owner));
@@ -238,6 +238,11 @@ test("QuickCSS-only stays temporary with an old library and never resumes as set
     assert.deepEqual(unavailable.keys, []);
     assert.deepEqual(unavailable.requests, []);
     assert.deepEqual(unavailable.records.get(profileKey(owner)), stored);
+    await unavailable.settings("Dissocier cet appareil", "Dissocier cet appareil");
+    assert.equal(unavailable.records.has(profileKey(owner)), false);
+    assert.deepEqual(unavailable.keys, []);
+    assert.deepEqual(unavailable.requests, []);
+    assert.deepEqual(unavailable.teamsEvents, []);
 });
 
 test("a stale QuickCSS receive cannot apply after account switch or profile replacement", async t => {
@@ -307,7 +312,7 @@ test("QuickCSS-only upload works without a theme writer and requires confirmatio
     assert.match(menu.text, /Envoi automatique · QuickCSS uniquement/);
     assert.deepEqual(menu.options, [
         "Synchroniser maintenant", "Historique Cloud", "Envoyer le QuickCSS", "Mettre la synchronisation en pause",
-        "Arrêter la synchro Cloud directe", "Fermer"
+        "Dissocier cet appareil", "Fermer"
     ]);
 
     await f.settings("Envoyer le QuickCSS", "Annuler");

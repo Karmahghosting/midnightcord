@@ -1433,22 +1433,29 @@ export function registerSunbirdCloudDirect<Baseline>(
         } finally { releasePairing(current); }
     }
 
-    async function unlinkPaused(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
+    async function unlinkDevice(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
         if (!remembered || !isForeground()) return;
-        const choice = await host.ui.showSheet({
-            title: unlinkTitle,
-            text: "La clé enregistrée sera retirée de cet appareil. Tes sauvegardes resteront accessibles sur tes autres appareils associés.",
-            options: [unlinkTitle, "Annuler"]
-        });
-        if (choice !== 0 || !isForeground() || await remembered.currentAccount() !== accountId || !isForeground()) return;
-        const latest = remembered.read(accountId);
-        if (!sameRememberedAssociation(profile, latest) || !latest.paused) return;
-        if (!remembered.forget(accountId, latest) || remembered.read(accountId)) {
-            return status("La clé enregistrée n’a pas pu être retirée.");
+        try {
+            if (!sameResumeProfile(profile, remembered.read(accountId))) {
+                return status("L’association Cloud a changé. Rouvre les réglages Cloud.");
+            }
+            const choice = await host.ui.showSheet({
+                title: unlinkTitle,
+                text: "La clé enregistrée sera retirée de cet appareil. Tes sauvegardes resteront accessibles sur tes autres appareils associés.",
+                options: [unlinkTitle, "Annuler"]
+            });
+            if (choice !== 0 || !isForeground() || await remembered.currentAccount() !== accountId || !isForeground()) return;
+            const latest = remembered.read(accountId);
+            if (!sameResumeProfile(profile, latest)) return status("L’association Cloud a changé. Rouvre les réglages Cloud.");
+            if (!remembered.forget(accountId, latest) || remembered.read(accountId)) {
+                return status("La clé enregistrée n’a pas pu être retirée.");
+            }
+            stop();
+            if (!isQuickCssOnlyMode(profile.mode)) revokePublication(accountId);
+            status("Cet appareil a été dissocié du Cloud.");
+        } catch {
+            if (isForeground()) status("La clé enregistrée n’a pas pu être retirée.");
         }
-        stop();
-        if (!isQuickCssOnlyMode(profile.mode)) revokePublication(accountId);
-        status("Cet appareil a été dissocié du Cloud.");
     }
 
     async function copyRecoveryKey(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
@@ -1494,7 +1501,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const options = [
                 ...(primary ? [primary] : []), ...(associate ? [associate] : []),
                 ...(copySaved ? [copySaved] : []),
-                ...(profile?.paused ? [unlinkTitle] : []), "Fermer"
+                ...(profile ? [unlinkTitle] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
             if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
@@ -1510,8 +1517,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await resume(accountId, { profile, isForeground });
             } else if (profile && accountId && copySaved && selection === options.indexOf(copySaved)) {
                 await copyRecoveryKey(accountId, profile, canChoose);
-            } else if (profile?.paused && accountId && selection === options.indexOf(unlinkTitle)) {
-                await unlinkPaused(accountId, profile, canChoose);
+            } else if (profile && accountId && selection === options.indexOf(unlinkTitle)) {
+                await unlinkDevice(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
             } else if (associate && selection === options.indexOf(associate)) {
@@ -1562,7 +1569,14 @@ export function registerSunbirdCloudDirect<Baseline>(
                     finally { current.actionOpen = false; }
                 }
             }] : []),
-            controls.stopButton
+            profile ? {
+                label: unlinkTitle,
+                async onPress() {
+                    current.actionOpen = true;
+                    try { await unlinkDevice(accountId, profile, active); }
+                    finally { current.actionOpen = false; }
+                }
+            } : controls.stopButton
         ];
         current.actionOpen = true;
         let action: typeof actions[number] | undefined;

@@ -20,6 +20,7 @@ const manifestPath = "/v1/cloud/manifest";
 const itemPath = "/v1/cloud/data/settings";
 const startCommand = "midnightcord-cloud-direct";
 const recoveryKeyAction = "Copier la clé de récupération";
+const unlinkAction = "Dissocier cet appareil";
 const library = { url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) };
 const blob = "af".repeat(278);
 const cloudKey = cloudCrypto.createCloudKey();
@@ -648,7 +649,7 @@ test("native Cloud settings can retry an unlock without replacing the identity o
 
     const setup = f.direct.openNativeSettings();
     const { sheet, choose } = f.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, "Fermer"]);
     await f.direct.openNativeSettings();
     assert.equal(f.prompts.length, 1);
     assert.equal(f.accesses.length, 1);
@@ -902,7 +903,7 @@ test("native pause preserves one linked account and its signed Teams choices acr
     assert.deepEqual(restarted.requests, []);
     const failed = restarted.direct.openNativeSettings();
     const { sheet, choose } = restarted.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, "Dissocier cet appareil", "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, "Fermer"]);
     assert.match(sheet.text, /en pause/);
     choose(0);
     await failed;
@@ -956,9 +957,9 @@ test("a paused device can be unlinked without opening its key or deleting anothe
     for (const choice of [1, 0]) {
         const open = f.direct.openNativeSettings();
         const menu = f.prompts.at(-1);
-        menu.choose(menu.sheet.options.indexOf("Dissocier cet appareil"));
+        menu.choose(menu.sheet.options.indexOf(unlinkAction));
         await pause();
-        assert.equal(f.prompts.at(-1).sheet.title, "Dissocier cet appareil");
+        assert.equal(f.prompts.at(-1).sheet.title, unlinkAction);
         f.prompts.at(-1).choose(choice);
         await open;
         assert.deepEqual(f.storage.get(profileKey(other)), sibling);
@@ -966,6 +967,84 @@ test("a paused device can be unlinked without opening its key or deleting anothe
         assert.deepEqual(revoked, choice === 1 ? [] : [owner]);
         assert.deepEqual(f.requests, []);
         assert.deepEqual(f.accesses, []);
+    }
+});
+
+test("native settings confirm unlink for active devices and after an unavailable startup", async t => {
+    for (const active of [true, false]) {
+        const f = nativeRecovery(t);
+        const sibling = { mode: "receive", protectedKey: "ab" };
+        f.storage.set(profileKey(other), sibling);
+        if (active) f.allowUnlock();
+        await f.direct.resumeOnStartup();
+        await pause();
+        assert.equal(f.direct.isActive(), active);
+        const access = f.direct.gifTeamsCloudAccess.get(owner);
+        const revoked = [], closed = [];
+        t.after(f.direct.gifTeamsCloudAccess.onPublicationRevoked(id => revoked.push(id)));
+        t.after(f.direct.gifTeamsCloudAccess.onSessionEnd(id => closed.push(id)));
+        const priorRequests = f.requests.slice();
+        const priorAccesses = f.accesses.slice();
+
+        for (const confirm of [false, true]) {
+            const opened = f.direct.openNativeSettings();
+            const menu = f.prompts.at(-1);
+            assert.ok(menu.sheet.options.includes(unlinkAction));
+            assert.ok(!menu.sheet.options.includes("Arrêter la synchro Cloud directe"));
+            menu.choose(menu.sheet.options.indexOf(unlinkAction));
+            await pause();
+            const dialog = f.prompts.at(-1);
+            assert.deepEqual(dialog.sheet.options, [unlinkAction, "Annuler"]);
+            assert.deepEqual(f.storage.get(profileKey(owner)), f.stored);
+            await f.direct.openNativeSettings();
+            assert.equal(f.prompts.at(-1), dialog);
+            dialog.choose(confirm ? 0 : 1);
+            await opened;
+            assert.equal(f.direct.isActive(), !confirm && active);
+            assert.deepEqual(f.storage.get(profileKey(owner)), confirm ? undefined : f.stored);
+            assert.deepEqual(f.storage.get(profileKey(other)), sibling);
+            assert.deepEqual(f.requests, priorRequests);
+            assert.deepEqual(f.accesses, priorAccesses);
+            assert.deepEqual(revoked, confirm ? [owner] : []);
+            assert.deepEqual(closed, confirm && active ? [owner] : []);
+            if (confirm && access) assert.equal(access.authorization(), null);
+        }
+    }
+});
+
+test("unlink never removes a replaced profile or a different foreground or cached account", async t => {
+    for (const changed of ["replaced", "paused", "cache", "foreground"]) {
+        let cached = owner;
+        const lookup = Promise.withResolvers();
+        const reading = Promise.withResolvers();
+        let holdLookup = false;
+        const f = nativeRecovery(t, undefined, undefined, {
+            async cached() {
+                if (holdLookup) {
+                    reading.resolve();
+                    await lookup.promise;
+                }
+                return { id: cached };
+            }
+        });
+        const opened = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        menu.choose(menu.sheet.options.indexOf(unlinkAction));
+        await pause();
+        holdLookup = true;
+        f.prompts.at(-1).choose(0);
+        await reading.promise;
+        let profile = f.stored;
+        if (changed === "replaced") profile = { ...f.stored, protectedKey: "ab" };
+        if (changed === "paused") profile = { ...f.stored, paused: true };
+        if (changed === "cache") cached = other;
+        if (changed === "foreground") f.setAccount(other);
+        f.storage.set(profileKey(owner), profile);
+        lookup.resolve();
+        await opened;
+        assert.deepEqual(f.storage.get(profileKey(owner)), profile, changed);
+        assert.deepEqual(f.requests, [], changed);
+        assert.deepEqual(f.accesses, [], changed);
     }
 });
 

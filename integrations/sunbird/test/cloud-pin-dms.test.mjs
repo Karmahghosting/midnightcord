@@ -337,7 +337,7 @@ test("upgrading a remembered receiver retains independent choices and confirms t
     await f.start();
     assert.deepEqual(Object.keys(records.get(profileKey(account)).checkpoints), ["pinDms"]);
     assert.deepEqual(records.get(categoryKey(account)), nativeRows(firstRows));
-    await f.select("Arrêter la synchro Cloud directe");
+    await f.select("Dissocier cet appareil", "Dissocier cet appareil");
     await f.start("Envoyer et recevoir les réglages");
     assert.equal(records.get(permissionKey(account)), true);
     assert.equal(records.has(sendKey(account)), false);
