@@ -26,7 +26,7 @@ const valid = {
     message: { id: messageId, channel_id: channelId, guild_id: guildId, content: "private-message-text", author: { username: "private-username" } }
 };
 
-function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace, nativeInput = false, stores } = {}) {
+function fixture({ enabled, persisted, initialStorage = new Map(), initialTime = start, withCommands = true, initialPlace, nativeInput = false, stores, fileDialogs } = {}) {
     let clock = initialTime;
     let place = initialPlace;
     let registered;
@@ -72,6 +72,7 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
         commands: withCommands ? { register(value) { command = value; } } : undefined,
         ui: {
             ...(initialPlace && { currentPlace() { return place; } }),
+            ...fileDialogs,
             addMessageAction(action) {
                 registered = action;
                 return () => { actionRemovals++; };
@@ -81,10 +82,10 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
                 pages.push(state);
                 return { close() { state.closed = true; } };
             },
-            ...(nativeInput && { supportsRevocablePageInput: true, openRevocablePage(content) {
+            ...(nativeInput && { supportsRevocablePageInput: true, supportsRevocablePageOnClose: true, openRevocablePage(content) {
                 const state = { ...content, revoked: false };
                 pages.push(state);
-                return { revoke() { state.revoked = true; } };
+                return { revoke() { state.revoked = true; state.onClose?.(); } };
             } }),
             notify(options) {
                 const notification = { ...options, dismissed: false };
@@ -144,6 +145,183 @@ function fixture({ enabled, persisted, initialStorage = new Map(), initialTime =
         state(userId = accountA) { return storage.get("MessageReminders:v1:" + userId)?.reminders ?? []; }
     };
 }
+
+const remindersAKey = "MessageReminders:v1:" + accountA;
+const remindersBKey = "MessageReminders:v1:" + accountB;
+const sourceRecord = {
+    id: "original", channelId, guildId, messageId, createdAt: start - hour, dueAt: start + hour,
+    notifiedAt: null, preview: "private-message-text", author: "private-username"
+};
+const backupBytes = (entries, props = {}) => new TextEncoder().encode(JSON.stringify({ dataStore: entries, ...props }));
+const reminderEntry = (key, reminders) => [key, { version: 1, reminders }];
+
+test("the native manager transfers Classic DataStore reminders, preserves local deadlines and cleans the bytes", async () => {
+    const local = { ...sourceRecord, dueAt: start + 2 * hour };
+    const future = { ...sourceRecord, id: "classic-future", messageId: otherMessageId };
+    const historical = { ...sourceRecord, id: "original", messageId, channelId: otherChannelId, dueAt: start - hour / 2 };
+    const incoming = backupBytes([
+        reminderEntry(remindersAKey, [{ ...sourceRecord, id: "classic-local" }, future, historical]),
+        reminderEntry(remindersBKey, [future]),
+        ["other-plugin", { private: "unrelated-settings" }]
+    ], { settings: { private: "unrelated-settings" }, quickCss: "ignore" });
+    const initialStorage = new Map([reminderEntry(remindersAKey, [local])]);
+    let download;
+    let saved;
+    const f = fixture({ enabled: true, initialPlace: valid, initialStorage, nativeInput: true, withCommands: false,
+        fileDialogs: {
+            async chooseLocalFile(options) {
+                assert.equal(options.maxBytes, 8 * 1024 * 1024);
+                return incoming;
+            },
+            async offerFileDownload(file) {
+                download = file;
+                saved = JSON.parse(new TextDecoder().decode(file.data));
+                return "saved";
+            }
+        }
+    });
+    const manager = await f.openSettingsManager();
+    await f.press(manager, "Importer des rappels");
+    const preview = f.pages.at(-1);
+    assert.match(preview.sections[0].text, /2 à ajouter · 1 déjà présents/);
+    assert.equal(f.writes.length, 0);
+    assert.ok(incoming.every(byte => byte === 0));
+    await f.press(preview, "Confirmer l’import");
+
+    assert.deepEqual(f.writes, [remindersAKey]);
+    const [expired, added, preserved] = f.state();
+    assert.equal(expired.channelId, otherChannelId);
+    assert.notEqual(expired.id, local.id);
+    assert.equal(expired.notifiedAt, start);
+    assert.equal(added.id, future.id);
+    assert.equal(added.preview, "");
+    assert.equal(added.author, "");
+    assert.deepEqual(preserved, local);
+    assert.equal(f.notices.length, 0);
+    assert.deepEqual(f.state(accountB), []);
+    assert.ok(preview.revoked);
+
+    await f.press(f.pages.at(-1), "Exporter les rappels");
+    assert.equal(download.filename, "midnightcord-rappels.json");
+    assert.ok(download.data.every(byte => byte === 0));
+    const [exported] = saved.dataStore;
+    assert.equal(saved.dataStore.length, 1);
+    assert.equal(exported[0], remindersAKey);
+    assert.ok(exported[1].reminders.every(reminder => !reminder.preview && !reminder.author));
+    assert.deepEqual(Object.keys(saved), ["dataStore"]);
+
+    const roundtrip = fixture({ enabled: true, initialPlace: valid, nativeInput: true, withCommands: false,
+        fileDialogs: { async chooseLocalFile() { return backupBytes(saved.dataStore); } }
+    });
+    await roundtrip.press(await roundtrip.openSettingsManager(), "Importer des rappels");
+    await roundtrip.press(roundtrip.pages.at(-1), "Confirmer l’import");
+    assert.deepEqual(roundtrip.state(), exported[1].reminders);
+});
+
+test("reminder imports reject another account, duplicate DataStore keys and stale picker results", async () => {
+    const foreign = reminderEntry(remindersBKey, [sourceRecord]);
+    const own = reminderEntry(remindersAKey, [sourceRecord]);
+    const alternatives = [[foreign], [own, own], [reminderEntry(remindersAKey, [sourceRecord, sourceRecord])],
+        [reminderEntry(remindersAKey, [{ ...sourceRecord, channelId: "12345" }])]];
+    for (const entries of alternatives) {
+        const bytes = backupBytes(entries);
+        const f = fixture({ enabled: true, initialPlace: valid, nativeInput: true,
+            fileDialogs: { async chooseLocalFile() { return bytes; } }
+        });
+        await f.press(await f.openSettingsManager(), "Importer des rappels");
+        assert.match(f.toasts.at(-1), /du compte actif/);
+        assert.equal(f.pages.length, 1);
+        assert.deepEqual(f.writes, []);
+        assert.ok(bytes.every(byte => byte === 0));
+    }
+
+    let pick;
+    const bytes = backupBytes([own]);
+    const f = fixture({ enabled: true, initialPlace: valid, nativeInput: true,
+        fileDialogs: { chooseLocalFile() { return new Promise(resolve => { pick = resolve; }); } }
+    });
+    await f.press(await f.openSettingsManager(), "Importer des rappels");
+    f.setPlace({ ...valid, currentUserId: accountB });
+    f.switchAccount(accountB);
+    pick(bytes);
+    await setImmediate();
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.pages.length, 1);
+});
+
+test("the native manager discards file selections and queued confirmations after its page closes", async () => {
+    let pick;
+    const entries = [reminderEntry(remindersAKey, [sourceRecord])];
+    const f = fixture({ enabled: true, initialPlace: valid, nativeInput: true,
+        fileDialogs: { chooseLocalFile() { return new Promise(resolve => { pick = resolve; }); } }
+    });
+    const manager = await f.openSettingsManager();
+    await f.press(manager, "Importer des rappels");
+    const bytes = backupBytes(entries);
+    manager.onClose();
+    pick(bytes);
+    await setImmediate();
+    assert.ok(bytes.every(byte => byte === 0));
+    assert.equal(f.pages.length, 1);
+
+    await f.press(await f.openSettingsManager(), "Importer des rappels");
+    pick(backupBytes(entries));
+    await setImmediate();
+    const preview = f.pages.at(-1);
+    f.button(preview, "Confirmer l’import").onPress();
+    preview.onClose();
+    await setImmediate();
+    assert.deepEqual(f.writes, []);
+});
+
+test("local reminder transfers work without browser codecs in Sunbird", async t => {
+    const utf8Check = { ...sourceRecord, preview: "Bonjour 🌘" };
+    const bytes = backupBytes([reminderEntry(remindersAKey, [utf8Check])]);
+    const Decoder = TextDecoder;
+    for (const key of ["TextDecoder", "TextEncoder"]) {
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value: undefined });
+        t.after(() => Object.defineProperty(globalThis, key, descriptor));
+    }
+    let output;
+    const f = fixture({ enabled: true, initialPlace: valid, nativeInput: true,
+        fileDialogs: {
+            async chooseLocalFile() { return bytes; },
+            async offerFileDownload(file) { output = new Decoder().decode(file.data); return "saved"; }
+        }
+    });
+    await f.press(await f.openSettingsManager(), "Importer des rappels");
+    await f.press(f.pages.at(-1), "Confirmer l’import");
+    await f.press(f.pages.at(-1), "Exporter les rappels");
+    assert.equal(JSON.parse(output).dataStore[0][1].reminders[0].preview, "");
+});
+
+test("reminder imports recheck the active account and reject a changed list before saving", async () => {
+    const future = { ...sourceRecord, id: "other", dueAt: start + 2 * hour, messageId: otherMessageId };
+    for (const action of ["timer", "switch"]) {
+        const f = fixture({ enabled: true, initialPlace: valid, nativeInput: true,
+            initialStorage: new Map([reminderEntry(remindersAKey, [sourceRecord])]),
+            fileDialogs: { async chooseLocalFile() { return backupBytes([reminderEntry(remindersAKey, [future])]); } }
+        });
+        await f.press(await f.openSettingsManager(), "Importer des rappels");
+        const preview = f.pages.at(-1);
+        if (action === "timer") {
+            f.advance(hour);
+            await f.wake();
+        } else {
+            f.setPlace({ ...valid, currentUserId: accountB });
+            f.switchAccount(accountB);
+        }
+        await f.press(preview, "Confirmer l’import");
+        assert.deepEqual(f.state().map(record => record.id), [sourceRecord.id]);
+        assert.deepEqual(f.state(accountB), []);
+        if (action === "timer") {
+            assert.deepEqual(f.writes, [remindersAKey]);
+            assert.match(f.toasts.at(-1), /La liste des rappels a changé/);
+        } else assert.deepEqual(f.writes, []);
+    }
+});
 
 test("reminders are opt-in, respect stored preferences and keep an unconfirmed account isolated", async () => {
     const off = fixture();

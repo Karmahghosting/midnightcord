@@ -8,10 +8,11 @@ import type { Reminder, ReminderSource } from "../../src/midnightcordplugins/mes
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { logCacheDocument, logCacheKey, nonVisibleLogMessageFlags, type MessageLogStores } from "./message-log-cache-scope.mts";
+import { encodeReminderBackup, planReminderImport, readReminderBackup, reminderBackupLimit } from "./message-reminder-transfer.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-const fallback: Pick<typeof stateModule, "localDateTime" | "MAX_DELAY" | "ReminderService" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
-const { localDateTime, MAX_DELAY, ReminderService, tomorrowMorning } = fallback ?? stateModule;
+const fallback: Pick<typeof stateModule, "localDateTime" | "MAX_DELAY" | "ReminderService" | "storageKey" | "tomorrowMorning"> | undefined = Reflect.get(stateModule, "default");
+const { localDateTime, MAX_DELAY, ReminderService, storageKey, tomorrowMorning } = fallback ?? stateModule;
 const title = "Rappels de messages";
 const hour = 60 * 60_000;
 const pollInterval = 15_000;
@@ -42,8 +43,9 @@ interface MessageContext extends AccountContext {
 interface Button { label: string; onPress(): void; }
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; title?: string; buttons: Button[]; }
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
-interface Page { title: string; sections: Section[]; }
+interface Page { title: string; sections: Section[]; onClose?(): void; }
 interface PageHandle { close(): void; }
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 interface CustomDateContext extends AccountContext {
     channelId?: string | null;
     options?: { date?: unknown; };
@@ -84,6 +86,9 @@ interface Host {
         openPage(page: Page): PageHandle;
         openRevocablePage?(page: Page): { revoke(): void; };
         supportsRevocablePageInput?: true;
+        supportsRevocablePageOnClose?: true;
+        chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         notify(options: { title: string; body?: string; onPress?(): void; }): () => void;
         currentPlace?(): { channelId?: string | null; currentUserId?: string | null; guildId?: string | null; };
         openUrl?(url: string): void;
@@ -144,8 +149,12 @@ function reminderDate(value: unknown, now: number) {
 export function registerMessageReminders(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
     const { ui } = host;
     const commands = typeof host.commands?.register === "function" ? host.commands : undefined;
-    const openDatePicker = ui.supportsRevocablePageInput === true && typeof ui.openRevocablePage === "function"
-        && typeof ui.currentPlace === "function" ? ui.openRevocablePage.bind(ui) : undefined;
+    const openPrivatePage = typeof ui.openRevocablePage === "function" && typeof ui.currentPlace === "function"
+        ? ui.openRevocablePage.bind(ui) : undefined;
+    const openDatePicker = ui.supportsRevocablePageInput === true ? openPrivatePage : undefined;
+    const dismissiblePage = ui.supportsRevocablePageOnClose === true ? openPrivatePage : undefined;
+    const chooseFile = dismissiblePage && typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    const saveFile = dismissiblePage && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     let unloaded = false;
     let account: string | null = null;
     let accountKnown = false;
@@ -153,6 +162,8 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     let view = 0;
     let page: PageHandle | undefined;
     let activation = Promise.resolve();
+    let updateQueue: Promise<unknown> = Promise.resolve();
+    let fileDialogOpen = false;
     let waiting = false;
     let waitingForAccount = false;
     let sequence = 0;
@@ -195,6 +206,18 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
             && (typeof ui.currentPlace !== "function" || resolveSunbirdCommandAccount(ui, {}) === account);
     }
 
+    function updateInOrder<T>(operation: () => Promise<T>) {
+        const result = updateQueue.then(operation);
+        updateQueue = result.catch(() => {});
+        return result;
+    }
+
+    function tick(expected: number) {
+        return updateInOrder(async () => {
+            if (current(expected)) await service.tick();
+        });
+    }
+
     function toast(text: string) {
         try { host.ui.toast?.(text); } catch { }
     }
@@ -206,14 +229,19 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         try { previous?.close(); } catch { }
     }
 
-    function renderPage(sections: (expectedView: number) => Section[], openInput?: typeof openDatePicker) {
+    function renderPage(sections: (expectedView: number) => Section[], openNativePage?: typeof openPrivatePage) {
         closePage();
         const expectedView = view;
         try {
             const spec = { title, sections: sections(expectedView) };
             let shown: PageHandle;
-            if (openInput) {
-                const native = openInput(spec);
+            if (openNativePage) {
+                const native = openNativePage({ ...spec, onClose() {
+                    if (view === expectedView) {
+                        page = undefined;
+                        view++;
+                    }
+                } });
                 shown = { close() { native.revoke(); } };
             } else shown = ui.openPage(spec);
             if (view === expectedView) page = shown;
@@ -262,7 +290,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         try {
             await host.sleep(delay);
             woke = true;
-            if (current(expected)) await service.tick();
+            await tick(expected);
         } catch {
             if (current(expected)) toast("Impossible de vérifier les rappels.");
         } finally {
@@ -296,7 +324,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         const expected = generation;
         activation = service.activate(account).then(async () => {
             if (!current(expected)) return;
-            try { await service.tick(); }
+            try { await tick(expected); }
             catch { if (current(expected)) toast("Impossible de vérifier les rappels."); }
             if (current(expected)) scheduleCheck();
         }).catch(() => {
@@ -375,14 +403,96 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
     }
 
     async function change(expected: number, expectedView: number, update: () => Promise<void>, after: () => void) {
-        if (!current(expected) || view !== expectedView) return;
+        const active = () => current(expected) && view === expectedView;
+        if (!active()) return;
         try {
-            await update();
-            if (!current(expected) || view !== expectedView) return;
+            await updateInOrder(async () => {
+                if (active()) await update();
+            });
+            if (!active()) return;
             scheduleCheck();
             after();
         } catch {
-            if (current(expected) && view === expectedView) toast("Impossible d’enregistrer le rappel.");
+            if (active()) toast("Impossible d’enregistrer le rappel.");
+        }
+    }
+
+    async function importReminders(expected: number, expectedView: number, owner: string) {
+        const active = (selectedView: number) => current(expected) && view === selectedView && account === owner;
+        if (!chooseFile || fileDialogOpen || !active(expectedView)) return;
+        let incoming: Reminder[] | undefined;
+        fileDialogOpen = true;
+        try {
+            const file = await chooseFile({ maxBytes: reminderBackupLimit });
+            if (!file) return;
+            try {
+                if (!active(expectedView)) return;
+                incoming = readReminderBackup(file, owner, now());
+            } finally { file.fill(0); }
+        } catch {
+            if (active(expectedView)) toast("Impossible de lire le fichier de rappels.");
+            return;
+        } finally { fileDialogOpen = false; }
+
+        if (!incoming) return toast("Choisis un export DataStore Classic ou Midnightcord contenant les rappels du compte actif (8 Mio maximum).");
+        const before = service.snapshot;
+        const plan = planReminderImport(before, incoming, now());
+        if (!plan) return toast("L’import dépasserait la limite de 200 rappels. Libère de la place puis réessaie.");
+        if (plan.added === 0) return toast("Aucun nouveau rappel à ajouter.");
+        const importRecords = incoming;
+        renderPage(confirmationView => {
+            let applying = false;
+            return [
+                { type: "text", title: "Importer les rappels du fichier",
+                    text: `${plan.added} à ajouter · ${plan.existing} déjà présents. Les échéances passées seront consultables sans notification.` },
+                { type: "buttons", buttons: [
+                    { label: "Confirmer l’import", onPress() {
+                        if (applying || !active(confirmationView)) return;
+                        applying = true;
+                        void updateInOrder(async () => {
+                            if (!active(confirmationView)) return;
+                            if (service.snapshot !== before) {
+                                toast("La liste des rappels a changé. Relance l’import.");
+                                showManager(expected, 0);
+                                return;
+                            }
+                            const latest = planReminderImport(before, importRecords, now());
+                            if (!latest) return;
+                            host.storage.set(storageKey(owner), { version: 1, reminders: latest.reminders });
+                            if (!active(confirmationView)) return;
+                            const loaded = service.activate(owner);
+                            activation = loaded.catch(() => {});
+                            await loaded;
+                            if (!active(confirmationView)) return;
+                            scheduleCheck();
+                            showManager(expected, 0);
+                            toast(latest.added === 1 ? "Un rappel importé." : `${latest.added} rappels importés.`);
+                        }).catch(() => {
+                            if (active(confirmationView)) toast("Impossible d’enregistrer les rappels importés.");
+                        }).finally(() => { applying = false; });
+                    } },
+                    { label: "Annuler", onPress() { if (active(confirmationView)) showManager(expected, 0); } }
+                ] }
+            ];
+        }, dismissiblePage);
+    }
+
+    async function exportReminders(expected: number, expectedView: number, owner: string) {
+        if (!saveFile || fileDialogOpen || !current(expected) || view !== expectedView || account !== owner || !service.ready) return;
+        const data = encodeReminderBackup(service.snapshot, owner);
+        if (!data) return toast("Impossible de préparer le fichier de rappels.");
+        fileDialogOpen = true;
+        try {
+            const result = await saveFile({ filename: "midnightcord-rappels.json", data });
+            if (!current(expected) || view !== expectedView || result === "cancelled") return;
+            if (result === "saved") toast("Rappels exportés.");
+            else if (result === "exists") toast("Ce fichier existe déjà. Choisis un autre nom.");
+            else toast("Impossible d’enregistrer le fichier de rappels.");
+        } catch {
+            if (current(expected) && view === expectedView) toast("Impossible d’enregistrer le fichier de rappels.");
+        } finally {
+            fileDialogOpen = false;
+            data.fill(0);
         }
     }
 
@@ -396,6 +506,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         const lastPage = Math.max(0, Math.ceil(records.length / pageSize) - 1);
         const index = Math.min(requestedPage, lastPage);
         const from = index * pageSize;
+        const owner = account;
         renderPage(expectedView => {
             const sections: Section[] = [];
             for (const record of records.slice(from, from + pageSize)) {
@@ -415,7 +526,7 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                 if (link && host.ui.openUrl) buttons.unshift({ label: "Ouvrir le message", onPress() {
                     if (current(expected) && view === expectedView) openMessage(link);
                 } });
-                sections.push({ type: "text", title: due, text: record.notifiedAt === null ? "À venir" : "Notification affichée" });
+                sections.push({ type: "text", title: due, text: record.notifiedAt === null ? "À venir" : "Échéance passée" });
                 sections.push({ type: "buttons", buttons });
             }
             if (!sections.length) sections.push({ type: "text", text: "Aucun rappel programmé." });
@@ -427,8 +538,14 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
                 if (view === expectedView) showManager(expected, index + 1);
             } });
             if (navigation.length) sections.push({ type: "buttons", title: "Page " + (index + 1) + " sur " + (lastPage + 1), buttons: navigation });
+            if (owner && (chooseFile || (saveFile && records.length))) {
+                sections.push({ type: "buttons", title: "Sauvegarde locale", buttons: [
+                    ...(chooseFile ? [{ label: "Importer des rappels", onPress() { void importReminders(expected, expectedView, owner); } }] : []),
+                    ...(saveFile && records.length ? [{ label: "Exporter les rappels", onPress() { void exportReminders(expected, expectedView, owner); } }] : [])
+                ] });
+            }
             return sections;
-        });
+        }, chooseFile || saveFile ? dismissiblePage : undefined);
     }
 
     async function openManager() {
@@ -555,7 +672,9 @@ export function registerMessageReminders(host: Host, defaults: { enabled?: boole
         }
         selected.saving = true;
         try {
-            await service.add(selected.source, dueAt);
+            await updateInOrder(async () => {
+                if (stillCurrent()) await service.add(selected.source, dueAt);
+            });
             if (!stillCurrent()) return;
             scheduleCheck();
             if (customDate !== selected) return;
