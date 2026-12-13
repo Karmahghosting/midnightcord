@@ -75,6 +75,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     PermissionsViewer: "permissionsViewerEnabled",
     SecretGuard: "secretGuardEnabled",
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
+    ExpressionCloner: "expressionPreviewEnabled",
     QuickReply: "quickReplyEnabled",
     NoReplyMention: "noReplyMentionEnabled",
     CopyFileContents: "copyFileContentsEnabled",

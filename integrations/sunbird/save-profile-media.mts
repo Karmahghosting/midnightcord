@@ -39,7 +39,7 @@ export function profileImages(account: string, profile: ProfileFields, supportsB
     return images;
 }
 
-function isGif(bytes: Uint8Array, maxEdge: number) {
+export function isGif(bytes: Uint8Array, maxEdge: number) {
     if (bytes.byteLength < 14 || !["GIF87a", "GIF89a"].includes(String.fromCharCode(...bytes.subarray(0, 6)))) return false;
     const value = (at: number) => bytes[at] | bytes[at + 1] << 8;
     const table = (flags: number) => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;

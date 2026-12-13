@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { registerExpressionPreview } from "../expression-preview.mts";
+import { validExpressionFile } from "../expression-preview-media.mts";
 
 const account = "123456789012345678";
 const other = "223456789012345678";
@@ -15,6 +18,16 @@ const emoji2 = "723456789012345678";
 const gifSticker = "823456789012345678";
 const apngSticker = "923456789012345678";
 const hidden = "1234567890123456789";
+// Two-pixel synthetic sample files encoded as PNG/APNG/GIF/WebP.
+const rasterSamples = {
+    png: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR4nGP86hXwn4GBgYEJRIAwACe9ApInyA5YAAAAAElFTkSuQmCC",
+    apng: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAACAAAAAgAAAAAAAAAAAAMAFAAAhCwBGgAAABVJREFUeJxj/OoV8J+BgYGBCUSAMAAnvQKSJ8gOWAAAABpmY1RMAAAAAQAAAAIAAAACAAAAAAAAAAAAAwAUAAAfX+vOAAAAGWZkQVQAAAACeJxjtMn7+p+BgYGBCUSAMAAnXwKirappRwAAAABJRU5ErkJggg==",
+    gif: "R0lGODlhAgACAIEAAPVKUAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADwAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBDwABACwAAAAAAgACAIE8bvUAAAAAAAAAAAAIBgABCAQQEAA7",
+    webp: "UklGRjgAAABXRUJQVlA4ICwAAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/q4X/gLp7oxb/94z/+4z/+4z/5EAAA==",
+    "animated-webp": "UklGRsIAAABXRUJQVlA4WAoAAAACAAAAAQAAAQAAQU5JTQYAAAAAAAAAAABBTk1GRgAAAAAAAAAAAAEAAAEAAJYAAAJWUDggLgAAADABAJ0BKgIAAgABQCYloAADcAD+rhf/+xfW39kYt///eM//+4z//7jP/kQAAABBTk1GSAAAAAAAAAAAAAEAAAEAAJYAAABWUDggMAAAADQBAJ0BKgIAAgAAACYloAADcAD+6Wkf//cHH/9wcf/3Bx+9b//8gx/oa/wV3YAAAA=="
+};
+const sample = format => Uint8Array.from(Buffer.from(rasterSamples[format], "base64"));
+const cacheKey = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 
 function context(fields = {}, scope = {}) {
     return {
@@ -48,7 +61,7 @@ function fixture({ previewUrl = true } = {}) {
             openRevocablePage(spec) {
                 const shown = { ...spec, revoked: false };
                 pages.push(shown);
-                return { revoke() { shown.revoked = true; } };
+                return { revoke() { shown.revoked = true; shown.onClose?.(); } };
             },
             copy(text) { copied.push(text); },
             ...(previewUrl && { openUrl(url) { opened.push(url); } })
@@ -76,6 +89,44 @@ function fixture({ previewUrl = true } = {}) {
             button.onPress();
         }
     };
+}
+
+function nativeMediaFixture(t, { reader, showImage = true, canClose = true, downloadResult = "saved", persistedGuild = guild } = {}) {
+    const f = fixture();
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB)");
+    t.after(() => db.close());
+    const insert = (table, key, row) => db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?, ?)`).run(key, JSON.stringify(row));
+    const room = fields => insert("channels", cacheKey(persistedGuild ?? "0", channel), {
+        id: channel, ...(persistedGuild && { guild_id: persistedGuild }), type: persistedGuild ? 0 : 1, ...fields
+    });
+    const owner = id => insert("meta", "me", { id });
+    owner(account);
+    room();
+    const write = row => insert("messages", cacheKey(channel, message), row);
+    if (persistedGuild === null) delete f.place.guildId;
+    write(context({ guild_id: persistedGuild }).message);
+    const reads = [];
+    const fetched = [];
+    const saved = [];
+    const notices = [];
+    f.host.stores = { async sql(query, ...values) {
+        reads.push(values);
+        return db.prepare(query).all(Object.fromEntries(values.map((value, i) => [`?${i + 1}`, value])));
+    } };
+    f.host.fetchBytes = async (url, options) => {
+        fetched.push({ url, options });
+        return reader ? reader(url, options) : { status: 200, body: sample("webp") };
+    };
+    f.host.ui.supportsPageImages = showImage;
+    f.host.ui.supportsRevocablePageOnClose = canClose;
+    f.host.ui.offerFileDownload = async ({ filename, data }) => {
+        saved.push({ filename, data: Uint8Array.from(data) });
+        return downloadResult;
+    };
+    f.host.ui.toast = text => notices.push(text);
+    registerExpressionPreview(f.host, { enabled: true });
+    return { ...f, get action() { return f.action; }, room, owner, write, reads, fetched, saved, notices };
 }
 
 test("requires native settings context and explicit selected-message and preview clicks", () => {
@@ -248,4 +299,128 @@ test("paginates bounded native selections and invalidates actions on the previou
     f.click(":emoji_5: · WebP", second);
     f.click("Copier le lien");
     assert.deepEqual(f.copied, ["https://cdn.discordapp.com/emojis/" + (BigInt(emoji) + 5n) + ".webp"]);
+});
+
+test("previews only the explicitly selected expression using the native image surface and exact cache", async t => {
+    const f = nativeMediaFixture(t);
+    f.action.onPress(context());
+    const initial = f.last();
+    assert.ok(f.labels(initial).includes("Afficher l’aperçu ici"));
+    assert.ok(initial.sections.every(row => row.type !== "image"));
+    assert.deepEqual(f.reads, []);
+    f.click("Afficher l’aperçu ici");
+    await setImmediate();
+    assert.ok(initial.revoked);
+    assert.deepEqual(f.last().sections.find(row => row.type === "image"), {
+        type: "image", url: `https://cdn.discordapp.com/emojis/${emoji}.webp?size=128`, width: 144, height: 144
+    });
+    assert.equal(f.reads.length, 1);
+    assert.deepEqual(f.fetched, []);
+    assert.deepEqual(f.opened, []);
+    f.click("Afficher l’aperçu ici", initial);
+    assert.equal(f.pages.length, 2);
+});
+
+test("hides optional actions when native preview and close capabilities are absent", t => {
+    const noImage = nativeMediaFixture(t, { showImage: false });
+    noImage.action.onPress(context());
+    assert.ok(noImage.labels(noImage.last()).includes("Enregistrer le fichier"));
+    assert.ok(!noImage.labels(noImage.last()).includes("Afficher l’aperçu ici"));
+    const noClose = nativeMediaFixture(t, { canClose: false });
+    noClose.action.onPress(context());
+    assert.deepEqual(noClose.labels(noClose.last()), ["Copier le lien", "Copier le code Markdown", "Aperçu dans le navigateur"]);
+});
+
+test("saves verified static and animated assets from canonical Discord URLs and preserves portable extensions", async t => {
+    const examples = [
+        ["webp", context(), `https://cdn.discordapp.com/emojis/${emoji}.webp?size=128`, `emoji-visible-${emoji}.webp`],
+        ["animated-webp", context({ content: `<a:anim:${emoji}>` }),
+            `https://cdn.discordapp.com/emojis/${emoji}.webp?size=128&animated=true`, `emoji-anim-${emoji}.webp`],
+        ["png", context({ content: "", sticker_items: [{ id: apngSticker, name: "CON", format_type: 1 }] }),
+            `https://cdn.discordapp.com/stickers/${apngSticker}.png`, `sticker-CON-${apngSticker}.png`],
+        ["apng", context({ content: "", sticker_items: [{ id: apngSticker, name: "Carte Noël", format_type: 2 }] }),
+            `https://cdn.discordapp.com/stickers/${apngSticker}.png`, `sticker-Carte-Noel-${apngSticker}.png`],
+        ["gif", context({ content: "", sticker_items: [{ id: gifSticker, name: "anim", format_type: 4, url: "https://example.invalid/private" }] }),
+            `https://media.discordapp.net/stickers/${gifSticker}.gif`, `sticker-anim-${gifSticker}.gif`]
+    ];
+    for (const [format, selected, url, filename] of examples) {
+        const downloaded = sample(format);
+        const f = nativeMediaFixture(t, { reader: async () => ({ status: 200, body: downloaded }) });
+        f.write(selected.message);
+        f.action.onPress(selected);
+        f.click("Enregistrer le fichier");
+        await setImmediate();
+        const maximum = filename.startsWith("emoji-") ? 256 * 1024 : 512 * 1024;
+        assert.deepEqual(f.fetched, [{ url, options: { maxBytes: maximum } }], format);
+        assert.equal(f.reads.length, 2, format);
+        assert.deepEqual(f.saved, [{ filename, data: sample(format) }], format);
+        assert.ok(downloaded.every(byte => byte === 0));
+        assert.equal(f.notices.at(-1), "Expression enregistrée.");
+    }
+});
+
+test("cancels the media work when cache proof vanishes or the active view changes during a download", async t => {
+    for (const reason of ["removed expression", "changed account", "page closed", "selected message deleted", "older place", "disabled"]) {
+        const response = Promise.withResolvers();
+        const f = nativeMediaFixture(t, { reader: () => response.promise });
+        f.action.onPress(context());
+        const selection = f.last();
+        f.click("Enregistrer le fichier");
+        f.click("Enregistrer le fichier");
+        await setImmediate();
+        assert.equal(f.fetched.length, 1);
+        if (reason === "removed expression") f.write(context({ content: "émoji retiré" }).message);
+        if (reason === "changed account") { f.switchTo(other); f.switchTo(account); }
+        if (reason === "page closed") selection.onClose();
+        if (reason === "selected message deleted") f.change("messageDelete", { id: message, channel_id: channel });
+        if (reason === "older place") f.place.channelId = other;
+        if (reason === "disabled") f.set(false);
+        const bytes = sample("webp");
+        response.resolve({ status: 200, body: bytes });
+        await setImmediate();
+        assert.deepEqual(f.saved, [], reason);
+        assert.ok(bytes.every(byte => byte === 0), reason);
+    }
+});
+
+test("matches message visibility and account ownership before any media request, including in an active DM", async t => {
+    const f = nativeMediaFixture(t, { persistedGuild: null });
+    const selected = context({ guild_id: undefined });
+    f.action.onPress(selected);
+    f.owner(other);
+    f.click("Afficher l’aperçu ici");
+    await setImmediate();
+    assert.ok(f.last().sections.every(row => row.type !== "image"));
+    f.owner(account);
+    f.room({ is_message_request: true });
+    f.click("Enregistrer le fichier");
+    await setImmediate();
+    assert.deepEqual(f.fetched, []);
+    f.room();
+    f.write(context({ guild_id: undefined, ephemeral: true }).message);
+    f.click("Enregistrer le fichier");
+    await setImmediate();
+    assert.deepEqual(f.fetched, []);
+    f.write(selected.message);
+    f.click("Afficher l’aperçu ici");
+    await setImmediate();
+    assert.ok(f.last().sections.some(row => row.type === "image"));
+});
+
+test("rejects truncated or mismatched media before showing the native save dialog", async t => {
+    for (const name of Object.keys(rasterSamples)) {
+        const bytes = sample(name);
+        assert.ok(validExpressionFile(bytes, name, 512 * 1024), name);
+        assert.equal(validExpressionFile(bytes.slice(0, -1), name, 512 * 1024), false, name);
+        assert.equal(validExpressionFile(bytes, name, bytes.byteLength - 1), false, name);
+    }
+    assert.equal(validExpressionFile(sample("webp"), "animated-webp", 512 * 1024), false);
+    assert.equal(validExpressionFile(sample("animated-webp"), "png", 512 * 1024), false);
+    assert.equal(validExpressionFile(sample("apng"), "png", 512 * 1024), false);
+    const f = nativeMediaFixture(t, { reader: async () => ({ status: 200, body: sample("png") }) });
+    f.action.onPress(context());
+    f.click("Enregistrer le fichier");
+    await setImmediate();
+    assert.deepEqual(f.saved, []);
+    assert.match(f.notices.at(-1), /format est inattendu/);
 });

@@ -1,7 +1,9 @@
 /* Expression preview from the Midnightcord ExpressionCloner workflow. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
+import { readCachedExpressionMessage } from "./expression-preview-cache.mts";
+import { expressionFilename, type ExpressionMedia, validExpressionFile } from "./expression-preview-media.mts";
+import { type MessageLogStores, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 import { customEmojiMarkdown, visibleCustomEmojis } from "./visible-expression-markup.mts";
@@ -10,24 +12,31 @@ type Place = { currentUserId: string | null; channelId: string | null; guildId?:
 type Message = {
     id?: unknown; channel_id?: unknown; guild_id?: unknown; flags?: number; type?: unknown;
     content?: unknown; reactions?: unknown; sticker_items?: unknown; stickers?: unknown;
-    deleted?: unknown; deleted_at?: unknown; redacted?: unknown;
+    deleted?: unknown; deleted_at?: unknown; redacted?: unknown; ephemeral?: unknown;
 };
 type Context = { messageId: string; channelId: string | null; currentUserId: string | null; message?: Message; };
-type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; url: string; markdown?: string; };
+type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; media: ExpressionMedia; url: string; markdown?: string; };
 type Selection = { messageId: string; place: Place; items: readonly Expression[]; expiresAt: number; };
 type MessageChange = { id?: unknown; ids?: unknown; channel_id?: unknown; };
 type Button = { label: string; onPress(): void; };
-type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "image"; url: string; width: number; height: number; };
 type Page = { revoke(): void; };
+type FileResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
+    stores?: MessageLogStores;
+    fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     settings: { define(schema: {
         expressionPreviewEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly expressionPreviewEnabled: boolean; }; };
     ui: {
         currentPlace?(): Place;
         addMessageAction?(options: { label: string; visible(ctx: Context): boolean; onPress(ctx: Context): void; }): (() => void) | void;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        supportsRevocablePageOnClose?: true;
+        supportsPageImages?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileResult>;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(text: string): void;
@@ -44,6 +53,8 @@ const maximumItems = 24;
 const maximumContent = 8_000;
 const pageSize = 5;
 const lifetimeMs = 30_000;
+const emojiFileLimit = 256 * 1024;
+const stickerFileLimit = 512 * 1024;
 
 function record(value: unknown): Record<string, unknown> | undefined {
     if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -54,6 +65,7 @@ function emoji(id: unknown, name: unknown, animated: unknown): Expression | unde
         || (animated !== undefined && typeof animated !== "boolean")) return;
     return {
         id, name, kind: "emoji", format: animated ? "WebP animé" : "WebP",
+        media: animated ? "animated-webp" : "webp",
         markdown: customEmojiMarkdown({ id, name, animated: animated === true }),
         url: `https://cdn.discordapp.com/emojis/${id}.webp${animated ? "?animated=true" : ""}`
     };
@@ -68,6 +80,7 @@ function sticker(value: unknown): Expression | undefined {
         && /^[\p{L}\p{M}\p{N} _'-]+(?![\s\S])/u.test(name.trim()) ? name.trim() : "Sticker";
     return {
         id, name: label, kind: "sticker", format: type === 4 ? "GIF" : type === 2 ? "APNG" : "PNG",
+        media: type === 4 ? "gif" : type === 2 ? "apng" : "png",
         url: type === 4 ? `https://media.discordapp.net/stickers/${id}.gif` : `https://cdn.discordapp.com/stickers/${id}.png`
     };
 }
@@ -104,8 +117,13 @@ function samePlace(before: Place, after: Place | undefined) {
     return before.currentUserId === after?.currentUserId && before.channelId === after?.channelId && before.guildId === after?.guildId;
 }
 
+function assetUrl(item: Expression) {
+    if (item.kind !== "emoji") return item.url;
+    return `https://cdn.discordapp.com/emojis/${item.id}.webp?size=128${item.media === "animated-webp" ? "&animated=true" : ""}`;
+}
+
 export function registerExpressionPreview(host: Host, defaults: { enabled?: boolean; } = {}) {
-    const { ui } = host;
+    const { ui, stores } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -114,12 +132,18 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     const openUrl = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
+    const canTrackClose = ui.supportsRevocablePageOnClose === true;
+    const cache = canTrackClose && typeof stores?.sql === "function" ? stores : undefined;
+    const canPreviewImage = cache !== undefined && ui.supportsPageImages === true;
+    const fetch = cache && typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
+    const save = fetch && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     let account: string | null | undefined;
     let active = true;
     let current: Selection | undefined;
     let shown: Page | undefined;
     let view: object | undefined;
+    let mediaPending = false;
     const settings = host.settings.define({
         expressionPreviewEnabled: { type: "switch", title: "Afficher les expressions dans le menu des messages", default: defaults.enabled === true, onChange: invalidate }
     });
@@ -142,7 +166,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
             || (message.guild_id != null && message.guild_id !== place.guildId)
             || !hasVisibleMessageFlags(message.flags) || ((message.flags ?? 0) & nonVisibleLogMessageFlags)
             || (message.type !== undefined && message.type !== 0 && message.type !== 19)
-            || message.deleted || message.deleted_at != null || message.redacted) return;
+            || message.deleted || message.deleted_at != null || message.redacted || message.ephemeral) return;
         const items = itemsFrom(message);
         if (items.length) return { messageId, place, items, expiresAt: Date.now() + lifetimeMs };
     }
@@ -158,6 +182,8 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         current = undefined;
         closePage();
     }
+
+    function notice(text: string) { try { ui.toast?.(text); } catch { } }
 
     function valid(selection: Selection) {
         if (selection !== current) return false;
@@ -176,7 +202,64 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
     }
 
-    function display(selection: Selection, page: number, picked?: Expression) {
+    async function useMedia(selection: Selection, ticket: object, page: number, picked: Expression, action: "preview" | "save") {
+        const { currentUserId: accountId, channelId, guildId = null } = selection.place;
+        if (!cache || !accountId || !channelId || mediaPending) return;
+        const currentView = () => ticket === view && valid(selection);
+        if (!currentView()) return;
+
+        async function matchesLatest() {
+            if (!currentView() || !cache || !accountId || !channelId) return false;
+            const raw = await readCachedExpressionMessage(cache, { accountId, channelId, guildId }, selection.messageId);
+            if (!currentView()) return false;
+            const message = record(raw);
+            if (!message) return false;
+            const decoded = getSelection({ messageId: selection.messageId, channelId, currentUserId: accountId, message });
+            return decoded?.items.some(item => item.id === picked.id && item.media === picked.media && item.kind === picked.kind
+                && item.name === picked.name && item.url === picked.url) === true;
+        }
+
+        mediaPending = true;
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await matchesLatest()) {
+                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                return;
+            }
+            if (!currentView()) return;
+            if (action === "preview") {
+                display(selection, page, picked, true);
+                return;
+            }
+            if (!fetch || !save) return;
+
+            const maxBytes = picked.kind === "emoji" ? emojiFileLimit : stickerFileLimit;
+            const response = await fetch(assetUrl(picked), { maxBytes });
+            if (response.body instanceof Uint8Array) bytes = response.body;
+            if (!currentView()) return;
+            if (response.status !== 200 || !bytes || !validExpressionFile(bytes, picked.media, maxBytes)) {
+                notice("Le fichier de cette expression est indisponible ou son format est inattendu.");
+                return;
+            }
+            if (!await matchesLatest()) {
+                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
+                return;
+            }
+            if (!currentView()) return;
+            const result = await save({ filename: expressionFilename(picked.kind, picked.name, picked.id, picked.media), data: bytes });
+            if (!currentView() || result === "cancelled") return;
+            if (result === "saved") notice("Expression enregistrée.");
+            else if (result === "exists") notice("Ce fichier existe déjà.");
+            else notice("Impossible d’enregistrer l’expression avec le sélecteur Sunbird.");
+        } catch {
+            if (currentView()) notice("Action indisponible pour cette expression.");
+        } finally {
+            bytes?.fill(0);
+            mediaPending = false;
+        }
+    }
+
+    function display(selection: Selection, page: number, picked?: Expression, showImage = false) {
         if (!valid(selection)) return;
         closePage();
         const ticket = view = {};
@@ -184,15 +267,18 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         function button(label: string, press: () => void): Button {
             return { label, onPress() {
                 if (ticket !== view || !valid(selection)) return;
-                try { press(); } catch { ui.toast?.("Action indisponible pour cette expression."); }
+                try { press(); } catch { notice("Action indisponible pour cette expression."); }
             } };
         }
         const label = (item: Expression) => item.kind === "emoji" ? `:${item.name}:` : item.name;
         if (picked) {
             sections.push({ type: "text", title: label(picked), text: `${picked.kind === "emoji" ? "Émoji" : "Sticker"} · ${picked.format}\nIdentifiant ${picked.id}` });
+            if (showImage) sections.push({ type: "image", url: assetUrl(picked), width: 144, height: 144 });
             const actions = [button("Copier le lien", () => copy(picked.url))];
             const markdown = picked.markdown;
             if (markdown) actions.push(button("Copier le code Markdown", () => copy(markdown)));
+            if (canPreviewImage && !showImage) actions.push(button("Afficher l’aperçu ici", () => { void useMedia(selection, ticket, page, picked, "preview"); }));
+            if (save) actions.push(button("Enregistrer le fichier", () => { void useMedia(selection, ticket, page, picked, "save"); }));
             if (openUrl) actions.push(button("Aperçu dans le navigateur", () => openUrl(picked.url)));
             if (selection.items.length > 1) actions.push(button("Autres expressions", () => display(selection, page)));
             sections.push({ type: "buttons", buttons: actions });
@@ -211,10 +297,15 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
 
         try {
-            const opened = open({ title, sections });
+            const opened = open({ title, sections, ...(canTrackClose && { onClose() { if (view === ticket) invalidate(); } }) });
             if (ticket === view && valid(selection)) shown = opened;
             else opened.revoke();
-        } catch { }
+        } catch {
+            if (showImage && valid(selection)) {
+                display(selection, page, picked);
+                notice("L’aperçu natif de cette expression est indisponible.");
+            }
+        }
     }
 
     const removeAction = ui.addMessageAction({

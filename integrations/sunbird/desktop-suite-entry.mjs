@@ -155,7 +155,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         ...eventLogs,
         [registerEventLogsTimeline(host, eventLogs.flatMap(([module]) => module?.timeline ? [module.timeline] : []))],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
-        [registerExpressionPreview(host), "expressionPreviewEnabled"],
+        [registerExpressionPreview(host, preferences.ExpressionCloner), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
         [registerFastPing(host, preferences.FastPing), "fastPingEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],

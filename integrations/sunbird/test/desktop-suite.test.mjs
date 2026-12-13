@@ -596,6 +596,17 @@ test("the built desktop bundle registers DiscordBridge in settings and Backpack 
     assert.ok(tools.sections.some(section => section.buttons?.some(button => button.label === pair.title)));
 });
 
+test("the built desktop bundle restores ExpressionCloner through its native plugin setting", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        initialPreferences: { ExpressionCloner: { enabled: true } }
+    });
+    assert.equal(f.descriptor.expressionPreviewEnabled.type, "switch");
+    assert.equal(f.descriptor.expressionPreviewEnabled.default, true);
+    assert.ok(f.messageActions.some(action => action.label === "Expressions du message"));
+    assert.deepEqual(f.queryCalls, []);
+});
+
 test("the built desktop bundle opens Dynamic Island from its native settings and follows the current voice state", async () => {
     let panel, removed = 0;
     const channelId = "223456789012345678";
