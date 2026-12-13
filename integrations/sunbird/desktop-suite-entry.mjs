@@ -50,6 +50,7 @@ import { registerMemberCount } from "./member-count.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
+import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
@@ -103,6 +104,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
+    const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
     registerViewIconsMenus(host, readViewIconOptions);
     const ai = registerMidnightcordAI(host, preferences.MidnightcordAI);
     const island = registerDynamicIslande(host, preferences.DynamicIslande);
@@ -171,6 +173,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
         }), "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert), "messageNotifierEnabled"],
+        [registerMicLoopbackTester(host, micLoopbackLibrary, preferences.MicLoopbackTester), "micLoopbackTesterEnabled"],
         [ai, "midnightcordAIEnabled"],
         [musicControls, "musicControlsEnabled"],
         [registerMutualGroupDms(host, preferences.MutualGroupDMs), "mutualGroupDmsEnabled"],

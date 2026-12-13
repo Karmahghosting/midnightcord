@@ -1,0 +1,21 @@
+[package]
+name = "midnightcord-native-mic-loopback"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+cpal = "=0.16.0"
+
+[workspace]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = "symbols"

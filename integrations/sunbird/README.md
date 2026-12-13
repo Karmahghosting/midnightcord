@@ -178,6 +178,11 @@ Active **Contrôles de lecture** et les options Spotify ou TIDAL que tu utilises
 
 Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du client, active **Paroles Spotify via LRCLIB** ou **Paroles TIDAL via LRCLIB**, puis choisis **Paroles** sur le lecteur. Tu peux autoriser une recherche ou les morceaux suivants jusqu’à la fin de la session sur ce lecteur. LRCLIB reçoit le titre, l’artiste, l’album et la durée disponibles. Les paroles synchronisées suivent la lecture, gardent le décalage Classic de −2500 à +2500 ms et s’affichent avant ou après l’artiste. Le réglage et les paroles s’utilisent indépendamment du Cloud. [API LRCLIB](https://lrclib.net/docs)
 
+**MicLoopbackTester** ajoute **Test du microphone** près du contrôle vocal. Active le module dans les réglages Midnightcord, puis confirme **Écouter le micro** pour t’entendre jusqu’à dix secondes sur les périphériques Windows par défaut. Le même bouton arrête le test. Le son reste sur ce PC et la DLL coupe elle-même l’écoute à l’échéance.
+
+    .\integrations\sunbird\native-mic-loopback\build.ps1 -OutputDirectory .\dist\sunbird\native
+    corepack pnpm buildSunbird --native-mic-loopback-library-url "https://ton-hebergement.example/Midnightcord-Mic-Loopback-x64.dll"
+
 ### Étiquettes et fuseaux horaires
 
 **FriendTags** permet de ranger les contacts dans des étiquettes depuis le menu utilisateur. **Gérer les étiquettes de contacts**, dans les réglages Midnightcord ou Backpack, permet de créer, renommer et supprimer des étiquettes, de modifier les contacts d’une liste et de rechercher par étiquette. Les fonctions de saisie nécessitent un SDK qui fournit des pages révocables avec champs natifs. Les étiquettes sont locales et séparées par compte. `/midnightcord-etiquettes` reste disponible.

@@ -13,7 +13,7 @@ const account = "123456789012345678";
 
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
-    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
+    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, supportsFetchBytesUserAgent, supportsDiscordBannerBytes, nativePageInput,
     onSend, cacheUi, readStore, scopedDiscordRead, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -30,6 +30,8 @@ async function startFixture(entry, {
             MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "false",
             MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: nativeMedia
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Media-x64.dll", sha256: "b".repeat(64) }) : "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK: nativeMic
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Mic-Loopback-x64.dll", sha256: "c".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
@@ -39,6 +41,7 @@ async function startFixture(entry, {
     const values = {};
     const commands = new Map();
     const composer = [];
+    const accountButtons = [];
     const pages = [];
     const privatePages = [];
     const messageActions = [];
@@ -71,9 +74,9 @@ async function startFixture(entry, {
         ...(spotify && { spotify }),
         ...(themes && { themes }),
         ...(onSend && { messages: { onSend } }),
-        ...((native || nativeMedia) && { native: {
-            load() { assert.fail("Importing encryption preferences must never load the DLL"); },
-            call() { assert.fail("Importing encryption preferences must not call native crypto"); }
+        ...((native || nativeMedia || nativeMic) && { native: {
+            load() { assert.fail("Restoring a preference must never load a native DLL"); },
+            call() { assert.fail("Restoring a preference must never call native code"); }
         } }),
         settings: {
             ...(requestSidecarRead && { requestSidecarRead }),
@@ -135,6 +138,10 @@ async function startFixture(entry, {
             ...(openSteamStoreApp && { openSteamStoreApp }),
             ...(openTelegramUsername && { openTelegramUsername }),
             addComposerButton(options) { composer.push(options); return () => {}; },
+            ...(nativeMic && { addAccountButton(options) {
+                accountButtons.push(options);
+                return Object.assign(() => { accountButtons.splice(accountButtons.indexOf(options), 1); }, { update() {} });
+            } }),
             addMessageAction(options) { messageActions.push(options); return () => {}; },
             ...(cacheUi && {
                 supportsRevocablePageOnClose: true,
@@ -195,7 +202,7 @@ async function startFixture(entry, {
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
-    return { get descriptor() { return descriptor; }, definitions, commands, values, composer, pages, privatePages, messageActions, messageAccessories, serverListButtons,
+    return { get descriptor() { return descriptor; }, definitions, commands, values, composer, accountButtons, pages, privatePages, messageActions, messageAccessories, serverListButtons,
         menuActions, shortcuts, profileTabs, profileBlocks, clipboard, copies, sheets, registered, queryCalls, events, notifications,
         switchAccount(id) { for (const listener of accountListeners) listener(id); } };
 }
@@ -437,6 +444,21 @@ test("the built desktop bundle exposes the native event journals and restores La
         ?.render({ currentUserId: account, userId: "523456789012345678" }), null);
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
+});
+
+test("the built desktop bundle exposes the microphone tester only with its pinned Windows library", async () => {
+    const without = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(without.descriptor.micLoopbackTesterEnabled, undefined);
+    const f = await startFixture("desktop-suite-entry.mjs", { nativeMic: true });
+    assert.equal(f.descriptor.micLoopbackTesterEnabled.type, "switch");
+    assert.equal(f.descriptor.micLoopbackTesterToggle.type, "button");
+    assert.equal(f.accountButtons.length, 0);
+    f.values.micLoopbackTesterEnabled = true;
+    f.descriptor.micLoopbackTesterEnabled.onChange();
+    assert.equal(f.accountButtons[0].label, "Test du microphone");
+    f.values.micLoopbackTesterEnabled = false;
+    f.descriptor.micLoopbackTesterEnabled.onChange();
+    assert.equal(f.accountButtons.length, 0);
 });
 
 test("the built desktop bundle opens Dynamic Island from its native settings and follows the current voice state", async () => {
