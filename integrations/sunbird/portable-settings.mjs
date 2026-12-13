@@ -98,6 +98,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     MessageFetchTimer: "messageFetchTimerEnabled",
     ReplyTimestamp: "replyTimestampEnabled",
     ReportServer: "reportServerEnabled",
+    ReplaceGoogleSearch: "replaceGoogleSearchEnabled",
     ServerSearch: "serverSearchEnabled",
     VoiceChannelSearch: "voiceChannelSearchEnabled",
     VoiceChatUtilities: "voiceChatUtilitiesEnabled",
@@ -193,6 +194,9 @@ export const portableChoices = Object.freeze(/** @type {const} */ ({
     Quoter: { quoteFont: ["M PLUS Rounded 1c", "Open Sans", "Momo Signature", "Lora", "Merriweather"] },
     GoogleThat: { defaultEngine: [
         "Google", "Bing", "Yahoo", "DuckDuckGo", "Baidu", "Yandex", "Ecosia", "Ask", "AOL", "LetMeGoogleThatForYou"
+    ] },
+    ReplaceGoogleSearch: { replacementEngine: [
+        "off", "Google", "DuckDuckGo", "Brave", "Bing", "Yahoo", "Yandex", "GitHub", "Reddit", "Wikipedia", "Startpage"
     ] }
 }));
 
@@ -306,6 +310,8 @@ export const portableSettingFields = [
     { plugin: "LastSeen", option: "language", key: "lastSeenLanguage", choices: portableChoices.LastSeen.language },
     { plugin: "FastPing", option: "trailingSpace", key: "fastPingTrailingSpace" },
     { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },
+    { plugin: "ReplaceGoogleSearch", option: "replacementEngine", key: "replaceGoogleSearchEngine",
+        choices: portableChoices.ReplaceGoogleSearch.replacementEngine },
     { plugin: "Abbreviation", option: "caseSensitive", key: "abbreviationCaseSensitive" },
     { plugin: "MessageColors", option: "enableShortHexCodes", key: "messageColorsEnableShortHexCodes" },
     { plugin: "ShowMeYourName", option: "discriminators", key: "showMeYourNameDiscriminators" },

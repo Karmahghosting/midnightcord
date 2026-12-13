@@ -71,6 +71,7 @@ import { registerQuoter } from "./quoter.mts";
 import { registerRecentDmSwitcher } from "./recent-dm-switcher.mts";
 import { registerRepeatAndReply } from "./repeat-and-reply.mts";
 import { registerRelationshipNotifier } from "./relationship-notifier.mts";
+import { registerReplaceGoogleSearch } from "./replace-google-search.mts";
 import { registerReviewDb } from "./review-db.mts";
 import { registerRoleColorEverywhere } from "./role-color-everywhere.mts";
 import { registerSaveFavoriteGifs } from "./save-favorite-gifs.mts";
@@ -211,6 +212,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerRecentDmSwitcher(host, preferences.RecentDMSwitcher), "recentDmSwitcherEnabled"],
         [registerRepeatAndReply(host), "repeatAndReplyEnabled"],
         [registerRelationshipNotifier(host, preferences.RelationshipNotifier), "relationshipNotifierEnabled"],
+        [registerReplaceGoogleSearch(host, preferences.ReplaceGoogleSearch), "replaceGoogleSearchEnabled"],
         [registerReviewDb(host, preferences.ReviewDB), "reviewDbEnabled"],
         [registerRoleColorEverywhere(host, preferences.RoleColorEverywhere), "roleColorEverywhereEnabled"],
         [registerSaveFavoriteGifs(host, preferences.SaveFavoriteGIFs), "saveFavoriteGifsEnabled"],

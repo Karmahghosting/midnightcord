@@ -359,6 +359,18 @@ test("the Signature settings retain Classic text, prefix and separate startup an
     assert.deepEqual(previous, { Signature: { ...settings.Signature, contextMenu: false } });
 });
 
+test("keeps the fixed search engine and leaves custom search destinations local", () => {
+    const plugin = { enabled: true, replacementEngine: "DuckDuckGo", customEngineName: "Interne",
+        customEngineURL: "https://search.invalid/?token=test-value&q=" };
+    const selected = readSunbirdPreferencesFromObject({ plugins: { ReplaceGoogleSearch: plugin } }, { preserveMissing: true });
+    assert.deepEqual(selected, { ReplaceGoogleSearch: { enabled: true, replacementEngine: "DuckDuckGo" } });
+    const previous = { ReplaceGoogleSearch: { ...plugin, replacementEngine: "custom" } };
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: previous }, { preserveMissing: true }),
+        { ReplaceGoogleSearch: { enabled: true } });
+    assert.equal(mergeSunbirdPreferences(previous, selected), 1);
+    assert.deepEqual(previous.ReplaceGoogleSearch, plugin);
+});
+
 test("round-trips the author-name format and supported switches while preserving other Classic settings", async () => {
     const format = { includedNames: "{custom, friend, nick} [{display}] (@{user})", nameSeparator: " · " };
     const classic = { ShowMeYourName: { enabled: true, discriminators: false, ...format, messages: true } };
