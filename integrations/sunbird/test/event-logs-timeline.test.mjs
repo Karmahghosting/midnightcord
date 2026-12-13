@@ -14,12 +14,12 @@ const timestamp = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const exportTitle = "Exporter les événements filtrés";
 
-function source(category, list) {
-    const records = list.map(([title, time, detail]) => ({ title, at: timestamp + time * 1_000, detail }));
+function source(category, list, withReadState = false) {
+    const records = list.map(([title, time, detail]) => ({ title, at: timestamp + time * 1_000, detail, unread: withReadState }));
     const events = { active: true, cached: true, reads: 0, records };
     events.collect = async id => {
         if (id !== account || !events.active) return;
-        return makeEventTimelineSnapshot(category, [...records], row => ({ ...row }),
+        return makeEventTimelineSnapshot(category, [...records], ({ title, at, detail }) => ({ title, at, detail }),
             () => events.active, row => records.includes(row), async entries => {
                 events.reads++;
                 const gate = events.nextRead;
@@ -27,12 +27,12 @@ function source(category, list) {
                 const visible = events.cached;
                 if (gate) await gate;
                 if (visible) return entries;
-            });
+            }, withReadState ? { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } } : undefined);
     };
     return events;
 }
 
-function fixture(t, sources) {
+function fixture(t, sources, { supportsInput = true } = {}) {
     const location = { currentUserId: account, channelId: channel, guildId: guild };
     const pages = [], downloads = [], toasts = [], prompts = [], waits = [];
     let onAccountSwitch, unload, schema, answer = 0, nextSheet;
@@ -49,7 +49,7 @@ function fixture(t, sources) {
         ui: {
             currentPlace: () => ({ ...location }),
             supportsRevocablePageOnClose: true,
-            supportsRevocablePageInput: true,
+            ...(supportsInput && { supportsRevocablePageInput: true }),
             openRevocablePage(options) {
                 const page = { ...options, revoked: false };
                 pages.push(page);
@@ -77,7 +77,7 @@ function fixture(t, sources) {
         deferChoice(promise) { nextSheet = promise; },
         switchTo(id) { location.currentUserId = id; onAccountSwitch(id); },
         textRows() { return newest().sections.filter(section => section.type === "text" && section.title); },
-        input() { return newest().sections.find(section => section.type === "input"); },
+        input(label) { return newest().sections.find(section => section.type === "input" && (!label || section.label === label)); },
         press(label, page = newest()) {
             const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
             assert.ok(button, label);
@@ -232,4 +232,114 @@ test("fails closed when the native host cannot revoke a page or detect account s
     const preventRegistration = () => assert.fail("The native settings action must not register");
     const fixtureHost = { settings: { define: preventRegistration }, ui: {} };
     assert.equal(registerEventLogsTimeline(fixtureHost, [source("voice", []).collect]), undefined);
+});
+test("filters verified UTC dates and inclusive periods, and applies the same range to TXT", async t => {
+    const mentions = source("mentions", [
+        ["Fin du 11", -36_001], ["Début du 12", -36_000],
+        ["Fin du 12", 50_399], ["Début du 13", 50_400]
+    ]);
+    const f = fixture(t, [mentions]);
+    f.open();
+    await tick();
+    f.choose(1);
+    f.press("Filtrer par date");
+    await tick();
+    assert.deepEqual(f.prompts[0].options, [
+        "Toutes les dates", "2026-12-13", "2026-12-12", "2026-12-11", "Saisir une date ou une période…"
+    ]);
+    assert.deepEqual(f.textRows().map(row => row.title), ["Début du 13"]);
+    f.choose(4);
+    f.press("Filtrer par date · 2026-12-13");
+    await tick();
+    const dateInput = f.input("Date ou période en UTC");
+    assert.equal(dateInput.initial, "2026-12-13");
+    const previous = f.newest();
+    for (const invalid of ["2026-02-29", "2026-12-13..2026-12-11", "2026-12-12\n", "2026-12-123"]) {
+        dateInput.onSubmit(invalid);
+        assert.equal(f.newest(), previous);
+    }
+    assert.equal(f.toasts.length, 4);
+    dateInput.onSubmit("2026-12-11..2026-12-12");
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title), ["Fin du 12", "Début du 12", "Fin du 11"]);
+    f.choose(0);
+    f.press(exportTitle);
+    await tick();
+    assert.equal(f.downloads.length, 1);
+    assert.deepEqual(f.downloads[0].text.trimEnd().split("\r\n").map(line => line.split("\t")[2]),
+        ["Fin du 12", "Début du 12", "Fin du 11"]);
+    f.press("Filtrer par date · 2026-12-11..2026-12-12");
+    await tick();
+    assert.equal(f.textRows().length, 4);
+});
+
+test("supports selecting verified dates through native sheets without the text input capability", async t => {
+    const f = fixture(t, [source("members", [["Arrivée", -36_000]])], { supportsInput: false });
+    f.open();
+    await tick();
+    f.choose(1);
+    f.press("Filtrer par date");
+    await tick();
+    assert.deepEqual(f.prompts[0].options, ["Toutes les dates", "2026-12-12"]);
+    assert.equal(f.textRows()[0].title, "Arrivée");
+    assert.equal(f.input(), undefined);
+});
+
+test("acknowledges only unread notifications on the displayed page, leaving other kinds and pages untouched", async t => {
+    const mentions = source("mentions", Array.from({ length: 8 }, (_, index) => ["Mention " + index, index]), true);
+    const relationships = source("relationships", [["Ami ajouté", 100, "Camille"]], true);
+    const voice = source("voice", [["Arrivée dans l’appel", 110]]);
+    const f = fixture(t, [mentions, relationships, voice]);
+    f.open();
+    await tick();
+    assert.ok(f.newest().sections.some(section => section.text === "9 événements non lus"));
+    assert.doesNotMatch(f.textRows()[0].text, /Non lu/u);
+    f.press("Non lus uniquement");
+    await tick();
+    assert.deepEqual(f.textRows().map(row => row.title),
+        ["Ami ajouté", "Mention 7", "Mention 6", "Mention 5", "Mention 4", "Mention 3"]);
+
+    f.press("Marquer les événements affichés comme lus");
+    await tick();
+    assert.equal(relationships.records[0].unread, false);
+    assert.deepEqual(mentions.records.map(entry => entry.unread), [true, true, true, false, false, false, false, false]);
+    assert.deepEqual(f.textRows().map(row => row.title), ["Mention 2", "Mention 1", "Mention 0"]);
+    f.press(exportTitle);
+    await tick();
+    assert.deepEqual(f.downloads[0].text.trimEnd().split("\r\n").map(line => line.split("\t")[2]), ["Mention 2", "Mention 1", "Mention 0"]);
+});
+
+test("does not commit read acknowledgments from stale views or export notifications already read during consent", async t => {
+    const mentions = source("mentions", [["Mention", 3]], true);
+    const f = fixture(t, [mentions]);
+    f.open();
+    await tick();
+    mentions.cached = false;
+    f.press("Marquer les événements affichés comme lus");
+    await tick();
+    assert.equal(mentions.records[0].unread, true);
+
+    mentions.cached = true;
+    const cache = Promise.withResolvers();
+    mentions.nextRead = cache.promise;
+    f.press("Marquer les événements affichés comme lus");
+    f.newest().onClose();
+    cache.resolve();
+    await tick();
+    assert.equal(mentions.records[0].unread, true);
+
+    f.open();
+    await tick();
+    f.press("Non lus uniquement");
+    await tick();
+    const consent = Promise.withResolvers();
+    f.deferChoice(consent.promise);
+    f.press(exportTitle);
+    await tick();
+    assert.equal(f.prompts.at(-1).title, exportTitle);
+    mentions.records[0].unread = false;
+    consent.resolve(0);
+    await tick();
+    assert.deepEqual(f.downloads, []);
+    assert.match(f.toasts.at(-1), /marqués comme lus/u);
 });

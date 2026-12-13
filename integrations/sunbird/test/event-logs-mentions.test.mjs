@@ -1293,19 +1293,25 @@ test("projects only cache-confirmed metadata and explicit deletion markers into 
     }
     await f.flush();
     const snapshot = await f.descriptor.timeline(account);
-    assert.deepEqual(snapshot.rows, Array(2).fill({ title: "Mention directe", at: time }));
+    assert.deepEqual(snapshot.rows.map(({ title, at }) => ({ title, at })), Array(2).fill({ title: "Mention directe", at: time }));
+    assert.ok(snapshot.rows.every(row => row.unread()));
     assert.equal(await snapshot.verify(), true);
     assert.ok(!JSON.stringify(snapshot.rows).includes(privateFixture));
+    snapshot.rows[0].markRead();
+    f.run("afficher");
+    f.click("Mentions non lues");
+    assert.equal(f.last().sections.filter(row => row.text?.startsWith("Mention directe ·")).length, 1);
 
     f.removeCached();
     assert.equal(await snapshot.verify(), false);
     const remaining = await f.descriptor.timeline(account);
-    assert.deepEqual(remaining.rows, [{ title: "Mention directe", at: time }]);
+    assert.deepEqual(remaining.rows.map(({ title, at }) => ({ title, at })), [{ title: "Mention directe", at: time }]);
     clock += 1000;
     f.pushDelete(gone);
     f.removeCached(gone.id);
     assert.equal(remaining.current(), false);
-    assert.deepEqual((await f.descriptor.timeline(account)).rows, [{ title: "Mention supprimée", at: clock }]);
+    const deleted = await f.descriptor.timeline(account);
+    assert.deepEqual(deleted.rows.map(({ title, at }) => ({ title, at })), [{ title: "Mention supprimée", at: clock }]);
     f.owner(another);
     assert.equal(await f.descriptor.timeline(account), undefined);
 });

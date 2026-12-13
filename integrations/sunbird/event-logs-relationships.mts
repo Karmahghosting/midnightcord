@@ -13,7 +13,7 @@ type Row = { owner: unknown; count: unknown; id: unknown; type: unknown; name: u
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
-type JournalEntry = Relationship & { id: string; at: number; removed: boolean; };
+type JournalEntry = Relationship & { id: string; at: number; removed: boolean; unread: boolean; };
 type Filter = "all" | "friends" | "requests" | "blocks";
 type Journal = {
     account: string;
@@ -298,7 +298,7 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
                 expected.baseline.set(id, verified);
                 if (previous?.type === verified.type) return;
             }
-            expected.entries.unshift({ ...verified, id, at, removed });
+            expected.entries.unshift({ ...verified, id, at, removed, unread: true });
             if (expected.entries.length > maxEntries) expected.entries.pop();
         } catch { }
         finally { if (expected.pending.get(id) === ticket) expected.pending.delete(id); }
@@ -315,7 +315,8 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
                 at: entry.at, title: lifecycleLabels[entry.type][entry.removed ? "removed" : "added"], detail: entry.name
             }),
             () => current(expected), entry => expected.entries.includes(entry),
-            async entries => await ownsCache(expected.account) ? entries : undefined);
+            async entries => await ownsCache(expected.account) ? entries : undefined,
+            { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } });
     };
     return { title, dispose, timeline, buttons: [{ label: title, onPress: browse }] };
 }

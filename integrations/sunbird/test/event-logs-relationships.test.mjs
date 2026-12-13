@@ -290,9 +290,10 @@ test("the unified timeline publishes confirmed relationship summaries only for t
 
     assert.equal(await f.plugin.timeline(secondOwner), undefined);
     const snapshot = await f.plugin.timeline(owner);
-    assert.deepEqual(snapshot.rows, [{
+    assert.deepEqual(snapshot.rows.map(({ at, title, detail }) => ({ at, title, detail })), [{
         at: Date.parse("2026-12-12T12:00:00Z"), title: "Ami ajouté", detail: "Mina"
     }]);
+    assert.equal(snapshot.rows[0].unread(), true);
     assert.equal(await snapshot.verify(), true);
     f.setCacheOwner(secondOwner);
     assert.equal(await snapshot.verify(), false);

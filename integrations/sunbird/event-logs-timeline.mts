@@ -15,9 +15,11 @@ const categories = {
 };
 type Category = keyof typeof categories;
 type Summary = { at: number; title: string; detail?: string; };
+type TimelineRow = Summary & { unread?(): boolean; markRead?(): void; };
+type ReadState<Entry> = { unread(entry: Entry): boolean; markRead(entry: Entry): void; };
 type Snapshot = {
     category: Category;
-    rows: readonly Summary[];
+    rows: readonly TimelineRow[];
     current(): boolean;
     verify(): Promise<boolean>;
 };
@@ -29,7 +31,8 @@ export async function makeEventTimelineSnapshot<Entry>(
     project: (entry: Entry) => Summary,
     currentSource: () => boolean,
     contains: (entry: Entry) => boolean,
-    authorize: (entries: readonly Entry[]) => Promise<readonly Entry[] | undefined>
+    authorize: (entries: readonly Entry[]) => Promise<readonly Entry[] | undefined>,
+    readState?: ReadState<Entry>
 ): Promise<Snapshot | undefined> {
     const currentEntries = (list: readonly Entry[]) => currentSource() && list.every(contains);
     if (!entries.length || !currentEntries(entries)) return;
@@ -37,7 +40,13 @@ export async function makeEventTimelineSnapshot<Entry>(
     if (!available?.length || !currentEntries(available)) return;
     return {
         category,
-        rows: available.map(project),
+        rows: available.map(entry => ({
+            ...project(entry),
+            ...(readState && {
+                unread: () => currentEntries([entry]) && readState.unread(entry),
+                markRead() { if (currentEntries([entry])) readState.markRead(entry); }
+            })
+        })),
         current: () => currentEntries(available),
         async verify() {
             if (!currentEntries(available)) return false;
@@ -72,18 +81,39 @@ interface Host {
     };
 }
 
-type ViewOptions = { category?: Category; page: number; query: string; };
+type Period = { start: number; end: number; label: string; };
+type ViewOptions = { category?: Category; page: number; query: string; period?: Period; dateInput?: boolean; unreadOnly?: boolean; };
 type View = ViewOptions & { scope: Scope; snapshots: Snapshot[]; opened?: Page; busy?: boolean; };
 const pageSize = 6;
 const maxQueryLength = 128;
 const maxExportBytes = 128 * 1024;
 const exportTitle = "Exporter les événements filtrés";
 const categoryTitle = "Filtrer par catégorie";
+const periodTitle = "Filtrer par date";
+const dateInputLabel = "Date ou période en UTC";
+const markReadTitle = "Marquer les événements affichés comme lus";
+const maxCalendarDays = 7;
+const maxPeriodLength = 22;
+const dayMs = 86_400_000;
 const unsafeText = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
 const initial: ViewOptions = { page: 0, query: "" };
 
 function searchKey(value: string) {
     return value.normalize("NFKC").toLowerCase();
+}
+
+function parsePeriod(value: string): Period | undefined {
+    const match = /^(\d{4}-\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?(?![\s\S])/u.exec(value);
+    if (!match) return;
+    const startText = match[1];
+    const endText = match[2] ?? startText;
+    const parseDay = (day: string) => {
+        if (day.startsWith("0000-")) return;
+        const date = new Date(day + "T00:00:00Z");
+        if (Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day) return date.getTime();
+    };
+    const start = parseDay(startText), last = parseDay(endText);
+    if (start !== undefined && last !== undefined && start <= last) return { start, end: last + dayMs, label: value };
 }
 
 function exportField(value: string | undefined) {
@@ -171,19 +201,25 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         close();
         view = expected;
         const key = searchKey(expected.query);
-        const rows = expected.snapshots.flatMap(snapshot => snapshot.rows.map(summary => ({ ...summary, snapshot })))
-            .filter(({ title, detail, snapshot }) => (!expected.category || expected.category === snapshot.category)
-                && (!key || [title, detail, categories[snapshot.category]].some(value => value && searchKey(value).includes(key))))
+        const all = expected.snapshots.flatMap(snapshot => snapshot.rows.map(summary => ({ ...summary, snapshot })));
+        const unread = all.filter(row => row.unread?.()).length;
+        const searched = all.filter(row => (!expected.category || expected.category === row.snapshot.category)
+            && (!expected.unreadOnly || row.unread?.())
+            && (!key || [row.title, row.detail, categories[row.snapshot.category]].some(value => value && searchKey(value).includes(key))))
             .sort((left, right) => right.at - left.at);
+        const period = expected.period;
+        const rows = period ? searched.filter(row => row.at >= period.start && row.at < period.end) : searched;
         const last = Math.max(0, Math.ceil(rows.length / pageSize) - 1);
         const position = Math.min(expected.page, last);
-        const sections: Section[] = rows.slice(position * pageSize, (position + 1) * pageSize).map(row => ({
+        const displayed = rows.slice(position * pageSize, (position + 1) * pageSize);
+        const unseen = displayed.filter(row => row.unread?.() && row.markRead);
+        const sections: Section[] = displayed.map(row => ({
             type: "text", title: row.title,
-            text: [categories[row.snapshot.category], row.detail, new Date(row.at).toISOString()].filter(Boolean).join(" · ")
+            text: [categories[row.snapshot.category], row.detail, new Date(row.at).toISOString(), row.unread?.() && "Non lu"].filter(Boolean).join(" · ")
         }));
         if (!sections.length) sections.push({
             type: "text",
-            text: expected.query || expected.category ? "Aucun événement pour ce filtre."
+            text: expected.query || expected.category || period || expected.unreadOnly ? "Aucun événement pour ce filtre."
                 : "Aucun événement confirmé. Démarre les journaux souhaités dans les réglages Midnightcord."
         });
         if (ui.supportsRevocablePageInput === true) sections.push({
@@ -196,28 +232,62 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
                 goto({ page: 0, query: value.trim() });
             }
         });
+        if (ui.supportsRevocablePageInput === true && expected.dateInput) sections.push({
+            type: "input", label: dateInputLabel, initial: period?.label ?? "", maxLength: maxPeriodLength,
+            onSubmit(value) {
+                if (!current(expected)) return;
+                if (typeof value !== "string" || value.length > maxPeriodLength || unsafeText.test(value)) {
+                    return ui.toast?.("Saisis AAAA-MM-JJ ou AAAA-MM-JJ..AAAA-MM-JJ.");
+                }
+                const query = value.trim();
+                const range = parsePeriod(query);
+                if (query && !range) return ui.toast?.("Saisis une date ou une période UTC valide. Les deux dates sont incluses.");
+                goto({ page: 0, period: range });
+            }
+        });
+        if (unread) sections.push({ type: "text", text: unread === 1 ? "1 événement non lu" : `${unread} événements non lus` });
         const goto = (options: Partial<ViewOptions>) => {
             if (expected.busy) return;
-            const { scope, category, query } = expected;
-            void collect(scope, { category, query, page: position, ...options }, expected);
+            const { scope, category, query, unreadOnly, dateInput } = expected;
+            void collect(scope, { category, query, period, unreadOnly, dateInput, page: position, ...options }, expected);
         };
-        async function filter() {
-            if (!current(expected) || expected.busy) return;
-            const options = Object.keys(categories) as Category[];
+        async function pick(title: string, text: string, options: string[]) {
+            if (!current(expected) || expected.busy || pending) return;
             expected.busy = true;
-            let index: number;
             try {
-                index = await ask({
-                    title: categoryTitle, text: "Choisis les événements à afficher.",
-                    options: ["Toutes les catégories", ...options.map(category => categories[category])]
-                });
-            } catch { return; }
+                const index = await ask({ title, text, options });
+                if (current(expected) && Number.isInteger(index) && index >= 0 && index < options.length) return index;
+            } catch { }
             finally { expected.busy = false; }
-            if (!Number.isInteger(index) || index < 0 || index > options.length) return;
-            goto({ category: options[index - 1], page: 0 });
+        }
+        async function filter() {
+            const categoriesList = Object.keys(categories) as Category[];
+            const index = await pick(categoryTitle, "Choisis les événements à afficher.",
+                ["Toutes les catégories", ...categoriesList.map(category => categories[category])]);
+            if (index !== undefined) goto({ category: categoriesList[index - 1], page: 0 });
+        }
+        async function calendar() {
+            const days = [...new Set(searched.map(row => new Date(row.at).toISOString().slice(0, 10)))].slice(0, maxCalendarDays);
+            const options = ["Toutes les dates", ...days];
+            if (ui.supportsRevocablePageInput === true) options.push("Saisir une date ou une période…");
+            const guidance = ui.supportsRevocablePageInput === true
+                ? "Choisis une date UTC ou saisis deux dates incluses séparées par « .. »." : "Choisis une date UTC.";
+            const index = await pick(periodTitle, guidance, options);
+            if (index === undefined) return;
+            if (index > days.length) return goto({ dateInput: true });
+            goto({ dateInput: false, page: 0, period: index ? parsePeriod(days[index - 1]) : undefined });
+        }
+        async function markDisplayed() {
+            if (!current(expected) || expected.busy || pending || !unseen.length) return;
+            expected.busy = true;
+            try {
+                if (!await verify(expected, [...new Set(unseen.map(row => row.snapshot))])) return;
+                for (const row of unseen) if (row.unread?.()) row.markRead?.();
+            } finally { expected.busy = false; }
+            goto({ page: expected.unreadOnly ? 0 : position });
         }
         async function save() {
-            if (!offer || expected.busy || exportInFlight || !rows.length || !current(expected)) return;
+            if (!offer || expected.busy || exportInFlight || pending || !rows.length || !current(expected)) return;
             const contributing = [...new Set(rows.map(row => row.snapshot))];
             expected.busy = true;
             exportInFlight = true;
@@ -229,6 +299,9 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
                     options: ["Continuer vers l’enregistrement", "Annuler"]
                 });
                 if (choice !== 0 || !await verify(expected, contributing)) return;
+                if (expected.unreadOnly && rows.some(row => !row.unread?.())) {
+                    return ui.toast?.("Des événements ont été marqués comme lus. Actualise le filtre avant de l’exporter.");
+                }
                 const lines = rows.map(row => [new Date(row.at).toISOString(), categories[row.snapshot.category],
                     exportField(row.title), exportField(row.detail)].join("\t"));
                 bytes = encodeSunbirdText(lines.join("\r\n") + "\r\n", maxExportBytes);
@@ -255,8 +328,14 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         const buttons: Button[] = [
             { label: "Actualiser", onPress() { goto({}); } },
             { label: expected.category ? categoryTitle + " · " + categories[expected.category] : categoryTitle,
-                onPress() { void filter(); } }
+                onPress() { void filter(); } },
+            { label: period ? periodTitle + " · " + period.label : periodTitle, onPress() { void calendar(); } }
         ];
+        if (unread || expected.unreadOnly) buttons.push({
+            label: expected.unreadOnly ? "Afficher tous les événements" : "Non lus uniquement",
+            onPress() { goto({ unreadOnly: !expected.unreadOnly, page: 0 }); }
+        });
+        if (unseen.length) buttons.push({ label: markReadTitle, onPress() { void markDisplayed(); } });
         if (expected.query) buttons.push({ label: "Effacer la recherche", onPress() { goto({ page: 0, query: "" }); } });
         if (position > 0) buttons.push({ label: "Plus récents", onPress() { goto({ page: position - 1 }); } });
         if (position < last) buttons.push({ label: "Plus anciens", onPress() { goto({ page: position + 1 }); } });

@@ -791,6 +791,9 @@ export function registerEventLogsMentions(host: Host) {
             if (!live.length) return await verifyMessageLogScope(logStore, expected.scope) ? candidates : undefined;
             const verified = await readExportWitnesses(expected.scope, live);
             return verified && candidates.filter(({ entry, deletedAt }) => deletedAt !== undefined || verified.has(entry.id));
+        }, {
+            unread: ({ entry }) => entry.unread,
+            markRead({ entry }) { entry.unread = false; }
         });
     };
 
