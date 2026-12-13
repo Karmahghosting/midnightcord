@@ -340,7 +340,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(reverseImageSearch, "reverseImageSearchEnabled");
     const revealAllSpoilers = registerRevealAllSpoilers(pluginHost, preferences.RevealAllSpoilers);
     addModule(revealAllSpoilers, "revealAllSpoilersEnabled");
-    const moreUserTags = registerMoreUserTags(withMessage(pluginHost, "moreUserTagsEnabled", "header"), preferences.MoreUserTags);
+    const moreUserTags = registerMoreUserTags(withMessage({ ...pluginHost, stores: host.stores }, "moreUserTagsEnabled", "header"), preferences.MoreUserTags);
     addModule(moreUserTags, "moreUserTagsEnabled");
     const pinIcon = registerPinIcon(withMessage(pluginHost, "pinIconEnabled", "header"), preferences.PinIcon);
     addModule(pinIcon, "pinIconEnabled");

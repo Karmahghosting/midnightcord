@@ -18,6 +18,7 @@ const messageId = "723456789012345678";
 const foreignMessage = "823456789012345678";
 const hiddenMessage = "923456789012345678";
 const forgedMessage = "923456789012345679";
+const moderatorRole = "923456789012345680";
 const timestamp = new Date(2026, 11, 12, 12, 34, 56, 789).toISOString();
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 
@@ -36,7 +37,7 @@ const { outputFiles } = await build({
 
 function start(t, initialSettings, { direct = false, approveJournal = false, readProfile, diagnose = false } = {}) {
     const db = new DatabaseSync(":memory:");
-    for (const table of ["meta", "guilds", "channels", "messages"]) {
+    for (const table of ["meta", "guilds", "channels", "messages", "members"]) {
         db.exec(`CREATE TABLE ${table} (k TEXT NOT NULL PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID`);
     }
     function put(table, k, row) {
@@ -48,7 +49,8 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
     put("guilds", guild.padStart(20, "0"), { id: guild, properties: { id: guild } });
     for (const id of [channel, otherChannel]) {
         put("channels", key(activeGuild ?? "0", id), {
-            id, guild_id: activeGuild, type: direct ? 1 : 0, nsfw: false, ...(direct && { recipients: [{ id: author }] })
+            id, guild_id: activeGuild, type: direct ? 1 : 0, nsfw: false,
+            ...(direct ? { recipients: [{ id: author }] } : { permission_overwrites: [] })
         });
     }
 
@@ -142,6 +144,13 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
         get redraws() { return redraws; },
         emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event, true); },
         setCacheOwner(value) { put("meta", "me", { id: value }); },
+        assignModeratorRole() {
+            put("guilds", guild.padStart(20, "0"), {
+                id: guild, properties: { id: guild, owner_id: account },
+                roles: [{ id: guild, permissions: "1024" }, { id: moderatorRole, permissions: "8192" }]
+            });
+            put("members", key(guild, author), { user_id: author, roles: [moderatorRole] });
+        },
         message(id, content, { room = channel, ...fields } = {}) {
             const message = {
                 id, timestamp, channel_id: room, guild_id: activeGuild, content, type: 0, author: { id: author }, ...fields
@@ -216,6 +225,18 @@ test("the built Desktop bundle renders opted-in pronouns in the native header fr
     assert.deepEqual(await f.draw(foreignMessage, "header"), []);
     assert.deepEqual(await f.draw(hiddenMessage, "header"), []);
     assert.deepEqual(calls, [[account, `/users/${author}/profile?with_mutual_guilds=false&guild_id=${guild}`]]);
+});
+
+test("the built Desktop bundle labels the verified moderator in the native message header", async t => {
+    const f = start(t, { moreUserTagsEnabled: true, moreUserTagsTextModerator: "Équipe" });
+    f.message(messageId, "Message de vérification");
+    f.message(foreignMessage, "Autre salon", { room: otherChannel });
+    f.assignModeratorRole();
+    assert.equal(f.schema.moreUserTagsShowModerator.type, "switch");
+    assert.deepEqual(await f.draw(messageId, "header"), [{ text: "Équipe" }]);
+    assert.deepEqual(await f.draw(foreignMessage, "header"), []);
+    f.switchTo(otherAccount);
+    assert.deepEqual(await f.draw(messageId, "header"), []);
 });
 
 test("the built Desktop bundle measures actual native renders and outgoing transforms from the diagnostic settings", async t => {

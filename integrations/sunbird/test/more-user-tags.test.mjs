@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { registerMoreUserTags } from "../more-user-tags.mts";
@@ -16,12 +17,13 @@ function context(fields = {}) {
     return { messageId, message: { id: messageId, type: 0, author: { id: webhookId }, webhook_id: webhookId, ...fields } };
 }
 
-function fixture(preferences, nativeHeader) {
-    let schema, accessory, unload;
+function fixture(preferences, nativeHeader, capabilities = {}) {
+    let schema, accessory, unload, accountChanged;
     let removed = 0;
     let updated = 0;
     const settings = {};
     const module = registerMoreUserTags({
+        stores: capabilities.stores,
         settings: {
             define(definitions) {
                 schema = definitions;
@@ -30,6 +32,7 @@ function fixture(preferences, nativeHeader) {
             }
         },
         ui: {
+            currentPlace: capabilities.currentPlace,
             ...(nativeHeader !== undefined && { isNativeDesktopMessageAccessory: true, supportsMessageAccessoryHeader: nativeHeader }),
             addMessageAccessory(options) {
                 accessory = options;
@@ -38,10 +41,11 @@ function fixture(preferences, nativeHeader) {
                 return remove;
             }
         },
+        onAccountSwitch(handler) { accountChanged = handler; },
         onUnload(handler) { unload = handler; }
     }, preferences);
     return {
-        module, schema, accessory, unload, counts: () => ({ removed, updated }),
+        module, schema, accessory, unload, accountChanged, counts: () => ({ removed, updated }),
         set(key, value) { settings[key] = value; schema[key].onChange(); }
     };
 }
@@ -108,4 +112,120 @@ test("removes its own accessory exactly once and ignores stale rendering or upda
     view.set("moreUserTagsWebhookText", "Livraison");
     assert.equal(view.accessory.render(context()), null);
     assert.deepEqual(view.counts(), { removed: 1, updated: 0 });
+});
+
+const accountId = "456789012345678901";
+const channelId = "567890123456789012";
+const guildId = "678901234567890123";
+const roleId = "789012345678901234";
+const ownerId = "890123456789012345";
+const pad = id => id.padStart(20, "0");
+const key = (left, right) => pad(left) + ":" + pad(right);
+const viewChannel = 1n << 10n;
+
+function rolesFixture(t, preferences = {}, gate) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const put = {};
+    for (const table of ["meta", "channels", "guilds", "members", "messages"]) {
+        db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB)");
+        const insert = db.prepare("INSERT OR REPLACE INTO " + table + " VALUES (?, ?)");
+        put[table] = (id, fields) => insert.run(id, Buffer.from(JSON.stringify(fields)));
+    }
+
+    put.meta("me", { id: accountId });
+    const setChannel = (fields = {}) => put.channels(key(guildId, channelId),
+        { id: channelId, guild_id: guildId, type: 0, permission_overwrites: [], ...fields });
+    const setGuild = (fields = {}, permissions = "8192") => put.guilds(pad(guildId), {
+        properties: { id: guildId, owner_id: ownerId },
+        roles: [{ id: guildId, permissions: String(viewChannel) }, { id: roleId, permissions }], ...fields
+    });
+    const setMember = (fields = {}) => put.members(key(guildId, otherId), { user_id: otherId, roles: [roleId], ...fields });
+    const setMessage = (fields = {}) => put.messages(key(channelId, messageId), {
+        id: messageId, channel_id: channelId, guild_id: guildId, type: 0, author: { id: otherId }, ...fields
+    });
+    setChannel();
+    setGuild();
+    setMember();
+    setMessage();
+    let place = { currentUserId: accountId, channelId, guildId };
+    const reads = [];
+    const f = fixture({ enabled: true, ...preferences }, true, {
+        currentPlace: () => place,
+        stores: { async sql(query, ...args) {
+            reads.push(args);
+            const bindings = Object.fromEntries(args.map((value, index) => ["?" + (index + 1), value]));
+            const rows = db.prepare(query).all(bindings);
+            await gate?.();
+            return rows;
+        } }
+    });
+    return { ...f, reads, setChannel, setGuild, setMember, setMessage,
+        setPlace(fields) { place = { ...place, ...fields }; },
+        render(fields = {}, context = {}) {
+            return f.accessory.render({ ...place, ...context, messageId,
+                message: { id: messageId, channel_id: channelId, guild_id: guildId, type: 0, author: { id: otherId }, ...fields } });
+        }
+    };
+}
+
+test("labels a verified message with the highest enabled moderation tag after channel overwrites", async t => {
+    const f = rolesFixture(t);
+    assert.equal(f.module.title, "MoreUserTags");
+    assert.deepEqual(await f.render(), { text: "Modo" });
+    f.setGuild({ }, String((1n << 28n) | (1n << 13n)));
+    assert.deepEqual(await f.render(), { text: "Staff" });
+    f.set("moreUserTagsTextModerator", "Modération");
+    f.setChannel({ permission_overwrites: [{ id: roleId, type: 0, allow: "0", deny: String(1n << 28n) }] });
+    assert.deepEqual(await f.render(), { text: "Modération" });
+    f.setChannel({ permission_overwrites: [{ id: otherId, type: 1, allow: String(1n << 40n), deny: String((1n << 28n) | (1n << 13n)) }] });
+    assert.deepEqual(await f.render(), { text: "Modo chat" });
+    f.setGuild({}, String(1n << 3n));
+    assert.deepEqual(await f.render(), { text: "Admin" });
+    f.setGuild({ properties: { id: guildId, owner_id: otherId } });
+    assert.deepEqual(await f.render(), { text: "Propriétaire" });
+    f.set("moreUserTagsShowOwner", false);
+    assert.equal(await f.render(), null);
+    assert.equal(f.reads.every(args => args[0] === accountId && args[6] === otherId && args[8] === messageId), true);
+});
+
+test("ignores deleted, hidden, mismatched and unavailable sources and timed-out moderators", async t => {
+    const f = rolesFixture(t, { dontShowForBots: true });
+    assert.equal(await f.render({ author: { id: otherId, bot: true } }), null);
+    assert.equal(await f.render({}, { currentUserId: ownerId }), null);
+    assert.equal(await f.render({ guild_id: roleId }), null);
+    assert.equal(f.reads.length, 0);
+    for (const flag of [{ deleted: true }, { flags: 64 }, { webhook_id: webhookId }, { author: { id: ownerId } }]) {
+        f.setMessage(flag);
+        assert.equal(await f.render(), null);
+    }
+    f.setMessage();
+    f.setMember({ communication_disabled_until: "2099-01-01T00:00:00Z" });
+    assert.equal(await f.render(), null);
+    f.setMember({ roles: [ownerId] });
+    assert.equal(await f.render(), null);
+    f.setMember();
+    f.setChannel({ permission_overwrites: [{ id: guildId, type: 0, allow: "0", deny: String(viewChannel) }] });
+    assert.equal(await f.render(), null);
+    f.setChannel({ hidden: true });
+    assert.equal(await f.render(), null);
+    f.setChannel();
+    assert.deepEqual(await f.render(), { text: "Modo" });
+});
+
+test("coalesces repeated renders and discards role labels on account switch or leaving the channel", async t => {
+    const gate = Promise.withResolvers();
+    const f = rolesFixture(t, {}, () => gate.promise);
+    const first = f.render();
+    assert.equal(f.render(), first);
+    assert.equal(f.reads.length, 1);
+    f.setPlace({ channelId: webhookId });
+    gate.resolve();
+    assert.equal(await first, null);
+
+    f.setPlace({ channelId });
+    const second = f.render();
+    f.accountChanged(ownerId);
+    assert.equal(await second, null);
+    assert.equal(await f.render(), null);
 });
