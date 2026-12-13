@@ -32,6 +32,7 @@ const { includesSunbirdPreferences } = (Reflect.get(preferencesModule, "default"
 
 const title = "Synchronisation Cloud directe";
 const historyTitle = "Historique Cloud";
+const showHistoryTitle = "Consulter l’historique Cloud";
 const manageTitle = "Gérer les sauvegardes Cloud";
 const pauseTitle = "Mettre la synchronisation en pause";
 const unlinkTitle = "Dissocier cet appareil";
@@ -131,6 +132,10 @@ function sameRememberedAssociation(expected: SunbirdCloudProfile, profile: Sunbi
 
 function sameResumeProfile(expected: SunbirdCloudProfile, profile: SunbirdCloudProfile | undefined): profile is SunbirdCloudProfile {
     return sameRememberedAssociation(expected, profile) && profile.paused === expected.paused;
+}
+
+function versionLabel(entry: CloudManifestEntry) {
+    return "v" + entry.version + " · " + entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
 }
 
 export function registerSunbirdCloudDirect<Baseline>(
@@ -1078,7 +1083,6 @@ export function registerSunbirdCloudDirect<Baseline>(
         if (current.actionOpen) return;
         current.actionOpen = true;
         const active = () => isCurrent(current);
-        const versionLabel = (entry: CloudManifestEntry) => "v" + entry.version + " · " + entry.updatedAt.slice(0, 16).replace("T", " ") + " UTC";
         try {
             await current.receiving;
             if (!active()) return;
@@ -1500,6 +1504,48 @@ export function registerSunbirdCloudDirect<Baseline>(
         } catch { if (isForeground()) status("Impossible de vérifier l’identité Cloud enregistrée."); }
     }
 
+    async function showRememberedHistory(accountId: string, profile: SunbirdCloudProfile, isForeground: () => boolean) {
+        if (!remembered) return;
+        const active = () => isForeground() && sameResumeProfile(profile, remembered.read(accountId));
+        const ownsProfile = async () => active() && await remembered.currentAccount() === accountId && active();
+        const quickCssOnly = isQuickCssOnlyMode(profile.mode);
+        let crypto: CloudSession | undefined;
+        try {
+            if (!active()) return;
+            const quickCssChoice = { key: "quickCss", label: "QuickCSS" } as const;
+            const choices = quickCssOnly ? [quickCssChoice] : [{ key: "settings", label: "Réglages" } as const, quickCssChoice];
+            const choice = await host.ui.showSheet({
+                title: historyTitle,
+                text: "Choisis la sauvegarde dont tu veux voir les versions.",
+                options: [...choices.map(item => item.label), "Annuler"]
+            });
+            const item = choices[choice];
+            if (!item || !await ownsProfile() || !active()) return;
+            crypto = createSunbirdCloudCrypto(await remembered.unlock(accountId, profile, active));
+            const cloud = createSunbirdCloudJsonClient(async (url, init) => {
+                if (init.method !== "GET") throw new SunbirdCloudJsonError("invalid_request");
+                if (!await ownsProfile() || !active()) throw new SunbirdCloudJsonError("credential_changed");
+                return host.fetch(url, init, active);
+            }, () => active() ? crypto?.getAuthorization() : null, undefined, quickCssOnly ? { quickCssOnly: "read" } : undefined);
+
+            const { entries } = await cloud.getManifest();
+            if (!await ownsProfile() || !active()) return;
+            const latest = entries.find(entry => entry.key === item.key);
+            let description = "Aucune sauvegarde disponible pour cet élément.";
+            if (latest) {
+                const history = await cloud.getHistory(item.key, active);
+                if (!await ownsProfile() || !active()) return;
+                const previous = history.filter(entry => entry.version < latest.version).map(versionLabel);
+                description = "Version actuelle · " + versionLabel(latest) + "\n\n" + (previous.join("\n") || "Aucune version précédente.");
+            }
+            crypto.close();
+            crypto = undefined;
+            await host.ui.showSheet({ title: historyTitle + " · " + item.label, text: description, options: ["Fermer"] });
+        } catch {
+            if (await ownsProfile().catch(() => false) && active()) status("Impossible de consulter l’historique Cloud.");
+        } finally { crypto?.close(); }
+    }
+
     async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
         const ticket = {};
@@ -1521,7 +1567,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const options = [
                 ...(primary ? [primary] : []), ...(associate ? [associate] : []),
                 ...(copySaved ? [copySaved] : []),
-                ...(profile ? [unlinkTitle, showIdentityTitle] : []), "Fermer"
+                ...(profile ? [unlinkTitle, showIdentityTitle, showHistoryTitle] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
             if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
@@ -1541,6 +1587,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await unlinkDevice(accountId, profile, canChoose);
             } else if (profile && accountId && selection === options.indexOf(showIdentityTitle)) {
                 await showRememberedIdentity(accountId, profile, canChoose);
+            } else if (profile && accountId && selection === options.indexOf(showHistoryTitle)) {
+                await showRememberedHistory(accountId, profile, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
             } else if (associate && selection === options.indexOf(associate)) {

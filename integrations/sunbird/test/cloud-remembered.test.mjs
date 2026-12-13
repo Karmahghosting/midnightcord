@@ -22,6 +22,7 @@ const startCommand = "midnightcord-cloud-direct";
 const recoveryKeyAction = "Copier la clé de récupération";
 const identityAction = "Vérifier l’identité Cloud";
 const unlinkAction = "Dissocier cet appareil";
+const historyAction = "Consulter l’historique Cloud";
 const library = { url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) };
 const blob = "af".repeat(278);
 const cloudKey = cloudCrypto.createCloudKey();
@@ -650,7 +651,7 @@ test("native Cloud settings can retry an unlock without replacing the identity o
 
     const setup = f.direct.openNativeSettings();
     const { sheet, choose } = f.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, "Fermer"]);
     await f.direct.openNativeSettings();
     assert.equal(f.prompts.length, 1);
     assert.equal(f.accesses.length, 1);
@@ -808,6 +809,73 @@ test("an obsolete protected link cannot show its Cloud identity after an asynchr
         assert.deepEqual(f.requests, [], change);
         assert.equal(f.direct.isActive(), false, change);
     }
+});
+
+test("native Cloud settings can read settings and QuickCSS history without resuming sync", async t => {
+    for (const [mode, key, keyName] of [["write", "settings", "Réglages"], ["cssOnly", "quickCss", "QuickCSS"]]) {
+        const latest = { ...entry, key, version: 2, etag: '"2-' + checksum + '"', updatedAt: "2026-12-12T00:00:00.000Z" };
+        const historyPath = "/v1/cloud/history/" + key;
+        const f = nativeRecovery(t, undefined, undefined, {
+            respond(path) {
+                assert.ok(path === manifestPath || path === historyPath);
+                const body = path === manifestPath ? { schema: 1, entries: [latest] } : { key, entries: [{ ...entry, key }] };
+                return { status: 200, ok: true, text: () => JSON.stringify(body) };
+            }
+        });
+        const profile = { ...f.stored, mode, paused: true };
+        f.storage.set(profileKey(owner), profile);
+        f.allowUnlock();
+
+        const open = f.direct.openNativeSettings();
+        const menu = f.prompts.at(-1);
+        menu.choose(menu.sheet.options.indexOf(historyAction));
+        await pause();
+        const picker = f.prompts.at(-1);
+        assert.deepEqual(picker.sheet.options, mode === "cssOnly" ? ["QuickCSS", "Annuler"] : ["Réglages", "QuickCSS", "Annuler"]);
+        assert.deepEqual(f.accesses, []);
+        picker.choose(picker.sheet.options.indexOf(keyName));
+        await pause();
+        const history = f.prompts.at(-1);
+        assert.equal(history.sheet.title, "Historique Cloud · " + keyName);
+        assert.match(history.sheet.text, /Version actuelle · v2 · 2026-12-12 00:00 UTC\n\nv1 · 2026-12-11 00:00 UTC/);
+        assert.deepEqual(history.sheet.options, ["Fermer"]);
+        history.choose(0);
+        await open;
+
+        assert.equal(f.direct.isActive(), false);
+        assert.deepEqual(f.storage.get(profileKey(owner)), profile);
+        assert.deepEqual(f.requests, [manifestPath, historyPath].map(path => ({ path, method: "GET", authorization })));
+    }
+});
+
+test("native Cloud history discards a pending manifest after the cached Discord account changes", async t => {
+    const started = Promise.withResolvers();
+    const respond = Promise.withResolvers();
+    let cached = owner;
+    const f = nativeRecovery(t, undefined, undefined, {
+        cached: async () => ({ id: cached }),
+        respond(path, response) {
+            assert.equal(path, manifestPath);
+            started.resolve();
+            return respond.promise.then(() => response);
+        }
+    });
+    const profile = { ...f.stored, paused: true };
+    f.storage.set(profileKey(owner), profile);
+    f.allowUnlock();
+    const open = f.direct.openNativeSettings();
+    const menu = f.prompts.at(-1);
+    menu.choose(menu.sheet.options.indexOf(historyAction));
+    await pause();
+    f.prompts.at(-1).choose(0);
+    await started.promise;
+    cached = other;
+    respond.resolve();
+    await open;
+    assert.equal(f.prompts.length, 2);
+    assert.deepEqual(f.requests, [{ path: manifestPath, method: "GET", authorization }]);
+    assert.equal(f.direct.isActive(), false);
+    assert.deepEqual(f.storage.get(profileKey(owner)), profile);
 });
 
 test("a delayed recovery-key unlock cannot disclose a key after account, storage, or session changes", async t => {
@@ -969,7 +1037,7 @@ test("native pause preserves one linked account and its signed Teams choices acr
     assert.deepEqual(restarted.requests, []);
     const failed = restarted.direct.openNativeSettings();
     const { sheet, choose } = restarted.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, "Fermer"]);
     assert.match(sheet.text, /en pause/);
     choose(0);
     await failed;
