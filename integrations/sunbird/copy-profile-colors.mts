@@ -23,7 +23,12 @@ interface Host {
     settings: { define(schema: {
         copyProfileColorsEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly copyProfileColorsEnabled: boolean; }; };
-    discord?: { get?(path: string): Promise<ProfileResponse>; };
+    discord?: {
+        foregroundUser?(): string | null;
+        getForForeground?(accountId: string, path: string): Promise<ProfileResponse>;
+        canReadForForeground?(path: string): boolean;
+        get?(path: string): Promise<ProfileResponse>;
+    };
     ui: {
         addMenuAction?(options: {
             target: "user";
@@ -66,9 +71,13 @@ function profileColors(value: unknown, userId: string) {
 
 export function registerCopyProfileColors(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { discord, ui } = host;
-    if (typeof discord?.get !== "function" || typeof ui.addMenuAction !== "function" || typeof ui.currentPlace !== "function"
+    const nativeForeground = typeof discord?.foregroundUser === "function" ? discord.foregroundUser.bind(discord) : undefined;
+    const getForForeground = typeof discord?.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
+    const legacyGet = !getForForeground && !nativeForeground && typeof discord?.get === "function" ? discord.get.bind(discord) : undefined;
+    const readProfile = getForForeground ?? (legacyGet && ((_accountId: string, path: string) => legacyGet(path)));
+    if (!readProfile || typeof ui.addMenuAction !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.copy !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
-    const get = discord.get.bind(discord);
+    const read = readProfile;
     const copy = ui.copy.bind(ui);
     const title = "Couleurs des profils";
     let active = true;
@@ -81,7 +90,7 @@ export function registerCopyProfileColors(host: Host, defaults: { enabled?: bool
     function foreground() {
         try {
             const id = ui.currentPlace?.().currentUserId;
-            if (isSnowflake(id)) return id;
+            if (isSnowflake(id) && (!nativeForeground || nativeForeground() === id)) return id;
         } catch { }
     }
 
@@ -94,10 +103,16 @@ export function registerCopyProfileColors(host: Host, defaults: { enabled?: bool
         const accountId = foreground();
         const userId = menuUser(context);
         if (!userId || !accountId || context.currentUserId !== accountId) return;
+        const path = `/users/${userId}/profile`;
         const ticket = pending = {};
         const current = () => active && pending === ticket && settings.copyProfileColorsEnabled === true && foreground() === accountId;
         try {
-            const response = await get(`/users/${userId}/profile`);
+            if (getForForeground && discord?.canReadForForeground?.(path) === false) {
+                if (current()) notice("Impossible de lire les couleurs du profil.");
+                return;
+            }
+            if (!current()) return;
+            const response = await read(accountId, path);
             if (!current()) return;
             if (response.ok !== true || response.status !== 200) return notice("Impossible de lire les couleurs du profil.");
             const text = profileColors(response.json(), userId);

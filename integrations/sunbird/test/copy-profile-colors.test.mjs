@@ -184,3 +184,43 @@ test("the module stays unavailable without a positively tracked account capabili
     assert.equal(f.start({ enabled: true }), undefined);
     assert.deepEqual(f.calls, []);
 });
+
+test("the verified runtime issues the read for the menu’s exact foreground account and never falls back", async () => {
+    const f = fixture();
+    const reads = [];
+    let owner = accountId;
+    let allowed = true;
+    f.host.discord.foregroundUser = () => owner;
+    f.host.discord.canReadForForeground = path => path === `/users/${userId}/profile` && allowed;
+    f.host.discord.getForForeground = async (account, path) => {
+        reads.push([account, path]);
+        if (reads.length === 2) throw new Error("session changed at dispatch");
+        return response();
+    };
+    f.start({ enabled: true });
+
+    owner = otherAccount;
+    assert.equal(f.action.visible(menuContext), false);
+    f.action.onPress(menuContext);
+    owner = accountId;
+    allowed = false;
+    f.action.onPress(menuContext);
+    await finish();
+    assert.deepEqual(reads, []);
+
+    allowed = true;
+    f.action.onPress(menuContext);
+    await finish();
+    f.action.onPress(menuContext);
+    await finish();
+    assert.deepEqual(reads, Array(2).fill([accountId, `/users/${userId}/profile`]));
+    assert.deepEqual(f.clipboard, ["Primary-color #000000, Secondary-Color #ab00ef"]);
+    assert.deepEqual(f.calls, []);
+});
+
+test("an SDK that identifies foreground accounts requires its matching scoped transport", () => {
+    const f = fixture();
+    f.host.discord.foregroundUser = () => accountId;
+    assert.equal(f.start({ enabled: true }), undefined);
+    assert.deepEqual(f.calls, []);
+});
