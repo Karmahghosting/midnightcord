@@ -77,7 +77,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         if (resetComposer) setComposerOpen(false);
     }
 
-    function open(context, view, fromSettings = false) {
+    function open(context, view, fromSettings = false, composerPress = false) {
         if (!active || (!fromSettings && stealth?.isHidden())) return;
         const accountReady = !usesForegroundUser || resolveSunbirdCommandAccount(accountLocation, {}) !== null;
         const revocable = supportsRevocablePages && accountReady
@@ -90,6 +90,8 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const generation = pageGeneration;
         const current = () => active && pageGeneration === generation && (fromSettings || !stealth?.isHidden());
         const go = next => { if (current()) open(context, next, fromSettings); };
+        let refreshView = () => go(view);
+        let anchoredHome;
         const mount = options => {
             if (!current()) return;
             settingsPage = fromSettings;
@@ -101,7 +103,22 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
                     settingsPage = false;
                     setComposerOpen(false);
                 };
-                const opened = revocable ? host.ui.openRevocablePage({ ...options, ...(composerOnClose && { onClose }) }) : host.ui.openPage(options);
+                let opened;
+                if (compactHome && composerPress && host.ui.supportsComposerPanelAnchor === true
+                    && typeof host.ui.showFloatingPanel === "function") {
+                    try {
+                        const anchored = host.ui.showFloatingPanel({
+                            ...options, anchor: "composer", width: 360, maxHeight: 300,
+                            minimizable: false, closable: false, onClose
+                        });
+                        if (typeof anchored?.close === "function") {
+                            opened = anchored;
+                            anchoredHome = anchored;
+                        } else release(anchored);
+                    } catch { }
+                }
+                if (!current()) return release(opened);
+                opened ??= revocable ? host.ui.openRevocablePage({ ...options, ...(composerOnClose && { onClose }) }) : host.ui.openPage(options);
                 if (!current()) return release(opened);
                 page = opened;
                 if (composerOnClose && !fromSettings) setComposerOpen(typeof opened?.revoke === "function" || typeof opened?.close === "function");
@@ -109,27 +126,38 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
                 if (current()) closePage();
             }
         };
-        if (!fromSettings) for (const module of modules) module.observeAccount?.(context, () => go(view));
+        if (!fromSettings) for (const module of modules) module.observeAccount?.(context, () => {
+            if (current()) refreshView();
+        });
         const forward = ({ packed, backpackHome, ...button }) => ({
             ...button, onPress(...args) { if (current()) return button.onPress(...args); }
         });
         if (compactHome && !fromSettings && !view) {
-            const buttons = modules.flatMap(module => module.buttons ?? []);
-            const packed = buttons.filter(button => button.packed).map(forward);
-            const shortcuts = buttons.filter(button => button.backpackHome).map(forward);
-            mount({
-                title: "Midnightcord Backpack",
-                sections: [
-                    ...(packed.length ? [{ type: "buttons", title: label("packed"), buttons: packed }] : []),
-                    { type: "buttons", buttons: [
-                        ...shortcuts,
-                        { label: label("backpackTools"), onPress: () => go({ tools: true }) },
-                        ...(readModuleState ? [{
-                            label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" })
-                        }] : [])
-                    ] }
-                ]
-            });
+            const home = () => {
+                const buttons = modules.flatMap(module => module.buttons ?? []);
+                const packed = buttons.filter(button => button.packed).map(forward);
+                const shortcuts = buttons.filter(button => button.backpackHome).map(forward);
+                return {
+                    title: "Midnightcord Backpack",
+                    sections: [
+                        ...(packed.length ? [{ type: "buttons", title: label("packed"), buttons: packed }] : []),
+                        { type: "buttons", buttons: [
+                            ...shortcuts,
+                            { label: label("backpackTools"), onPress: () => go({ tools: true }) },
+                            ...(readModuleState ? [{
+                                label: label("catalogue"), onPress: () => go({ filter: "all", order: "name" })
+                            }] : [])
+                        ] }
+                    ]
+                };
+            };
+            mount(home());
+            if (typeof anchoredHome?.update === "function") refreshView = () => {
+                try {
+                    if (anchoredHome.update(home())) return;
+                } catch { }
+                go(view);
+            };
             return;
         }
         const toolsOnly = view?.tools === true;
@@ -257,7 +285,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         label: "Backpack",
         onPress(context) {
             if (composerOpen) closePage();
-            else open(context);
+            else open(context, undefined, false, true);
         }
     });
     unsubscribePackedCount = management?.subscribePackedCount?.(count => {

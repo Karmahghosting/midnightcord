@@ -184,6 +184,67 @@ test("packing-capable composeurs open a compact shelf and preserve native tools 
     assert.equal(current().sections.flatMap(section => section.buttons ?? []).some(({ label }) => label === "Retour au Backpack"), false);
 });
 
+test("the compact Backpack uses an anchored panel only for a composer press", () => {
+    const { host, calls } = createHost();
+    const panels = [];
+    let runs = 0;
+    let onAccountSwitch;
+    let openSettings;
+    let refreshHome;
+    let packedLabel = "Signature";
+    let rejectAnchor = false;
+    host.onAccountSwitch = callback => { onAccountSwitch = callback; };
+    host.ui.supportsRevocablePageOnClose = host.ui.supportsComposerPanelAnchor = true;
+    host.ui.openRevocablePage = options => {
+        calls.pages.push(options);
+        return { revoke() { options.onClose(); } };
+    };
+    host.ui.showFloatingPanel = options => {
+        if (rejectAnchor) throw new Error("Missing composer layout");
+        const panel = {
+            options,
+            close() { options.onClose(); },
+            update(patch) { Object.assign(this.options, patch); return true; }
+        };
+        panels.push(panel);
+        return panel;
+    };
+    const dispose = registerBackpack(host, [{
+        title: "Signature",
+        observeAccount(_context, refresh) { refreshHome = refresh; },
+        get buttons() { return [{ packed: true, label: packedLabel, onPress() { runs++; } }]; }
+    }], undefined, () => true, {
+        packedShortcuts: true,
+        connect(open) { openSettings = open; }
+    });
+
+    calls.composer[0].onPress();
+    assert.equal(panels[0].options.anchor, "composer");
+    assert.equal(calls.pages.length, 0);
+    press(panels[0].options, "Signature");
+    packedLabel = "Signer";
+    refreshHome();
+    assert.equal(panels.length, 1);
+    assert.equal(panels[0].options.sections[0].buttons[0].label, "Signer");
+    panels[0].options.onClose();
+    press(panels[0].options, "Signer");
+    assert.equal(runs, 1);
+    calls.composer[0].onPress();
+    onAccountSwitch(null);
+    press(panels[1].options, "Signer");
+    assert.equal(runs, 1);
+
+    openSettings();
+    assert.equal(calls.pages.at(-1).title, "Modules de Midnightcord");
+    assert.equal(panels.length, 2);
+    rejectAnchor = true;
+    calls.composer[0].onPress();
+    assert.equal(calls.pages.at(-1).title, "Midnightcord Backpack");
+    press(calls.pages.at(-1), "Signer");
+    assert.equal(runs, 2);
+    dispose();
+});
+
 test("the native catalog sorts modules, refreshes live filters, and invalidates actions on an account change", () => {
     const { host, calls } = createHost();
     const switched = [];
