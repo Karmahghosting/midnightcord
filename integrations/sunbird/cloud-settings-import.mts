@@ -151,6 +151,7 @@ export function registerCloudSettingsImport(
     let pending: object | undefined;
     let pendingExport: { revoked: boolean; } | undefined;
     const cloudLocation = sunbirdAccountLocation(host);
+    const hasCloudLocation = typeof cloudLocation.currentPlace === "function";
     const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
 
     function isActiveAccount(userId: string | null) {
@@ -793,7 +794,7 @@ export function registerCloudSettingsImport(
         const ticket = pending = {};
         return {
             active: () => pending === ticket && isActiveAccount(accountId)
-                && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId,
+                && resolveSunbirdCommandAccount(cloudLocation, { currentUserId: accountId }) === accountId,
             finish() { if (pending === ticket) pending = undefined; }
         };
     }
@@ -824,7 +825,7 @@ export function registerCloudSettingsImport(
         try { preferences = quickCssOnly ? {} : readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
         catch { return reply("Le fichier de réglages est illisible."); }
 
-        const wasmIsActive = () => typeof host.ui.currentPlace === "function" && active();
+        const wasmIsActive = () => hasCloudLocation && active();
         const wasmPlans = !quickCssOnly && !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
@@ -838,7 +839,7 @@ export function registerCloudSettingsImport(
         let cssNotice = "";
         try {
             const css = readVencordExportQuickCss(exportData);
-            if (css !== undefined) cssPlan = prepareVencordQuickCssImport(host.themes, css, active);
+            if (css !== undefined) cssPlan = prepareVencordQuickCssImport(host.themes, css, active, accountId ?? undefined);
         } catch { cssNotice = "Le QuickCSS de l’export est invalide ou trop volumineux pour Sunbird."; }
         if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
         if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
@@ -925,14 +926,14 @@ export function registerCloudSettingsImport(
             + (needsRestart ? " Redémarre le plugin pour terminer l’application." : ""));
     }
 
-    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function"
+    const chooseLocalFile = typeof host.ui.chooseLocalFile === "function" && hasCloudLocation
         ? host.ui.chooseLocalFile.bind(host.ui) : undefined;
     const importExport = chooseLocalFile && async function () {
         if (unloaded) return;
         const reply = (message: string) => {
             try { host.ui.toast?.(message); } catch { }
         };
-        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        const accountId = resolveSunbirdCommandAccount(cloudLocation, {});
         const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Réessaie depuis le compte actif.");
         if (!restore) return;
         try {
@@ -950,20 +951,20 @@ export function registerCloudSettingsImport(
         }
     };
 
-    const selectVencordFiles = typeof host.ui.currentPlace === "function" && host.ui.chooseLocalFiles?.bind(host.ui);
-    const saveLocalFile = typeof host.ui.currentPlace === "function" && host.ui.offerFileDownload?.bind(host.ui);
+    const selectVencordFiles = hasCloudLocation && host.ui.chooseLocalFiles?.bind(host.ui);
+    const saveLocalFile = hasCloudLocation && host.ui.offerFileDownload?.bind(host.ui);
     const saveExport = saveLocalFile ? async function () {
         if (unloaded) return;
         const reply = (message: string) => {
             try { host.ui.toast?.(message); } catch { }
         };
-        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        const accountId = resolveSunbirdCommandAccount(cloudLocation, {});
         if (!isActiveAccount(accountId)) return reply("Compte Discord indisponible. Réessaie depuis le compte actif.");
         if (pendingExport || pending) return reply("Une sauvegarde ou une restauration locale est déjà en cours.");
 
         const ticket = pendingExport = { revoked: false };
         const active = () => pendingExport === ticket && !ticket.revoked && isActiveAccount(accountId)
-            && resolveSunbirdCommandAccount(host.ui, { currentUserId: accountId }) === accountId;
+            && resolveSunbirdCommandAccount(cloudLocation, { currentUserId: accountId }) === accountId;
         let bytes: Uint8Array | undefined;
         try {
             const themes = host.themes;
@@ -1017,7 +1018,7 @@ export function registerCloudSettingsImport(
         const reply = (message: string) => {
             try { host.ui.toast?.(message); } catch { }
         };
-        const accountId = resolveSunbirdCommandAccount(host.ui, {});
+        const accountId = resolveSunbirdCommandAccount(cloudLocation, {});
         const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Réessaie depuis le compte actif.");
         if (!restore || accountId === null) return;
         try {
@@ -1057,7 +1058,7 @@ export function registerCloudSettingsImport(
             const reply = (message: string) => {
                 try { context.reply(message); } catch { }
             };
-            const accountId = resolveSunbirdCommandAccount(host.ui, context);
+            const accountId = resolveSunbirdCommandAccount(cloudLocation, context);
             const restore = beginRestore(accountId, reply, "Compte Discord indisponible. Relance la commande depuis le compte actif.");
             if (!restore) return;
             try {
@@ -1090,7 +1091,7 @@ export function registerCloudSettingsImport(
                 label: "Copier mes réglages",
                 onPress() {
                     if (unloaded) return;
-                    const accountId = resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
+                    const accountId = resolveSunbirdCommandAccount(cloudLocation, { currentUserId: null });
                     host.ui.copy(JSON.stringify(exportLocalSettings(accountId), null, 2));
                     host.ui.toast?.("Réglages Midnightcord copiés.");
                 }

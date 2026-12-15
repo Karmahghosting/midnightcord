@@ -121,8 +121,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     const canRegisterCloud = typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function";
     const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
     const cloudLocation = sunbirdAccountLocation(host);
+    const hasCloudLocation = typeof cloudLocation.currentPlace === "function";
     const canRegisterCloudSync = canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
-        && typeof cloudLocation.currentPlace === "function" && typeof host.ui.toast === "function";
+        && hasCloudLocation && typeof host.ui.toast === "function";
     const definitions = {
         midnightcordPlugins: {
             type: "button", title: "Plugins Midnightcord",
@@ -134,20 +135,20 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
                 onPress() { openGifTeams?.(); }
             }
         }),
-        ...(canRegisterCloud && typeof host.ui.chooseLocalFile === "function" && typeof host.ui.currentPlace === "function" && {
+        ...(canRegisterCloud && typeof host.ui.chooseLocalFile === "function" && hasCloudLocation && {
             midnightcordImportExport: {
                 type: "button", title: "Importer un export",
                 onPress() { void importExport?.(); }
             }
         }),
-        ...(canRegisterCloud && typeof host.ui.offerFileDownload === "function" && typeof host.ui.currentPlace === "function" && {
+        ...(canRegisterCloud && typeof host.ui.offerFileDownload === "function" && hasCloudLocation && {
             midnightcordSaveExport: {
                 type: "button", title: "Enregistrer une sauvegarde JSON",
                 onPress() { void saveExport?.(); }
             }
         }),
         ...(canRegisterCloud && typeof host.ui.chooseLocalFiles === "function" && typeof host.ui.offerFileDownload === "function"
-            && typeof host.ui.currentPlace === "function" && {
+            && hasCloudLocation && {
             midnightcordVencordMigration: {
                 type: "button", title: "Migrer depuis Vencord",
                 onPress() { void migrateVencord?.(); }
@@ -355,8 +356,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(moreUserTags, "moreUserTagsEnabled");
     const pinIcon = registerPinIcon(withMessage(pluginHost, "pinIconEnabled", "header"), preferences.PinIcon);
     addModule(pinIcon, "pinIconEnabled");
-    const quickCss = registerQuickCss(pluginHost);
-    const quickCssEditor = registerQuickCssEditor(pluginHost);
+    const quickCssHost = { ...pluginHost, discord: host.discord };
+    const quickCss = registerQuickCss(quickCssHost);
+    const quickCssEditor = registerQuickCssEditor(quickCssHost);
     if (quickCss && quickCssEditor) quickCss.buttons.unshift(quickCssEditor);
     addModule(quickCss);
     let readCloudThemeSelection;

@@ -87,8 +87,10 @@ function fixture(t, {
         themes: cssSupported ? {
             supported: () => true,
             quickCss: () => css,
-            setQuickCss: canApplyCss ? (value, expected) => {
+            setQuickCss: canApplyCss ? (value, expected, expectedAccount) => {
                 assert.equal(expected, css);
+                assert.equal(expectedAccount, owner);
+                if (activeAccount !== expectedAccount) return false;
                 css = value;
                 writes.push(value);
                 return true;

@@ -93,8 +93,9 @@ async function fixture(t, { capable = true, ordinarySettings = false, foreground
         themes: {
             supported: () => true,
             quickCss: () => css,
-            setQuickCss(next, expected) {
+            setQuickCss(next, expected, expectedAccount) {
                 assert.equal(expected, css);
+                assert.equal(expectedAccount, account);
                 cssWrites++;
                 css = next;
                 return true;

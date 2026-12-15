@@ -88,7 +88,8 @@ function previewQuickCss(css: string) {
 export function prepareVencordQuickCssImport(
     themes: Partial<SunbirdQuickCssHost> | undefined,
     css: string,
-    active: () => boolean
+    active: () => boolean,
+    accountId?: string
 ): QuickCssPlan | { kind: "unsupported" | "unchanged" | "failed"; } {
     if (typeof themes?.supported !== "function" || typeof themes.quickCss !== "function"
         || typeof themes.setQuickCss !== "function") return { kind: "unsupported" };
@@ -113,7 +114,7 @@ export function prepareVencordQuickCssImport(
     function replace(expected: string, value: string): ApplyOutcome {
         try {
             if (!active() || !supported() || read() !== expected || !active()) return "stale";
-            const applied = write(value, expected);
+            const applied = write(value, expected, accountId);
             if (!active()) return "stale";
             const current = read();
             if (!active()) return "stale";

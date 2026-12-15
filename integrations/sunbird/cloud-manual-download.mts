@@ -109,7 +109,12 @@ function getQuickCssHost(themes: DownloadOptions["themes"]) {
     return { supported, read: themes.quickCss.bind(themes), write: themes.setQuickCss.bind(themes) };
 }
 
-function prepareQuickCssDownload(host: NonNullable<ReturnType<typeof getQuickCssHost>>, css: string): SunbirdManualSettingsDownload | undefined {
+function prepareQuickCssDownload(
+    host: NonNullable<ReturnType<typeof getQuickCssHost>>,
+    css: string,
+    accountId: string | undefined,
+    active: () => boolean
+): SunbirdManualSettingsDownload | undefined {
     const original = host.read();
     if (typeof original !== "string" || (original.trim() ? original : "") === css) return;
     let preview = "Cette version contient une feuille vide. L’appliquer effacera le QuickCSS local.";
@@ -122,7 +127,7 @@ function prepareQuickCssDownload(host: NonNullable<ReturnType<typeof getQuickCss
     return {
         preview,
         isUnchanged: () => host.supported() && host.read() === original,
-        apply: () => ({ applied: host.write(css, original) && host.read() === css, needsRestart: false })
+        apply: () => ({ applied: active() && host.write(css, original, accountId) && active() && host.read() === css, needsRestart: false })
     };
 }
 
@@ -232,7 +237,7 @@ export async function runManualCloudDownload({
         } else if (quickCss) {
             css = await readSunbirdCloudJsonQuickCss(cloud, session, entry);
             if (!active()) return;
-            plan = prepareQuickCssDownload(quickCss, css);
+            plan = prepareQuickCssDownload(quickCss, css, accountId, activeForSelection);
         }
         if (!wasmPlans.length && !plan) {
             if (wasm) return ui.toast("Aucun réglage Rust à restaurer. Vérifie les réglages de la sauvegarde et les autorisations dans Backpack.");

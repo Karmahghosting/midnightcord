@@ -784,17 +784,20 @@ test("voice arrival notices and invite pauses are available from the bundled nat
     assert.deepEqual(f.sheets, []);
 });
 
-test("the built desktop bundle opens the native QuickCSS editor and applies an explicitly confirmed draft", async () => {
+test("the built desktop bundle binds a confirmed QuickCSS draft to its foreground account without a current channel", async () => {
     let activeCss = ".example { color: red; }";
+    let activeAccount = account;
+    let switchAtCommit = false;
     const calls = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
-        cacheUi: true, nativePageInput: true,
+        cacheUi: true, nativePageInput: true, currentPlaceAvailable: false, foregroundUser: () => activeAccount,
         themes: {
             supported() { return true; },
             quickCss() { return activeCss; },
-            setQuickCss(css, expected) {
-                calls.push({ css, expected });
-                if (activeCss !== expected) return false;
+            setQuickCss(css, expected, expectedAccount) {
+                calls.push({ css, expected, expectedAccount });
+                if (switchAtCommit) activeAccount = "223456789012345678";
+                if (activeCss !== expected || activeAccount !== expectedAccount) return false;
                 activeCss = css;
                 return true;
             }
@@ -809,7 +812,17 @@ test("the built desktop bundle opens the native QuickCSS editor and applies an e
     assert.deepEqual(calls, []);
     press("Appliquer le QuickCSS");
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls, [{ css: ".example { color: blue; }", expected: ".example { color: red; }" }]);
+    assert.deepEqual(calls, [{ css: ".example { color: blue; }", expected: ".example { color: red; }", expectedAccount: account }]);
+
+    f.descriptor.quickCssEditor.onPress();
+    press("Ligne 1");
+    press("Modifier cette ligne");
+    f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit(".example { color: green; }");
+    switchAtCommit = true;
+    press("Appliquer le QuickCSS");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls.at(-1), { css: ".example { color: green; }", expected: ".example { color: blue; }", expectedAccount: account });
+    assert.equal(activeCss, ".example { color: blue; }");
 });
 
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
@@ -1184,6 +1197,32 @@ test("the built desktop bundle imports a Vencord export from native settings wit
     assert.match(f.sheets[0].text, /désactivé → activé/);
     assert.equal(f.values.previewMessageEnabled, true);
     assert.deepEqual(f.queryCalls, []);
+});
+
+test("native settings import QuickCSS for the pinned account on a host without commands or a current channel", async () => {
+    const data = new TextEncoder().encode(JSON.stringify({ quickCss: ".imported {}" }));
+    let activeCss = ".existing {}";
+    const attempts = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false, currentPlaceAvailable: false, foregroundUser: () => account,
+        async chooseLocalFile() { return data; },
+        themes: {
+            supported: () => true,
+            quickCss: () => activeCss,
+            setQuickCss(css, expected, expectedAccount) {
+                attempts.push({ css, expected, expectedAccount });
+                if (activeCss !== expected || expectedAccount !== account) return false;
+                activeCss = css;
+                return true;
+            }
+        }
+    });
+    f.descriptor.midnightcordImportExport.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.commands.size, 0);
+    assert.deepEqual(attempts, [{ css: ".imported {}", expected: ".existing {}", expectedAccount: account }]);
+    assert.equal(activeCss, ".imported {}");
+    assert.ok(data.every(byte => byte === 0));
 });
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {

@@ -452,7 +452,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const cachedAccountMatches = async () => {
                 try { return await remembered.currentAccount() === accountId; } catch { return false; }
             };
-            const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: isUploadOnly(profile.mode) });
+            const css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: isUploadOnly(profile.mode), accountId });
             if (isQuickCssOnlyMode(profile.mode) && !css) {
                 if (selection && canContinue(current)) status("La synchronisation du QuickCSS nécessite une version compatible de Sunbird.");
                 return "settled";
@@ -1147,7 +1147,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
             const settings = current.settings;
             const localSettings = settings ? { baseline: capture(current.uploadOnly, current.accountId) } : undefined;
-            const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status) : undefined;
+            const localCss = selected.key === "quickCss" ? prepareSunbirdQuickCss(host.themes, status, { accountId: current.accountId }) : undefined;
             if (selected.key === "quickCss" && !localCss) return status("Le QuickCSS local est indisponible.");
             const cssBeforeRestore = localCss && host.themes?.quickCss?.();
             const result = await restoreSunbirdCloudJsonRevision(current.cloud, current.crypto, latest, selected, active);
@@ -1280,7 +1280,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                     current.settingsCheckpoint?.progress.clear();
                     await current.settingsCheckpoint?.save();
                 } else if (current.css) {
-                    current.css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: current.uploadOnly });
+                    current.css = prepareSunbirdQuickCss(host.themes, status, { uploadOnly: current.uploadOnly, accountId: current.accountId });
                     current.cssCheckpoint?.progress.clear();
                     await current.cssCheckpoint?.save();
                 }
@@ -1317,7 +1317,7 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     async function configure(current: Pairing, cloudKey: string, newKey = false) {
         const { accountId } = current;
-        const css = prepareSunbirdQuickCss(host.themes, status);
+        const css = prepareSunbirdQuickCss(host.themes, status, { accountId });
         const uploadCss = host.prepareNonceSource ? prepareSunbirdQuickCss(host.themes, status, { uploadOnly: true }) : undefined;
         const modes: { label: string; kind: DirectMode; }[] = [];
         if (!newKey) {
@@ -1593,7 +1593,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                     recordSettingsUpload?.(result.snapshot.preferences, progress, baseline.value, true);
                 } else if (result.key === "quickCss" && cssBeforeRestore !== undefined) {
                     if (themes?.supported?.() !== true) throw new Error("Le QuickCSS local est indisponible.");
-                    const applied = themes.setQuickCss?.(result.css, cssBeforeRestore);
+                    const applied = themes.setQuickCss?.(result.css, cssBeforeRestore, accountId);
+                    if (!active()) return;
                     const css = themes.quickCss?.();
                     if (typeof css !== "string") throw new Error("Le QuickCSS local est indisponible.");
                     const normalized = css.trim() ? css : "";

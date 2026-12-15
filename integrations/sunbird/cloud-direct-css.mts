@@ -12,7 +12,7 @@ import type { SunbirdUploadItem } from "./cloud-upload-progress.mjs";
 export interface SunbirdQuickCssHost {
     supported(): boolean;
     quickCss(): string;
-    setQuickCss?(css: string, expected?: string): boolean;
+    setQuickCss?(css: string, expected: string, expectedAccount?: string): boolean;
 }
 
 interface Snapshot {
@@ -122,13 +122,14 @@ function prepareUploadOnlyQuickCss(themes: Partial<SunbirdQuickCssHost> | undefi
 export function prepareSunbirdQuickCss(
     themes: Partial<SunbirdQuickCssHost> | undefined,
     notify: (message: string) => void,
-    options: { uploadOnly?: boolean; } = {}
+    options: { uploadOnly?: boolean; accountId?: string; } = {}
 ): SyncQuickCss | undefined {
     if (options.uploadOnly) return prepareUploadOnlyQuickCss(themes, notify);
     if (typeof themes?.supported !== "function" || typeof themes.quickCss !== "function" || typeof themes.setQuickCss !== "function") return;
     const supported = themes.supported.bind(themes);
     const quickCss = themes.quickCss.bind(themes);
     const setQuickCss = themes.setQuickCss.bind(themes);
+    const { accountId } = options;
     let baseline: string;
     try {
         if (!supported()) return;
@@ -185,7 +186,7 @@ export function prepareSunbirdQuickCss(
             last = incoming;
             const action = checkpoint.progress.observe("quickCss", local, incoming.css, checkpoint.fresh ? baseline : undefined, true);
             if (action === "receive") {
-                if (!setQuickCss(incoming.css, rawLocal) || normalize(quickCss()) !== incoming.css) return;
+                if (!setQuickCss(incoming.css, rawLocal, accountId) || !isCurrent() || normalize(quickCss()) !== incoming.css) return;
                 checkpoint.progress.record("quickCss", incoming.css);
             } else if (action === "unverified" || action === "conflict") {
                 notify("Le QuickCSS a divergé. La feuille locale et la sauvegarde Cloud sont conservées.");
@@ -207,7 +208,9 @@ export function prepareSunbirdQuickCss(
             }
             if (!localEdited || !nonceSource) {
                 if (incoming.css !== null) {
-                    if (setQuickCss(incoming.css, rawLocal)) baseline = incoming.css;
+                    const applied = setQuickCss(incoming.css, rawLocal, accountId);
+                    if (!isCurrent()) return;
+                    if (applied) baseline = incoming.css;
                     else keepLocal(Boolean(nonceSource));
                 }
                 last = incoming;

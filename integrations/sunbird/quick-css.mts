@@ -4,12 +4,13 @@
  */
 
 import { decodeSunbirdCloudText } from "./cloud-crypto.mjs";
-import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
 
 const maxCssBytes = 256 * 1024;
 const title = "QuickCSS";
 interface Host {
+    discord?: { foregroundUser?(): string | null; };
     themes?: SunbirdQuickCssHost & {
         openThemesDir?(): void;
     };
@@ -21,7 +22,9 @@ interface Host {
             name: string;
             description: string;
             options: readonly { name: string; type: "attachment"; required: boolean; description: string; }[];
-            execute(args: string, context: { options?: Record<string, unknown>; reply(text: string): string; }): Promise<void>;
+            execute(args: string, context: {
+                currentUserId?: string | null; options?: Record<string, unknown>; reply(text: string): string;
+            }): Promise<void>;
         }): void;
     };
     ui: {
@@ -39,8 +42,10 @@ export function registerQuickCss(host: Host) {
     const { themes, ui } = host;
     if (!themes || typeof themes.supported !== "function" || typeof themes.quickCss !== "function") return;
     const themeApi = themes;
+    const accountLocation = sunbirdAccountLocation(host);
+    const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
     const setQuickCss = typeof themes.setQuickCss === "function" ? themes.setQuickCss.bind(themes) : undefined;
-    const chooseFile = setQuickCss && typeof ui.chooseLocalFile === "function" && typeof ui.currentPlace === "function"
+    const chooseFile = setQuickCss && typeof ui.chooseLocalFile === "function" && typeof accountLocation.currentPlace === "function"
         && typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function"
         && typeof ui.toast === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
 
@@ -58,7 +63,8 @@ export function registerQuickCss(host: Host) {
         if (!setQuickCss || !active || pending) return;
         const expected = generation;
         const current = () => active && expected === generation
-            && (account === undefined || resolveSunbirdCommandAccount(ui, { currentUserId: account }) === account);
+            && (account === undefined || resolveSunbirdCommandAccount(accountLocation, { currentUserId: account }) === account);
+        if (!current()) return;
         pending = true;
         try {
             if (!themeApi.supported()) return report("Le rendu de cette version de Sunbird ne prend pas en charge les thèmes.");
@@ -86,7 +92,9 @@ export function registerQuickCss(host: Host) {
                 options: [next ? "Appliquer" : "Effacer le QuickCSS", "Annuler"]
             });
             if (choice !== 0 || !current() || !themeApi.supported()) return;
-            if (!setQuickCss(next, previous)) return report("Le QuickCSS a changé pendant l’import. Relance l’opération.");
+            const applied = setQuickCss(next, previous, account);
+            if (!current()) return;
+            if (!applied) return report("Le QuickCSS a changé pendant l’import. Relance l’opération.");
             report(next ? "QuickCSS appliqué." : "QuickCSS effacé.");
         } catch {
             if (current()) report("Impossible d’appliquer la feuille QuickCSS.");
@@ -100,16 +108,21 @@ export function registerQuickCss(host: Host) {
         description: "Appliquer une feuille QuickCSS locale dans Sunbird",
         options: [{ name: "fichier", type: "attachment", required: true, description: "Feuille de style CSS locale" }],
         async execute(_args, context) {
+            const account = usesForegroundUser ? resolveSunbirdCommandAccount(accountLocation, { currentUserId: context.currentUserId }) : undefined;
+            if (account === null) {
+                context.reply("Compte Discord actif indisponible.");
+                return;
+            }
             await importCss(() => {
                 const file = context.options?.fichier;
                 if (file && typeof file === "object" && "filename" in file && typeof file.filename === "string"
                     && /\.css$/i.test(file.filename) && "data" in file && file.data instanceof Uint8Array) return file.data;
-            }, message => context.reply(message));
+            }, message => context.reply(message), account);
         }
     });
 
     const importLocal = chooseFile && function () {
-        const account = resolveSunbirdCommandAccount(ui, {});
+        const account = resolveSunbirdCommandAccount(accountLocation, {});
         const report = (message: string) => ui.toast?.(message);
         if (!account) return report("Compte Discord actif indisponible.");
         void importCss(() => chooseFile({ maxBytes: maxCssBytes }), report, account);

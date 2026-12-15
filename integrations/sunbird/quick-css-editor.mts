@@ -4,7 +4,7 @@
 import { maxSunbirdCloudQuickCssBytes } from "./cloud-json-client.mjs";
 import { prepareVencordQuickCssImport } from "./cloud-file-quickcss.mts";
 import type { SunbirdQuickCssHost } from "./cloud-direct-css.mjs";
-import { isSnowflake } from "./portable-settings.mjs";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 
 type Button = { label: string; danger?: boolean; onPress(): void; };
 type Section = { type: "code"; title: string; text: string; monospace: true; }
@@ -16,6 +16,7 @@ type Line = { text: string; ending: string; };
 type Document = { account: string; original: string; lines: Line[]; preferredEnding: string; };
 type View = { page?: MainPage; };
 type Host = {
+    discord?: { foregroundUser?(): string | null; };
     themes?: Partial<SunbirdQuickCssHost>;
     settings?: { define(schema: { quickCssEditor: { type: "button"; title: string; onPress(): void; }; }): unknown; };
     ui: {
@@ -60,12 +61,12 @@ function excerpt(line: string) {
 
 export function registerQuickCssEditor(host: Host) {
     const { ui, themes } = host;
+    const accountLocation = sunbirdAccountLocation(host);
     if (ui.supportsRevocablePageInput !== true || ui.supportsRevocablePageOnClose !== true
-        || typeof ui.openRevocablePage !== "function" || typeof ui.currentPlace !== "function" || typeof ui.showSheet !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof accountLocation.currentPlace !== "function" || typeof ui.showSheet !== "function"
         || typeof themes?.supported !== "function" || typeof themes.quickCss !== "function" || typeof themes.setQuickCss !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
-    const here = ui.currentPlace.bind(ui);
     const ask = ui.showSheet.bind(ui);
     const readCss = themes.quickCss.bind(themes);
     const supported = themes.supported.bind(themes);
@@ -78,10 +79,8 @@ export function registerQuickCssEditor(host: Host) {
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
     function account() {
         if (!active) return;
-        try {
-            const id = here().currentUserId;
-            if (isSnowflake(id) && (selectedAccount === undefined || selectedAccount === id)) return id;
-        } catch { }
+        const id = resolveSunbirdCommandAccount(accountLocation, {});
+        if (id && (selectedAccount === undefined || selectedAccount === id)) return id;
     }
 
     function current(expected: Document) { return draft === expected && account() === expected.account; }
@@ -187,7 +186,7 @@ export function registerQuickCssEditor(host: Host) {
             if (!supported() || readCss() !== expected.original || !current(expected)) {
                 return notice("Le QuickCSS a changé depuis l’ouverture de l’éditeur. Rouvre la feuille active.");
             }
-            const plan = prepareVencordQuickCssImport(themes, css, () => current(expected));
+            const plan = prepareVencordQuickCssImport(themes, css, () => current(expected), expected.account);
             if (plan.kind === "unchanged") {
                 dismiss();
                 return notice("La feuille QuickCSS est à jour.");
@@ -196,6 +195,7 @@ export function registerQuickCssEditor(host: Host) {
             const answer = await ask({ title, text: plan.preview, options: [css.trim() ? "Appliquer" : "Effacer le QuickCSS", "Annuler"] });
             if (answer !== 0 || !current(expected)) return;
             const applied = plan.apply();
+            if (!current(expected)) return;
             if (applied !== "applied") return notice("Le QuickCSS a changé ou son enregistrement a échoué. Rouvre la feuille active.");
             dismiss();
             notice(css.trim() ? "QuickCSS appliqué." : "QuickCSS effacé.");
