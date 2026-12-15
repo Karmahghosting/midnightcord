@@ -13,3 +13,8 @@ mod search;
 
 #[cfg(target_arch = "wasm32")]
 mod plugin;
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[path = "../../timestamp-picker/src/timestamp.rs"]
+mod timestamp;

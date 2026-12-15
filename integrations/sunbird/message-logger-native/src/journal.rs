@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::discord_timestamp::parse_timestamp;
 
 pub(crate) const MAX_MESSAGES: usize = 16;
+pub(crate) const ROOM_MESSAGES: usize = 64;
+const ROOM_EXCLUSIONS: usize = 128;
 pub(crate) const SESSION_DURATION: u64 = 30 * 60_000;
 const MAX_ENTRIES: usize = 48;
 
@@ -48,18 +50,20 @@ struct Tracked {
     latest: Version,
     deleted: bool,
     pending: Option<(u64, Change)>,
+    rendered_at: Option<u64>,
 }
 
 pub(crate) struct Journal {
     started: u64,
     tracked: BTreeMap<u64, Tracked>,
     next_token: u64,
+    excluded: BTreeSet<u64>,
     pub(crate) entries: VecDeque<Entry>,
 }
 
 impl Journal {
     pub(crate) fn new(started: u64) -> Self {
-        Self { started, tracked: BTreeMap::new(), next_token: 0, entries: VecDeque::new() }
+        Self { started, tracked: BTreeMap::new(), next_token: 0, excluded: BTreeSet::new(), entries: VecDeque::new() }
     }
 
     pub(crate) fn current(&self, now: u64) -> bool {
@@ -67,10 +71,41 @@ impl Journal {
     }
 
     pub(crate) fn follow(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
-        if !self.current(now) || self.tracked.contains_key(&message) || self.tracked.len() >= MAX_MESSAGES { return false; }
+        if !self.current(now) || self.tracked.contains_key(&message) || !self.has_capacity() { return false; }
+        self.excluded.remove(&message);
         self.add(Entry { message, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone() });
-        self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None });
+        self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
         true
+    }
+
+    pub(crate) fn wants_render(&self, message: u64) -> bool {
+        !self.tracked.contains_key(&message) && !self.excluded.contains(&message)
+    }
+
+    pub(crate) fn can_exclude(&self, message: u64, automatic: bool) -> bool {
+        !self.excluded.contains(&message)
+            && (automatic || self.tracked.contains_key(&message) || self.entries.iter().any(|entry| entry.message == message))
+    }
+
+    pub(crate) fn remember_rendered(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
+        if !self.current(now) || !self.wants_render(message) { return false; }
+        if self.tracked.values().filter(|tracked| tracked.rendered_at.is_some()).count() >= ROOM_MESSAGES {
+            let victim = self.tracked.iter().filter(|(_, tracked)| tracked.pending.is_none())
+                .filter_map(|(&id, tracked)| Some((id, (tracked.rendered_at?, !tracked.deleted))))
+                .min_by_key(|(_, (at, active))| (*active, *at));
+            let Some((victim, _)) = victim else { return false; };
+            self.tracked.remove(&victim);
+        }
+        self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: Some(now) });
+        true
+    }
+
+    pub(crate) fn pin_rendered(&mut self, message: u64, now: u64) {
+        if !self.current(now) || !self.has_capacity() { return; }
+        let Some(tracked) = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted) else { return; };
+        if tracked.rendered_at.take().is_none() { return; }
+        let after = tracked.latest.excerpt.clone();
+        self.add(Entry { message, at: now, kind: Kind::Followed, before: None, after });
     }
 
     pub(crate) fn author(&self, message: u64) -> Option<u64> {
@@ -79,7 +114,18 @@ impl Journal {
 
     pub(crate) fn contains(&self, message: u64) -> bool { self.tracked.contains_key(&message) }
 
-    pub(crate) fn has_capacity(&self) -> bool { self.tracked.len() < MAX_MESSAGES }
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.tracked.values().filter(|tracked| tracked.rendered_at.is_none()).count() < MAX_MESSAGES
+    }
+
+    // Keep exclusions for this entire room session. Refuse an additional exclusion
+    // rather than allowing a newer draw of a previously excluded message.
+    pub(crate) fn exclude(&mut self, message: u64) -> bool {
+        if self.excluded.len() >= ROOM_EXCLUSIONS && !self.excluded.contains(&message) { return false; }
+        self.excluded.insert(message);
+        self.forget(message);
+        true
+    }
 
     pub(crate) fn begin(&mut self, message: u64, edit: Option<Revision>) -> Option<u64> {
         let tracked = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted)?;
@@ -192,6 +238,30 @@ mod tests {
         journal.finish_edit(3, pending, Some(version(Some(30), "correct")));
         assert_eq!(journal.entries.front().unwrap().before.as_deref(), Some("nouveau"));
         assert_eq!(journal.entries.front().unwrap().after.as_deref(), Some("correct"));
+    }
+
+    #[test]
+    fn bounded_automatic_anchors_do_not_fill_the_journal_or_displace_manual_and_pending_messages() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(90, 50, version(None, "manuel"), 2));
+        for id in 1..=ROOM_MESSAGES as u64 {
+            assert!(journal.remember_rendered(id, 50, version(None, "aperçu"), id + 2));
+        }
+        assert_eq!(journal.entries.len(), 1);
+        let pending = journal.begin(1, Some(Revision(200, 0))).unwrap();
+        assert!(journal.remember_rendered(91, 50, version(None, "nouveau"), 100));
+        assert!(journal.contains(90));
+        assert!(journal.pending(1, pending));
+        assert!(!journal.contains(2));
+        journal.pin_rendered(3, 104);
+        assert!(journal.can_exclude(2, true));
+        assert!(journal.exclude(2));
+        assert!(!journal.can_exclude(2, true));
+        assert!(journal.exclude(91));
+        assert!(!journal.wants_render(91));
+        assert!(!journal.remember_rendered(91, 50, version(None, "refusé"), 110));
+        assert!(journal.follow(91, 50, version(None, "autorisé"), 115));
+        assert_eq!(journal.entries.len(), 3);
     }
 
     #[test]

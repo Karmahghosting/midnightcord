@@ -80,6 +80,7 @@ pub enum Error {
     Full,
     FolderChanged,
     FavoritesChanged,
+    FavoritePresent,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -91,6 +92,7 @@ impl Error {
             Self::Full => "La limite des dossiers GIF de ce compte est atteinte.",
             Self::FolderChanged => "Ce dossier a changé. Rouvre-le avant de modifier sa sélection.",
             Self::FavoritesChanged => "Certains GIF modifiés ne figurent plus dans les favoris Discord. Rouvre le dossier pour vérifier ta sélection.",
+            Self::FavoritePresent => "Ce GIF est de nouveau dans tes favoris Discord. Le dossier n’a pas changé.",
         }
     }
 }
@@ -337,6 +339,15 @@ impl Folders {
         Ok(())
     }
 
+    pub fn remove_missing(&mut self, folder: usize, url: &str, native: &[Gif], now: u64) -> Result<(), Error> {
+        let folder = self.0.get_mut(folder).ok_or(Error::FolderChanged)?;
+        let index = folder.urls.iter().position(|saved| saved == url).ok_or(Error::FolderChanged)?;
+        if native.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritePresent); }
+        folder.urls.remove(index);
+        folder.dates.update(now);
+        Ok(())
+    }
+
     pub fn toggle(&mut self, index: usize, url: &str, now: u64) -> Result<(), Error> {
         if !search::normalized_public_url(url) {
             return Err(Error::Invalid);
@@ -489,6 +500,17 @@ impl Selection {
 }
 
 impl Folder {
+    #[cfg(target_arch = "wasm32")]
+    pub fn created_at(&self) -> Option<u64> { self.dates.created }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn modified_at(&self) -> Option<u64> { self.dates.last_change() }
+
+    pub fn missing_indices(&self, native: &[Gif]) -> Vec<usize> {
+        let available: HashSet<_> = native.iter().map(Gif::url).collect();
+        self.urls.iter().enumerate().filter_map(|(index, url)| (!available.contains(url.as_str())).then_some(index)).collect()
+    }
+
     pub fn can_toggle(&self, url: &str) -> bool {
         self.urls.len() < MAX_GIFS || self.urls.iter().any(|saved| saved == url)
     }
@@ -743,6 +765,31 @@ mod tests {
         let imported = read_import(&export, 1_234_567_890_123_456_789).unwrap();
         assert_eq!(imported[0].folder.name, "Sélection");
         assert_eq!(imported[0].folder.urls, ["https://example.com/alpha"]);
+    }
+
+    #[test]
+    fn removes_only_the_requested_absent_reference_in_the_original_folder_order() {
+        let current = [gif("visible"), gif("similar")];
+        let first = gif("unavailable");
+        let another = gif("another-absent");
+        let mut folders = Folders::default();
+        let index = folders.create("Premier", Some(first.url()), 100).unwrap();
+        folders.toggle(index, current[0].url(), 110).unwrap();
+        folders.toggle(index, another.url(), 120).unwrap();
+        let other = folders.create("Autre", Some(first.url()), 100).unwrap();
+        assert_eq!(folders.0[index].missing_indices(&current), [0, 2]);
+        let baseline = folders.clone();
+        assert_eq!(folders.remove_missing(index, current[0].url(), &current, 130), Err(Error::FavoritePresent));
+        assert_eq!(folders.remove_missing(index, current[1].url(), &current, 130), Err(Error::FolderChanged));
+        assert_eq!(folders.remove_missing(other + 1, first.url(), &current, 130), Err(Error::FolderChanged));
+        assert_eq!(folders, baseline);
+
+        folders.remove_missing(index, first.url(), &current, 140).unwrap();
+        assert_eq!(folders.0[index].urls, [current[0].url(), another.url()]);
+        assert_eq!(folders.0[index].dates.last_change(), Some(140));
+        assert_eq!(folders.0[other], baseline.0[other]);
+        assert_eq!(folders.0[index].missing_indices(&[]), [0, 1]);
+        assert_eq!(folders.0[index].missing_indices(&current), [1]);
     }
 
     #[test]

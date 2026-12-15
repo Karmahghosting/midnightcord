@@ -5,6 +5,7 @@ members = [
     "call-timer",
     "copy-emoji-markdown",
     "copy-sticker-links",
+    "copy-user-mention",
     "copy-user-urls",
     "custom-folder-icons",
     "custom-user-colors",

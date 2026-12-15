@@ -5,8 +5,11 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-const roomQuery = readFileSync(new URL("../message-logger-native/src/scope.sql", import.meta.url), "utf8");
-const query = roomQuery + readFileSync(new URL("../message-logger-native/src/witness.sql", import.meta.url), "utf8");
+const sql = name => readFileSync(new URL("../message-logger-native/src/" + name + ".sql", import.meta.url), "utf8");
+const roomQuery = sql("scope");
+const verifiedMessage = sql("verified-message");
+const query = roomQuery + sql("witness") + verifiedMessage + sql("witness-result");
+const anchorQuery = roomQuery + sql("rendered-anchors") + verifiedMessage + sql("rendered-anchors-result");
 const account = "100000000000000001";
 const channel = "100000000000000002";
 const guild = "100000000000000003";
@@ -26,6 +29,7 @@ function fixture(t) {
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k, v); CREATE TABLE channels(k, v); CREATE TABLE messages(k, v);");
     const statement = database.prepare(query);
+    const anchors = database.prepare(anchorQuery);
     const roomOnly = database.prepare(roomQuery + "SELECT 1 AS verified FROM scope");
     const owner = { id: account };
     const room = { id: channel, type: 0 };
@@ -47,16 +51,23 @@ function fixture(t) {
     write("channels", channelKey, room);
     return {
         inspect,
+        anchors(ids, { localAccount = account, localChannel = channel, localGuild = guild,
+            ignoreBots = "0", ignoreSelf = "0", json = JSON.stringify(ids) } = {}) {
+            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf })
+                .map(row => ({ ...row }));
+        },
         roomIsVerified: () => roomOnly.all({ 1: account, 2: channel, 3: guild }).length === 1,
         owner: value => write("meta", "me", value),
         room: (fields = {}, id = channelKey) => write("channels", id, { ...room, ...fields }),
-        message: (fields = {}) => write("messages", messageKey, { ...row, ...fields }),
+        message: (fields = {}, id = message) => write("messages", key(channel, id), { ...row, id, ...fields }),
         raw: write
     };
 }
 
 const missing = state => ({ state, author: null, edited: null, content: null });
 const verified = (content, revision = null, user = author) => ({ state: "verified", author: user, edited: revision, content });
+const status = id => ({ id, author: null, edited: null, content: null });
+const anchor = (id, content, user = author, revision = null) => ({ id, author: user, edited: revision, content });
 
 test("the native MessageLogger witness projects only the selected account's exact message and known text revision", t => {
     const f = fixture(t);
@@ -168,4 +179,77 @@ test("missing and oversized body text never leaves the bounded metadata witness"
     }
     f.raw("messages", key(other, message), { content: "Unrelated row in another room" });
     assert.deepEqual(f.inspect(), verified("é".repeat(2048)));
+});
+
+test("the rendered anchor batch projects only permitted existing rows in request order", t => {
+    const f = fixture(t);
+    const reply = "100000000000000007";
+    const notRequested = "100000000000000008";
+    f.message({ content: "Bonjour", attachments: [{ url: "https://example.invalid/attachment" }] });
+    f.message({ type: 19, content: "é".repeat(2049), edited_timestamp: edited }, reply);
+    f.message({ content: "Ce message n’a pas été sélectionné" }, notRequested);
+    f.raw("messages", key(other, other), {
+        id: other, channel_id: other, type: 0, author: { id: author }, content: "Hors du salon"
+    });
+
+    assert.deepEqual(f.anchors([reply, other, message]), [
+        status("verified"), anchor(reply, null, author, edited), anchor(message, "Bonjour")
+    ]);
+    assert.deepEqual(f.anchors([other]), [status("verified")]);
+    assert.deepEqual(f.anchors([]), [status("verified")]);
+    assert.deepEqual(f.anchors([message], { localAccount: other }), [status("unverified")]);
+    assert.deepEqual(f.anchors([message], { localGuild: other }), [status("unverified")]);
+    f.room({}, key(other, channel));
+    assert.deepEqual(f.anchors([message]), [status("unverified")]);
+});
+
+test("the rendered anchor batch enforces its request limit and rejects an invalid or ambiguous list", t => {
+    const f = fixture(t);
+    const ids = Array.from({ length: 13 }, (_, index) => (18446744073709551603n + BigInt(index)).toString());
+    for (const id of ids) f.message({ content: id }, id);
+
+    const maximum = ids.slice(1).reverse();
+    assert.deepEqual(f.anchors(maximum), [status("verified"), ...maximum.map(id => anchor(id, id))]);
+    for (const invalid of [
+        ids, [ids[0], ids[0]], [Number(ids[0])], [null], [ids[0] + " "], [ids[0] + "\0"],
+        ["18446744073709551616"], ["0" + ids[0].slice(1)], [{ id: ids[0] }]
+    ]) {
+        assert.deepEqual(f.anchors(invalid), [status("invalid")], JSON.stringify(invalid));
+    }
+    for (const json of ["{malformé", "{}", "0", "null", "[" + " ".repeat(320) + "]"]) {
+        assert.deepEqual(f.anchors(null, { json }), [status("invalid")]);
+    }
+    assert.deepEqual(f.anchors(maximum, { ignoreBots: "true" }), [status("invalid")]);
+    assert.deepEqual(f.anchors(maximum, { ignoreSelf: 1 }), [status("invalid")]);
+});
+
+test("rendered anchors omit invalid message rows and honor bot and self preferences independently", t => {
+    const f = fixture(t);
+    const bot = "100000000000000007";
+    const self = "100000000000000008";
+    const hidden = "100000000000000009";
+    const ambiguous = "100000000000000010";
+    const falseAuthor = "100000000000000011";
+    f.message();
+    f.message({ author: { id: other, bot: true }, content: "Bot" }, bot);
+    f.message({ author: { id: account }, content: "Moi" }, self);
+    f.message({ flags: 1 << 14, content: "Masqué" }, hidden);
+    f.message({ content: "Équivoque" }, ambiguous);
+    f.raw("messages", key(channel, ambiguous), null, true);
+    f.message({ author: { id: "18446744073709551616" }, content: "Auteur invalide" }, falseAuthor);
+
+    const requested = [ambiguous, falseAuthor, message, bot, hidden, self];
+    assert.deepEqual(f.anchors(requested), [
+        status("verified"), anchor(message, "Bonjour"), anchor(bot, "Bot", other), anchor(self, "Moi", account)
+    ]);
+    assert.deepEqual(f.anchors(requested, { ignoreBots: "1" }), [
+        status("verified"), anchor(message, "Bonjour"), anchor(self, "Moi", account)
+    ]);
+    assert.deepEqual(f.anchors(requested, { ignoreSelf: "1" }), [
+        status("verified"), anchor(message, "Bonjour"), anchor(bot, "Bot", other)
+    ]);
+    assert.deepEqual(f.anchors(requested, { ignoreBots: "1", ignoreSelf: "1" }), [status("verified"), anchor(message, "Bonjour")]);
+    assert.deepEqual(f.inspect({ target: ambiguous }), missing("invalid"));
+    f.room({ hidden: true });
+    assert.deepEqual(f.anchors(requested), [status("unverified")]);
 });

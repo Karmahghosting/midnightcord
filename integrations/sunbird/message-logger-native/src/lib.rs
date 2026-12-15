@@ -9,6 +9,9 @@ mod detector;
 mod discord_timestamp;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod anchors;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod excerpt;
 
 #[cfg(any(test, target_arch = "wasm32"))]

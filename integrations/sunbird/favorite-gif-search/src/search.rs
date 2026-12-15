@@ -204,6 +204,14 @@ impl PublicLink {
     fn image(&self) -> bool {
         self.path.rsplit_once('.').is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
     }
+
+    fn label(&self) -> String {
+        let leaf = self.path.rsplit('/').next().unwrap_or_default().replace(['_', '-'], " ");
+        let caption = leaf.trim().chars().take(68).collect::<String>();
+        if caption.is_empty() || caption == self.host { return self.host.clone(); }
+        let ellipsis = if leaf.trim().chars().count() > 68 { "…" } else { "" };
+        format!("{caption}{ellipsis} · {}", self.host)
+    }
 }
 
 impl Gif {
@@ -231,13 +239,7 @@ impl Gif {
         })
     }
 
-    pub fn label(&self) -> String {
-        let leaf = self.link.path.rsplit('/').next().unwrap_or_default().replace(['_', '-'], " ");
-        let caption = leaf.trim().chars().take(68).collect::<String>();
-        if caption.is_empty() || caption == self.link.host { return self.link.host.clone(); }
-        let ellipsis = if leaf.trim().chars().count() > 68 { "…" } else { "" };
-        format!("{caption}{ellipsis} · {}", self.link.host)
-    }
+    pub fn label(&self) -> String { self.link.label() }
 
     pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Option<Image<'_>> {
         let link = self.preview.iter().chain(self.link.media_host().then_some(&self.link)).find(|link| link.image())?;
@@ -273,6 +275,11 @@ pub fn normalized_public_url(url: &str) -> bool {
 
 pub fn canonical_public_url(url: &str) -> Option<String> {
     PublicLink::parse(url).map(|link| link.url)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn link_label(url: &str) -> Option<String> {
+    PublicLink::parse(url).map(|link| link.label())
 }
 
 pub fn favorite_position(gifs: &[Gif], picker_url: &str) -> Option<usize> {
