@@ -1,0 +1,17 @@
+[package]
+name = "midnightcord-secret-guard-edits"
+description = "Midnightcord SecretGuard for edited messages in Sunbird"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.23.1"
+regex = "1.13.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "2282a20fdf4fae8c2e643df545e6d4b140d5b497" }

@@ -8,6 +8,8 @@
 mod detector;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod notice;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod pending_notice;
 
 #[cfg(target_arch = "wasm32")]
 include!("plugin.rs");

@@ -17,6 +17,8 @@ Ce build compile un plugin pour l’API native de Sunbird. Dans les paramètres 
 
 Ces modules sont désactivés par défaut. Le paquet déclare le droit Sunbird « messages » utilisé par SecretGuard.
 
+**Midnightcord-SecretGuardEdits.wasm** vérifie le texte des modifications JSON sur Windows. Active le composant puis vérifie l’interrupteur **Bloquer les secrets dans les modifications de messages** dans les réglages de Sunbird. Les modifications illisibles sont bloquées avec un avertissement générique. Les modifications JSON qui ne changent pas le texte passent normalement. Le composant demande le droit Sunbird `discord-write` pour bloquer la modification avant son envoi. Utilise la variante JavaScript si tu souhaites aussi appliquer Unindent à tes modifications.
+
 Le fichier optionnel *dist/sunbird/Midnightcord-SecretGuardEdits.js* applique la même détection locale au texte des messages modifiés. Il vérifie les modifications JSON et bloque celles qu’il ne peut pas lire, y compris les formulaires multipart. Il nécessite le droit Sunbird `discord-write` pour annuler une modification détectée avant son envoi.
 
 ## Profils, messages et apparence

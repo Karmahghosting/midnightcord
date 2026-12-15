@@ -43,6 +43,7 @@ members = [
     "reply-timestamp",
     "reverse-image-search",
     "secret-guard",
+    "secret-guard-edits",
     "server-info",
     "server-list-indicators",
     "show-timeout-duration",

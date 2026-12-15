@@ -26,37 +26,10 @@ impl Notice {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct PendingNotice {
-    sequence: u64,
-    pending: Option<(u64, Option<u64>, Notice)>,
-}
-
-impl PendingNotice {
-    pub(crate) fn enqueue(&mut self, account: Option<u64>, notice: Notice) -> Option<u64> {
-        if self.pending.is_some_and(|(_, owner, _)| owner == account) {
-            return None;
-        }
-        self.sequence = self.sequence.checked_add(1)?;
-        self.pending = Some((self.sequence, account, notice));
-        Some(self.sequence)
-    }
-
-    pub(crate) fn take(&mut self, ticket: u64, account: Option<u64>) -> Option<Notice> {
-        let (current, owner, notice) = self.pending?;
-        if current != ticket { return None; }
-        self.invalidate();
-        (owner == account).then_some(notice)
-    }
-
-    pub(crate) fn invalidate(&mut self) {
-        self.pending = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pending_notice::PendingNotice;
 
     #[test]
     fn blocking_reasons_only_produce_generic_local_messages() {

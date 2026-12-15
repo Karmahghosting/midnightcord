@@ -12,7 +12,8 @@ use sunbird::plugin::{
 };
 
 use crate::detector::Detector;
-use crate::notice::{Notice, PendingNotice};
+use crate::notice::Notice;
+use crate::pending_notice::PendingNotice;
 
 const SEND: u32 = 1;
 const SHOW_NOTICE: u32 = 1;
@@ -20,7 +21,7 @@ const ENABLED: &str = "secretGuardEnabled";
 
 struct Guard {
     detector: Detector,
-    notices: PendingNotice,
+    notices: PendingNotice<Notice>,
     _hook: SendHook,
 }
 

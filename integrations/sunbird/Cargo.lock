@@ -436,6 +436,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-secret-guard-edits"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "regex",
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-server-info"
 version = "0.1.0"
 dependencies = [
