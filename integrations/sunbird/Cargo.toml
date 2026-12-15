@@ -22,6 +22,7 @@ members = [
     "more-quick-reactions",
     "no-f1",
     "no-pending-count",
+    "no-profile-themes",
     "notification-volume",
     "quick-mention",
     "quiet-hours",

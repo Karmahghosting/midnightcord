@@ -28,6 +28,14 @@ const notificationVolumeProvider = {
 export const wasmSettingsProviders = [
     notificationVolumeProvider,
     {
+        id: "Midnightcord-NoProfileThemes",
+        package: "midnightcord-no-profile-themes",
+        plugin: "NoProfileThemes",
+        title: "Thèmes des profils",
+        consentLabel: "le masquage des thèmes de profil",
+        fields: [switchSetting("enabled", "sunbirdNoProfileThemesEnabled", "Masquer les thèmes des autres profils")]
+    },
+    {
         id: "Midnightcord-BlurNsfw",
         package: "midnightcord-blur-nsfw",
         plugin: "BlurNSFW",
