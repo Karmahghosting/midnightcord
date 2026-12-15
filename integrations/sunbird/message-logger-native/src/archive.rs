@@ -15,7 +15,7 @@ const HOUR_MS: u64 = 3_600_000;
 pub(crate) const RETENTIONS_MS: [u64; 3] = [HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS];
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024;
 const MAX_ENTRIES: usize = 48;
-const MIN_SNOWFLAKE: u64 = 10_000_000_000_000_000;
+pub(crate) const MIN_SNOWFLAKE: u64 = 10_000_000_000_000_000;
 const MAX_TIMESTAMP: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -26,7 +26,7 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 #[path = "archive_workflow.rs"]
 mod archive_workflow;
 use archive_workflow::{
-    close_import, copy_displayed_excerpt, erase_archive, erase_displayed_history, export_archive, import_event, open_archive,
+    close_import, copy_displayed_value, erase_archive, erase_displayed_history, export_archive, import_event, open_archive,
     open_import, panel_current, retention_setting, save_archive, verify_panel, watch_archive, watch_import,
 };
 
@@ -39,7 +39,7 @@ use crate::{
     archive::{self, Archive, ScopeKey},
     diff::differences,
     excerpt::Excerpts,
-    excerpt_copy::CopyPage,
+    excerpt_copy::{CopyKind, CopyPage},
     exclusions::{self, Exclusions},
     journal::{CacheLimit, Entry, GhostMention, Journal, Kind, Revision, Version},
     media::MediaMask,
@@ -564,7 +564,7 @@ fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
     Node::create(tag, &button_style(label, style, false))
 }
 
-fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u32>, copy: Option<u32>) -> Result<(), UiError> {
+fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u32>, copy: [Option<u32>; CopyKind::ALL.len()]) -> Result<(), UiError> {
     let at = current_civil_time(entry.at, 0).map(|time| format!("{time} UTC")).unwrap_or_default();
     let summary = match entry.kind {
         Kind::Followed => "Message suivi",
@@ -611,8 +611,10 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u
             }
         }
     }
-    if let Some(copy) = copy {
-        row.insert(&button(copy, "Copier le texte filtré", ButtonStyle::Ghost)?, None);
+    for (kind, action) in CopyKind::ALL.into_iter().zip(copy) {
+        if let Some(action) = action {
+            row.insert(&button(action, kind.title(), ButtonStyle::Ghost)?, None);
+        }
     }
     if let Some(erase) = erase {
         row.insert(&button(erase, "Effacer l’historique de ce message", ButtonStyle::Ghost)?, None);
@@ -705,7 +707,11 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
     let start = view.page * size;
     let visible = &matching[start..count.min(start + size)];
     let erase = ErasePage::new(rows, visible);
-    let copy = next_tag().and_then(|tag| CopyPage::new(tag, visible));
+    let copy = if visible.is_empty() {
+        None
+    } else {
+        next_tag().zip(next_tag()).map(|(text, ids)| CopyPage::new([text, ids], visible))
+    };
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
     let summary = if filter.is_none() {
@@ -725,8 +731,8 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
                 let index = actions.messages.iter().position(|id| *id == entry.message)?;
                 shown.insert(entry.message).then_some(actions.tag + 1 + index as u32)
             });
-            let copy_action = copy.as_ref().and_then(|page| page.action_at(index));
-            lines(tag, &list, entry, show_diffs, action, copy_action)?;
+            let copy_actions = CopyKind::ALL.map(|kind| copy.as_ref().and_then(|page| page.action_at(kind, index)));
+            lines(tag, &list, entry, show_diffs, action, copy_actions)?;
         }
         root.insert(&list, None);
     }
@@ -1319,7 +1325,7 @@ struct MidnightcordMessageLogger;
     enabled: false,
     description: "Historique local des modifications et suppressions des messages choisis ou affichés dans le salon actif.",
     author: "Midnightcord",
-    version: "0.1.0",
+    version: "0.1.1",
 )]
 impl Plugin for MidnightcordMessageLogger {
     async fn init() -> Result<(), String> {
@@ -1524,11 +1530,11 @@ impl Plugin for MidnightcordMessageLogger {
         if matches!(&event, UiEvent::Press) {
             let copy = PANEL.with_borrow(|slot| {
                 let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;
-                let entry = panel.results.copy.as_ref()?.selection(tag)?.clone();
-                Some((panel.tag, panel.history.pin(), entry))
+                let (kind, entry) = panel.results.copy.as_ref()?.selection(tag)?;
+                Some((panel.tag, panel.history.pin(), kind, entry.clone()))
             });
-            if let Some((base, pin, entry)) = copy {
-                return copy_displayed_excerpt(base, pin, tag, entry).await;
+            if let Some((base, pin, kind, entry)) = copy {
+                return copy_displayed_value(base, pin, tag, kind, entry).await;
             }
             let origin = PANEL.with_borrow(|slot| {
                 let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;

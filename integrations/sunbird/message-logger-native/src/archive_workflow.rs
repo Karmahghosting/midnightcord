@@ -236,13 +236,13 @@ pub(super) async fn export_archive(origin: Option<u32>) {
     toast("Copie JSON placée dans le presse-papiers.");
 }
 
-pub(super) async fn copy_displayed_excerpt(tag: u32, pin: HistoryPin, action: u32, entry: Entry) {
+pub(super) async fn copy_displayed_value(tag: u32, pin: HistoryPin, action: u32, kind: CopyKind, entry: Entry) {
     let Some(operation) = ArchiveOperation::start() else { return; };
     let Some(scope) = pin.scope() else { return; };
     let selection_is_current = || {
         operation.current(Some(tag), scope) && panel_current(tag, pin) && PANEL.with_borrow(|slot| {
             let Some(panel) = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing) else { return false; };
-            panel.results.copy.as_ref().and_then(|page| page.selection(action)) == Some(&entry)
+            panel.results.copy.as_ref().and_then(|page| page.selection(action)) == Some((kind, &entry))
                 && history_rows(&panel.history).is_some_and(|rows| rows.contains(&entry))
         })
     };
@@ -258,21 +258,40 @@ pub(super) async fn copy_displayed_excerpt(tag: u32, pin: HistoryPin, action: u3
     };
 
     if !verify().await { return; }
-    let text = match crate::excerpt_copy::versions(&entry) {
-        [Some(before), Some(after)] => {
-            let answer = choose(Some("Copier le texte filtré".to_owned()), Some("Choisis la version à copier.".to_owned()),
-                vec![choice("Avant la modification"), choice("Après la modification"), choice("Annuler")]).await;
-            let text = match answer { Some(0) => before, Some(1) => after, _ => return };
-            if !verify().await { return; }
-            text
+    let (value, copied) = match kind {
+        CopyKind::Text => {
+            let text = match crate::excerpt_copy::versions(&entry) {
+                [Some(before), Some(after)] => {
+                    let answer = choose(Some(kind.title().to_owned()), Some("Choisis la version à copier.".to_owned()),
+                        vec![choice("Avant la modification"), choice("Après la modification"), choice("Annuler")]).await;
+                    let text = match answer { Some(0) => before, Some(1) => after, _ => return };
+                    if !verify().await { return; }
+                    text
+                }
+                [Some(text), None] | [None, Some(text)] => text,
+                [None, None] => return,
+            };
+            let safe = FILTER.with_borrow(|filter| filter.as_ref()?.prepare(text));
+            let Some(safe) = safe.filter(|safe| safe == text) else { return; };
+            (safe, "Extrait copié dans le presse-papiers.")
         }
-        [Some(text), None] | [None, Some(text)] => text,
-        [None, None] => return,
+        CopyKind::Identifiers => {
+            let Some((message, author)) = crate::excerpt_copy::identifiers(&entry) else { return; };
+            let id = if let Some(author) = author {
+                let answer = choose(Some(kind.title().to_owned()), Some("Choisis l’identifiant à copier.".to_owned()),
+                    vec![choice("Identifiant du message"), choice("Identifiant de l’auteur"), choice("Annuler")]).await;
+                let id = match answer { Some(0) => message, Some(1) => author, _ => return };
+                if !verify().await { return; }
+                id
+            } else {
+                message
+            };
+            (id.to_string(), "Identifiant copié dans le presse-papiers.")
+        }
     };
-    let safe = FILTER.with_borrow(|filter| filter.as_ref()?.prepare(text));
-    if safe.as_deref() != Some(text) || !selection_is_current() { return; }
-    sunbird::plugin::ui::copy(text);
-    toast("Extrait copié dans le presse-papiers.");
+    if !selection_is_current() { return; }
+    sunbird::plugin::ui::copy(&value);
+    toast(copied);
 }
 
 pub(super) fn close_import() {
