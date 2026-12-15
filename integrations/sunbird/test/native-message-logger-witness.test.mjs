@@ -8,8 +8,10 @@ import { test } from "node:test";
 const sql = name => readFileSync(new URL("../message-logger-native/src/" + name + ".sql", import.meta.url), "utf8");
 const roomQuery = sql("scope");
 const verifiedMessage = sql("verified-message");
-const query = roomQuery + sql("witness") + verifiedMessage + sql("witness-result");
-const anchorQuery = roomQuery + sql("rendered-anchors") + verifiedMessage + sql("rendered-anchors-result");
+const capturePolicy = sql("capture-policy");
+const captureQuery = roomQuery + sql("capture-scope") + capturePolicy + "SELECT 1 AS verified FROM capture_scope";
+const query = roomQuery + sql("witness") + capturePolicy + verifiedMessage + sql("witness-result");
+const anchorQuery = roomQuery + sql("rendered-anchors") + capturePolicy + verifiedMessage + sql("rendered-anchors-result");
 const archiveQuery = roomQuery + sql("archive-witness");
 const account = "100000000000000001";
 const channel = "100000000000000002";
@@ -26,6 +28,10 @@ function key(left, right) {
     return left.padStart(20, "0") + ":" + right.padStart(20, "0");
 }
 
+function policy(accountId, fields = {}) {
+    return JSON.stringify({ version: 1, accountId, authors: [], channels: [], guilds: [], allowedAuthors: [], ...fields });
+}
+
 function fixture(t) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
@@ -33,6 +39,7 @@ function fixture(t) {
     const statement = database.prepare(query);
     const anchors = database.prepare(anchorQuery);
     const roomOnly = database.prepare(roomQuery + "SELECT 1 AS verified FROM scope");
+    const capture = database.prepare(captureQuery);
     const archive = database.prepare(archiveQuery);
     const owner = { id: account };
     const room = { id: channel, type: 0 };
@@ -46,8 +53,8 @@ function fixture(t) {
         tables[table].insert.run(id, encode(value));
     };
     const inspect = ({ localAccount = account, localChannel = channel, localGuild = guild, target = message, writer = author,
-        mentions = "0" } = {}) => {
-        const rows = statement.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer, 6: mentions });
+        mentions = "0", rules = policy(localAccount) } = {}) => {
+        const rows = statement.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer, 6: mentions, 7: rules });
         assert.equal(rows.length, 1);
         return { ...rows[0] };
     };
@@ -56,11 +63,12 @@ function fixture(t) {
     return {
         inspect,
         anchors(ids, { localAccount = account, localChannel = channel, localGuild = guild,
-            ignoreBots = "0", ignoreSelf = "0", mentions = "0", json = JSON.stringify(ids) } = {}) {
-            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf, 7: mentions })
+            ignoreBots = "0", ignoreSelf = "0", mentions = "0", json = JSON.stringify(ids), rules = policy(localAccount) } = {}) {
+            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf, 7: mentions, 8: rules })
                 .map(row => ({ ...row }));
         },
         roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
+        captureIsVerified: (rules, localGuild = guild) => capture.all({ 1: account, 2: channel, 3: localGuild, 4: rules }).length === 1,
         archiveIsVerified(authors, { localAccount = account, localChannel = channel, localGuild = guild } = {}) {
             return archive.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: JSON.stringify(authors) }).length === 1;
         },
@@ -76,6 +84,62 @@ const missing = state => ({ state, author: null, edited: null, content: null, me
 const verified = (content, revision = null, user = author, mention = null) => ({ state: "verified", author: user, edited: revision, content, mention });
 const status = id => ({ id, author: null, edited: null, content: null, mention: null });
 const anchor = (id, content, user = author, revision = null, mention = null) => ({ id, author: user, edited: revision, content, mention });
+
+test("the native capture policy checks the active room, guild and cached parent on every witness", t => {
+    const f = fixture(t);
+    f.room({ parent_id: other });
+    f.message({ content: "Contenu du salon" });
+    for (const fields of [{ channels: [channel] }, { channels: [other] }, { guilds: [guild] }]) {
+        const rules = policy(account, fields);
+        assert.equal(f.captureIsVerified(rules), false);
+        assert.deepEqual(f.inspect({ rules }), missing("unverified"));
+        assert.deepEqual(f.anchors([message], { rules }), [status("unverified")]);
+        assert.equal(f.roomIsVerified(), true);
+    }
+
+    const rules = policy(account, { channels: [other] });
+    for (const invalid of [channel, true, "0" + other, Number(other), {}]) {
+        f.room({ parent_id: invalid });
+        assert.deepEqual(f.inspect({ rules }), missing("unverified"));
+    }
+    f.room({ parent_id: null });
+    assert.equal(f.captureIsVerified(rules), true);
+    assert.deepEqual(f.inspect({ rules }), verified("Contenu du salon"));
+    f.room({ parent_id: other });
+    f.remove("messages", messageKey);
+    assert.deepEqual(f.inspect({ rules }), missing("unverified"));
+});
+
+test("capture applies author denials before author or exact scope authorizations", t => {
+    const f = fixture(t);
+    f.room({ parent_id: other });
+    f.message({ content: "Contenu de l’auteur" });
+    for (const allowedAuthors of [[author], [guild], [channel], []]) {
+        const rules = policy(account, { allowedAuthors });
+        assert.deepEqual(f.inspect({ rules }), verified("Contenu de l’auteur"));
+        assert.deepEqual(f.anchors([message], { rules }), [status("verified"), anchor(message, "Contenu de l’auteur")]);
+    }
+    for (const fields of [{ authors: [author], allowedAuthors: [channel] }, { allowedAuthors: [other] }]) {
+        const rules = policy(account, fields);
+        assert.deepEqual(f.inspect({ rules }), missing("unverified"));
+        assert.deepEqual(f.anchors([message], { rules }), [status("verified")]);
+    }
+    f.remove("messages", messageKey);
+    assert.deepEqual(f.inspect({ rules: policy(account, { authors: [author] }) }), missing("unverified"));
+});
+
+test("a malformed or differently scoped capture policy never relaxes capture", t => {
+    const f = fixture(t);
+    f.message();
+    for (const rules of ["truncated {", "[]", " ".repeat(4097), policy(other), policy(account, { authors: "faux" }),
+        policy(account, { authors: [Number(author)] }), policy(account, { guilds: [guild, guild] }),
+        policy(account, { allowedAuthors: Array(41).fill("100000000000000999") }),
+        policy(account, { version: 2 }), policy(account).replace('"guilds":[]', '"guilds":[],"guilds":[]')]) {
+        assert.equal(f.captureIsVerified(rules), false);
+        assert.deepEqual(f.inspect({ rules }), missing("unverified"));
+        assert.deepEqual(f.anchors([message], { rules }), [status("unverified")]);
+    }
+});
 
 test("the native MessageLogger witness projects only the selected account's exact message and known text revision", t => {
     const f = fixture(t);

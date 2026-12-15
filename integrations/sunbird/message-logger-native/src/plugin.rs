@@ -2,6 +2,7 @@
 
 use std::cell::{Cell as LocalCell, RefCell};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
@@ -29,11 +30,16 @@ use archive_workflow::{
     open_import, panel_current, retention_setting, save_archive, verify_panel, watch_archive, watch_import,
 };
 
+#[path = "exclusion_workflow.rs"]
+mod exclusion_workflow;
+use exclusion_workflow::{close_exclusions, exclusion_event, open_exclusions, watch_exclusions};
+
 use crate::{
     anchors::Anchors,
     archive::{self, Archive, ScopeKey},
     diff::differences,
     excerpt::Excerpts,
+    exclusions::{self, Exclusions},
     journal::{Entry, GhostMention, Journal, Kind, Revision, Version},
     message_menu_scope::Selection,
     query::{Filter as QueryFilter, MAX_QUERY_BYTES},
@@ -52,6 +58,7 @@ const ALLOW_PRIVATE: &str = "messageLoggerAllowPrivate";
 const INLINE_EDITS: &str = "messageLoggerInlineEdits";
 const SHOW_DIFFS: &str = "messageLoggerShowEditDiffs";
 const DETECT_MENTIONS: &str = "messageLoggerDetectGhostPings";
+const EDIT_EXCLUSIONS: &str = "messageLoggerEditExclusions";
 const ARCHIVE_DURATION: &str = "messageLoggerArchiveDuration";
 const SAVE_ARCHIVE: &str = "messageLoggerSaveArchive";
 const OPEN_ARCHIVE: &str = "messageLoggerOpenArchive";
@@ -66,6 +73,7 @@ const CAPTURE: u32 = u32::MAX - 1;
 const FILTER_VIEW: u32 = u32::MAX - 2;
 const ARCHIVE_WATCH: u32 = u32::MAX - 3;
 const IMPORT_WATCH: u32 = u32::MAX - 4;
+const EXCLUSIONS_WATCH: u32 = u32::MAX - 5;
 const TAG_STRIDE: u32 = 16;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
@@ -90,13 +98,19 @@ const ROOM: &str = concat!(
     include_str!("../../event-logs/src/verify-active.sql"),
 );
 const VERIFY_SCOPE: &str = concat!(include_str!("scope.sql"), "SELECT 1 FROM scope");
+const VERIFY_CAPTURE: &str = concat!(
+    include_str!("scope.sql"), include_str!("capture-scope.sql"),
+    include_str!("capture-policy.sql"), "SELECT 1 FROM capture_scope",
+);
 const VERIFY_ARCHIVE_SCOPE: &str = concat!(include_str!("scope.sql"), include_str!("archive-witness.sql"));
 const WITNESS: &str = concat!(
     include_str!("scope.sql"), include_str!("witness.sql"),
+    include_str!("capture-policy.sql"),
     include_str!("verified-message.sql"), include_str!("witness-result.sql"),
 );
 const ANCHORS: &str = concat!(
     include_str!("scope.sql"), include_str!("rendered-anchors.sql"),
+    include_str!("capture-policy.sql"),
     include_str!("verified-message.sql"), include_str!("rendered-anchors-result.sql"),
 );
 
@@ -142,6 +156,7 @@ struct Selected {
 struct Session {
     token: u32,
     scope: Scope,
+    capture: Rc<str>,
     journal: Journal,
     anchors: Option<Anchors>,
     inline: bool,
@@ -279,7 +294,7 @@ thread_local! {
 
 fn next_tag() -> Option<u32> {
     let current = NEXT.get();
-    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < IMPORT_WATCH)?);
+    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < EXCLUSIONS_WATCH)?);
     Some(current)
 }
 
@@ -287,9 +302,13 @@ fn enabled(key: &str) -> bool { matches!(get(key), Value::Switch(true)) }
 
 fn detect_mentions() -> bool { enabled(DELETES) && enabled(DETECT_MENTIONS) }
 
-fn foreground() -> Option<(u64, Place)> {
+fn foreground_owner() -> Option<u64> {
     let owner = current_user().filter(|&owner| owner != 0)?;
-    if EXPECTED.get().is_some_and(|expected| expected != owner) { return None; }
+    EXPECTED.get().is_none_or(|expected| expected == owner).then_some(owner)
+}
+
+fn foreground() -> Option<(u64, Place)> {
+    let owner = foreground_owner()?;
     let place = current_place();
     (current_user() == Some(owner)).then_some((owner, place))
 }
@@ -352,6 +371,43 @@ fn excerpt(content: &str) -> Option<String> {
     FILTER.with_borrow(|filter| filter.as_ref()?.prepare(content))
 }
 
+struct CapturePolicy {
+    owner: u64,
+    source: String,
+    lists: Exclusions,
+    encoded: Rc<str>,
+}
+
+impl CapturePolicy {
+    fn for_account(owner: u64) -> Option<Self> {
+        if foreground_owner() != Some(owner) { return None; }
+        let key = exclusions::storage_key(owner)?;
+        let source = match storage::get(&key) {
+            Some(value) => value,
+            None => {
+                // Sunbird's get returns None for damaged storage as well as an absent key.
+                // The fallible set distinguishes those cases without replacing an unreadable file.
+                let initial = exclusions::encode(owner, &Exclusions::default())?;
+                storage::set(&key, &initial).ok()?;
+                if storage::get(&key).as_deref() != Some(initial.as_str()) { return None; }
+                initial
+            }
+        };
+        let lists = exclusions::read(owner, Some(&source))?;
+        let encoded = exclusions::encode(owner, &lists)?.into();
+        Some(Self { owner, source, lists, encoded })
+    }
+
+    fn current(&self) -> bool {
+        foreground_owner() == Some(self.owner) && exclusions::storage_key(self.owner)
+            .is_some_and(|key| storage::get(&key).as_deref() == Some(self.source.as_str()))
+    }
+
+    fn accepts(&self, scope: Scope, author: u64) -> bool {
+        self.owner == scope.owner && self.lists.allows_author(author, scope.channel, scope.guild)
+    }
+}
+
 fn visible_version(message: &Message) -> Option<Version> {
     let edit = match message.json().get("edited_timestamp") {
         Some(value) if value.kind() != JsonKind::Null => Some(Revision::parse(&value.text()?, now())?),
@@ -400,12 +456,12 @@ fn id_cell(cell: &Cell) -> Option<u64> {
     (id >= 10_000_000_000_000_000 && id.to_string() == *text).then_some(id)
 }
 
-async fn read_anchors(scope: Scope, ids: &[u64], check_mentions: bool) -> Result<Vec<(u64, u64, Version)>, AnchorFailure> {
+async fn read_anchors(scope: Scope, ids: &[u64], check_mentions: bool, capture: &str) -> Result<Vec<(u64, u64, Version)>, AnchorFailure> {
     let ids_json = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
     let mut args = scope.args();
     args.extend([
         format!("[{ids_json}]"), u8::from(enabled(IGNORE_BOTS)).to_string(), u8::from(enabled(IGNORE_SELF)).to_string(),
-        u8::from(check_mentions).to_string(),
+        u8::from(check_mentions).to_string(), capture.to_owned(),
     ]);
     let result = sql(ANCHORS.to_owned(), args).await.map_err(|_| AnchorFailure::QueryFailed)?;
     let (status, candidates) = result.rows.split_first().ok_or(AnchorFailure::RoomUnverified)?;
@@ -429,10 +485,10 @@ async fn read_anchors(scope: Scope, ids: &[u64], check_mentions: bool) -> Result
     Ok(verified)
 }
 
-async fn read(scope: Scope, message: u64, author: u64, check_mentions: bool) -> Witness {
+async fn read(scope: Scope, message: u64, author: u64, check_mentions: bool, capture: &str) -> Witness {
     let author_text = author.to_string();
     let mut args = scope.args();
-    args.extend([message.to_string(), author_text.clone(), u8::from(check_mentions).to_string()]);
+    args.extend([message.to_string(), author_text.clone(), u8::from(check_mentions).to_string(), capture.to_owned()]);
     let Ok(result) = sql(WITNESS.to_owned(), args).await else { return Witness::Retry; };
     let [row] = result.rows.as_slice() else { return Witness::Unverified; };
     match row.as_slice() {
@@ -510,6 +566,22 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u
 async fn room_is_verified(scope: Scope) -> bool {
     let room = sql(VERIFY_SCOPE.to_owned(), scope.args()).await;
     room.is_ok_and(|room| matches!(room.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)])))
+}
+
+async fn capture_room_is_verified(scope: Scope, capture: &str) -> bool {
+    let mut args = scope.args();
+    args.push(capture.to_owned());
+    sql(VERIFY_CAPTURE.to_owned(), args).await
+        .is_ok_and(|room| matches!(room.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)])))
+}
+
+async fn live_room_is_verified(token: u32, scope: Scope) -> bool {
+    let capture = SESSION.with_borrow(|slot| {
+        slot.as_ref().filter(|session| session.token == token && session.scope == scope)
+            .map(|session| Rc::clone(&session.capture))
+    });
+    let Some(capture) = capture else { return false; };
+    capture_room_is_verified(scope, &capture).await
 }
 
 fn mark_verified(token: u32) {
@@ -674,11 +746,12 @@ async fn show(message: Option<u64>) {
     };
     let Some(tag) = next_tag() else { return; };
     VIEW_REQUEST.set(Some(tag));
-    let verified = room_is_verified(scope).await;
+    let verified = live_room_is_verified(token, scope).await;
     if VIEW_REQUEST.get() != Some(tag) || current(Some(token)).is_none() { return; }
     if !verified { return stop(); }
     mark_verified(token);
     close_import();
+    close_exclusions();
     PANEL.take();
     match mount_panel(tag, History::Active(token), View::new(message)) {
         Ok(panel) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => PANEL.set(Some(panel)),
@@ -769,7 +842,7 @@ fn tracking_room() -> bool {
     SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.anchors.is_some()))
 }
 
-fn new_session(token: u32, scope: Scope) -> Option<Session> {
+fn new_session(token: u32, scope: Scope, capture: Rc<str>) -> Option<Session> {
     let filter = Filter { channel: Some(scope.channel), guild: None, author: None };
     let edits = enabled(EDITS);
     let mut subscriptions = Vec::new();
@@ -785,7 +858,7 @@ fn new_session(token: u32, scope: Scope) -> Option<Session> {
     }
     let at = now();
     (!subscriptions.is_empty()).then(|| Session {
-        token, scope, journal: Journal::new(at), anchors: None, inline: false, mentions,
+        token, scope, capture, journal: Journal::new(at), anchors: None, inline: false, mentions,
         verified_at: at, _subscriptions: subscriptions,
     })
 }
@@ -822,7 +895,7 @@ fn set_inline(token: u32, enabled: bool) {
 async fn change_inline() {
     let Some((token, scope)) = current(None) else { return; };
     if enabled(INLINE_EDITS) {
-        let verified = room_is_verified(scope).await;
+        let verified = live_room_is_verified(token, scope).await;
         if current(Some(token)) != Some((token, scope)) { return; }
         if !verified { return stop(); }
         mark_verified(token);
@@ -845,6 +918,20 @@ async fn track_room() {
         CONSENT.set(None);
         return toast("Le salon actif n’a pas pu être vérifié.");
     };
+    let Some(policy) = CapturePolicy::for_account(owner) else {
+        CONSENT.set(None);
+        return toast("Impossible de lire les listes de capture du journal.");
+    };
+    let room = capture_room_is_verified(scope, &policy.encoded).await;
+    if CONSENT.get() != Some(consent) { return; }
+    if !scope.current() || !policy.current() {
+        CONSENT.set(None);
+        return;
+    }
+    if !room {
+        CONSENT.set(None);
+        return toast("Ce salon, sa catégorie ou son serveur est exclu ou indisponible.");
+    }
     let disclosure = if scope.guild.is_none() {
         "Suivre les messages affichés dans cette conversation privée ? Les extraits filtrés restent en mémoire pendant la session."
     } else {
@@ -857,14 +944,22 @@ async fn track_room() {
         CONSENT.set(None);
         return;
     }
-    let room = room_is_verified(scope).await;
+    let room = capture_room_is_verified(scope, &policy.encoded).await;
     if CONSENT.get() != Some(consent) { return; }
     CONSENT.set(None);
-    if !room || !scope.current() { return; }
+    if !room || !scope.current() || !policy.current() { return; }
 
     let existing = current(None);
+    if existing.is_some() && !SESSION.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|session| session.scope == scope && session.capture == policy.encoded)
+    }) {
+        stop();
+        return toast("Les listes du journal ont changé. Relance le suivi.");
+    }
     let initial = if existing.is_none() {
-        let Some(session) = new_session(ticket, scope) else { return toast("Ce client ne fournit pas le suivi des messages à Sunbird."); };
+        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded)) else {
+            return toast("Ce client ne fournit pas le suivi des messages à Sunbird.");
+        };
         Some(session)
     } else { None };
     let token = existing.map_or(ticket, |(token, _)| token);
@@ -876,7 +971,9 @@ async fn track_room() {
         defer(WATCH, u64::from(token));
     }
     SESSION.with_borrow_mut(|slot| {
-        if let Some(session) = slot.as_mut().filter(|session| session.token == token && session.scope == scope) {
+        if let Some(session) = slot.as_mut().filter(|session| {
+            session.token == token && session.scope == scope && session.capture == policy.encoded
+        }) {
             session.anchors = Some(Anchors::default());
         }
     });
@@ -887,10 +984,11 @@ async fn track_room() {
 }
 
 async fn capture_round(token: u32, scope: Scope, batch: &[u64]) -> Option<Vec<u64>> {
-    let mentions = SESSION.with_borrow(|slot| {
-        slot.as_ref().filter(|session| session.token == token && session.scope == scope).map(|session| session.mentions)
+    let (mentions, capture) = SESSION.with_borrow(|slot| {
+        slot.as_ref().filter(|session| session.token == token && session.scope == scope)
+            .map(|session| (session.mentions, Rc::clone(&session.capture)))
     })?;
-    let result = read_anchors(scope, batch, mentions).await;
+    let result = read_anchors(scope, batch, mentions, &capture).await;
     if current(Some(token)) != Some((token, scope)) { return None; }
     let rows = match result {
         Ok(rows) => { mark_verified(token); rows }
@@ -968,7 +1066,6 @@ async fn follow(message: &Message, selected: Selected) {
     if SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| !session.journal.has_capacity())) {
         return toast("Le journal suit déjà 16 messages dans ce salon.");
     }
-    let Some(visible) = visible_version(message) else { return; };
     let Some(ticket) = next_tag() else { return; };
     let consent = Consent { ticket, message: Some(selected.selection.message) };
     CONSENT.set(Some(consent));
@@ -978,10 +1075,25 @@ async fn follow(message: &Message, selected: Selected) {
         CONSENT.set(None);
         return toast("La conversation de ce message n’a pas pu être vérifiée.");
     };
-    if eligible(message) != Some(selected) || visible_version(message).as_ref() != Some(&visible) {
+    let Some(policy) = CapturePolicy::for_account(scope.owner) else {
+        CONSENT.set(None);
+        return toast("Impossible de lire les listes de capture du journal.");
+    };
+    let allowed = policy.accepts(scope, selected.author) && capture_room_is_verified(scope, &policy.encoded).await;
+    if CONSENT.get() != Some(consent) { return; }
+    if !scope.current() || !policy.current() {
         CONSENT.set(None);
         return;
     }
+    if !allowed {
+        CONSENT.set(None);
+        return toast("Ce message est exclu par les listes de capture du journal.");
+    }
+    let visible = (eligible(message) == Some(selected)).then(|| visible_version(message)).flatten();
+    let Some(visible) = visible else {
+        CONSENT.set(None);
+        return;
+    };
     let disclosure = if scope.guild.is_none() {
         "Suivre ce message dans cette conversation privée pendant 30 minutes au maximum ? Les extraits filtrés restent en mémoire."
     } else {
@@ -994,14 +1106,18 @@ async fn follow(message: &Message, selected: Selected) {
         CONSENT.set(None);
         return;
     }
-    if !scope.current() {
+    if !scope.current() || !policy.current() {
         CONSENT.set(None);
         return;
     }
-    let verified = read(scope, selected.selection.message, selected.author, detect_mentions()).await;
+    let verified = read(scope, selected.selection.message, selected.author, detect_mentions(), &policy.encoded).await;
     if CONSENT.get() != Some(consent) { return; }
     CONSENT.set(None);
-    if eligible(message) != Some(selected) || !scope.current() || visible_version(message).as_ref() != Some(&visible) { return; }
+    if eligible(message) != Some(selected) || !scope.current() || !policy.current()
+        || visible_version(message).as_ref() != Some(&visible)
+    {
+        return;
+    }
     let Witness::Verified(mut cached) = verified else { return toast("Ce message n’a pas pu être vérifié dans le cache."); };
     if cached.edited != visible.edited { return toast("Le message a changé. Rouvre son menu pour le suivre."); }
     if cached.excerpt != visible.excerpt {
@@ -1009,14 +1125,16 @@ async fn follow(message: &Message, selected: Selected) {
         cached.mention = None;
     }
     if current(None).is_none() {
-        let Some(session) = new_session(ticket, scope) else { return toast("Ce client ne fournit pas le suivi des messages à Sunbird."); };
+        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded)) else {
+            return toast("Ce client ne fournit pas le suivi des messages à Sunbird.");
+        };
         SESSION.set(Some(session));
         if enabled(INLINE_EDITS) { set_inline(ticket, true); }
         defer(WATCH, u64::from(ticket));
     }
     let at = now();
     let added = SESSION.with_borrow_mut(|slot| {
-        let session = slot.as_mut().filter(|session| session.scope == scope)?;
+        let session = slot.as_mut().filter(|session| session.scope == scope && session.capture == policy.encoded)?;
         if !session.mentions { cached.mention = None; }
         session.journal.follow(selected.selection.message, selected.author, cached, at).then_some(session.token)
     });
@@ -1037,12 +1155,12 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
         let author = session.journal.author(message)?;
         if author_hint.is_some_and(|provided| provided != author) { return None; }
         let check_mentions = session.mentions && edited.is_some();
-        session.journal.begin(message, edited).map(|token| (author, token, check_mentions))
+        session.journal.begin(message, edited).map(|token| (author, token, check_mentions, Rc::clone(&session.capture)))
     });
-    let Some((author, revision, check_mentions)) = reservation else { return; };
+    let Some((author, revision, check_mentions, capture)) = reservation else { return; };
     let pending = || current(Some(tag)) == Some((tag, scope))
         && SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.journal.pending(message, revision)));
-    let mut witness = read(scope, message, author, check_mentions).await;
+    let mut witness = read(scope, message, author, check_mentions, &capture).await;
     if !pending() { return; }
     let confirms = |witness: &Witness| match (witness, edited) {
         (Witness::Absent, None) => true,
@@ -1052,7 +1170,7 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
     if !confirms(&witness) && !matches!(witness, Witness::Invalid | Witness::Unverified) {
         sleep(125).await;
         if !pending() { return; }
-        witness = read(scope, message, author, check_mentions).await;
+        witness = read(scope, message, author, check_mentions, &capture).await;
         if !pending() { return; }
     }
     if matches!(witness, Witness::Unverified) { return stop(); }
@@ -1107,6 +1225,7 @@ impl Plugin for MidnightcordMessageLogger {
             switch(INLINE_EDITS, "Afficher les anciennes versions sous les messages", false),
             switch(SHOW_DIFFS, "Afficher les différences des modifications", false),
             switch(DETECT_MENTIONS, "Repérer les mentions supprimées", false),
+            setting(EDIT_EXCLUSIONS, "Exclusions et autorisations du journal", SettingKind::Button(None)),
             retention_setting(),
             setting(SAVE_ARCHIVE, "Enregistrer une copie du journal", SettingKind::Button(None)),
             setting(OPEN_ARCHIVE, "Ouvrir l’historique sauvegardé", SettingKind::Button(None)),
@@ -1142,6 +1261,7 @@ impl Plugin for MidnightcordMessageLogger {
         match key.as_str() {
             OPEN => show(None).await,
             TRACK_ROOM => track_room().await,
+            EDIT_EXCLUSIONS => open_exclusions(),
             SAVE_ARCHIVE => save_archive(None).await,
             OPEN_ARCHIVE => open_archive().await,
             EXPORT_ARCHIVE => export_archive(None).await,
@@ -1155,6 +1275,7 @@ impl Plugin for MidnightcordMessageLogger {
     async fn account_switched(account: u64) {
         EXPECTED.set(Some(account));
         stop();
+        close_exclusions();
     }
 
     fn action_visible(tag: u32, message: &Message) -> bool {
@@ -1220,6 +1341,7 @@ impl Plugin for MidnightcordMessageLogger {
         if tag == CAPTURE { return capture_anchors(token).await; }
         if tag == ARCHIVE_WATCH { return watch_archive(token).await; }
         if tag == IMPORT_WATCH { return watch_import(token).await; }
+        if tag == EXCLUSIONS_WATCH { return watch_exclusions(token).await; }
         if tag == FILTER_VIEW {
             sleep(80).await;
             return refresh_view(token).await;
@@ -1233,7 +1355,7 @@ impl Plugin for MidnightcordMessageLogger {
             (panel || session.inline) && at.saturating_sub(session.verified_at) >= VERIFY_INTERVAL
         }));
         if recheck {
-            let verified = room_is_verified(scope).await;
+            let verified = live_room_is_verified(token, scope).await;
             if current(Some(token)).is_none() { return; }
             if !verified { return stop(); }
             mark_verified(token);
@@ -1278,6 +1400,7 @@ impl Plugin for MidnightcordMessageLogger {
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if exclusion_event(tag, &event) { return; }
         if import_event(tag, &event).await { return; }
         if matches!(&event, UiEvent::Press) {
             let origin = PANEL.with_borrow(|slot| {

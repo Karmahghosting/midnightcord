@@ -56,14 +56,25 @@ async fn selected_room() -> Option<Scope> {
     verify_room(owner, place.channel?, place.guild).await
 }
 
-async fn archive_is_verified(scope: Scope, authors: &BTreeSet<u64>) -> bool {
-    if scope.guild.is_some() { return room_is_verified(scope).await; }
+async fn archive_room_is_allowed(scope: Scope) -> bool {
+    if !scope.current() { return false; }
+    let Some(policy) = CapturePolicy::for_account(scope.owner) else { return false; };
+    scope.current() && capture_room_is_verified(scope, &policy.encoded).await
+        && scope.current() && policy.current()
+}
+
+async fn archive_authors_are_verified(scope: Scope, authors: &BTreeSet<u64>) -> bool {
+    if scope.guild.is_some() { return true; }
     let quoted = authors.iter().map(|author| format!("\"{author}\"")).collect::<Vec<_>>().join(",");
     let mut args = scope.args();
     args.push(format!("[{quoted}]"));
     sql(VERIFY_ARCHIVE_SCOPE.to_owned(), args).await.is_ok_and(|proof| {
         matches!(proof.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)]))
     })
+}
+
+async fn archive_is_verified(scope: Scope, authors: &BTreeSet<u64>) -> bool {
+    archive_room_is_allowed(scope).await && archive_authors_are_verified(scope, authors).await
 }
 
 fn authors(rows: &[Entry]) -> BTreeSet<u64> {
@@ -102,7 +113,8 @@ pub(super) async fn save_archive(origin: Option<u32>) {
         return toast("Aucune modification ou suppression à sauvegarder.");
     };
     let selected_authors = authors(&rows);
-    if !archive_is_verified(scope, &selected_authors).await || !operation.current(origin, scope)
+    if !live_room_is_verified(token, scope).await || !operation.current(origin, scope)
+        || !archive_authors_are_verified(scope, &selected_authors).await || !operation.current(origin, scope)
         || current(Some(token)) != Some((token, scope))
     {
         return;
@@ -118,7 +130,8 @@ pub(super) async fn save_archive(origin: Option<u32>) {
     let answer = choose(Some("Enregistrer le journal".to_owned()), Some(notice),
         vec![choice("Enregistrer la copie"), choice("Annuler")]).await;
     if answer != Some(0) || !operation.current(origin, scope) { return; }
-    if !archive_is_verified(scope, &selected_authors).await || !operation.current(origin, scope)
+    if !live_room_is_verified(token, scope).await || !operation.current(origin, scope)
+        || !archive_authors_are_verified(scope, &selected_authors).await || !operation.current(origin, scope)
         || current(Some(token)) != Some((token, scope))
     {
         return;
@@ -143,7 +156,7 @@ pub(super) async fn open_archive() {
     let Some(scope) = selected_room().await else {
         return toast("Ouvre la conversation à laquelle appartient la copie du journal.");
     };
-    if !operation.current(None, scope) || !room_is_verified(scope).await || !operation.current(None, scope) { return; }
+    if !operation.current(None, scope) || !archive_room_is_allowed(scope).await || !operation.current(None, scope) { return; }
     let identity = scope.archive_key();
     let key = archive::storage_key(identity);
     let Some(raw) = storage::get(&key) else { return toast("Aucune copie dans cette conversation."); };
@@ -167,6 +180,7 @@ pub(super) async fn open_archive() {
     let Some(tag) = next_tag() else { return; };
     VIEW_REQUEST.set(Some(tag));
     close_import();
+    close_exclusions();
     PANEL.take();
     let history = History::Saved(SavedJournal { scope, raw, archive: saved, checked_at: now() });
     let mounted = mount_panel(tag, history, View::new(None));
@@ -195,7 +209,7 @@ pub(super) async fn export_archive(origin: Option<u32>) {
     let Some(scope) = selected_room().await else {
         return toast("Ouvre la conversation à laquelle appartient la copie du journal.");
     };
-    if !operation.current(origin, scope) { return; }
+    if !operation.current(origin, scope) || !archive_room_is_allowed(scope).await || !operation.current(origin, scope) { return; }
     let identity = scope.archive_key();
     let key = archive::storage_key(identity);
     let Some(raw) = storage::get(&key) else { return toast("Aucune copie dans cette conversation."); };
@@ -251,11 +265,12 @@ pub(super) async fn open_import() {
     let Some(scope) = selected_room().await else {
         return toast("Ouvre la conversation à laquelle appartient la copie du journal.");
     };
-    if !operation.current(None, scope) { return; }
+    if !operation.current(None, scope) || !archive_room_is_allowed(scope).await || !operation.current(None, scope) { return; }
     let Some(tag) = next_tag() else { return; };
     VIEW_REQUEST.set(None);
     PANEL.take();
     close_import();
+    close_exclusions();
     match mount_import(tag) {
         Ok(mount) if operation.current(None, scope) => {
             IMPORT.set(Some(ImportPanel { tag, scope, revision: 0, draft: None, _mount: mount }));
@@ -311,7 +326,7 @@ async fn import_archive(tag: u32, scope: Scope) {
     });
     let Some((revision, draft)) = input else { return toast("Colle d’abord une copie JSON de 129 Kio maximum."); };
     let current = || import_matches(tag, revision, scope) && operation.current(None, scope);
-    if !current() || !room_is_verified(scope).await || !current() { return; }
+    if !current() || !archive_room_is_allowed(scope).await || !current() { return; }
     let identity = scope.archive_key();
     let key = archive::storage_key(identity);
     let at = now();
@@ -414,7 +429,7 @@ pub(super) async fn erase_displayed_history(
             return false;
         }
         if matches!(pin, HistoryPin::Active(_)) && scope.guild.is_none()
-            && !archive_is_verified(scope, &authors(&expected)).await
+            && !archive_authors_are_verified(scope, &authors(&expected)).await
         {
             return false;
         }
@@ -512,7 +527,7 @@ pub(super) async fn verify_panel(tag: u32, pin: HistoryPin, force: bool) -> bool
                 at >= session.verified_at && at - session.verified_at < VERIFY_INTERVAL
             }));
             if !force && fresh { return true; }
-            let verified = room_is_verified(scope).await;
+            let verified = live_room_is_verified(token, scope).await;
             if !panel_current(tag, pin) || current(Some(token)) != Some((token, scope)) { return false; }
             if !verified { stop(); return false; }
             mark_verified(token);

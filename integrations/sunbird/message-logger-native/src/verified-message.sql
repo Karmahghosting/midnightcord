@@ -47,6 +47,9 @@
         AND author NOT GLOB '*[^0-9]*' AND author NOT GLOB '0*'
         AND (LENGTH(author) < 20 OR author <= '18446744073709551615')
         AND (expected_author IS NULL OR author = expected_author)
+        AND NOT EXISTS (SELECT 1 FROM policy_ids WHERE list = 'authors' AND id = author)
+        AND (EXISTS (SELECT 1 FROM allow_all_authors)
+            OR EXISTS (SELECT 1 FROM policy_ids WHERE list = 'allowedAuthors' AND id = author))
         AND (?3 <> '' OR author = ?1 OR EXISTS (SELECT 1 FROM private_recipients WHERE id = author))
         AND NOT EXISTS (SELECT 1 FROM JSON_EACH(doc, '$.author') GROUP BY key HAVING COUNT(*) > 1)
         AND COALESCE(JSON_TYPE(doc, '$.author.bot'), 'false') IN ('false', 'true')

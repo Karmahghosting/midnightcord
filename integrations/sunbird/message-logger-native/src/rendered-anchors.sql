@@ -1,4 +1,4 @@
-, batch_document AS (
+, policy_request(value) AS (VALUES (?8)), batch_document AS (
     SELECT CASE WHEN TYPEOF(?4) = 'text' AND LENGTH(CAST(?4 AS BLOB)) BETWEEN 2 AND 320
         AND JSON_VALID(?4) THEN ?4 END AS doc
 ), batch_ids AS (
@@ -20,5 +20,5 @@
         AND NOT EXISTS (SELECT 1 FROM batch_ids GROUP BY id HAVING COUNT(*) > 1)
 ), targets AS (
     SELECT id, NULL AS expected_author, ?5 AS ignore_bots, ?6 AS ignore_self, ?7 AS check_mentions, ordinal
-    FROM batch_ids WHERE EXISTS (SELECT 1 FROM scope) AND EXISTS (SELECT 1 FROM batch_request)
+    FROM batch_ids WHERE EXISTS (SELECT 1 FROM capture_scope) AND EXISTS (SELECT 1 FROM batch_request)
 )
