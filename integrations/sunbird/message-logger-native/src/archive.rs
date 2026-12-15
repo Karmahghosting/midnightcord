@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::excerpt::Excerpts;
@@ -160,7 +161,22 @@ pub(crate) fn encode(scope: ScopeKey, entries: &[Entry], saved_at: u64, ttl_ms: 
 }
 
 pub(crate) fn encode_restored(scope: ScopeKey, archive: &Archive, excerpts: &Excerpts) -> Option<String> {
-    encode_at(scope, &archive.entries, archive.saved_at, archive.expires_at, true, excerpts)
+    encode_revised(scope, archive, true, excerpts)
+}
+
+pub(crate) fn encode_revised(scope: ScopeKey, archive: &Archive, was_restored: bool, excerpts: &Excerpts) -> Option<String> {
+    encode_at(scope, &archive.entries, archive.saved_at, archive.expires_at, was_restored, excerpts)
+}
+
+/// An empty result archive means the persisted copy can be deleted.
+pub(crate) fn plan_erase(archive: &Archive, messages: &BTreeSet<u64>) -> Option<Archive> {
+    if messages.is_empty() || messages.len() > MAX_ENTRIES || archive.entries.len() > MAX_ENTRIES
+        || messages.iter().any(|id| *id < MIN_SNOWFLAKE || !archive.entries.iter().any(|entry| entry.message == *id))
+    {
+        return None;
+    }
+    let entries = archive.entries.iter().filter(|entry| !messages.contains(&entry.message)).cloned().collect();
+    Some(Archive { saved_at: archive.saved_at, expires_at: archive.expires_at, entries })
 }
 
 fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64, restored: bool, excerpts: &Excerpts) -> Option<String> {
@@ -277,6 +293,44 @@ mod tests {
         assert!(decode(ROOM, &encoded, archive.expires_at, &excerpts).is_none());
         assert!(decode(ROOM, &encoded.replace("\"restored\":true", "\"restored\":false"), SAVED_AT, &excerpts).is_none());
         assert!(encode_restored(ROOM, &Archive { expires_at: SAVED_AT + RETENTIONS_MS[2] + 1, ..archive }, &excerpts).is_none());
+    }
+
+    #[test]
+    fn selective_erase_rejects_stale_ids_and_removes_every_history_row_of_each_selected_message() {
+        let kept = Entry { message: MESSAGE + 1, ..entry(Kind::Deleted) };
+        let archive = Archive {
+            saved_at: SAVED_AT, expires_at: SAVED_AT + HOUR_MS,
+            entries: vec![entry(Kind::Edited), kept.clone(), entry(Kind::Deleted)],
+        };
+        assert!(plan_erase(&archive, &BTreeSet::new()).is_none());
+        assert!(plan_erase(&archive, &BTreeSet::from([MESSAGE, MESSAGE + 2])).is_none());
+        assert!(plan_erase(&archive, &BTreeSet::from([0])).is_none());
+        let partial = plan_erase(&archive, &BTreeSet::from([MESSAGE])).unwrap();
+        assert!(partial.entries == [kept]);
+        assert_eq!(partial.saved_at, archive.saved_at);
+        assert_eq!(partial.expires_at, archive.expires_at);
+        let empty = plan_erase(&archive, &BTreeSet::from([MESSAGE, MESSAGE + 1])).unwrap();
+        assert!(empty.entries.is_empty());
+        assert_eq!(archive.entries.len(), 3);
+    }
+
+    #[test]
+    fn selective_erase_rewrites_the_remaining_rows_with_the_same_retention_and_restore_provenance() {
+        let excerpts = Excerpts::new().unwrap();
+        let entries = [entry(Kind::Edited), Entry { message: MESSAGE + 1, ..entry(Kind::Deleted) }];
+        for (ttl, was_restored) in [(HOUR_MS, false), (HOUR_MS, true), (360, true)] {
+            let original = Archive { saved_at: SAVED_AT, expires_at: SAVED_AT + ttl, entries: entries.to_vec() };
+            let stored = encode_revised(PRIVATE, &original, was_restored, &excerpts).unwrap();
+            let archive = decode(PRIVATE, &stored, SAVED_AT, &excerpts).unwrap();
+            let revised = plan_erase(&archive, &BTreeSet::from([MESSAGE])).unwrap();
+            let replacement = encode_revised(PRIVATE, &revised, restored(PRIVATE, &stored), &excerpts).unwrap();
+            assert_eq!(restored(PRIVATE, &replacement), was_restored);
+            let after = decode(PRIVATE, &replacement, original.expires_at - 1, &excerpts).unwrap();
+            assert_eq!(after.saved_at, original.saved_at);
+            assert_eq!(after.expires_at, original.expires_at);
+            assert!(after.entries == entries[1..]);
+            assert!(decode(PRIVATE, &replacement, original.expires_at, &excerpts).is_none());
+        }
     }
 
     #[test]

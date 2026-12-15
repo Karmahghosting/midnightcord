@@ -384,6 +384,105 @@ pub(super) async fn erase_archive(origin: Option<u32>) {
     toast("Copie du journal effacée.");
 }
 
+pub(super) async fn erase_displayed_history(
+    tag: u32,
+    pin: HistoryPin,
+    action: u32,
+    messages: BTreeSet<u64>,
+    expected: Vec<Entry>,
+) {
+    let Some(operation) = ArchiveOperation::start() else { return; };
+    let scope = match pin {
+        HistoryPin::Active(token) => {
+            let Some((_, scope)) = current(Some(token)) else { return; };
+            scope
+        }
+        HistoryPin::Saved(scope) => scope,
+    };
+    let selection_is_current = || {
+        operation.current(Some(tag), scope) && panel_current(tag, pin) && PANEL.with_borrow(|slot| {
+            let Some(panel) = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing) else { return false; };
+            let Some(page) = &panel.results.erase else { return false; };
+            if !(page.tag..=page.tag + page.messages.len() as u32).contains(&action) { return false; }
+            history_rows(&panel.history).is_some_and(|rows| {
+                rows.iter().filter(|entry| messages.contains(&entry.message)).eq(&expected)
+            })
+        })
+    };
+    let verify = async || {
+        if !selection_is_current() || !verify_panel(tag, pin, true).await || !selection_is_current() {
+            return false;
+        }
+        if matches!(pin, HistoryPin::Active(_)) && scope.guild.is_none()
+            && !archive_is_verified(scope, &authors(&expected)).await
+        {
+            return false;
+        }
+        selection_is_current()
+    };
+    if !verify().await { return; }
+    let title = if messages.len() == 1 { "Effacer l’historique de ce message" }
+        else { "Effacer l’historique des messages affichés" };
+    let source = if matches!(pin, HistoryPin::Saved(_)) { "la copie locale" } else { "le journal en cours" };
+    let detail = if messages.len() == 1 { format!("Effacer toutes les entrées de ce message dans {source} ?") }
+        else { format!("Effacer toutes les entrées de ces {} messages dans {source} ?", messages.len()) };
+    let answer = choose(Some(title.to_owned()), Some(detail),
+        vec![Choice { label: "Effacer l’historique".to_owned(), danger: true, icon: None }, choice("Annuler")]).await;
+    if answer != Some(0) || !verify().await { return; }
+    match pin {
+        HistoryPin::Active(token) => {
+            let at = now();
+            let removed = SESSION.with_borrow_mut(|slot| {
+                let session = slot.as_mut().filter(|session| session.token == token && session.scope == scope)?;
+                session.journal.erase_versions(&messages, at)
+            });
+            let Some(removed) = removed else { return; };
+            invalidate_history(token, None);
+            update_view(tag, false, |_| {});
+            refresh_view(tag).await;
+            toast(&format!("{removed} entrées effacées du journal en cours."));
+        }
+        HistoryPin::Saved(_) => erase_saved_selection(tag, scope, &messages).await,
+    }
+}
+
+async fn erase_saved_selection(tag: u32, scope: Scope, messages: &BTreeSet<u64>) {
+    let snapshot = PANEL.with_borrow(|slot| {
+        let panel = slot.as_ref().filter(|panel| panel.tag == tag)?;
+        let History::Saved(saved) = &panel.history else { return None; };
+        let revised = archive::plan_erase(&saved.archive, messages)?;
+        let removed = saved.archive.entries.len() - revised.entries.len();
+        Some((saved.raw.clone(), revised, removed))
+    });
+    let Some((raw, revised, removed)) = snapshot else { return; };
+    let identity = scope.archive_key();
+    let key = archive::storage_key(identity);
+    if storage::get(&key).as_deref() != Some(raw.as_str()) || !panel_current(tag, HistoryPin::Saved(scope)) { return; }
+    if revised.entries.is_empty() {
+        storage::delete(&key);
+        if storage::get(&key).is_some() { return toast("Impossible d’effacer cette copie du journal."); }
+        close_view();
+        return toast("Copie du journal effacée.");
+    }
+    let restored = archive::restored(identity, &raw);
+    let encoded = FILTER.with_borrow(|filter| archive::encode_revised(identity, &revised, restored, filter.as_ref()?));
+    let Some(encoded) = encoded else { return toast("Impossible de préparer la copie modifiée."); };
+    if !panel_current(tag, HistoryPin::Saved(scope)) { return; }
+    if storage::set(&key, &encoded).is_err() || storage::get(&key).as_deref() != Some(encoded.as_str()) {
+        return toast("Impossible d’effacer ces entrées du journal.");
+    }
+    PANEL.with_borrow_mut(|slot| {
+        if let Some(Panel { history: History::Saved(saved), .. }) = slot.as_mut().filter(|panel| panel.tag == tag) {
+            saved.raw = encoded;
+            saved.archive = revised;
+            saved.checked_at = now();
+        }
+    });
+    update_view(tag, false, |_| {});
+    refresh_view(tag).await;
+    toast(&format!("{removed} entrées effacées de la copie locale."));
+}
+
 pub(super) fn panel_current(tag: u32, pin: HistoryPin) -> bool {
     let at = now();
     let Some((same, within_retention)) = PANEL.with_borrow(|slot| {

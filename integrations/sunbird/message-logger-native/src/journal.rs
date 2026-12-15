@@ -47,11 +47,18 @@ pub(crate) struct Entry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change { Edit(Revision), Remove }
 
+#[derive(Clone, Copy)]
+struct Pending {
+    token: u64,
+    change: Change,
+    record: bool,
+}
+
 struct Tracked {
     author: u64,
     latest: Version,
     deleted: bool,
-    pending: Option<(u64, Change)>,
+    pending: Option<Pending>,
     rendered_at: Option<u64>,
 }
 
@@ -137,33 +144,36 @@ impl Journal {
 
     pub(crate) fn begin(&mut self, message: u64, edit: Option<Revision>) -> Option<u64> {
         let tracked = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted)?;
-        if matches!(tracked.pending, Some((_, Change::Remove))) { return None; }
+        let pending = tracked.pending.map(|candidate| candidate.change);
+        if matches!(pending, Some(Change::Remove)) { return None; }
         if let Some(edit) = edit {
-            let pending = match tracked.pending {
-                Some((_, Change::Edit(edit))) => Some(edit),
+            let pending = match pending {
+                Some(Change::Edit(edit)) => Some(edit),
                 _ => None,
             };
             if Some(edit) <= tracked.latest.edited || Some(edit) <= pending { return None; }
         }
         self.next_token = self.next_token.checked_add(1)?;
-        tracked.pending = Some((self.next_token, edit.map_or(Change::Remove, Change::Edit)));
+        tracked.pending = Some(Pending {
+            token: self.next_token, change: edit.map_or(Change::Remove, Change::Edit), record: true,
+        });
         Some(self.next_token)
     }
 
     pub(crate) fn pending(&self, message: u64, token: u64) -> bool {
         self.tracked.get(&message).is_some_and(|tracked| {
-            !tracked.deleted && tracked.pending.is_some_and(|(active, _)| active == token)
+            !tracked.deleted && tracked.pending.is_some_and(|pending| pending.token == token)
         })
     }
 
     pub(crate) fn finish_edit(&mut self, message: u64, token: u64, verified: Option<Version>, record: bool) -> bool {
         if !self.pending(message, token) { return false; }
         let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
-        let Some((_, Change::Edit(expected))) = tracked.pending else { return false; };
+        let Some(Pending { change: Change::Edit(expected), record: publish, .. }) = tracked.pending else { return false; };
         tracked.pending = None;
         let Some(version) = verified.filter(|version| version.edited == Some(expected)) else { return false; };
         let before = std::mem::replace(&mut tracked.latest, version);
-        if record {
+        if record && publish {
             let after = tracked.latest.excerpt.clone();
             let author = tracked.author;
             self.add(Entry { message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
@@ -174,13 +184,15 @@ impl Journal {
     pub(crate) fn finish_removal(&mut self, message: u64, token: u64, absent: bool, at: u64) -> bool {
         if !self.pending(message, token) { return false; }
         let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
-        if !matches!(tracked.pending, Some((_, Change::Remove))) { return false; }
+        let Some(Pending { change: Change::Remove, record, .. }) = tracked.pending else { return false; };
         tracked.pending = None;
         if !absent { return false; }
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
-        let author = tracked.author;
-        self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None });
+        if record {
+            let author = tracked.author;
+            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None });
+        }
         true
     }
 
@@ -208,6 +220,25 @@ impl Journal {
 
     pub(crate) fn take_redraws(&mut self) -> BTreeSet<u64> { std::mem::take(&mut self.redraw) }
 
+    pub(crate) fn erase_versions(&mut self, messages: &BTreeSet<u64>, now: u64) -> Option<usize> {
+        if !self.current(now) || messages.is_empty() || messages.len() > MAX_ENTRIES
+            || messages.iter().any(|id| *id == 0 || !self.entries.iter().any(|entry| entry.message == *id))
+        {
+            return None;
+        }
+        let before = self.entries.len();
+        self.entries.retain(|entry| !messages.contains(&entry.message));
+        for &message in messages {
+            // An observation already under verification can still update the
+            // tracked baseline, but may not put erased history back in the view.
+            if let Some(pending) = self.tracked.get_mut(&message).and_then(|tracked| tracked.pending.as_mut()) {
+                pending.record = false;
+            }
+            self.redraw.insert(message);
+        }
+        Some(before - self.entries.len())
+    }
+
     pub(crate) fn forget(&mut self, message: u64) {
         self.tracked.remove(&message);
         self.entries.retain(|entry| entry.message != message);
@@ -230,6 +261,50 @@ mod tests {
 
     fn version(edited: Option<u64>, text: &str) -> Version {
         Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()) }
+    }
+
+    #[test]
+    fn erasing_live_versions_keeps_tracking_and_does_not_restore_pending_history() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(3, 5, version(None, "début"), 2));
+        assert!(journal.follow(4, 6, version(None, "autre message"), 2));
+        let edit = journal.begin(3, Some(Revision(20, 0))).unwrap();
+        assert!(journal.finish_edit(3, edit, Some(version(Some(20), "visible")), true));
+        assert_eq!(journal.inline_versions(3), ["début"]);
+        let pending = journal.begin(3, Some(Revision(21, 0))).unwrap();
+        let rows_before = journal.entries.len();
+
+        assert_eq!(journal.erase_versions(&BTreeSet::from([3, 9]), 22), None);
+        assert_eq!(journal.entries.len(), rows_before);
+        assert_eq!(journal.erase_versions(&BTreeSet::from([3]), 1 + SESSION_DURATION), None);
+        assert_eq!(journal.erase_versions(&BTreeSet::from([3]), 22), Some(2));
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].message, 4);
+        assert!(journal.inline_versions(3).is_empty());
+        assert_eq!(journal.take_redraws(), BTreeSet::from([3]));
+        assert_eq!(journal.author(3), Some(5));
+        assert!(!journal.wants_render(3));
+
+        assert!(journal.finish_edit(3, pending, Some(version(Some(21), "intermédiaire")), true));
+        assert_eq!(journal.entries.len(), 1);
+        let future = journal.begin(3, Some(Revision(23, 0))).unwrap();
+        assert!(journal.finish_edit(3, future, Some(version(Some(23), "nouveau texte")), true));
+        assert_eq!(journal.entries[0].before.as_deref(), Some("intermédiaire"));
+        assert_eq!(journal.entries[0].after.as_deref(), Some("nouveau texte"));
+    }
+
+    #[test]
+    fn erasure_does_not_redisplay_a_removal_that_was_pending_at_confirmation() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(3, 5, version(None, "visible"), 2));
+        let pending = journal.begin(3, None).unwrap();
+        assert_eq!(journal.erase_versions(&BTreeSet::new(), 4), None);
+        assert_eq!(journal.erase_versions(&BTreeSet::from([3]), 4), Some(1));
+        assert_eq!(journal.erase_versions(&BTreeSet::from([3]), 4), None);
+        assert!(journal.finish_removal(3, pending, true, 4));
+        assert!(journal.entries.is_empty());
+        assert_eq!(journal.author(3), None);
+        assert!(journal.contains(3));
     }
 
     #[test]

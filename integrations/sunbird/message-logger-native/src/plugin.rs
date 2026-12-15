@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use std::cell::{Cell as LocalCell, RefCell};
+use std::collections::BTreeSet;
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
@@ -24,8 +25,8 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 #[path = "archive_workflow.rs"]
 mod archive_workflow;
 use archive_workflow::{
-    close_import, erase_archive, export_archive, import_event, open_archive, open_import, panel_current,
-    retention_setting, save_archive, verify_panel, watch_archive, watch_import,
+    close_import, erase_archive, erase_displayed_history, export_archive, import_event, open_archive,
+    open_import, panel_current, retention_setting, save_archive, verify_panel, watch_archive, watch_import,
 };
 
 use crate::{
@@ -190,6 +191,41 @@ impl History {
     }
 }
 
+struct ErasePage {
+    tag: u32,
+    messages: Vec<u64>,
+    versions: Vec<Entry>,
+}
+
+impl ErasePage {
+    fn new(rows: &[Entry], visible: &[&Entry]) -> Option<Self> {
+        let mut messages = Vec::new();
+        for entry in visible.iter().filter(|entry| entry.kind != Kind::Followed) {
+            if !messages.contains(&entry.message) { messages.push(entry.message); }
+        }
+        if messages.is_empty() { return None; }
+        let tag = next_tag()?;
+        let versions = rows.iter().filter(|entry| messages.contains(&entry.message)).cloned().collect();
+        Some(Self { tag, messages, versions })
+    }
+
+    fn selection(&self, action: u32) -> Option<(BTreeSet<u64>, Vec<Entry>)> {
+        let offset = action.checked_sub(self.tag)? as usize;
+        let messages: BTreeSet<_> = if offset == 0 {
+            self.messages.iter().copied().collect()
+        } else {
+            [*self.messages.get(offset - 1)?].into()
+        };
+        let versions = self.versions.iter().filter(|entry| messages.contains(&entry.message)).cloned().collect();
+        Some((messages, versions))
+    }
+}
+
+struct PageResults {
+    root: Node,
+    erase: Option<ErasePage>,
+}
+
 struct Panel {
     tag: u32,
     history: History,
@@ -203,7 +239,7 @@ struct Panel {
     query: Node,
     query_tag: u32,
     kinds: [Node; 3],
-    results: Node,
+    results: PageResults,
     _mount: Mounted,
 }
 
@@ -396,7 +432,7 @@ fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
     Node::create(tag, &button_style(label, style, false))
 }
 
-fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool) -> Result<(), UiError> {
+fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u32>) -> Result<(), UiError> {
     let at = current_civil_time(entry.at, 0).map(|time| format!("{time} UTC")).unwrap_or_default();
     let summary = match entry.kind {
         Kind::Followed => "Message suivi",
@@ -431,6 +467,9 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool) -> Result<(), U
                 row.insert(&label(tag, format!("Dernière version · {body}"), TextStyle::Body)?, None);
             }
         }
+    }
+    if let Some(erase) = erase {
+        row.insert(&button(erase, "Effacer l’historique de ce message", ButtonStyle::Ghost)?, None);
     }
     list.insert(&row, None);
     Ok(())
@@ -489,7 +528,7 @@ fn history_rows(history: &History) -> Option<Vec<Entry>> {
     }
 }
 
-fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Node, UiError> {
+fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<PageResults, UiError> {
     let filter = view.query.as_deref().and_then(QueryFilter::parse).map(|filter| filter.with_kind(view.kind));
     let mut matching = rows.iter().filter(|entry| {
         view.message.is_none_or(|id| id == entry.message) && filter.as_ref().is_some_and(|filter| filter.matches(entry))
@@ -498,6 +537,9 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Nod
     let count = matching.len();
     let pages = count.div_ceil(PAGE_SIZE).max(1);
     view.page = view.page.min(pages - 1);
+    let start = view.page * PAGE_SIZE;
+    let visible = &matching[start..count.min(start + PAGE_SIZE)];
+    let erase = ErasePage::new(rows, visible);
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
     let summary = if filter.is_none() {
@@ -510,7 +552,15 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Nod
     root.insert(&label(tag, summary, TextStyle::Muted)?, None);
     if count > 0 {
         let show_diffs = enabled(SHOW_DIFFS);
-        for entry in matching.iter().skip(view.page * PAGE_SIZE).take(PAGE_SIZE) { lines(tag, &list, entry, show_diffs)?; }
+        let mut shown = BTreeSet::new();
+        for entry in visible {
+            let action = erase.as_ref().and_then(|actions| {
+                if actions.messages.len() < 2 || entry.kind == Kind::Followed { return None; }
+                let index = actions.messages.iter().position(|id| *id == entry.message)?;
+                shown.insert(entry.message).then_some(actions.tag + 1 + index as u32)
+            });
+            lines(tag, &list, entry, show_diffs, action)?;
+        }
         root.insert(&list, None);
     }
     let buttons = Node::create(tag, &Component::Row(Stack { gap: Space::Sm, align: Align::Center, wrap: true }))?;
@@ -522,6 +572,11 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Nod
         buttons.insert(&button(tag + SORT, order, ButtonStyle::Ghost)?, None);
     }
     buttons.insert(&button(tag + REFRESH, "Actualiser", ButtonStyle::Secondary)?, None);
+    if let Some(actions) = &erase {
+        let label = if actions.messages.len() == 1 { "Effacer l’historique de ce message" }
+            else { "Effacer l’historique des messages affichés" };
+        buttons.insert(&button(actions.tag, label, ButtonStyle::Ghost)?, None);
+    }
     if saved {
         buttons.insert(&button(tag + EXPORT_BUTTON, "Copier en JSON", ButtonStyle::Secondary)?, None);
         buttons.insert(&button(tag + ERASE_BUTTON, "Effacer la copie", ButtonStyle::Danger)?, None);
@@ -533,7 +588,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Nod
         buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
     }
     root.insert(&buttons, None);
-    Ok(root)
+    Ok(PageResults { root, erase })
 }
 
 fn search_input(tag: u32) -> Result<Node, UiError> {
@@ -562,7 +617,7 @@ fn mount_panel(tag: u32, history: History, mut view: View) -> Result<Panel, UiEr
     root.insert(&choices, None);
     let rows = history_rows(&history).ok_or(UiError::Refused)?;
     let results = results(tag, &rows, matches!(history, History::Saved(_)), &mut view)?;
-    root.insert(&results, None);
+    root.insert(&results.root, None);
     let (heading, subtitle) = match &history {
         History::Active(_) => (TITLE, Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned())),
         History::Saved(saved) => {
@@ -660,8 +715,8 @@ async fn refresh_view(tag: u32) {
                 }
                 panel.displayed_kind = view.kind;
             }
-            panel.root.insert(&updated, Some(&panel.results));
-            panel.root.remove(&panel.results);
+            panel.root.insert(&updated.root, Some(&panel.results.root));
+            panel.root.remove(&panel.results.root);
             panel.results = updated;
             panel.view = view;
             panel.pending = false;
@@ -1167,6 +1222,16 @@ impl Plugin for MidnightcordMessageLogger {
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
         if import_event(tag, &event).await { return; }
+        if matches!(&event, UiEvent::Press) {
+            let origin = PANEL.with_borrow(|slot| {
+                let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;
+                let selection = panel.results.erase.as_ref()?.selection(tag)?;
+                Some((panel.tag, panel.history.pin(), selection))
+            });
+            if let Some((base, pin, (messages, expected))) = origin {
+                return erase_displayed_history(base, pin, tag, messages, expected).await;
+            }
+        }
         let selected = PANEL.with_borrow(|slot| {
             let panel = slot.as_ref()?;
             let offset = if tag == panel.query_tag {
