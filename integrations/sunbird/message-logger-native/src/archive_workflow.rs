@@ -236,6 +236,45 @@ pub(super) async fn export_archive(origin: Option<u32>) {
     toast("Copie JSON placée dans le presse-papiers.");
 }
 
+pub(super) async fn copy_displayed_excerpt(tag: u32, pin: HistoryPin, action: u32, entry: Entry) {
+    let Some(operation) = ArchiveOperation::start() else { return; };
+    let Some(scope) = pin.scope() else { return; };
+    let selection_is_current = || {
+        operation.current(Some(tag), scope) && panel_current(tag, pin) && PANEL.with_borrow(|slot| {
+            let Some(panel) = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing) else { return false; };
+            panel.results.copy.as_ref().and_then(|page| page.selection(action)) == Some(&entry)
+                && history_rows(&panel.history).is_some_and(|rows| rows.contains(&entry))
+        })
+    };
+    let author = BTreeSet::from([entry.author]);
+    let verify = async || {
+        if !selection_is_current() || !verify_panel(tag, pin, true).await || !selection_is_current() {
+            return false;
+        }
+        if matches!(pin, HistoryPin::Active(_)) && scope.guild.is_none() && !archive_authors_are_verified(scope, &author).await {
+            return false;
+        }
+        selection_is_current()
+    };
+
+    if !verify().await { return; }
+    let text = match crate::excerpt_copy::versions(&entry) {
+        [Some(before), Some(after)] => {
+            let answer = choose(Some("Copier le texte filtré".to_owned()), Some("Choisis la version à copier.".to_owned()),
+                vec![choice("Avant la modification"), choice("Après la modification"), choice("Annuler")]).await;
+            let text = match answer { Some(0) => before, Some(1) => after, _ => return };
+            if !verify().await { return; }
+            text
+        }
+        [Some(text), None] | [None, Some(text)] => text,
+        [None, None] => return,
+    };
+    let safe = FILTER.with_borrow(|filter| filter.as_ref()?.prepare(text));
+    if safe.as_deref() != Some(text) || !selection_is_current() { return; }
+    sunbird::plugin::ui::copy(text);
+    toast("Extrait copié dans le presse-papiers.");
+}
+
 pub(super) fn close_import() {
     IMPORT.take();
 }

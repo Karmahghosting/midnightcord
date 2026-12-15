@@ -24,6 +24,9 @@ mod exclusions;
 mod excerpt;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod excerpt_copy;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod journal;
 
 #[cfg(any(test, target_arch = "wasm32"))]
