@@ -21,7 +21,7 @@ async function startFixture(entry, {
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications
+    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -147,7 +147,9 @@ async function startFixture(entry, {
                 return scopedDiscordRead(...args);
             },
             ...(scopedDiscordPatch && { patchForForeground: scopedDiscordPatch }),
-            ...(cacheUi && { async reactingUsers() { assert.fail("The fixture must not read reactions without a choice"); } }),
+            ...(cacheUi && { reactingUsers: nativeReactionUsers ?? (async () => {
+                assert.fail("The fixture must not read reactions without a choice");
+            }) }),
             async favoriteGifs() { assert.fail("Restoring settings must not read GIF favorites"); }
         },
         ui: {
@@ -1035,6 +1037,43 @@ test("cache-backed modules expose native switches and ServerSearch works from th
     f.values.serverSearchEnabled = false;
     f.descriptor.serverSearchEnabled.onChange(false);
     assert.deepEqual(f.serverListButtons, []);
+});
+
+test("the desktop bundle restores WhoReacted and opens native avatars after selecting the offered reaction", async () => {
+    const channelId = "223456789012345678";
+    const guildId = "323456789012345678";
+    const messageId = "423456789012345678";
+    const reactor = "523456789012345678";
+    const emoji = { id: null, name: "👍" };
+    const avatar = "0123456789abcdef0123456789abcdef";
+    const reads = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        commandsAvailable: false,
+        initialPreferences: { WhoReacted: { enabled: true } },
+        async nativeReactionUsers(query) {
+            reads.push(JSON.parse(JSON.stringify(query)));
+            return [{ id: reactor, username: "test", global_name: "Test", avatar, discriminator: "0" }];
+        }
+    });
+
+    assert.equal(f.descriptor.whoReactedEnabled.type, "switch");
+    assert.equal(f.values.whoReactedEnabled, true);
+    const action = f.messageActions.find(entry => entry.label === "Qui a réagi ?");
+    const context = {
+        currentUserId: account, channelId, guildId, messageId,
+        message: { id: messageId, channel_id: channelId, guild_id: guildId, type: 0, reactions: [{ emoji, count: 1 }] }
+    };
+    assert.equal(action.visible(context), true);
+    action.onPress(context);
+    const reactions = f.privatePages.at(-1);
+    assert.equal(reactions.title, "Qui a réagi ?");
+    assert.deepEqual(reads, []);
+    reactions.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "👍 · Réaction").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads, [{ accountId: account, channelId, messageId, emoji, type: 0 }]);
+    assert.equal(f.privatePages.at(-1).sections.find(section => section.type === "image")?.url,
+        `https://cdn.discordapp.com/avatars/${reactor}/${avatar}.webp?size=128`);
 });
 
 test("Cloud is reachable from native settings and discovers the local picker when supported", async () => {
