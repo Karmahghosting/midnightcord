@@ -17,7 +17,7 @@ const dm = "723456789012345679";
 const prefix = "midnightcord.frequent-quick-switcher.v1:";
 const flush = () => setImmediate();
 
-function fixture(t, { enabled = true, initial = new Map(), unsupported = false, rejectShortcut = false, initialChannel = null } = {}) {
+function fixture(t, { enabled = true, initial = new Map(), unsupported = false, rejectShortcut = false, initialChannel = null, clipboard = true } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);"
         + " CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB);");
@@ -36,7 +36,7 @@ function fixture(t, { enabled = true, initial = new Map(), unsupported = false, 
     put("members", cacheKey(guild, account), { guild_id: guild, user_id: account, roles: [] });
     storeOwner(account);
 
-    const opened = [], pages = [], reads = [], writes = [], keys = [], timers = [], notices = [];
+    const opened = [], copied = [], pages = [], reads = [], writes = [], keys = [], timers = [], notices = [];
     let foreground = account;
     let place = { currentUserId: account, channelId: initialChannel, guildId: initialChannel === null ? null : guild };
     const settings = {};
@@ -82,6 +82,7 @@ function fixture(t, { enabled = true, initial = new Map(), unsupported = false, 
                 return () => { shortcut.removed = true; };
             },
             openUrl(url) { opened.push(url); },
+            ...(clipboard && { copy(url) { copied.push(url); } }),
             toast(message) { notices.push(message); }
         },
         sleep(delay) { return new Promise(resolve => timers.push({ delay, resolve })); },
@@ -90,7 +91,7 @@ function fixture(t, { enabled = true, initial = new Map(), unsupported = false, 
     }, { enabled });
 
     return {
-        tool, pages, reads, writes, opened, keys, notices, text,
+        tool, pages, reads, writes, opened, copied, keys, notices, text,
         move(channelId, guildId = guild) { place = { ...place, channelId, guildId }; },
         moveForeground(id) { foreground = id; },
         switchTo(id) { foreground = id; place = { currentUserId: id, channelId: null, guildId: null }; storeOwner(id); onSwitch?.(id); },
@@ -115,11 +116,14 @@ function deny(id, f) {
     f.text(id, "Accès révoqué", { permission_overwrites: [{ id: account, type: 1, allow: "0", deny: "1024" }] });
 }
 
-test("a strict foreground API is required, and Ctrl+K needs a separate opt-in", async t => {
+test("the clipboard and a strict foreground API are required, and Ctrl+K needs a separate opt-in", async t => {
     const unsupported = fixture(t, { unsupported: true, initialChannel: general });
     assert.equal(unsupported.tool, undefined);
     assert.deepEqual(unsupported.keys, []);
     assert.deepEqual(unsupported.writes, []);
+    const noClipboard = fixture(t, { clipboard: false });
+    assert.equal(noClipboard.tool, undefined);
+    assert.deepEqual(noClipboard.opened, []);
 
     const f = fixture(t, { enabled: false, initialChannel: general });
     assert.equal(f.tool.buttons.length, 0);
@@ -141,7 +145,7 @@ test("a strict foreground API is required, and Ctrl+K needs a separate opt-in", 
     assert.equal(f.pages[0].revoked, true);
 });
 
-test("only distinct verified visits count, and search navigates through the original native view", async t => {
+test("only distinct verified visits count, and search can copy the chosen verified result", async t => {
     const f = fixture(t, { initialChannel: general });
     await flush();
     await f.tick();
@@ -158,19 +162,34 @@ test("only distinct verified visits count, and search navigates through the orig
     assert.deepEqual(f.writes.at(-1).value, [[dm, null, 1], [general, guild, 2], [news, guild, 1]]);
     f.tool.buttons[0].onPress();
     await flush();
-    assert.deepEqual(buttons(f.pages[0]).map(button => button.label), ["#Général · Atelier", "Sam", "#Annonces · Atelier"]);
+    assert.deepEqual(buttons(f.pages[0]).map(button => button.label),
+        ["Copier le lien · #Général · Atelier", "Copier le lien · Sam", "Copier le lien · #Annonces · Atelier"]);
     const detached = buttons(f.pages[0])[2];
     input(f.pages[0]).onSubmit(" aNnOnCeS ");
     await flush();
     assert.equal(f.pages[0].revoked, true);
     assert.equal(input(f.pages[1]).initial, "aNnOnCeS");
-    assert.deepEqual(buttons(f.pages[1]).map(button => button.label), ["#Annonces · Atelier"]);
+    assert.deepEqual(buttons(f.pages[1]).map(button => button.label), ["Copier le lien · #Annonces · Atelier"]);
     detached.onPress();
-    assert.deepEqual(f.opened, []);
+    assert.deepEqual(f.copied, []);
     buttons(f.pages[1])[0].onPress();
     await flush();
     assert.equal(f.pages[1].revoked, true);
-    assert.deepEqual(f.opened, ["discord://-/channels/" + guild + "/" + news]);
+    assert.deepEqual(f.copied, [`https://discord.com/channels/${guild}/${news}`]);
+    assert.deepEqual(f.opened, []);
+    assert.equal(f.notices.at(-1), "Lien du salon copié.");
+});
+
+test("copies the current private channel with its canonical link through the clipboard", async t => {
+    const f = fixture(t, { initial: new Map([[prefix + account, [[dm, null, 2]]]]) });
+    f.move(dm, null);
+    f.browse();
+    await flush();
+    assert.equal(buttons(f.pages[0])[0].label, "Copier le lien · Sam");
+    buttons(f.pages[0])[0].onPress();
+    await flush();
+    assert.deepEqual(f.copied, [`https://discord.com/channels/@me/${dm}`]);
+    assert.deepEqual(f.opened, []);
 });
 
 test("filters revoked, hidden and non-observed channels before returning at most twenty results", async t => {
@@ -183,14 +202,15 @@ test("filters revoked, hidden and non-observed channels before returning at most
     await flush();
     const results = buttons(f.pages[0]);
     assert.equal(results.length, 20);
-    assert.equal(results[0].label, "#Projet 2 · Atelier");
-    assert.equal(results.at(-1).label, "#Projet 21 · Atelier");
+    assert.equal(results[0].label, "Copier le lien · #Projet 2 · Atelier");
+    assert.equal(results.at(-1).label, "Copier le lien · #Projet 21 · Atelier");
     assert.equal(f.reads.some(query => query.args.includes(general)), false);
     assert.equal(f.reads.length <= 24, true);
 
     deny(saved[2][0], f);
     results[0].onPress();
     await flush();
+    assert.deepEqual(f.copied, []);
     assert.deepEqual(f.opened, []);
     assert.match(f.notices.at(-1), /plus accessible/);
 });
@@ -211,7 +231,7 @@ test("account cache mismatch and guild permissions cannot create history entries
     assert.deepEqual(f.writes.at(-1).value, [[news, guild, 1]]);
 });
 
-test("late lookups, account changes and removed views cannot open or route to a previous account", async t => {
+test("late lookups, account changes and removed views cannot copy a link from a previous account", async t => {
     const f = fixture(t, { initial: new Map([[prefix + account, [[news, guild, 2]]]]) });
     let unblock;
     f.onSqlHold(() => new Promise(resolve => { unblock = resolve; }));
@@ -234,6 +254,7 @@ test("late lookups, account changes and removed views cannot open or route to a 
     f.pages[0].onClose();
     unblock();
     await flush();
+    assert.deepEqual(f.copied, []);
     assert.deepEqual(f.opened, []);
 
     f.onSqlHold(undefined);
@@ -246,6 +267,7 @@ test("late lookups, account changes and removed views cannot open or route to a 
     });
     buttons(f.pages[1])[0].onPress();
     await flush();
+    assert.deepEqual(f.copied, []);
     assert.deepEqual(f.opened, []);
 });
 

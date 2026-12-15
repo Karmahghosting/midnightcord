@@ -47,7 +47,7 @@ interface Host {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         addShortcut?(options: { key: string; ctrl: true; run(): void; }): () => void;
-        openUrl?(url: string): void;
+        copy?(text: string): void;
         toast?(text: string): void;
     };
     sleep?(milliseconds: number): Promise<void>;
@@ -126,14 +126,14 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
     const { discord, ui, stores, storage } = host;
     if (typeof discord?.foregroundUser !== "function" || typeof ui.currentPlace !== "function"
         || ui.supportsRevocablePageOnClose !== true || ui.supportsRevocablePageInput !== true
-        || typeof ui.openRevocablePage !== "function" || typeof ui.openUrl !== "function"
+        || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
         || typeof stores?.sql !== "function" || typeof storage?.get !== "function" || typeof storage.set !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
     const selectedAccount = discord.foregroundUser.bind(discord);
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
-    const navigate = ui.openUrl.bind(ui);
+    const copy = ui.copy.bind(ui);
     const addShortcut = typeof ui.addShortcut === "function" ? ui.addShortcut.bind(ui) : undefined;
     const cache = stores;
     const read = storage.get.bind(storage);
@@ -275,7 +275,10 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
             }
         }];
         for (const channel of rows) {
-            sections.push({ type: "buttons", buttons: [{ label: channel.label, onPress() { if (current()) visit(panel, channel); } }] });
+            sections.push({ type: "buttons", buttons: [{
+                label: `Copier le lien · ${channel.label}`,
+                onPress() { if (current()) copyChannelLink(panel, channel); }
+            }] });
         }
         if (!rows.length) sections.push({ type: "text", text: query ? "Aucun salon ne correspond à la recherche." : "Aucun salon fréquent vérifié." });
         try {
@@ -318,7 +321,7 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
         }, panel);
     }
 
-    function visit(panel: View, channel: Channel) {
+    function copyChannelLink(panel: View, channel: Channel) {
         if (pending) return;
         run(panel.place, async current => {
             const target = await readChannel(cache, panel.place.accountId, channel);
@@ -326,10 +329,10 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
             if (!target) return note("Ce salon n’est plus accessible depuis le compte actif.");
             const ticket = pending;
             removeView();
-            if (pending !== ticket || !samePlace(panel.place, foreground())
-                || (panel.place.channelId === target.channelId && panel.place.guildId === target.guildId)) return;
-            try { navigate("discord://-/channels/" + (target.guildId ?? "@me") + "/" + target.channelId); }
-            catch { note("Impossible d’ouvrir ce salon dans Discord."); }
+            if (pending !== ticket || !samePlace(panel.place, foreground())) return;
+            try { copy(`https://discord.com/channels/${target.guildId ?? "@me"}/${target.channelId}`); }
+            catch { return note("Impossible de copier le lien de ce salon."); }
+            note("Lien du salon copié.");
         }, panel);
     }
 
@@ -352,7 +355,7 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
     host.onUnload(() => { active = false; observed = undefined; invalidateView(); releaseShortcut(); });
     refresh();
     return {
-        title, description: "Retrouve les salons les plus consultés sur cet appareil avec le compte actif.",
+        title, description: "Retrouve les salons les plus consultés avec le compte actif et copie leur lien.",
         get buttons() { return foreground() ? [{ label: openLabel, onPress: browse }] : []; },
         refresh
     };
