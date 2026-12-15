@@ -19,6 +19,7 @@ import { registerBiggerStreamPreview } from "./bigger-stream-preview.mts";
 import { registerChannelBadges } from "./channel-badges.mts";
 import { registerChannelTabs } from "./channel-tabs.mts";
 import { registerCopyProfileColors } from "./copy-profile-colors.mts";
+import { registerCustomUserColors } from "./custom-user-colors.mts";
 import { registerDownloadAllAttachments } from "./download-all-attachments.mts";
 import { registerDiscordBridge } from "./discord-bridge.mts";
 import { registerDynamicIslande } from "./dynamic-islande.mts";
@@ -147,6 +148,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerChannelTabs(host, preferences.ChannelTabs), "channelTabsEnabled"],
         [registerClickableRoles(host, preferences.ClickableRoles), "clickableRolesEnabled"],
         [registerCopyProfileColors(host, preferences.CopyProfileColors), "copyProfileColorsEnabled"],
+        [registerCustomUserColors(withMessage(host, "customUserColorsEnabled", "header"), preferences.CustomUserColors), "customUserColorsEnabled"],
         [registerDiscordBridge(host, discordBridgeLibrary, preferences.DiscordBridge, privacyShield?.mayShowMessagePreviews), "discordBridgeEnabled"],
         [registerDownloadAllAttachments(host, preferences.DownloadAllAttachments), "downloadAllAttachmentsEnabled"],
         [island, "dynamicIslandeEnabled"],

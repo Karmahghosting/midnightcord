@@ -16,12 +16,16 @@ type Text = { type: "text"; title: string; default: string; maxLength: number; o
 type Settings = {
     voiceJoinMessagesEnabled: Switch;
     voiceJoinMessagesSameRoom: Switch;
+    voiceJoinMessagesShowMembers: Switch;
+    voiceJoinMessagesShowMemberCount: Switch;
     voiceJoinMessagesAllowed: Text;
     voiceJoinMessagesIgnored: Text;
 };
 type Values = {
     readonly voiceJoinMessagesEnabled: boolean;
     readonly voiceJoinMessagesSameRoom: boolean;
+    readonly voiceJoinMessagesShowMembers: boolean;
+    readonly voiceJoinMessagesShowMemberCount: boolean;
     readonly voiceJoinMessagesAllowed: string;
     readonly voiceJoinMessagesIgnored: string;
 };
@@ -29,6 +33,8 @@ type Defaults = {
     enabled?: boolean;
     friendDirectMessages?: boolean;
     friendDirectMessagesSelf?: boolean;
+    friendDirectMessagesShowMembers?: boolean;
+    friendDirectMessagesShowMemberCount?: boolean;
     allowedFriends?: string;
     ignoredFriends?: string;
 };
@@ -48,7 +54,7 @@ interface Host {
 
 type PrivateDm = MessageLogPlace & { guildId: null; };
 type Voice = { user: string; channel: string | null; guild: string; };
-type VoiceWitness = { friend?: string | null; self?: string | null; pending?: object; };
+type VoiceWitness = { friend?: string | null; self?: string | null; pending?: object; roster?: Map<string, string>; };
 type Session = {
     dm: PrivateDm;
     friend?: string;
@@ -61,6 +67,7 @@ type Session = {
 const title = "Alertes de connexion vocale dans les DM";
 const maxGuilds = 64;
 const maxVoiceRows = 512;
+const maxNames = 4;
 const viewChannel = 1n << 10n;
 const peerSql = verifiedPrivateLogChannel + ', dm_peer AS ('
     + " SELECT JSON_EXTRACT(doc, '$.recipients[0].id') AS id,"
@@ -83,10 +90,30 @@ const peerSql = verifiedPrivateLogChannel + ', dm_peer AS ('
     + " AND COALESCE(JSON_TYPE(relationship_docs.doc, '$.redacted'), 'null') IN ('null', 'false')";
 // The voice channel, private conversation and friendship are evaluated by the same cache read.
 const dmInRoomSql = peerSql.replace(/\?([234])/g, (_, index) => "?" + (Number(index) + 5));
+
+function cachedName(path: string, alias: string) {
+    return "CASE WHEN JSON_TYPE(doc, '$." + path + "') = 'text' AND LENGTH(JSON_EXTRACT(doc, '$." + path +
+        "')) <= 128 THEN JSON_EXTRACT(doc, '$." + path + "') END AS " + alias;
+}
+
 const roomSql = verifiedVoiceLogChannel + cachePermissionSources + ", verified_friend AS (" + dmInRoomSql + ")\n"
+    + ", member_names AS (SELECT value AS id, " + logCacheDocument + " AS doc"
+    + " FROM JSON_EACH(?11) JOIN members ON members.k = ?5 || ':' || SUBSTR('00000000000000000000' || value, -20)"
+    + " WHERE JSON_EACH.type = 'text' AND EXISTS (SELECT 1 FROM verified_friend))"
+    + ", verified_names AS (SELECT id, " + cachedName("nick", "nick") + ", " + cachedName("user.global_name", "globalName")
+    + ", " + cachedName("user.username", "username") + " FROM member_names"
+    + " WHERE COALESCE(JSON_EXTRACT(doc, '$.user_id'), JSON_EXTRACT(doc, '$.user.id')) = id"
+    + " AND COALESCE(JSON_EXTRACT(doc, '$.user_id'), id) = id AND COALESCE(JSON_EXTRACT(doc, '$.user.id'), id) = id"
+    + " AND COALESCE(JSON_EXTRACT(doc, '$.guild_id'), ?4) = ?4"
+    + " AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')"
+    + " AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'"
+    + " AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')"
+    + " AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false'))"
     + "SELECT " + cachedChannelPermissionFields + ", CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text'"
     + " THEN SUBSTR(JSON_EXTRACT(channel.doc, '$.name'), 1, 100) END AS roomName, "
-    + " (SELECT globalName FROM verified_friend) AS globalName, (SELECT username FROM verified_friend) AS username "
+    + " (SELECT globalName FROM verified_friend) AS globalName, (SELECT username FROM verified_friend) AS username, "
+    + " (SELECT JSON_GROUP_ARRAY(JSON_OBJECT('id', id, 'nick', nick, 'globalName', globalName, 'username', username))"
+    + " FROM verified_names) AS participantNames "
     + cachePermissionChannel + " AND (SELECT id FROM verified_friend) = ?10 LIMIT 1";
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -115,6 +142,38 @@ function states(values: unknown, guild?: string) {
     return valid;
 }
 
+function participantsInRoom(state: VoiceWitness, joined: Voice & { channel: string; }) {
+    if (!state.roster || state.roster.get(joined.user) !== joined.channel) return;
+    const participants = new Set<string>();
+    for (const [user, channel] of state.roster) {
+        if (channel === joined.channel && user !== joined.user) participants.add(user);
+    }
+    return participants;
+}
+
+function participantLabels(value: unknown, ids: string[]) {
+    if (typeof value !== "string" || value.length > 4200 || !ids.length) return [];
+    let rows: unknown;
+    try { rows = JSON.parse(value); } catch { return []; }
+    if (!Array.isArray(rows) || rows.length > ids.length) return [];
+    const names = new Map<string, string>();
+    for (const value of rows) {
+        const row = object(value);
+        if (!isSnowflake(row?.id) || !ids.includes(row.id) || names.has(row.id)) return [];
+        const name = safeProfileName(row.nick) || safeProfileName(row.globalName) || safeProfileName(row.username);
+        if (name) names.set(row.id, [...name].slice(0, 32).join(""));
+    }
+    return ids.flatMap(id => names.get(id) ?? []);
+}
+
+function participantSummary(count: number, labels: string[], showCount: boolean) {
+    if (count === 0) return " Personne d’autre dans ce salon.";
+    const members = labels.join(", ");
+    if (showCount) return " Avec " + count + (count === 1 ? " autre personne" : " autres personnes")
+        + (members ? " (" + members + (labels.length < count ? ", …" : "") + ")." : ".");
+    return members ? " Avec " + members + (labels.length < count ? " et d’autres personnes." : ".") : "";
+}
+
 export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, now = Date.now) {
     const { ui, gateway, stores } = host;
     if (gateway?.ready == null || gateway.guildCreate == null || gateway.guildDelete == null || gateway.voiceStateUpdate == null
@@ -128,6 +187,7 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     let selectedAccount: string | null | undefined;
     let readyAccount: string | undefined;
     let session: Session | undefined;
+    let detailsEpoch = 0;
     const allowedDefault = defaults.allowedFriends ?? "";
     const ignoredDefault = defaults.ignoredFriends ?? "";
     const settings = host.settings.define({
@@ -137,6 +197,14 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         },
         voiceJoinMessagesSameRoom: {
             type: "switch", title: "Afficher aussi les arrivées dans mon propre vocal", default: defaults.friendDirectMessagesSelf === true, onChange: refresh
+        },
+        voiceJoinMessagesShowMembers: {
+            type: "switch", title: "Afficher les participants présents",
+            default: defaults.friendDirectMessagesShowMembers !== false, onChange: updateDetails
+        },
+        voiceJoinMessagesShowMemberCount: {
+            type: "switch", title: "Afficher le nombre de participants présents",
+            default: defaults.friendDirectMessagesShowMemberCount === true, onChange: updateDetails
         },
         voiceJoinMessagesAllowed: {
             type: "text", title: "Amis autorisés (identifiants Discord)", default: parseVoiceJoinFriends(allowedDefault) ? allowedDefault : "",
@@ -149,6 +217,15 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     });
 
     function refresh() { session = undefined; }
+
+    function wantsDetails() { return settings.voiceJoinMessagesShowMembers || settings.voiceJoinMessagesShowMemberCount; }
+
+    function updateDetails() {
+        detailsEpoch++;
+        if (session && !wantsDetails()) {
+            for (const voice of session.guilds.values()) voice.roster = undefined;
+        }
+    }
 
     function foreground(): PrivateDm | undefined {
         if (!active || settings.voiceJoinMessagesEnabled !== true || !readyAccount) return;
@@ -218,23 +295,40 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         const stillJoining = () => current(expected) && expected.guilds.get(joined.guild) === state && state.pending === ticket
             && state.friend === joined.channel && (settings.voiceJoinMessagesSameRoom === true
                 || (state.self !== undefined && state.self !== joined.channel));
+        const detailsTicket = detailsEpoch;
+        const roster = wantsDetails() ? participantsInRoom(state, joined) : undefined;
+        const requestedNames = settings.voiceJoinMessagesShowMembers && roster ? [...roster].slice(0, maxNames) : [];
         try {
-            const result = await sql<CachedChannelPermissions & { roomName: unknown; globalName: unknown; username: unknown; }>(
-                roomSql, ...args, scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId), ...dm.slice(1), joined.user);
+            const result = await sql<CachedChannelPermissions & {
+                roomName: unknown; globalName: unknown; username: unknown; participantNames: unknown;
+            }>(roomSql, ...args, scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId), ...dm.slice(1),
+                joined.user, JSON.stringify(requestedNames));
             if (!stillJoining() || result.length !== 1 || !allowed(joined.user)) return;
             const [room] = result;
             const permission = effectiveCachedPermissions(scope, room);
             if (permission === undefined || !(permission & viewChannel)) return;
             const roomName = safeProfileName(room.roomName);
             const friendName = safeProfileName(room.globalName) || safeProfileName(room.username) || "Ton ami";
-            toast(roomName ? friendName + " a rejoint « " + roomName + " »." : friendName + " a rejoint un salon vocal.");
+            const latest = roster && participantsInRoom(state, joined);
+            const unchanged = detailsEpoch === detailsTicket && roster && latest && latest.size === roster.size
+                && [...latest].every(id => roster.has(id));
+            const details = unchanged ? participantSummary(roster.size, participantLabels(room.participantNames, requestedNames),
+                settings.voiceJoinMessagesShowMemberCount) : "";
+            toast((roomName ? friendName + " a rejoint « " + roomName + " »." : friendName + " a rejoint un salon vocal.") + details);
         } catch { }
         finally { if (state.pending === ticket) state.pending = undefined; }
     }
 
     function observeChanges(values: Voice[]) {
         observe((expected, friend) => {
+            // Apply the whole batch before capturing any participants for an arrival.
             for (const row of values) {
+                const state = expected.guilds.get(row.guild);
+                if (state?.roster) {
+                    if (row.channel === null) state.roster.delete(row.user);
+                    else if (state.roster.has(row.user) || state.roster.size < maxVoiceRows) state.roster.set(row.user, row.channel);
+                    else state.roster = undefined;
+                }
                 if (row.user === expected.dm.accountId) {
                     const state = witness(expected, row.guild);
                     if (state) state.self = row.channel;
@@ -281,7 +375,9 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
             if (!expected.guilds.has(guild) && expected.guilds.size >= maxGuilds) return;
             expected.guilds.set(guild, {
                 self: baseline.find(row => row.user === expected.dm.accountId)?.channel ?? null,
-                friend: baseline.find(row => row.user === friend)?.channel ?? null
+                friend: baseline.find(row => row.user === friend)?.channel ?? null,
+                roster: wantsDetails()
+                    ? new Map(baseline.flatMap(({ user, channel }) => channel === null ? [] : [[user, channel]])) : undefined
             });
         });
     });
@@ -292,6 +388,22 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
     listen("voiceStateUpdate", value => {
         const row = voice(value);
         if (row) observeChanges([row]);
+        else if (session) {
+            const event = object(value);
+            const guild = event?.guild_id;
+            if (isSnowflake(guild)) {
+                const state = session.guilds.get(guild);
+                if (state) state.roster = undefined;
+                return;
+            }
+            // A partial event about a tracked participant or room can invalidate that snapshot.
+            const user = event?.user_id;
+            const channel = event?.channel_id;
+            for (const state of session.guilds.values()) {
+                if ((isSnowflake(user) && state.roster?.has(user))
+                    || (isSnowflake(channel) && state.roster && [...state.roster.values()].includes(channel))) state.roster = undefined;
+            }
+        }
     });
     listen("voiceStateUpdateBatch", value => {
         const batch = object(value);

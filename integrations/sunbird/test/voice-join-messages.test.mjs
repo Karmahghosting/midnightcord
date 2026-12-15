@@ -41,9 +41,12 @@ function fixture(t, options = {}) {
             id, guild_id: server, type: 2, name: "Salon vocal", permission_overwrites: [], ...fields
         });
     }
+    function member(id, fields = {}, guild = server) {
+        write("members", key(guild, id), { user_id: id, guild_id: guild, roles: [], ...fields });
+    }
     write("meta", "me", { id: account });
     write("guilds", server.padStart(20, "0"), { id: server, owner_id: other, roles: [{ id: server, permissions: view }] });
-    write("members", key(server, account), { user_id: account, guild_id: server, roles: [] });
+    member(account);
     friendship();
     direct();
     room();
@@ -74,7 +77,7 @@ function fixture(t, options = {}) {
     }, { enabled: true, ...options });
     const dispatch = (name, value, ok = true) => handlers.get(name)?.(value, ok);
     return {
-        module, toasts, reads, room, direct, friendship, dispatch, schema,
+        module, toasts, reads, room, direct, friendship, dispatch, schema, member,
         navigate(id) { currentChannel = id; },
         switchTo(id) { currentAccount = id; onSwitch(id); },
         stop() { onUnload(); },
@@ -109,7 +112,7 @@ test("VoiceJoinMessages only announces a verified visible friend joining a voice
     assert.equal(f.toasts.length, 1);
     await f.update(friend, null);
     await f.update(friend, secondRoom);
-    assert.deepEqual(f.toasts, ["Mina a rejoint « Salon vocal ».", "Mina a rejoint « Deuxième vocal »."]);
+    assert.deepEqual(f.toasts, ["Mina a rejoint « Salon vocal ».", "Mina a rejoint « Deuxième vocal ». Personne d’autre dans ce salon."]);
 });
 
 test("supports the Classic same-room option and correct self ordering in a gateway batch", async t => {
@@ -145,7 +148,7 @@ test("withholds a pending alert after channel, account, permission, or connectio
         const pending = Promise.withResolvers();
         const release = Promise.withResolvers();
         f.hold(async args => {
-            if (args.length === 10) {
+            if (args.length === 11) {
                 pending.resolve();
                 await release.promise;
             }
@@ -163,5 +166,72 @@ test("withholds a pending alert after channel, account, permission, or connectio
         release.resolve();
         await setImmediate();
         assert.deepEqual(f.toasts, [], changed);
+    }
+});
+
+test("uses the complete room roster and shows only verified cached names from that guild", async t => {
+    const f = fixture(t, { friendDirectMessagesShowMemberCount: true });
+    const remoteRoomMember = "100000000000000004";
+    const foreignGuildMember = "100000000000000005";
+    const mismatchedMember = "100000000000000006";
+    const hiddenMember = "100000000000000007";
+    const later = "100000000000000008";
+    const differentGuild = "200000000000000002";
+    f.member(other, { nick: "Jo", user: { id: other, username: "jo_123" } });
+    f.member(remoteRoomMember, { nick: "Hors-salon" });
+    f.member(foreignGuildMember, { nick: "Hors-serveur" }, differentGuild);
+    f.member(mismatchedMember, { nick: "Ne pas afficher", user: { id: remoteRoomMember } });
+    f.member(hiddenMember, { nick: "Profil retiré", redacted: true });
+    f.member(later, { user: { id: later, global_name: "Lou" } });
+    await f.start([voice(other, channel), voice(remoteRoomMember, secondRoom), voice(foreignGuildMember, channel),
+        voice(mismatchedMember, channel), voice(hiddenMember, channel)]);
+    f.dispatch("voiceStateUpdateBatch", { guild_id: server, voice_states: [voice(friend, channel), voice(later, channel)] });
+    await setImmediate();
+    assert.deepEqual(f.toasts, ["Mina a rejoint « Salon vocal ». Avec 5 autres personnes (Jo, …)."]);
+    assert.deepEqual(JSON.parse(f.reads.at(-1).at(-1)), [other, foreignGuildMember, mismatchedMember, hiddenMember]);
+});
+
+test("respects count and member-name options independently and omits unavailable details", async t => {
+    const countOnly = fixture(t, { friendDirectMessagesShowMemberCount: true, friendDirectMessagesShowMembers: false });
+    countOnly.member(other, { nick: "Jo" });
+    await countOnly.start([voice(other, channel)]);
+    await countOnly.update(friend, channel);
+    assert.deepEqual(countOnly.toasts, ["Mina a rejoint « Salon vocal ». Avec 1 autre personne."]);
+    assert.equal(countOnly.reads.at(-1).at(-1), "[]");
+
+    const nameOnly = fixture(t);
+    nameOnly.member(other, { nick: "Jo" });
+    await nameOnly.start([voice(other, channel)]);
+    await nameOnly.update(friend, channel);
+    assert.deepEqual(nameOnly.toasts, ["Mina a rejoint « Salon vocal ». Avec Jo."]);
+
+    const withoutSnapshot = fixture(t, { friendDirectMessagesShowMemberCount: true });
+    withoutSnapshot.dispatch("ready", ready);
+    await withoutSnapshot.update(account, null);
+    await withoutSnapshot.update(friend, null);
+    await withoutSnapshot.update(friend, channel);
+    assert.deepEqual(withoutSnapshot.toasts, ["Mina a rejoint « Salon vocal »."]);
+});
+
+test("does not show participant details after voice evidence or the display preference changes during the lookup", async t => {
+    for (const change of ["departure", "partial event", "display preference"]) {
+        const f = fixture(t, { friendDirectMessagesShowMemberCount: true });
+        f.member(other, { nick: "Jo" });
+        await f.start([voice(other, channel)]);
+        const pending = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        f.hold(async args => {
+            if (args.length !== 11) return;
+            pending.resolve();
+            await release.promise;
+        });
+        f.dispatch("voiceStateUpdate", voice(friend, channel));
+        await pending.promise;
+        if (change === "departure") await f.update(other, null);
+        else if (change === "partial event") f.dispatch("voiceStateUpdate", { user_id: other, channel_id: null });
+        else f.set("voiceJoinMessagesShowMembers", false);
+        release.resolve();
+        await setImmediate();
+        assert.deepEqual(f.toasts, ["Mina a rejoint « Salon vocal »."], change);
     }
 });
