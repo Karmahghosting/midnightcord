@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sunbirdAccountLocation } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Button = { label: string; icon?: string; onPress(): void; };
@@ -16,6 +17,15 @@ export type IslandVoice = {
     muted?: boolean; deafened?: boolean; sharing?: boolean;
 };
 type Switch = { type: "switch"; default: boolean; title: string; onChange(): void; };
+type SettingsButton = { type: "button"; title: string; onPress(): void; };
+type FloatingSection = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
+type FloatingPanel = {
+    title: string; sections: FloatingSection[]; width: number; maxHeight: number;
+    minimizable: false; closable: true;
+};
+type Corner = { x: number; y: number; };
+type FloatingHandle = { update(panel: FloatingPanel): boolean; close(): boolean; };
+type View = { account: string; update(panel: Panel): boolean; close(): void; };
 type Settings = {
     dynamicIslandeEnabled: boolean;
     dynamicIslandeKeepVisible: boolean;
@@ -33,10 +43,14 @@ interface Host {
     platform?: string;
     gateway?: { ready?: unknown; };
     on?(signal: unknown, handler: () => void): void;
-    settings: { define(schema: Record<keyof Settings, Switch>): Readonly<Settings>; };
+    settings: { define(schema: Record<keyof Settings, Switch> & { dynamicIslandeReopen?: SettingsButton; }): Readonly<Settings>; };
+    discord?: { foregroundUser?(): string | null; };
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
         addUserPanel?(panel: Panel): (() => void) & { update(panel: Panel): void; };
+        showFloatingPanel?(options: FloatingPanel & Partial<Corner> & {
+            onClose(): void; onMove(x: number, y: number): void;
+        }): FloatingHandle;
     };
     onAccountSwitch?(handler: (account: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -77,15 +91,19 @@ function duration(elapsed: number) {
 
 export function registerDynamicIslande(host: Host, defaults: Preferences = {}, now = Date.now) {
     const { ui } = host;
-    if (host.platform !== "windows" || typeof ui.currentPlace !== "function" || typeof ui.addUserPanel !== "function"
+    const accountLocation = sunbirdAccountLocation(host);
+    const addPanel = typeof ui.addUserPanel === "function" ? ui.addUserPanel.bind(ui) : undefined;
+    let openFloating = typeof ui.showFloatingPanel === "function" ? ui.showFloatingPanel.bind(ui) : undefined;
+    if (host.platform !== "windows" || typeof accountLocation.currentPlace !== "function" || (!addPanel && !openFloating)
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
-    const place = ui.currentPlace.bind(ui);
-    const addPanel = ui.addUserPanel.bind(ui);
+    const place = accountLocation.currentPlace.bind(accountLocation);
     const sleep = host.sleep.bind(host);
     let active = true;
     let switched: string | null | undefined;
     let selected: Activity["id"] | undefined;
-    let view: ReturnType<typeof addPanel> | undefined;
+    let view: View | undefined;
+    let closedFor: string | undefined;
+    let corner: Corner | undefined;
     let voice: Voice | undefined;
     let playback: IslandPlayback | undefined;
     let pausedAt: number | undefined;
@@ -105,7 +123,10 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         dynamicIslandeNotifications: {
             type: "switch", default: defaults.morphNotifications !== false,
             title: "Afficher les alertes Midnightcord de mentions et de DM dans Dynamic Island", onChange: change
-        }
+        },
+        ...(openFloating && {
+            dynamicIslandeReopen: { type: "button" as const, title: "Réafficher Dynamic Island", onPress: reopen }
+        })
     });
 
     function foreground() {
@@ -121,7 +142,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         view = undefined;
         presented = undefined;
         wake = undefined;
-        try { handle?.(); } catch { }
+        try { handle?.close(); } catch { }
     }
 
     function reset() {
@@ -131,7 +152,66 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         pausedAt = undefined;
         selected = undefined;
         expanded = false;
+        closedFor = undefined;
         remove();
+    }
+
+    function reopen() {
+        if (!foreground()) return;
+        closedFor = undefined;
+        renderWhenReady();
+        redrawPlayback?.();
+    }
+
+    function markClosed(account: string) {
+        remove();
+        closedFor = account;
+        expanded = false;
+        redrawPlayback?.();
+    }
+
+    function floatingPanel(panel: Panel): FloatingPanel {
+        const sections: FloatingSection[] = [];
+        if (panel.subtitle) sections.push({ type: "text", text: panel.subtitle });
+        if (expanded && panel.progress) sections.push({
+            type: "text", text: panel.progress.start + " / " + panel.progress.end
+        });
+        sections.push({ type: "buttons", buttons: panel.buttons });
+        return {
+            title: panel.title, sections, width: expanded ? 408 : cue ? 392 : 336,
+            maxHeight: expanded ? 260 : 154, minimizable: false, closable: true
+        };
+    }
+
+    function createView(account: string, panel: Panel): View | undefined {
+        if (openFloating) {
+            let provisional: FloatingHandle | undefined;
+            try {
+                const initial = floatingPanel(panel);
+                let floatingView: View | undefined;
+                const handle = provisional = openFloating({
+                    ...initial, ...corner,
+                    onClose() { if (floatingView && view === floatingView) markClosed(account); },
+                    onMove(x, y) {
+                        if (floatingView && view === floatingView && foreground() === account
+                            && Number.isFinite(x) && Number.isFinite(y)) corner = { x, y };
+                    }
+                });
+                floatingView = {
+                    account,
+                    update(next) { return handle.update(floatingPanel(next)); },
+                    close() { handle.close(); }
+                };
+                // Sunbird exposes a closed handle when this build cannot draw floating panels.
+                if (handle.update(initial)) return floatingView;
+            } catch { }
+            try { provisional?.close(); } catch { }
+            openFloating = undefined;
+        }
+        if (addPanel) {
+            const handle = addPanel(panel);
+            return { account, update(next) { handle.update(next); return true; }, close: handle };
+        }
     }
 
     function change() {
@@ -142,7 +222,7 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     }
 
     function renderWhenReady() {
-        if (render() || !active || switched === null || !settings.dynamicIslandeEnabled || !settings.dynamicIslandeKeepVisible) {
+        if (render() || closedFor || !active || switched === null || !settings.dynamicIslandeEnabled || !settings.dynamicIslandeKeepVisible) {
             idleStartup = undefined;
             return;
         }
@@ -175,6 +255,8 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
     function render() {
         const account = foreground();
         if (!account) { reset(); return false; }
+        if (closedFor === account) return false;
+        if (view && view.account !== account) remove();
         const at = now();
         if (cue && (cue.account !== account || cue.until <= at)) cue = undefined;
         const activities: Activity[] = [];
@@ -226,8 +308,12 @@ export function registerDynamicIslande(host: Host, defaults: Preferences = {}, n
         }
         try {
             const panel = { ...summary, subtitle, buttons };
-            if (view) view.update(panel);
-            else view = addPanel(panel);
+            if (view) {
+                if (!view.update(panel)) { markClosed(account); return false; }
+            } else {
+                view = createView(account, panel);
+                if (!view) { remove(); return false; }
+            }
         } catch {
             remove();
             return false;

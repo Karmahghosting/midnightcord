@@ -69,6 +69,107 @@ function ownVoice(properties = {}) {
     return { user_id: owner, channel_id: channel, session_id: "one-room", ...properties };
 }
 
+function attachFloatingPanels(host, supported = true) {
+    const floating = [];
+    host.ui.showFloatingPanel = options => {
+        const panel = { options, current: options, open: supported };
+        floating.push(panel);
+        return {
+            update(next) {
+                if (!panel.open) return false;
+                panel.current = next;
+                return true;
+            },
+            close() {
+                const wasOpen = panel.open;
+                panel.open = false;
+                return wasOpen;
+            }
+        };
+    };
+    return floating;
+}
+
+function floatingButton(panel, label) {
+    const action = panel.current.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
+    assert.ok(action, "Missing floating panel action: " + label);
+    return action;
+}
+
+test("the native floating capsule redraws and expands in place without the separate player", async () => {
+    let floating;
+    const f = fixture({ enabled: true }, host => {
+        delete host.ui.addUserPanel;
+        floating = attachFloatingPanels(host);
+    });
+    const playback = {
+        account: owner, service: "Spotify", playing: true,
+        panel: { title: "Test audio", subtitle: "Artiste", progress: { value: 0.4, start: "0:20", end: "0:50" },
+            buttons: [{ label: "Pause", onPress() { pauses++; } }] }
+    };
+    let pauses = 0;
+    assert.equal(f.island.presentPlayback(playback), true);
+    assert.equal(floating.length, 1);
+    const [panel] = floating;
+    assert.equal(panel.current.width, 336);
+    floatingButton(panel, "Développer").onPress();
+    assert.equal(panel.current.width, 408);
+    assert.ok(panel.current.sections.some(section => section.text === "0:20 / 0:50"));
+    const pause = floatingButton(panel, "Pause");
+    pause.onPress();
+    assert.equal(pauses, 1);
+    f.island.presentPlayback({ ...playback, panel: { ...playback.panel, title: "Morceau suivant" } });
+    assert.equal(panel.current.title, "Morceau suivant");
+    assert.equal(floating.length, 1);
+    pause.onPress();
+    assert.equal(pauses, 1);
+
+    panel.options.onMove(720, 48);
+    panel.open = false;
+    panel.options.onClose();
+    assert.equal(f.island.presentPlayback(playback), false);
+    await f.advance(60_000);
+    assert.equal(floating.length, 1, "the native close control suspends reopening");
+    f.definitions.dynamicIslandeReopen.onPress();
+    assert.equal(floating.length, 2);
+    assert.deepEqual([floating[1].options.x, floating[1].options.y], [720, 48]);
+    f.switchTo(other);
+    assert.equal(floating[1].open, false);
+});
+
+test("a host with a closed floating-panel handle falls back to the existing native panel", () => {
+    let floating;
+    const f = fixture({ enabled: true, keepIslandVisible: true }, host => { floating = attachFloatingPanels(host, false); });
+    assert.equal(f.currentPanel()?.title.length, 5);
+    f.island.observeNotification("Nouvelle mention Discord");
+    assert.equal(f.currentPanel()?.title, "Nouvelle mention");
+    assert.equal(floating.length, 1);
+    f.unload();
+    assert.equal(f.currentPanel(), undefined);
+});
+
+test("a stale cached desktop account cannot open or act on a strict foreground capsule", () => {
+    let selected = null, floating;
+    const f = fixture({ enabled: true }, host => {
+        floating = attachFloatingPanels(host);
+        host.discord = { foregroundUser: () => selected };
+    });
+    f.island.observeNotification("Nouvelle mention Discord");
+    assert.equal(floating.length, 0);
+    selected = other;
+    f.island.observeVoice({ account: owner, session: "old", channel, sharing: true });
+    assert.equal(floating.length, 0);
+    f.island.observeVoice({ account: other, session: "new", channel, sharing: true });
+    assert.equal(floating.length, 1);
+    const [panel] = floating;
+    const open = floatingButton(panel, "Développer");
+    selected = null;
+    open.onPress();
+    assert.equal(panel.current.width, 336);
+    f.island.refresh();
+    assert.equal(panel.open, false);
+});
+
 test("settings toggle mounts the optional idle clock and closes it on disable or account loss", async () => {
     const f = fixture({ keepIslandVisible: true });
     assert.equal(f.definitions.dynamicIslandeEnabled.type, "switch");
