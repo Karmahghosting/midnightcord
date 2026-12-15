@@ -26,6 +26,7 @@ members = [
     "google-that",
     "home-typing",
     "icon-viewer",
+    "ignore-calls",
     "member-count",
     "message-click-actions",
     "message-latency",

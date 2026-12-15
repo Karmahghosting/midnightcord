@@ -307,6 +307,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-ignore-calls"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-member-count"
 version = "0.1.0"
 dependencies = [
