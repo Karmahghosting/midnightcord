@@ -44,7 +44,7 @@ test("the Cloud snapshot carries unique installed-theme IDs without links or fil
     const { client, entry, session } = await fixture("settings", JSON.stringify({
         settings: {
             plugins: { UnitConverter: { myUnits: "metric" } },
-            enabledThemes: ["Nuit.theme.css", "Aurore.theme.json", "Nuit.theme.css", "..\\secret.theme.css", "invisible\u202e.theme.css"],
+            enabledThemes: ["Nuit.css", "Aurore.theme.json", "Nuit.theme.css", "..\\secret.theme.css", "invisible\u202e.theme.css"],
             themeLinks: ["https://example.invalid/ignore.theme.css"]
         }
     }));

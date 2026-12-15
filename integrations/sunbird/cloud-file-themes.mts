@@ -10,6 +10,18 @@ import { readSunbirdThemeSelection } from "./theme-library.mjs";
 const { MAX_THEMES, parseBackupObject, safeThemeName } =
     (Reflect.get(migrationEngine, "default") as typeof migrationEngine | undefined) ?? migrationEngine;
 const pageSize = 8;
+const maxNativeSourceFilenameLength = 128;
+const reservedDeviceStem = /^(?:aux|con|conin\$|conout\$|nul|prn|(?:com|lpt)[1-9¹²³])$/i;
+
+export function sunbirdThemeDestination(filename: unknown) {
+    if (!safeThemeName(filename) || filename.trim() !== filename || filename.includes("..")
+        || /[\p{Cc}\p{Bidi_Control}\u2028\u2029\uD800-\uDFFF]/u.test(filename)
+        || reservedDeviceStem.test(filename.slice(0, filename.indexOf(".")).trimEnd())) return;
+    const lower = filename.toLowerCase();
+    if (lower === "quickcss.css") return;
+    if (lower.endsWith(".theme.css")) return filename;
+    if (filename.length <= maxNativeSourceFilenameLength) return `${filename.slice(0, -4)}.theme.css`;
+}
 
 interface InstalledTheme { id: string; name: string; active: boolean; }
 export interface VencordInstalledThemeHost {
@@ -77,12 +89,12 @@ export async function installVencordLocalThemes(
         const names = new Set<string>();
         let total = 0;
         for (const { filename, data } of files) {
-            if (!safeThemeName(filename) || filename.length > 128 || /[\p{Cc}\p{Bidi_Control}\u2028\u2029\uD800-\uDFFF]/u.test(filename)
-                || filename.trim() !== filename || filename.toLowerCase() === "quickcss.css"
+            const destination = sunbirdThemeDestination(filename);
+            if (!destination || filename.length > maxNativeSourceFilenameLength
                 || !(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > 1_048_576) {
                 return reply("Vérifie les fichiers de thèmes CSS sélectionnés. Chaque thème peut peser jusqu’à 1 Mio.");
             }
-            const name = filename.toLowerCase();
+            const name = destination.toLowerCase();
             total += data.byteLength;
             if (names.has(name) || total > 8_388_608) return reply("Choisis des thèmes distincts de 8 Mio au total maximum.");
             names.add(name);
@@ -117,7 +129,7 @@ export function readVencordExportThemeSelection(data: unknown) {
     const { settings } = parseBackupObject(data);
     const enabledThemes: unknown = settings.enabledThemes;
     const malformed = enabledThemes !== undefined && (!Array.isArray(enabledThemes) || enabledThemes.length > MAX_THEMES);
-    const files = Array.isArray(enabledThemes) && !malformed ? enabledThemes.filter(safeThemeName) : [];
+    const files = Array.isArray(enabledThemes) && !malformed ? enabledThemes.map(sunbirdThemeDestination) : [];
     const ids = readSunbirdThemeSelection(files) ?? [];
     const online = [settings.themeLinks, settings.enabledThemeLinks].some(links => Array.isArray(links) && links.length);
     if (!malformed && !online && (!Array.isArray(enabledThemes) || !enabledThemes.length)) return;

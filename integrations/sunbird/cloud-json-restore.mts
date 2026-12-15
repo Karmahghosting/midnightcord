@@ -8,6 +8,7 @@ import * as migrationEngine from "../../src/midnightcordplugins/vencordMigration
 import { checksumSunbirdBytes, createSunbirdCloudCrypto, decodeSunbirdCloudText, encodeSunbirdBase64Url } from "./cloud-crypto.mjs";
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
 import { createSunbirdCloudJsonClient, maxSunbirdCloudQuickCssBytes, SunbirdCloudJsonError } from "./cloud-json-client.mjs";
+import { sunbirdThemeDestination } from "./cloud-file-themes.mjs";
 import * as preferencesModule from "./preferences.ts";
 import type { SunbirdPreferenceOptions, SunbirdPreferences } from "./preferences.ts";
 import { readSunbirdThemeSelection } from "./theme-library.mjs";
@@ -98,7 +99,9 @@ function settingsSnapshot(backup: unknown, accountId?: string) {
         else if (pins) (preferences.PinDMs ??= {})[pinDmsCloudField.option] = pins.serialized;
     }
     const rawThemes = settings.enabledThemes;
-    const enabledThemes = readSunbirdThemeSelection(rawThemes);
+    const enabledThemes = readSunbirdThemeSelection(Array.isArray(rawThemes) && rawThemes.length <= MAX_THEMES
+        ? rawThemes.map(name => typeof name === "string" && /\.css$/i.test(name) ? sunbirdThemeDestination(name) : name)
+        : rawThemes);
     const hasLocalSelection = Object.hasOwn(settings, "enabledThemes") && Array.isArray(rawThemes);
     const noOnlineThemes = ["themeLinks", "enabledThemeLinks"].every(key => {
         const links = settings[key];

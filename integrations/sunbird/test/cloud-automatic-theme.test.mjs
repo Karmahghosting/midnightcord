@@ -151,7 +151,7 @@ test("native settings opt in to higher confirmed theme revisions and leave the c
     await f.choose(sync);
     assert.deepEqual(f.applied, []);
 
-    await f.update(3, [forest]);
+    await f.update(3, ["Forest.css"]);
     const after = f.requests.length;
     await f.poll();
     assert.deepEqual(f.requests.slice(after), [manifestPath, settingsPath, manifestPath]);
@@ -301,6 +301,7 @@ test("replaced, missing, ambiguous or nonlocal snapshots never change the theme"
         ["same revision new proof", async f => { await f.update(1, [plain]); }],
         ["absent backup", f => f.removeBackup()],
         ["multiple", f => f.update(2, [plain, forest])],
+        ["multiple aliases of a destination", f => f.update(2, ["Forest.css", forest])],
         ["invalid alongside one", f => f.update(2, [plain, "../unknown.theme.css"])],
         ["online", f => f.update(2, [forest], { enabledThemeLinks: ["https://themes.equicord.org/api/42"] })],
         ["missing file", async f => { f.removeFile(forest); await f.update(2, [forest]); }]

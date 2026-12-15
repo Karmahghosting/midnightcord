@@ -15,11 +15,15 @@ test("accepts only local theme filenames from the designated export field", () =
     assert.equal(readVencordExportThemeSelection(themes(undefined)), undefined);
     assert.equal(readVencordExportThemeSelection(themes([])), undefined);
     const unsafe = ["../escape.theme.css", ".hidden.theme.css", "LPT1.theme.css", "End.theme.css\n",
-        "x\u202Etheme.theme.css", "https://example.test/Online.theme.css", "Local.css", "alt.theme.json"];
-    assert.deepEqual(readVencordExportThemeSelection({ settings: themes([forest, ...unsafe, forest], {
+        "x\u202Etheme.theme.css", "https://example.test/Online.theme.css", "QuickCss.CSS", "alt.theme.json",
+        "a..b.css", "con .css", "lpt².css", " a.css", `${"x".repeat(125)}.css`];
+    const longStem = "x".repeat(124);
+    assert.deepEqual(readVencordExportThemeSelection({ settings: themes([
+        forest, ...unsafe, "Local.CSS", "Local.theme.css", forest, `${longStem}.css`, "Floraison claire.THEME.CSS"
+    ], {
         themeLinks: ["https://themes.example.test/Untrusted.theme.css"],
         enabledThemeLinks: [ocean], themeNames: { [forest]: "Arbitrary filename label" }
-    }) }), { ids: [forest], malformed: false, online: true });
+    }) }), { ids: [forest, "Local.theme.css", `${longStem}.theme.css`, "Floraison claire.THEME.CSS"], malformed: false, online: true });
     assert.deepEqual(readVencordExportThemeSelection(themes(Array.from({ length: 101 }, () => forest))),
         { ids: [], malformed: true, online: false });
     assert.deepEqual(readVencordExportThemeSelection(themes(forest)), { ids: [], malformed: true, online: false });

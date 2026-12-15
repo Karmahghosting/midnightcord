@@ -500,6 +500,22 @@ test("installs selected Vencord themes independently, without activating or over
     assert.match(f.toasts.at(-1), /1 thème\(s\) installé.*1 fichier.*conservé.*1 thème\(s\) incompatible/);
 });
 
+test("rejects files that would install to the same Windows theme before confirming a migration", async () => {
+    const files = ["Garden.css", "gArDeN.Theme.CSS"].map(filename => ({ filename, data: Buffer.from("body {}") }));
+    const f = fixture({ foregroundAccount: account,
+        async chooseLocalFiles() { return files; },
+        async offerFileDownload() { assert.fail("No migration backup expected"); },
+        async installLocalCssForForeground() { assert.fail("A collision must prevent every install"); }
+    });
+    const running = f.migrateVencord();
+    f.sheets[0].resolve(1);
+    await running;
+    assert.equal(f.sheets.length, 1);
+    assert.deepEqual(f.theme.activations, []);
+    assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
+    assert.match(f.toasts.at(-1), /thèmes distincts/);
+});
+
 test("stops a theme import on account change and rejects QuickCSS in the theme picker", async () => {
     for (const badFile of [false, true]) {
         const files = [
@@ -880,7 +896,7 @@ const missing = "Absent.theme.css";
 const themeExport = JSON.stringify({
     settings: {
         plugins: { UnitConverter: { myUnits: "metric" } },
-        enabledThemes: [forest, missing],
+        enabledThemes: ["Forest.css", forest, missing],
         themeLinks: ["https://themes.example.test/unused.theme.css?key=private-fixture"]
     },
     quickCss: importedCss
