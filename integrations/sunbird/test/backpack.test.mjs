@@ -245,6 +245,50 @@ test("the compact Backpack uses an anchored panel only for a composer press", ()
     dispose();
 });
 
+test("composer actions close the Backpack when its verified account or channel changes before the host callback", () => {
+    const { host, calls } = createHost();
+    const owner = "123456789012345678";
+    const otherOwner = "223456789012345678";
+    const channel = "323456789012345678";
+    const otherChannel = "423456789012345678";
+    let activeOwner = owner;
+    let place = { currentUserId: owner, channelId: channel };
+    let runs = 0;
+    const revoked = [];
+    host.discord = { foregroundUser: () => activeOwner };
+    host.ui.currentPlace = () => place;
+    host.ui.supportsRevocablePageOnClose = true;
+    host.ui.openRevocablePage = options => {
+        calls.pages.push(options);
+        return { revoke() { revoked.push(options); options.onClose(); } };
+    };
+    const dispose = registerBackpack(host, [{ title: "Test", buttons: [{ label: "Action", onPress() { runs++; } }] }]);
+    const button = calls.composer[0];
+    button.onPress({ ...place, channelId: otherChannel });
+    assert.equal(calls.pages.length, 0);
+
+    button.onPress(place);
+    const first = calls.pages.at(-1);
+    press(first, "Action");
+    place = { currentUserId: owner, channelId: otherChannel };
+    press(first, "Action");
+    assert.equal(revoked.at(-1), first);
+    button.onPress(place);
+    const second = calls.pages.at(-1);
+    activeOwner = otherOwner;
+    press(second, "Action");
+    assert.equal(revoked.at(-1), second);
+    assert.equal(runs, 1);
+    button.onPress(place);
+    assert.equal(calls.pages.length, 2);
+
+    place = { currentUserId: otherOwner, channelId: otherChannel };
+    button.onPress(place);
+    press(calls.pages.at(-1), "Action");
+    assert.equal(runs, 2);
+    dispose();
+});
+
 test("the native catalog sorts modules, refreshes live filters, and invalidates actions on an account change", () => {
     const { host, calls } = createHost();
     const switched = [];

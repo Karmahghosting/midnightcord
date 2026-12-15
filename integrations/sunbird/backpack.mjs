@@ -79,7 +79,11 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
 
     function open(context, view, fromSettings = false, composerPress = false) {
         if (!active || (!fromSettings && stealth?.isHidden())) return;
-        const accountReady = !usesForegroundUser || resolveSunbirdCommandAccount(accountLocation, {}) !== null;
+        const composerPlace = usesForegroundUser && !fromSettings ? accountLocation.currentPlace() : undefined;
+        if (composerPlace && ((context?.currentUserId != null && context.currentUserId !== composerPlace.currentUserId)
+            || (context?.channelId != null && context.channelId !== composerPlace.channelId))) return;
+        const accountReady = !usesForegroundUser || (composerPlace ? composerPlace.currentUserId != null
+            : resolveSunbirdCommandAccount(accountLocation, {}) !== null);
         const revocable = supportsRevocablePages && accountReady
             && (fromSettings || host.ui.supportsRevocablePageOnClose === true);
         const composerOnClose = revocable && host.ui.supportsRevocablePageOnClose === true;
@@ -88,7 +92,17 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const { label, language } = readLocale();
         closePage(fromSettings || !composerOnClose);
         const generation = pageGeneration;
-        const current = () => active && pageGeneration === generation && (fromSettings || !stealth?.isHidden());
+        const current = () => {
+            if (!active || pageGeneration !== generation || (!fromSettings && stealth?.isHidden())) return false;
+            if (composerPlace) {
+                const now = accountLocation.currentPlace();
+                if (composerPlace.currentUserId !== now.currentUserId || composerPlace.channelId !== now.channelId) {
+                    closePage();
+                    return false;
+                }
+            }
+            return true;
+        };
         const go = next => { if (current()) open(context, next, fromSettings); };
         let refreshView = () => go(view);
         let anchoredHome;
