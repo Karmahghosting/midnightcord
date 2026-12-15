@@ -4,6 +4,7 @@
  */
 
 import { frenchLocale } from "./auto-translate-midnightcord.mts";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 
 const backpackIcon = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">
     <path fill="currentColor" d="M3.3 15.7a1 1 0 0 0 1.4 0L12 8.42l7.3 7.3a1 1 0 0 0 1.4-1.42l-8-8a1 1 0 0 0-1.4 0l-8 8a1 1 0 0 0 0 1.42Z"/>
@@ -41,9 +42,9 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
     let packedCount = 0;
     let removeComposer;
     let unsubscribePackedCount;
-    const composerOnClose = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function";
-    const catalogueSearch = composerOnClose && host.ui.supportsRevocablePageInput === true;
-    const compactHome = composerOnClose && management?.packedShortcuts === true;
+    const accountLocation = sunbirdAccountLocation(host);
+    const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
+    const supportsRevocablePages = typeof host.ui.openRevocablePage === "function";
 
     function updateComposer() {
         try {
@@ -78,6 +79,12 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
 
     function open(context, view, fromSettings = false) {
         if (!active || (!fromSettings && stealth?.isHidden())) return;
+        const accountReady = !usesForegroundUser || resolveSunbirdCommandAccount(accountLocation, {}) !== null;
+        const revocable = supportsRevocablePages && accountReady
+            && (fromSettings || host.ui.supportsRevocablePageOnClose === true);
+        const composerOnClose = revocable && host.ui.supportsRevocablePageOnClose === true;
+        const catalogueSearch = composerOnClose && host.ui.supportsRevocablePageInput === true;
+        const compactHome = composerOnClose && management?.packedShortcuts === true;
         const { label, language } = readLocale();
         closePage(fromSettings || !composerOnClose);
         const generation = pageGeneration;
@@ -86,7 +93,6 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const mount = options => {
             if (!current()) return;
             settingsPage = fromSettings;
-            const revocable = composerOnClose || fromSettings && typeof host.ui.openRevocablePage === "function";
             try {
                 const onClose = () => {
                     if (pageGeneration !== generation) return;

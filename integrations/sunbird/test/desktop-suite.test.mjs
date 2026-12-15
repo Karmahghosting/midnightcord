@@ -825,6 +825,27 @@ test("the built desktop bundle binds a confirmed QuickCSS draft to its foregroun
     assert.equal(activeCss, ".example { color: blue; }");
 });
 
+test("the native plugin catalogue stays available while waiting for a verified foreground session", async () => {
+    let activeAccount = null;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, nativePageInput: true, currentPlaceAvailable: false, foregroundUser: () => activeAccount
+    });
+    const catalogue = f.descriptor.midnightcordPlugins;
+    catalogue.onPress();
+    assert.equal(f.pages.length, 1);
+    assert.equal(f.privatePages.length, 0);
+    assert.ok(f.pages[0].sections.some(section => section.type === "buttons"));
+    assert.ok(f.pages[0].sections.every(section => section.type !== "input"));
+
+    activeAccount = account;
+    catalogue.onPress();
+    assert.equal(f.privatePages.length, 1);
+    const search = f.privatePages[0].sections.find(section => section.type === "input");
+    assert.ok(search);
+    search.onSubmit("SecretGuard");
+    assert.match(JSON.stringify(f.privatePages.at(-1).sections), /SecretGuard/u);
+});
+
 test("the desktop bundle offers only the native app handoffs it actually supports", async () => {
     const opens = [];
     const f = await startFixture("desktop-suite-entry.mjs", {

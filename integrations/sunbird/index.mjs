@@ -573,7 +573,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         addModule(gifTeams);
     }
     if (typeof installedVersion === "string") addModule(registerReleaseNotes(pluginHost, installedVersion));
-    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui }, modules, stealthMode, readModuleState, {
+    registerBackpack({ ...pluginHost, ui: stealthMode?.ui ?? host.ui, discord: host.discord }, modules, stealthMode, readModuleState, {
         connect(open) { openModuleSettings = open; },
         classicNameFor(module) { return classicPluginNames.get(moduleStates.get(module)?.setting); },
         locale,
