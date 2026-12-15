@@ -18,8 +18,68 @@ struct ImportPanel {
     _mount: Mounted,
 }
 
+const VERIFY_EXPIRY_OWNER: &str = include_str!("../../event-logs/src/timeline-owner.sql");
+const OWNER_RETRY_MS: u64 = 5_000;
+// WIT timers cannot be cancelled. One worker wakes at most a minute after an earlier deadline is queued.
+const MAX_WAIT_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArchiveExpiry { owner: u64, ticket: u32, at: u64, retries: u8 }
+
 thread_local! {
     static IMPORT: RefCell<Option<ImportPanel>> = const { RefCell::new(None) };
+    static EXPIRY: LocalCell<Option<ArchiveExpiry>> = const { LocalCell::new(None) };
+    static EXPIRY_WORKER: LocalCell<bool> = const { LocalCell::new(false) };
+}
+
+fn expiry_owner(owner: u64) -> bool {
+    EXPECTED.get() == Some(owner) && foreground_owner() == Some(owner)
+}
+
+fn schedule_archive_expiry(owner: u64, at: u64) {
+    // Stock Sunbird can return the cache owner from current-user during startup.
+    // Wait for the public account-switch signal before examining the account's archive keys.
+    if !expiry_owner(owner) || EXPIRY.get().is_some_and(|job| job.owner == owner && job.at <= at) { return; }
+    let Some(ticket) = next_tag() else { return; };
+    EXPIRY.set(Some(ArchiveExpiry { owner, ticket, at, retries: 2 }));
+    if !EXPIRY_WORKER.replace(true) { defer(ARCHIVE_EXPIRY, 0); }
+}
+
+pub(super) fn reset_archive_expiry(owner: u64) {
+    EXPIRY.set(None);
+    schedule_archive_expiry(owner, now());
+}
+
+async fn expiry_step(job: ArchiveExpiry) -> Option<ArchiveExpiry> {
+    let current = || EXPIRY.get() == Some(job) && expiry_owner(job.owner);
+    if !current() { return None; }
+    let delay = job.at.saturating_sub(now()).min(MAX_WAIT_MS);
+    if delay != 0 { sleep(delay as u32).await; }
+    if !current() { return None; }
+    if now() < job.at { return Some(job); }
+    let verified = sql(VERIFY_EXPIRY_OWNER.to_owned(), vec![job.owner.to_string()]).await.is_ok_and(|proof| {
+        matches!(proof.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)]))
+    });
+    if !current() { return None; }
+    if !verified {
+        return Some(ArchiveExpiry {
+            at: now().saturating_add(OWNER_RETRY_MS), retries: job.retries.checked_sub(1)?, ..job
+        });
+    }
+    let at = archive::sweep_expired(job.owner, now(), storage::keys(), current, storage::get, storage::delete)?;
+    Some(ArchiveExpiry { at, retries: 2, ..job })
+}
+
+pub(super) async fn watch_archive_expiry() {
+    if let Some(job) = EXPIRY.get() {
+        let next = expiry_step(job).await;
+        if EXPIRY.get() == Some(job) { EXPIRY.set(next); }
+    }
+    if EXPIRY.get().is_some() {
+        defer(ARCHIVE_EXPIRY, 0);
+    } else {
+        EXPIRY_WORKER.set(false);
+    }
 }
 
 struct ArchiveOperation(u32);
@@ -147,6 +207,7 @@ pub(super) async fn save_archive(origin: Option<u32>) {
     if storage::set(&key, &encoded).is_err() || storage::get(&key).as_deref() != Some(encoded.as_str()) {
         return toast("Impossible d’enregistrer la copie du journal.");
     }
+    schedule_archive_expiry(scope.owner, at.saturating_add(duration));
     toast("Copie du journal enregistrée sur cet appareil.");
 }
 
@@ -422,6 +483,7 @@ async fn import_archive(tag: u32, scope: Scope) {
     if storage::set(&key, &encoded).is_err() || storage::get(&key).as_deref() != Some(encoded.as_str()) {
         return toast("Impossible d’enregistrer la copie du journal.");
     }
+    schedule_archive_expiry(scope.owner, candidate.expires_at);
     close_import();
     toast("Copie du journal importée sur cet appareil.");
 }
@@ -617,6 +679,30 @@ pub(super) async fn verify_panel(tag: u32, pin: HistoryPin, force: bool) -> bool
 
 pub(super) async fn watch_archive(tag: u32) {
     sleep(1_000).await;
+    let expired = PANEL.with_borrow(|slot| {
+        let panel = slot.as_ref().filter(|panel| panel.tag == tag)?;
+        let History::Saved(saved) = &panel.history else { return None; };
+        (now() >= saved.archive.expires_at).then(|| (saved.scope, saved.raw.clone()))
+    });
+    if let Some((scope, raw)) = expired {
+        let verified = archive_room_is_allowed(scope).await;
+        if !PANEL.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|panel| panel.tag == tag
+                && matches!(&panel.history, History::Saved(saved) if saved.scope == scope && saved.raw == raw))
+        }) { return; }
+        close_view();
+        let identity = scope.archive_key();
+        let key = archive::storage_key(identity);
+        if verified && archive::expired(identity, &raw, now())
+            && storage::get(&key).as_deref() == Some(raw.as_str()) && scope.current()
+        {
+            storage::delete(&key);
+            if scope.current() && storage::get(&key).is_some() {
+                schedule_archive_expiry(scope.owner, now().saturating_add(OWNER_RETRY_MS));
+            }
+        }
+        return;
+    }
     let pin = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref().filter(|panel| panel.tag == tag && matches!(panel.history, History::Saved(_)))?;
         Some(panel.history.pin())

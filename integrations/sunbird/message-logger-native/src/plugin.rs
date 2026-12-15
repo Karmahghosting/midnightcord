@@ -27,7 +27,8 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 mod archive_workflow;
 use archive_workflow::{
     close_import, copy_displayed_value, erase_archive, erase_displayed_history, export_archive, import_event, open_archive,
-    open_import, panel_current, retention_setting, save_archive, verify_panel, watch_archive, watch_import,
+    open_import, panel_current, reset_archive_expiry, retention_setting, save_archive, verify_panel, watch_archive,
+    watch_archive_expiry, watch_import,
 };
 
 #[path = "exclusion_workflow.rs"]
@@ -80,6 +81,7 @@ const FILTER_VIEW: u32 = u32::MAX - 2;
 const ARCHIVE_WATCH: u32 = u32::MAX - 3;
 const IMPORT_WATCH: u32 = u32::MAX - 4;
 const EXCLUSIONS_WATCH: u32 = u32::MAX - 5;
+const ARCHIVE_EXPIRY: u32 = u32::MAX - 6;
 const TAG_STRIDE: u32 = 32;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
@@ -315,7 +317,7 @@ thread_local! {
 
 fn next_tag() -> Option<u32> {
     let current = NEXT.get();
-    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < EXCLUSIONS_WATCH)?);
+    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < ARCHIVE_EXPIRY)?);
     Some(current)
 }
 
@@ -1325,7 +1327,7 @@ struct MidnightcordMessageLogger;
     enabled: false,
     description: "Historique local des modifications et suppressions des messages choisis ou affichés dans le salon actif.",
     author: "Midnightcord",
-    version: "0.1.1",
+    version: "0.1.2",
 )]
 impl Plugin for MidnightcordMessageLogger {
     async fn init() -> Result<(), String> {
@@ -1400,6 +1402,7 @@ impl Plugin for MidnightcordMessageLogger {
         EXPECTED.set(Some(account));
         stop();
         close_exclusions();
+        reset_archive_expiry(account);
     }
 
     fn action_visible(tag: u32, message: &Message) -> bool {
@@ -1464,6 +1467,7 @@ impl Plugin for MidnightcordMessageLogger {
         let Ok(token) = u32::try_from(id) else { return; };
         if tag == CAPTURE { return capture_anchors(token).await; }
         if tag == ARCHIVE_WATCH { return watch_archive(token).await; }
+        if tag == ARCHIVE_EXPIRY { return watch_archive_expiry().await; }
         if tag == IMPORT_WATCH { return watch_import(token).await; }
         if tag == EXCLUSIONS_WATCH { return watch_exclusions(token).await; }
         if tag == FILTER_VIEW {

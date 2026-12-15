@@ -141,6 +141,15 @@ pub(crate) fn storage_key(scope: ScopeKey) -> String {
     format!("{KEY_PREFIX}:{}:{room}:{}", scope.owner, scope.channel)
 }
 
+fn owned_storage_key(owner: u64, key: &str) -> Option<ScopeKey> {
+    let parts = key.strip_prefix(KEY_PREFIX)?.strip_prefix(':')?;
+    let (owner_part, room) = parts.split_once(':')?;
+    if canonical_id(owner_part)? != owner { return None; }
+    let (room, channel) = room.split_once(':')?;
+    let guild = if room == "private" { None } else { Some(canonical_id(room)?) };
+    Some(ScopeKey { owner, guild, channel: canonical_id(channel)? })
+}
+
 fn time(timestamp: u64) -> bool { (1..=MAX_TIMESTAMP).contains(&timestamp) }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -236,6 +245,40 @@ fn read_header(scope: ScopeKey, value: &str) -> Option<Document<&RawValue>> {
 
 pub(crate) fn expired(scope: ScopeKey, value: &str, now: u64) -> bool {
     time(now) && read_header(scope, value).is_some_and(|document| now >= document.header.expires_at)
+}
+
+/// Rechecks authorization before reading a payload and before each removal.
+pub(crate) fn sweep_expired(
+    owner: u64, at: u64, keys: impl IntoIterator<Item = String>,
+    mut authorized: impl FnMut() -> bool,
+    mut read: impl FnMut(&str) -> Option<String>,
+    mut remove: impl FnMut(&str),
+) -> Option<u64> {
+    if !time(at) || !authorized() { return None; }
+    let mut next = None::<u64>;
+    for key in keys {
+        let Some(scope) = owned_storage_key(owner, &key) else { continue; };
+        if !authorized() { return None; }
+        let Some(raw) = read(&key) else { continue; };
+        let Some(document) = read_header(scope, &raw) else { continue; };
+        let expiry = document.header.expires_at;
+        let next_expiry = if at < expiry {
+            expiry
+        } else {
+            if !authorized() { return None; }
+            let unchanged = read(&key).as_deref() == Some(raw.as_str());
+            if !authorized() { return None; }
+            if unchanged {
+                remove(&key);
+                if !authorized() { return None; }
+                if read(&key).is_none() { continue; }
+            }
+            // Retry a changed value or an unconfirmed local removal.
+            at.saturating_add(5_000)
+        };
+        next = Some(next.map_or(next_expiry, |other| other.min(next_expiry)));
+    }
+    next
 }
 
 pub(crate) fn restored(scope: ScopeKey, value: &str) -> bool {
@@ -461,6 +504,76 @@ mod tests {
                 assert!(!expired(other, &value, SAVED_AT + HOUR_MS));
             }
         }
+    }
+
+    #[test]
+    fn sweeps_expired_room_and_private_copies_without_reading_foreign_malformed_or_other_settings_keys() {
+        let excerpts = Excerpts::new().unwrap();
+        let another = ScopeKey { channel: CHANNEL + 10, ..ROOM };
+        let foreign = ScopeKey { owner: OWNER + 1, ..ROOM };
+        let (room, private, later) = (storage_key(ROOM), storage_key(PRIVATE), storage_key(another));
+        let bad_key = format!("{KEY_PREFIX}:0{OWNER}:{GUILD}:{CHANNEL}");
+        let records = std::cell::RefCell::new(std::collections::BTreeMap::from([
+            (room.clone(), encode(ROOM, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS, &excerpts).unwrap()),
+            (private.clone(), encode(PRIVATE, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS, &excerpts).unwrap()),
+            (later.clone(), encode(another, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS * 6, &excerpts).unwrap()),
+        ]));
+        let mut read_keys = Vec::new();
+        let mut removed = Vec::new();
+        let keys = [storage_key(foreign), bad_key, room.clone(), "settings".to_owned(), private.clone(), later.clone()];
+        let next = sweep_expired(OWNER, SAVED_AT + HOUR_MS, keys, || true, |key| {
+            read_keys.push(key.to_owned());
+            records.borrow().get(key).cloned()
+        }, |key| {
+            records.borrow_mut().remove(key);
+            removed.push(key.to_owned());
+        });
+        assert_eq!(removed, [room.clone(), private.clone()]);
+        assert_eq!(read_keys, [room.clone(), room.clone(), room, private.clone(), private.clone(), private, later]);
+        assert_eq!(next, Some(SAVED_AT + HOUR_MS * 6));
+    }
+
+    #[test]
+    fn sweep_rechecks_owner_and_value_and_preserves_a_moved_or_replaced_copy() {
+        let excerpts = Excerpts::new().unwrap();
+        let key = storage_key(ROOM);
+        let expired_raw = encode(ROOM, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS, &excerpts).unwrap();
+        let replaced = encode(ROOM, &[entry(Kind::Deleted)], SAVED_AT + HOUR_MS, HOUR_MS, &excerpts).unwrap();
+        let at = SAVED_AT + HOUR_MS;
+        let reads = std::cell::Cell::new(0);
+        let mut removed = 0;
+        let next = sweep_expired(OWNER, at, [key.clone()], || reads.get() < 2, |_| {
+            reads.set(reads.get() + 1);
+            Some(expired_raw.clone())
+        }, |_| removed += 1);
+        assert!(next.is_none());
+        assert_eq!(removed, 0);
+        reads.set(0);
+        let next = sweep_expired(OWNER, at, [key.clone()], || true, |_| {
+            reads.set(reads.get() + 1);
+            Some(if reads.get() == 1 { expired_raw.clone() } else { replaced.clone() })
+        }, |_| removed += 1);
+        assert_eq!(next, Some(at + 5_000));
+        assert_eq!(removed, 0);
+        let wrong_scope = sweep_expired(OWNER, at, [storage_key(PRIVATE)], || true,
+            |_| Some(expired_raw.clone()), |_| removed += 1);
+        assert_eq!(wrong_scope, None);
+        let missing_owner = sweep_expired(OWNER, at, [key], || false,
+            |_| panic!("archive read without an owner"), |_| removed += 1);
+        assert_eq!(missing_owner, None);
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn sweep_retries_a_removal_that_does_not_disappear_from_native_storage() {
+        let excerpts = Excerpts::new().unwrap();
+        let raw = encode(ROOM, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS, &excerpts).unwrap();
+        let at = SAVED_AT + HOUR_MS;
+        let mut removed = 0;
+        let next = sweep_expired(OWNER, at, [storage_key(ROOM)], || true,
+            |_| Some(raw.clone()), |_| removed += 1);
+        assert_eq!(removed, 1);
+        assert_eq!(next, Some(at + 5_000));
     }
 
     #[test]

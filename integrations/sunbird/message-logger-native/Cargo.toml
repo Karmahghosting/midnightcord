@@ -1,7 +1,7 @@
 [package]
 name = "midnightcord-message-logger"
 description = "Midnightcord MessageLogger for the Sunbird native plugin API"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
