@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sunbirdAccountLocation } from "./command-account.mts";
+import { isSnowflake } from "./portable-settings.mjs";
+
 type Library = { url: string; sha256: string; };
 type Button = { type: "button"; title: string; onPress(): void; };
 type Ticket = { library: number; token: string; };
@@ -10,6 +13,7 @@ type Approval = { account: string; ticket?: Ticket; };
 
 interface Host {
     platform?: string;
+    discord?: { foregroundUser?(): string | null; };
     native?: {
         load?(url: string, hash: string): Promise<number>;
         call?(id: number, entry: string, argument?: string): string | undefined;
@@ -38,15 +42,15 @@ const statuses = new Map([
     ["busy", "Une protection de fenêtre est déjà en cours."]
 ]);
 
-const validId = (id: unknown): id is string => typeof id === "string" && /^[1-9]\d{16,19}$/.test(id);
-
 export function registerStreamProof(host: Host, library: Library | null | undefined) {
     const { native, ui } = host;
+    if (!ui) return;
+    const accountLocation = sunbirdAccountLocation({ ui, discord: host.discord });
     if (host.platform !== "windows" || !library
         || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-stream-proof-x64\.dll(?![\s\S])/i.test(library.url)
         || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
         || typeof native?.load !== "function" || typeof native.call !== "function"
-        || typeof ui?.currentPlace !== "function" || typeof ui.choose !== "function"
+        || typeof accountLocation.currentPlace !== "function" || typeof ui.choose !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
     const choose = ui.choose.bind(ui);
@@ -61,8 +65,8 @@ export function registerStreamProof(host: Host, library: Library | null | undefi
 
     function account() {
         try {
-            const id = ui?.currentPlace?.().currentUserId;
-            if (validId(id) && (observed === undefined || observed === id)) return id;
+            const id = accountLocation.currentPlace?.().currentUserId;
+            if (isSnowflake(id) && (observed === undefined || observed === id)) return id;
         } catch { }
     }
 
@@ -142,16 +146,22 @@ export function registerStreamProof(host: Host, library: Library | null | undefi
         }
     }
 
-    host.settings.define({
+    const buttons = {
         streamProofProtect: { type: "button", title: "Protéger la fenêtre Discord", onPress: () => { void protect(); } },
         streamProofRestore: { type: "button", title: "Rétablir la capture de cette fenêtre", onPress: () => release(true) }
-    });
+    } as const;
+    host.settings.define(buttons);
     host.onAccountSwitch(id => {
-        observed = validId(id) ? id : null;
+        observed = isSnowflake(id) ? id : null;
         release();
     });
     host.onUnload(() => {
         active = false;
         release();
     });
+    return {
+        title: "StreamProof",
+        description: "Protège la fenêtre Discord des captures Windows compatibles jusqu’au rétablissement du réglage.",
+        buttons: Object.values(buttons).map(({ title: label, onPress }) => ({ label, onPress }))
+    };
 }

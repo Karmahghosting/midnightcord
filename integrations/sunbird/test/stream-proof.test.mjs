@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
 import test from "node:test";
 
 import { registerStreamProof } from "../stream-proof.mts";
@@ -19,8 +21,9 @@ async function flush() {
     for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
-function fixture({ consent, load, prepared, apply = "active", restore = [], path = library.url } = {}) {
+function fixture({ consent, load, prepared, apply = "active", restore = [], path = library.url, strict = false } = {}) {
     let account = acct;
+    let foreground = acct;
     let switchAccount;
     let unload;
     let schema;
@@ -33,6 +36,7 @@ function fixture({ consent, load, prepared, apply = "active", restore = [], path
     const restoreResults = [...restore];
     registerStreamProof({
         platform: "windows",
+        ...(strict && { discord: { foregroundUser: () => foreground } }),
         native: {
             load(url, sha256) {
                 calls.push(["load", url, sha256]);
@@ -77,7 +81,8 @@ function fixture({ consent, load, prepared, apply = "active", restore = [], path
     }, { ...library, url: path });
     return {
         schema, calls, prompts, notices, unload,
-        switchTo(id) { account = id; switchAccount(id); },
+        switchTo(id) { account = foreground = id; switchAccount(id); },
+        setForeground(id) { foreground = id; },
         protect() { schema.streamProofProtect.onPress(); },
         restore() { schema.streamProofRestore.onPress(); }
     };
@@ -147,6 +152,22 @@ test("a late old consent cannot affect the new account's reserved window", async
     assert.deepEqual(f.calls.at(-1), ["midnightcord_stream_proof_restore", second]);
 });
 
+test("the verified foreground account revokes consent before the cached place or switch event updates", async () => {
+    const gate = deferred();
+    const f = fixture({ strict: true, consent: [gate] });
+    f.protect();
+    await flush();
+    assert.equal(f.prompts.length, 1);
+    f.setForeground(other);
+    gate.finish(0);
+    await flush();
+    assert.deepEqual(f.calls, [
+        ["load", library.url, library.sha256],
+        ["midnightcord_stream_proof_prepare", undefined],
+        ["midnightcord_stream_proof_restore", first]
+    ]);
+});
+
 test("unload during library consent prevents a later foreground probe", async () => {
     const load = deferred();
     const f = fixture({ load });
@@ -193,4 +214,113 @@ test("a missing or unrelated native library never registers settings", () => {
         assert.equal(f.schema, undefined);
         assert.deepEqual(f.calls, []);
     }
+});
+
+async function desktopFixture(config) {
+    const { outputFiles } = await build({
+        entryPoints: ["integrations/sunbird/desktop-suite-entry.mjs"], bundle: true, write: false,
+        format: "iife", platform: "neutral", target: "es2020", mainFields: ["main"],
+        define: {
+            MIDNIGHTCORD_SUNBIRD_PREFERENCES: "{}",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF: JSON.stringify(config)
+        }
+    });
+    let account = acct;
+    let settings;
+    let definitions = 0;
+    const calls = [];
+    const consent = [];
+    const accountListeners = [];
+    const unloadListeners = [];
+    const buttons = [];
+    const pages = [];
+    runInNewContext(outputFiles[0].text, {
+        Uint8Array,
+        phoenix: {
+            platform: "windows",
+            native: {
+                async load(url, hash) {
+                    calls.push(["load", url, hash]);
+                    return 7;
+                },
+                call(id, entry, arg) {
+                    assert.equal(id, 7);
+                    calls.push([entry, arg]);
+                    if (entry === "midnightcord_stream_proof_prepare") return "ready:" + first;
+                    if (entry === "midnightcord_stream_proof_apply") return "active";
+                    if (entry === "midnightcord_stream_proof_restore") return "restored";
+                    assert.fail("Unexpected library entry");
+                }
+            },
+            settings: {
+                define(schema) {
+                    definitions++;
+                    settings = schema;
+                    return Object.fromEntries(Object.entries(schema).map(([key, spec]) => [key, spec.default]));
+                }
+            },
+            ui: {
+                addComposerButton(options) { buttons.push(options); return () => {}; },
+                addMessageAction() { return () => {}; },
+                openPage(options) { pages.push(options); return { close() {} }; },
+                async showSheet() { assert.fail("StreamProof uses the native confirmation"); },
+                copy() { assert.fail("StreamProof does not access the clipboard"); },
+                currentPlace: () => ({ currentUserId: account }),
+                choose(options) {
+                    const gate = deferred();
+                    consent.push({ options, ...gate });
+                    return gate.promise;
+                }
+            },
+            onAccountSwitch(listener) { accountListeners.push(listener); },
+            onUnload(listener) { unloadListeners.push(listener); }
+        }
+    });
+    assert.equal(definitions, 1, "StreamProof shares Midnightcord's native settings page");
+    return {
+        settings, calls, consent, pages, buttons,
+        switchAccount(next) { account = next; for (const listener of accountListeners) listener(next); },
+        unload() { for (const listener of unloadListeners) listener(); }
+    };
+}
+
+test("the desktop bundle only offers StreamProof when its native library is configured", async () => {
+    const stock = await desktopFixture(null);
+    assert.equal(stock.settings.streamProofProtect, undefined);
+    assert.equal(stock.settings.streamProofRestore, undefined);
+    const configured = await desktopFixture(library);
+    assert.equal(configured.settings.streamProofProtect.type, "button");
+    assert.equal(configured.settings.streamProofRestore.type, "button");
+    assert.deepEqual(configured.calls, []);
+    assert.deepEqual(configured.consent, []);
+    configured.unload();
+    stock.unload();
+});
+
+test("Backpack and settings share one StreamProof approval and the account change restores it", async () => {
+    const f = await desktopFixture(library);
+    f.buttons.find(({ label }) => label === "Backpack").onPress({ currentUserId: acct });
+    const actions = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    const protect = actions.find(button => button.label === f.settings.streamProofProtect.title);
+    const restore = actions.find(button => button.label === f.settings.streamProofRestore.title);
+    assert.ok(protect && restore, "Backpack offers both native actions");
+
+    protect.onPress();
+    f.settings.streamProofProtect.onPress();
+    await flush();
+    assert.deepEqual(f.calls, [
+        ["load", library.url, library.sha256],
+        ["midnightcord_stream_proof_prepare", undefined]
+    ]);
+    assert.equal(f.consent.length, 1);
+    f.consent[0].finish(0);
+    await flush();
+    assert.deepEqual(f.calls.at(-1), ["midnightcord_stream_proof_apply", first]);
+    f.switchAccount(other);
+    assert.deepEqual(f.calls.at(-1), ["midnightcord_stream_proof_restore", first]);
+    const frozen = f.calls.length;
+    restore.onPress();
+    f.unload();
+    assert.equal(f.calls.length, frozen);
 });

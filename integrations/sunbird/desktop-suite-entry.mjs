@@ -86,6 +86,7 @@ import { registerShowConnections } from "./show-connections.mts";
 import { registerSmartPingFilters } from "./smart-ping-filters.mts";
 import { registerSongLink } from "./song-link.mts";
 import { registerStreaks } from "./streaks.mts";
+import { registerStreamProof } from "./stream-proof.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
@@ -118,6 +119,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
+    const streamProofLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF : null;
     const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
     const voiceDictationLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION : null;
     const discordBridgeLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE : null;
@@ -231,6 +233,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [smartPing?.module, "smartPingFiltersEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
+        [registerStreamProof(host, streamProofLibrary)],
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
