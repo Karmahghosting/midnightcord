@@ -90,13 +90,16 @@ import { registerWindowTitle } from "./window-title.mts";
 import { registerWriteUpperCase } from "./write-upper-case.mts";
 import { registerZipPreview } from "./zip-preview.mts";
 
-// Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
+// Text fields explicitly writable from native editors or settings restoration.
 const programmaticallyWritableText = new Set([
     "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules", "urlHighlighterPatterns",
-    "translateReceivedIgnoredUsers", "translateReceivedIgnoredChannels", "translateReceivedIgnoredGuilds", "titleWindowBrand"
+    "translateReceivedIgnoredUsers", "translateReceivedIgnoredChannels", "translateReceivedIgnoredGuilds", "titleWindowBrand",
+    "customTimestampsCozyFormat", "customTimestampsSameDayFormat", "customTimestampsLastDayFormat",
+    "customTimestampsLastWeekFormat", "customTimestampsSameElseFormat"
 ]);
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 
+// Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
 const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745059961", "1297590739911573585", "1026515880080842772"]);
 const classicPluginNames = new Map(portableSettingFields.filter(field => field.option === "enabled")
     .map(({ key, plugin }) => [key, plugin]));

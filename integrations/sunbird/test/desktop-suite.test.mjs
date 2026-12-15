@@ -9,6 +9,8 @@ import { runInNewContext } from "node:vm";
 
 import { build } from "esbuild";
 
+import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
+
 const account = "123456789012345678";
 
 async function startFixture(entry, {
@@ -18,7 +20,7 @@ async function startFixture(entry, {
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
+    redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
     currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications
 } = {}) {
     const { outputFiles } = await build({
@@ -96,11 +98,14 @@ async function startFixture(entry, {
                 definitions.push(schema);
                 const storage = {};
                 for (const [key, spec] of Object.entries(schema)) {
+                    if (strictSettingsAccessors && (spec.type === "button" || spec.type === "notice")) continue;
                     if (!Object.hasOwn(values, key)) values[key] = initialSettings[key] ?? spec.default;
+                    const writable = !strictSettingsAccessors || spec.type === "switch" || spec.type === "select"
+                        || (spec.type === "text" && spec.writable === true);
                     Object.defineProperty(storage, key, {
                         enumerable: true,
                         get: () => values[key],
-                        set: value => { values[key] = value; }
+                        ...(writable && { set: value => { values[key] = value; } })
                     });
                 }
                 return storage;
@@ -1057,6 +1062,70 @@ test("Cloud is reachable from native settings and discovers the local picker whe
     assert.deepEqual(candidate.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
     assert.deepEqual(selections, [64]);
     assert.deepEqual(candidate.clipboard, []);
+});
+
+test("native Cloud receives and reexports all five timestamp formats using opted-in text setters", async () => {
+    const formats = {
+        cozyFormat: "[On] [calendar]",
+        sameDayFormat: "[Today at] HH:mm",
+        lastDayFormat: "[Yesterday at] HH:mm",
+        lastWeekFormat: "dddd [at] HH:mm",
+        sameElseFormat: "[Date] YYYY-MM-DD"
+    };
+    const plugins = {
+        CustomTimestamps: { enabled: true, formats: { ...formats, tooltipFormat: "[Unsupported] YYYY" } },
+        ViewIcons: { format: "png" }
+    };
+    const key = cloudCrypto.createCloudKey();
+    const authorization = await cloudCrypto.deriveCloudAuthorization(key);
+    const encrypted = Buffer.from(await cloudCrypto.encryptCloudPayload(key, JSON.stringify({ settings: { plugins } })));
+    const checksum = await cloudCrypto.checksumBytes(encrypted);
+    const entry = {
+        key: "settings", version: 1, checksum, size: encrypted.length,
+        updatedAt: "2026-12-01T10:00:00.000Z", etag: '"1-' + checksum + '"'
+    };
+    const requests = [];
+    const exports = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        commandsAvailable: false,
+        strictSettingsAccessors: true,
+        foregroundUser: () => account,
+        async chooseLocalFile() { return new TextEncoder().encode(key); },
+        async saveLocalFile({ data }) {
+            exports.push(JSON.parse(new TextDecoder().decode(data)));
+            return "saved";
+        },
+        async fetch(url, init) {
+            assert.equal(init.method, "GET");
+            assert.equal(init.headers.Authorization, "Bearer " + authorization);
+            const target = new URL(url);
+            assert.equal(target.origin, "https://api.midnightcord.fr");
+            requests.push(target.pathname);
+            const result = target.pathname === "/v1/cloud/manifest" ? { schema: 1, entries: [entry] }
+                : { data: encrypted.toString("base64url"), entry };
+            return { status: 200, ok: true, text: () => JSON.stringify(result) };
+        }
+    });
+
+    assert.equal(f.values.customTimestampsEnabled, false);
+    assert.equal(f.values.customTimestampsCozyFormat, "[calendar]");
+    assert.equal(f.values.viewIconsFormat, "webp");
+    f.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, ["/v1/cloud/manifest", "/v1/cloud/data/settings"]);
+    assert.equal(f.values.customTimestampsEnabled, true);
+    assert.equal(f.values.viewIconsFormat, "png");
+    for (const [name, format] of Object.entries(formats)) {
+        const setting = "customTimestamps" + name[0].toUpperCase() + name.slice(1);
+        assert.equal(f.descriptor[setting].writable, true, setting);
+        assert.equal(f.values[setting], format, setting);
+    }
+
+    f.descriptor.midnightcordSaveExport.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(exports.length, 1);
+    assert.deepEqual(exports[0].settings.plugins.CustomTimestamps, { enabled: true, formats });
 });
 
 test("Cloud and Teams GIF remain usable through native settings without local commands", async () => {
