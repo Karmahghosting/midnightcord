@@ -98,6 +98,8 @@ struct StoredEntry {
     kind: StoredKind,
     before: Option<String>,
     after: Option<String>,
+    #[serde(default, rename = "hasLink", skip_serializing_if = "Option::is_none")]
+    has_link: Option<bool>,
     #[serde(rename = "ghostPing", skip_serializing_if = "Option::is_none")]
     ghost_mention: Option<GhostMention>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,6 +210,7 @@ fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64,
             kind,
             before: entry.before.clone(),
             after: entry.after.clone(),
+            has_link: entry.has_link,
             ghost_mention: entry.ghost_mention,
             media: entry.media,
         });
@@ -257,6 +260,7 @@ pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts
             },
             before: stored.before,
             after: stored.after,
+            has_link: stored.has_link,
             ghost_mention: stored.ghost_mention,
             media: stored.media,
         };
@@ -288,6 +292,7 @@ mod tests {
             kind,
             before: Some("Avant · [lien masqué]".to_owned()),
             after: (kind == Kind::Edited).then(|| "Après · [spoiler masqué]".to_owned()),
+            has_link: None,
             ghost_mention: None,
             media: None,
         }
@@ -308,6 +313,26 @@ mod tests {
         assert!(decode(ROOM, &encoded, archive.expires_at, &excerpts).is_none());
         assert!(decode(ROOM, &encoded.replace("\"restored\":true", "\"restored\":false"), SAVED_AT, &excerpts).is_none());
         assert!(encode_restored(ROOM, &Archive { expires_at: SAVED_AT + RETENTIONS_MS[2] + 1, ..archive }, &excerpts).is_none());
+    }
+
+    #[test]
+    fn local_storage_keeps_only_the_link_fact_and_older_rows_stay_unknown() {
+        let excerpts = Excerpts::new().unwrap();
+        let rows = [
+            Entry { has_link: Some(true), ..entry(Kind::Deleted) },
+            Entry { message: MESSAGE + 1, has_link: Some(false), ..entry(Kind::Edited) },
+            Entry { message: MESSAGE + 2, ..entry(Kind::Deleted) },
+        ];
+        let value = encode(ROOM, &rows, SAVED_AT, RETENTIONS_MS[0], &excerpts).unwrap();
+        let mut document: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(document["entries"][0]["hasLink"], true);
+        assert_eq!(document["entries"][1]["hasLink"], false);
+        assert!(document["entries"][2].get("hasLink").is_none());
+        let decoded = decode(ROOM, &value, SAVED_AT, &excerpts).unwrap();
+        assert!(decoded.entries == rows);
+        document["entries"][0]["hasLink"] = json!("domain.invalid");
+        assert!(decode(ROOM, &document.to_string(), SAVED_AT, &excerpts).is_none());
+        assert!(decode(ROOM, &value, SAVED_AT + RETENTIONS_MS[0], &excerpts).is_none());
     }
 
     #[test]

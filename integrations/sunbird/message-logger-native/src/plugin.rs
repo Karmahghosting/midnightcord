@@ -402,8 +402,9 @@ fn eligible(message: &Message) -> Option<Selected> {
     (current_user() == Some(owner)).then_some(Selected { selection, author: author_id })
 }
 
-fn excerpt(content: &str) -> Option<String> {
-    FILTER.with_borrow(|filter| filter.as_ref()?.prepare(content))
+fn version_excerpt(content: Option<&str>) -> (Option<String>, Option<bool>) {
+    content.and_then(|content| FILTER.with_borrow(|filter| filter.as_ref()?.prepare_with_link(content)))
+        .map_or((None, None), |visible| (visible.text, Some(visible.has_link)))
 }
 
 struct CapturePolicy {
@@ -448,9 +449,8 @@ fn visible_version(message: &Message) -> Option<Version> {
         Some(value) if value.kind() != JsonKind::Null => Some(Revision::parse(&value.text()?, now())?),
         _ => None,
     };
-    Some(Version {
-        edited: edit, excerpt: message.content().and_then(|value| excerpt(&value)), mention: None, media: None,
-    })
+    let (excerpt, has_link) = version_excerpt(message.content().as_deref());
+    Some(Version { edited: edit, excerpt, has_link, mention: None, media: None })
 }
 
 async fn verify_room(owner: u64, channel: u64, guild: Option<u64>) -> Option<Scope> {
@@ -473,9 +473,9 @@ fn decode_version(edited: &Cell, content: &Cell, mention: &Cell, media: &Cell, o
         Cell::Text(date) => Some(Revision::parse(date, observed_at)?),
         _ => return None,
     };
-    let excerpt = match content {
-        Cell::Text(content) => excerpt(content),
-        Cell::Null => None,
+    let (excerpt, has_link) = match content {
+        Cell::Text(content) => version_excerpt(Some(content)),
+        Cell::Null => (None, None),
         _ => return None,
     };
     let mention = match mention {
@@ -489,7 +489,7 @@ fn decode_version(edited: &Cell, content: &Cell, mention: &Cell, media: &Cell, o
         Cell::Integer(bits) => Some(MediaMask::from_bits(u8::try_from(*bits).ok()?)?),
         _ => return None,
     };
-    Some(Version { edited, excerpt, mention, media })
+    Some(Version { edited, excerpt, has_link, mention, media })
 }
 
 fn id_cell(cell: &Cell) -> Option<u64> {
@@ -753,7 +753,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
 
 fn search_input(tag: u32) -> Result<Node, UiError> {
     Node::create(tag, &Component::Input(Input {
-        initial: String::new(), placeholder: "Rechercher un texte, from:ID ou has:image".to_owned(),
+        initial: String::new(), placeholder: "Rechercher un texte, from:ID ou has:link".to_owned(),
         style: InputStyle::Search, multiline: false,
     }))
 }
@@ -1183,11 +1183,13 @@ async fn follow(message: &Message, selected: Selected) {
     }
     let Witness::Verified(mut cached) = verified else { return toast("Ce message n’a pas pu être vérifié dans le cache."); };
     if cached.edited != visible.edited { return toast("Le message a changé. Rouvre son menu pour le suivre."); }
-    if cached.excerpt != visible.excerpt {
+    let same_excerpt = cached.excerpt == visible.excerpt;
+    if !same_excerpt {
         cached.excerpt = None;
         cached.mention = None;
         cached.media = None;
     }
+    if !same_excerpt || cached.has_link != visible.has_link { cached.has_link = None; }
     if current(None).is_none() {
         let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded), limit) else {
             return toast("Ce client ne fournit pas le suivi des messages à Sunbird.");

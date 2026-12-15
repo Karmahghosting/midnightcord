@@ -52,6 +52,7 @@ impl Revision {
 pub(crate) struct Version {
     pub(crate) edited: Option<Revision>,
     pub(crate) excerpt: Option<String>,
+    pub(crate) has_link: Option<bool>,
     pub(crate) mention: Option<GhostMention>,
     pub(crate) media: Option<MediaMask>,
 }
@@ -71,6 +72,7 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
+    pub(crate) has_link: Option<bool>,
     pub(crate) ghost_mention: Option<GhostMention>,
     pub(crate) media: Option<MediaMask>,
 }
@@ -125,7 +127,10 @@ impl Journal {
             return false;
         }
         self.excluded.remove(&message);
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(), ghost_mention: None, media: None });
+        self.add(Entry {
+            message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(),
+            has_link: version.has_link, ghost_mention: None, media: None,
+        });
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
         true
     }
@@ -150,8 +155,9 @@ impl Journal {
         let Some(tracked) = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted) else { return; };
         if tracked.rendered_at.take().is_none() { return; }
         let after = tracked.latest.excerpt.clone();
+        let has_link = tracked.latest.has_link;
         let author = tracked.author;
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after, ghost_mention: None, media: None });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after, has_link, ghost_mention: None, media: None });
     }
 
     pub(crate) fn author(&self, message: u64) -> Option<u64> {
@@ -209,6 +215,8 @@ impl Journal {
                 _ => None,
             };
             if Some(edit) <= tracked.latest.edited || Some(edit) <= pending { return None; }
+            // Until the new text is witnessed, the previous version cannot attest a later deletion.
+            tracked.latest.has_link = None;
         }
         self.next_token = self.next_token.checked_add(1)?;
         tracked.pending = Some(Pending {
@@ -247,10 +255,12 @@ impl Journal {
         let before = std::mem::replace(&mut tracked.latest, version);
         if record && publish {
             let after = tracked.latest.excerpt.clone();
+            let has_link = tracked.latest.has_link;
             let author = tracked.author;
             let media = tracked.latest.media;
             self.add(Entry {
-                message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after, ghost_mention: None, media,
+                message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after, has_link,
+                ghost_mention: None, media,
             });
         }
         true
@@ -264,11 +274,12 @@ impl Journal {
         if !absent { return false; }
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
+        let has_link = tracked.latest.has_link.take();
         let ghost_mention = tracked.latest.mention.take();
         let media = tracked.latest.media.take();
         if record {
             let author = tracked.author;
-            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None, ghost_mention, media });
+            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None, has_link, ghost_mention, media });
         }
         true
     }
@@ -337,7 +348,33 @@ mod tests {
     use super::*;
 
     fn version(edited: Option<u64>, text: &str) -> Version {
-        Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()), mention: None, media: None }
+        Version {
+            edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()), has_link: None,
+            mention: None, media: None,
+        }
+    }
+
+    #[test]
+    fn link_presence_uses_the_witnessed_text_revision() {
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
+        let initial = Version { has_link: Some(true), ..version(None, "[lien masqué]") };
+        assert!(journal.follow(3, 5, initial.clone(), 2));
+        assert_eq!(journal.entries[0].has_link, Some(true));
+        let plain = Version { has_link: Some(false), ..version(Some(8), "sans lien") };
+        let edit = journal.begin(3, plain.edited).unwrap();
+        assert!(journal.finish_edit(3, edit, Some(plain), true));
+        assert_eq!(journal.entries[0].has_link, Some(false));
+        let removal = journal.begin(3, None).unwrap();
+        assert!(journal.finish_removal(3, removal, true, 9));
+        assert_eq!(journal.entries[0].has_link, Some(false));
+
+        assert!(journal.follow(4, 5, initial, 10));
+        let edit = journal.begin(4, Some(Revision(20, 0))).unwrap();
+        let removal = journal.begin(4, None).unwrap();
+        let late = Version { has_link: Some(true), ..version(Some(20), "[lien masqué]") };
+        assert!(!journal.finish_edit(4, edit, Some(late), true));
+        assert!(journal.finish_removal(4, removal, true, 21));
+        assert_eq!(journal.entries[0].has_link, None);
     }
 
     #[test]

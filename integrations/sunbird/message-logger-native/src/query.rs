@@ -17,6 +17,7 @@ enum Predicate {
     Channel(u64),
     Guild(u64),
     Media(u8),
+    Link,
     After(i64),
     Before(i64),
     Around(i64),
@@ -30,6 +31,7 @@ impl Predicate {
             Self::Message(message) => (entry.message >= MIN_SNOWFLAKE).then_some(entry.message == message),
             Self::Channel(channel) => scope.map(|(current, _)| current == channel),
             Self::Guild(guild) => scope.map(|(_, current)| current == Some(guild)),
+            Self::Link => entry.has_link,
             Self::Media(kind) => match entry.media {
                 Some(mask) if mask.bits() == 0 => Some(false),
                 Some(mask) if mask.contains(kind) => Some(true),
@@ -73,6 +75,7 @@ impl Filter {
                 "message" => Predicate::Message(snowflake(value)?),
                 "in" | "channel" => Predicate::Channel(snowflake(value)?),
                 "guild" | "server" => Predicate::Guild(snowflake(value)?),
+                "has" if value == "link" => Predicate::Link,
                 "has" => Predicate::Media(match value {
                     "attachment" => MediaMask::ATTACHMENT,
                     "image" => MediaMask::IMAGE,
@@ -164,6 +167,7 @@ mod tests {
             kind,
             before: Some("Équipe [A+B] a proposé".to_owned()),
             after: Some("Document final".to_owned()),
+            has_link: None,
             ghost_mention: None,
             media: None,
         }
@@ -192,6 +196,18 @@ mod tests {
         let photo = Entry { media: MediaMask::from_bits(MediaMask::EMBED | MediaMask::IMAGE), ..row };
         assert!(image.matches(&photo) && !no_image.matches(&photo));
         assert!(Filter::parse("!!has:image").is_none());
+    }
+
+    #[test]
+    fn link_filters_match_only_a_verified_positive_or_negative_fact() {
+        let link = Filter::parse("has:link").unwrap();
+        let no_link = Filter::parse("!has:link").unwrap();
+        for state in [Some(true), Some(false), None] {
+            let row = Entry { has_link: state, before: Some("[lien masqué]".to_owned()), ..entry(Kind::Deleted) };
+            assert_eq!(link.matches(&row), state == Some(true));
+            assert_eq!(no_link.matches(&row), state == Some(false));
+        }
+        assert!(Filter::parse("!!has:link").is_none());
     }
 
     #[test]

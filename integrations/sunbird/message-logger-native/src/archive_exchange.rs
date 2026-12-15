@@ -213,6 +213,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             if !record_author(&mut authors, row) { return None; }
             row.before = row.before.as_deref().and_then(|value| checks.excerpt(value, excerpts));
             row.after = row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts));
+            row.has_link = None;
             row.ghost_mention = None;
             row.media = None;
         }
@@ -249,6 +250,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             kind,
             before: checks.excerpt(&row.before, excerpts),
             after: row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts)),
+            has_link: None,
             ghost_mention: None,
             media: None,
         };
@@ -313,6 +315,7 @@ mod tests {
         Entry {
             message: MESSAGE, author: AUTHOR, at: SAVED - 1, kind: Kind::Edited,
             before: Some("Avant · Café".to_owned()), after: Some("Après".to_owned()),
+            has_link: None,
             ghost_mention: None,
             media: None,
         }
@@ -505,6 +508,22 @@ mod tests {
                 assert_eq!(incoming.entries[0].author, AUTHOR);
                 assert_eq!(incoming.entries[0].ghost_mention, None);
             }
+        }
+    }
+
+    #[test]
+    fn portable_export_and_both_import_formats_do_not_prove_link_presence() {
+        let excerpts = Excerpts::new().unwrap();
+        let source = journal(vec![Entry {
+            before: Some("[lien masqué]".to_owned()), has_link: Some(true), ..deleted()
+        }]);
+        let portable = export(ROOM, &source, SAVED, &excerpts).unwrap();
+        assert!(!portable.contains("hasLink"));
+        let native = archive::encode(ROOM, &source.entries, SAVED, RETENTIONS_MS[0], &excerpts).unwrap();
+        assert!(native.contains("\"hasLink\":true"));
+        for value in [native, portable] {
+            let imported = import(ROOM, value.as_bytes(), SAVED, &excerpts).unwrap();
+            assert_eq!(imported.entries[0].has_link, None);
         }
     }
 }
