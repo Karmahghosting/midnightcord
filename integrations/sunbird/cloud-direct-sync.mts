@@ -43,6 +43,7 @@ const quickCssOnlyTitle = "Recevoir uniquement le QuickCSS";
 const sendQuickCssOnlyTitle = "Envoyer uniquement le QuickCSS";
 const syncQuickCssOnlyTitle = "Envoyer et recevoir uniquement le QuickCSS";
 const manualQuickCssUploadTitle = "Envoyer le QuickCSS";
+const manualDownloadTitle = "Télécharger du Cloud";
 const followThemesTitle = "Activer la réception automatique des thèmes";
 const stopThemesTitle = "Arrêter la réception automatique des thèmes";
 const resumeThemesTitle = "Reprendre les thèmes sur ce PC";
@@ -186,11 +187,12 @@ export function registerSunbirdCloudDirect<Baseline>(
     interface Pairing { accountId: string; crypto?: CloudSession; isForeground?(): boolean; }
     interface ResumeSelection { profile: SunbirdCloudProfile; isForeground(): boolean; }
     interface StartupResume { profile: SunbirdCloudProfile; isCurrent(): boolean; }
+    interface Setup { cancelWasmRestore?(): void; }
     let pairing: Pairing | undefined;
     let session: Session | undefined;
     let knownAccount: string | undefined;
     let startup: object | undefined;
-    let setup: object | undefined;
+    let setup: Setup | undefined;
     const remembered = host.remembered;
     const baseTheme = prepareCloudBaseTheme(host.themes);
     const teamsListeners = new Set<(accountId: string) => void>();
@@ -208,7 +210,9 @@ export function registerSunbirdCloudDirect<Baseline>(
 
     function stop() {
         startup = undefined;
+        const pendingSetup = setup;
         setup = undefined;
+        try { pendingSetup?.cancelWasmRestore?.(); } catch { }
         pairing?.crypto?.close();
         pairing = undefined;
         const current = session;
@@ -928,6 +932,13 @@ export function registerSunbirdCloudDirect<Baseline>(
             && isSessionForeground(current) && (!current.rememberedProfile || ownsRememberedProfile(current));
     }
 
+    function manualOnlineThemes(foreground: () => boolean) {
+        const { fetchBytes, themes } = host;
+        if (typeof fetchBytes === "function" && typeof themes?.installLocalCssForForeground === "function") return {
+            fetchBytes: fetchBytes.bind(host), install: themes.installLocalCssForForeground.bind(themes), foreground
+        };
+    }
+
     async function runManualTransfer(direction: "upload" | "uploadTheme" | "mirrorTheme" | "download" | "downloadWasm", expected?: Session) {
         const current = session;
         if (!current || (expected && expected !== current) || !isCurrent(current) || current.actionOpen) return;
@@ -979,13 +990,7 @@ export function registerSunbirdCloudDirect<Baseline>(
                 else checkpoint.progress.record("quickCss", result.css);
                 await checkpoint.save(result.revision);
             } else {
-                const onlineThemes = typeof host.fetchBytes === "function" && typeof themes?.installLocalCssForForeground === "function"
-                    ? {
-                        fetchBytes: host.fetchBytes.bind(host),
-                        install: themes.installLocalCssForForeground.bind(themes),
-                        foreground: () => isSessionForeground(current)
-                    }
-                    : undefined;
+                const onlineThemes = manualOnlineThemes(() => isSessionForeground(current));
                 const result = await runManualCloudDownload({
                     cloud, crypto, themes: current.manual || current.css ? themes : undefined, prepareWasmRestore, onlyWasm,
                     accountId: current.accountId,
@@ -1608,9 +1613,72 @@ export function registerSunbirdCloudDirect<Baseline>(
         } finally { crypto?.close(); }
     }
 
+    async function downloadRemembered(accountId: string, profile: SunbirdCloudProfile, ticket: Setup, isForeground: () => boolean) {
+        if (!remembered || isUploadOnly(profile.mode)) return;
+        const active = () => {
+            try { return isForeground() && sameResumeProfile(profile, remembered.read(accountId)); }
+            catch { return false; }
+        };
+        const ownsProfile = async () => active() && await remembered.currentAccount() === accountId && active();
+        const quickCssOnly = isQuickCssOnlyMode(profile.mode);
+        const includesCss = quickCssOnly || profile.mode === "css" || profile.mode === "writeCss";
+        const { themes, ui, prepareSettingsDownload, prepareWasmRestore } = host;
+        let crypto: CloudSession | undefined;
+        try {
+            if (!await ownsProfile()) return;
+            const unlocked = crypto = createSunbirdCloudCrypto(await remembered.unlock(accountId, profile, active));
+            const cloud = createSunbirdCloudJsonClient(async (url, init, requestCurrent) => {
+                const isAllowedItem = (!quickCssOnly && url.endsWith("/v1/cloud/data/settings"))
+                    || (includesCss && url.endsWith("/v1/cloud/data/quickCss"));
+                if (init.method !== "GET" || !(isAllowedItem || url.endsWith("/v1/cloud/manifest"))) {
+                    throw new SunbirdCloudJsonError("invalid_request");
+                }
+                const current = () => active() && requestCurrent?.() !== false;
+                if (!current() || !await ownsProfile() || !current()) throw new SunbirdCloudJsonError("credential_changed");
+                const response = await host.fetch(url, init, current);
+                if (!await ownsProfile() || !current()) throw new SunbirdCloudJsonError("credential_changed");
+                return response;
+            }, () => active() ? unlocked.getAuthorization() : null, undefined, quickCssOnly ? { quickCssOnly: "read" } : undefined);
+            const baseline = !quickCssOnly ? { value: capture(false, accountId) } : undefined;
+            const receipt = await runManualCloudDownload({
+                cloud, crypto: unlocked, themes: includesCss ? themes : undefined, installedThemes: themes,
+                onlineThemes: quickCssOnly ? undefined : manualOnlineThemes(active),
+                accountId, ...(quickCssOnly && { onlyQuickCss: true }), prepareWasmRestore,
+                prepareSettingsDownload: preferences => prepareSettingsDownload?.(preferences, accountId),
+                isWasmActive: active, setWasmCleanup(close) { ticket.cancelWasmRestore = close; },
+                ui, active
+            });
+            if (!receipt || !await ownsProfile()) return;
+
+            const progressFor = (item: "settings" | "quickCss" | "pinDms") => {
+                const progress = createSunbirdUploadProgress(createUploadCheckpoint(unlocked, {
+                    accountId, mode: profile.mode, protectedKey: profile.protectedKey, item
+                }), profile.checkpoints?.[item]);
+                progress.begin(receipt.revision);
+                return progress;
+            };
+            const tracked = receipt.item === "settings" ? profile.mode === "write" || profile.mode === "writeCss"
+                : quickCssOnly || profile.mode === "writeCss";
+            const itemProgress = tracked ? progressFor(receipt.item) : undefined;
+            const pinProgress = host.pinDmsReceiveEnabled && (profile.mode === "receive" || profile.mode === "css") && receipt.item === "settings"
+                && receipt.settings.some(({ key }) => key === pinDmsCloudField.key) ? progressFor("pinDms") : undefined;
+            if (receipt.item === "settings" && baseline) {
+                recordSettingsDownload?.(receipt.settings, baseline.value, itemProgress, pinProgress);
+            } else if (receipt.item === "quickCss") itemProgress?.record("quickCss", receipt.css);
+            const progress = itemProgress ?? (pinProgress?.has(pinDmsCloudField.key) ? pinProgress : undefined);
+            const item = itemProgress ? receipt.item : "pinDms";
+            if (progress && !await remembered.persistCheckpoint(accountId, profile, item, progress.snapshot(receipt.revision), active,
+                { checkpoint: profile.checkpoints?.[item], paused: profile.paused }) && await ownsProfile()) {
+                status("La réception locale a réussi. Le point de reprise Cloud n’a pas pu être enregistré.");
+            }
+        } catch {
+            if (active()) status("Impossible de télécharger cette sauvegarde avec l’association Cloud enregistrée.");
+        } finally { crypto?.close(); }
+    }
+
     async function openSetup(foregroundAccount?: string) {
         if (setup || isActive() || !canBegin()) return;
-        const ticket = {};
+        const ticket: Setup = {};
         setup = ticket;
         const accountId = foregroundAccount ?? resolveSunbirdCommandAccount(host.ui, { currentUserId: null });
         const isForeground = () => setup === ticket && accountId !== null && canPair(accountId)
@@ -1626,10 +1694,11 @@ export function registerSunbirdCloudDirect<Baseline>(
             const associate = typeof choose === "function" || pairingCommand
                 ? (profile ? "Associer une autre clé" : "Associer une clé existante") : undefined;
             const copySaved = profile && typeof host.ui.copy === "function" ? copyRecoveryKeyTitle : undefined;
+            const download = profile && !isUploadOnly(profile.mode) ? manualDownloadTitle : undefined;
             const options = [
                 ...(primary ? [primary] : []), ...(associate ? [associate] : []),
                 ...(copySaved ? [copySaved] : []),
-                ...(profile ? [unlinkTitle, showIdentityTitle, showHistoryTitle] : []), "Fermer"
+                ...(profile ? [unlinkTitle, showIdentityTitle, showHistoryTitle] : []), ...(download ? [download] : []), "Fermer"
             ];
             let description = "Utilise ta clé de récupération pour synchroniser tes réglages et ton QuickCSS entre tes appareils.";
             if (profile?.paused) description = "La synchronisation Cloud est en pause sur cet appareil. La clé reste enregistrée pour ce compte Discord.";
@@ -1651,6 +1720,8 @@ export function registerSunbirdCloudDirect<Baseline>(
                 await showRememberedIdentity(accountId, profile, canChoose);
             } else if (profile && accountId && selection === options.indexOf(showHistoryTitle)) {
                 await showRememberedHistory(accountId, profile, canChoose);
+            } else if (profile && accountId && download && selection === options.indexOf(download)) {
+                await downloadRemembered(accountId, profile, ticket, canChoose);
             } else if (canCreate && selection === 0) {
                 await generateAndConfigure(ticket, accountId ?? undefined);
             } else if (associate && selection === options.indexOf(associate)) {
@@ -1765,7 +1836,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             const current = session;
             if (!current || !isCurrent(current)) return [];
             return [
-                ...(canDownloadManually(current) ? [{ label: "Télécharger du Cloud", onPress: () => runManualTransfer("download", current) }] : []),
+                ...(canDownloadManually(current) ? [{ label: manualDownloadTitle, onPress: () => runManualTransfer("download", current) }] : []),
                 ...(canDownloadWasm(current) ? [{ label: "Télécharger un réglage Rust", onPress: () => runManualTransfer("downloadWasm", current) }] : []),
                 ...(canUploadManually(current) && host.prepareNonceSource
                     ? [{ label: current.settings ? "Envoyer vers le Cloud" : manualQuickCssUploadTitle,
