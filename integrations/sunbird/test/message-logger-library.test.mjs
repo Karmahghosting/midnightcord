@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { logCacheKey } from "../message-log-cache-scope.mts";
 import { createMessageLogArchive } from "../message-logger-archive.mts";
-import { verifyMessageLogLibraryChannel } from "../message-logger-library-cache.mts";
+import { readMessageLogPrivateOrigin, verifyMessageLogLibraryChannel } from "../message-logger-library-cache.mts";
 import { messageLoggerLibraryTitle } from "../message-logger-library.mts";
 import { registerMessageLogger } from "../message-logger.mts";
 
@@ -162,6 +162,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
             schema.messageLoggerRestoreSnapshot.onPress();
         },
         save, setGuild, setMember, setChannel, setOwner, setAuthor, verify(scope) { return verifyMessageLogLibraryChannel(stores, scope); },
+        verifyPrivateOrigin(scope) { return readMessageLogPrivateOrigin(stores, scope); },
         open() { schema.messageLoggerLibrary.onPress(); },
         usePrivate() { settings.messageLoggerPrivateChannels = true; schema.messageLoggerPrivateChannels.onChange(); },
         switchTo(id) { place.currentUserId = id; onAccountSwitch(id); },
@@ -389,6 +390,30 @@ test("revokes name-filtered views on a changed name or an account switch during 
     await tick();
     assert.equal(f.pages.length, count);
     assert.equal(f.page().revoked, true);
+});
+
+test("native private origin reads only a visible group's name or a unique verified peer in the owned channel", async t => {
+    const f = fixture(t);
+    const privateScope = { accountId: account, channelId: activeDm, guildId: null };
+    assert.equal(await f.verifyPrivateOrigin(first), undefined);
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
+    f.setChannel(privateScope, "Ignored DM name", { recipients: [{ id: privateAuthor, global_name: "Lumen" }] });
+    assert.deepEqual(await f.verifyPrivateOrigin(privateScope), { kind: "direct", peerId: privateAuthor, name: "Lumen" });
+    f.setChannel(privateScope, undefined, { recipients: [{ id: privateAuthor, global_name: "hidden@example.invalid", username: "luciole" }] });
+    assert.deepEqual(await f.verifyPrivateOrigin(privateScope), { kind: "direct", peerId: privateAuthor, name: "luciole" });
+    f.setChannel(privateScope, undefined, { recipients: [{ id: privateAuthor, global_name: "Lumen", deleted: true }] });
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
+    f.setChannel(privateScope, undefined, { recipients: [{ id: account, global_name: "Lumen" }] });
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
+    f.setChannel(privateScope, undefined, { recipients: [{ id: privateAuthor, global_name: "Lumen" }, { id: account }] });
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
+    f.setChannel(privateScope, "Atelier privé", { type: 3, recipients: [{ id: privateAuthor, global_name: "Lumen" }] });
+    assert.deepEqual(await f.verifyPrivateOrigin(privateScope), { kind: "group", name: "Atelier privé" });
+    f.setChannel(privateScope, "Atelier privé", { type: 3, hidden: true });
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
+    f.setChannel(privateScope, "Atelier privé", { type: 3 });
+    f.setOwner(owner);
+    assert.equal(await f.verifyPrivateOrigin(privateScope), undefined);
 });
 
 test("resolves Discord server and channel permissions in overwrite order and refuses partial evidence", async t => {

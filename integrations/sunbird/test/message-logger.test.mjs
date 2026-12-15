@@ -40,6 +40,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
     let cacheAvailable = true;
     let timelinePermission, timelineBarrier;
     let channelName = "atelier", guildName = "labo";
+    let privateOrigin;
     let categoryExcluded = false;
     let writingFails = false;
     const module = registerMessageLogger({
@@ -68,6 +69,12 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         stores: { async sql(
             query, user, cacheChannel, selectedChannel, selectedGuild, cacheMessage, messageId, excludedChannels, allowBots, webhookId, webhookAuthor
         ) {
+            if (query.includes("AS privateOriginType")) {
+                assert.equal(user, account);
+                assert.equal(selectedChannel, channel);
+                assert.equal(selectedGuild, "");
+                return privateOrigin ? [privateOrigin] : [];
+            }
             if (query.includes("AS guildRoles")) {
                 assert.equal(user, account);
                 assert.equal(selectedChannel, channel);
@@ -164,6 +171,8 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
         setIgnoreWebhooks(value) { settings.messageLoggerIgnoreWebhooks = value; schema.messageLoggerIgnoreWebhooks.onChange(); },
         setDetectGhostPings(value) { settings.messageLoggerDetectGhostPings = value; schema.messageLoggerDetectGhostPings.onChange(); },
         setIndexMedia(value) { settings.messageLoggerIndexMedia = value; schema.messageLoggerIndexMedia.onChange(); },
+        setShowOrigin(value) { settings.messageLoggerShowOrigin = value; schema.messageLoggerShowOrigin.onChange(); },
+        setPrivateOrigin(row) { privateOrigin = row; },
         setPageSize(value) { settings.messageLoggerPageSize = value; schema.messageLoggerPageSize.onChange(); },
         setCacheLimit(value) { settings.messageLoggerCacheLimit = value; schema.messageLoggerCacheLimit.onChange(); },
         setArchiveRetention(value) { settings.messageLoggerArchiveRetention = value; schema.messageLoggerArchiveRetention.onChange(); },
@@ -3319,6 +3328,112 @@ test("the native live and per-channel saved journals search verified channel and
     f.setLocationNames({ channelName: undefined, guildName: "Labo" });
     assert.doesNotMatch(await search("!in:absent server:labo"), /Texte issu du cache/u);
     assert.doesNotMatch(JSON.stringify([...disk.values()]), /Échanges|Labo/u);
+});
+
+test("the native origin setting labels verified live and saved rows without persisting names", async t => {
+    const disk = new Map();
+    const f = fixture(undefined, disk, true, undefined, true, undefined, undefined, false);
+    t.after(f.unload);
+    f.setTimelinePermission("66560");
+    f.setLocationNames({ channelName: "Échanges", guildName: "Labo" });
+    f.authorNames.set(author, { username: "flocon", displayName: "Luciole", displayNameType: "text" });
+    await f.start();
+    f.makeRecord("Texte à relire");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+
+    const latest = () => f.pages.at(-1);
+    const originDisplay = () => latest().sections.find(row => row.title === "Message supprimé").text;
+    f.openInSettings();
+    assert.equal(f.settings.messageLoggerShowOrigin, false);
+    assert.doesNotMatch(originDisplay(), /Échanges|Labo|Luciole/u);
+    assert.deepEqual(f.authorLookups, []);
+
+    const previous = latest();
+    f.setShowOrigin(true);
+    assert.equal(previous.revoked, true);
+    f.openInSettings();
+    await f.tick();
+    assert.match(originDisplay(), /^#Échanges · Labo · Luciole · /u);
+    assert.deepEqual(f.authorLookups, [[author]]);
+
+    f.archiveInSettings("Save");
+    await f.tick();
+    f.prompt.decide(0);
+    await f.tick();
+    assert.doesNotMatch(JSON.stringify([...disk.values()]), /Échanges|Labo|Luciole/u);
+
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.match(originDisplay(), /^#Échanges · Labo · Luciole · /u);
+    const named = latest();
+    f.authorNames.set(author, { username: "flocon", displayNameType: "null" });
+    for (let second = 0; second < 5; second++) {
+        f.pulse();
+        await f.tick();
+    }
+    assert.equal(named.revoked, true);
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.match(originDisplay(), /^#Échanges · Labo · flocon · /u);
+
+    const revised = latest();
+    f.setTimelinePermission("1024");
+    for (let second = 0; second < 5; second++) {
+        f.pulse();
+        await f.tick();
+    }
+    assert.equal(revised.revoked, true);
+    f.archiveInSettings("Open");
+    await f.tick();
+    assert.doesNotMatch(originDisplay(), /Échanges|Labo|flocon/u);
+
+    const gate = Promise.withResolvers();
+    f.setTimelinePermission("66560");
+    f.holdTimelinePermission(gate.promise);
+    f.openInSettings();
+    const pageCount = f.pages.length;
+    f.switchTo("923456789012345678");
+    gate.resolve();
+    await f.tick();
+    assert.equal(f.pages.length, pageCount);
+});
+
+test("private origin uses a verified current conversation label and falls back without a name", async t => {
+    const f = fixture({ showOrigin: true }, undefined, true, undefined, true, undefined, undefined, false);
+    t.after(f.unload);
+    f.navigate(channel, null);
+    f.setPrivateChannels(true);
+    f.setPrivateOrigin({ privateOriginType: 1, peer: JSON.stringify({ id: author, global_name: "Luciole" }) });
+    await f.start();
+    f.makeRecord("Texte du MP");
+    f.emit("create", { guild_id: undefined });
+    await f.tick();
+    f.makeRecord(undefined);
+    f.emit("delete", { guild_id: undefined });
+    await f.tick();
+
+    f.openInSettings();
+    await f.tick();
+    const latest = () => f.pages.at(-1);
+    const originDisplay = () => latest().sections.find(row => row.title === "Message supprimé").text;
+    assert.match(originDisplay(), /^MP avec Luciole · /u);
+    assert.deepEqual(f.authorLookups, []);
+    const named = latest();
+
+    f.setPrivateOrigin({ privateOriginType: 1, peer: JSON.stringify({ id: account, global_name: "Compte local" }) });
+    for (let second = 0; second < 5; second++) {
+        f.pulse();
+        await f.tick();
+    }
+    assert.equal(named.revoked, true);
+    f.openInSettings();
+    await f.tick();
+    assert.match(originDisplay(), /^Conversation privée · /u);
+    assert.doesNotMatch(originDisplay(), /Luciole|Compte local/u);
 });
 
 test("location changes cancel native export and saved erase under a named filter", async t => {

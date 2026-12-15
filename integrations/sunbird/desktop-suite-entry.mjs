@@ -170,6 +170,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         ...preferences.MessageLogger,
         ignoreWebhooks: preferences.MessageLoggerEnhanced?.ignoreWebhooks,
         cacheLimit: preferences.MessageLoggerEnhanced?.cacheLimit,
+        showOrigin: preferences.MessageLoggerEnhanced?.ShowWhereMessageIsFrom,
         sortNewest: preferences.MessageLoggerEnhanced?.sortNewest,
         pageSize: preferences.MessageLoggerEnhanced?.messagesToDisplayAtOnceInLogs
     });

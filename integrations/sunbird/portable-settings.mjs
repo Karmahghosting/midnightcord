@@ -390,6 +390,7 @@ export const portableSettingFields = [
     { plugin: "MessageLogger", option: "inlineEdits", key: "messageLoggerInlineEdits" },
     { plugin: "MessageLogger", option: "showEditDiffs", key: "messageLoggerShowEditDiffs" },
     { plugin: "MessageLogger", option: "separatedDiffs", key: "messageLoggerSeparatedDiffs" },
+    { plugin: "MessageLoggerEnhanced", option: "ShowWhereMessageIsFrom", key: "messageLoggerShowOrigin" },
     { plugin: "MessageLoggerEnhanced", option: "sortNewest", key: "messageLoggerSortNewest" },
     { plugin: "MessageLoggerEnhanced", option: "cacheLimit", key: "messageLoggerCacheLimit",
         validateNumber: isMessageLoggerCacheLimit, nativeNumericSelect: true },

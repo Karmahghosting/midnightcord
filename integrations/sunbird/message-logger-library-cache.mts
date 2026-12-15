@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { applyChannelOverwrites, type ChannelOverwrite } from "./discord-channel-permissions.mts";
-import { logCacheDocument, logCacheKey, logScopeArgs, verifiedLogChannel, type MessageLogScope, type MessageLogStores } from "./message-log-cache-scope.mts";
+import {
+    logCacheDocument, logCacheKey, logScopeArgs, verifiedLogChannel, verifiedPrivateLogChannel,
+    type MessageLogPlace, type MessageLogScope, type MessageLogStores
+} from "./message-log-cache-scope.mts";
 import type { MessageLogAuthorName } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
@@ -9,8 +12,10 @@ import { safeProfileName } from "./save-profile-fields.mts";
 export type CachedChannelPermissions = { owner: unknown; memberRoles: unknown; count: unknown; guildRoles: unknown; overwrites: unknown; };
 type Row = CachedChannelPermissions & { channelName: unknown; guildName: unknown; authors?: unknown; };
 type CachedAuthorNames = { id?: unknown; username?: unknown; displayName?: unknown; displayNameType?: unknown; };
+type PrivateLogOrigin = { kind: "direct"; peerId: string; name: string; } | { kind: "group"; name: string; };
 export type MessageLogLocation = {
     label: string; channelName?: string; guildName?: string; authorNames?: ReadonlyMap<string, MessageLogAuthorName>;
+    privateOrigin?: PrivateLogOrigin;
 };
 
 export function sameMessageLogAuthorNames(left: MessageLogLocation["authorNames"], right: MessageLogLocation["authorNames"]) {
@@ -199,6 +204,43 @@ export async function readMessageLogLibraryChannel(stores: MessageLogStores, sco
             const label = [channelName ? "#" + channelName : "Salon " + scope.channelId, guildName].filter(Boolean).join(" · ");
             const authorNames = includeAuthors ? readVerifiedAuthorNames(row.authors, authorIds) : undefined;
             return { label, channelName, guildName, ...(authorNames && { authorNames }) };
+        }
+    } catch { }
+}
+
+const privateOriginSql = verifiedPrivateLogChannel + `
+SELECT JSON_EXTRACT(channel.doc, '$.type') AS privateOriginType,
+    CASE WHEN JSON_EXTRACT(channel.doc, '$.type') = 3 THEN JSON_EXTRACT(channel.doc, '$.name') END AS groupName,
+    CASE WHEN JSON_EXTRACT(channel.doc, '$.type') = 1 AND JSON_TYPE(channel.doc, '$.recipients') = 'array'
+        AND JSON_ARRAY_LENGTH(channel.doc, '$.recipients') = 1
+        AND JSON_TYPE(channel.doc, '$.recipients[0].id') = 'text'
+        AND JSON_EXTRACT(channel.doc, '$.recipients[0].id') <> ?1
+        AND COALESCE(JSON_TYPE(channel.doc, '$.recipients[0].deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(channel.doc, '$.recipients[0].deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(channel.doc, '$.recipients[0].redacted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(channel.doc, '$.recipients[0].unavailable'), 'null') IN ('null', 'false')
+        THEN JSON_OBJECT('id', JSON_EXTRACT(channel.doc, '$.recipients[0].id'),
+            'global_name', JSON_EXTRACT(channel.doc, '$.recipients[0].global_name'),
+            'username', JSON_EXTRACT(channel.doc, '$.recipients[0].username')) END AS peer
+FROM scope CROSS JOIN channel
+WHERE COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false')
+LIMIT 1`;
+
+export async function readMessageLogPrivateOrigin(stores: MessageLogStores, scope: MessageLogPlace): Promise<PrivateLogOrigin | undefined> {
+    const args = scope.guildId === null && logScopeArgs(scope, true);
+    if (!args) return;
+    try {
+        const rows = await stores.sql<{ privateOriginType: unknown; groupName: unknown; peer: unknown; }>(privateOriginSql, ...args);
+        if (rows.length !== 1) return;
+        const [row] = rows;
+        if (row.privateOriginType === 3) {
+            const name = safeProfileName(row.groupName);
+            if (name) return { kind: "group", name };
+        } else if (row.privateOriginType === 1 && typeof row.peer === "string" && row.peer.length <= 8_192) {
+            const peer: { id?: unknown; global_name?: unknown; username?: unknown; } | null = JSON.parse(row.peer);
+            if (!isSnowflake(peer?.id) || peer.id === scope.accountId) return;
+            const name = safeProfileName(peer.global_name) ?? safeProfileName(peer.username);
+            if (name) return { kind: "direct", peerId: peer.id, name };
         }
     } catch { }
 }

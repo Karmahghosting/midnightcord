@@ -50,6 +50,7 @@ type SearchOptions = { namedLocations?: boolean; namedAuthors?: boolean; };
 type SearchPredicate = (entry: MessageLogEntry, scope?: SearchScope) => boolean | undefined;
 export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope; search?: SearchOptions;
+    originLabel?: string; originAuthors?: ReadonlyMap<string, MessageLogAuthorName>;
     exportSelection?(entries: readonly MessageLogEntry[]): void;
     messageAction?(index: number): Button | undefined;
 };
@@ -111,14 +112,14 @@ function diffSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): M
     if (text.length <= maximumPreview) return [{ type: "text", title: messageLoggerLabel(language, "inlineDiff"), text }];
 }
 
-function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions): MessageLogTextSection[] {
+function messageSections(entry: DisplayEntry, options: MessageLoggerDiffOptions, originLabel?: string): MessageLogTextSection[] {
     const language = options.language ?? "fr";
     const edit = entry.kind === "edit";
     const label = edit ? "edited" : entry.ghostPing === "direct" ? "directMentionDeleted"
         : entry.ghostPing === "general" ? "generalMentionDeleted" : "deleted";
     const sections: MessageLogTextSection[] = [{
         type: "text", title: messageLoggerLabel(language, label),
-        text: [entry.channelLabel, dateLabel(entry.timestamp, language), entry.imported && messageLoggerLabel(language, "imported")].filter(Boolean).join(" · ")
+        text: [entry.channelLabel ?? originLabel, dateLabel(entry.timestamp, language), entry.imported && messageLoggerLabel(language, "imported")].filter(Boolean).join(" · ")
     }];
     const differences = diffSections(entry, options);
     if (differences) sections.push(...differences);
@@ -176,7 +177,10 @@ export function messageLoggerHistoryPage(
     if (lastPage > 0) sections.push({ type: "text", text: messageLoggerLabel(language, "page")
         .replace("{page}", String(current + 1)).replace("{total}", String(lastPage + 1)) });
     for (const [index, entry] of entries.slice(start, start + pageSize).entries()) {
-        sections.push(...messageSections(entry, options));
+        const authorId = options.originAuthors && messageLoggerSearchableAuthor(entry);
+        const author = authorId ? options.originAuthors?.get(authorId) : undefined;
+        const origin = [options.originLabel, author?.displayName ?? author?.username].filter(Boolean).join(" · ");
+        sections.push(...messageSections(entry, options, origin || undefined));
         const messageAction = options.messageAction?.(start + index);
         if (messageAction) sections.push({ type: "buttons", buttons: [messageAction] });
         const { messageId } = entry;
@@ -219,7 +223,7 @@ export function messageLoggerQueryNames(value: unknown, options: SearchOptions) 
     return parseSearch(value, options)?.names;
 }
 
-export function messageLoggerSearchableAuthor(entry: MessageLogEntry) {
+export function messageLoggerSearchableAuthor(entry: Pick<MessageLogEntry, "authorId" | "before" | "after" | "imported">) {
     if (!entry.imported && isSnowflake(entry.authorId)
         && entry.before !== messageLoggerRedactedText && entry.after !== messageLoggerRedactedText) return entry.authorId;
 }

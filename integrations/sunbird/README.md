@@ -47,6 +47,8 @@ Sur Discord pour Windows, la suite complète les accessoires avec les champs né
 
   Dans le journal WASM, `has:link` retrouve les versions vérifiées dont le texte visible contient un lien HTTP(S) ou `www.`. `!has:link` retrouve celles dont l’absence de lien est vérifiée. Le journal conserve l’indicateur dans ses copies locales et garde les URL masquées. Les imports et les anciennes entrées sans indicateur restent en dehors de ces deux filtres.
 
+  Active **Afficher l’origine des messages dans le journal** dans la suite de bureau pour voir le salon, le serveur et l’auteur quand le cache du compte actif permet de les vérifier. Cette option s’applique au journal en cours et à sa copie locale.
+
   **Copier le texte filtré** copie l’extrait d’une entrée du journal en cours ou d’une copie locale. Quand une modification comporte deux extraits, choisis la version à copier. Les masquages restent appliqués dans le presse-papiers.
 
   **Copier un identifiant** copie l’identifiant d’un message ou de son auteur lorsque celui-ci est connu, même si le texte de l’entrée est masqué.

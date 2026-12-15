@@ -9,6 +9,9 @@ const cancel = ["Annuler", "Cancel", "إلغاء", "Cancelar", "Отмена", "
 const journal = {
     journal: ["Journal des messages", "Message log", "سجل الرسائل", "Registro de mensajes", "Журнал сообщений", "消息日志"],
     history: ["Historique des messages", "Message history", "سجل تعديلات الرسائل", "Historial de mensajes", "История сообщений", "消息记录"],
+    directOrigin: ["MP avec {name}", "DM with {name}", "رسالة خاصة مع {name}", "MD con {name}", "ЛС с {name}", "与 {name} 的私信"],
+    groupOrigin: ["Groupe privé {name}", "Group DM {name}", "مجموعة خاصة {name}", "Grupo privado {name}", "Группа {name}", "群聊 {name}"],
+    privateOrigin: ["Conversation privée", "Private conversation", "محادثة خاصة", "Conversación privada", "Личный чат", "私聊"],
     archive: ["Historique enregistré de ce salon", "Saved history for this channel", "السجل المحفوظ لهذه القناة", "Historial guardado de este canal", "Сохранённая история канала", "此频道的已保存记录"],
     serverArchives: [
         "Journaux enregistrés de ce serveur", "Saved logs for this server", "السجلات المحفوظة لهذا الخادم", "Registros guardados de este servidor",

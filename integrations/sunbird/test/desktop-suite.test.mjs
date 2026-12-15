@@ -1615,7 +1615,7 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
         options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
             plugins: {
                 QuickReply: { enabled: true, shouldMention: 0, ignoreBlockedAndIgnored: true },
-                MessageLoggerEnhanced: { sortNewest: false, ignoreWebhooks: false, cacheLimit: 64 }
+                MessageLoggerEnhanced: { sortNewest: false, ignoreWebhooks: false, cacheLimit: 64, ShowWhereMessageIsFrom: true }
             }
         })) } }, reply() {}
     });
@@ -1623,6 +1623,7 @@ test("the desktop bundle restores and runs QuickReply through the scoped native 
     assert.equal(f.values.messageLoggerSortNewest, false);
     assert.equal(f.values.messageLoggerIgnoreWebhooks, false);
     assert.equal(f.values.messageLoggerCacheLimit, "64");
+    assert.equal(f.values.messageLoggerShowOrigin, true);
     const up = f.shortcuts.find(shortcut => shortcut.key === "up");
     assert.equal(up.ctrl, true);
     up.run();

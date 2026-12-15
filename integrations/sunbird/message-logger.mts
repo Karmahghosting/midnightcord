@@ -22,8 +22,8 @@ import {
 import {
     createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageCopy, type SavedMessageErase, type SavedMessageExport
 } from "./message-logger-library.mts";
-import { readMessageLogLibraryChannel, sameMessageLogAuthorNames, verifyMessageLogLibraryChannel,
-    type MessageLogLocation } from "./message-logger-library-cache.mts";
+import { readMessageLogLibraryChannel, readMessageLogPrivateOrigin, sameMessageLogAuthorNames,
+    verifyMessageLogLibraryChannel, type MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerConsent, messageLoggerLabel } from "./message-logger-locale.mts";
 import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
@@ -99,12 +99,13 @@ type CommandOption = { name: string; description: string; type: "text"; maxLengt
 type HistoryView = { filter: MessageLoggerHistoryFilter; messageId?: string; sortNewest?: boolean; };
 type LoggerPreferences = Partial<Record<
     "enabled" | "logDeletes" | "logEdits" | "ignoreBots" | "ignoreWebhooks" | "ignoreSelf" | "ignoreSelfEdits"
-    | "showEditDiffs" | "separatedDiffs" | "sortNewest" | "inlineEdits", boolean
+    | "showEditDiffs" | "separatedDiffs" | "sortNewest" | "inlineEdits" | "showOrigin", boolean
 >> & Partial<Record<MessageLoggerExclusionKey, string>> & { pageSize?: number; cacheLimit?: number; };
 type CaptureListKey = MessageLoggerExclusionKey | "whitelistedIds";
 type SettingKey = "messageLoggerEnabled" | "messageLoggerPrivateChannels" | "messageLoggerLogDeletes" | "messageLoggerLogEdits"
     | "messageLoggerIgnoreBots" | "messageLoggerIgnoreWebhooks" | "messageLoggerIgnoreSelf" | "messageLoggerIgnoreSelfEdits"
-    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest" | "messageLoggerIndexMedia";
+    | "messageLoggerShowEditDiffs" | "messageLoggerSeparatedDiffs" | "messageLoggerDetectGhostPings" | "messageLoggerSortNewest"
+    | "messageLoggerIndexMedia" | "messageLoggerShowOrigin";
 type Switch = { type: "switch"; title: string; default: boolean; onChange?(): void; };
 type Select = { type: "select"; title: string; default: string; options: { label: string; value: string; }[]; onChange?(): void; };
 type SettingButton = { type: "button"; title: string; onPress(): void; };
@@ -302,6 +303,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         messageLoggerSeparatedDiffs: {
             type: "switch", title: "Séparer les ajouts et les retraits", default: preferences.separatedDiffs === true, onChange: refreshDiffs
         },
+        messageLoggerShowOrigin: {
+            type: "switch", title: "Afficher l’origine des messages dans le journal", default: preferences.showOrigin === true, onChange: close
+        },
         messageLoggerSortNewest: {
             type: "switch", title: "Afficher les événements les plus récents d’abord", default: preferences.sortNewest !== false, onChange: close
         },
@@ -403,7 +407,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         return rows.length === 1 && rows[0].result === "verified";
     }
 
-    async function archiveChannelLocation(scope: MessageLogPlace, place: { accountId: string; }, authorIds?: readonly string[]) {
+    async function archiveChannelLocation(
+        scope: MessageLogPlace, place: { accountId: string; }, authorIds?: readonly string[], includePrivateOrigin = false
+    ): Promise<MessageLogLocation | undefined> {
         if (scope.accountId !== place.accountId) return;
         const channels = readCaptureList(scope.accountId, "ignoreChannels");
         const guilds = readCaptureList(scope.accountId, "ignoreGuilds");
@@ -413,7 +419,9 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         if ((scope.guildId === null || channels.ids.size > 0)
             && await verifyMessageLoggerCapture(cache, scope, [...channels.ids]) !== "verified") return;
         if (scope.guildId === null) {
-            if (sameLogScope(scope, selected())) return { label: "Conversation privée active" };
+            if (!sameLogScope(scope, selected())) return;
+            const privateOrigin = includePrivateOrigin ? await readMessageLogPrivateOrigin(cache, scope) : undefined;
+            if (sameLogScope(scope, selected())) return { label: "Conversation privée active", privateOrigin };
             return;
         }
         return readMessageLogLibraryChannel(cache, { ...scope, guildId: scope.guildId }, authorIds);
@@ -691,33 +699,54 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         const search = scope.guildId !== null ? namedSearch : undefined;
         const all = events();
         const entries = selection.messageId ? all.filter(entry => entry.messageId === selection.messageId) : [...all];
+        const showOrigin = settings.messageLoggerShowOrigin === true;
         const names = search && messageLoggerQueryNames(selection.filter.query ?? "", search);
         const namedLocation = names?.channelName || names?.guildName;
-        const authors = names?.authorNames
-            ? [...new Set(entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))]
+        const showOriginAuthors = showOrigin && scope.guildId !== null;
+        const authors = names?.authorNames || showOriginAuthors
+            ? [...new Set(entries.map(messageLoggerSearchableAuthor).filter(id => id !== undefined))].slice(0, maxEntries)
             : [];
         const hasEntries = () => live ? entries.every(entry => live.events.includes(entry)) : !!archive?.matchesStored(stored, Date.now());
-        const readNames = entries.length && (namedLocation || authors.length)
-            ? () => archiveChannelLocation(scope, scope, authors)
+        const readNames = entries.length && (namedLocation || authors.length || showOrigin)
+            ? () => archiveChannelLocation(scope, scope, authors, showOrigin)
             : undefined;
         if (readNames) {
-            void readNames().then(location => {
+            const displayVerified = (location?: MessageLogLocation) => {
                 if (!isCurrent()) return;
-                draw(hasEntries() ? location : undefined);
-            }, () => { if (isCurrent()) draw(); });
+                const retained = hasEntries();
+                if (retained || !showOrigin) draw(retained ? location : undefined);
+            };
+            void readNames().then(displayVerified, () => displayVerified());
         } else draw();
 
         function draw(location?: MessageLogLocation) {
             try {
                 const hasLocationNames = (!names?.channelName || location?.channelName !== undefined)
                     && (!names?.guildName || location?.guildName !== undefined);
-                const authorizeNames = location && readNames ? async () => {
+                const language = journalLanguage();
+                const labelOrigin = (candidate?: MessageLogLocation) => {
+                    if (!showOrigin || !candidate) return;
+                    if (scope.guildId !== null) {
+                        if (candidate.channelName && candidate.guildName) return candidate.label;
+                        return;
+                    }
+                    const origin = candidate.privateOrigin;
+                    return origin ? messageLoggerLabel(language, origin.kind === "group" ? "groupOrigin" : "directOrigin")
+                        .replace("{name}", () => origin.name) : messageLoggerLabel(language, "privateOrigin");
+                };
+                const originLabel = labelOrigin(location);
+                const originAuthors = showOriginAuthors ? location?.authorNames : undefined;
+                const checkAuthors = names?.authorNames || !!originAuthors?.size;
+                const authorizeNames = location && readNames && (namedLocation || checkAuthors || originLabel) ? async () => {
                     if (!isCurrent() || !hasEntries()) return false;
                     const current = await readNames();
                     return isCurrent() && hasEntries() && !!current
-                        && (!names?.channelName || current.channelName === location.channelName)
-                        && (!names?.guildName || current.guildName === location.guildName)
-                        && (!names?.authorNames || sameMessageLogAuthorNames(location.authorNames, current.authorNames));
+                        && (!(names?.channelName || originLabel) || current.channelName === location.channelName)
+                        && (!(names?.guildName || originLabel) || current.guildName === location.guildName)
+                        && (!checkAuthors || sameMessageLogAuthorNames(location.authorNames, current.authorNames))
+                        && (!originLabel || (labelOrigin(current) === originLabel
+                            && (location.privateOrigin?.kind !== "direct"
+                                || (current.privateOrigin?.kind === "direct" && current.privateOrigin.peerId === location.privateOrigin.peerId))));
                 } : undefined;
                 const refresh = (next: number, nextSelection = selection) => {
                     if (isCurrent()) render(events, stillOpen, next, nextSelection, source);
@@ -733,7 +762,6 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     if (live) void eraseLiveMessages(live, messageIds, position, selection, isCurrent, authorizeNames);
                     else void eraseSavedMessages(stored, messageIds, position, selection, isCurrent, authorizeNames);
                 };
-                const language = journalLanguage();
                 const diffOptions = {
                     showEditDiffs: settings.messageLoggerShowEditDiffs,
                     separatedDiffs: settings.messageLoggerSeparatedDiffs,
@@ -742,6 +770,8 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                 };
                 const rendered = filteredMessageLoggerHistoryPage(entries, selection.filter, position, navigate, {
                     ...diffOptions,
+                    originLabel,
+                    originAuthors,
                     scope: { ...scope, ...location },
                     search,
                     pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
