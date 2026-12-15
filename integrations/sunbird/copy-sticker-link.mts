@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of the direct CopyStickerLinks action.
+ * Midnightcord port of the CopyStickerLinks message action.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -8,7 +8,7 @@ import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 
 type StickerFormat = 1 | 2 | 3 | 4;
-type Sticker = { id: string; format: StickerFormat; };
+type Sticker = { id: string; format: StickerFormat; name?: string; };
 export type StickerPlace = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type MessageContext = StickerPlace & {
     messageId: string;
@@ -23,44 +23,80 @@ type MessageContext = StickerPlace & {
         deleted_at?: unknown;
         sticker_items?: unknown;
         stickers?: unknown;
-    };
+    } | null;
 };
-type Selection = Sticker & { account: string; channel: string; guild: string | null; message: string; };
-type Action = { label: string; visible(context: MessageContext): boolean; onPress(context: MessageContext): void; };
+type Selection = { stickers: Sticker[]; account: string; channel: string; guild: string | null; message: string; };
+export type StickerMenuAction<Context> = {
+    label: string;
+    visible(context: Context): boolean;
+    onPress?(context: Context): void;
+    children?: { label: string; onPress(context: Context): void; }[];
+};
 
 interface Host {
     ui: {
-        currentPlace?(): StickerPlace;
-        addMessageAction?(action: Action): (() => void) | void;
+        currentPlace?(): StickerPlace | null;
+        addMessageAction?(action: StickerMenuAction<MessageContext>): (() => void) | void;
+        choose?(options: { title: string; options: string[]; }): Promise<number>;
         copy?(text: string): void;
+        openUrl?(url: string): void;
         toast?(text: string): void;
     };
     onAccountSwitch?(listener: (userId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
 
-function oneSticker(rows: unknown): Sticker | null | undefined {
-    if (rows === undefined || (Array.isArray(rows) && rows.length === 0)) return null;
-    if (!Array.isArray(rows) || rows.length !== 1) return;
-    const item = rows[0] as { id?: unknown; format_type?: unknown; } | null;
-    const format = item?.format_type;
-    if (isSnowflake(item?.id) && (format === 1 || format === 2 || format === 3 || format === 4)) return { id: item.id, format };
+const maxStickers = 8;
+const hiddenLabelCharacters = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+
+function readStickers(rows: unknown): Sticker[] | undefined {
+    if (rows === undefined) return [];
+    if (!Array.isArray(rows) || rows.length > maxStickers) return;
+    const stickers: Sticker[] = [];
+    for (const row of rows) {
+        const item = row as { id?: unknown; format_type?: unknown; name?: unknown; } | null;
+        const id = item?.id;
+        const format = item?.format_type;
+        if (!isSnowflake(id) || stickers.some(sticker => sticker.id === id)
+            || (format !== 1 && format !== 2 && format !== 3 && format !== 4)) return;
+        const name = typeof item?.name === "string" && item.name.length <= 80 ? item.name : undefined;
+        stickers.push({ id, format, name });
+    }
+    return stickers;
+}
+
+function sameStickers(first: Sticker[], second: Sticker[]) {
+    return first.length === second.length && first.every(({ id, format }, index) => {
+        const other = second[index];
+        return other.id === id && other.format === format;
+    });
+}
+
+function sameSelection(first: Selection, second: Selection | undefined) {
+    return second !== undefined && first.account === second.account && first.channel === second.channel
+        && first.guild === second.guild && first.message === second.message && sameStickers(first.stickers, second.stickers);
 }
 
 export function stickerUrl(id: string, format: StickerFormat) {
-    if (format === 4) return `https://media.discordapp.net/stickers/${id}.gif`;
-    return `https://cdn.discordapp.com/stickers/${id}.${format === 3 ? "json" : "png"}`;
+    if (format === 4) return "https://media.discordapp.net/stickers/" + id + ".gif";
+    return "https://cdn.discordapp.com/stickers/" + id + (format === 3 ? ".json" : ".png");
 }
 
-export function registerCopyStickerLink(host: Host, isEnabled: () => boolean) {
+export function registerCopyStickerLink(host: Host, isEnabled: () => boolean, safeName: (name: unknown) => string | undefined) {
     const { ui } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function" || typeof ui.copy !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const place = ui.currentPlace.bind(ui);
     const copy = ui.copy.bind(ui);
+    const addAction = ui.addMessageAction.bind(ui);
+    const choose = typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
+    const open = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     let active = true;
     let lastAccount: string | null | undefined;
-    let visibleSelection: Selection | undefined;
+    let revision = 0;
+    const clearSelections: (() => void)[] = [];
+    const removeActions: (() => void)[] = [];
+
     function select(context: MessageContext): Selection | undefined {
         if (!active || !isEnabled() || !context) return;
         const { currentUserId: account, channelId: channel, messageId, message } = context;
@@ -71,46 +107,103 @@ export function registerCopyStickerLink(host: Host, isEnabled: () => boolean) {
             || (message.type !== undefined && message.type !== 0 && message.type !== 19)
             || message.deleted || message.redacted || message.deleted_at != null) return;
 
-        const primary = oneSticker(message.sticker_items);
-        const legacy = oneSticker(message.stickers);
-        if (primary === undefined || legacy === undefined) return;
-        const sticker = message.sticker_items === undefined ? legacy : primary;
-        if (!sticker || (legacy && (legacy.id !== sticker.id || legacy.format !== sticker.format))) return;
         try {
             const current = place();
-            if (current.currentUserId !== account || current.channelId !== channel) return;
-            const guild = current.guildId ?? context.guildId ?? message.guild_id ?? null;
+            if (current?.currentUserId !== account || current.channelId !== channel) return;
+            const guild = current.guildId ?? null;
             if ((guild !== null && !isSnowflake(guild)) || (context.guildId != null && context.guildId !== guild)
                 || (message.guild_id != null && message.guild_id !== guild)) return;
-            return { ...sticker, account, channel, guild, message: messageId };
+
+            const primary = readStickers(message.sticker_items);
+            const legacy = readStickers(message.stickers);
+            if (!primary || !legacy) return;
+            const stickers = message.sticker_items === undefined ? legacy : primary;
+            if (!stickers.length) return;
+            if (legacy.length && (stickers.length !== legacy.length || stickers.some(sticker =>
+                !legacy.some(item => item.id === sticker.id && item.format === sticker.format)))) return;
+            return { stickers, account, channel, guild, message: messageId };
         } catch { }
     }
 
-    const removeAction = ui.addMessageAction({
-        label: "Copier le lien du sticker",
-        visible(context) {
-            visibleSelection = select(context);
-            return visibleSelection !== undefined;
-        },
-        onPress(context) {
-            const shown = visibleSelection;
-            visibleSelection = undefined;
-            const current = shown && select(context);
-            if (!shown || !current || shown.account !== current.account || shown.channel !== current.channel
-                || shown.guild !== current.guild || shown.message !== current.message || shown.id !== current.id || shown.format !== current.format) return;
-            try { copy(stickerUrl(current.id, current.format)); }
-            catch { return ui.toast?.("Impossible de copier le lien du sticker."); }
-            ui.toast?.("Lien du sticker copié.");
+    function reset() {
+        revision++;
+        clearSelections.forEach(clear => clear());
+    }
+
+    type Intent = "copy" | "open";
+    function perform(intent: Intent, sticker: Sticker) {
+        const url = stickerUrl(sticker.id, sticker.format);
+        if (intent === "open") {
+            try { open?.(url); }
+            catch { ui.toast?.("Impossible d’ouvrir le lien du sticker."); }
+            return;
         }
-    });
+        try { copy(url); }
+        catch { return ui.toast?.("Impossible de copier le lien du sticker."); }
+        ui.toast?.("Lien du sticker copié.");
+    }
+
+    async function pick(selected: Selection, context: MessageContext, intent: Intent, openedIn: number) {
+        if (!choose) return;
+        try {
+            const index = await choose({
+                title: "Choisir un sticker",
+                options: selected.stickers.map(({ name, id }) => {
+                    const label = safeName(name)?.replace(hiddenLabelCharacters, "").trim();
+                    return (label || "Sticker") + " · " + id;
+                })
+            });
+            if (revision !== openedIn || !Number.isInteger(index) || index < 0
+                || !sameSelection(selected, select(context))) return;
+            const sticker = selected.stickers[index];
+            if (sticker) perform(intent, sticker);
+        } catch {
+            if (revision === openedIn && sameSelection(selected, select(context))) ui.toast?.("Impossible de choisir un sticker.");
+        }
+    }
+
+    function add(label: string, singleIntent?: Intent) {
+        let shown: Selection | undefined;
+        clearSelections.push(() => { shown = undefined; });
+        function press(context: MessageContext, intent: Intent) {
+            const displayed = shown;
+            shown = undefined;
+            if (!displayed || !sameSelection(displayed, select(context))) return;
+            reset();
+            if (singleIntent) perform(intent, displayed.stickers[0]);
+            else void pick(displayed, context, intent, revision);
+        }
+
+        const remove = addAction({
+            label,
+            visible(context) {
+                const selection = select(context);
+                shown = selection && (singleIntent ? selection.stickers.length === 1 : selection.stickers.length > 1)
+                    ? selection
+                    : undefined;
+                return shown !== undefined;
+            },
+            ...(singleIntent ? { onPress: (context: MessageContext) => press(context, singleIntent) } : {
+                children: [
+                    { label: "Copier le lien", onPress: (context: MessageContext) => press(context, "copy") },
+                    ...(open ? [{ label: "Ouvrir le lien", onPress: (context: MessageContext) => press(context, "open") }] : [])
+                ]
+            })
+        });
+        if (remove) removeActions.push(remove);
+    }
+
+    add("Copier le lien du sticker", "copy");
+    if (open) add("Ouvrir le lien du sticker", "open");
+    if (choose) add("Liens des stickers");
     host.onAccountSwitch(account => {
         lastAccount = isSnowflake(account) ? account : null;
-        visibleSelection = undefined;
+        reset();
     });
     host.onUnload(() => {
         active = false;
-        visibleSelection = undefined;
-        removeAction?.();
+        reset();
+        removeActions.forEach(remove => remove());
     });
-    return () => { visibleSelection = undefined; };
+    return reset;
 }

@@ -7,7 +7,7 @@ import { base64 } from "@scure/base";
 
 import * as detectorModule from "../../src/midnightcordplugins/secretGuard/detector.ts";
 
-import { registerCopyStickerLink, stickerUrl, type StickerPlace } from "./copy-sticker-link.mts";
+import { registerCopyStickerLink, type StickerMenuAction, type StickerPlace } from "./copy-sticker-link.mts";
 
 const detectorCommonJs: Pick<typeof detectorModule, "scanSecrets"> | undefined = Reflect.get(detectorModule, "default");
 const { scanSecrets } = detectorCommonJs ?? detectorModule;
@@ -45,12 +45,8 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange?(): vo
 interface Host {
     settings: { define(schema: Record<SettingKey, Switch>): Readonly<Record<SettingKey, boolean>>; };
     ui: {
-        currentPlace?(): StickerPlace;
-        addMessageAction(action: {
-            label: string;
-            visible(context: MessageContext): boolean;
-            onPress(context: MessageContext): void;
-        }): void;
+        currentPlace?(): StickerPlace | null;
+        addMessageAction(action: StickerMenuAction<MessageContext>): (() => void) | void;
         choose(options: { title: string; options: string[]; }): Promise<number>;
         showSheet(options: { title: string; text: string; monospace: boolean; options: string[]; }): Promise<number>;
         copy(text: string): void;
@@ -86,7 +82,7 @@ function safeText(value: unknown, limit: number) {
 }
 
 function stickers(message: CachedMessage) {
-    const items = new Map<string, StickerItem & { url: string; }>();
+    const items = new Map<string, StickerItem>();
     for (const list of [message.sticker_items, message.stickers]) {
         if (!Array.isArray(list)) continue;
         for (const item of list.slice(0, 10)) {
@@ -96,8 +92,7 @@ function stickers(message: CachedMessage) {
             items.set(item.id, {
                 id: item.id,
                 name: safeText(item.name, 80),
-                format_type: format,
-                url: stickerUrl(item.id, format)
+                format_type: format
             });
         }
     }
@@ -157,43 +152,7 @@ export function registerMessageInspection(host: Host, preferences: Preferences =
         if (isSnowflake(messageId) && message?.id === messageId && isSnowflake(message.channel_id)) return message;
     }
 
-    host.ui.addMessageAction({
-        label: "Liens des stickers",
-        visible: context => {
-            const message = selectedMessage(context, "copyStickerLinksEnabled");
-            return Boolean(message && stickers(message).length);
-        },
-        onPress(context) {
-            const openedIn = generation;
-            const message = selectedMessage(context, "copyStickerLinksEnabled", openedIn);
-            if (!message) return;
-            void showStickerLinks(context, message, openedIn).catch(() => {
-                if (selectedMessage(context, "copyStickerLinksEnabled", openedIn)) host.ui.toast?.("Impossible d’afficher le lien du sticker.");
-            });
-        }
-    });
-
-    resetDirectStickerSelection = registerCopyStickerLink(host, () => settings.copyStickerLinksEnabled);
-
-    async function showStickerLinks(context: MessageContext, message: CachedMessage, openedIn: number) {
-        const items = stickers(message);
-        if (!items.length) return;
-        const index = items.length === 1 ? 0 : await host.ui.choose({
-            title: "Choisir un sticker",
-            options: items.map((item, index) => item.name || `Sticker ${index + 1}`)
-        });
-        const item = Number.isInteger(index) && index >= 0 ? items[index] : undefined;
-        if (!item || !selectedMessage(context, "copyStickerLinksEnabled", openedIn)) return;
-        const options = host.ui.openUrl ? ["Copier le lien", "Ouvrir le lien"] : ["Copier le lien"];
-        const action = await host.ui.showSheet({ title: "Lien du sticker", text: item.url, monospace: true, options });
-        if (!selectedMessage(context, "copyStickerLinksEnabled", openedIn)) return;
-        if (action === 0) {
-            host.ui.copy(item.url);
-            host.ui.toast?.("Lien du sticker copié.");
-        } else if (action === 1 && options.length > 1) {
-            host.ui.openUrl?.(item.url);
-        }
-    }
+    resetDirectStickerSelection = registerCopyStickerLink(host, () => settings.copyStickerLinksEnabled, name => safeText(name, 80));
 
     host.ui.addMessageAction({
         label: "Voir les données du message",
@@ -222,7 +181,7 @@ export function registerMessageInspection(host: Host, preferences: Preferences =
     }
 
     return [
-        { title: "Liens de stickers", description: "Copie ou ouvre le lien d’un sticker depuis le menu de son message.", enabledSetting: "copyStickerLinksEnabled" },
+        { title: "Liens de stickers", description: "Copie ou ouvre le lien d’un sticker visible depuis le menu de son message.", enabledSetting: "copyStickerLinksEnabled" },
         { title: "Données des messages", description: "Affiche les métadonnées et le texte du message sélectionné.", enabledSetting: "viewRawEnabled" }
     ];
 }

@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { registerMessageInspection } from "../message-inspection.mts";
 
@@ -25,11 +26,12 @@ function selection(fields = {}, context = {}) {
     };
 }
 
-function fixture() {
+function fixture({ choose = () => -1, canOpen = true } = {}) {
     let active = { currentUserId: owner, channelId: channel, guildId: guild };
-    let action, schema, removed = 0, enabled = false;
+    let schema, removed = 0, enabled = false;
+    const actions = new Map();
     const accountListeners = [], cleanup = [];
-    const copies = [], notices = [];
+    const copies = [], notices = [], opened = [], choices = [];
     const host = {
         settings: {
             define(value) {
@@ -40,12 +42,12 @@ function fixture() {
         ui: {
             currentPlace: () => active,
             addMessageAction(value) {
-                if (value.label === "Copier le lien du sticker") {
-                    action = value;
-                    return () => { removed++; };
-                }
+                actions.set(value.label, value);
+                return () => { removed++; };
             },
+            async choose(options) { choices.push(options); return choose(); },
             copy: value => copies.push(value),
+            ...(canOpen && { openUrl: value => opened.push(value) }),
             toast: value => notices.push(value)
         },
         onAccountSwitch(fn) { accountListeners.push(fn); },
@@ -54,9 +56,11 @@ function fixture() {
         messages: { onStickerPick() { assert.fail("Copying a sticker must leave the native send action alone"); } }
     };
     return {
-        host, copies, notices,
+        host, copies, notices, opened, choices,
         get schema() { return schema; },
-        get action() { return action; },
+        get action() { return actions.get("Copier le lien du sticker"); },
+        get open() { return actions.get("Ouvrir le lien du sticker"); },
+        get multi() { return actions.get("Liens des stickers"); },
         get removed() { return removed; },
         register(options = host) { return registerMessageInspection(options); },
         setPlace(value) { active = value; },
@@ -166,8 +170,103 @@ test("the action rechecks the exact displayed sticker and revokes older selectio
     f.action.onPress(ctx);
     assert.equal(f.action.visible(ctx), true);
     f.unload();
-    assert.equal(f.removed, 1);
+    assert.equal(f.removed, 3);
     f.action.onPress(ctx);
     assert.equal(f.action.visible(ctx), false);
     assert.deepEqual(f.copies, []);
+});
+
+test("opens only the canonical CDN URL after pressing the single-sticker open action", () => {
+    const f = fixture();
+    f.register();
+    f.toggle(true);
+    const ctx = selection({ sticker_items: [row(4)] });
+    f.open.onPress(ctx);
+    assert.deepEqual(f.opened, []);
+    assert.equal(f.open.visible(ctx), true);
+    assert.equal(f.multi.visible(ctx), false);
+    f.open.onPress(ctx);
+    f.open.onPress(ctx);
+    assert.deepEqual(f.opened, ["https://media.discordapp.net/stickers/" + sticker + ".gif"]);
+    assert.deepEqual(f.copies, []);
+});
+
+test("a native submenu chooses a distinct sticker for clipboard or browser", async () => {
+    let choice = 1;
+    const f = fixture({ choose: () => choice });
+    f.register();
+    f.toggle(true);
+    const first = { ...row(1), name: " Essai\u202e " };
+    const second = { ...row(4, secondSticker), name: "password=Fixture-u7D3a9S6-v0Qf2" };
+    const ctx = selection({ sticker_items: [first, second], stickers: [second, first] });
+    assert.equal(f.action.visible(ctx), false);
+    assert.equal(f.open.visible(ctx), false);
+    assert.equal(f.multi.visible(ctx), true);
+    assert.deepEqual(f.multi.children.map(child => child.label), ["Copier le lien", "Ouvrir le lien"]);
+    f.multi.children[0].onPress(ctx);
+    await setImmediate();
+    assert.deepEqual(f.choices[0].options, ["Essai · " + sticker, "Sticker · " + secondSticker]);
+    assert.deepEqual(f.copies, ["https://media.discordapp.net/stickers/" + secondSticker + ".gif"]);
+    assert.deepEqual(f.opened, []);
+
+    choice = 0;
+    assert.equal(f.multi.visible(ctx), true);
+    f.multi.children[1].onPress(ctx);
+    await setImmediate();
+    assert.deepEqual(f.opened, ["https://cdn.discordapp.com/stickers/" + sticker + ".png"]);
+
+    const copyOnly = fixture({ canOpen: false, choose: () => -1 });
+    copyOnly.register();
+    copyOnly.toggle(true);
+    assert.equal(copyOnly.open, undefined);
+    assert.deepEqual(copyOnly.multi.children.map(child => child.label), ["Copier le lien"]);
+    assert.equal(copyOnly.multi.visible(ctx), true);
+    copyOnly.multi.children[0].onPress(ctx);
+    await setImmediate();
+    assert.deepEqual(copyOnly.copies, []);
+});
+
+test("a conflicting or oversized sticker list cannot produce partial native actions", () => {
+    const f = fixture();
+    f.register();
+    f.toggle(true);
+    for (const fields of [
+        { sticker_items: [row(), row()] },
+        { sticker_items: [row(), row(1, secondSticker)], stickers: [row()] },
+        { sticker_items: [row(), row(1, secondSticker)], stickers: [row(), row(4, secondSticker)] },
+        { sticker_items: [row(), null] },
+        { sticker_items: Array.from({ length: 9 }, (_, i) => row(1, String(BigInt(sticker) + BigInt(i)))) },
+        { sticker_items: [row(), row(1, secondSticker)], redacted: true }
+    ]) {
+        const ctx = selection(fields);
+        assert.equal(f.action.visible(ctx), false);
+        assert.equal(f.open.visible(ctx), false);
+        assert.equal(f.multi.visible(ctx), false);
+        f.multi.children[0].onPress(ctx);
+    }
+    assert.deepEqual(f.choices, []);
+});
+
+test("a pending native selector cannot act after a change of place, selection, account, setting or plugin lifetime", async () => {
+    for (const invalidate of [
+        f => f.setPlace({ currentUserId: owner, channelId: secondSticker, guildId: guild }),
+        f => f.setPlace({ currentUserId: owner, channelId: channel, guildId: null }),
+        (f, ctx) => { ctx.message.sticker_items[1].format_type = 3; },
+        f => { f.switchTo(secondOwner); f.switchTo(owner); },
+        f => { f.toggle(false); f.toggle(true); },
+        f => f.unload()
+    ]) {
+        let reply;
+        const f = fixture({ choose: () => new Promise(resolve => { reply = resolve; }) });
+        f.register();
+        f.toggle(true);
+        const ctx = selection({ sticker_items: [row(), row(4, secondSticker)] });
+        assert.equal(f.multi.visible(ctx), true);
+        f.multi.children[1].onPress(ctx);
+        invalidate(f, ctx);
+        reply(1);
+        await setImmediate();
+        assert.deepEqual(f.opened, []);
+        assert.deepEqual(f.copies, []);
+    }
 });

@@ -30,7 +30,10 @@ interface Host {
         betterSessionsCheckInterval: NumberSetting;
         betterSessionsOpen: { type: "button"; title: string; onPress(): void; };
     }): Readonly<{ betterSessionsEnabled: boolean; betterSessionsBackgroundCheck: boolean; betterSessionsCheckInterval: number; }>; };
-    discord?: { getForForeground?(account: string, path: string): Promise<Response>; };
+    discord?: {
+        getForForeground?(account: string, path: string): Promise<Response>;
+        canReadForForeground?(path: string): boolean;
+    };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     ui: {
         supportsRevocablePageOnClose?: true;
@@ -104,13 +107,17 @@ function restoreNames(raw: unknown) {
 }
 
 export function registerBetterSessions(host: Host, defaults: Defaults = {}, now = Date.now) {
-    const { ui, storage } = host;
+    const { discord, ui, storage } = host;
     if (ui.supportsRevocablePageOnClose !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
-        || typeof host.discord?.getForForeground !== "function" || typeof storage?.get !== "function" || typeof storage.set !== "function"
+        || typeof discord?.getForForeground !== "function" || typeof storage?.get !== "function" || typeof storage.set !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    try {
+        const canRead = discord.canReadForForeground;
+        if (canRead !== undefined && canRead.call(discord, sessionsPath) !== true) return;
+    } catch { return; }
     const here = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
-    const listSessions = host.discord.getForForeground.bind(host.discord);
+    const listSessions = discord.getForForeground.bind(discord);
     const canMonitor = typeof host.sleep === "function" && typeof ui.notify === "function";
     let active = true;
     let knownAccount: string | null | undefined;

@@ -15,7 +15,7 @@ const row = (id, os = "Windows") => ({
 const response = (...rows) => ({ status: 200, ok: true, text: () => JSON.stringify({ user_sessions: rows }) });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(defaults = { enabled: true }, capabilities = {}) {
+function fixture(defaults = { enabled: true }, capabilities = {}, discordCapabilities = {}) {
     let owner = account;
     let clock = Date.parse(time);
     let accountSwitch;
@@ -30,7 +30,10 @@ function fixture(defaults = { enabled: true }, capabilities = {}) {
             for (const [key, field] of Object.entries(spec)) if ("default" in field) values[key] = field.default;
             return values;
         } },
-        discord: { async getForForeground(...args) { requests.push(args); return send(...args); } },
+        discord: {
+            async getForForeground(...args) { requests.push(args); return send(...args); },
+            ...discordCapabilities
+        },
         storage: {
             get(key) { return stored.get(key); },
             set(key, data) { writes.push([key, data]); stored.set(key, data); }
@@ -91,6 +94,34 @@ test("a native settings action reads only the verified account's device list and
     assert.doesNotMatch(f.contents(), /fixture-device-hash|excluded-fixture-field/);
     assert.doesNotMatch(JSON.stringify(f.writes), /fixture-device-hash|excluded-fixture-field|Paris|Windows/);
     assert.equal(f.notifications.length, 0);
+});
+
+test("registers BetterSessions only when an SDK route check supports the session list", async t => {
+    for (const [label, check] of [
+        ["denied", () => false],
+        ["failed", () => { throw new Error("route probe failed"); }]
+    ]) await t.test(label, () => {
+        const checked = [];
+        const f = fixture({ enabled: true, backgroundCheck: true }, {}, {
+            canReadForForeground(path) { checked.push(path); return check(); }
+        });
+        assert.deepEqual(checked, ["/auth/sessions"]);
+        assert.equal(f.module, undefined);
+        assert.deepEqual(f.values, {});
+        assert.deepEqual(f.requests, []);
+        assert.deepEqual(f.waits, []);
+    });
+
+    await t.test("allowed", async () => {
+        const f = fixture({ enabled: true }, {}, {
+            canReadForForeground(path) { return path === "/auth/sessions"; }
+        });
+        assert.ok(f.module);
+        assert.deepEqual(f.requests, []);
+        f.open();
+        await flush();
+        assert.deepEqual(f.requests, [[account, "/auth/sessions"]]);
+    });
 });
 
 test("names devices locally, rejects a closed editor callback and restores the name when returning", async () => {
