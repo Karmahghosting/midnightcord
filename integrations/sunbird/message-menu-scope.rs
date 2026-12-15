@@ -2,10 +2,10 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Selection {
-    account: u64,
-    channel: u64,
-    guild: Option<u64>,
-    message: u64,
+    pub(crate) account: u64,
+    pub(crate) channel: u64,
+    pub(crate) guild: Option<u64>,
+    pub(crate) message: u64,
 }
 
 impl Selection {

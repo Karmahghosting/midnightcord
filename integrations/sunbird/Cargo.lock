@@ -156,6 +156,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-copy-user-urls"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-custom-folder-icons"
 version = "0.1.0"
 dependencies = [
@@ -267,6 +274,15 @@ dependencies = [
 name = "midnightcord-message-latency"
 version = "0.1.0"
 dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
+name = "midnightcord-message-logger"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "regex",
  "sunbird-sdk 0.8.2",
 ]
 

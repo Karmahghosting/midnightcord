@@ -6,7 +6,7 @@
 
 use super::{
     folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
-        MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
+        MAX_GIFS, MAX_IMPORT_BYTES, Selection, SortBy, read_import},
     picker::{Destination, FIRST_ROW, GifActionDestination, MAX_RESULT_ROWS, NEXT, PREVIOUS,
         ResultTags, SearchRefresh, Shortcut, TAGS_PER_PAGE, page_delta},
     search::{self, ExportError, Gif, LibraryError, Mode, Scope},
@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use sunbird::plugin::{
     discord::{FavoritesError, favorite_gifs},
-    host::{current_user, defer, sleep},
+    host::{current_user, defer, now, sleep},
     settings::{Choice, Kind, Select, Spec, SwitchSpec, Value, define, get},
     storage,
     types::{Icon, Place},
@@ -39,6 +39,8 @@ const EXPORT_BUTTON: &str = "favoriteGifSearchExport";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
 const LIVE_SEARCH: &str = "favoriteGifSearchLive";
+const FOLDER_SORT: &str = "favoriteGifSearchFolderSort";
+const FOLDER_DESCENDING: &str = "favoriteGifSearchFolderDescending";
 const REFRESH_RESULTS: u32 = 1;
 const SEARCH_DELAY_MS: u32 = 160;
 const SEARCH: u32 = 1;
@@ -123,6 +125,8 @@ struct Browser {
     offset: usize,
     selection: Option<usize>,
     folders: Option<Folders>,
+    folder_sort: SortBy,
+    folder_descending: bool,
     folder: Option<usize>,
     management: Option<FolderPage>,
     editor: Option<Selection>,
@@ -282,8 +286,15 @@ impl Browser {
         self.folder.and_then(|index| self.folders.as_ref()?.0.get(index))
     }
 
+    fn ordered_folders(&self) -> impl Iterator<Item = (usize, &Folder)> + '_ {
+        self.folders.iter().flat_map(|folders| {
+            folders.sorted_indices(self.folder_sort, self.folder_descending).into_iter()
+                .map(|index| (index, &folders.0[index]))
+        })
+    }
+
     fn move_targets(&self) -> impl Iterator<Item = (usize, &Folder)> + '_ {
-        self.folders.iter().flat_map(|folders| folders.0.iter().enumerate())
+        self.ordered_folders()
             .filter(|(index, _)| Some(*index) != self.folder)
     }
 
@@ -385,7 +396,8 @@ impl Browser {
         if saved {
             self.import = None;
             self.folder = (count == 1).then_some(first);
-            self.management = if count == 1 { None } else { Some(FolderPage::List((first / FOLDERS_PER_PAGE) * FOLDERS_PER_PAGE)) };
+            let position = self.ordered_folders().position(|(index, _)| index == first).unwrap_or_default();
+            self.management = if count == 1 { None } else { Some(FolderPage::List((position / FOLDERS_PER_PAGE) * FOLDERS_PER_PAGE)) };
             self.reset_search();
             toast(&if count == 1 { "Dossier GIF importé.".to_owned() } else { format!("{count} dossiers GIF importés.") });
         } else if matches!(self.management, Some(FolderPage::ImportConfirm(_))) {
@@ -538,10 +550,10 @@ impl Browser {
                     root.insert(&label(&gif.label(), TextStyle::Heading)?, None);
                 }
                 if folders.0.is_empty() { root.insert(&label("Aucun dossier GIF sur cet appareil.", TextStyle::Muted)?, None); }
-                for (row, folder) in folders.0.iter().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
+                for (row, (index, folder)) in self.ordered_folders().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
                     let row_tag = tag + FIRST_FOLDER + row as u32;
                     if let Some(gif) = gif {
-                        let pending = self.pending_folders.contains(&(offset + row));
+                        let pending = self.pending_folders.contains(&index);
                         let was_included = folder.urls.iter().any(|url| url == gif.url());
                         let included = was_included != pending;
                         let full = !was_included && folder.urls.len() >= MAX_GIFS;
@@ -752,6 +764,11 @@ async fn browse(event_place: Option<Place>, initial: OpenView<'_>) {
         scope, library_available, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
         mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
         live_search: !matches!(get(LIVE_SEARCH), Value::Switch(false)),
+        folder_sort: match get(FOLDER_SORT) {
+            Value::Text(value) => SortBy::from_setting(&value),
+            _ => SortBy::default(),
+        },
+        folder_descending: matches!(get(FOLDER_DESCENDING), Value::Switch(true)),
         offset: 0, selection, folders: read_folders(scope.account()), folder: None,
         management, editor: None, pending_folders: BTreeSet::new(), import: None, page: None,
     });
@@ -843,9 +860,10 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             browser.name_draft = bounded_draft(&value);
             let link = gif.and_then(|index| browser.collection.get(index)).map(|gif| gif.url().to_owned());
             let mut selected = rename;
+            let time = now();
             if browser.save_folders(|folders| match rename {
-                Some(index) => folders.rename(index, &value),
-                None => folders.create(&value, link.as_deref()).map(|index| selected = Some(index)),
+                Some(index) => folders.rename(index, &value, time),
+                None => folders.create(&value, link.as_deref(), time).map(|index| selected = Some(index)),
             }) {
                 browser.folder = selected;
                 browser.management = None;
@@ -882,18 +900,17 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             browser.management = Some(FolderPage::MoveConfirm { gif, offset, target });
         }
         (FolderPage::List(offset), row, Event::Press) if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
-            let index = offset + (row - FIRST_FOLDER) as usize;
-            if browser.folders.as_ref().is_some_and(|folders| index < folders.0.len()) {
-                browser.folder = Some(index);
-                browser.management = None;
-                browser.reset_search();
-            }
+            let Some(index) = browser.ordered_folders().nth(offset + (row - FIRST_FOLDER) as usize).map(|(index, _)| index)
+                else { return false; };
+            browser.folder = Some(index);
+            browser.management = None;
+            browser.reset_search();
         }
         (FolderPage::AddFavorite { gif, offset }, row, Event::Press)
             if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
-            let index = offset + (row - FIRST_FOLDER) as usize;
             let Some(gif) = browser.collection.get(gif) else { return false; };
-            let Some(folder) = browser.folders.as_ref().and_then(|folders| folders.0.get(index)) else { return false; };
+            let Some((index, folder)) = browser.ordered_folders().nth(offset + (row - FIRST_FOLDER) as usize)
+                else { return false; };
             if !folder.can_toggle(gif.url()) { return false; }
             if !browser.pending_folders.remove(&index) { browser.pending_folders.insert(index); }
         }
@@ -985,8 +1002,9 @@ async fn save_selection(browser: Browser, tag: u32) {
     let Some((mut browser, favorites)) = fresh_favorites_for_write(browser, tag).await else { return; };
     let (Some(index), Some(editor)) = (browser.folder, browser.editor.take()) else { return present(browser); };
     let mut favorites_changed = false;
+    let time = now();
     let saved = browser.save_folders(|folders| {
-        let update = folders.apply_selection(index, &editor, &favorites);
+        let update = folders.apply_selection(index, &editor, &favorites, time);
         favorites_changed = update == Err(FolderError::FavoritesChanged);
         update
     });
@@ -1007,8 +1025,9 @@ async fn save_move(browser: Browser, tag: u32) {
     };
     let Some(url) = browser.collection.get(gif).map(|gif| gif.url().to_owned()) else { return present(browser); };
     let mut favorites_changed = false;
+    let time = now();
     let saved = browser.save_folders(|folders| {
-        let update = folders.move_gif(source, target, &url, &favorites);
+        let update = folders.move_gif(source, target, &url, &favorites, time);
         favorites_changed = update == Err(FolderError::FavoritesChanged);
         update
     });
@@ -1037,7 +1056,8 @@ async fn save_favorite_folder(browser: Browser, tag: u32, page: FolderPage, delt
     };
     if delta == SAVE_ARRANGEMENT {
         let changes = browser.pending_folders.clone();
-        if browser.save_folders(|folders| folders.arrange_gif(&url, &changes, &favorites)) {
+        let time = now();
+        if browser.save_folders(|folders| folders.arrange_gif(&url, &changes, &favorites, time)) {
             browser.collection = favorites;
             browser.management = None;
             browser.refresh_results();
@@ -1349,6 +1369,20 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
+                key: FOLDER_SORT.to_owned(), title: "Trier les dossiers GIF par".to_owned(),
+                description: None, kind: Kind::Select(Select {
+                    options: [
+                        ("stored", "Ordre d’enregistrement"), ("name", "Nom"),
+                        ("created", "Date de création"), ("modified", "Dernière modification"),
+                    ].into_iter().map(|(value, label)| Choice { value: value.to_owned(), label: label.to_owned() }).collect(),
+                    default: "stored".to_owned(),
+                }),
+            },
+            Spec {
+                key: FOLDER_DESCENDING.to_owned(), title: "Inverser le tri des dossiers GIF".to_owned(),
+                description: None, kind: Kind::Switch(SwitchSpec { default: false, holds: None }),
+            },
+            Spec {
                 key: OPEN_BUTTON.to_owned(), title: "Parcourir mes GIF favoris".to_owned(),
                 description: None, kind: Kind::Button(None),
             },
@@ -1368,7 +1402,8 @@ impl Plugin for MidnightcordFavoriteGifSearch {
     }
 
     async fn setting_changed(key: String, _value: Value) {
-        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS | LIVE_SEARCH) { close(); }
+        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS
+            | LIVE_SEARCH | FOLDER_SORT | FOLDER_DESCENDING) { close(); }
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
         if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
     }
