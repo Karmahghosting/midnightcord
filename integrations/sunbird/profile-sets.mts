@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sunbirdAccountLocation } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { parseProfileSetsArchive } from "./profile-sets-archive.mts";
 import { serverProfileSets } from "./profile-sets-server.mts";
@@ -30,6 +31,7 @@ type SettingsButton = { type: "button"; title: string; onPress(): void; };
 
 export interface ProfileSetsHost {
     discord?: {
+        foregroundUser?(): string | null;
         getForForeground?(account: string, path: string): Promise<ProfileSetsResponse>;
         patchForForeground?(account: string, path: string, body: Partial<Record<ImageField | "nick" | "bio", string>>): Promise<ProfileSetsResponse>;
     };
@@ -94,21 +96,23 @@ function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
 
 export function registerProfileSets(host: ProfileSetsHost) {
     const { discord, storage, ui } = host;
-    if (typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
-        || typeof storage?.get !== "function" || typeof storage.set !== "function"
-        || typeof ui.currentPlace !== "function" || ui.supportsRevocablePageOnClose !== true
+    const accountLocation = sunbirdAccountLocation(host);
+    if (typeof storage?.get !== "function" || typeof storage.set !== "function"
+        || typeof accountLocation.currentPlace !== "function" || ui.supportsRevocablePageOnClose !== true
         || typeof ui.openRevocablePage !== "function" || typeof ui.chooseLocalFile !== "function"
         || typeof ui.showSheet !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
-    const get = discord.getForForeground.bind(discord);
-    const patch = discord.patchForForeground.bind(discord);
+    const get = typeof discord?.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
+    const patch = typeof discord?.patchForForeground === "function" ? discord.patchForForeground.bind(discord) : undefined;
+    const canApply = get !== undefined && patch !== undefined;
     const read = storage.get.bind(storage);
     const save = storage.set.bind(storage);
-    const place = ui.currentPlace.bind(ui);
+    const place = accountLocation.currentPlace.bind(accountLocation);
     const chooseFile = ui.chooseLocalFile.bind(ui);
     const offerFile = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const supportsNameEdit = ui.supportsRevocablePageInput === true;
     const readImage = typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
-    const canCapture = supportsNameEdit && readImage !== undefined;
+    const canReadImages = get !== undefined && readImage !== undefined;
+    const canCapture = supportsNameEdit && canReadImages;
     const supportsBannerCapture = host.supportsDiscordBannerBytes === true;
     const confirm = ui.showSheet.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
@@ -174,16 +178,15 @@ export function registerProfileSets(host: ProfileSetsHost) {
                 type: "buttons", buttons: [button("Annuler", () => render(owner, presets, selected))]
             });
         } else if (selected) {
-            sections.push({ type: "text", text: "Choisis les images à appliquer à ton profil Discord global." });
-            const images = (Object.keys(imageFields) as ImageField[]).flatMap(field => selected[field]
-                ? [button("Appliquer " + (field === "avatar" ? "l’avatar" : "la bannière"), () => applyImages(next, selected, [field]))]
-                : []);
+            const fields = (Object.keys(imageFields) as ImageField[]).filter(field => selected[field]);
+            sections.push({ type: "text", title: "Images enregistrées", text: fields.map(field => imageFields[field]).join("\n") });
             sections.push({ type: "buttons", buttons: [
-                ...(selected.avatar && selected.banner
-                    ? [button("Appliquer l’avatar et la bannière", () => applyImages(next, selected, ["avatar", "banner"]))]
+                ...(canApply && fields.length === 2
+                    ? [button("Appliquer l’avatar et la bannière", () => applyImages(next, selected, fields))]
                     : []),
-                ...images,
-                ...(readImage ? [button("Actualiser depuis mon profil Discord", () => capturePreset(next, selected.name, selected))] : []),
+                ...(canApply ? fields.map(field => button("Appliquer " + (field === "avatar" ? "l’avatar" : "la bannière"),
+                    () => applyImages(next, selected, [field]))) : []),
+                ...(canReadImages ? [button("Actualiser depuis mon profil Discord", () => capturePreset(next, selected.name, selected))] : []),
                 ...(supportsNameEdit ? [button("Renommer ce profil", () => render(owner, presets, selected, "rename"))] : []),
                 button("Retirer ce profil", () => removePreset(next, selected), true),
                 button("Retour", () => render(owner, presets))
@@ -230,14 +233,15 @@ export function registerProfileSets(host: ProfileSetsHost) {
     }
 
     function capturePreset(selected: View, text: string, previous?: ProfileSet) {
-        if (!readImage) return;
+        if (!get || !readImage) return;
         const read = readImage;
+        const getProfile = get;
         run(selected, async isCurrent => {
             const name = normalizeProfileSetsName(text);
             if (!name) return notice("Entre un nom de profil valide de 64 caractères maximum.");
             const owner = selected.account;
             if (!presetsForCapture(owner, name, previous)) return;
-            const profile = ownProfile(await get(owner, path), owner);
+            const profile = ownProfile(await getProfile(owner, path), owner);
             if (!isCurrent()) return;
             if (!profile) return notice("Impossible de vérifier les images de ton profil Discord.");
             const avatar = captureImage(profile, owner, "avatar");
@@ -258,7 +262,7 @@ export function registerProfileSets(host: ProfileSetsHost) {
             if (!isCurrent() || !chosen) return;
 
             async function matchesCurrentProfile() {
-                const currentProfile = ownProfile(await get(owner, path), owner);
+                const currentProfile = ownProfile(await getProfile(owner, path), owner);
                 return currentProfile !== undefined && chosen.every(image => imageHash(currentProfile, image.field) === image.hash);
             }
             const stillMatches = await matchesCurrentProfile();
@@ -315,15 +319,21 @@ export function registerProfileSets(host: ProfileSetsHost) {
             const existing = selected.presets;
             const replacesCollection = !mediaArchive && existing.length > 0;
             const duplicate = mediaArchive && existing.some(preset => profileSetsNameKey(preset.name) === profileSetsNameKey(incoming[0].name));
+            const summary = mediaArchive
+                ? "Les images seront enregistrées sur cet appareil sous « " + incoming[0].name + " »."
+                : "Les avatars et bannières restent sur cet appareil. La fusion remplace les profils de même nom.";
             const choice = await confirm({
                 title: "Importer les profils d’images ?",
-                text: mediaArchive
-                    ? "Les images seront ajoutées sur cet appareil sous « " + incoming[0].name + " ». Choisis ensuite les images à appliquer."
-                    : "Les avatars et bannières restent sur cet appareil. La fusion remplace les profils de même nom. Choisis ensuite les images à appliquer.",
+                text: summary + (canApply ? " Choisis ensuite les images à appliquer." : ""),
                 options: replacesCollection ? ["Fusionner", "Remplacer la collection", "Annuler"] : [duplicate ? "Remplacer ce profil" : "Importer", "Annuler"]
             });
             if (!isCurrent() || (choice !== 0 && !(choice === 1 && replacesCollection))) return;
-            const result = choice === 1 ? incoming : mergePresets(existing, incoming);
+            const latest = readPresets(selected.account);
+            if (!isCurrent()) return;
+            if (!latest || latest.length !== existing.length || existing.some((item, index) => !samePreset(latest[index], item))) {
+                return notice("Les profils enregistrés ont changé. Rouvre la liste avant de réimporter.");
+            }
+            const result = choice === 1 ? incoming : mergePresets(latest, incoming);
             if (!result) return notice("La collection est trop volumineuse. Retire quelques profils ou remplace la collection.");
             save(localPrefix + selected.account, result);
             render(selected.account, result);
@@ -417,6 +427,7 @@ export function registerProfileSets(host: ProfileSetsHost) {
     }
 
     function applyImages(selected: View, preset: ProfileSet, fields: readonly ImageField[]) {
+        if (!get || !patch) return;
         const values = fields.map(field => [field, preset[field]] as const);
         const both = fields.length === 2;
         const invalid = both ? "Les images enregistrées ne peuvent pas être appliquées." : "L’image enregistrée ne peut pas être appliquée.";

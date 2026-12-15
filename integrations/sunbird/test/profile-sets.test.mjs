@@ -55,7 +55,11 @@ function fixture(options = {}) {
                 storage.set(key, cloned);
             }
         },
-        discord: {
+        discord: options.stock ? {
+            foregroundUser() { return actor; },
+            get() { assert.fail("Unscoped Discord reads must not replace the foreground APIs"); },
+            patch() { assert.fail("Unscoped Discord writes must not replace the foreground APIs"); }
+        } : {
             async getForForeground(account, route) {
                 gets.push([account, route]);
                 return read(account, route);
@@ -73,7 +77,7 @@ function fixture(options = {}) {
         ...(options.canCaptureBanner && { supportsDiscordBannerBytes: true }),
         settings: { define(schema) { define = schema; } },
         ui: {
-            currentPlace: () => ({ currentUserId: actor, guildId: guild }),
+            ...(!options.stock && { currentPlace: () => ({ currentUserId: actor, guildId: guild }) }),
             supportsRevocablePageOnClose: true,
             ...((options.canRename || options.canCapture) && options.supportsNameInput !== false && { supportsRevocablePageInput: true }),
             ...(options.canExport && { async offerFileDownload(file) {
@@ -109,6 +113,7 @@ function fixture(options = {}) {
     }
     return {
         module, save: storage, pages, choices, gets, patches, writes, files, exports, downloads, notices, button, host,
+        get settings() { return define; },
         open() { define.profileSetsOpen.onPress(); },
         openServer(id) { guild = id; define.profileSetsServerOpen.onPress(); },
         viewGuild(id) { guild = id; },
@@ -631,12 +636,81 @@ test("reports a failed or rate limited write once without publishing a second im
     assert.match(f.notices.at(-1), /n’a pas confirmé/);
 });
 
-test("does not register an unsupported action without the foreground write API", () => {
-    const f = fixture();
+test("imports, edits and exports image presets through the exact stock local capabilities", async () => {
+    const local = { name: "Nuit", avatar: png };
+    const f = fixture({ stock: true, canRename: true, canExport: true, canCapture: true,
+        storage: new Map([[prefix + A, [local]], [prefix + B, [{ name: "Autre compte", banner: gif }]]]) });
+    assert.ok(f.module);
+    assert.deepEqual(Object.keys(f.settings), ["profileSetsOpen"]);
+    f.open();
+    const labels = () => f.pages.at(-1).sections.flatMap(section => section.buttons?.map(button => button.label) ?? []);
+    assert.deepEqual(labels(), ["Nuit", "Importer des profils Classic", "Importer une archive SaveProfile", "Exporter les profils d’images"]);
+    await f.press("Importer des profils Classic");
+    assert.doesNotMatch(f.choices.at(-1).text, /appliquer/u);
+    assert.deepEqual(f.writes, []);
+    await f.answer(0);
+    await f.press("Jour");
+    assert.deepEqual(f.pages.at(-1).sections[0], { type: "text", title: "Images enregistrées", text: "Avatar\nBannière" });
+    assert.ok(!labels().some(label => label.startsWith("Appliquer") || label.startsWith("Actualiser")));
+    await f.press("Renommer ce profil");
+    f.field().onSubmit("Aube");
+    await tick();
+    await f.press("Monter");
+    await f.press("Retour");
+    await f.press("Exporter les profils d’images");
+
+    const saved = f.exports[0];
+    assert.deepEqual(parseProfileSetsImport(saved.copy), [{ ...image, name: "Aube" }, local]);
+    assert.ok(saved.bytes.every(byte => byte === 0));
+    assert.deepEqual(f.save.get(prefix + B), [{ name: "Autre compte", banner: gif }]);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    assert.deepEqual(f.downloads, []);
+
+    const restored = fixture({ stock: true });
+    restored.open();
+    restored.onFile(() => saved.copy.slice());
+    await restored.press("Importer des profils Classic");
+    await restored.answer(0);
+    assert.deepEqual(restored.save.get(prefix + A), [{ ...image, name: "Aube" }, local]);
+});
+
+test("stock profile presets require a verified account and close on account switch", async () => {
+    const f = fixture({ stock: true });
+    f.move(null);
+    f.open();
+    assert.deepEqual(f.pages, []);
+    assert.match(f.notices.at(-1), /Compte Discord actif/u);
+    f.move(A);
+    f.open();
+    const initial = f.pages.at(-1);
+    await f.press("Importer des profils Classic");
+    f.move(B, false);
+    await f.answer(0);
+    assert.deepEqual(f.writes, []);
+    assert.ok(f.files[0].every(byte => byte === 0));
+    f.move(B);
+    assert.equal(initial.revoked, true);
+});
+
+test("a profile import leaves concurrent local changes intact", async () => {
+    const f = fixture({ stock: true, storage: new Map([[prefix + A, [{ name: "Nuit", avatar: png }]]]) });
+    f.open();
+    await f.press("Importer des profils Classic");
+    const fresh = [{ name: "Profil différent", banner: gif }];
+    f.save.set(prefix + A, fresh);
+    await f.answer(0);
+    assert.deepEqual(f.save.get(prefix + A), fresh);
+    assert.deepEqual(f.writes, []);
+    assert.match(f.notices.at(-1), /ont changé/u);
+});
+
+test("does not register without a verified foreground account source", () => {
+    const f = fixture({ stock: true });
     const unsupported = {
         ...f.host,
-        discord: { getForForeground: f.host.discord.getForForeground },
-        settings: { define() { assert.fail("Unsupported native profile manager must stay absent"); } }
+        discord: {},
+        settings: { define() { assert.fail("A trusted account is required for local profile storage"); } }
     };
     assert.equal(registerProfileSets(unsupported), undefined);
 });
