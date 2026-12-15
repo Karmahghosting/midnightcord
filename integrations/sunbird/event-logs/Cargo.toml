@@ -1,6 +1,6 @@
 [package]
 name = "midnightcord-event-logs"
-description = "Midnightcord direct mention journal for released Sunbird"
+description = "Midnightcord mention and relationship journals for Sunbird"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"

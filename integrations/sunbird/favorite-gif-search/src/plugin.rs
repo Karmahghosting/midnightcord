@@ -7,7 +7,8 @@
 use super::{
     folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
         MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
-    picker::{Destination, GifActionDestination, Shortcut},
+    picker::{Destination, FIRST_ROW, GifActionDestination, MAX_RESULT_ROWS, NEXT, PREVIOUS,
+        ResultTags, SearchRefresh, Shortcut, TAGS_PER_PAGE, page_delta},
     search::{self, ExportError, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -15,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use sunbird::plugin::{
     discord::{FavoritesError, favorite_gifs},
-    host::current_user,
+    host::{current_user, defer, sleep},
     settings::{Choice, Kind, Select, Spec, SwitchSpec, Value, define, get},
     storage,
     types::{Icon, Place},
@@ -37,15 +38,14 @@ const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
 const EXPORT_BUTTON: &str = "favoriteGifSearchExport";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
-const TAGS_PER_PAGE: u32 = 64;
+const LIVE_SEARCH: &str = "favoriteGifSearchLive";
+const REFRESH_RESULTS: u32 = 1;
+const SEARCH_DELAY_MS: u32 = 160;
 const SEARCH: u32 = 1;
-const PREVIOUS: u32 = 2;
-const NEXT: u32 = 3;
 const BACK: u32 = 4;
 const INSERT: u32 = 5;
 const COPY: u32 = 6;
 const OPEN_PREVIEW: u32 = 7;
-const FIRST_ROW: u32 = 8;
 const FOLDERS: u32 = 14;
 const ARRANGE: u32 = 15;
 const CREATE: u32 = 16;
@@ -75,12 +75,20 @@ const COPY_FAVORITES: u32 = 44;
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
 const IMAGE_PAGE_SIZE: usize = 4;
-const TEXT_PAGE_SIZE: usize = 6;
+const TEXT_PAGE_SIZE: usize = MAX_RESULT_ROWS;
 
 struct Page {
     tag: u32,
     _mount: Mounted,
-    _root: Node,
+    root: Node,
+    results: Option<RenderedResults>,
+    refresh: SearchRefresh,
+}
+
+struct RenderedResults {
+    tags: ResultTags,
+    node: Node,
+    valid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +119,7 @@ struct Browser {
     name_draft: Option<String>,
     mode: Mode,
     previews: bool,
+    live_search: bool,
     offset: usize,
     selection: Option<usize>,
     folders: Option<Folders>,
@@ -263,7 +272,7 @@ fn add_image(root: &Node, gif: &Gif, width: u32, height: u32) {
 
 fn open(root: Node, title: &str, tag: u32) -> Result<Page, UiError> {
     let placement = open_page(title, &root)?;
-    Ok(Page { tag, _mount: placement, _root: root })
+    Ok(Page { tag, _mount: placement, root, results: None, refresh: SearchRefresh::default() })
 }
 
 impl Browser {
@@ -283,10 +292,14 @@ impl Browser {
             && self.move_targets().next().is_some()
     }
 
-    fn refresh_results(&mut self) {
-        let mut matches = search::results(&self.collection, &self.term, self.mode);
+    fn find_results(&self, term: &str) -> Vec<usize> {
+        let mut matches = search::results(&self.collection, term, self.mode);
         if let Some(folder) = self.selected_folder() { folder.visible_results(&self.collection, &mut matches); }
-        self.matches = matches;
+        matches
+    }
+
+    fn refresh_results(&mut self) {
+        self.matches = self.find_results(&self.term);
         self.offset = 0;
         self.selection = None;
     }
@@ -390,39 +403,76 @@ impl Browser {
             style: InputStyle::Search, multiline: false,
         }))?, None);
         add_button(&root, tag + SEARCH_NOW, "Rechercher")?;
-        let count = self.matches.len();
-        let limit = self.page_size();
-        let summary = if count == 0 {
-            if !self.library_available { "Les favoris Discord sont indisponibles. Tes dossiers sont conservés." }
-            else if self.selected_folder().is_some() && self.term.is_empty() { "Aucun GIF de ce dossier ne figure dans les favoris affichables." }
-            else if self.collection.is_empty() { "Aucun GIF dans tes favoris Discord." }
-            else { "Aucun favori ne correspond à cette recherche." }.to_owned()
-        } else {
-            format!("{count} GIF · page {}/{} · {}", self.offset / limit + 1, count.div_ceil(limit), self.mode.label())
-        };
-        root.insert(&label(&summary, TextStyle::Muted)?, None);
-        for (row, &index) in self.matches.iter().skip(self.offset).take(limit).enumerate() {
-            let gif = &self.collection[index];
-            if self.previews { add_image(&root, gif, 144, 96); }
-            add_button(&root, tag + FIRST_ROW + row as u32, &gif.label())?;
-        }
-        if self.offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
-        if self.offset + limit < count { add_button(&root, tag + NEXT, "Suivante")?; }
-        if let Some(folder) = self.selected_folder() {
+        let valid = self.search_draft.as_deref().and_then(search::query).is_some();
+        let results = self.render_results(valid.then_some((&self.matches, self.offset, self.term.as_str())))?;
+        root.insert(&results.node, None);
+        let title = if let Some(folder) = self.selected_folder() {
             add_button(&root, tag + EDIT_SELECTION, "Modifier la sélection")?;
             add_button(&root, tag + EXPORT, "Copier l’export de ce dossier")?;
             add_button(&root, tag + RENAME, "Renommer le dossier")?;
             add_button(&root, tag + DELETE, "Supprimer le dossier…")?;
             add_button(&root, tag + SHOW_ALL, "Tous mes favoris")?;
             add_button(&root, tag + FOLDERS, "Mes dossiers GIF")?;
-            open(root, &folder.name, tag)
+            &folder.name
         } else {
             add_button(&root, tag + FOLDERS, "Mes dossiers GIF")?;
             if !self.collection.is_empty() {
                 add_button(&root, tag + COPY_FAVORITES, "Copier tous les liens favoris…")?;
             }
-            open(root, TITLE, tag)
+            TITLE
+        };
+        let mut page = open(root, title, tag)?;
+        page.results = Some(results);
+        Ok(page)
+    }
+
+    fn render_results(&self, results: Option<(&[usize], usize, &str)>) -> Result<RenderedResults, UiError> {
+        let base = next_tag().ok_or(UiError::Failed)?;
+        let node = column(base)?;
+        let Some((matches, offset, term)) = results else {
+            node.insert(&label("Saisis une recherche sur une ligne, avec 120 caractères au maximum.", TextStyle::Muted)?, None);
+            return Ok(RenderedResults { tags: ResultTags { base, rows: 0 }, node, valid: false });
+        };
+        let count = matches.len();
+        let limit = self.page_size();
+        let summary = if count == 0 {
+            if !self.library_available { "Les favoris Discord sont indisponibles. Tes dossiers sont conservés." }
+            else if self.selected_folder().is_some() && term.is_empty() { "Aucun GIF de ce dossier ne figure dans les favoris affichables." }
+            else if self.collection.is_empty() { "Aucun GIF dans tes favoris Discord." }
+            else { "Aucun favori ne correspond à cette recherche." }.to_owned()
+        } else {
+            format!("{count} GIF · page {}/{} · {}", offset / limit + 1, count.div_ceil(limit), self.mode.label())
+        };
+        node.insert(&label(&summary, TextStyle::Muted)?, None);
+        let visible = matches.iter().skip(offset).take(limit);
+        let rows = visible.len();
+        for (row, &index) in visible.enumerate() {
+            let gif = &self.collection[index];
+            if self.previews { add_image(&node, gif, 144, 96); }
+            add_button(&node, base + FIRST_ROW + row as u32, &gif.label())?;
         }
+        if offset > 0 { add_button(&node, base + PREVIOUS, "Précédente")?; }
+        if offset + limit < count { add_button(&node, base + NEXT, "Suivante")?; }
+        Ok(RenderedResults { tags: ResultTags { base, rows }, node, valid: true })
+    }
+
+    fn apply_search(&mut self) -> Result<(), UiError> {
+        let Some(current) = self.page.as_ref().and_then(|page| page.results.as_ref()) else { return Ok(()); };
+        let term = self.search_draft.as_deref().and_then(search::query);
+        if term.as_deref() == current.valid.then_some(self.term.as_str()) { return Ok(()); }
+        let matches = term.as_ref().map(|term| self.find_results(term));
+        let body = self.render_results(term.as_deref().zip(matches.as_deref()).map(|(term, matches)| (matches, 0, term)))?;
+        let Some(page) = self.page.as_mut() else { return Ok(()); };
+        let Some(previous) = page.results.as_ref() else { return Ok(()); };
+        page.root.insert(&body.node, Some(&previous.node));
+        page.root.remove(&previous.node);
+        page.results = Some(body);
+        if let Some((term, matches)) = term.zip(matches) {
+            self.term = term;
+            self.matches = matches;
+            self.offset = 0;
+        }
+        Ok(())
     }
 
     fn selection_page(&self, tag: u32, editor: &Selection) -> Result<Page, UiError> {
@@ -629,7 +679,16 @@ fn present(mut browser: Browser) {
         (Some(editor), _, _) => browser.selection_page(tag, editor),
         (_, Some(page), _) => browser.folder_page(tag, page),
         (_, _, Some(index)) => browser.detail_page(tag, index),
-        _ => browser.results_page(tag),
+        _ => {
+            if browser.live_search
+                && let Some(term) = browser.search_draft.as_deref().and_then(search::query)
+                && term != browser.term
+            {
+                browser.term = term;
+                browser.refresh_results();
+            }
+            browser.results_page(tag)
+        }
     };
     if active_scope() != Some(browser.scope) { return; }
     match page {
@@ -692,6 +751,7 @@ async fn browse(event_place: Option<Place>, initial: OpenView<'_>) {
     present(Browser {
         scope, library_available, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
         mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
+        live_search: !matches!(get(LIVE_SEARCH), Value::Switch(false)),
         offset: 0, selection, folders: read_folders(scope.account()), folder: None,
         management, editor: None, pending_folders: BTreeSet::new(), import: None, page: None,
     });
@@ -1074,6 +1134,11 @@ async fn copy_favorites(scope: Scope) {
     }
 }
 
+fn refresh_search_panel(mut browser: Browser) {
+    if browser.apply_search().is_err() { toast("Impossible d’actualiser les résultats GIF."); }
+    BROWSER.set(Some(browser));
+}
+
 async fn dispatch(tag: u32, event: Event, place: Place) {
     if LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag))
         && matches!(event, Event::Dismissed)
@@ -1086,7 +1151,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         if let Some(page) = &browser.page { cancel_folder_write(page.tag); }
         return;
     }
-    let Some(delta) = browser.page.as_ref().and_then(|page| tag.checked_sub(page.tag)).filter(|&tag| tag < TAGS_PER_PAGE) else {
+    let Some(delta) = browser.page.as_ref().and_then(|page| page_delta(
+        page.tag, page.results.as_ref().map(|results| &results.tags), tag,
+    )) else {
         return BROWSER.set(Some(browser));
     };
     if delta == 0 && matches!(event, Event::Dismissed) {
@@ -1115,19 +1182,17 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
     let (delta, event) = match (delta, event) {
         (SEARCH, Event::Input(value)) if searching => {
             browser.search_draft = bounded_draft(&value);
-            return BROWSER.set(Some(browser));
+            let refresh = browser.page.as_mut().filter(|_| browser.live_search)
+                .and_then(|page| page.refresh.request(page.tag).then_some(page.tag));
+            BROWSER.set(Some(browser));
+            if let Some(page) = refresh { defer(REFRESH_RESULTS, u64::from(page)); }
+            return;
         }
         (NAME, Event::Input(value)) if editing_name => {
             browser.name_draft = bounded_draft(&value);
             return BROWSER.set(Some(browser));
         }
-        (SEARCH_NOW, Event::Press) if searching => {
-            let Some(value) = browser.search_draft.clone() else {
-                toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
-                return BROWSER.set(Some(browser));
-            };
-            (SEARCH, Event::Submit(value))
-        }
+        (SEARCH_NOW, Event::Press) if searching => return refresh_search_panel(browser),
         (SAVE_NAME, Event::Press) if editing_name => {
             let Some(value) = browser.name_draft.clone() else {
                 toast("Le nom du dossier GIF est trop long.");
@@ -1166,14 +1231,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         return;
     }
     match (delta, event) {
-        (SEARCH, Event::Submit(value)) if browser.selection.is_none() => {
-            let Some(term) = search::query(&value) else {
-                toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
-                return BROWSER.set(Some(browser));
-            };
-            browser.term = term;
+        (SEARCH, Event::Submit(value)) if searching => {
             browser.search_draft = bounded_draft(&value);
-            browser.refresh_results();
+            return refresh_search_panel(browser);
         }
         (FOLDERS, Event::Press) if browser.selection.is_none() => browser.management = Some(FolderPage::List(0)),
         (SHOW_ALL, Event::Press) if browser.selection.is_none() && browser.folder.is_some() => {
@@ -1285,6 +1345,10 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
+                key: LIVE_SEARCH.to_owned(), title: "Rechercher pendant la saisie".to_owned(),
+                description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+            },
+            Spec {
                 key: OPEN_BUTTON.to_owned(), title: "Parcourir mes GIF favoris".to_owned(),
                 description: None, kind: Kind::Button(None),
             },
@@ -1304,7 +1368,7 @@ impl Plugin for MidnightcordFavoriteGifSearch {
     }
 
     async fn setting_changed(key: String, _value: Value) {
-        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS) { close(); }
+        if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS | LIVE_SEARCH) { close(); }
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
         if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
     }
@@ -1335,6 +1399,18 @@ impl Plugin for MidnightcordFavoriteGifSearch {
             }
         }
         dispatch(tag, event, place).await;
+    }
+
+    async fn deferred(tag: u32, ticket: u64) {
+        if tag != REFRESH_RESULTS { return; }
+        let Ok(requested) = u32::try_from(ticket) else { return; };
+        sleep(SEARCH_DELAY_MS).await;
+        let Some(mut browser) = BROWSER.take() else { return; };
+        if active_scope() != Some(browser.scope) { return; }
+        if browser.page.as_mut().is_some_and(|page| page.tag == requested && page.refresh.finish(requested)) {
+            return refresh_search_panel(browser);
+        }
+        BROWSER.set(Some(browser));
     }
 
     async fn gif_action(tag: u32, gif: PickedGif) {

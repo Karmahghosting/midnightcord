@@ -2,6 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::mentions::{Entry, Kind, PAGE_SIZE, Position, Scope, Session, valid_edit_timestamp};
+use crate::relationship_plugin as relationships;
 use crate::timestamp::current_civil_time;
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use std::cell::{Cell, RefCell};
@@ -304,21 +305,23 @@ struct MidnightcordEventLogs;
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [gateway],
-    description: "Garde les mentions directes vérifiées du salon actif dans un journal temporaire.",
+    description: "Journaux temporaires des mentions du salon actif et des changements de relations Discord.",
     version: "0.1.0",
     author: "Midnightcord",
     enabled: false,
 )]
 impl Plugin for MidnightcordEventLogs {
     async fn init() -> Result<(), String> {
-        define(&[
+        let mut settings = vec![
             Spec {
                 key: ENABLED.to_owned(), title: "Activer le journal des mentions".to_owned(),
                 description: None, kind: SettingKind::Switch(SwitchSpec { default: false, holds: None }),
             },
             Spec { key: OPEN.to_owned(), title: "Ouvrir le journal des mentions".to_owned(), description: None, kind: SettingKind::Button(None) },
             Spec { key: STOP.to_owned(), title: "Arrêter le journal des mentions".to_owned(), description: None, kind: SettingKind::Button(None) },
-        ]);
+        ];
+        settings.extend(relationships::settings());
+        define(&settings);
         ENABLE.set(matches!(get(ENABLED), Value::Switch(true)));
         let action = add_message_action(MESSAGE_MENU, &MessageAction {
             row: Choice { label: TITLE.to_owned(), icon: None, danger: false },
@@ -329,6 +332,7 @@ impl Plugin for MidnightcordEventLogs {
     }
 
     async fn setting_changed(key: String, _value: Value) {
+        if key == relationships::ENABLED { relationships::stop(); }
         if key == ENABLED {
             ENABLE.set(matches!(get(ENABLED), Value::Switch(true)));
             if !ENABLE.get() { stop(); }
@@ -339,13 +343,18 @@ impl Plugin for MidnightcordEventLogs {
         match key.as_str() {
             OPEN => start().await,
             STOP => stop(),
+            relationships::OPEN => relationships::open().await,
             _ => {}
         }
     }
 
-    async fn account_switched(_user: u64) { stop(); }
+    async fn account_switched(user: u64) {
+        stop();
+        relationships::account_switched(user);
+    }
 
-    async fn deferred(tag: u32, _id: u64) {
+    async fn deferred(tag: u32, id: u64) {
+        if tag == relationships::WATCH { return relationships::watch(id).await; }
         if scope_for(tag).is_some() { host::sleep(1_000).await; }
         if scope_for(tag).is_some() {
             host::defer(tag, 0);
@@ -354,7 +363,10 @@ impl Plugin for MidnightcordEventLogs {
         }
     }
 
-    async fn gateway_event(tag: u32, payload: &Payload) { event(tag, payload).await; }
+    async fn gateway_event(tag: u32, payload: &Payload) {
+        if tag == relationships::SIGNAL { return relationships::observe(payload).await; }
+        event(tag, payload).await;
+    }
 
     fn action_visible(tag: u32, message: &Message) -> bool {
         tag == MESSAGE_MENU && log_tag().and_then(scope_for).is_some_and(|scope| {
@@ -373,6 +385,7 @@ impl Plugin for MidnightcordEventLogs {
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if tag >= 0x8000_0000 { return relationships::ui_event(tag, event); }
         let view = VIEW.with_borrow(|slot| {
             let view = slot.as_ref()?;
             let offset = tag.checked_sub(view.tag).filter(|offset| *offset < VIEW_TAGS)?;

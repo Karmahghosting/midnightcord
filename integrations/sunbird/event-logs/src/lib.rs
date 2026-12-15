@@ -11,3 +11,9 @@ mod timestamp;
 
 #[cfg(target_arch = "wasm32")]
 mod plugin;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod relations;
+
+#[cfg(target_arch = "wasm32")]
+mod relationship_plugin;

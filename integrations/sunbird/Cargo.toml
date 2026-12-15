@@ -16,6 +16,7 @@ members = [
     "favourite-anything",
     "friendship-ranks",
     "gif-paste",
+    "google-that",
     "home-typing",
     "icon-viewer",
     "message-click-actions",

@@ -236,6 +236,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-google-that"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-home-typing"
 version = "0.1.0"
 dependencies = [

@@ -1,5 +1,46 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+pub const TAGS_PER_PAGE: u32 = 64;
+pub const PREVIOUS: u32 = 2;
+pub const NEXT: u32 = 3;
+pub const FIRST_ROW: u32 = 8;
+pub const MAX_RESULT_ROWS: usize = 6;
+
+pub struct ResultTags {
+    pub base: u32,
+    pub rows: usize,
+}
+
+pub fn page_delta(base: u32, results: Option<&ResultTags>, event: u32) -> Option<u32> {
+    if let Some(results) = results {
+        if let Some(delta) = event.checked_sub(results.base)
+            && (matches!(delta, PREVIOUS | NEXT) || (FIRST_ROW..FIRST_ROW + results.rows as u32).contains(&delta))
+        {
+            return Some(delta);
+        }
+    }
+    let delta = event.checked_sub(base).filter(|&delta| delta < TAGS_PER_PAGE)?;
+    if results.is_some() && (matches!(delta, PREVIOUS | NEXT) || (FIRST_ROW..FIRST_ROW + MAX_RESULT_ROWS as u32).contains(&delta)) {
+        return None;
+    }
+    Some(delta)
+}
+
+#[derive(Default)]
+pub struct SearchRefresh(Option<u32>);
+
+impl SearchRefresh {
+    pub fn request(&mut self, page: u32) -> bool {
+        self.0.replace(page) != Some(page)
+    }
+
+    pub fn finish(&mut self, page: u32) -> bool {
+        if self.0 != Some(page) { return false; }
+        self.0 = None;
+        true
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Destination {
     Search,
@@ -28,6 +69,33 @@ impl<T: Copy> Shortcut<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_results_reject_queued_clicks_without_replacing_the_search_page() {
+        let page = 64;
+        let old = ResultTags { base: 128, rows: 4 };
+        let found = ResultTags { base: 192, rows: 1 };
+        assert_eq!(page_delta(page, Some(&old), old.base + FIRST_ROW + 2), Some(FIRST_ROW + 2));
+        assert_eq!(page_delta(page, Some(&found), old.base + FIRST_ROW + 2), None);
+        assert_eq!(page_delta(page, Some(&found), old.base + NEXT), None);
+        assert_eq!(page_delta(page, Some(&found), page + FIRST_ROW), None);
+        assert_eq!(page_delta(page, Some(&found), found.base + FIRST_ROW), Some(FIRST_ROW));
+        assert_eq!(page_delta(page, Some(&found), found.base + FIRST_ROW + 1), None);
+        assert_eq!(page_delta(page, Some(&found), page + 1), Some(1));
+        assert_eq!(page_delta(page, Some(&found), page), Some(0));
+    }
+
+    #[test]
+    fn typing_schedules_only_one_refresh_per_page_and_rejects_old_timers() {
+        let mut refresh = SearchRefresh::default();
+        assert!(refresh.request(64));
+        assert!(!refresh.request(64));
+        assert!(refresh.request(128));
+        assert!(!refresh.finish(64));
+        assert!(refresh.finish(128));
+        assert!(!refresh.finish(128));
+        assert!(refresh.request(128));
+    }
 
     #[test]
     fn both_shortcuts_resolve_only_their_own_current_tags_and_account() {
