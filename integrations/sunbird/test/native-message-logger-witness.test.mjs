@@ -9,9 +9,11 @@ const sql = name => readFileSync(new URL("../message-logger-native/src/" + name 
 const roomQuery = sql("scope");
 const verifiedMessage = sql("verified-message");
 const capturePolicy = sql("capture-policy");
+const mediaEvidence = sql("media-evidence");
+const disabledMedia = sql("media-disabled");
 const captureQuery = roomQuery + sql("capture-scope") + capturePolicy + "SELECT 1 AS verified FROM capture_scope";
-const query = roomQuery + sql("witness") + capturePolicy + verifiedMessage + sql("witness-result");
-const anchorQuery = roomQuery + sql("rendered-anchors") + capturePolicy + verifiedMessage + sql("rendered-anchors-result");
+const query = roomQuery + sql("witness") + capturePolicy + verifiedMessage + mediaEvidence + sql("witness-result");
+const anchorQuery = roomQuery + sql("rendered-anchors") + capturePolicy + verifiedMessage + mediaEvidence + sql("rendered-anchors-result");
 const archiveQuery = roomQuery + sql("archive-witness");
 const account = "100000000000000001";
 const channel = "100000000000000002";
@@ -36,8 +38,10 @@ function fixture(t) {
     const database = new DatabaseSync(":memory:");
     t.after(() => database.close());
     database.exec("CREATE TABLE meta(k, v); CREATE TABLE channels(k, v); CREATE TABLE messages(k, v);");
-    const statement = database.prepare(query);
-    const anchors = database.prepare(anchorQuery);
+    const statementWithoutMedia = database.prepare(query.replace(mediaEvidence, disabledMedia));
+    const anchorsWithoutMedia = database.prepare(anchorQuery.replace(mediaEvidence, disabledMedia));
+    let indexedStatement;
+    let indexedAnchors;
     const roomOnly = database.prepare(roomQuery + "SELECT 1 AS verified FROM scope");
     const capture = database.prepare(captureQuery);
     const archive = database.prepare(archiveQuery);
@@ -53,8 +57,9 @@ function fixture(t) {
         tables[table].insert.run(id, encode(value));
     };
     const inspect = ({ localAccount = account, localChannel = channel, localGuild = guild, target = message, writer = author,
-        mentions = "0", rules = policy(localAccount) } = {}) => {
-        const rows = statement.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer, 6: mentions, 7: rules });
+        mentions = "0", rules = policy(localAccount), media = "0" } = {}) => {
+        const reader = media === "0" ? statementWithoutMedia : (indexedStatement ??= database.prepare(query));
+        const rows = reader.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer, 6: mentions, 7: rules, 8: media });
         assert.equal(rows.length, 1);
         return { ...rows[0] };
     };
@@ -63,8 +68,9 @@ function fixture(t) {
     return {
         inspect,
         anchors(ids, { localAccount = account, localChannel = channel, localGuild = guild,
-            ignoreBots = "0", ignoreSelf = "0", mentions = "0", json = JSON.stringify(ids), rules = policy(localAccount) } = {}) {
-            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf, 7: mentions, 8: rules })
+            ignoreBots = "0", ignoreSelf = "0", mentions = "0", json = JSON.stringify(ids), rules = policy(localAccount), media = "0" } = {}) {
+            const reader = media === "0" ? anchorsWithoutMedia : (indexedAnchors ??= database.prepare(anchorQuery));
+            return reader.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf, 7: mentions, 8: rules, 9: media })
                 .map(row => ({ ...row }));
         },
         roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
@@ -80,10 +86,60 @@ function fixture(t) {
     };
 }
 
-const missing = state => ({ state, author: null, edited: null, content: null, mention: null });
-const verified = (content, revision = null, user = author, mention = null) => ({ state: "verified", author: user, edited: revision, content, mention });
-const status = id => ({ id, author: null, edited: null, content: null, mention: null });
-const anchor = (id, content, user = author, revision = null, mention = null) => ({ id, author: user, edited: revision, content, mention });
+const missing = state => ({ state, author: null, edited: null, content: null, mention: null, media: null });
+const verified = (content, revision = null, user = author, mention = null) => ({ state: "verified", author: user, edited: revision, content, mention, media: null });
+const status = id => ({ id, author: null, edited: null, content: null, mention: null, media: null });
+const anchor = (id, content, user = author, revision = null, mention = null) => ({ id, author: user, edited: revision, content, mention, media: null });
+
+test("native media evidence emits only a typed mask when indexing is enabled", t => {
+    const f = fixture(t);
+    const image = { id: other, filename: "image-secrète.png", content_type: "image/png", url: "https://example.invalid/att" };
+    const video = { type: "gifv", video: { url: "https://example.invalid/preview" } };
+    const enabled = { media: "1" };
+    f.message({ attachments: [image], embeds: [video], edited_timestamp: edited });
+    assert.deepEqual(f.inspect(), verified("Bonjour", edited));
+    assert.deepEqual(f.inspect(enabled), { ...verified("Bonjour", edited), media: 15 });
+    assert.deepEqual(f.anchors([message], enabled), [
+        status("verified"), { ...anchor(message, "Bonjour", author, edited), media: 15 }
+    ]);
+    f.message({ attachments: [], embeds: [] });
+    assert.deepEqual(f.inspect(enabled), { ...verified("Bonjour"), media: 0 });
+    f.message({ attachments: [] });
+    assert.deepEqual(f.inspect(enabled), verified("Bonjour"));
+    f.message({ embeds: [video], flags: 4 });
+    assert.deepEqual(f.inspect(enabled), verified("Bonjour"));
+    f.message({ attachments: [image], embeds: [video], flags: 4 });
+    assert.deepEqual(f.inspect(enabled), { ...verified("Bonjour"), media: 3 });
+    assert.deepEqual(f.inspect({ media: 1 }), missing("unverified"));
+    assert.deepEqual(f.anchors([message], { media: "on" }), [status("invalid")]);
+});
+
+test("invalid, ambiguous, expired and hidden media never receive a positive mask or a verified empty mask", t => {
+    const f = fixture(t);
+    const file = { id: other, filename: "report.pdf", content_type: "application/pdf" };
+    const enabled = { media: "1" };
+    for (const fields of [
+        { attachments: [file, { ...file, filename: "spoiler_duplicate.png" }] },
+        { attachments: [{ ...file, filename: "spoiler_image.png" }] },
+        { attachments: [{ ...file, flags: 16 }] },
+        { attachments: [{ ...file, expires_at: edited }] },
+        { attachments: [{ ...file, is_thumbnail: true }] },
+        { attachments: [{ ...file, filename: "path/part.png" }] },
+        { attachments: Array(11).fill(file) },
+        { attachments: { id: other } },
+        { embeds: [{ type: "image", spoiler: true, image: { url: "https://example.invalid/leaf" } }] },
+        { embeds: [{ type: "synthetic" }] }
+    ]) {
+        f.message({ attachments: [], embeds: [], ...fields });
+        assert.deepEqual(f.inspect(enabled), verified("Bonjour"), JSON.stringify(fields));
+    }
+    f.message({ attachments: [file], embeds: [{ type: "rich", thumbnail: { url: "https://example.invalid/thumb" } }] });
+    assert.deepEqual(f.inspect(enabled), { ...verified("Bonjour"), media: 11 });
+    f.message({ attachments: [file], hidden: true });
+    assert.deepEqual(f.inspect(enabled), missing("invalid"));
+    f.remove("messages", messageKey);
+    assert.deepEqual(f.inspect(enabled), missing("absent"));
+});
 
 test("the native capture policy checks the active room, guild and cached parent on every witness", t => {
     const f = fixture(t);

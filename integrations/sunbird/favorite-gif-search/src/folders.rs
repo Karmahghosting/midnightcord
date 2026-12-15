@@ -22,6 +22,7 @@ pub struct Folder {
     pub name: String,
     pub urls: Vec<String>,
     dates: Dates,
+    saved: Vec<Gif>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,7 +194,9 @@ pub fn read_import(raw: &str, account: u64) -> Result<Vec<ImportedFolder>, Error
                 let folder_name = row.get("name").and_then(serde_json::Value::as_str).and_then(name).ok_or(Error::Invalid)?;
                 let urls = row.get("urls").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
                 if urls.iter().any(|url| !url.is_string()) { return Err(Error::Invalid); }
-                read_imported_folder(folder_name, Dates::from_json(row), urls.len(), urls.iter().map(serde_json::Value::as_str))
+                let mut imported = read_imported_folder(folder_name, Dates::from_json(row), urls.len(), urls.iter().map(serde_json::Value::as_str))?;
+                imported.folder.saved = read_saved(row, &imported.folder.urls)?;
+                Ok(imported)
             }).collect()
         }
         _ => Err(Error::Invalid),
@@ -208,7 +211,23 @@ fn read_imported_folder<'a>(
     let urls: Vec<_> = urls.flatten().filter_map(search::canonical_public_url)
         .filter(|url| seen.insert(url.clone())).collect();
     let skipped = count - urls.len();
-    Ok(ImportedFolder { folder: Folder { name, urls, dates }, skipped })
+    Ok(ImportedFolder { folder: Folder { name, urls, dates, saved: Vec::new() }, skipped })
+}
+
+fn read_saved(row: &serde_json::Value, urls: &[String]) -> Result<Vec<Gif>, Error> {
+    let Some(rows) = row.get("savedGifs") else { return Ok(Vec::new()); };
+    let rows = rows.as_array().ok_or(Error::Invalid)?;
+    if rows.len() > urls.len() { return Err(Error::Invalid); }
+    let members: HashSet<_> = urls.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    rows.iter().map(|row| {
+        let url = row.get("url").and_then(serde_json::Value::as_str).ok_or(Error::Invalid)?;
+        if !members.contains(url) || !seen.insert(url) { return Err(Error::Invalid); }
+        let src = row.get("src").and_then(serde_json::Value::as_str);
+        let dimension = |key| row.get(key).and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()).ok_or(Error::Invalid);
+        Gif::from_picker(url, src, dimension("width")?, dimension("height")?).ok_or(Error::Invalid)
+    }).collect()
 }
 
 impl Folders {
@@ -245,7 +264,9 @@ impl Folders {
             let urls = row.get("urls").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
             if urls.len() > MAX_GIFS { return Err(Error::Full); }
             let urls: Option<Vec<_>> = urls.iter().map(|url| url.as_str().map(str::to_owned)).collect();
-            Ok(Folder { name, urls: urls.ok_or(Error::Invalid)?, dates: Dates::from_json(row) })
+            let urls = urls.ok_or(Error::Invalid)?;
+            let saved = read_saved(row, &urls)?;
+            Ok(Folder { name, urls, dates: Dates::from_json(row), saved })
         }).collect();
         Self::from_storage(folders?)
     }
@@ -266,7 +287,11 @@ impl Folders {
                 return Err(Error::Full);
             }
             let mut urls = HashSet::new();
-            if folder.urls.iter().any(|url| !search::normalized_public_url(url) || !urls.insert(url)) {
+            if folder.urls.iter().any(|url| !search::normalized_public_url(url) || !urls.insert(url.as_str())) {
+                return Err(Error::Invalid);
+            }
+            let mut saved = HashSet::new();
+            if folder.saved.iter().any(|gif| !urls.contains(gif.url()) || !saved.insert(gif.url())) {
                 return Err(Error::Invalid);
             }
         }
@@ -299,7 +324,30 @@ impl Folders {
             return Err(Error::Full);
         }
         let name = self.checked_name(input, None)?;
-        Ok(Folder { name, urls: Vec::new(), dates: Dates::default() })
+        Ok(Folder { name, urls: Vec::new(), dates: Dates::default(), saved: Vec::new() })
+    }
+
+    pub fn save_gif(&mut self, index: usize, gif: Gif, now: u64) -> Result<(), Error> {
+        let folder = self.0.get_mut(index).ok_or(Error::FolderChanged)?;
+        folder.save_gif(gif, now)
+    }
+
+    pub fn create_with_gif(&mut self, input: &str, gif: Gif, now: u64) -> Result<usize, Error> {
+        let mut folder = self.draft(input)?;
+        folder.dates = Dates::new(now);
+        folder.save_gif(gif, now)?;
+        let index = self.0.len();
+        self.0.push(folder);
+        Ok(index)
+    }
+
+    pub fn remove_saved(&mut self, index: usize, url: &str, now: u64) -> Result<(), Error> {
+        let folder = self.0.get_mut(index).ok_or(Error::FolderChanged)?;
+        if !folder.is_saved(url) { return Err(Error::FolderChanged); }
+        folder.urls.retain(|entry| entry != url);
+        folder.saved.retain(|entry| entry.url() != url);
+        folder.dates.update(now);
+        Ok(())
     }
 
     pub fn create_selected(&mut self, draft: &Selection, current: &[Gif], now: u64) -> Result<usize, Error> {
@@ -372,7 +420,7 @@ impl Folders {
     pub fn remove_missing(&mut self, folder: usize, url: &str, native: &[Gif], now: u64) -> Result<(), Error> {
         let folder = self.0.get_mut(folder).ok_or(Error::FolderChanged)?;
         let index = folder.urls.iter().position(|saved| saved == url).ok_or(Error::FolderChanged)?;
-        if native.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritePresent); }
+        if folder.is_saved(url) || native.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritePresent); }
         folder.urls.remove(index);
         folder.dates.update(now);
         Ok(())
@@ -385,6 +433,7 @@ impl Folders {
         let folder = self.0.get_mut(index).ok_or(Error::Invalid)?;
         if let Some(at) = folder.urls.iter().position(|saved| saved == url) {
             folder.urls.remove(at);
+            folder.saved.retain(|gif| gif.url() != url);
         } else {
             if folder.urls.len() >= MAX_GIFS {
                 return Err(Error::Full);
@@ -415,6 +464,7 @@ impl Folders {
         }
         selection.verify(current)?;
         folder.urls.retain(|url| !selection.removed.contains(url));
+        folder.saved.retain(|gif| !selection.removed.contains(gif.url()));
         folder.urls.extend(selection.added.iter().cloned());
         if selection.changed() { folder.dates.update(now); }
         Ok(())
@@ -428,7 +478,10 @@ impl Folders {
         if !current.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritesChanged); }
         let append = !destination.urls.iter().any(|saved| saved == url);
         if append && destination.urls.len() >= MAX_GIFS { return Err(Error::Full); }
-        if append {
+        if let Some(gif) = origin.saved.iter().find(|saved| saved.url() == url).cloned() {
+            if !destination.is_saved(url) { self.0[target].save_gif(gif, now)?; }
+            self.0[source].saved.retain(|gif| gif.url() != url);
+        } else if append {
             self.0[target].urls.push(url.to_owned());
             self.0[target].dates.update(now);
         }
@@ -439,13 +492,17 @@ impl Folders {
 
     pub fn to_datastore_backup(&self, account: u64) -> Result<String, Error> {
         if account < 10_000_000_000_000_000 || self.0.is_empty() { return Err(Error::Invalid); }
-        let folders: Vec<_> = self.0.iter().enumerate().map(|(index, folder)| serde_json::json!({
-            "id": format!("sunbird-{index}"),
-            "name": folder.name,
-            "urls": folder.urls,
-            "createdAt": folder.dates.created,
-            "lastUpdated": folder.dates.modified,
-        })).collect();
+        let folders: Vec<_> = self.0.iter().enumerate().map(|(index, folder)| {
+            let mut row = serde_json::json!({
+                "id": format!("sunbird-{index}"),
+                "name": folder.name,
+                "urls": folder.urls,
+                "createdAt": folder.dates.created,
+                "lastUpdated": folder.dates.modified,
+            });
+            if !folder.saved.is_empty() { row["savedGifs"] = folder.saved_json(); }
+            row
+        }).collect();
         let key = format!("midnightcord-gif-folders-v1:{account}");
         let backup = serde_json::json!({ "dataStore": [[key, { "version": 1, "folders": folders, "bindings": [] }]] }).to_string();
         if backup.len() > MAX_IMPORT_BYTES { return Err(Error::Full); }
@@ -455,7 +512,8 @@ impl Folders {
     pub fn to_storage(&self) -> Result<String, Error> {
         let parts = self.0.iter().map(|folder| {
             let urls = folder.urls.iter().map(|url| quote(url)).collect::<Vec<_>>().join(",");
-            format!(r#"{{"name":{},"urls":[{urls}]{}}}"#, quote(&folder.name), folder.dates.json_fields())
+            let saved = if folder.saved.is_empty() { String::new() } else { format!(r#","savedGifs":{}"#, folder.saved_json()) };
+            format!(r#"{{"name":{},"urls":[{urls}]{}}}"#, quote(&folder.name), folder.dates.json_fields() + &saved)
         }).collect::<Vec<_>>().join(",");
         let text = format!(r#"{{"version":1,"folders":[{parts}]}}"#);
         if text.len() > MAX_STORAGE_BYTES {
@@ -544,6 +602,38 @@ impl Selection {
 }
 
 impl Folder {
+    pub fn is_saved(&self, url: &str) -> bool { self.saved.iter().any(|gif| gif.url() == url) }
+
+    fn save_gif(&mut self, gif: Gif, now: u64) -> Result<(), Error> {
+        if let Some(existing) = self.saved.iter_mut().find(|existing| existing.url() == gif.url()) {
+            if *existing != gif {
+                *existing = gif;
+                self.dates.update(now);
+            }
+            return Ok(());
+        }
+        if !self.urls.iter().any(|url| url == gif.url()) {
+            if self.urls.len() == MAX_GIFS { return Err(Error::Full); }
+            self.urls.push(gif.url().to_owned());
+        }
+        self.saved.push(gif);
+        self.dates.update(now);
+        Ok(())
+    }
+
+    fn saved_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.saved.iter().map(|gif| {
+            let (width, height) = gif.dimensions();
+            serde_json::json!({ "url": gif.url(), "src": gif.preview_url(), "width": width, "height": height })
+        }).collect())
+    }
+
+    pub fn append_saved(&self, visible: &mut Vec<Gif>) {
+        let native: HashSet<_> = visible.iter().map(Gif::url).collect();
+        let missing: Vec<_> = self.saved.iter().filter(|gif| !native.contains(gif.url())).cloned().collect();
+        visible.extend(missing);
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn created_at(&self) -> Option<u64> { self.dates.created }
 
@@ -551,8 +641,10 @@ impl Folder {
     pub fn modified_at(&self) -> Option<u64> { self.dates.last_change() }
 
     pub fn missing_indices(&self, native: &[Gif]) -> Vec<usize> {
-        let available: HashSet<_> = native.iter().map(Gif::url).collect();
-        self.urls.iter().enumerate().filter_map(|(index, url)| (!available.contains(url.as_str())).then_some(index)).collect()
+        let available: HashSet<_> = native.iter().chain(&self.saved).map(Gif::url).collect();
+        self.urls.iter().enumerate().filter_map(|(index, url)| {
+            (!available.contains(url.as_str())).then_some(index)
+        }).collect()
     }
 
     pub fn can_toggle(&self, url: &str) -> bool {
@@ -565,11 +657,12 @@ impl Folder {
     }
 
     pub fn to_gif_collections(&self, favorites: &[Gif]) -> Option<String> {
-        let mut selected = search::results(favorites, "", search::Mode::default());
-        self.visible_results(favorites, &mut selected);
-        let visible: Vec<_> = selected.into_iter().filter_map(|index| {
-            let gif = &favorites[index];
-            Some((gif.url(), gif.share_preview()?))
+        let members: HashSet<_> = self.urls.iter().map(String::as_str).collect();
+        let mut exported = HashSet::new();
+        let visible: Vec<_> = favorites.iter().chain(&self.saved).filter_map(|gif| {
+            if !members.contains(gif.url()) { return None; }
+            let preview = gif.share_preview()?;
+            exported.insert(gif.url()).then_some((gif.url(), preview))
         }).collect();
         let (_, (cover_url, _, _, cover_format)) = *visible.last()?;
         let rows = visible.into_iter().enumerate().map(|(index, (url, (src, width, height, format)))| {
@@ -591,6 +684,67 @@ mod tests {
     fn gif(leaf: &str) -> Gif {
         let link = format!("https://example.com/{leaf}");
         Gif::new(&link, "https://gif.fxtwitter.com/tweet_video/Test.webp", 720, 480).unwrap()
+    }
+
+    #[test]
+    fn picker_gifs_stay_visible_after_reload_and_round_trip_through_an_account_backup() {
+        let account = 100_000_000_000_000_001;
+        let mut folders = Folders::default();
+        let native = gif("already-starred");
+        let added = gif("shared-dog");
+        let index = folders.create_with_gif("Chiens", added.clone(), 42).unwrap();
+        let reference = folders.create("Autre", Some(added.url()), 43).unwrap();
+        let stored = Folders::read(&folders.to_storage().unwrap()).unwrap();
+        assert_eq!(stored, folders);
+
+        let mut visible = vec![native];
+        stored.0[index].append_saved(&mut visible);
+        let mut results = search::results(&visible, "dog", search::Mode::Path);
+        stored.0[index].visible_results(&visible, &mut results);
+        assert_eq!(results, vec![1]);
+        assert_eq!(visible[1], added);
+        assert!(stored.0[index].missing_indices(&[]).is_empty());
+        assert_eq!(stored.0[reference].missing_indices(&[]), vec![0]);
+        assert!(stored.0[index].to_gif_collections(&[]).unwrap().contains(added.url()));
+
+        let backup = stored.to_datastore_backup(account).unwrap();
+        let imported = read_import(&backup, account).unwrap();
+        assert_eq!(imported[index].folder, stored.0[index]);
+        assert!(read_import(&backup, account + 1).is_err());
+    }
+
+    #[test]
+    fn saving_or_removing_a_picked_gif_does_not_change_other_folder_memberships() {
+        let mut folders = Folders::default();
+        let selected = gif("selected");
+        let first = folders.create("Premier", Some(selected.url()), 42).unwrap();
+        let second = folders.create("Autre", Some(selected.url()), 42).unwrap();
+        folders.save_gif(first, selected.clone(), 43).unwrap();
+        folders.save_gif(first, selected.clone(), 44).unwrap();
+        let mut visible = vec![selected.clone()];
+        folders.0[first].append_saved(&mut visible);
+        assert_eq!(visible, vec![selected.clone()]);
+        assert_eq!(folders.0[first].urls.len(), 1);
+        assert_eq!(folders.0[first].dates.modified, Some(43));
+
+        assert_eq!(folders.remove_missing(first, selected.url(), &[], 45), Err(Error::FavoritePresent));
+        folders.remove_saved(first, selected.url(), 46).unwrap();
+        assert!(folders.0[first].urls.is_empty());
+        assert!(folders.0[first].saved.is_empty());
+        assert_eq!(folders.0[second].urls, vec![selected.url()]);
+        assert_eq!(visible[0], selected);
+    }
+
+    #[test]
+    fn picked_gif_storage_rejects_bad_links_and_ignores_unapproved_preview_origins() {
+        let link = "https://tenor.com/view/dog";
+        assert!(Gif::from_picker("https://127.0.0.1/a", None, 1, 1).is_none());
+        assert!(Gif::from_picker("https://cdn.discordapp.com/attachments/1/2/private.gif?ex=3&is=4&hm=secret", None, 1, 1).is_none());
+        let approved = Gif::from_picker(link, Some("https://internal.example/dog.gif"), u32::MAX, 42).unwrap();
+        assert!(approved.preview_url().is_none());
+        assert_eq!(approved.dimensions(), (16_384, 42));
+        let orphan = r#"{"version":1,"folders":[{"name":"Chiens","urls":["https://tenor.com/view/cat"],"savedGifs":[{"url":"https://tenor.com/view/dog","width":42,"height":42}]}]}"#;
+        assert_eq!(Folders::read(orphan), Err(Error::Invalid));
     }
 
     #[test]
@@ -698,9 +852,9 @@ mod tests {
         let missing = gif("removed-from-discord-before-opening");
         let folder = Folder {
             name: "Animaux".into(), urls: vec![gif_rows[0].url().into(), missing.url().into(), gif_rows[3].url().into()],
-            dates: Dates::default(),
+            dates: Dates::default(), saved: Vec::new(),
         };
-        let other = Folder { name: "Autre".into(), urls: vec![gif_rows[1].url().into()], dates: Dates::default() };
+        let other = Folder { name: "Autre".into(), urls: vec![gif_rows[1].url().into()], dates: Dates::default(), saved: Vec::new() };
         let mut stored = Folders::from_storage(vec![folder.clone(), other.clone()]).unwrap();
         let mut selection = Selection::new(&folder, &gif_rows, mode);
         assert_eq!(selection.len(), 3);
@@ -771,7 +925,7 @@ mod tests {
     fn bulk_selection_rejects_stale_native_membership_and_changed_folder_atomically() {
         let mode = search::Mode::Url;
         let edit_snapshot = [gif("original"), gif("to-add")];
-        let folder = Folder { name: "Exemple".into(), urls: vec![edit_snapshot[0].url().into()], dates: Dates::default() };
+        let folder = Folder { name: "Exemple".into(), urls: vec![edit_snapshot[0].url().into()], dates: Dates::default(), saved: Vec::new() };
         let mut stored = Folders::from_storage(vec![folder.clone()]).unwrap();
         let mut selection = Selection::new(&folder, &edit_snapshot, mode);
         selection.toggle_row(0, 2, &edit_snapshot, mode).unwrap();
@@ -791,7 +945,7 @@ mod tests {
     fn selected_only_clamps_the_page_and_undo_preserves_folder_order() {
         let mode = search::Mode::Path;
         let gif_rows = [gif("alpha"), gif("bravo"), gif("charlie")];
-        let folder = Folder { name: "Exemple".into(), urls: gif_rows.iter().map(|gif| gif.url().into()).collect(), dates: Dates::default() };
+        let folder = Folder { name: "Exemple".into(), urls: gif_rows.iter().map(|gif| gif.url().into()).collect(), dates: Dates::default(), saved: Vec::new() };
         let mut selection = Selection::new(&folder, &gif_rows, mode);
         selection.toggle_selected_only(&gif_rows, mode);
         selection.offset = 2;
@@ -811,7 +965,7 @@ mod tests {
     fn bulk_selection_capacity_includes_saved_references_missing_from_discord() {
         let mode = search::Mode::Path;
         let urls: Vec<_> = (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect();
-        let folder = Folder { name: "Plein".into(), urls, dates: Dates::default() };
+        let folder = Folder { name: "Plein".into(), urls, dates: Dates::default(), saved: Vec::new() };
         let available = [gif("0"), gif("new")];
         let mut selection = Selection::new(&folder, &available, mode);
         assert_eq!(selection.toggle_row(1, 2, &available, mode), Err(Error::Full));
@@ -834,7 +988,7 @@ mod tests {
         let unsupported = Gif::new("https://example.com/unsupported", "", 0, 0).unwrap();
         let folder = Folder {
             name: "Sélection".to_owned(), urls: vec![alpha.url().to_owned(), absent.url().to_owned(), unsupported.url().to_owned()],
-            dates: Dates::default(),
+            dates: Dates::default(), saved: Vec::new(),
         };
         let export = folder.to_gif_collections(&[bravo, alpha, unsupported]).unwrap();
         assert!(export.contains(r#""type":"Category","name":"gc:Sélection""#));
@@ -880,9 +1034,9 @@ mod tests {
         let charlie = gif("charlie");
         let missing = "https://example.com/absent";
         let mut folders = Folders::from_storage(vec![
-            Folder { name: "Premier".into(), urls: vec![missing.into(), alpha.url().into()], dates: Dates::default() },
-            Folder { name: "Second".into(), urls: vec![bravo.url().into()], dates: Dates::default() },
-            Folder { name: "Autre".into(), urls: vec![alpha.url().into(), charlie.url().into()], dates: Dates::default() },
+            Folder { name: "Premier".into(), urls: vec![missing.into(), alpha.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Second".into(), urls: vec![bravo.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Autre".into(), urls: vec![alpha.url().into(), charlie.url().into()], dates: Dates::default(), saved: Vec::new() },
         ]).unwrap();
         let available = [alpha, bravo, charlie];
         let url = available[0].url();
@@ -899,8 +1053,8 @@ mod tests {
     fn a_rejected_move_leaves_the_source_and_destination_intact() {
         let alpha = gif("alpha");
         let mut folders = Folders::from_storage(vec![
-            Folder { name: "Source".into(), urls: vec![alpha.url().into()], dates: Dates::default() },
-            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect(), dates: Dates::default() },
+            Folder { name: "Source".into(), urls: vec![alpha.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect(), dates: Dates::default(), saved: Vec::new() },
         ]).unwrap();
         let original = folders.clone();
         assert_eq!(folders.move_gif(0, 0, alpha.url(), std::slice::from_ref(&alpha), NO_DATE), Err(Error::Invalid));
@@ -915,9 +1069,9 @@ mod tests {
         let alpha = gif("alpha");
         let bravo = gif("bravo");
         let mut folders = Folders::from_storage(vec![
-            Folder { name: "Premier".into(), urls: vec![alpha.url().into(), bravo.url().into()], dates: Dates::default() },
-            Folder { name: "Second".into(), urls: vec![bravo.url().into()], dates: Dates::default() },
-            Folder { name: "Autre".into(), urls: vec![alpha.url().into()], dates: Dates::default() },
+            Folder { name: "Premier".into(), urls: vec![alpha.url().into(), bravo.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Second".into(), urls: vec![bravo.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Autre".into(), urls: vec![alpha.url().into()], dates: Dates::default(), saved: Vec::new() },
         ]).unwrap();
 
         folders.arrange_gif(alpha.url(), &BTreeSet::from([0, 1]), std::slice::from_ref(&alpha), NO_DATE).unwrap();
@@ -932,8 +1086,8 @@ mod tests {
         let alpha = gif("alpha");
         let similar = gif("alpha-similar");
         let mut folders = Folders::from_storage(vec![
-            Folder { name: "Source".into(), urls: vec![alpha.url().into()], dates: Dates::default() },
-            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect(), dates: Dates::default() },
+            Folder { name: "Source".into(), urls: vec![alpha.url().into()], dates: Dates::default(), saved: Vec::new() },
+            Folder { name: "Plein".into(), urls: (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect(), dates: Dates::default(), saved: Vec::new() },
         ]).unwrap();
         let original = folders.clone();
         let favorites = std::slice::from_ref(&alpha);
@@ -1027,7 +1181,7 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_stored_lists_and_caps_serialized_bytes() {
-        let mut input = Folder { name: "Chats".into(), urls: vec!["https://internal.test/gif".into()], dates: Dates::default() };
+        let mut input = Folder { name: "Chats".into(), urls: vec!["https://internal.test/gif".into()], dates: Dates::default(), saved: Vec::new() };
         assert_eq!(Folders::from_storage(vec![input.clone()]), Err(Error::Invalid));
         input.urls = vec!["https://example.com/one".into(); 2];
         assert_eq!(Folders::from_storage(vec![input.clone()]), Err(Error::Invalid));

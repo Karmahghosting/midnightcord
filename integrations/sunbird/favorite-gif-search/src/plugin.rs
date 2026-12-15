@@ -14,7 +14,7 @@ use super::{
 };
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use sunbird::plugin::{
     discord::{FavoritesError, favorite_gifs},
     host::{current_user, defer, local_offset, now, sleep},
@@ -33,6 +33,7 @@ const TITLE: &str = "GIF favoris Discord";
 const PICKER_BUTTON: &str = "favoriteGifSearchPicker";
 const PICKER_FOLDERS_BUTTON: &str = "favoriteGifSearchPickerFolders";
 const PICKER_FOLDER_ACTION: &str = "favoriteGifSearchFolderMenu";
+const PICKER_SAVE_ACTION: &str = "favoriteGifSearchSaveLocalMenu";
 const PICKER_COPY_ACTION: &str = "favoriteGifSearchCopyLinkMenu";
 const OPEN_BUTTON: &str = "favoriteGifSearchOpen";
 const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
@@ -84,6 +85,8 @@ const OPEN_RESET: u32 = 48;
 const CONFIRM_RESET: u32 = 49;
 const TOGGLE_INSERT_ON_CLICK: u32 = 50;
 const CREATE_WITH_GIFS: u32 = 51;
+const OPEN_REMOVE_SAVED: u32 = 52;
+const CONFIRM_REMOVE_SAVED: u32 = 53;
 const FAVORITES_WRITE_ERROR: &str = "Impossible de vérifier les GIF favoris avant de modifier le dossier.";
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
@@ -104,11 +107,11 @@ struct RenderedResults {
     valid: bool,
 }
 
-#[derive(Clone, Copy)]
 enum OpenView<'a> {
     Results,
     Folders,
     PickerFavorite(&'a str),
+    PickerSave(Gif),
 }
 
 struct PickerGifAction {
@@ -126,6 +129,7 @@ struct Browser {
     scope: Scope,
     library_available: bool,
     collection: Vec<Gif>,
+    native_count: usize,
     matches: Vec<usize>,
     term: String,
     search_draft: Option<String>,
@@ -143,6 +147,7 @@ struct Browser {
     management: Option<FolderPage>,
     editor: Option<Editor>,
     pending_folders: BTreeSet<usize>,
+    pending_gif: Option<Gif>,
     import: Option<FolderImport>,
     page: Option<Page>,
 }
@@ -151,6 +156,9 @@ struct Browser {
 enum FolderPage {
     List(usize),
     AddFavorite { gif: usize, offset: usize },
+    SaveLocal(usize),
+    NameLocal(usize),
+    RemoveLocal(usize),
     Move { gif: usize, offset: usize },
     MoveConfirm { gif: usize, offset: usize, target: usize },
     Name { rename: Option<usize>, gif: Option<usize> },
@@ -248,7 +256,8 @@ fn picker_gif_actions() {
     PICKER_ACTIONS.take();
     let Some(account) = current_user().filter(|&id| id != 0) else { return; };
     let actions = [
-        (PICKER_FOLDER_ACTION, true, "Ranger dans un dossier GIF", Some(Icon::Mana("Gif".to_owned())), GifActionDestination::Arrange),
+        (PICKER_FOLDER_ACTION, true, "Organiser ce favori GIF", Some(Icon::Mana("Gif".to_owned())), GifActionDestination::Arrange),
+        (PICKER_SAVE_ACTION, true, "Enregistrer dans un dossier GIF", Some(Icon::Mana("Gif".to_owned())), GifActionDestination::SaveLocal),
         (PICKER_COPY_ACTION, false, "Copier le lien du GIF", None, GifActionDestination::CopyLink),
     ];
     let mut registered = Vec::new();
@@ -316,7 +325,8 @@ impl Browser {
         let mode = search_mode();
         let matches = search::results(&collection, "", mode);
         Self {
-            scope, library_available, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
+            scope, library_available, native_count: collection.len(), collection, matches,
+            term: String::new(), search_draft: Some(String::new()), name_draft: None,
             mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
             live_search: !matches!(get(LIVE_SEARCH), Value::Switch(false)),
             insert_on_click: matches!(get(INSERT_ON_CLICK), Value::Switch(true)),
@@ -326,7 +336,7 @@ impl Browser {
             },
             folder_descending: matches!(get(FOLDER_DESCENDING), Value::Switch(true)),
             offset: 0, selection: None, folders, folder: None,
-            management: None, editor: None, pending_folders: BTreeSet::new(), import: None, page: None,
+            management: None, editor: None, pending_folders: BTreeSet::new(), pending_gif: None, import: None, page: None,
         }
     }
 
@@ -360,6 +370,10 @@ impl Browser {
     }
 
     fn refresh_results(&mut self) {
+        self.collection.truncate(self.native_count);
+        if let Some(folder) = self.folder.and_then(|index| self.folders.as_ref()?.0.get(index)) {
+            folder.append_saved(&mut self.collection);
+        }
         self.matches = self.find_results(&self.term);
         self.offset = 0;
         self.selection = None;
@@ -371,9 +385,16 @@ impl Browser {
         self.refresh_results();
     }
 
-    fn update_folder_information(&mut self, favorites: Vec<Gif>, offset: usize) {
+    fn replace_favorites(&mut self, favorites: Vec<Gif>) {
         self.library_available = true;
+        self.native_count = favorites.len();
         self.collection = favorites;
+    }
+
+    fn native_favorites(&self) -> &[Gif] { &self.collection[..self.native_count] }
+
+    fn update_folder_information(&mut self, favorites: Vec<Gif>, offset: usize) {
+        self.replace_favorites(favorites);
         self.refresh_results();
         if let Some(folder) = self.selected_folder() {
             let count = folder.missing_indices(&self.collection).len();
@@ -394,6 +415,28 @@ impl Browser {
         self.folder = None;
         self.management = Some(FolderPage::List(0));
         self.refresh_results();
+    }
+
+    fn save_picked(&mut self, mut target: Option<usize>, name: &str) -> bool {
+        let Some(gif) = self.pending_gif.clone() else { return false; };
+        let time = now();
+        if !self.save_folders(|folders| match target {
+            Some(index) => folders.save_gif(index, gif, time),
+            None => folders.create_with_gif(name, gif, time).map(|index| target = Some(index)),
+        }) {
+            if matches!(self.management, Some(FolderPage::List(_))) {
+                self.management = Some(FolderPage::SaveLocal(0));
+                return true;
+            }
+            return false;
+        }
+        self.pending_gif = None;
+        self.name_draft = None;
+        self.folder = target;
+        self.management = None;
+        self.reset_search();
+        toast("GIF enregistré dans le dossier sur cet appareil.");
+        true
     }
 
     fn save_folders(&mut self, change: impl FnOnce(&mut Folders) -> Result<(), FolderError>) -> bool {
@@ -471,8 +514,9 @@ impl Browser {
 
     fn results_page(&self, tag: u32) -> Result<Page, UiError> {
         let root = column(tag)?;
+        let placeholder = if self.selected_folder().is_some() { "Rechercher dans le dossier…" } else { "Rechercher dans les favoris…" };
         root.insert(&Node::create(tag + SEARCH, &Component::Input(Input {
-            initial: self.search_draft.clone().unwrap_or_else(|| self.term.clone()), placeholder: "Rechercher dans les favoris…".to_owned(),
+            initial: self.search_draft.clone().unwrap_or_else(|| self.term.clone()), placeholder: placeholder.to_owned(),
             style: InputStyle::Search, multiline: false,
         }))?, None);
         add_button(&root, tag + SEARCH_NOW, "Rechercher")?;
@@ -486,7 +530,7 @@ impl Browser {
         root.insert(&results.node, None);
         let title = if let Some(folder) = self.selected_folder() {
             add_button(&root, tag + OPEN_FOLDER_INFO, "Informations du dossier")?;
-            add_button(&root, tag + EDIT_SELECTION, "Modifier la sélection")?;
+            if self.native_count != 0 { add_button(&root, tag + EDIT_SELECTION, "Modifier la sélection de favoris")?; }
             add_button(&root, tag + EXPORT, "Copier l’export de ce dossier")?;
             add_button(&root, tag + RENAME, "Renommer le dossier")?;
             add_button(&root, tag + DELETE, "Supprimer le dossier…")?;
@@ -515,8 +559,9 @@ impl Browser {
         let count = matches.len();
         let limit = self.page_size();
         let summary = if count == 0 {
-            if !self.library_available { "Les favoris Discord sont indisponibles. Tes dossiers sont conservés." }
-            else if self.selected_folder().is_some() && term.is_empty() { "Aucun GIF de ce dossier ne figure dans les favoris affichables." }
+            if !self.library_available && term.is_empty() { "Les favoris Discord sont indisponibles. Tes dossiers sont conservés." }
+            else if self.selected_folder().is_some() && term.is_empty() { "Aucun GIF disponible dans ce dossier." }
+            else if self.selected_folder().is_some() { "Aucun GIF du dossier ne correspond à cette recherche." }
             else if self.collection.is_empty() { "Aucun GIF dans tes favoris Discord." }
             else { "Aucun favori ne correspond à cette recherche." }.to_owned()
         } else {
@@ -613,8 +658,11 @@ impl Browser {
         if self.previews { add_image(&root, gif, 320, 240); }
         if self.scope.can_insert() { add_button(&root, tag + INSERT, "Insérer dans le brouillon")?; }
         add_button(&root, tag + COPY, "Copier le lien")?;
-        if self.folders.is_some() { add_button(&root, tag + ARRANGE, "Ranger dans un dossier")?; }
-        if self.can_move(gif) { add_button(&root, tag + MOVE, "Déplacer dans un autre dossier")?; }
+        if self.folders.is_some() && index < self.native_count { add_button(&root, tag + ARRANGE, "Organiser ce favori")?; }
+        if index < self.native_count && self.can_move(gif) { add_button(&root, tag + MOVE, "Déplacer dans un autre dossier")?; }
+        if self.selected_folder().is_some_and(|folder| folder.is_saved(gif.url())) {
+            add_button(&root, tag + OPEN_REMOVE_SAVED, "Retirer le GIF du dossier…")?;
+        }
         if gif.preview_url().is_some() { add_button(&root, tag + OPEN_PREVIEW, "Ouvrir l’aperçu public")?; }
         add_button(&root, tag + BACK, "Retour aux résultats")?;
         open(root, &gif.label(), tag)
@@ -628,6 +676,31 @@ impl Browser {
             return open(root, "Mes dossiers GIF", tag);
         };
         let title = match page {
+            FolderPage::SaveLocal(offset) => {
+                if let Some(gif) = &self.pending_gif {
+                    if self.previews { add_image(&root, gif, 144, 96); }
+                    root.insert(&label(&gif.label(), TextStyle::Heading)?, None);
+                    for (row, (_, folder)) in self.ordered_folders().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
+                        let label = format!("Enregistrer dans {}", folder.name);
+                        root.insert(&Node::create(tag + FIRST_FOLDER + row as u32, &Component::Button(Button {
+                            label, icon: None, style: ButtonStyle::Secondary, active: folder.is_saved(gif.url()),
+                            disabled: !folder.can_toggle(gif.url()),
+                        }))?, None);
+                    }
+                    if offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
+                    if offset + FOLDERS_PER_PAGE < folders.0.len() { add_button(&root, tag + NEXT, "Suivante")?; }
+                    add_button(&root, tag + CREATE, "Enregistrer dans un nouveau dossier")?;
+                }
+                "Enregistrer le GIF sur cet appareil"
+            }
+            FolderPage::RemoveLocal(index) => {
+                if let Some(folder) = self.selected_folder()
+                    && let Some(gif) = self.collection.get(index).filter(|gif| folder.is_saved(gif.url())) {
+                    root.insert(&label(&format!("Retirer « {} » du dossier « {} » ?", gif.label(), folder.name), TextStyle::Body)?, None);
+                    root.insert(&button(tag + CONFIRM_REMOVE_SAVED, "Retirer du dossier", None, ButtonStyle::Danger)?, None);
+                }
+                "Retirer le GIF"
+            }
             FolderPage::List(offset) | FolderPage::AddFavorite { offset, .. } => {
                 let gif = match page {
                     FolderPage::AddFavorite { gif, .. } => self.collection.get(gif),
@@ -663,7 +736,7 @@ impl Browser {
                     add_button(&root, tag + CREATE, if gif.is_some() { "Ranger dans un nouveau dossier" } else { "Nouveau dossier" })?;
                 }
                 if gif.is_none() {
-                    if self.library_available && !self.collection.is_empty() {
+                    if self.native_count != 0 {
                         add_button(&root, tag + CREATE_WITH_GIFS, "Créer un dossier avec des GIF")?;
                     }
                     add_button(&root, tag + OPEN_IMPORT, "Importer des dossiers GIF")?;
@@ -702,13 +775,16 @@ impl Browser {
                 }
                 "Déplacer le GIF"
             }
-            FolderPage::Name { .. } | FolderPage::CreateSelection(_) => {
+            FolderPage::Name { .. } | FolderPage::CreateSelection(_) | FolderPage::NameLocal(_) => {
                 root.insert(&Node::create(tag + NAME, &Component::Input(Input {
                     initial: self.name_draft.clone().unwrap_or_default(), placeholder: "Nom du dossier".to_owned(),
                     style: InputStyle::Plain, multiline: false,
                 }))?, None);
                 let choosing = matches!(page, FolderPage::CreateSelection(_));
-                add_button(&root, tag + SAVE_NAME, if choosing { "Choisir les GIF" } else { "Enregistrer le nom" })?;
+                let action = if choosing { "Choisir les GIF" } else if matches!(page, FolderPage::NameLocal(_)) {
+                    "Créer et enregistrer le GIF"
+                } else { "Enregistrer le nom" };
+                add_button(&root, tag + SAVE_NAME, action)?;
                 if matches!(page, FolderPage::Name { rename: Some(_), .. }) { "Renommer le dossier GIF" }
                 else { "Nouveau dossier GIF" }
             }
@@ -734,7 +810,7 @@ impl Browser {
                     if self.library_available {
                         let missing = folder.missing_indices(&self.collection);
                         let found = folder.urls.len() - missing.len();
-                        root.insert(&label(&format!("Dans les favoris chargés · {found}   |   GIF absents · {}", missing.len()), TextStyle::Body)?, None);
+                        root.insert(&label(&format!("GIF disponibles · {found}   |   GIF absents · {}", missing.len()), TextStyle::Body)?, None);
                         if !missing.is_empty() {
                             root.insert(&label("Sélectionne un GIF absent pour retirer son lien de ce dossier.", TextStyle::Muted)?, None);
                         }
@@ -782,11 +858,10 @@ impl Browser {
             }
             FolderPage::ImportConfirm(_) => {
                 if let Some(plan) = self.import.as_ref().and_then(|import| import.plan.as_ref()) {
-                    let native: HashSet<_> = self.collection.iter().map(Gif::url).collect();
                     for folder in &plan.after.0[plan.first..] {
-                        let absent = folder.urls.iter().filter(|url| !native.contains(url.as_str())).count();
+                        let absent = folder.missing_indices(self.native_favorites()).len();
                         let summary = if self.library_available {
-                            format!("{} · {} GIF · {absent} absent(s) des favoris chargés", folder.name, folder.urls.len())
+                            format!("{} · {} GIF · {absent} GIF indisponible(s)", folder.name, folder.urls.len())
                         } else { format!("{} · {} références GIF", folder.name, folder.urls.len()) };
                         root.insert(&label(&summary, TextStyle::Body)?, None);
                     }
@@ -829,6 +904,7 @@ impl Browser {
 fn present(mut browser: Browser) {
     if active_scope() != Some(browser.scope) { return; }
     if !matches!(browser.management, Some(FolderPage::AddFavorite { .. })) { browser.pending_folders.clear(); }
+    if !matches!(browser.management, Some(FolderPage::SaveLocal(_) | FolderPage::NameLocal(_))) { browser.pending_gif = None; }
     browser.page = None;
     let Some(tag) = next_tag() else { return; };
     let page = match (&browser.editor, browser.management, browser.selection) {
@@ -899,22 +975,25 @@ async fn browse(event_place: Option<Place>, initial: OpenView<'_>) {
     }));
     let (collection, library_available) = match library {
         Ok(collection) => (collection, true),
-        Err(_) if matches!(initial, OpenView::Folders) => (Vec::new(), false),
+        Err(_) if matches!(initial, OpenView::Folders | OpenView::PickerSave(_)) => (Vec::new(), false),
         Err(message) => return toast(message),
     };
-    let (selection, management) = match initial {
-        OpenView::Results => (None, None),
-        OpenView::Folders => (None, Some(FolderPage::List(0))),
+    let mut browser = Browser::new(scope, collection, library_available, read_folders(scope.account()));
+    match initial {
+        OpenView::Results => {}
+        OpenView::Folders => browser.management = Some(FolderPage::List(0)),
         OpenView::PickerFavorite(url) => {
-            let Some(gif) = search::favorite_position(&collection, url) else {
+            let Some(gif) = search::favorite_position(browser.native_favorites(), url) else {
                 return toast("Ce GIF ne figure pas dans les favoris du compte actif.");
             };
-            (Some(gif), Some(FolderPage::AddFavorite { gif, offset: 0 }))
+            browser.selection = Some(gif);
+            browser.management = Some(FolderPage::AddFavorite { gif, offset: 0 });
         }
-    };
-    let mut browser = Browser::new(scope, collection, library_available, read_folders(scope.account()));
-    browser.selection = selection;
-    browser.management = management;
+        OpenView::PickerSave(gif) => {
+            browser.pending_gif = Some(gif);
+            browser.management = Some(FolderPage::SaveLocal(0));
+        }
+    }
     present(browser);
 }
 
@@ -922,6 +1001,7 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
     match (page, delta, event) {
         (_, BACK, Event::Press) => {
             browser.management = match page {
+                FolderPage::NameLocal(offset) => Some(FolderPage::SaveLocal(offset)),
                 FolderPage::Name { gif: Some(gif), .. } => Some(FolderPage::AddFavorite { gif, offset: 0 }),
                 FolderPage::Name { rename: None, .. } => Some(FolderPage::List(0)),
                 FolderPage::CreateSelection(offset) => Some(FolderPage::List(offset)),
@@ -937,8 +1017,36 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
                 _ => None,
             };
         }
+        (FolderPage::SaveLocal(offset), CREATE, Event::Press) => {
+            browser.name_draft = Some(String::new());
+            browser.management = Some(FolderPage::NameLocal(offset));
+        }
+        (FolderPage::SaveLocal(offset), direction @ (PREVIOUS | NEXT), Event::Press) => {
+            let Some(next) = folder_offset(browser, offset, direction) else { return false; };
+            browser.management = Some(FolderPage::SaveLocal(next));
+        }
+        (FolderPage::SaveLocal(offset), row, Event::Press) if (FIRST_FOLDER..FIRST_FOLDER + FOLDERS_PER_PAGE as u32).contains(&row) => {
+            let Some(index) = browser.ordered_folders().nth(offset + (row - FIRST_FOLDER) as usize).map(|(index, _)| index)
+                else { return false; };
+            return browser.save_picked(Some(index), "");
+        }
+        (FolderPage::NameLocal(_), NAME, Event::Submit(value)) => {
+            browser.name_draft = bounded_draft(&value);
+            let Some(name) = browser.name_draft.clone() else { return false; };
+            return browser.save_picked(None, &name);
+        }
+        (FolderPage::RemoveLocal(index), CONFIRM_REMOVE_SAVED, Event::Press) => {
+            let Some(folder) = browser.folder else { return false; };
+            let Some(url) = browser.collection.get(index).map(|gif| gif.url().to_owned()) else { return false; };
+            let time = now();
+            if browser.save_folders(|folders| folders.remove_saved(folder, &url, time)) {
+                browser.management = None;
+                browser.refresh_results();
+                toast("GIF retiré du dossier.");
+            }
+        }
         (FolderPage::List(_), CREATE, Event::Press) => browser.begin_folder_name(None, None),
-        (FolderPage::List(offset), CREATE_WITH_GIFS, Event::Press) if browser.library_available && !browser.collection.is_empty() => {
+        (FolderPage::List(offset), CREATE_WITH_GIFS, Event::Press) if browser.native_count != 0 => {
             browser.name_draft = Some(String::new());
             browser.management = Some(FolderPage::CreateSelection(offset));
         }
@@ -1034,7 +1142,7 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
                 Err(error) => { toast(error.label()); return false; }
             };
             browser.editor = Some(Editor {
-                selection: Selection::new(&draft, &browser.collection, browser.mode),
+                selection: Selection::new(&draft, browser.native_favorites(), browser.mode),
                 creation_page: Some(offset),
             });
             browser.name_draft = None;
@@ -1134,16 +1242,16 @@ fn selection_event(browser: &mut Browser, delta: u32, event: Event) -> bool {
     };
     match (delta, event) {
         (SEARCH, Event::Submit(query)) => {
-            if !editor.search(&query, &browser.collection, browser.mode) {
+            if !editor.search(&query, &browser.collection[..browser.native_count], browser.mode) {
                 toast("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
                 return false;
             }
         }
-        (FILTER_SELECTION, Event::Press) => editor.toggle_selected_only(&browser.collection, browser.mode),
+        (FILTER_SELECTION, Event::Press) => editor.toggle_selected_only(&browser.collection[..browser.native_count], browser.mode),
         (PREVIOUS, Event::Press) if editor.offset > 0 => editor.offset = editor.offset.saturating_sub(limit),
         (NEXT, Event::Press) if editor.offset + limit < editor.matching.len() => editor.offset += limit,
         (row, Event::Press) if (FIRST_ROW..FIRST_ROW + limit as u32).contains(&row) => {
-            if let Err(error) = editor.toggle_row((row - FIRST_ROW) as usize, limit, &browser.collection, browser.mode) {
+            if let Err(error) = editor.toggle_row((row - FIRST_ROW) as usize, limit, &browser.collection[..browser.native_count], browser.mode) {
                 if error == FolderError::Full { toast(&format!("Un dossier peut contenir jusqu’à {MAX_GIFS} GIF.")); }
                 else { toast(error.label()); }
                 return false;
@@ -1195,7 +1303,7 @@ async fn save_selection(browser: Browser, tag: u32) {
         update
     });
     if saved || favorites_changed {
-        browser.collection = favorites;
+        browser.replace_favorites(favorites);
         browser.refresh_results();
         if saved { toast("Sélection du dossier enregistrée."); }
     } else if browser.management.is_none() {
@@ -1215,13 +1323,13 @@ fn save_new_selection(mut browser: Browser, mut editor: Editor, favorites: Vec<G
     });
     if saved {
         browser.folder = created;
-        browser.collection = favorites;
+        browser.replace_favorites(favorites);
         browser.reset_search();
         toast("Dossier GIF créé avec sa sélection.");
     } else if browser.management.is_none() {
         if favorites_changed {
             editor.selection.refresh_draft(&favorites, browser.mode);
-            browser.collection = favorites;
+            browser.replace_favorites(favorites);
             browser.refresh_results();
         }
         browser.editor = Some(editor);
@@ -1243,7 +1351,7 @@ async fn save_move(browser: Browser, tag: u32) {
         update
     });
     if saved || favorites_changed {
-        browser.collection = favorites;
+        browser.replace_favorites(favorites);
         if saved {
             browser.folder = Some(target);
             toast("GIF déplacé.");
@@ -1258,7 +1366,7 @@ async fn save_favorite_folder(browser: Browser, tag: u32, page: FolderPage, delt
     let Some((mut browser, favorites)) = fresh_favorites(browser, tag, FAVORITES_WRITE_ERROR).await else { return; };
     let Some(url) = browser.collection.get(gif).map(|gif| gif.url().to_owned()) else { return present(browser); };
     let Some(current_gif) = favorites.iter().position(|gif| gif.url() == url) else {
-        browser.collection = favorites;
+        browser.replace_favorites(favorites);
         browser.management = Some(FolderPage::List(0));
         browser.name_draft = None;
         browser.refresh_results();
@@ -1269,7 +1377,7 @@ async fn save_favorite_folder(browser: Browser, tag: u32, page: FolderPage, delt
         let changes = browser.pending_folders.clone();
         let time = now();
         if browser.save_folders(|folders| folders.arrange_gif(&url, &changes, &favorites, time)) {
-            browser.collection = favorites;
+            browser.replace_favorites(favorites);
             browser.management = None;
             browser.refresh_results();
             if browser.matches.contains(&current_gif) { browser.selection = Some(current_gif); }
@@ -1321,16 +1429,16 @@ async fn copy_folder(browser: Browser, tag: u32) {
         return;
     }
     if read_folders(scope.account()) != baseline { return toast("Ce dossier a changé. Ouvre-le à nouveau avant de le copier."); }
-    let Ok(rows) = result else { return toast("Impossible de vérifier les GIF favoris avant l’export."); };
-    let Ok(favorites) = search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)) else {
-        return toast("Impossible de vérifier les GIF favoris avant l’export.");
-    };
-    let Some(text) = folder.to_gif_collections(&favorites) else {
-        return toast("Le dossier ne contient aucun GIF exportable parmi tes favoris actuels, ou l’export est trop volumineux.");
+    let favorites = result.ok().and_then(|rows| {
+        search::library(rows, |gif| Gif::new(&gif.url, &gif.src, gif.width, gif.height)).ok()
+    });
+    let Some(text) = folder.to_gif_collections(favorites.as_deref().unwrap_or_default()) else {
+        return toast("Le dossier ne contient aucun GIF exportable, ou l’export est trop volumineux.");
     };
     if active_scope() == Some(scope) {
         copy(&text);
-        toast("Export du dossier GIF copié au format GifCollections.");
+        toast(if favorites.is_some() { "Export du dossier GIF copié au format GifCollections." }
+            else { "Export des GIF enregistrés sur cet appareil copié. Les favoris Discord étaient indisponibles." });
     }
 }
 
@@ -1454,7 +1562,7 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         return if selection_event(&mut browser, delta, event) { present(browser) }
             else { BROWSER.set(Some(browser)) };
     }
-    let editing_name = matches!(browser.management, Some(FolderPage::Name { .. } | FolderPage::CreateSelection(_)));
+    let editing_name = matches!(browser.management, Some(FolderPage::Name { .. } | FolderPage::CreateSelection(_) | FolderPage::NameLocal(_)));
     let searching = browser.management.is_none() && browser.selection.is_none();
     let (delta, event) = match (delta, event) {
         (SEARCH, Event::Input(value)) if searching => {
@@ -1483,6 +1591,7 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         if (matches!(folder_page, FolderPage::ImportPaste | FolderPage::ImportChoose(_) | FolderPage::ImportConfirm(_)
             | FolderPage::Backup(_) | FolderPage::Reset(_) | FolderPage::Move { .. } | FolderPage::MoveConfirm { .. }
             | FolderPage::Information(_) | FolderPage::ConfirmMissingRemoval { .. } | FolderPage::CreateSelection(_)
+            | FolderPage::SaveLocal(_) | FolderPage::NameLocal(_) | FolderPage::RemoveLocal(_)
             | FolderPage::AddFavorite { .. } | FolderPage::Name { gif: Some(_), .. })
             || matches!(delta, OPEN_BACKUP | OPEN_RESET | CREATE_WITH_GIFS))
             && scope_for(place) != Some(browser.scope) {
@@ -1536,9 +1645,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         (OPEN_FOLDER_INFO, Event::Press) if searching && browser.folder.is_some() && scope_for(place) == Some(browser.scope) => {
             browser.management = Some(FolderPage::Information(0));
         }
-        (EDIT_SELECTION, Event::Press) if browser.selection.is_none() && scope_for(place) == Some(browser.scope) => {
+        (EDIT_SELECTION, Event::Press) if browser.selection.is_none() && browser.native_count != 0 && scope_for(place) == Some(browser.scope) => {
             browser.editor = browser.selected_folder().map(|folder| Editor {
-                selection: Selection::new(folder, &browser.collection, browser.mode),
+                selection: Selection::new(folder, browser.native_favorites(), browser.mode),
                 creation_page: None,
             });
         }
@@ -1557,7 +1666,14 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
             return copy_favorites(scope).await;
         }
         (ARRANGE, Event::Press) if browser.folders.is_some() => {
-            browser.management = browser.selection.map(|gif| FolderPage::AddFavorite { gif, offset: 0 });
+            browser.management = browser.selection.filter(|&gif| gif < browser.native_count)
+                .map(|gif| FolderPage::AddFavorite { gif, offset: 0 });
+        }
+        (OPEN_REMOVE_SAVED, Event::Press) if scope_for(place) == Some(browser.scope) => {
+            browser.management = browser.selection
+                .filter(|&index| browser.collection.get(index).is_some_and(|gif| {
+                    browser.selected_folder().is_some_and(|folder| folder.is_saved(gif.url()))
+                })).map(FolderPage::RemoveLocal);
         }
         (MOVE, Event::Press) if scope_for(place) == Some(browser.scope) => {
             if let Some(gif) = browser.selection.filter(|&index| browser.collection.get(index).is_some_and(|gif| browser.can_move(gif))) {
@@ -1622,6 +1738,11 @@ impl Plugin for MidnightcordFavoriteGifSearch {
             Spec {
                 key: PICKER_FOLDER_ACTION.to_owned(), title: "Afficher le rangement dans le menu des GIF".to_owned(),
                 description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
+            },
+            Spec {
+                key: PICKER_SAVE_ACTION.to_owned(), title: "Enregistrer un GIF dans un dossier depuis son menu".to_owned(),
+                description: Some("Fonctionne aussi pour les GIF qui ne sont pas dans tes favoris Discord.".to_owned()),
+                kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
                 key: PICKER_COPY_ACTION.to_owned(), title: "Afficher la copie de lien dans le menu des GIF".to_owned(),
@@ -1689,9 +1810,9 @@ impl Plugin for MidnightcordFavoriteGifSearch {
 
     async fn setting_changed(key: String, _value: Value) {
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS
-            | LIVE_SEARCH | INSERT_ON_CLICK | FOLDER_SORT | FOLDER_DESCENDING) { close(); }
+            | PICKER_SAVE_ACTION | LIVE_SEARCH | INSERT_ON_CLICK | FOLDER_SORT | FOLDER_DESCENDING) { close(); }
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
-        if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
+        if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_SAVE_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
     }
 
     async fn setting_pressed(key: String) {
@@ -1746,6 +1867,12 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                     return toast("Ce GIF ne figure pas dans les favoris du compte actif.");
                 }
                 browse(Some(place), OpenView::PickerFavorite(&gif.url)).await;
+            }
+            Some(GifActionDestination::SaveLocal) if scope.can_insert() => {
+                let Some(gif) = Gif::from_picker(&gif.url, gif.src.as_deref(), gif.width, gif.height) else {
+                    return toast("Ce GIF n’a pas de lien public compatible.");
+                };
+                browse(Some(place), OpenView::PickerSave(gif)).await;
             }
             Some(GifActionDestination::CopyLink) => {
                 let Some(url) = search::canonical_public_url(&gif.url) else {

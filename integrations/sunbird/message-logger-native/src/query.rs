@@ -4,6 +4,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::discord_timestamp::parse_timestamp;
 use crate::journal::{Entry, Kind};
+use crate::media::MediaMask;
 
 pub(crate) const MAX_QUERY_BYTES: usize = 120;
 const DAY_MS: i64 = 86_400_000;
@@ -13,17 +14,27 @@ const MIN_SNOWFLAKE: u64 = 10_000_000_000_000_000;
 enum Predicate {
     Author(u64),
     Message(u64),
+    Channel(u64),
+    Guild(u64),
+    Media(u8),
     After(i64),
     Before(i64),
     Around(i64),
 }
 
 impl Predicate {
-    fn matches(self, entry: &Entry) -> Option<bool> {
+    fn matches(self, entry: &Entry, scope: Option<(u64, Option<u64>)>) -> Option<bool> {
         let at = i64::try_from(entry.at).unwrap_or(i64::MAX);
         match self {
             Self::Author(author) => (entry.author >= MIN_SNOWFLAKE).then_some(entry.author == author),
             Self::Message(message) => (entry.message >= MIN_SNOWFLAKE).then_some(entry.message == message),
+            Self::Channel(channel) => scope.map(|(current, _)| current == channel),
+            Self::Guild(guild) => scope.map(|(_, current)| current == Some(guild)),
+            Self::Media(kind) => match entry.media {
+                Some(mask) if mask.bits() == 0 => Some(false),
+                Some(mask) if mask.contains(kind) => Some(true),
+                _ => None,
+            },
             Self::After(midnight) => Some(at >= midnight),
             Self::Before(midnight) => Some(at < midnight),
             Self::Around(midnight) => Some(at.abs_diff(midnight) < DAY_MS as u64),
@@ -37,6 +48,7 @@ pub(crate) struct Filter {
     predicates: Vec<(Predicate, bool)>,
     kind: Option<Kind>,
     deleted_mentions: bool,
+    scope: Option<(u64, Option<u64>)>,
 }
 
 impl Filter {
@@ -59,6 +71,15 @@ impl Filter {
             let predicate = match field {
                 "from" | "user" => Predicate::Author(snowflake(value)?),
                 "message" => Predicate::Message(snowflake(value)?),
+                "in" | "channel" => Predicate::Channel(snowflake(value)?),
+                "guild" | "server" => Predicate::Guild(snowflake(value)?),
+                "has" => Predicate::Media(match value {
+                    "attachment" => MediaMask::ATTACHMENT,
+                    "image" => MediaMask::IMAGE,
+                    "video" => MediaMask::VIDEO,
+                    "embed" => MediaMask::EMBED,
+                    _ => return None,
+                }),
                 "after" => Predicate::After(utc_midnight(value)?),
                 "before" => Predicate::Before(utc_midnight(value)?),
                 "around" | "near" | "during" => Predicate::Around(utc_midnight(value)?),
@@ -85,10 +106,15 @@ impl Filter {
         self
     }
 
+    pub(crate) fn in_scope(mut self, channel: u64, guild: Option<u64>) -> Self {
+        self.scope = Some((channel, guild));
+        self
+    }
+
     pub(crate) fn matches(&self, entry: &Entry) -> bool {
         if self.kind.is_some_and(|kind| entry.kind != kind)
             || (self.deleted_mentions && entry.ghost_mention.is_none())
-            || !self.predicates.iter().all(|(predicate, desired)| predicate.matches(entry) == Some(*desired))
+            || !self.predicates.iter().all(|(predicate, desired)| predicate.matches(entry, self.scope) == Some(*desired))
         {
             return false;
         }
@@ -139,6 +165,7 @@ mod tests {
             before: Some("Équipe [A+B] a proposé".to_owned()),
             after: Some("Document final".to_owned()),
             ghost_mention: None,
+            media: None,
         }
     }
 
@@ -150,6 +177,32 @@ mod tests {
         let mention = Entry { ghost_mention: Some(crate::journal::GhostMention::Direct), ..deleted };
         assert!(filter.matches(&mention));
         assert!(!filter.matches(&Entry { kind: Kind::Edited, ..mention }));
+    }
+
+    #[test]
+    fn media_negation_requires_a_verified_empty_inventory() {
+        let image = Filter::parse("has:image").unwrap();
+        let no_image = Filter::parse("!has:image").unwrap();
+        let row = entry(Kind::Deleted);
+        assert!(!image.matches(&row) && !no_image.matches(&row));
+        let attach = Entry { media: MediaMask::from_bits(MediaMask::ATTACHMENT), ..row.clone() };
+        assert!(!image.matches(&attach) && !no_image.matches(&attach));
+        let empty = Entry { media: MediaMask::from_bits(0), ..row.clone() };
+        assert!(!image.matches(&empty) && no_image.matches(&empty));
+        let photo = Entry { media: MediaMask::from_bits(MediaMask::EMBED | MediaMask::IMAGE), ..row };
+        assert!(image.matches(&photo) && !no_image.matches(&photo));
+        assert!(Filter::parse("!!has:image").is_none());
+    }
+
+    #[test]
+    fn channel_and_guild_filters_use_only_the_verified_scope() {
+        let row = entry(Kind::Edited);
+        let in_room = Filter::parse(&format!("in:{MESSAGE} !server:{AUTHOR}")).unwrap();
+        assert!(!in_room.matches(&row));
+        assert!(in_room.clone().in_scope(MESSAGE, None).matches(&row));
+        assert!(!in_room.clone().in_scope(MESSAGE, Some(AUTHOR)).matches(&row));
+        assert!(!in_room.in_scope(AUTHOR, None).matches(&row));
+        assert!(Filter::parse("channel:nom").is_none());
     }
 
     #[test]

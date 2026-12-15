@@ -49,6 +49,7 @@ members = [
     "silent-message-prefix",
     "silent-typing",
     "timestamp-picker",
+    "tone-indicators",
     "typing-indicator",
     "unit-converter",
     "user-voice-show",

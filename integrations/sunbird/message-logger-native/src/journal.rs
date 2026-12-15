@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::discord_timestamp::parse_timestamp;
+use crate::media::MediaMask;
 
 pub(crate) const MAX_MESSAGES: usize = 16;
 pub(crate) const ROOM_MESSAGES: usize = 64;
@@ -30,6 +31,7 @@ pub(crate) struct Version {
     pub(crate) edited: Option<Revision>,
     pub(crate) excerpt: Option<String>,
     pub(crate) mention: Option<GhostMention>,
+    pub(crate) media: Option<MediaMask>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub(crate) struct Entry {
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
     pub(crate) ghost_mention: Option<GhostMention>,
+    pub(crate) media: Option<MediaMask>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,7 @@ struct Pending {
     change: Change,
     record: bool,
     retain_mention: bool,
+    retain_media: bool,
 }
 
 struct Tracked {
@@ -93,7 +97,7 @@ impl Journal {
     pub(crate) fn follow(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
         if !self.current(now) || self.tracked.contains_key(&message) || !self.has_capacity() { return false; }
         self.excluded.remove(&message);
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(), ghost_mention: None });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(), ghost_mention: None, media: None });
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
         true
     }
@@ -127,7 +131,7 @@ impl Journal {
         if tracked.rendered_at.take().is_none() { return; }
         let after = tracked.latest.excerpt.clone();
         let author = tracked.author;
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after, ghost_mention: None });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after, ghost_mention: None, media: None });
     }
 
     pub(crate) fn author(&self, message: u64) -> Option<u64> {
@@ -151,6 +155,16 @@ impl Journal {
 
     pub(crate) fn begin(&mut self, message: u64, edit: Option<Revision>) -> Option<u64> {
         let tracked = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted)?;
+        // The text revision can stay unchanged while Discord replaces embeds or mentions.
+        // A read already in flight cannot supply metadata for that later event.
+        if edit.is_some() {
+            tracked.latest.mention = None;
+            tracked.latest.media = None;
+            if let Some(pending) = tracked.pending.as_mut() {
+                pending.retain_mention = false;
+                pending.retain_media = false;
+            }
+        }
         let pending = tracked.pending.map(|candidate| candidate.change);
         if matches!(pending, Some(Change::Remove)) { return None; }
         if let Some(edit) = edit {
@@ -161,10 +175,9 @@ impl Journal {
             if Some(edit) <= tracked.latest.edited || Some(edit) <= pending { return None; }
         }
         self.next_token = self.next_token.checked_add(1)?;
-        if edit.is_some() { tracked.latest.mention = None; }
         tracked.pending = Some(Pending {
             token: self.next_token, change: edit.map_or(Change::Remove, Change::Edit), record: true,
-            retain_mention: true,
+            retain_mention: true, retain_media: true,
         });
         Some(self.next_token)
     }
@@ -173,6 +186,12 @@ impl Journal {
         let Some(tracked) = self.tracked.get_mut(&message) else { return; };
         tracked.latest.mention = None;
         if let Some(pending) = tracked.pending.as_mut() { pending.retain_mention = false; }
+    }
+
+    pub(crate) fn invalidate_media(&mut self, message: u64) {
+        let Some(tracked) = self.tracked.get_mut(&message) else { return; };
+        tracked.latest.media = None;
+        if let Some(pending) = tracked.pending.as_mut() { pending.retain_media = false; }
     }
 
     pub(crate) fn pending(&self, message: u64, token: u64) -> bool {
@@ -184,15 +203,19 @@ impl Journal {
     pub(crate) fn finish_edit(&mut self, message: u64, token: u64, verified: Option<Version>, record: bool) -> bool {
         if !self.pending(message, token) { return false; }
         let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
-        let Some(Pending { change: Change::Edit(expected), record: publish, retain_mention, .. }) = tracked.pending else { return false; };
+        let Some(Pending { change: Change::Edit(expected), record: publish, retain_mention, retain_media, .. }) = tracked.pending else { return false; };
         tracked.pending = None;
         let Some(mut version) = verified.filter(|version| version.edited == Some(expected)) else { return false; };
         if !retain_mention { version.mention = None; }
+        if !retain_media { version.media = None; }
         let before = std::mem::replace(&mut tracked.latest, version);
         if record && publish {
             let after = tracked.latest.excerpt.clone();
             let author = tracked.author;
-            self.add(Entry { message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after, ghost_mention: None });
+            let media = tracked.latest.media;
+            self.add(Entry {
+                message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after, ghost_mention: None, media,
+            });
         }
         true
     }
@@ -206,9 +229,10 @@ impl Journal {
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
         let ghost_mention = tracked.latest.mention.take();
+        let media = tracked.latest.media.take();
         if record {
             let author = tracked.author;
-            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None, ghost_mention });
+            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None, ghost_mention, media });
         }
         true
     }
@@ -277,7 +301,74 @@ mod tests {
     use super::*;
 
     fn version(edited: Option<u64>, text: &str) -> Version {
-        Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()), mention: None }
+        Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()), mention: None, media: None }
+    }
+
+    #[test]
+    fn journal_facts_use_only_the_exact_verified_edit_and_last_verified_deleted_version() {
+        let mut journal = Journal::new(1);
+        let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
+        let video = MediaMask::from_bits(MediaMask::EMBED | MediaMask::VIDEO);
+        assert!(journal.follow(3, 5, Version { media: image, ..version(None, "début") }, 2));
+        assert_eq!(journal.entries[0].media, None);
+        let edit = journal.begin(3, version(Some(20), "visible").edited).unwrap();
+        assert!(journal.finish_edit(3, edit, Some(Version { media: video, ..version(Some(20), "visible") }), true));
+        assert_eq!(journal.entries[0].media, video);
+        let removal = journal.begin(3, None).unwrap();
+        assert!(journal.finish_removal(3, removal, true, 21));
+        assert_eq!(journal.entries[0].media, video);
+
+        let empty = MediaMask::from_bits(0);
+        assert!(journal.remember_rendered(4, 5, Version { media: empty, ..version(None, "sans média") }, 22));
+        let removal = journal.begin(4, None).unwrap();
+        assert!(journal.finish_removal(4, removal, true, 23));
+        assert_eq!(journal.entries[0].media, empty);
+    }
+
+    #[test]
+    fn changed_or_unverified_inventory_is_unknown_until_a_fresh_revision() {
+        let mut journal = Journal::new(1);
+        let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
+        for id in [3, 4] {
+            assert!(journal.follow(id, 5, Version { media: image, ..version(None, "début") }, 2));
+        }
+
+        let superseded = journal.begin(3, version(Some(20), "modifié").edited).unwrap();
+        let removal = journal.begin(3, None).unwrap();
+        let old = Version { media: image, ..version(Some(20), "modifié") };
+        assert!(!journal.finish_edit(3, superseded, Some(old.clone()), true));
+        assert!(journal.finish_removal(3, removal, true, 21));
+        assert_eq!(journal.entries[0].media, None);
+
+        let edit = journal.begin(4, old.edited).unwrap();
+        journal.invalidate_media(4);
+        assert!(journal.finish_edit(4, edit, Some(old), true));
+        assert_eq!(journal.entries[0].media, None);
+        let refreshed = Version { media: image, ..version(Some(22), "confirmé") };
+        let edit = journal.begin(4, refreshed.edited).unwrap();
+        assert!(journal.finish_edit(4, edit, Some(refreshed), false));
+        let removal = journal.begin(4, None).unwrap();
+        assert!(journal.finish_removal(4, removal, true, 23));
+        assert_eq!(journal.entries[0].media, image);
+    }
+
+    #[test]
+    fn a_same_revision_update_invalidates_existing_and_in_flight_media_evidence() {
+        let mut journal = Journal::new(1);
+        let image = MediaMask::from_bits(MediaMask::EMBED | MediaMask::IMAGE);
+        let unchanged = Version { media: image, ..version(Some(10), "aperçu") };
+        assert!(journal.follow(3, 5, unchanged.clone(), 11));
+        assert!(journal.begin(3, unchanged.edited).is_none());
+        let removal = journal.begin(3, None).unwrap();
+        assert!(journal.finish_removal(3, removal, true, 12));
+        assert_eq!(journal.entries[0].media, None);
+
+        assert!(journal.follow(4, 5, version(None, "début"), 14));
+        let edit = Version { media: image, ..version(Some(20), "aperçu") };
+        let first = journal.begin(4, edit.edited).unwrap();
+        assert!(journal.begin(4, edit.edited).is_none());
+        assert!(journal.finish_edit(4, first, Some(edit), true));
+        assert_eq!(journal.entries[0].media, None);
     }
 
     #[test]

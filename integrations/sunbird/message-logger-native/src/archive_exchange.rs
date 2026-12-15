@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::archive::{self, Archive, RETENTIONS_MS, ScopeKey};
 use crate::excerpt::Excerpts;
 use crate::journal::{Entry, GhostMention, Kind};
+use crate::media::MediaMask;
 
 const FORMAT: &str = "midnightcord.sunbird.message-journal";
 const VERSION: u8 = 1;
@@ -87,8 +88,8 @@ struct ImportedRow<'a> {
     before: String,
     #[serde(default, deserialize_with = "present_text")]
     after: Option<String>,
-    // Older verified exports may carry media or ghost-mention metadata. The
-    // native archive has no corresponding fields, so do not project any of it.
+    // Portable inputs cannot attest media or ghost-mention metadata. Accept
+    // the corresponding fields for compatibility and discard them on import.
     #[serde(default, borrow, rename = "ghostPing")]
     _ghost_ping: Option<&'a RawValue>,
     #[serde(default, borrow, rename = "media")]
@@ -109,6 +110,8 @@ struct ExportedRow<'a> {
     after: Option<&'a str>,
     #[serde(rename = "ghostPing", skip_serializing_if = "Option::is_none")]
     ghost_mention: Option<GhostMention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<MediaMask>,
 }
 
 struct TextChecks {
@@ -186,6 +189,7 @@ pub(crate) fn export(scope: ScopeKey, archive: &Archive, now: u64, excerpts: &Ex
             before: row.before.as_deref().filter(|text| exact(text)).unwrap_or(UNAVAILABLE),
             after,
             ghost_mention: row.ghost_mention,
+            media: row.media,
         });
     }
     let wire = Envelope {
@@ -210,6 +214,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             row.before = row.before.as_deref().and_then(|value| checks.excerpt(value, excerpts));
             row.after = row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts));
             row.ghost_mention = None;
+            row.media = None;
         }
         native.entries.sort_by_key(|row| std::cmp::Reverse(row.at));
         return Some(native);
@@ -245,6 +250,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             before: checks.excerpt(&row.before, excerpts),
             after: row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts)),
             ghost_mention: None,
+            media: None,
         };
         if !valid_row(&entry, wire.saved_at) || !record_author(&mut authors, &entry) { return None; }
         entries.push(entry);
@@ -308,6 +314,7 @@ mod tests {
             message: MESSAGE, author: AUTHOR, at: SAVED - 1, kind: Kind::Edited,
             before: Some("Avant · Café".to_owned()), after: Some("Après".to_owned()),
             ghost_mention: None,
+            media: None,
         }
     }
 
@@ -452,6 +459,35 @@ mod tests {
         assert!(matches!(merge(&original, &conflict, SAVED), Err(MergeError::Conflict)));
         let full = journal((0..MAX_ROWS).map(|offset| Entry { message: MESSAGE + 10 + offset as u64, ..edited() }).collect());
         assert!(matches!(merge(&full, &original, SAVED), Err(MergeError::Limit)));
+    }
+
+    #[test]
+    fn exported_media_is_js_compatible_and_import_never_supplies_a_verified_media_fact() {
+        let excerpts = Excerpts::new().unwrap();
+        let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
+        let empty = MediaMask::from_bits(0);
+        let source = journal(vec![
+            Entry { media: image, ..edited() },
+            Entry { media: empty, ..deleted() },
+        ]);
+        let portable = export(ROOM, &source, SAVED, &excerpts).unwrap();
+        let mut root: Value = serde_json::from_str(&portable).unwrap();
+        assert_eq!(root["entries"][0]["media"], 3);
+        assert_eq!(root["entries"][1]["media"], 0);
+        assert!(root["entries"][0].get("attachments").is_none());
+        root["entries"][0]["attachments"] = json!([{"name":"externe.png","kind":"image"}]);
+        root["entries"][1]["media"] = json!({"unsupported":true});
+        let native = archive::encode(ROOM, &source.entries, SAVED, RETENTIONS_MS[0], &excerpts).unwrap();
+        for value in [native, portable, root.to_string()] {
+            let incoming = import(ROOM, value.as_bytes(), SAVED, &excerpts).unwrap();
+            assert!(incoming.entries.iter().all(|row| row.media.is_none()));
+        }
+
+        let local = journal(vec![Entry { media: image, ..edited() }]);
+        let imported = restore(ROOM, &root, &excerpts).unwrap();
+        let merged = merge(&local, &imported, SAVED).unwrap().unwrap();
+        assert_eq!(merged.entries.iter().find(|row| row.kind == Kind::Edited).unwrap().media, image);
+        assert_eq!(merged.entries.iter().find(|row| row.kind == Kind::Deleted).unwrap().media, None);
     }
 
     #[test]

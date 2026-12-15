@@ -27,6 +27,9 @@ mod excerpt;
 mod journal;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod media;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod query;
 
 #[cfg(any(test, target_arch = "wasm32"))]

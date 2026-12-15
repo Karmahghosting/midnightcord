@@ -41,6 +41,7 @@ use crate::{
     excerpt::Excerpts,
     exclusions::{self, Exclusions},
     journal::{Entry, GhostMention, Journal, Kind, Revision, Version},
+    media::MediaMask,
     message_menu_scope::Selection,
     query::{Filter as QueryFilter, MAX_QUERY_BYTES},
     timestamp::current_civil_time,
@@ -58,6 +59,9 @@ const ALLOW_PRIVATE: &str = "messageLoggerAllowPrivate";
 const INLINE_EDITS: &str = "messageLoggerInlineEdits";
 const SHOW_DIFFS: &str = "messageLoggerShowEditDiffs";
 const DETECT_MENTIONS: &str = "messageLoggerDetectGhostPings";
+const INDEX_MEDIA: &str = "messageLoggerIndexMedia";
+const PAGE_LENGTH: &str = "messageLoggerPageSize";
+const SORT_NEWEST: &str = "messageLoggerSortNewest";
 const EDIT_EXCLUSIONS: &str = "messageLoggerEditExclusions";
 const ARCHIVE_DURATION: &str = "messageLoggerArchiveDuration";
 const SAVE_ARCHIVE: &str = "messageLoggerSaveArchive";
@@ -74,7 +78,7 @@ const FILTER_VIEW: u32 = u32::MAX - 2;
 const ARCHIVE_WATCH: u32 = u32::MAX - 3;
 const IMPORT_WATCH: u32 = u32::MAX - 4;
 const EXCLUSIONS_WATCH: u32 = u32::MAX - 5;
-const TAG_STRIDE: u32 = 16;
+const TAG_STRIDE: u32 = 32;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
 const NEXT_PAGE: u32 = 3;
@@ -90,7 +94,8 @@ const SAVE_BUTTON: u32 = 12;
 const ERASE_BUTTON: u32 = 13;
 const EXPORT_BUTTON: u32 = 14;
 const KIND_DELETED_MENTIONS: u32 = 15;
-const PAGE_SIZE: usize = 6;
+const PAGE_LENGTHS: [usize; 4] = [3, 5, 10, 20];
+const _: () = assert!(PAGE_LENGTHS[PAGE_LENGTHS.len() - 1] < TAG_STRIDE as usize);
 const VERIFY_INTERVAL: u64 = 5_000;
 const ROOM: &str = concat!(
     "WITH active AS (",
@@ -106,13 +111,17 @@ const VERIFY_ARCHIVE_SCOPE: &str = concat!(include_str!("scope.sql"), include_st
 const WITNESS: &str = concat!(
     include_str!("scope.sql"), include_str!("witness.sql"),
     include_str!("capture-policy.sql"),
-    include_str!("verified-message.sql"), include_str!("witness-result.sql"),
+    include_str!("verified-message.sql"),
 );
 const ANCHORS: &str = concat!(
     include_str!("scope.sql"), include_str!("rendered-anchors.sql"),
     include_str!("capture-policy.sql"),
-    include_str!("verified-message.sql"), include_str!("rendered-anchors-result.sql"),
+    include_str!("verified-message.sql"),
 );
+const WITNESS_RESULT: &str = include_str!("witness-result.sql");
+const ANCHORS_RESULT: &str = include_str!("rendered-anchors-result.sql");
+const MEDIA_EVIDENCE: &str = include_str!("media-evidence.sql");
+const MEDIA_DISABLED: &str = include_str!("media-disabled.sql");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
@@ -160,7 +169,7 @@ struct Session {
     journal: Journal,
     anchors: Option<Anchors>,
     inline: bool,
-    mentions: bool,
+    indexing: Indexing,
     verified_at: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -182,7 +191,7 @@ struct View {
 
 impl View {
     fn new(message: Option<u64>) -> Self {
-        Self { message, kind: ViewKind::All, query: Some(String::new()), newest: true, page: 0 }
+        Self { message, kind: ViewKind::All, query: Some(String::new()), newest: enabled(SORT_NEWEST), page: 0 }
     }
 
     fn set_query(&mut self, value: String) {
@@ -207,6 +216,15 @@ impl ViewKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryPin { Active(u32), Saved(Scope) }
+
+impl HistoryPin {
+    fn scope(self) -> Option<Scope> {
+        match self {
+            Self::Active(token) => current(Some(token)).map(|(_, scope)| scope),
+            Self::Saved(scope) => Some(scope),
+        }
+    }
+}
 
 struct SavedJournal {
     scope: Scope,
@@ -301,6 +319,22 @@ fn next_tag() -> Option<u32> {
 fn enabled(key: &str) -> bool { matches!(get(key), Value::Switch(true)) }
 
 fn detect_mentions() -> bool { enabled(DELETES) && enabled(DETECT_MENTIONS) }
+
+#[derive(Clone, Copy, Default)]
+struct Indexing {
+    mentions: bool,
+    media: bool,
+}
+
+impl Indexing {
+    fn requested() -> Self {
+        Self { mentions: detect_mentions(), media: enabled(INDEX_MEDIA) }
+    }
+
+    fn query(self, source: &str, result: &str) -> String {
+        [source, if self.media { MEDIA_EVIDENCE } else { MEDIA_DISABLED }, result].concat()
+    }
+}
 
 fn foreground_owner() -> Option<u64> {
     let owner = current_user().filter(|&owner| owner != 0)?;
@@ -413,7 +447,9 @@ fn visible_version(message: &Message) -> Option<Version> {
         Some(value) if value.kind() != JsonKind::Null => Some(Revision::parse(&value.text()?, now())?),
         _ => None,
     };
-    Some(Version { edited: edit, excerpt: message.content().and_then(|value| excerpt(&value)), mention: None })
+    Some(Version {
+        edited: edit, excerpt: message.content().and_then(|value| excerpt(&value)), mention: None, media: None,
+    })
 }
 
 async fn verify_room(owner: u64, channel: u64, guild: Option<u64>) -> Option<Scope> {
@@ -430,7 +466,7 @@ async fn verify_room(owner: u64, channel: u64, guild: Option<u64>) -> Option<Sco
     private.current().then_some(private)
 }
 
-fn decode_version(edited: &Cell, content: &Cell, mention: &Cell, observed_at: u64) -> Option<Version> {
+fn decode_version(edited: &Cell, content: &Cell, mention: &Cell, media: &Cell, observed_at: u64) -> Option<Version> {
     let edited = match edited {
         Cell::Null => None,
         Cell::Text(date) => Some(Revision::parse(date, observed_at)?),
@@ -447,7 +483,12 @@ fn decode_version(edited: &Cell, content: &Cell, mention: &Cell, observed_at: u6
         Cell::Text(tag) if tag == "general" => Some(GhostMention::General),
         _ => return None,
     };
-    Some(Version { edited, excerpt, mention })
+    let media = match media {
+        Cell::Null => None,
+        Cell::Integer(bits) => Some(MediaMask::from_bits(u8::try_from(*bits).ok()?)?),
+        _ => return None,
+    };
+    Some(Version { edited, excerpt, mention, media })
 }
 
 fn id_cell(cell: &Cell) -> Option<u64> {
@@ -456,16 +497,17 @@ fn id_cell(cell: &Cell) -> Option<u64> {
     (id >= 10_000_000_000_000_000 && id.to_string() == *text).then_some(id)
 }
 
-async fn read_anchors(scope: Scope, ids: &[u64], check_mentions: bool, capture: &str) -> Result<Vec<(u64, u64, Version)>, AnchorFailure> {
+async fn read_anchors(scope: Scope, ids: &[u64], indexing: Indexing, capture: &str) -> Result<Vec<(u64, u64, Version)>, AnchorFailure> {
     let ids_json = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
     let mut args = scope.args();
     args.extend([
         format!("[{ids_json}]"), u8::from(enabled(IGNORE_BOTS)).to_string(), u8::from(enabled(IGNORE_SELF)).to_string(),
-        u8::from(check_mentions).to_string(), capture.to_owned(),
+        u8::from(indexing.mentions).to_string(), capture.to_owned(), u8::from(indexing.media).to_string(),
     ]);
-    let result = sql(ANCHORS.to_owned(), args).await.map_err(|_| AnchorFailure::QueryFailed)?;
+    let result = sql(indexing.query(ANCHORS, ANCHORS_RESULT), args).await.map_err(|_| AnchorFailure::QueryFailed)?;
     let (status, candidates) = result.rows.split_first().ok_or(AnchorFailure::RoomUnverified)?;
-    if !matches!(status.as_slice(), [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null, Cell::Null] if state == "verified")
+    if !matches!(status.as_slice(),
+        [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null, Cell::Null, Cell::Null] if state == "verified")
         || candidates.len() > ids.len()
     {
         return Err(AnchorFailure::RoomUnverified);
@@ -473,32 +515,35 @@ async fn read_anchors(scope: Scope, ids: &[u64], check_mentions: bool, capture: 
     let at = now();
     let mut verified = Vec::new();
     for row in candidates {
-        let [message, author, edited, content, mention] = row.as_slice() else { return Err(AnchorFailure::RoomUnverified); };
+        let [message, author, edited, content, mention, media] = row.as_slice() else { return Err(AnchorFailure::RoomUnverified); };
         let Some(message) = id_cell(message).filter(|message| ids.contains(message)) else {
             return Err(AnchorFailure::RoomUnverified);
         };
         if verified.iter().any(|(id, _, _)| *id == message) { return Err(AnchorFailure::RoomUnverified); }
         let Some(author) = id_cell(author) else { continue; };
-        let Some(version) = decode_version(edited, content, mention, at) else { continue; };
+        let Some(version) = decode_version(edited, content, mention, media, at) else { continue; };
         verified.push((message, author, version));
     }
     Ok(verified)
 }
 
-async fn read(scope: Scope, message: u64, author: u64, check_mentions: bool, capture: &str) -> Witness {
+async fn read(scope: Scope, message: u64, author: u64, indexing: Indexing, capture: &str) -> Witness {
     let author_text = author.to_string();
     let mut args = scope.args();
-    args.extend([message.to_string(), author_text.clone(), u8::from(check_mentions).to_string(), capture.to_owned()]);
-    let Ok(result) = sql(WITNESS.to_owned(), args).await else { return Witness::Retry; };
+    args.extend([
+        message.to_string(), author_text.clone(), u8::from(indexing.mentions).to_string(),
+        capture.to_owned(), u8::from(indexing.media).to_string(),
+    ]);
+    let Ok(result) = sql(indexing.query(WITNESS, WITNESS_RESULT), args).await else { return Witness::Retry; };
     let [row] = result.rows.as_slice() else { return Witness::Unverified; };
     match row.as_slice() {
-        [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null, Cell::Null] => match state.as_str() {
+        [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null, Cell::Null, Cell::Null] => match state.as_str() {
             "absent" => Witness::Absent,
             "invalid" => Witness::Invalid,
             _ => Witness::Unverified,
         },
-        [Cell::Text(state), Cell::Text(observed), edited, content, mention] if state == "verified" && observed == &author_text => {
-            decode_version(edited, content, mention, now()).map_or(Witness::Invalid, Witness::Verified)
+        [Cell::Text(state), Cell::Text(observed), edited, content, mention, media] if state == "verified" && observed == &author_text => {
+            decode_version(edited, content, mention, media, now()).map_or(Witness::Invalid, Witness::Verified)
         }
         _ => Witness::Unverified,
     }
@@ -530,6 +575,13 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u
     let row = Node::create(tag, &Component::Column(Stack { gap: Space::Xs, align: Align::Stretch, wrap: false }))?;
     row.insert(&label(tag, format!("{summary} · {at}"), TextStyle::Label)?, None);
     row.insert(&label(tag, format!("Message {} · Auteur {}", entry.message, entry.author), TextStyle::Muted)?, None);
+    if let Some(media) = entry.media.filter(|mask| mask.bits() != 0) {
+        let labels = [
+            (MediaMask::ATTACHMENT, "Pièce jointe"), (MediaMask::IMAGE, "Image"),
+            (MediaMask::VIDEO, "Vidéo"), (MediaMask::EMBED, "Aperçu intégré"),
+        ].into_iter().filter_map(|(kind, title)| media.contains(kind).then_some(title)).collect::<Vec<_>>();
+        row.insert(&label(tag, labels.join(" · "), TextStyle::Muted)?, None);
+    }
     match entry.kind {
         Kind::Edited => {
             if let Some(before) = &entry.before { row.insert(&label(tag, format!("Avant · {before}"), TextStyle::Muted)?, None); }
@@ -633,17 +685,19 @@ fn history_rows(history: &History) -> Option<Vec<Entry>> {
     }
 }
 
-fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<PageResults, UiError> {
-    let filter = view.query.as_deref().and_then(QueryFilter::parse).map(|filter| view.kind.filter(filter));
+fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View) -> Result<PageResults, UiError> {
+    let filter = view.query.as_deref().and_then(QueryFilter::parse)
+        .map(|filter| view.kind.filter(filter).in_scope(scope.channel, scope.guild));
     let mut matching = rows.iter().filter(|entry| {
         view.message.is_none_or(|id| id == entry.message) && filter.as_ref().is_some_and(|filter| filter.matches(entry))
     }).collect::<Vec<_>>();
     if !view.newest { matching.reverse(); }
     let count = matching.len();
-    let pages = count.div_ceil(PAGE_SIZE).max(1);
+    let size = page_length();
+    let pages = count.div_ceil(size).max(1);
     view.page = view.page.min(pages - 1);
-    let start = view.page * PAGE_SIZE;
-    let visible = &matching[start..count.min(start + PAGE_SIZE)];
+    let start = view.page * size;
+    let visible = &matching[start..count.min(start + size)];
     let erase = ErasePage::new(rows, visible);
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
@@ -698,7 +752,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Pag
 
 fn search_input(tag: u32) -> Result<Node, UiError> {
     Node::create(tag, &Component::Input(Input {
-        initial: String::new(), placeholder: "Rechercher un texte, from:ID ou message:ID".to_owned(),
+        initial: String::new(), placeholder: "Rechercher un texte, from:ID ou has:image".to_owned(),
         style: InputStyle::Search, multiline: false,
     }))
 }
@@ -720,7 +774,9 @@ fn mount_panel(tag: u32, history: History, mut view: View) -> Result<Panel, UiEr
     }
     root.insert(&choices, None);
     let rows = history_rows(&history).ok_or(UiError::Refused)?;
-    let results = results(tag, &rows, matches!(history, History::Saved(_)), &mut view)?;
+    let pin = history.pin();
+    let scope = pin.scope().ok_or(UiError::Refused)?;
+    let results = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), scope, &mut view)?;
     root.insert(&results.root, None);
     let (heading, subtitle) = match &history {
         History::Active(_) => (TITLE, Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned())),
@@ -800,12 +856,13 @@ async fn refresh_view(tag: u32) {
     });
     let Some((pin, force)) = request else { return; };
     if !verify_panel(tag, pin, force).await { return; }
+    let Some(scope) = pin.scope() else { return; };
     let current_view = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref().filter(|panel| panel.tag == tag && panel.history.pin() == pin)?;
         Some((panel.view.clone(), history_rows(&panel.history)?))
     });
     let Some((mut view, rows)) = current_view else { return; };
-    let Ok(updated) = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), &mut view) else {
+    let Ok(updated) = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), scope, &mut view) else {
         close_view();
         return toast("Impossible d’actualiser le journal.");
     };
@@ -850,15 +907,16 @@ fn new_session(token: u32, scope: Scope, capture: Rc<str>) -> Option<Session> {
         subscriptions.extend([Gateway::MessageDelete, Gateway::MessageDeleteBulk].into_iter()
             .filter_map(|event| subscribe(token, event.name(), filter).ok()));
     }
-    let check_mentions = !subscriptions.is_empty() && enabled(DETECT_MENTIONS);
-    let mut mentions = false;
-    if (edits || check_mentions) && let Ok(update) = subscribe(token, Gateway::MessageUpdate.name(), filter) {
+    let requested = Indexing::requested();
+    let mut indexing = Indexing::default();
+    let watch_metadata = !subscriptions.is_empty() && (requested.mentions || requested.media);
+    if (edits || watch_metadata) && let Ok(update) = subscribe(token, Gateway::MessageUpdate.name(), filter) {
         subscriptions.push(update);
-        mentions = check_mentions;
+        indexing = requested;
     }
     let at = now();
     (!subscriptions.is_empty()).then(|| Session {
-        token, scope, capture, journal: Journal::new(at), anchors: None, inline: false, mentions,
+        token, scope, capture, journal: Journal::new(at), anchors: None, inline: false, indexing,
         verified_at: at, _subscriptions: subscriptions,
     })
 }
@@ -984,11 +1042,11 @@ async fn track_room() {
 }
 
 async fn capture_round(token: u32, scope: Scope, batch: &[u64]) -> Option<Vec<u64>> {
-    let (mentions, capture) = SESSION.with_borrow(|slot| {
+    let (indexing, capture) = SESSION.with_borrow(|slot| {
         slot.as_ref().filter(|session| session.token == token && session.scope == scope)
-            .map(|session| (session.mentions, Rc::clone(&session.capture)))
+            .map(|session| (session.indexing, Rc::clone(&session.capture)))
     })?;
-    let result = read_anchors(scope, batch, mentions, &capture).await;
+    let result = read_anchors(scope, batch, indexing, &capture).await;
     if current(Some(token)) != Some((token, scope)) { return None; }
     let rows = match result {
         Ok(rows) => { mark_verified(token); rows }
@@ -1110,7 +1168,7 @@ async fn follow(message: &Message, selected: Selected) {
         CONSENT.set(None);
         return;
     }
-    let verified = read(scope, selected.selection.message, selected.author, detect_mentions(), &policy.encoded).await;
+    let verified = read(scope, selected.selection.message, selected.author, Indexing::requested(), &policy.encoded).await;
     if CONSENT.get() != Some(consent) { return; }
     CONSENT.set(None);
     if eligible(message) != Some(selected) || !scope.current() || !policy.current()
@@ -1123,6 +1181,7 @@ async fn follow(message: &Message, selected: Selected) {
     if cached.excerpt != visible.excerpt {
         cached.excerpt = None;
         cached.mention = None;
+        cached.media = None;
     }
     if current(None).is_none() {
         let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded)) else {
@@ -1135,7 +1194,8 @@ async fn follow(message: &Message, selected: Selected) {
     let at = now();
     let added = SESSION.with_borrow_mut(|slot| {
         let session = slot.as_mut().filter(|session| session.scope == scope && session.capture == policy.encoded)?;
-        if !session.mentions { cached.mention = None; }
+        if !session.indexing.mentions { cached.mention = None; }
+        if !session.indexing.media { cached.media = None; }
         session.journal.follow(selected.selection.message, selected.author, cached, at).then_some(session.token)
     });
     if let Some(token) = added {
@@ -1154,13 +1214,13 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
         let session = slot.as_mut()?;
         let author = session.journal.author(message)?;
         if author_hint.is_some_and(|provided| provided != author) { return None; }
-        let check_mentions = session.mentions && edited.is_some();
-        session.journal.begin(message, edited).map(|token| (author, token, check_mentions, Rc::clone(&session.capture)))
+        let indexing = if edited.is_some() { session.indexing } else { Indexing::default() };
+        session.journal.begin(message, edited).map(|token| (author, token, indexing, Rc::clone(&session.capture)))
     });
-    let Some((author, revision, check_mentions, capture)) = reservation else { return; };
+    let Some((author, revision, indexing, capture)) = reservation else { return; };
     let pending = || current(Some(tag)) == Some((tag, scope))
         && SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.journal.pending(message, revision)));
-    let mut witness = read(scope, message, author, check_mentions, &capture).await;
+    let mut witness = read(scope, message, author, indexing, &capture).await;
     if !pending() { return; }
     let confirms = |witness: &Witness| match (witness, edited) {
         (Witness::Absent, None) => true,
@@ -1170,7 +1230,7 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
     if !confirms(&witness) && !matches!(witness, Witness::Invalid | Witness::Unverified) {
         sleep(125).await;
         if !pending() { return; }
-        witness = read(scope, message, author, check_mentions, &capture).await;
+        witness = read(scope, message, author, indexing, &capture).await;
         if !pending() { return; }
     }
     if matches!(witness, Witness::Unverified) { return stop(); }
@@ -1202,6 +1262,25 @@ fn switch(key: &str, title: &str, default: bool) -> Spec {
     setting(key, title, SettingKind::Switch(SwitchSpec { default, holds: None }))
 }
 
+fn page_length() -> usize {
+    if let Value::Text(value) = get(PAGE_LENGTH)
+        && let Ok(size) = value.parse::<usize>()
+        && PAGE_LENGTHS.contains(&size)
+    {
+        return size;
+    }
+    PAGE_LENGTHS[0]
+}
+
+fn page_length_setting() -> Spec {
+    setting(PAGE_LENGTH, "Événements par page dans le journal", SettingKind::Select(Select {
+        options: PAGE_LENGTHS.into_iter().map(|size| SettingChoice {
+            value: size.to_string(), label: size.to_string(),
+        }).collect(),
+        default: PAGE_LENGTHS[0].to_string(),
+    }))
+}
+
 struct MidnightcordMessageLogger;
 
 #[sunbird_sdk::plugin(
@@ -1225,6 +1304,9 @@ impl Plugin for MidnightcordMessageLogger {
             switch(INLINE_EDITS, "Afficher les anciennes versions sous les messages", false),
             switch(SHOW_DIFFS, "Afficher les différences des modifications", false),
             switch(DETECT_MENTIONS, "Repérer les mentions supprimées", false),
+            switch(INDEX_MEDIA, "Filtrer par type de pièce jointe ou d’aperçu", false),
+            switch(SORT_NEWEST, "Afficher les événements les plus récents d’abord", true),
+            page_length_setting(),
             setting(EDIT_EXCLUSIONS, "Exclusions et autorisations du journal", SettingKind::Button(None)),
             retention_setting(),
             setting(SAVE_ARCHIVE, "Enregistrer une copie du journal", SettingKind::Button(None)),
@@ -1249,9 +1331,14 @@ impl Plugin for MidnightcordMessageLogger {
         match key.as_str() {
             INLINE_EDITS => change_inline().await,
             ARCHIVE_DURATION => ARCHIVE_REQUEST.set(None),
-            SHOW_DIFFS => {
+            SHOW_DIFFS | PAGE_LENGTH | SORT_NEWEST => {
                 let tag = PANEL.with_borrow(|slot| slot.as_ref().map(|panel| panel.tag));
-                if let Some(tag) = tag { update_view(tag, false, |_| {}); }
+                if let Some(tag) = tag {
+                    update_view(tag, false, |panel| {
+                        if key == SORT_NEWEST { panel.view.newest = enabled(SORT_NEWEST); }
+                        if key != SHOW_DIFFS { panel.view.page = 0; }
+                    });
+                }
             }
             _ => stop(),
         }
@@ -1381,15 +1468,16 @@ impl Plugin for MidnightcordMessageLogger {
                 observe(tag, scope, message, None, None, at).await;
             }
         } else if let Some(message) = payload.id() {
-            if event == Gateway::MessageUpdate.name() && (enabled(EDITS) || detect_mentions()) {
+            if event == Gateway::MessageUpdate.name() {
                 if let Some(edited) = dispatch_revision(payload, at) {
                     observe(tag, scope, message, payload.author(), Some(edited), at).await;
                 } else {
                     SESSION.with_borrow_mut(|slot| {
-                        let Some(session) = slot.as_mut().filter(|session| session.token == tag && session.mentions) else { return; };
+                        let Some(session) = slot.as_mut().filter(|session| session.token == tag) else { return; };
                         let author = session.journal.author(message);
                         if payload.author().is_none_or(|hint| author == Some(hint)) {
-                            session.journal.invalidate_mention(message);
+                            if session.indexing.mentions { session.journal.invalidate_mention(message); }
+                            if session.indexing.media { session.journal.invalidate_media(message); }
                         }
                     });
                 }

@@ -50,6 +50,7 @@ pub enum Destination {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GifActionDestination {
     Arrange,
+    SaveLocal,
     CopyLink,
 }
 
@@ -123,11 +124,15 @@ mod tests {
     fn gif_menu_items_ignore_old_tags_and_other_accounts() {
         let arrange = Shortcut { tag: 192, account: Some(1), destination: GifActionDestination::Arrange };
         let copy = Shortcut { tag: 256, account: Some(1), destination: GifActionDestination::CopyLink };
+        let save = Shortcut { tag: 384, account: Some(1), destination: GifActionDestination::SaveLocal };
         assert_eq!(arrange.pressed(192, Some(1)), Some(GifActionDestination::Arrange));
         assert_eq!(arrange.pressed(256, Some(1)), None);
         assert_eq!(copy.pressed(256, Some(1)), Some(GifActionDestination::CopyLink));
         assert_eq!(copy.pressed(256, Some(2)), None);
         assert_eq!(copy.pressed(256, None), None);
+        assert_eq!(save.pressed(384, Some(1)), Some(GifActionDestination::SaveLocal));
+        assert_eq!(save.pressed(384, Some(2)), None);
+        assert_eq!(save.pressed(192, Some(1)), None);
 
         let reopened = Shortcut { tag: 320, account: Some(1), destination: GifActionDestination::CopyLink };
         assert_eq!(reopened.pressed(256, Some(1)), None);

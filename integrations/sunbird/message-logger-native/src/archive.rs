@@ -7,6 +7,7 @@ use std::fmt;
 
 use crate::excerpt::Excerpts;
 use crate::journal::{Entry, GhostMention, Kind};
+use crate::media::MediaMask;
 
 const VERSION: u8 = 1;
 const KEY_PREFIX: &str = "midnightcord.message-journal.native.v1";
@@ -99,6 +100,8 @@ struct StoredEntry {
     after: Option<String>,
     #[serde(rename = "ghostPing", skip_serializing_if = "Option::is_none")]
     ghost_mention: Option<GhostMention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<MediaMask>,
 }
 
 struct BoundedEntries(Vec<StoredEntry>);
@@ -206,6 +209,7 @@ fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64,
             before: entry.before.clone(),
             after: entry.after.clone(),
             ghost_mention: entry.ghost_mention,
+            media: entry.media,
         });
     }
     if stored.is_empty() { return None; }
@@ -254,6 +258,7 @@ pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts
             before: stored.before,
             after: stored.after,
             ghost_mention: stored.ghost_mention,
+            media: stored.media,
         };
         if !valid_entry(&entry, scope, header.saved_at, excerpts) { return None; }
         entries.push(entry);
@@ -284,6 +289,7 @@ mod tests {
             before: Some("Avant · [lien masqué]".to_owned()),
             after: (kind == Kind::Edited).then(|| "Après · [spoiler masqué]".to_owned()),
             ghost_mention: None,
+            media: None,
         }
     }
 
@@ -340,6 +346,35 @@ mod tests {
             assert!(after.entries == entries[1..]);
             assert!(decode(PRIVATE, &replacement, original.expires_at, &excerpts).is_none());
         }
+    }
+
+    #[test]
+    fn bounded_verified_media_and_known_empty_survive_local_storage_and_selective_erasure() {
+        let excerpts = Excerpts::new().unwrap();
+        let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
+        let empty = MediaMask::from_bits(0);
+        let changed = Entry { media: image, ..entry(Kind::Edited) };
+        let removed = Entry { message: MESSAGE + 1, media: empty, ..entry(Kind::Deleted) };
+        let unknown = Entry { message: MESSAGE + 2, ..entry(Kind::Deleted) };
+        let value = encode(ROOM, &[changed, removed, unknown], SAVED_AT, RETENTIONS_MS[0], &excerpts).unwrap();
+        let mut document: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(document["entries"][0]["media"], 3);
+        assert_eq!(document["entries"][1]["media"], 0);
+        assert!(document["entries"][2].get("media").is_none());
+        let archive = decode(ROOM, &value, SAVED_AT, &excerpts).unwrap();
+        assert_eq!(archive.entries.iter().map(|row| row.media).collect::<Vec<_>>(), [image, empty, None]);
+
+        let erased = plan_erase(&archive, &[MESSAGE].into()).unwrap();
+        let revised = encode_revised(ROOM, &erased, true, &excerpts).unwrap();
+        let archive = decode(ROOM, &revised, SAVED_AT, &excerpts).unwrap();
+        assert_eq!(archive.entries.iter().map(|row| row.media).collect::<Vec<_>>(), [empty, None]);
+
+        for invalid in [json!(-1), json!(2), json!(4), json!(6), json!(16), json!(2.5), json!("3"), json!({})] {
+            document["entries"][0]["media"] = invalid;
+            assert!(decode(ROOM, &document.to_string(), SAVED_AT, &excerpts).is_none());
+        }
+        let duplicate = value.replace("\"media\":3", "\"media\":3,\"media\":0");
+        assert!(decode(ROOM, &duplicate, SAVED_AT, &excerpts).is_none());
     }
 
     #[test]

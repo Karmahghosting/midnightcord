@@ -14,8 +14,9 @@
         FROM messages WHERE k = candidate_counts.message_key LIMIT 1
     ) AS doc
     FROM candidate_counts WHERE matches = 1
-), verified AS (
-    SELECT id, ordinal, JSON_EXTRACT(doc, '$.author.id') AS author,
+), verified AS MATERIALIZED (
+    SELECT id, ordinal, CASE WHEN check_media = '1' THEN doc END AS media_doc, check_media,
+        JSON_EXTRACT(doc, '$.author.id') AS author,
         JSON_EXTRACT(doc, '$.edited_timestamp') AS edited,
         CASE WHEN JSON_TYPE(doc, '$.content') = 'text'
             AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= 4096

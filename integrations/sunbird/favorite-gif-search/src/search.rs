@@ -71,7 +71,7 @@ impl Scope {
     pub fn account(self) -> u64 { self.account }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PublicLink {
     url: String,
     host: String,
@@ -79,7 +79,7 @@ struct PublicLink {
     path: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gif {
     link: PublicLink,
     preview: Option<PublicLink>,
@@ -225,6 +225,12 @@ impl Gif {
         let preview = PublicLink::parse(src).filter(PublicLink::media_host);
         Some(Self { link, preview, width, height })
     }
+
+    pub fn from_picker(url: &str, src: Option<&str>, width: u32, height: u32) -> Option<Self> {
+        Self::new(url, src.unwrap_or_default(), width.min(MAX_DIMENSION), height.min(MAX_DIMENSION))
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
     pub fn url(&self) -> &str { &self.link.url }
 
