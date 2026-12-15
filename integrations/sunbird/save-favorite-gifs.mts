@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sunbirdAccountLocation } from "./command-account.mts";
 import {
     maxSunbirdNativeFavoriteRows,
     readSunbirdNativeGifRows,
-    type SunbirdNativeGifReader
+    sunbirdNativeGifReader,
+    type SunbirdGifReadHost
 } from "./gif-teams-native-favorites.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -34,7 +36,7 @@ interface Host {
         offerFileDownload?(options: { filename: string; data: Uint8Array; }): Promise<DownloadResult>;
         toast?(text: string): void;
     };
-    discord?: Partial<SunbirdNativeGifReader>;
+    discord?: SunbirdGifReadHost;
     onAccountSwitch?(handler: (accountId: string) => void): void;
     onUnload?(cleanup: () => void): void;
 }
@@ -56,15 +58,17 @@ function exportBytes(gifs: readonly { url: string; }[]) {
 }
 
 export function registerSaveFavoriteGifs(host: Host, defaults: { enabled?: boolean; showToolboxButton?: boolean; } = {}, now = Date.now) {
-    const { ui, discord, commands } = host;
+    const { ui, commands } = host;
+    const nativeReader = sunbirdNativeGifReader(host.discord);
+    const accountLocation = sunbirdAccountLocation(host);
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const toast = typeof ui.toast === "function" ? ui.toast.bind(ui) : undefined;
-    if ((host.platform !== undefined && host.platform !== "windows") || typeof ui.currentPlace !== "function"
+    if ((host.platform !== undefined && host.platform !== "windows") || typeof accountLocation.currentPlace !== "function"
         || typeof ui.offerFileDownload !== "function" || (!registerCommand && !toast)
-        || typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function"
+        || !nativeReader
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
-    const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
-    const currentPlace = ui.currentPlace.bind(ui);
+    const reader = nativeReader;
+    const currentPlace = accountLocation.currentPlace.bind(accountLocation);
     const offer = ui.offerFileDownload.bind(ui);
     let active = true;
     let account: string | null | undefined;

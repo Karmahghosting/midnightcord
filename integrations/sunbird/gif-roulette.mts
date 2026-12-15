@@ -5,7 +5,7 @@
  */
 
 import {
-    maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, type SunbirdNativeGifReader
+    maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, sunbirdNativeGifReader, type SunbirdGifReadHost
 } from "./gif-teams-native-favorites.mts";
 import { logCacheKey, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -16,7 +16,7 @@ export type RouletteScope = QuickReplyScope;
 
 interface Host {
     platform?: string;
-    discord?: Partial<SunbirdNativeGifReader>;
+    discord?: SunbirdGifReadHost;
     stores?: MessageLogStores;
     ui?: { currentPlace?(): Place; };
 }
@@ -27,16 +27,19 @@ const verifyChannel = verifiedReplyChannel + "\nSELECT 1 AS verified FROM scope 
 
 export function createGifRoulette(host: Host, random: () => number) {
     const { discord, stores, ui } = host;
+    const nativeReader = sunbirdNativeGifReader(discord);
     if ((host.platform !== undefined && host.platform !== "windows") || typeof ui?.currentPlace !== "function"
-        || typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function" || typeof stores?.sql !== "function") return;
+        || !nativeReader || typeof stores?.sql !== "function") return;
+    const reader = nativeReader;
     const currentPlace = ui.currentPlace.bind(ui);
-    const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
+    const foregroundUser = typeof discord?.foregroundUser === "function" ? discord.foregroundUser.bind(discord) : undefined;
     const sql = stores.sql.bind(stores);
 
     function scope(accountId: string): RouletteScope | undefined {
         try {
             const { currentUserId, channelId, guildId } = currentPlace();
             if (isSnowflake(accountId) && currentUserId === accountId && isSnowflake(channelId)
+                && (!foregroundUser || foregroundUser() === accountId)
                 && (guildId == null || (isSnowflake(guildId) && !excludedGuilds.has(guildId)))) {
                 return { accountId, channelId, guildId: guildId ?? null };
             }

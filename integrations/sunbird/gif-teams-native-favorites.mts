@@ -10,7 +10,31 @@ import { SunbirdGifTeamsError, type SunbirdOwnGifSharing } from "./gif-teams-cli
 
 export interface SunbirdNativeGifReader {
     me(): Promise<{ id: string; } | null>;
-    favoriteGifs(): Promise<readonly unknown[]>;
+    favoriteGifs(accountId: string): Promise<readonly unknown[] | null>;
+}
+
+export interface SunbirdGifReadHost {
+    me?(): Promise<{ id: string; } | null>;
+    favoriteGifs?(): Promise<readonly unknown[]>;
+    foregroundUser?(): string | null;
+    favoriteGifsForAccount?(accountId: string): Promise<readonly unknown[] | null>;
+}
+
+export function sunbirdNativeGifReader(discord: SunbirdGifReadHost | undefined): SunbirdNativeGifReader | undefined {
+    if (typeof discord?.foregroundUser === "function") {
+        if (typeof discord.favoriteGifsForAccount !== "function") return;
+        const foregroundUser = discord.foregroundUser.bind(discord);
+        return {
+            async me() {
+                const id = foregroundUser();
+                return id ? { id } : null;
+            },
+            favoriteGifs: discord.favoriteGifsForAccount.bind(discord)
+        };
+    }
+    if (typeof discord?.me === "function" && typeof discord.favoriteGifs === "function") {
+        return { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
+    }
 }
 
 interface Share {
@@ -48,10 +72,11 @@ class SunbirdNativeGifCapacityError extends SunbirdNativeGifError { }
 
 export async function readSunbirdNativeGifRows(reader: SunbirdNativeGifReader, accountId: string, valid: () => boolean, maxRows: number) {
     if (!valid() || (await reader.me())?.id !== accountId || !valid()) return;
-    let rows: readonly unknown[];
-    try { rows = await reader.favoriteGifs(); }
+    let rows: readonly unknown[] | null;
+    try { rows = await reader.favoriteGifs(accountId); }
     catch { throw new SunbirdNativeGifError("La lecture des favoris Discord a échoué. Le partage précédent est conservé."); }
     if (!valid() || (await reader.me())?.id !== accountId || !valid()) return;
+    if (rows === null) return;
     if (!Array.isArray(rows)) throw new SunbirdNativeGifError("Discord n’a pas renvoyé la liste des favoris.");
     if (rows.length > maxRows) throw new SunbirdNativeGifError(`La liste dépasse la limite de ${maxRows} GIF.`);
     const result = normalizeSunbirdGifRows(rows);

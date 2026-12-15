@@ -8,7 +8,9 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
 import { SunbirdGifTeamsError } from "../gif-teams-client.mts";
-import { createSunbirdNativeGifSharing, SunbirdNativeGifError } from "../gif-teams-native-favorites.mts";
+import {
+    createSunbirdNativeGifSharing, readSunbirdNativeGifRows, SunbirdNativeGifError, sunbirdNativeGifReader
+} from "../gif-teams-native-favorites.mts";
 
 const accountId = "1290070000000000001";
 const otherAccountId = "1290070000000000002";
@@ -26,6 +28,28 @@ const second = Object.freeze({
 });
 const signed = Object.freeze({ url: "https://cdn.discordapp.com/attachments/42/43/demo.gif?ex=sample&is=sample&hm=sample" });
 const ephemeral = Object.freeze({ url: "https://media.discordapp.net/ephemeral-attachments/42/43/demo.gif" });
+
+test("unavailable scoped reads differ from a verified empty favorites list", async () => {
+    let state = null;
+    let selected = accountId;
+    const calls = [];
+    const reader = sunbirdNativeGifReader({
+        foregroundUser: () => selected,
+        async favoriteGifsForAccount(expected) {
+            calls.push(expected);
+            return state;
+        },
+        async favoriteGifs() { assert.fail("account-scoped reads must not fall back"); },
+        async me() { assert.fail("the cached user must not authorize the read"); }
+    });
+    const read = () => readSunbirdNativeGifRows(reader, accountId, () => true, 1000);
+    assert.equal(await read(), undefined);
+    state = [];
+    assert.deepEqual(await read(), { gifs: [], rowCount: 0, skipped: 0, duplicates: 0 });
+    selected = otherAccountId;
+    assert.equal(await read(), undefined);
+    assert.deepEqual(calls, [accountId, accountId]);
+});
 
 function fixture(initialRows = [first], { recover = false } = {}) {
     let rows = initialRows;

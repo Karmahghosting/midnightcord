@@ -1037,11 +1037,13 @@ test("the native favorites control is opt-in and only publishes to the confirmed
     const wakes = [];
     const decisions = [1, 0];
     const reader = {
-        async me() { return { id: account }; },
-        async favoriteGifs() {
+        foregroundUser: () => account,
+        async favoriteGifsForAccount(accountId) {
+            assert.equal(accountId, account);
             reads++;
             return [{ url: gif.url, src: gif.src, width: gif.width, height: gif.height }];
-        }
+        },
+        async favoriteGifs() { assert.fail("Teams GIF must use the scoped reader"); }
     };
     const override = (url, init) => {
         if (url.endsWith("/redeem")) return response({ token: sharingToken, expiresAt: new Date(Date.now() + 120_000).toISOString() });

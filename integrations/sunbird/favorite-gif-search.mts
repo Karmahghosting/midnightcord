@@ -5,12 +5,13 @@
  */
 
 import type { GifInput } from "../../src/midnightcordplugins/gifTeams/types.js";
-import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 import { sunbirdGifPreview, type SunbirdGifPreview } from "./gif-folder-import.mts";
 import {
     maxSunbirdNativeFavoriteRows,
     readSunbirdNativeGifRows,
-    type SunbirdNativeGifReader
+    sunbirdNativeGifReader,
+    type SunbirdGifReadHost
 } from "./gif-teams-native-favorites.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -46,7 +47,7 @@ interface Host {
         options: { name: string; description: string; type: "text"; required: boolean; maxLength: number; }[];
         execute(text: string, context: Context): void;
     }): (() => void) | void; };
-    discord?: Partial<SunbirdNativeGifReader>;
+    discord?: SunbirdGifReadHost;
     ui: {
         supportsRevocablePageInput?: true;
         supportsRevocablePageOnClose?: true;
@@ -125,14 +126,16 @@ function rowLabel(gif: GifInput) {
 }
 
 export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; } = {}) {
-    const { commands, discord, ui } = host;
+    const { commands, ui } = host;
+    const nativeReader = sunbirdNativeGifReader(host.discord);
+    const accountLocation = sunbirdAccountLocation(host);
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const hasSearchInput = ui.supportsRevocablePageInput === true;
     const hasPreviews = ui.supportsPageImages === true && ui.supportsRevocablePageOnClose === true;
-    if (typeof discord?.me !== "function" || typeof discord.favoriteGifs !== "function" || typeof ui.currentPlace !== "function"
+    if (!nativeReader || typeof accountLocation.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || (!hasSearchInput && !registerCommand)
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
-    const reader = { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) };
+    const reader = nativeReader;
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
     let active = true;
@@ -173,7 +176,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
     function foreground() {
         if (!active || settings.favoriteGifSearchEnabled !== true) return;
         try {
-            const id = ui.currentPlace?.().currentUserId;
+            const id = accountLocation.currentPlace?.().currentUserId;
             if (isSnowflake(id) && (expectedAccount === undefined || expectedAccount === id)) return id;
         } catch { }
     }
@@ -297,7 +300,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         execute(_text, context) {
             if (!active) return;
             if (settings.favoriteGifSearchEnabled !== true) return context.reply("Active la recherche de GIF favoris dans les réglages Midnightcord.");
-            const id = resolveSunbirdCommandAccount(ui, context);
+            const id = resolveSunbirdCommandAccount(accountLocation, context);
             if (!id || id !== foreground()) return;
             const query = searchQuery(context.options?.recherche);
             if (query === undefined) return context.reply("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");

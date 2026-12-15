@@ -18,7 +18,7 @@ import {
 } from "./gif-teams-cloud.mjs";
 import {
     createSunbirdNativeGifSharing, maxSunbirdNativeFavoriteRows, readSunbirdNativeGifRows, SunbirdNativeGifError,
-    type SunbirdNativeGifReader
+    sunbirdNativeGifReader, type SunbirdGifReadHost
 } from "./gif-teams-native-favorites.mjs";
 import { registerSunbirdGifFolders, type SunbirdGifMenu } from "./gif-teams-native-folders.mjs";
 import {
@@ -57,7 +57,7 @@ interface Host {
         text(): string;
     }>;
     sleep?(milliseconds: number): Promise<void>;
-    discord?: Partial<SunbirdNativeGifReader> & { foregroundUser?(): string | null; };
+    discord?: SunbirdGifReadHost;
     gifFavorites?: SunbirdGifFavoritesHost;
     storage?: Partial<SunbirdGifTeamsConsentStorage>;
     commands?: {
@@ -371,10 +371,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     const client = createSunbirdGifTeamsClient((url, init) => host.fetch(url, init), getCredential);
-    const discord = enableNativeGifSharing ? host.discord : undefined;
-    const reader = typeof discord?.favoriteGifs === "function" && typeof discord.me === "function"
-        ? { me: discord.me.bind(discord), favoriteGifs: discord.favoriteGifs.bind(discord) }
-        : undefined;
+    const reader = enableNativeGifSharing ? sunbirdNativeGifReader(host.discord) : undefined;
     const nativeGifSelection = reader && createNativeGifSelection(host.ui, toast);
     const insertComposer = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function"
         && typeof host.ui.insertComposerForForeground === "function" ? host.ui.insertComposerForForeground.bind(host.ui) : undefined;

@@ -29,9 +29,10 @@ function fixture(defaults, options = {}) {
     let activeAccount = userId;
     let cachedAccount = userId;
     let activeChannel = channelId;
+    let foregroundAccount = userId;
     let command, schema, switchAccount, unload;
     let read = async () => rows;
-    const calls = { favorites: 0, me: 0, replies: [], toast: [], pages: [], copies: [], opened: [] };
+    const calls = { favorites: 0, scopedReads: [], me: 0, replies: [], toast: [], pages: [], copies: [], opened: [] };
     const settings = {};
     const host = {
         settings: { define(spec) {
@@ -48,7 +49,14 @@ function fixture(defaults, options = {}) {
             async favoriteGifs() {
                 calls.favorites++;
                 return read();
-            }
+            },
+            ...(options.foreground && { foregroundUser: () => foregroundAccount }),
+            ...(options.scopedReader && {
+                async favoriteGifsForAccount(accountId) {
+                    calls.scopedReads.push(accountId);
+                    return read();
+                }
+            })
         },
         ui: {
             ...(options.input && { supportsRevocablePageInput: true }),
@@ -86,12 +94,42 @@ function fixture(defaults, options = {}) {
         read(fn) { read = fn; },
         account(id) { activeAccount = id; },
         cache(id) { cachedAccount = id; },
+        foreground(id) { foregroundAccount = id; },
         channel(id) { activeChannel = id; },
         switch(id) { activeAccount = id; switchAccount(id); },
         signalSwitch(id) { switchAccount(id); },
         unload() { unload(); }
     };
 }
+
+test("native settings use the account-scoped reader without a cached account or channel", async () => {
+    const f = fixture({ enabled: true }, { input: true, omit: "commands", foreground: true, scopedReader: true });
+    f.account(otherUser);
+    f.cache(otherUser);
+    f.channel(null);
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.scopedReads, [userId]);
+    assert.equal(f.calls.me, 0);
+    assert.equal(f.calls.favorites, 0);
+    assert.equal(f.calls.pages.length, 1);
+    assert.match(buttons(f.calls.pages[0])[0].label, /Sunset Cat 7\.gif/);
+
+    const pending = Promise.withResolvers();
+    f.read(() => pending.promise);
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    f.foreground(otherUser);
+    pending.resolve(rows);
+    await setImmediate();
+    assert.equal(f.calls.pages.length, 1, "a read from the previous account does not reopen the results");
+});
+
+test("a current account API never enables the search with the historical unscoped reader", () => {
+    const f = fixture({ enabled: true }, { input: true, foreground: true });
+    assert.equal(f.module, undefined);
+    assert.equal(f.calls.favorites, 0);
+});
 
 function buttons(page) {
     return page.sections.flatMap(section => section.buttons ?? []);

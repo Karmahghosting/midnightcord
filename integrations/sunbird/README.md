@@ -721,7 +721,7 @@ Avec l’API JavaScript `ui.addGifAction` du SDK local, **Ranger dans un dossier
 
 Le Cloud enregistre ce partage comme une sélection manuelle. Discord classique lit ce mode comme une sélection de GIF.
 
-Cette option exige l’API **favorite-gifs** de Sunbird et son équivalent JavaScript **discord.favoriteGifs()**, ainsi que l’API Cloud mise à niveau. Le binding JavaScript est disponible dans le checkout SDK local. Sunbird v0.8.1 ne fournit pas cette API. [Interface de lecture WIT](https://github.com/sunbird-tools/sunbird/commit/50f181fe527d12de46e8a8d9a70d2dba88e75ac1)
+Sur le SDK de bureau qui vérifie le compte au premier plan, cette option demande **discord.favoriteGifsForAccount(accountId)**. La même lecture sert à la recherche, à l’export, au tirage au sort et aux dossiers GIF. Si la session change pendant la lecture, le partage précédent est conservé. Les anciens builds locaux qui fournissent **discord.favoriteGifs()** sans API de compte au premier plan conservent leur parcours existant. Le partage exige également l’API Cloud mise à niveau. [Interface de lecture WIT](https://github.com/sunbird-tools/sunbird/commit/50f181fe527d12de46e8a8d9a70d2dba88e75ac1)
 
 Avec `--teams-management`, la page d’une team permet aussi à un membre de la quitter. Le propriétaire peut retirer un membre ou supprimer la team après confirmation.
 
