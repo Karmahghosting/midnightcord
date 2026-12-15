@@ -55,6 +55,8 @@ const title = "Abréviations";
 const manageLabel = "Gérer les abréviations";
 const shortcutError = "Indique un raccourci de 1 à 32 lettres, chiffres, tirets ou underscores.";
 const duplicateError = "Ce raccourci est déjà enregistré.";
+export const abbreviationDataStoreKey = "abreviation_entries";
+
 const maximumEntries = 64;
 const maximumEntriesLength = 16_384;
 const maximumMessageLength = 4_000;
@@ -105,6 +107,43 @@ function entryMap(rows: readonly unknown[], caseSensitive: boolean) {
 function containsSecret(value: string) {
     const findings = inspectSecretText(value);
     return findings === "tooLong" || findings.length > 0;
+}
+
+function boundedAbbreviationBackup(rows: unknown, caseSensitive: boolean) {
+    if (!Array.isArray(rows) || rows.length > maximumEntries) return;
+    const entries: Entry[] = [];
+    const spellings = new Set<string>();
+    for (const raw of rows) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)
+            || Object.keys(raw).length !== 2 || !Object.hasOwn(raw, "abbrev") || !Object.hasOwn(raw, "phrase")) return;
+        const item = entry(raw);
+        if (!item || containsSecret(item.phrase) || containsSecret(item.abbrev)) return;
+        const key = keyFor(item.abbrev, caseSensitive);
+        if (spellings.has(key)) return;
+        spellings.add(key);
+        entries.push(item);
+    }
+    const serialized = JSON.stringify(entries);
+    if (serialized.length <= maximumEntriesLength) return { entries, serialized };
+}
+
+export function readClassicAbbreviationBackup(data: unknown) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "dataStore")) return;
+    const { dataStore } = data as { dataStore: unknown; };
+    if (!Array.isArray(dataStore) || dataStore.length > 10_000) return;
+    const matching = dataStore.filter(row => Array.isArray(row) && row[0] === abbreviationDataStoreKey);
+    if (!matching.length) return;
+    const [row] = matching;
+    return {
+        dataOnly: Object.keys(data).length === 1,
+        entriesFor(caseSensitive: boolean) {
+            if (matching.length === 1 && row.length === 2) return boundedAbbreviationBackup(row[1], caseSensitive);
+        }
+    };
+}
+
+export function readNativeAbbreviationBackup(value: unknown, caseSensitive: boolean) {
+    return boundedAbbreviationBackup(parseRows(value), caseSensitive);
 }
 
 function canOpenEditor(host: Host) {

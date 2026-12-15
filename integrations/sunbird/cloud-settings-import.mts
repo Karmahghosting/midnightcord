@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { abbreviationDataStoreKey, readClassicAbbreviationBackup, readNativeAbbreviationBackup } from "./abbreviation.mjs";
 import { decodeSunbirdCloudText, encodeSunbirdText } from "./cloud-crypto.mjs";
 import { registerSunbirdCloudDirect } from "./cloud-direct-sync.mjs";
 import {
@@ -32,6 +33,9 @@ import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-se
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
 const title = "Restauration Cloud";
+const abbreviationKey = "abbreviationEntries";
+const abbreviationCaseKey = "abbreviationCaseSensitive";
+const abbreviationLabel = "Liste des abréviations";
 const pinDmsLocalConflict = "Certaines épingles Cloud se trouvent déjà dans « Sans catégorie » ou dépassent la limite locale. Déplace ou retire les épingles locales puis utilise « Télécharger du Cloud ».";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 const directSettingFields = [...portableSettingFields, ...textRuleFields, tagField, pinDmsCloudField];
@@ -192,6 +196,12 @@ export function registerCloudSettingsImport(
                 ...(patterns && { UrlHighlighter: { ...plugins.UrlHighlighter, patterns: patterns.rows } })
             }
         };
+    }
+
+    function exportLocalAbbreviations() {
+        const caseSensitive = settings[abbreviationCaseKey];
+        const saved = typeof caseSensitive === "boolean" && readNativeAbbreviationBackup(settings[abbreviationKey], caseSensitive);
+        return saved ? { dataStore: [[abbreviationDataStoreKey, saved.entries]] } : {};
     }
 
     function plan(preferences: Preferences, wasmPlans: readonly SunbirdWasmRestore[] = [],
@@ -827,11 +837,13 @@ export function registerCloudSettingsImport(
         if (!active()) return;
         const quickCssOnly = isQuickCssOnlyExport(exportData);
         let preferences: Preferences;
-        try { preferences = quickCssOnly ? {} : readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }); }
+        const suppliedAbbreviations = readClassicAbbreviationBackup(exportData);
+        const hasSettings = !quickCssOnly && !suppliedAbbreviations?.dataOnly;
+        try { preferences = hasSettings ? readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }) : {}; }
         catch { return reply("Le fichier de réglages est illisible."); }
 
         const wasmIsActive = () => hasCloudLocation && active();
-        const wasmPlans = !quickCssOnly && !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+        const wasmPlans = hasSettings && !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
         const suppliedPatterns = readClassicUrlPatternSetting(exportData);
@@ -840,6 +852,25 @@ export function registerCloudSettingsImport(
         if (suppliedTags && !suppliedTags.incoming) proposed.unavailable.push(tagField.label + " · liste invalide ou trop volumineuse");
         if (suppliedPatterns && !suppliedPatterns.incoming) proposed.unavailable.push(urlPatternField.label + " · liste invalide ou trop volumineuse");
         const { changes, unavailable } = proposed;
+        const abbreviationCase = settings[abbreviationCaseKey];
+        if (suppliedAbbreviations) {
+            const incomingCase = changes.find(({ key }) => key === abbreviationCaseKey)?.value ?? abbreviationCase;
+            const incoming = suppliedAbbreviations.entriesFor(incomingCase === true);
+            const definition = definitions[abbreviationKey];
+            const previous = settings[abbreviationKey];
+            const before = typeof abbreviationCase === "boolean" && readNativeAbbreviationBackup(previous, abbreviationCase);
+            if (!incoming) {
+                unavailable.push(abbreviationLabel + " · sauvegarde invalide ou trop volumineuse");
+            } else if (!before || typeof previous !== "string" || !definition
+                || !Object.getOwnPropertyDescriptor(settings, abbreviationKey)?.set) {
+                unavailable.push(abbreviationLabel + " · liste locale indisponible ou invalide");
+            } else if (before.serialized !== incoming.serialized) {
+                changes.push({
+                    key: abbreviationKey, value: incoming.serialized, previous, definition,
+                    preview: `${abbreviationLabel} · ${before.entries.length} → ${incoming.entries.length} abréviation(s). La liste du fichier remplacera la liste locale.`
+                });
+            }
+        }
         let cssPlan: ReturnType<typeof prepareVencordQuickCssImport> | undefined;
         let cssNotice = "";
         try {
@@ -849,7 +880,7 @@ export function registerCloudSettingsImport(
         if (cssPlan?.kind === "unsupported") cssNotice = "L’import du QuickCSS nécessite une version Sunbird qui permet de le modifier.";
         if (cssPlan?.kind === "failed") cssNotice = "Impossible de vérifier le QuickCSS local.";
         const css = cssPlan?.kind === "ready" ? cssPlan : undefined;
-        const themeSelection = quickCssOnly || saveRecovery ? undefined : readVencordExportThemeSelection(exportData);
+        const themeSelection = hasSettings && !saveRecovery ? readVencordExportThemeSelection(exportData) : undefined;
         const themePlan = themeSelection && prepareVencordThemeImport(host.themes, themeSelection, active);
         const theme = themePlan?.kind === "ready" ? themePlan : undefined;
         const settingsPreview = previewPlan(proposed).trim();
@@ -879,7 +910,9 @@ export function registerCloudSettingsImport(
             if (outcome === "failed") return reply("Impossible de confirmer le changement. Vérifie le thème actif dans Sunbird.");
             return reply("Le thème installé a été activé.");
         }
-        const settingsUnchanged = () => changes.every(change => readPrevious(change) === change.previous);
+        const restoringAbbreviations = changes.some(({ key }) => key === abbreviationKey);
+        const settingsUnchanged = () => (!restoringAbbreviations || settings[abbreviationCaseKey] === abbreviationCase)
+            && changes.every(change => readPrevious(change) === change.previous);
         if (selected.settings && !settingsUnchanged()) {
             return reply("Les réglages ont changé pendant l’aperçu. Relance la restauration.");
         }
@@ -891,6 +924,7 @@ export function registerCloudSettingsImport(
             if (selected.css && typeof quickCss !== "string") return reply("Impossible de sauvegarder le QuickCSS actuel.");
             const backup = {
                 settings: selected.settings ? exportLocalSettings(accountId) : { plugins: {} },
+                ...(selected.settings && exportLocalAbbreviations()),
                 ...(quickCss !== undefined && { quickCss })
             };
             const bytes = encodeSunbirdText(JSON.stringify(backup, null, 2), maxVencordExportBytes);
@@ -995,7 +1029,7 @@ export function registerCloudSettingsImport(
             }
             if (!active()) return;
             const backup = {
-                ...(choice !== 2 && { settings: exportLocalSettings(accountId) }),
+                ...(choice !== 2 && { settings: exportLocalSettings(accountId), ...exportLocalAbbreviations() }),
                 ...(quickCss !== undefined && { quickCss })
             };
 
