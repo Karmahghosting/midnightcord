@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
 import { build } from "esbuild";
+import { unzipSync } from "fflate";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
 
@@ -2155,9 +2156,30 @@ test("the built desktop bundle passes the optional bounded attachment reader to 
     assert.deepEqual(f.clipboard, [file]);
 });
 
-test("the desktop bundle imports the ZIP action setting without fetching any attachments", async () => {
+test("the desktop bundle restores the ZIP action and saves native binary bytes only after a click", async () => {
+    const channelId = "223456789012345678";
+    const guildId = "323456789012345678";
+    const messageId = "423456789012345678";
+    const attachmentId = "523456789012345678";
+    const bytes = Uint8Array.of(0, 0xff, 0x80);
+    const filename = "données.bin";
+    const address = `https://cdn.discordapp.com/attachments/${channelId}/${attachmentId}/${encodeURIComponent(filename)}?ex=ab&is=cd&hm=${"e".repeat(64)}`;
+    const attachment = { id: attachmentId, filename, url: address, size: bytes.length };
+    const reads = [];
+    const downloads = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
-        async fetchBytes() { assert.fail("Importing the setting must not fetch attachments"); }
+        readStore(_query, owner) {
+            assert.equal(owner, account);
+            return [{ ...attachment, messageFlags: 0 }];
+        },
+        async fetchBytes(url, { maxBytes }) {
+            reads.push([url, maxBytes]);
+            return { status: 200, body: bytes.slice() };
+        },
+        async saveLocalFile({ filename, data }) {
+            downloads.push({ filename, files: unzipSync(data) });
+            return "saved";
+        }
     });
     assert.equal(f.values.downloadAllAttachmentsEnabled, false);
     await f.commands.get("midnightcord-restaurer").execute("", {
@@ -2166,7 +2188,18 @@ test("the desktop bundle imports the ZIP action setting without fetching any att
         reply() {}
     });
     assert.equal(f.values.downloadAllAttachmentsEnabled, true);
-    assert.ok(f.messageActions.some(action => action.label === "Enregistrer les pièces jointes en ZIP"));
+    const action = f.messageActions.find(entry => entry.label === "Enregistrer les pièces jointes en ZIP");
+    const context = {
+        currentUserId: account, channelId, guildId, messageId,
+        message: { id: messageId, channel_id: channelId, flags: 0, attachments: [attachment] }
+    };
+    assert.equal(action.visible(context), true);
+    assert.deepEqual(reads, []);
+    assert.deepEqual(downloads, []);
+    action.onPress(context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads, [[address, bytes.length]]);
+    assert.deepEqual(downloads, [{ filename: `pieces-jointes-${messageId}.zip`, files: { [filename]: bytes } }]);
 });
 
 test("the built desktop bundle registers and releases the optional Spotify voice setting", async () => {
