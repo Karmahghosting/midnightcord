@@ -471,14 +471,27 @@ impl Folders {
     }
 
     pub fn move_gif(&mut self, source: usize, target: usize, url: &str, current: &[Gif], now: u64) -> Result<(), Error> {
+        self.move_entry(source, target, url, Some(current), now)
+    }
+
+    pub fn move_saved(&mut self, source: usize, target: usize, url: &str, now: u64) -> Result<(), Error> {
+        self.move_entry(source, target, url, None, now)
+    }
+
+    fn move_entry(&mut self, source: usize, target: usize, url: &str, current: Option<&[Gif]>, now: u64) -> Result<(), Error> {
         if source == target { return Err(Error::Invalid); }
         let origin = self.0.get(source).ok_or(Error::FolderChanged)?;
         let destination = self.0.get(target).ok_or(Error::FolderChanged)?;
         let position = origin.urls.iter().position(|saved| saved == url).ok_or(Error::FolderChanged)?;
-        if !current.iter().any(|gif| gif.url() == url) { return Err(Error::FavoritesChanged); }
+        let local = origin.saved.iter().find(|saved| saved.url() == url);
+        match current {
+            Some(favorites) if !favorites.iter().any(|gif| gif.url() == url) => return Err(Error::FavoritesChanged),
+            None if local.is_none() => return Err(Error::FolderChanged),
+            _ => {}
+        }
         let append = !destination.urls.iter().any(|saved| saved == url);
         if append && destination.urls.len() >= MAX_GIFS { return Err(Error::Full); }
-        if let Some(gif) = origin.saved.iter().find(|saved| saved.url() == url).cloned() {
+        if let Some(gif) = local.cloned() {
             if !destination.is_saved(url) { self.0[target].save_gif(gif, now)?; }
             self.0[source].saved.retain(|gif| gif.url() != url);
         } else if append {
@@ -1047,6 +1060,70 @@ mod tests {
         folders.move_gif(1, 2, url, &available, NO_DATE).unwrap();
         assert_eq!(folders.0[1].urls, [available[1].url()]);
         assert_eq!(folders.0[2].urls, [url, available[2].url()]);
+    }
+
+    #[test]
+    fn moves_a_picked_gif_into_a_folder_and_keeps_its_preview_without_native_favorites() {
+        let picked = gif("not-starred");
+        let another = gif("next");
+        let url = picked.url();
+        let mut folders = Folders::default();
+        let source = folders.create_with_gif("Premier", picked.clone(), 42).unwrap();
+        let target = folders.create("Second", Some(another.url()), 43).unwrap();
+        let unrelated = folders.create_with_gif("Autre", picked.clone(), 44).unwrap();
+
+        assert_eq!(folders.move_gif(source, target, url, &[], 45), Err(Error::FavoritesChanged));
+        folders.move_saved(source, target, url, 46).unwrap();
+        let stored = Folders::read(&folders.to_storage().unwrap()).unwrap();
+
+        assert!(stored.0[source].urls.is_empty());
+        assert!(stored.0[source].saved.is_empty());
+        assert_eq!(stored.0[target].urls, [another.url(), url]);
+        assert_eq!(stored.0[target].saved, [picked.clone()]);
+        assert_eq!(stored.0[target].missing_indices(&[]), [0]);
+        assert_eq!(stored.0[unrelated].saved, [picked]);
+        assert_eq!(stored.0[source].dates.modified, Some(46));
+        assert_eq!(stored.0[target].dates.modified, Some(46));
+        assert_eq!(stored.0[unrelated].dates.modified, Some(44));
+    }
+
+    #[test]
+    fn an_existing_reference_gets_local_metadata_and_an_existing_saved_gif_keeps_its_preview() {
+        let picked = gif("not-starred");
+        let alternate = Gif::from_picker(picked.url(), Some("https://media.tenor.com/abc/alternate.gif"), 320, 180).unwrap();
+        let url = picked.url();
+        let mut folders = Folders::default();
+        let reference = folders.create("Lien", Some(url), 42).unwrap();
+        let first = folders.create_with_gif("Premier", picked.clone(), 43).unwrap();
+        let second = folders.create_with_gif("Second", alternate.clone(), 44).unwrap();
+
+        folders.move_saved(first, reference, url, 45).unwrap();
+        assert_eq!(folders.0[reference].urls, [url]);
+        assert_eq!(folders.0[reference].saved, [picked.clone()]);
+
+        folders.move_saved(reference, second, url, 46).unwrap();
+        assert!(folders.0[reference].urls.is_empty());
+        assert_eq!(folders.0[second].urls, [url]);
+        assert_eq!(folders.0[second].saved, [alternate]);
+        assert_eq!(folders.0[second].dates.modified, Some(44));
+    }
+
+    #[test]
+    fn moving_saved_requires_the_exact_local_item_and_checks_capacity_before_removal() {
+        let picked = gif("not-starred");
+        let url = picked.url();
+        let mut folders = Folders::default();
+        let source = folders.create_with_gif("Source", picked.clone(), 42).unwrap();
+        let reference = folders.create("Lien", Some(url), 43).unwrap();
+        let target = folders.create("Plein", None, 44).unwrap();
+        folders.0[target].urls = (0..MAX_GIFS).map(|id| format!("https://example.com/{id}")).collect();
+        let baseline = folders.clone();
+
+        assert_eq!(folders.move_saved(reference, source, url, 45), Err(Error::FolderChanged));
+        assert_eq!(folders.move_saved(source, source, url, 45), Err(Error::Invalid));
+        assert_eq!(folders.move_saved(source, 25, url, 45), Err(Error::FolderChanged));
+        assert_eq!(folders.move_saved(source, target, url, 45), Err(Error::Full));
+        assert_eq!(folders, baseline);
     }
 
     #[test]

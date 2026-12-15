@@ -40,7 +40,7 @@ use crate::{
     diff::differences,
     excerpt::Excerpts,
     exclusions::{self, Exclusions},
-    journal::{Entry, GhostMention, Journal, Kind, Revision, Version},
+    journal::{CacheLimit, Entry, GhostMention, Journal, Kind, Revision, Version},
     media::MediaMask,
     message_menu_scope::Selection,
     query::{Filter as QueryFilter, MAX_QUERY_BYTES},
@@ -61,6 +61,7 @@ const SHOW_DIFFS: &str = "messageLoggerShowEditDiffs";
 const DETECT_MENTIONS: &str = "messageLoggerDetectGhostPings";
 const INDEX_MEDIA: &str = "messageLoggerIndexMedia";
 const PAGE_LENGTH: &str = "messageLoggerPageSize";
+const CACHE_LIMIT: &str = "messageLoggerCacheLimit";
 const SORT_NEWEST: &str = "messageLoggerSortNewest";
 const EDIT_EXCLUSIONS: &str = "messageLoggerEditExclusions";
 const ARCHIVE_DURATION: &str = "messageLoggerArchiveDuration";
@@ -899,7 +900,7 @@ fn tracking_room() -> bool {
     SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.anchors.is_some()))
 }
 
-fn new_session(token: u32, scope: Scope, capture: Rc<str>) -> Option<Session> {
+fn new_session(token: u32, scope: Scope, capture: Rc<str>, limit: CacheLimit) -> Option<Session> {
     let filter = Filter { channel: Some(scope.channel), guild: None, author: None };
     let edits = enabled(EDITS);
     let mut subscriptions = Vec::new();
@@ -916,7 +917,7 @@ fn new_session(token: u32, scope: Scope, capture: Rc<str>) -> Option<Session> {
     }
     let at = now();
     (!subscriptions.is_empty()).then(|| Session {
-        token, scope, capture, journal: Journal::new(at), anchors: None, inline: false, indexing,
+        token, scope, capture, journal: Journal::new(at, limit), anchors: None, inline: false, indexing,
         verified_at: at, _subscriptions: subscriptions,
     })
 }
@@ -965,6 +966,7 @@ async fn track_room() {
     if current(None).is_some() && tracking_room() { return show(None).await; }
     if CONSENT.get().is_some() { return; }
     if !enabled(EDITS) && !enabled(DELETES) { return toast("Active le suivi des modifications ou des suppressions."); }
+    let Some(limit) = cache_limit() else { return toast("Sélectionne un nombre de messages suivis dans les réglages."); };
     let Some((owner, place)) = foreground() else { return toast("Ouvre un salon textuel ou une conversation privée autorisée."); };
     let Some(channel) = place.channel else { return toast("Ouvre un salon textuel ou une conversation privée autorisée."); };
     let Some(ticket) = next_tag() else { return; };
@@ -990,12 +992,12 @@ async fn track_room() {
         CONSENT.set(None);
         return toast("Ce salon, sa catégorie ou son serveur est exclu ou indisponible.");
     }
-    let disclosure = if scope.guild.is_none() {
-        "Suivre les messages affichés dans cette conversation privée ? Les extraits filtrés restent en mémoire pendant la session."
-    } else {
-        "Suivre les messages affichés dans le salon actif ? Les extraits filtrés restent en mémoire pendant la session."
-    };
-    let answer = choose(Some(TITLE.to_owned()), Some(disclosure.to_owned()),
+    let place = if scope.guild.is_none() { "cette conversation privée" } else { "le salon actif" };
+    let disclosure = format!(
+        "Suivre jusqu’à {} messages affichés dans {place} ? Les extraits filtrés restent en mémoire pendant la session.",
+        limit.capacity()
+    );
+    let answer = choose(Some(TITLE.to_owned()), Some(disclosure),
         vec![choice("Démarrer le suivi"), choice("Annuler")]).await;
     if CONSENT.get() != Some(consent) { return; }
     if answer != Some(0) || !scope.current() {
@@ -1005,17 +1007,19 @@ async fn track_room() {
     let room = capture_room_is_verified(scope, &policy.encoded).await;
     if CONSENT.get() != Some(consent) { return; }
     CONSENT.set(None);
-    if !room || !scope.current() || !policy.current() { return; }
+    if !room || !scope.current() || !policy.current() || cache_limit() != Some(limit) { return; }
 
     let existing = current(None);
     if existing.is_some() && !SESSION.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|session| session.scope == scope && session.capture == policy.encoded)
+        slot.as_ref().is_some_and(|session| {
+            session.scope == scope && session.capture == policy.encoded && session.journal.cache_limit() == limit
+        })
     }) {
         stop();
-        return toast("Les listes du journal ont changé. Relance le suivi.");
+        return toast("Les réglages du journal ont changé. Relance le suivi.");
     }
     let initial = if existing.is_none() {
-        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded)) else {
+        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded), limit) else {
             return toast("Ce client ne fournit pas le suivi des messages à Sunbird.");
         };
         Some(session)
@@ -1032,7 +1036,7 @@ async fn track_room() {
         if let Some(session) = slot.as_mut().filter(|session| {
             session.token == token && session.scope == scope && session.capture == policy.encoded
         }) {
-            session.anchors = Some(Anchors::default());
+            session.anchors = Some(Anchors::new(session.journal.cache_limit()));
         }
     });
     mark_verified(token);
@@ -1121,8 +1125,9 @@ async fn follow(message: &Message, selected: Selected) {
     }
     if CONSENT.get().is_some() { return; }
     if !enabled(EDITS) && !enabled(DELETES) { return toast("Active le suivi des modifications ou des suppressions."); }
+    let Some(limit) = cache_limit() else { return toast("Sélectionne un nombre de messages suivis dans les réglages."); };
     if SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| !session.journal.has_capacity())) {
-        return toast("Le journal suit déjà 16 messages dans ce salon.");
+        return toast("Le journal a atteint sa limite de suivi dans ce salon.");
     }
     let Some(ticket) = next_tag() else { return; };
     let consent = Consent { ticket, message: Some(selected.selection.message) };
@@ -1171,7 +1176,7 @@ async fn follow(message: &Message, selected: Selected) {
     let verified = read(scope, selected.selection.message, selected.author, Indexing::requested(), &policy.encoded).await;
     if CONSENT.get() != Some(consent) { return; }
     CONSENT.set(None);
-    if eligible(message) != Some(selected) || !scope.current() || !policy.current()
+    if eligible(message) != Some(selected) || !scope.current() || !policy.current() || cache_limit() != Some(limit)
         || visible_version(message).as_ref() != Some(&visible)
     {
         return;
@@ -1184,7 +1189,7 @@ async fn follow(message: &Message, selected: Selected) {
         cached.media = None;
     }
     if current(None).is_none() {
-        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded)) else {
+        let Some(session) = new_session(ticket, scope, Rc::clone(&policy.encoded), limit) else {
             return toast("Ce client ne fournit pas le suivi des messages à Sunbird.");
         };
         SESSION.set(Some(session));
@@ -1193,7 +1198,9 @@ async fn follow(message: &Message, selected: Selected) {
     }
     let at = now();
     let added = SESSION.with_borrow_mut(|slot| {
-        let session = slot.as_mut().filter(|session| session.scope == scope && session.capture == policy.encoded)?;
+        let session = slot.as_mut().filter(|session| {
+            session.scope == scope && session.capture == policy.encoded && session.journal.cache_limit() == limit
+        })?;
         if !session.indexing.mentions { cached.mention = None; }
         if !session.indexing.media { cached.media = None; }
         session.journal.follow(selected.selection.message, selected.author, cached, at).then_some(session.token)
@@ -1281,6 +1288,20 @@ fn page_length_setting() -> Spec {
     }))
 }
 
+fn cache_limit() -> Option<CacheLimit> {
+    let Value::Text(value) = get(CACHE_LIMIT) else { return None; };
+    CacheLimit::from_setting(&value)
+}
+
+fn cache_limit_setting() -> Spec {
+    setting(CACHE_LIMIT, "Messages suivis en mémoire", SettingKind::Select(Select {
+        options: CacheLimit::VALUES.into_iter().map(|limit| SettingChoice {
+            value: limit.as_setting().to_owned(), label: limit.as_setting().to_owned(),
+        }).collect(),
+        default: CacheLimit::DEFAULT.as_setting().to_owned(),
+    }))
+}
+
 struct MidnightcordMessageLogger;
 
 #[sunbird_sdk::plugin(
@@ -1307,6 +1328,7 @@ impl Plugin for MidnightcordMessageLogger {
             switch(INDEX_MEDIA, "Filtrer par type de pièce jointe ou d’aperçu", false),
             switch(SORT_NEWEST, "Afficher les événements les plus récents d’abord", true),
             page_length_setting(),
+            cache_limit_setting(),
             setting(EDIT_EXCLUSIONS, "Exclusions et autorisations du journal", SettingKind::Button(None)),
             retention_setting(),
             setting(SAVE_ARCHIVE, "Enregistrer une copie du journal", SettingKind::Button(None)),

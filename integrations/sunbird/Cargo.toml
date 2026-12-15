@@ -4,6 +4,7 @@ members = [
     "better-gif-alt-text",
     "blur-nsfw",
     "call-timer",
+    "clear-urls",
     "copy-emoji-markdown",
     "copy-sticker-links",
     "copy-user-mention",

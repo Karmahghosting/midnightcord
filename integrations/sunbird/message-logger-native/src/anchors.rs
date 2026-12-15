@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use crate::journal::CacheLimit;
+
 pub(crate) const BATCH_SIZE: usize = 12;
-const QUEUE_LIMIT: usize = 72;
-const MISSES_LIMIT: usize = 72;
+const BACKLOG_LIMIT: usize = 72;
 const SUPPRESSED_LIMIT: usize = 512;
 const RETRY_AFTER: u64 = 5_000;
 
-#[derive(Default)]
 pub(crate) struct Anchors {
+    budget: usize,
     queued: VecDeque<u64>,
     reading: Vec<u64>,
     misses: VecDeque<(u64, u64)>,
@@ -17,7 +18,18 @@ pub(crate) struct Anchors {
     capture_suspended: bool,
 }
 
+impl Default for Anchors {
+    fn default() -> Self { Self::new(CacheLimit::DEFAULT) }
+}
+
 impl Anchors {
+    pub(crate) fn new(limit: CacheLimit) -> Self {
+        Self {
+            budget: limit.capacity().min(BACKLOG_LIMIT), queued: VecDeque::new(), reading: Vec::new(), misses: VecDeque::new(),
+            suppressed: BTreeSet::new(), capture_suspended: false,
+        }
+    }
+
     pub(crate) fn allows(&self, id: u64) -> bool {
         !self.capture_suspended && !self.suppressed.contains(&id)
     }
@@ -42,7 +54,7 @@ impl Anchors {
             return false;
         }
         let schedule = self.queued.is_empty() && self.reading.is_empty();
-        if self.queued.len() >= QUEUE_LIMIT { self.queued.pop_front(); }
+        if self.queued.len() >= self.budget { self.queued.pop_front(); }
         self.queued.push_back(id);
         schedule
     }
@@ -59,7 +71,7 @@ impl Anchors {
         for id in self.reading.drain(..).filter(|id| !accepted.contains(id)) {
             self.misses.push_back((id, retry));
         }
-        while self.misses.len() > MISSES_LIMIT { self.misses.pop_front(); }
+        while self.misses.len() > self.budget { self.misses.pop_front(); }
         !self.queued.is_empty()
     }
 }
@@ -67,6 +79,26 @@ impl Anchors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_cache_limits_bound_queued_draws_and_misses_without_changing_the_batch_size() {
+        for (limit, expected) in [(CacheLimit::Small, 32), (CacheLimit::Medium, 64), (CacheLimit::Large, 72)] {
+            let mut anchors = Anchors::new(limit);
+            for id in 1..=100 { anchors.offer(id, 100); }
+            assert_eq!(anchors.queued.len(), expected);
+            let first = anchors.take().unwrap();
+            assert_eq!(first, (101 - expected as u64..101 - expected as u64 + BATCH_SIZE as u64).collect::<Vec<_>>());
+
+            for id in 101..=200 { anchors.offer(id, 101); }
+            assert_eq!(anchors.queued.len(), expected);
+            assert_eq!(anchors.reading, first);
+            assert!(anchors.finish(&[], 102));
+            while anchors.take().is_some() { anchors.finish(&[], 102); }
+            assert_eq!(anchors.misses.len(), expected);
+            assert!(!anchors.offer(200, 104));
+            assert!(anchors.offer(200, 5_102));
+        }
+    }
 
     #[test]
     fn repeated_draws_only_schedule_one_bounded_batch_and_cool_down_cache_misses() {

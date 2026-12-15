@@ -6,11 +6,33 @@ use crate::discord_timestamp::parse_timestamp;
 use crate::media::MediaMask;
 
 pub(crate) const MAX_MESSAGES: usize = 16;
-pub(crate) const ROOM_MESSAGES: usize = 64;
 const ROOM_EXCLUSIONS: usize = 128;
 pub(crate) const SESSION_DURATION: u64 = 30 * 60_000;
 const MAX_ENTRIES: usize = 48;
 const INLINE_VERSIONS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub(crate) enum CacheLimit { Small = 32, Medium = 64, Large = 128 }
+
+impl CacheLimit {
+    pub(crate) const VALUES: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+    pub(crate) const DEFAULT: Self = Self::Large;
+
+    pub(crate) fn from_setting(value: &str) -> Option<Self> {
+        Self::VALUES.into_iter().find(|limit| limit.as_setting() == value)
+    }
+
+    pub(crate) fn as_setting(self) -> &'static str {
+        match self {
+            Self::Small => "32",
+            Self::Medium => "64",
+            Self::Large => "128",
+        }
+    }
+
+    pub(crate) fn capacity(self) -> usize { self as usize }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct Revision(pub(crate) u64, u32);
@@ -75,6 +97,7 @@ struct Tracked {
 
 pub(crate) struct Journal {
     started: u64,
+    cache_limit: CacheLimit,
     tracked: BTreeMap<u64, Tracked>,
     next_token: u64,
     excluded: BTreeSet<u64>,
@@ -83,19 +106,24 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) fn new(started: u64) -> Self {
+    pub(crate) fn new(started: u64, cache_limit: CacheLimit) -> Self {
         Self {
-            started, tracked: BTreeMap::new(), next_token: 0, excluded: BTreeSet::new(),
+            started, cache_limit, tracked: BTreeMap::new(), next_token: 0, excluded: BTreeSet::new(),
             redraw: BTreeSet::new(), entries: VecDeque::new(),
         }
     }
+
+    pub(crate) fn cache_limit(&self) -> CacheLimit { self.cache_limit }
 
     pub(crate) fn current(&self, now: u64) -> bool {
         now >= self.started && now - self.started < SESSION_DURATION
     }
 
     pub(crate) fn follow(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
-        if !self.current(now) || self.tracked.contains_key(&message) || !self.has_capacity() { return false; }
+        if !self.current(now) || self.tracked.contains_key(&message)
+            || !self.has_manual_capacity() || !self.make_space() {
+            return false;
+        }
         self.excluded.remove(&message);
         self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(), ghost_mention: None, media: None });
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
@@ -112,21 +140,13 @@ impl Journal {
     }
 
     pub(crate) fn remember_rendered(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
-        if !self.current(now) || !self.wants_render(message) { return false; }
-        if self.tracked.values().filter(|tracked| tracked.rendered_at.is_some()).count() >= ROOM_MESSAGES {
-            let victim = self.tracked.iter().filter(|(_, tracked)| tracked.pending.is_none())
-                .filter_map(|(&id, tracked)| Some((id, (tracked.rendered_at?, !tracked.deleted))))
-                .min_by_key(|(_, (at, active))| (*active, *at));
-            let Some((victim, _)) = victim else { return false; };
-            if !self.inline_versions(victim).is_empty() { self.redraw.insert(victim); }
-            self.tracked.remove(&victim);
-        }
+        if !self.current(now) || !self.wants_render(message) || !self.make_space() { return false; }
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: Some(now) });
         true
     }
 
     pub(crate) fn pin_rendered(&mut self, message: u64, now: u64) {
-        if !self.current(now) || !self.has_capacity() { return; }
+        if !self.current(now) || !self.has_manual_capacity() { return; }
         let Some(tracked) = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted) else { return; };
         if tracked.rendered_at.take().is_none() { return; }
         let after = tracked.latest.excerpt.clone();
@@ -141,7 +161,23 @@ impl Journal {
     pub(crate) fn contains(&self, message: u64) -> bool { self.tracked.contains_key(&message) }
 
     pub(crate) fn has_capacity(&self) -> bool {
+        self.has_manual_capacity() && (self.tracked.len() < self.cache_limit.capacity()
+            || self.tracked.values().any(|tracked| tracked.rendered_at.is_some() && tracked.pending.is_none()))
+    }
+
+    fn has_manual_capacity(&self) -> bool {
         self.tracked.values().filter(|tracked| tracked.rendered_at.is_none()).count() < MAX_MESSAGES
+    }
+
+    fn make_space(&mut self) -> bool {
+        if self.tracked.len() < self.cache_limit.capacity() { return true; }
+        let victim = self.tracked.iter().filter(|(_, tracked)| tracked.pending.is_none())
+            .filter_map(|(&id, tracked)| Some((id, (tracked.rendered_at?, !tracked.deleted))))
+            .min_by_key(|(_, (at, active))| (*active, *at));
+        let Some((victim, _)) = victim else { return false; };
+        if !self.inline_versions(victim).is_empty() { self.redraw.insert(victim); }
+        self.tracked.remove(&victim);
+        true
     }
 
     // Keep exclusions for this entire room session. Refuse an additional exclusion
@@ -306,7 +342,7 @@ mod tests {
 
     #[test]
     fn journal_facts_use_only_the_exact_verified_edit_and_last_verified_deleted_version() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
         let video = MediaMask::from_bits(MediaMask::EMBED | MediaMask::VIDEO);
         assert!(journal.follow(3, 5, Version { media: image, ..version(None, "début") }, 2));
@@ -327,7 +363,7 @@ mod tests {
 
     #[test]
     fn changed_or_unverified_inventory_is_unknown_until_a_fresh_revision() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         let image = MediaMask::from_bits(MediaMask::ATTACHMENT | MediaMask::IMAGE);
         for id in [3, 4] {
             assert!(journal.follow(id, 5, Version { media: image, ..version(None, "début") }, 2));
@@ -354,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_same_revision_update_invalidates_existing_and_in_flight_media_evidence() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         let image = MediaMask::from_bits(MediaMask::EMBED | MediaMask::IMAGE);
         let unchanged = Version { media: image, ..version(Some(10), "aperçu") };
         assert!(journal.follow(3, 5, unchanged.clone(), 11));
@@ -373,7 +409,7 @@ mod tests {
 
     #[test]
     fn only_a_confirmed_removal_uses_the_most_recent_verified_mention() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, Version { mention: Some(GhostMention::Direct), ..version(None, "début") }, 2));
         assert_eq!(journal.entries[0].ghost_mention, None);
         let absent = journal.begin(3, None).unwrap();
@@ -391,7 +427,7 @@ mod tests {
 
     #[test]
     fn pending_or_unverifiable_updates_cannot_publish_an_old_mention_on_removal() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, Version { mention: Some(GhostMention::Direct), ..version(None, "début") }, 2));
         let stale_edit = journal.begin(3, Some(Revision(20, 0))).unwrap();
         let removed = journal.begin(3, None).unwrap();
@@ -412,7 +448,7 @@ mod tests {
 
     #[test]
     fn erasing_live_versions_keeps_tracking_and_does_not_restore_pending_history() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, version(None, "début"), 2));
         assert!(journal.follow(4, 6, version(None, "autre message"), 2));
         let edit = journal.begin(3, Some(Revision(20, 0))).unwrap();
@@ -442,7 +478,7 @@ mod tests {
 
     #[test]
     fn erasure_does_not_redisplay_a_removal_that_was_pending_at_confirmation() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, version(None, "visible"), 2));
         let pending = journal.begin(3, None).unwrap();
         assert_eq!(journal.erase_versions(&BTreeSet::new(), 4), None);
@@ -456,7 +492,7 @@ mod tests {
 
     #[test]
     fn requires_exact_editor_revision_and_keeps_before_and_after() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, version(None, "début"), 2));
         let first = journal.begin(3, Some(Revision(20, 0))).unwrap();
         let newer = journal.begin(3, Some(Revision(21, 0))).unwrap();
@@ -473,7 +509,7 @@ mod tests {
 
     #[test]
     fn confirmed_deletion_invalidates_edit_and_forgets_all_rows_on_request() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         journal.follow(3, 5, version(None, "visible"), 2);
         let editing = journal.begin(3, Some(Revision(20, 0))).unwrap();
         let deleting = journal.begin(3, None).unwrap();
@@ -492,7 +528,7 @@ mod tests {
 
     #[test]
     fn forgetting_a_message_revokes_pending_reads_even_after_following_it_again() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(3, 5, version(None, "ancien"), 2));
         let abandoned = journal.begin(3, Some(Revision(30, 0))).unwrap();
         journal.forget(3);
@@ -505,10 +541,74 @@ mod tests {
     }
 
     #[test]
+    fn supported_cache_limits_cap_manual_and_automatic_versions_together() {
+        assert_eq!(CacheLimit::DEFAULT, CacheLimit::Large);
+        assert_eq!(CacheLimit::VALUES.map(CacheLimit::capacity), [32, 64, 128]);
+        for invalid in ["", "31", "065", " 128", "256"] {
+            assert_eq!(CacheLimit::from_setting(invalid), None);
+        }
+
+        for limit in CacheLimit::VALUES {
+            assert_eq!(CacheLimit::from_setting(limit.as_setting()), Some(limit));
+            let capacity = limit.capacity() as u64;
+            let mut journal = Journal::new(1, limit);
+            assert_eq!(journal.cache_limit(), limit);
+            assert!(journal.follow(1, 200, version(None, "manuel"), 2));
+            for id in 2..=capacity {
+                assert!(journal.remember_rendered(id, 200, version(None, "visible"), id + 2));
+            }
+            assert_eq!(journal.tracked.len(), limit.capacity());
+            let pending = journal.begin(2, Some(Revision(300, 0))).unwrap();
+            assert!(journal.remember_rendered(capacity + 1, 200, version(None, "nouveau"), 200));
+            assert_eq!(journal.tracked.len(), limit.capacity());
+            assert!(journal.pending(2, pending));
+            assert!(!journal.contains(3));
+            assert!(journal.follow(capacity + 2, 200, version(None, "autorise"), 201));
+            assert_eq!(journal.tracked.len(), limit.capacity());
+            assert!(journal.contains(1));
+            assert!(journal.pending(2, pending));
+            assert!(!journal.contains(4));
+            assert_eq!(journal.entries.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_full_cache_cannot_displace_pending_rows_but_can_pin_an_existing_row() {
+        let limit = CacheLimit::Small;
+        let capacity = limit.capacity() as u64;
+        let mut journal = Journal::new(1, limit);
+        for id in 1..=capacity {
+            assert!(journal.remember_rendered(id, 200, version(None, "visible"), id + 2));
+        }
+        let unfinished: Vec<_> = (1..=capacity).map(|id| {
+            (id, journal.begin(id, Some(Revision(100, 0))).unwrap())
+        }).collect();
+
+        let next = capacity + 1;
+        assert!(!journal.has_capacity());
+        assert!(!journal.follow(next, 200, version(None, "nouveau"), 101));
+        assert!(!journal.remember_rendered(next, 200, version(None, "nouveau"), 101));
+        journal.pin_rendered(1, 101);
+        assert_eq!(journal.entries.front().unwrap().message, 1);
+        assert!(unfinished.iter().all(|&(id, pending)| journal.pending(id, pending)));
+
+        assert!(journal.finish_edit(1, unfinished[0].1, Some(version(Some(100), "valide")), true));
+        assert!(!journal.has_capacity());
+        assert!(journal.finish_edit(2, unfinished[1].1, Some(version(Some(100), "valide")), true));
+        assert!(journal.has_capacity());
+        assert!(journal.follow(next, 200, version(None, "nouveau"), 102));
+        assert_eq!(journal.tracked.len(), limit.capacity());
+        assert!(journal.contains(1));
+        assert!(!journal.contains(2));
+        assert!(journal.entries.iter().any(|entry| entry.message == 2 && entry.kind == Kind::Edited));
+        assert!(unfinished[2..].iter().all(|&(id, pending)| journal.pending(id, pending)));
+    }
+
+    #[test]
     fn bounded_automatic_anchors_do_not_fill_the_journal_or_displace_manual_and_pending_messages() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::Medium);
         assert!(journal.follow(90, 50, version(None, "manuel"), 2));
-        for id in 1..=ROOM_MESSAGES as u64 {
+        for id in 1..journal.cache_limit().capacity() as u64 {
             assert!(journal.remember_rendered(id, 50, version(None, "aperçu"), id + 2));
         }
         assert_eq!(journal.entries.len(), 1);
@@ -530,7 +630,7 @@ mod tests {
 
     #[test]
     fn evicting_an_old_history_row_or_an_automatic_anchor_invalidates_its_message() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::Medium);
         assert!(journal.follow(9, 20, version(None, "début"), 2));
         let initial = journal.begin(9, Some(Revision(3, 0))).unwrap();
         assert!(journal.finish_edit(9, initial, Some(version(Some(3), "suite")), true));
@@ -542,7 +642,7 @@ mod tests {
         assert!(journal.take_redraws().contains(&9));
         assert!(journal.inline_versions(9).is_empty());
 
-        for id in 1..=ROOM_MESSAGES as u64 {
+        for id in 1..=journal.cache_limit().capacity() as u64 - 2 {
             journal.remember_rendered(id + 100, 50, version(None, "affiché"), id + 58);
         }
         let edit = journal.begin(101, Some(Revision(140, 0))).unwrap();
@@ -557,7 +657,7 @@ mod tests {
 
     #[test]
     fn inline_history_uses_distinct_observed_versions_and_disappears_on_deletion_or_exclusion() {
-        let mut journal = Journal::new(1);
+        let mut journal = Journal::new(1, CacheLimit::DEFAULT);
         assert!(journal.follow(9, 20, version(None, "original"), 2));
         for n in 3..=9 {
             let token = journal.begin(9, Some(Revision(n, 0))).unwrap();
@@ -577,7 +677,7 @@ mod tests {
 
     #[test]
     fn accepts_the_full_selection_limit_and_enforces_session_expiration() {
-        let mut journal = Journal::new(100);
+        let mut journal = Journal::new(100, CacheLimit::DEFAULT);
         for id in 1..=MAX_MESSAGES as u64 {
             assert!(journal.follow(id, 5, version(None, "visible"), 101));
         }

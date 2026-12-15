@@ -358,8 +358,12 @@ impl Browser {
             .filter(|(index, _)| Some(*index) != self.folder)
     }
 
-    fn can_move(&self, gif: &Gif) -> bool {
-        self.selected_folder().is_some_and(|folder| folder.urls.iter().any(|url| url == gif.url()))
+    fn can_move(&self, index: usize) -> bool {
+        let Some(gif) = self.collection.get(index) else { return false; };
+        self.selected_folder().is_some_and(|folder| {
+            if index < self.native_count { folder.urls.iter().any(|url| url == gif.url()) }
+            else { folder.is_saved(gif.url()) }
+        })
             && self.move_targets().next().is_some()
     }
 
@@ -659,7 +663,7 @@ impl Browser {
         if self.scope.can_insert() { add_button(&root, tag + INSERT, "Insérer dans le brouillon")?; }
         add_button(&root, tag + COPY, "Copier le lien")?;
         if self.folders.is_some() && index < self.native_count { add_button(&root, tag + ARRANGE, "Organiser ce favori")?; }
-        if index < self.native_count && self.can_move(gif) { add_button(&root, tag + MOVE, "Déplacer dans un autre dossier")?; }
+        if self.can_move(index) { add_button(&root, tag + MOVE, "Déplacer dans un autre dossier")?; }
         if self.selected_folder().is_some_and(|folder| folder.is_saved(gif.url())) {
             add_button(&root, tag + OPEN_REMOVE_SAVED, "Retirer le GIF du dossier…")?;
         }
@@ -749,6 +753,8 @@ impl Browser {
             }
             FolderPage::Move { gif, offset } => {
                 if let Some(gif) = self.collection.get(gif) {
+                    if self.previews { add_image(&root, gif, 144, 96); }
+                    root.insert(&label(&gif.label(), TextStyle::Heading)?, None);
                     for (row, (_, folder)) in self.move_targets().skip(offset).take(FOLDERS_PER_PAGE).enumerate() {
                         let exists = folder.urls.iter().any(|url| url == gif.url());
                         let full = !exists && folder.urls.len() >= MAX_GIFS;
@@ -1337,21 +1343,30 @@ fn save_new_selection(mut browser: Browser, mut editor: Editor, favorites: Vec<G
     present(browser);
 }
 
-async fn save_move(browser: Browser, tag: u32) {
-    let Some((mut browser, favorites)) = fresh_favorites(browser, tag, FAVORITES_WRITE_ERROR).await else { return; };
+async fn save_move(mut browser: Browser, tag: u32) {
     let (Some(source), Some(FolderPage::MoveConfirm { gif, target, .. })) = (browser.folder, browser.management) else {
         return present(browser);
     };
     let Some(url) = browser.collection.get(gif).map(|gif| gif.url().to_owned()) else { return present(browser); };
+    let favorites = if browser.selected_folder().is_some_and(|folder| folder.is_saved(&url)) {
+        None
+    } else {
+        let Some((verified, favorites)) = fresh_favorites(browser, tag, FAVORITES_WRITE_ERROR).await else { return; };
+        browser = verified;
+        Some(favorites)
+    };
     let mut favorites_changed = false;
     let time = now();
     let saved = browser.save_folders(|folders| {
-        let update = folders.move_gif(source, target, &url, &favorites, time);
+        let update = match favorites.as_deref() {
+            Some(favorites) => folders.move_gif(source, target, &url, favorites, time),
+            None => folders.move_saved(source, target, &url, time),
+        };
         favorites_changed = update == Err(FolderError::FavoritesChanged);
         update
     });
     if saved || favorites_changed {
-        browser.replace_favorites(favorites);
+        if let Some(favorites) = favorites { browser.replace_favorites(favorites); }
         if saved {
             browser.folder = Some(target);
             toast("GIF déplacé.");
@@ -1676,7 +1691,7 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
                 })).map(FolderPage::RemoveLocal);
         }
         (MOVE, Event::Press) if scope_for(place) == Some(browser.scope) => {
-            if let Some(gif) = browser.selection.filter(|&index| browser.collection.get(index).is_some_and(|gif| browser.can_move(gif))) {
+            if let Some(gif) = browser.selection.filter(|&index| browser.can_move(index)) {
                 browser.management = Some(FolderPage::Move { gif, offset: 0 });
             }
         }
