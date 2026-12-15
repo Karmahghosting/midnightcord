@@ -403,7 +403,7 @@ Sur le SDK Windows qui fournit la lecture Discord liée au compte actif, **Expor
 
 **DownloadAllAttachments** enregistre les pièces jointes visibles d’un message en une archive ZIP via le sélecteur Sunbird. L’archive peut contenir jusqu’à 25 pièces jointes et occuper 8 Mio au total. Le module attend d’avoir reçu tous les fichiers avant de proposer l’enregistrement.
 
-Le fichier optionnel *dist/sunbird/Midnightcord-ServerListIndicators.js* ajoute sous Accueil les compteurs d’amis en ligne et de serveurs. Sunbird v0.8.1 demande l’autorisation `discord-write` pour accéder aux commandes du cache natif. Ce plugin appelle uniquement les deux lectures locales utilisées par l’exemple officiel de Sunbird. [Exemple ServerListIndicators](https://github.com/sunbird-tools/sunbird/blob/v0.8.1/plugins/server-list-indicators/src/lib.rs)
+Sur Discord Windows 2.0.101321, active **Midnightcord-ServerListIndicators.wasm** dans Sunbird pour afficher les amis en ligne ou les serveurs sous **Accueil**. Les compteurs utilisent le cache du compte actif. Le compteur d’amis démarre après l’initialisation de la session native. Le fichier JavaScript **Midnightcord-ServerListIndicators.js** reste destiné aux anciens hôtes qui fournissent les commandes locales. [API Sunbird v0.8.4](https://github.com/sunbird-tools/sunbird/blob/v0.8.4/wit/discord.wit)
 
 Le fichier optionnel *dist/sunbird/Midnightcord-ChannelBadges.js* affiche les types de salons et les badges NSFW, Règlement et fils verrouillés. Le badge Règlement apparaît quand le cache local associe le salon visible au règlement du serveur. Les réglages permettent de choisir chaque badge et reprennent les interrupteurs d’une sauvegarde Classic.
 
