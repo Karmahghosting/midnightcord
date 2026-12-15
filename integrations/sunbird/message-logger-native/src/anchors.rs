@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 pub(crate) const BATCH_SIZE: usize = 12;
 const QUEUE_LIMIT: usize = 72;
 const MISSES_LIMIT: usize = 72;
+const SUPPRESSED_LIMIT: usize = 512;
 const RETRY_AFTER: u64 = 5_000;
 
 #[derive(Default)]
@@ -12,10 +13,28 @@ pub(crate) struct Anchors {
     queued: VecDeque<u64>,
     reading: Vec<u64>,
     misses: VecDeque<(u64, u64)>,
+    suppressed: BTreeSet<u64>,
+    capture_suspended: bool,
 }
 
 impl Anchors {
+    pub(crate) fn allows(&self, id: u64) -> bool {
+        !self.capture_suspended && !self.suppressed.contains(&id)
+    }
+
+    pub(crate) fn suppress(&mut self, id: u64) {
+        if self.suppressed.contains(&id) || self.capture_suspended { return; }
+        if self.suppressed.len() == SUPPRESSED_LIMIT {
+            self.capture_suspended = true;
+            self.queued.clear();
+        } else {
+            self.suppressed.insert(id);
+            self.queued.retain(|queued| *queued != id);
+        }
+    }
+
     pub(crate) fn offer(&mut self, id: u64, now: u64) -> bool {
+        if !self.allows(id) { return false; }
         while self.misses.front().is_some_and(|(_, until)| *until <= now) {
             self.misses.pop_front();
         }
@@ -68,6 +87,21 @@ mod tests {
         assert!(!anchors.offer(2, 200));
         assert!(anchors.offer(2, 5_102));
         assert_eq!(anchors.take().unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn targeted_redraws_of_retired_ids_cannot_be_used_as_new_render_evidence() {
+        let mut anchors = Anchors::default();
+        assert!(anchors.offer(4, 100));
+        assert_eq!(anchors.take().unwrap(), vec![4]);
+        anchors.suppress(4);
+        assert!(!anchors.allows(4));
+        anchors.finish(&[], 101);
+        assert!(!anchors.offer(4, 10_000));
+        assert!(anchors.offer(5, 10_000));
+        for id in 6..=(SUPPRESSED_LIMIT as u64 + 6) { anchors.suppress(id); }
+        assert!(!anchors.allows(5));
+        assert!(anchors.take().is_none());
     }
 
     #[test]

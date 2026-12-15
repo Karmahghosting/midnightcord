@@ -18,6 +18,7 @@ const author = "100000000000000005";
 const other = "100000000000000006";
 const edited = "2026-12-15T20:01:04.123456+00:00";
 const channelKey = key(guild, channel);
+const privateKey = key("", channel);
 const messageKey = key(channel, message);
 
 function key(left, right) {
@@ -56,10 +57,11 @@ function fixture(t) {
             return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf })
                 .map(row => ({ ...row }));
         },
-        roomIsVerified: () => roomOnly.all({ 1: account, 2: channel, 3: guild }).length === 1,
+        roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
         owner: value => write("meta", "me", value),
         room: (fields = {}, id = channelKey) => write("channels", id, { ...room, ...fields }),
         message: (fields = {}, id = message) => write("messages", key(channel, id), { ...row, id, ...fields }),
+        remove: (table, id) => tables[table].remove.run(id),
         raw: write
     };
 }
@@ -252,4 +254,82 @@ test("rendered anchors omit invalid message rows and honor bot and self preferen
     assert.deepEqual(f.inspect({ target: ambiguous }), missing("invalid"));
     f.room({ hidden: true });
     assert.deepEqual(f.anchors(requested), [status("unverified")]);
+});
+
+test("private witnesses authorize only the owner and members of the exact one-to-one or group conversation", t => {
+    const f = fixture(t);
+    const outgoing = "100000000000000007";
+    const groupPeer = "100000000000000008";
+    assert.deepEqual(f.inspect({ localGuild: "" }), missing("unverified"));
+    f.remove("channels", channelKey);
+    f.room({ type: 1, recipients: [{ id: author }] }, privateKey);
+    assert.equal(f.roomIsVerified(""), true);
+    assert.equal(f.roomIsVerified(), false);
+    assert.deepEqual(f.inspect({ localGuild: "" }), missing("absent"));
+    assert.deepEqual(f.inspect({ localGuild: "", writer: other }), missing("unverified"));
+
+    f.message({ content: "Bonjour du DM" });
+    f.message({ content: "Moi", author: { id: account }, guild_id: null }, outgoing);
+    f.message({ content: "Tiers", author: { id: other } }, groupPeer);
+    assert.deepEqual(f.inspect({ localGuild: "" }), verified("Bonjour du DM"));
+    assert.deepEqual(f.inspect({ localGuild: "", target: outgoing, writer: account }), verified("Moi", null, account));
+    assert.deepEqual(f.inspect({ localGuild: "", target: groupPeer, writer: other }), missing("unverified"));
+    assert.deepEqual(f.anchors([outgoing, groupPeer, message], { localGuild: "" }), [
+        status("verified"), anchor(outgoing, "Moi", account), anchor(message, "Bonjour du DM")
+    ]);
+
+    f.room({ type: 3, owner_id: other, recipients: [{ id: author }, { id: other }] }, privateKey);
+    assert.deepEqual(f.inspect({ localGuild: "", target: groupPeer, writer: other }), verified("Tiers", null, other));
+    assert.deepEqual(f.anchors([outgoing, groupPeer, message], { localGuild: "", ignoreSelf: "1" }), [
+        status("verified"), anchor(groupPeer, "Tiers", other), anchor(message, "Bonjour du DM")
+    ]);
+    assert.deepEqual(f.anchors([message], { localGuild: "", localAccount: other }), [status("unverified")]);
+    for (const guild_id of ["", guild, 0]) {
+        f.message({ guild_id });
+        assert.deepEqual(f.inspect({ localGuild: "" }), missing("invalid"));
+        assert.deepEqual(f.anchors([message], { localGuild: "" }), [status("verified")]);
+    }
+
+    f.remove("messages", key(channel, groupPeer));
+    f.room({ type: 3, owner_id: account, recipients: [{ id: author }] }, privateKey);
+    assert.equal(f.roomIsVerified(""), true);
+    assert.deepEqual(f.inspect({ localGuild: "", target: groupPeer, writer: other }), missing("unverified"));
+    assert.deepEqual(f.inspect({ localGuild: "", target: groupPeer, writer: author }), missing("absent"));
+});
+
+test("private scopes reject conflicting keys, incomplete rosters and ineligible conversations", t => {
+    const f = fixture(t);
+    const room = { type: 1, recipients: [{ id: author }] };
+    f.message();
+    f.room(room, privateKey);
+    assert.equal(f.roomIsVerified(""), false);
+    assert.equal(f.roomIsVerified(), false);
+    f.remove("channels", channelKey);
+    f.raw("channels", privateKey, { id: channel, ...room }, true);
+    assert.equal(f.roomIsVerified(""), false);
+
+    for (const fields of [
+        { type: 0 }, { type: "1" }, { id: other }, { guild_id: "" }, { guild_id: guild }, { parent_id: guild },
+        { recipients: undefined }, { recipients: [] }, { recipients: [author] }, { recipients: [{ id: account }] },
+        { recipients: [{ id: Number(author) }] }, { recipients: [{ id: author + "\0" }] },
+        { recipients: [{ id: author }, { id: other }] }, { recipients: [{ id: "18446744073709551616" }] },
+        { type: 3, recipients: [{ id: author }, { id: author }] },
+        { type: 3, recipients: [{ id: author }, null] },
+        { type: 3, recipients: Array.from({ length: 33 }, (_, index) => ({ id: (100000000000000030n + BigInt(index)).toString() })) },
+        { owner_id: other }, { owner_id: Number(author) }, { is_spam: true }, { is_message_request: "false" },
+        { expired: true }, { hidden: true }, { unavailable: true }, { redacted: true }, { deleted: 1 },
+        { tombstone: true }, { nsfw: true }, { flags: 1 << 17 }
+    ]) {
+        f.room({ ...room, ...fields }, privateKey);
+        assert.equal(f.roomIsVerified(""), false, JSON.stringify(fields));
+        assert.deepEqual(f.inspect({ localGuild: "" }), missing("unverified"), JSON.stringify(fields));
+    }
+    f.raw("channels", privateKey, `{"id":"${channel}","type":1,"recipients":[{"id":"${author}","id":"${other}"}]}`);
+    assert.deepEqual(f.inspect({ localGuild: "" }), missing("unverified"));
+    f.room({ ...room, is_spam: false, is_message_request: false }, privateKey);
+    assert.equal(f.roomIsVerified(""), true);
+    assert.deepEqual(f.inspect({ localGuild: "0" }), missing("unverified"));
+    assert.deepEqual(f.inspect({ localGuild: null }), missing("unverified"));
+    f.owner({ id: other });
+    assert.deepEqual(f.inspect({ localGuild: "" }), missing("unverified"));
 });

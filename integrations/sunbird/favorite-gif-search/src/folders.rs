@@ -339,6 +339,16 @@ impl Folders {
         Ok(())
     }
 
+    pub fn clear(&mut self) -> Result<(), Error> {
+        if self.0.is_empty() { return Err(Error::Invalid); }
+        self.0.clear();
+        Ok(())
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        (self.0.len(), self.0.iter().map(|folder| folder.urls.len()).sum())
+    }
+
     pub fn remove_missing(&mut self, folder: usize, url: &str, native: &[Gif], now: u64) -> Result<(), Error> {
         let folder = self.0.get_mut(folder).ok_or(Error::FolderChanged)?;
         let index = folder.urls.iter().position(|saved| saved == url).ok_or(Error::FolderChanged)?;
@@ -882,6 +892,23 @@ mod tests {
         assert_eq!(imported.iter().map(|row| row.skipped).sum::<usize>(), 0);
         assert_eq!(Folders::default().plan_import(&imported).unwrap().after, initial);
         assert_eq!(initial.to_datastore_backup(0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn an_account_backup_restores_every_folder_after_a_reset() {
+        let account = 1_234_567_890_123_456_789;
+        let stored = r#"{"version":1,"folders":[{"name":"Absent","urls":["https://example.com/absent"],"createdAt":100,"lastUpdated":125},{"name":"Vide","urls":[]}]}"#;
+        let before = Folders::read(stored).unwrap();
+        assert_eq!(before.counts(), (2, 1));
+        let backup = before.to_datastore_backup(account).unwrap();
+        let mut current = before.clone();
+        current.clear().unwrap();
+        assert_eq!(current.counts(), (0, 0));
+        assert_eq!(current.clear(), Err(Error::Invalid));
+        assert_eq!(Folders::read(&current.to_storage().unwrap()).unwrap(), Folders::default());
+        assert_eq!(read_import(&backup, account + 1), Err(Error::Invalid));
+        let imported = read_import(&backup, account).unwrap();
+        assert_eq!(current.plan_import(&imported).unwrap().after, before);
     }
 
     #[test]

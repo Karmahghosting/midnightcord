@@ -8,4 +8,5 @@
             OR INSTR(CAST(id AS BLOB), X'00') <> 0 OR id GLOB '*[^0-9]*' OR id GLOB '0*'
             OR (LENGTH(id) = 20 AND id > '18446744073709551615')
     )
+        AND (?3 <> '' OR ?5 = ?1 OR EXISTS (SELECT 1 FROM private_recipients WHERE id = ?5))
 )

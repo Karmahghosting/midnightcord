@@ -26,13 +26,14 @@
         AND NOT EXISTS (SELECT 1 FROM JSON_EACH(doc) GROUP BY key HAVING COUNT(*) > 1)
         AND JSON_TYPE(doc, '$.channel_id') = 'text' AND JSON_EXTRACT(doc, '$.channel_id') = ?2
         AND (COALESCE(JSON_TYPE(doc, '$.guild_id'), 'null') = 'null'
-            OR (JSON_TYPE(doc, '$.guild_id') = 'text' AND JSON_EXTRACT(doc, '$.guild_id') = ?3))
+            OR (?3 <> '' AND JSON_TYPE(doc, '$.guild_id') = 'text' AND JSON_EXTRACT(doc, '$.guild_id') = ?3))
         AND JSON_TYPE(doc, '$.type') = 'integer' AND JSON_EXTRACT(doc, '$.type') IN (0, 19)
         AND JSON_TYPE(doc, '$.author.id') = 'text'
         AND LENGTH(CAST(author AS BLOB)) BETWEEN 17 AND 20 AND INSTR(CAST(author AS BLOB), X'00') = 0
         AND author NOT GLOB '*[^0-9]*' AND author NOT GLOB '0*'
         AND (LENGTH(author) < 20 OR author <= '18446744073709551615')
         AND (expected_author IS NULL OR author = expected_author)
+        AND (?3 <> '' OR author = ?1 OR EXISTS (SELECT 1 FROM private_recipients WHERE id = author))
         AND NOT EXISTS (SELECT 1 FROM JSON_EACH(doc, '$.author') GROUP BY key HAVING COUNT(*) > 1)
         AND COALESCE(JSON_TYPE(doc, '$.author.bot'), 'false') IN ('false', 'true')
         AND (ignore_bots = '0' OR COALESCE(JSON_TYPE(doc, '$.author.bot'), 'false') = 'false')

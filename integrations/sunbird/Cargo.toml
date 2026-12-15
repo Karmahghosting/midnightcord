@@ -42,6 +42,7 @@ members = [
     "silent-typing",
     "timestamp-picker",
     "typing-indicator",
+    "unit-converter",
     "user-voice-show",
     "valid-user",
     "view-raw",

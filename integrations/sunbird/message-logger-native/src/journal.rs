@@ -9,6 +9,7 @@ pub(crate) const ROOM_MESSAGES: usize = 64;
 const ROOM_EXCLUSIONS: usize = 128;
 pub(crate) const SESSION_DURATION: u64 = 30 * 60_000;
 const MAX_ENTRIES: usize = 48;
+const INLINE_VERSIONS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct Revision(pub(crate) u64, u32);
@@ -58,12 +59,16 @@ pub(crate) struct Journal {
     tracked: BTreeMap<u64, Tracked>,
     next_token: u64,
     excluded: BTreeSet<u64>,
+    redraw: BTreeSet<u64>,
     pub(crate) entries: VecDeque<Entry>,
 }
 
 impl Journal {
     pub(crate) fn new(started: u64) -> Self {
-        Self { started, tracked: BTreeMap::new(), next_token: 0, excluded: BTreeSet::new(), entries: VecDeque::new() }
+        Self {
+            started, tracked: BTreeMap::new(), next_token: 0, excluded: BTreeSet::new(),
+            redraw: BTreeSet::new(), entries: VecDeque::new(),
+        }
     }
 
     pub(crate) fn current(&self, now: u64) -> bool {
@@ -94,6 +99,7 @@ impl Journal {
                 .filter_map(|(&id, tracked)| Some((id, (tracked.rendered_at?, !tracked.deleted))))
                 .min_by_key(|(_, (at, active))| (*active, *at));
             let Some((victim, _)) = victim else { return false; };
+            if !self.inline_versions(victim).is_empty() { self.redraw.insert(victim); }
             self.tracked.remove(&victim);
         }
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: Some(now) });
@@ -148,27 +154,55 @@ impl Journal {
         })
     }
 
-    pub(crate) fn finish_edit(&mut self, message: u64, token: u64, verified: Option<Version>) {
-        if !self.pending(message, token) { return; }
-        let Some(tracked) = self.tracked.get_mut(&message) else { return; };
-        let Some((_, Change::Edit(expected))) = tracked.pending else { return; };
+    pub(crate) fn finish_edit(&mut self, message: u64, token: u64, verified: Option<Version>, record: bool) -> bool {
+        if !self.pending(message, token) { return false; }
+        let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
+        let Some((_, Change::Edit(expected))) = tracked.pending else { return false; };
         tracked.pending = None;
-        let Some(version) = verified.filter(|version| version.edited == Some(expected)) else { return; };
+        let Some(version) = verified.filter(|version| version.edited == Some(expected)) else { return false; };
         let before = std::mem::replace(&mut tracked.latest, version);
-        let after = tracked.latest.excerpt.clone();
-        self.add(Entry { message, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
+        if record {
+            let after = tracked.latest.excerpt.clone();
+            self.add(Entry { message, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
+        }
+        true
     }
 
-    pub(crate) fn finish_removal(&mut self, message: u64, token: u64, absent: bool, at: u64) {
-        if !self.pending(message, token) { return; }
-        let Some(tracked) = self.tracked.get_mut(&message) else { return; };
-        if !matches!(tracked.pending, Some((_, Change::Remove))) { return; }
+    pub(crate) fn finish_removal(&mut self, message: u64, token: u64, absent: bool, at: u64) -> bool {
+        if !self.pending(message, token) { return false; }
+        let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
+        if !matches!(tracked.pending, Some((_, Change::Remove))) { return false; }
         tracked.pending = None;
-        if !absent { return; }
+        if !absent { return false; }
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
         self.add(Entry { message, at, kind: Kind::Deleted, before, after: None });
+        true
     }
+
+    pub(crate) fn inline_versions(&self, message: u64) -> Vec<&str> {
+        let Some(tracked) = self.tracked.get(&message).filter(|tracked| !tracked.deleted) else { return Vec::new(); };
+        let current = tracked.latest.excerpt.as_deref();
+        let mut versions = Vec::new();
+        for previous in self.entries.iter()
+            .filter(|entry| entry.message == message && entry.kind == Kind::Edited)
+            .filter_map(|entry| entry.before.as_deref())
+        {
+            if Some(previous) != current && !versions.contains(&previous) {
+                versions.push(previous);
+                if versions.len() == INLINE_VERSIONS { break; }
+            }
+        }
+        versions
+    }
+
+    pub(crate) fn inline_ids(&self) -> Vec<u64> {
+        self.entries.iter().filter(|entry| entry.kind == Kind::Edited && entry.before.is_some())
+            .map(|entry| entry.message).collect::<BTreeSet<_>>().into_iter()
+            .filter(|&id| !self.inline_versions(id).is_empty()).collect()
+    }
+
+    pub(crate) fn take_redraws(&mut self) -> BTreeSet<u64> { std::mem::take(&mut self.redraw) }
 
     pub(crate) fn forget(&mut self, message: u64) {
         self.tracked.remove(&message);
@@ -178,7 +212,11 @@ impl Journal {
     fn add(&mut self, entry: Entry) {
         let position = self.entries.iter().position(|existing| existing.at <= entry.at).unwrap_or(self.entries.len());
         self.entries.insert(position, entry);
-        self.entries.truncate(MAX_ENTRIES);
+        if self.entries.len() > MAX_ENTRIES {
+            if let Some(removed) = self.entries.pop_back().filter(|entry| entry.kind == Kind::Edited && entry.before.is_some()) {
+                self.redraw.insert(removed.message);
+            }
+        }
     }
 }
 
@@ -197,11 +235,11 @@ mod tests {
         let first = journal.begin(3, Some(Revision(20, 0))).unwrap();
         let newer = journal.begin(3, Some(Revision(21, 0))).unwrap();
         assert!(!journal.pending(3, first));
-        journal.finish_edit(3, first, Some(version(Some(20), "stale")));
-        journal.finish_edit(3, newer, Some(version(Some(20), "wrong")));
+        journal.finish_edit(3, first, Some(version(Some(20), "stale")), true);
+        journal.finish_edit(3, newer, Some(version(Some(20), "wrong")), true);
         assert_eq!(journal.entries.len(), 1);
         let retry = journal.begin(3, Some(Revision(21, 0))).unwrap();
-        journal.finish_edit(3, retry, Some(version(Some(21), "suite")));
+        journal.finish_edit(3, retry, Some(version(Some(21), "suite")), true);
         assert_eq!(journal.entries[0].before.as_deref(), Some("début"));
         assert_eq!(journal.entries[0].after.as_deref(), Some("suite"));
         assert!(journal.begin(3, Some(Revision(20, 0))).is_none());
@@ -213,7 +251,7 @@ mod tests {
         journal.follow(3, 5, version(None, "visible"), 2);
         let editing = journal.begin(3, Some(Revision(20, 0))).unwrap();
         let deleting = journal.begin(3, None).unwrap();
-        journal.finish_edit(3, editing, Some(version(Some(20), "stale")));
+        journal.finish_edit(3, editing, Some(version(Some(20), "stale")), true);
         assert!(journal.begin(3, Some(Revision(21, 0))).is_none());
         journal.finish_removal(3, deleting, false, 21);
         assert_eq!(journal.author(3), Some(5));
@@ -234,8 +272,8 @@ mod tests {
         journal.forget(3);
         assert!(journal.follow(3, 5, version(None, "nouveau"), 4));
         let pending = journal.begin(3, Some(Revision(30, 0))).unwrap();
-        journal.finish_edit(3, abandoned, Some(version(Some(30), "périmé")));
-        journal.finish_edit(3, pending, Some(version(Some(30), "correct")));
+        journal.finish_edit(3, abandoned, Some(version(Some(30), "périmé")), true);
+        journal.finish_edit(3, pending, Some(version(Some(30), "correct")), true);
         assert_eq!(journal.entries.front().unwrap().before.as_deref(), Some("nouveau"));
         assert_eq!(journal.entries.front().unwrap().after.as_deref(), Some("correct"));
     }
@@ -262,6 +300,51 @@ mod tests {
         assert!(!journal.remember_rendered(91, 50, version(None, "refusé"), 110));
         assert!(journal.follow(91, 50, version(None, "autorisé"), 115));
         assert_eq!(journal.entries.len(), 3);
+    }
+
+    #[test]
+    fn evicting_an_old_history_row_or_an_automatic_anchor_invalidates_its_message() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(9, 20, version(None, "début"), 2));
+        let initial = journal.begin(9, Some(Revision(3, 0))).unwrap();
+        assert!(journal.finish_edit(9, initial, Some(version(Some(3), "suite")), true));
+        assert!(journal.follow(10, 20, version(None, "autre"), 4));
+        for n in 5..=55 {
+            let token = journal.begin(10, Some(Revision(n, 0))).unwrap();
+            assert!(journal.finish_edit(10, token, Some(version(Some(n), &format!("version {n}"))), true));
+        }
+        assert!(journal.take_redraws().contains(&9));
+        assert!(journal.inline_versions(9).is_empty());
+
+        for id in 1..=ROOM_MESSAGES as u64 {
+            journal.remember_rendered(id + 100, 50, version(None, "affiché"), id + 58);
+        }
+        let edit = journal.begin(101, Some(Revision(140, 0))).unwrap();
+        assert!(journal.finish_edit(101, edit, Some(version(Some(140), "corrigé")), true));
+        assert_eq!(journal.inline_versions(101), ["affiché"]);
+        assert!(journal.remember_rendered(999, 50, version(None, "affiché"), 150));
+        assert!(!journal.contains(101));
+        assert!(journal.take_redraws().contains(&101));
+    }
+
+    #[test]
+    fn inline_history_uses_distinct_observed_versions_and_disappears_on_deletion_or_exclusion() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(9, 20, version(None, "original"), 2));
+        for n in 3..=9 {
+            let token = journal.begin(9, Some(Revision(n, 0))).unwrap();
+            assert!(journal.finish_edit(9, token, Some(version(Some(n), &format!("version {n}"))), true));
+        }
+        assert_eq!(journal.inline_versions(9), ["version 8", "version 7", "version 6", "version 5"]);
+        let ignored = journal.begin(9, Some(Revision(20, 0))).unwrap();
+        assert!(journal.finish_edit(9, ignored, Some(version(Some(20), "privé")), false));
+        assert_eq!(journal.entries.front().unwrap().after.as_deref(), Some("version 9"));
+        let deleted = journal.begin(9, None).unwrap();
+        assert!(journal.finish_removal(9, deleted, true, 21));
+        assert_eq!(journal.entries.front().unwrap().before.as_deref(), Some("privé"));
+        assert!(journal.inline_versions(9).is_empty());
+        assert!(journal.exclude(9));
+        assert!(journal.inline_versions(9).is_empty());
     }
 
     #[test]

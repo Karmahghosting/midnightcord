@@ -13,7 +13,7 @@ use sunbird::plugin::{
     types::Place,
     ui::{
         Action, Align, Button, ButtonStyle, Choice, Component, Decorator, Dialog, DialogSize, MenuAction,
-        Mounted, Node, Rendered, Scroll, Space, Stack, Text, TextStyle, UiError, add_message_action,
+        Mounted, Node, Piece, Rendered, Scroll, Space, Stack, Text, TextStyle, UiError, add_message_action,
         choose, current_place, decorate, open_dialog, toast,
     },
 };
@@ -34,6 +34,9 @@ const EDITS: &str = "messageLoggerLogEdits";
 const DELETES: &str = "messageLoggerLogDeletes";
 const IGNORE_BOTS: &str = "messageLoggerIgnoreBots";
 const IGNORE_SELF: &str = "messageLoggerIgnoreSelf";
+const IGNORE_SELF_EDITS: &str = "messageLoggerIgnoreSelfEdits";
+const ALLOW_PRIVATE: &str = "messageLoggerAllowPrivate";
+const INLINE_EDITS: &str = "messageLoggerInlineEdits";
 const TITLE: &str = "Journal des messages";
 const MENU: u32 = 1;
 const REMOVE: u32 = 2;
@@ -65,19 +68,28 @@ const ANCHORS: &str = concat!(
 struct Scope {
     owner: u64,
     channel: u64,
-    guild: u64,
+    guild: Option<u64>,
 }
 
 impl Scope {
     fn current(self) -> bool {
         foreground().is_some_and(|(owner, place)| {
-            owner == self.owner && place.channel == Some(self.channel) && place.guild.is_none_or(|guild| guild == self.guild)
+            owner == self.owner && place.channel == Some(self.channel)
+                && place.guild.is_none_or(|guild| Some(guild) == self.guild)
+                && (self.guild.is_some() || enabled(ALLOW_PRIVATE))
         })
     }
 
     fn accepts(self, selection: Selection) -> bool {
         selection.account == self.owner && selection.channel == self.channel
-            && selection.guild.is_none_or(|guild| guild == self.guild)
+            && selection.guild.is_none_or(|guild| Some(guild) == self.guild)
+    }
+
+    fn args(self) -> Vec<String> {
+        vec![
+            self.owner.to_string(), self.channel.to_string(),
+            self.guild.map_or_else(String::new, |guild| guild.to_string()),
+        ]
     }
 }
 
@@ -92,6 +104,8 @@ struct Session {
     scope: Scope,
     journal: Journal,
     anchors: Option<Anchors>,
+    inline: bool,
+    verified_at: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,7 +120,6 @@ struct Panel {
     session: u32,
     page: usize,
     message: Option<u64>,
-    verified_at: u64,
     _mount: Mounted,
 }
 
@@ -207,11 +220,16 @@ fn visible_version(message: &Message) -> Option<Version> {
 
 async fn verify_room(owner: u64, channel: u64, guild: Option<u64>) -> Option<Scope> {
     let result = sql(ROOM.to_owned(), vec![owner.to_string(), channel.to_string()]).await.ok()?;
-    let [row] = result.rows.as_slice() else { return None; };
-    let [Cell::Text(cached_guild)] = row.as_slice() else { return None; };
-    let id = cached_guild.parse::<u64>().ok().filter(|&id| id != 0 && id.to_string() == *cached_guild)?;
-    let scope = Scope { owner, channel, guild: id };
-    (guild.is_none_or(|guild| guild == id) && scope.current()).then_some(scope)
+    if let [row] = result.rows.as_slice() {
+        if let [Cell::Text(cached_guild)] = row.as_slice() {
+            let id = cached_guild.parse::<u64>().ok().filter(|&id| id != 0 && id.to_string() == *cached_guild)?;
+            let scope = Scope { owner, channel, guild: Some(id) };
+            return (guild.is_none_or(|guild| guild == id) && scope.current()).then_some(scope);
+        }
+    }
+    let private = Scope { owner, channel, guild: None };
+    if guild.is_some() || !private.current() || !room_is_verified(private).await { return None; }
+    private.current().then_some(private)
 }
 
 fn decode_version(edited: &Cell, content: &Cell, observed_at: u64) -> Option<Version> {
@@ -236,10 +254,9 @@ fn id_cell(cell: &Cell) -> Option<u64> {
 
 async fn read_anchors(scope: Scope, ids: &[u64]) -> Result<Vec<(u64, u64, Version)>, AnchorFailure> {
     let ids_json = ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
-    let result = sql(ANCHORS.to_owned(), vec![
-        scope.owner.to_string(), scope.channel.to_string(), scope.guild.to_string(),
-        format!("[{ids_json}]"), u8::from(enabled(IGNORE_BOTS)).to_string(), u8::from(enabled(IGNORE_SELF)).to_string(),
-    ]).await.map_err(|_| AnchorFailure::QueryFailed)?;
+    let mut args = scope.args();
+    args.extend([format!("[{ids_json}]"), u8::from(enabled(IGNORE_BOTS)).to_string(), u8::from(enabled(IGNORE_SELF)).to_string()]);
+    let result = sql(ANCHORS.to_owned(), args).await.map_err(|_| AnchorFailure::QueryFailed)?;
     let (status, candidates) = result.rows.split_first().ok_or(AnchorFailure::RoomUnverified)?;
     if !matches!(status.as_slice(), [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null] if state == "verified")
         || candidates.len() > ids.len()
@@ -263,10 +280,9 @@ async fn read_anchors(scope: Scope, ids: &[u64]) -> Result<Vec<(u64, u64, Versio
 
 async fn read(scope: Scope, message: u64, author: u64) -> Witness {
     let author_text = author.to_string();
-    let Ok(result) = sql(WITNESS.to_owned(), vec![
-        scope.owner.to_string(), scope.channel.to_string(), scope.guild.to_string(),
-        message.to_string(), author_text.clone(),
-    ]).await else { return Witness::Retry; };
+    let mut args = scope.args();
+    args.extend([message.to_string(), author_text.clone()]);
+    let Ok(result) = sql(WITNESS.to_owned(), args).await else { return Witness::Retry; };
     let [row] = result.rows.as_slice() else { return Witness::Unverified; };
     match row.as_slice() {
         [Cell::Text(state), Cell::Null, Cell::Null, Cell::Null] => match state.as_str() {
@@ -318,19 +334,53 @@ fn lines(tag: u32, list: &Node, entry: &Entry) -> Result<(), UiError> {
 }
 
 async fn room_is_verified(scope: Scope) -> bool {
-    let room = sql(VERIFY_SCOPE.to_owned(), vec![scope.owner.to_string(), scope.channel.to_string(), scope.guild.to_string()]).await;
+    let room = sql(VERIFY_SCOPE.to_owned(), scope.args()).await;
     room.is_ok_and(|room| matches!(room.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)])))
+}
+
+fn mark_verified(token: u32) {
+    let at = now();
+    let renew = SESSION.with_borrow_mut(|slot| {
+        let Some(session) = slot.as_mut().filter(|session| session.token == token) else { return Vec::new(); };
+        let stale = !inline_fresh(session, at);
+        session.verified_at = at;
+        if session.inline && stale { session.journal.inline_ids() } else { Vec::new() }
+    });
+    for id in renew { redraw(Some(id)); }
+}
+
+fn inline_fresh(session: &Session, at: u64) -> bool {
+    at >= session.verified_at && at - session.verified_at <= VERIFY_INTERVAL + 1_000
+}
+
+fn invalidate_history(token: u32, changed: Option<u64>) {
+    let redraws = SESSION.with_borrow_mut(|slot| {
+        let Some(session) = slot.as_mut().filter(|session| session.token == token) else { return Default::default(); };
+        let mut ids = session.journal.take_redraws();
+        if !session.inline { return Default::default(); }
+        if let Some(id) = changed { ids.insert(id); }
+        if let Some(anchors) = session.anchors.as_mut() {
+            for &id in &ids {
+                // A forced redraw can revisit the host's off-screen cache. Retired IDs
+                // being redrawn to erase a preview are not new visible-message anchors.
+                if !session.journal.contains(id) { anchors.suppress(id); }
+            }
+        }
+        ids
+    });
+    for id in redraws { redraw(Some(id)); }
 }
 
 async fn show(request: usize, message: Option<u64>) {
     let Some((token, scope)) = current(None) else {
-        return toast("Choisis un message à suivre depuis son menu dans un salon textuel de serveur.");
+        return toast("Choisis un message à suivre depuis son menu dans la conversation active.");
     };
     let Some(tag) = next_tag() else { return; };
     VIEW_REQUEST.set(Some(tag));
     let verified = room_is_verified(scope).await;
     if VIEW_REQUEST.get() != Some(tag) || current(Some(token)).is_none() { return; }
     if !verified { return stop(); }
+    mark_verified(token);
     let Some((page, pages, rows)) = SESSION.with_borrow(|slot| {
         let journal = &slot.as_ref()?.journal;
         let entries = journal.entries.iter().filter(|entry| message.is_none_or(|id| id == entry.message));
@@ -362,7 +412,7 @@ async fn show(request: usize, message: Option<u64>) {
     })();
     match mounted {
         Ok(dialog) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => {
-            PANEL.set(Some(Panel { tag, session: token, page, message, verified_at: now(), _mount: dialog }));
+            PANEL.set(Some(Panel { tag, session: token, page, message, _mount: dialog }));
         }
         Ok(_) => {}
         Err(_) => toast("Impossible d’afficher le journal dans ce client."),
@@ -388,17 +438,58 @@ fn new_session(token: u32, scope: Scope) -> Option<Session> {
         (enabled(DELETES), Gateway::MessageDeleteBulk),
     ].into_iter().filter(|(enabled, _)| *enabled)
         .filter_map(|(_, event)| subscribe(token, event.name(), filter).ok()).collect::<Vec<_>>();
+    let at = now();
     (!subscriptions.is_empty()).then(|| Session {
-        token, scope, journal: Journal::new(now()), anchors: None, _subscriptions: subscriptions,
+        token, scope, journal: Journal::new(at), anchors: None, inline: false, verified_at: at, _subscriptions: subscriptions,
     })
+}
+
+fn ensure_decoration(token: u32) -> Result<(), UiError> {
+    if DRAWING.with_borrow(Option::is_none) {
+        let drawing = decorate(token, Decoration::MessageContent.name(), 0)?;
+        DRAWING.set(Some(drawing));
+    }
+    Ok(())
+}
+
+fn redraw(id: Option<u64>) {
+    DRAWING.with_borrow(|slot| {
+        if let Some(drawing) = slot { drawing.invalidate(id); }
+    });
+}
+
+fn set_inline(token: u32, enabled: bool) {
+    if enabled && ensure_decoration(token).is_err() {
+        toast("Ce client ne fournit pas l’affichage sous les messages à Sunbird.");
+        return;
+    }
+    let (keep_drawing, affected) = SESSION.with_borrow_mut(|slot| {
+        let Some(session) = slot.as_mut().filter(|session| session.token == token) else { return (false, Vec::new()); };
+        session.inline = enabled;
+        (enabled || session.anchors.is_some(), session.journal.inline_ids())
+    });
+    if keep_drawing {
+        for id in affected { redraw(Some(id)); }
+    } else { DRAWING.take(); }
+}
+
+async fn change_inline() {
+    let Some((token, scope)) = current(None) else { return; };
+    if enabled(INLINE_EDITS) {
+        let verified = room_is_verified(scope).await;
+        if current(Some(token)) != Some((token, scope)) { return; }
+        if !verified { return stop(); }
+        mark_verified(token);
+    }
+    set_inline(token, enabled(INLINE_EDITS));
 }
 
 async fn track_room() {
     if current(None).is_some() && tracking_room() { return show(0, None).await; }
     if CONSENT.get().is_some() { return; }
     if !enabled(EDITS) && !enabled(DELETES) { return toast("Active le suivi des modifications ou des suppressions."); }
-    let Some((owner, place)) = foreground() else { return toast("Ouvre un salon textuel de serveur."); };
-    let Some(channel) = place.channel else { return toast("Ouvre un salon textuel de serveur."); };
+    let Some((owner, place)) = foreground() else { return toast("Ouvre un salon textuel ou une conversation privée autorisée."); };
+    let Some(channel) = place.channel else { return toast("Ouvre un salon textuel ou une conversation privée autorisée."); };
     let Some(ticket) = next_tag() else { return; };
     let consent = Consent { ticket, message: None };
     CONSENT.set(Some(consent));
@@ -406,11 +497,15 @@ async fn track_room() {
     if CONSENT.get() != Some(consent) { return; }
     let Some(scope) = scope else {
         CONSENT.set(None);
-        return toast("Le salon textuel actif n’a pas pu être vérifié.");
+        return toast("Le salon actif n’a pas pu être vérifié.");
     };
-    let answer = choose(Some(TITLE.to_owned()), Some(
-        "Suivre les modifications et suppressions des messages affichés dans le salon actif ? Les extraits filtrés restent en mémoire pendant la session du salon.".to_owned(),
-    ), vec![choice("Suivre ce salon"), choice("Annuler")]).await;
+    let disclosure = if scope.guild.is_none() {
+        "Suivre les messages affichés dans cette conversation privée ? Les extraits filtrés restent en mémoire pendant la session."
+    } else {
+        "Suivre les messages affichés dans le salon actif ? Les extraits filtrés restent en mémoire pendant la session."
+    };
+    let answer = choose(Some(TITLE.to_owned()), Some(disclosure.to_owned()),
+        vec![choice("Démarrer le suivi"), choice("Annuler")]).await;
     if CONSENT.get() != Some(consent) { return; }
     if answer != Some(0) || !scope.current() {
         CONSENT.set(None);
@@ -427,9 +522,9 @@ async fn track_room() {
         Some(session)
     } else { None };
     let token = existing.map_or(ticket, |(token, _)| token);
-    let Ok(drawing) = decorate(token, Decoration::MessageContent.name(), 0) else {
+    if ensure_decoration(token).is_err() {
         return toast("Ce client ne fournit pas le suivi des messages affichés à Sunbird.");
-    };
+    }
     if let Some(session) = initial {
         SESSION.set(Some(session));
         defer(WATCH, u64::from(token));
@@ -439,34 +534,37 @@ async fn track_room() {
             session.anchors = Some(Anchors::default());
         }
     });
-    DRAWING.set(Some(drawing));
-    DRAWING.with_borrow(|slot| {
-        if let Some(drawing) = slot { drawing.invalidate(None); }
-    });
-    toast("Le suivi des messages affichés est actif dans ce salon.");
+    mark_verified(token);
+    if enabled(INLINE_EDITS) { set_inline(token, true); }
+    redraw(None);
+    toast("Le suivi des messages affichés est actif dans cette conversation.");
 }
 
 async fn capture_round(token: u32, scope: Scope, batch: &[u64]) -> Option<Vec<u64>> {
     let result = read_anchors(scope, batch).await;
     if current(Some(token)) != Some((token, scope)) { return None; }
     let rows = match result {
-        Ok(rows) => rows,
+        Ok(rows) => { mark_verified(token); rows }
         Err(AnchorFailure::RoomUnverified) => { stop(); return None; }
         Err(AnchorFailure::QueryFailed) => return Some(Vec::new()),
     };
     let at = now();
-    Some(SESSION.with_borrow_mut(|slot| {
+    let accepted = SESSION.with_borrow_mut(|slot| {
         let Some(session) = slot.as_mut().filter(|session| session.token == token) else { return Vec::new(); };
+        let Some(anchors) = session.anchors.as_ref() else { return Vec::new(); };
         rows.into_iter().filter_map(|(id, author, version)| {
-            session.journal.remember_rendered(id, author, version, at).then_some(id)
+            (anchors.allows(id) && session.journal.remember_rendered(id, author, version, at)).then_some(id)
         }).collect()
-    }))
+    });
+    invalidate_history(token, None);
+    Some(accepted)
 }
 
 fn eligible_anchors(token: u32, batch: &[u64]) -> Vec<u64> {
     SESSION.with_borrow(|slot| {
         let Some(session) = slot.as_ref().filter(|session| session.token == token) else { return Vec::new(); };
-        batch.iter().copied().filter(|id| session.journal.wants_render(*id)).collect()
+        let Some(anchors) = session.anchors.as_ref() else { return Vec::new(); };
+        batch.iter().copied().filter(|id| anchors.allows(*id) && session.journal.wants_render(*id)).collect()
     })
 }
 
@@ -507,9 +605,13 @@ fn can_exclude(selected: Selected) -> bool {
 
 async fn follow(message: &Message, selected: Selected) {
     if already_following(selected) {
-        SESSION.with_borrow_mut(|slot| {
-            if let Some(session) = slot.as_mut() { session.journal.pin_rendered(selected.selection.message, now()); }
+        let at = now();
+        let token = SESSION.with_borrow_mut(|slot| {
+            let session = slot.as_mut()?;
+            session.journal.pin_rendered(selected.selection.message, at);
+            Some(session.token)
         });
+        if let Some(token) = token { invalidate_history(token, None); }
         return show(0, Some(selected.selection.message)).await;
     }
     if CONSENT.get().is_some() { return; }
@@ -525,15 +627,19 @@ async fn follow(message: &Message, selected: Selected) {
     if CONSENT.get() != Some(consent) { return; }
     let Some(scope) = room.filter(|scope| scope.current()) else {
         CONSENT.set(None);
-        return toast("Le salon textuel de ce message n’a pas pu être vérifié.");
+        return toast("La conversation de ce message n’a pas pu être vérifiée.");
     };
     if eligible(message) != Some(selected) || visible_version(message).as_ref() != Some(&visible) {
         CONSENT.set(None);
         return;
     }
-    let choice = choose(Some(TITLE.to_owned()), Some(
-        "Suivre ce message dans le salon actif pendant 30 minutes au maximum ? Les extraits filtrés restent en mémoire.".to_owned(),
-    ), vec![choice("Suivre le message"), choice("Annuler")]).await;
+    let disclosure = if scope.guild.is_none() {
+        "Suivre ce message dans cette conversation privée pendant 30 minutes au maximum ? Les extraits filtrés restent en mémoire."
+    } else {
+        "Suivre ce message dans le salon actif pendant 30 minutes au maximum ? Les extraits filtrés restent en mémoire."
+    };
+    let choice = choose(Some(TITLE.to_owned()), Some(disclosure.to_owned()),
+        vec![choice("Suivre le message"), choice("Annuler")]).await;
     if CONSENT.get() != Some(consent) { return; }
     if choice != Some(0) || eligible(message) != Some(selected) || visible_version(message).as_ref() != Some(&visible) {
         CONSENT.set(None);
@@ -553,14 +659,18 @@ async fn follow(message: &Message, selected: Selected) {
     if current(None).is_none() {
         let Some(session) = new_session(ticket, scope) else { return toast("Ce client ne fournit pas le suivi des messages à Sunbird."); };
         SESSION.set(Some(session));
+        if enabled(INLINE_EDITS) { set_inline(ticket, true); }
         defer(WATCH, u64::from(ticket));
     }
+    let at = now();
     let added = SESSION.with_borrow_mut(|slot| {
-        slot.as_mut().filter(|session| session.scope == scope).is_some_and(|session| {
-            session.journal.follow(selected.selection.message, selected.author, cached, now())
-        })
+        let session = slot.as_mut().filter(|session| session.scope == scope)?;
+        session.journal.follow(selected.selection.message, selected.author, cached, at).then_some(session.token)
     });
-    if added { show(0, Some(selected.selection.message)).await; }
+    if let Some(token) = added {
+        invalidate_history(token, None);
+        show(0, Some(selected.selection.message)).await;
+    }
 }
 
 fn dispatch_revision(payload: &Payload, at: u64) -> Option<Revision> {
@@ -592,20 +702,23 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
         if !pending() { return; }
     }
     if matches!(witness, Witness::Unverified) { return stop(); }
+    if !matches!(witness, Witness::Retry) { mark_verified(tag); }
     let invalid = matches!(witness, Witness::Invalid);
-    SESSION.with_borrow_mut(|slot| {
-        if let Some(active) = slot.as_mut() {
-            if invalid {
-                active.journal.forget(message);
-            } else if edited.is_some() {
-                let verified = match witness { Witness::Verified(version) => Some(version), _ => None };
-                active.journal.finish_edit(message, revision, verified);
-            } else {
-                active.journal.finish_removal(message, revision, matches!(witness, Witness::Absent), at);
-            }
+    let record_edit = author != scope.owner || !enabled(IGNORE_SELF_EDITS);
+    let changed = SESSION.with_borrow_mut(|slot| {
+        let Some(active) = slot.as_mut().filter(|active| active.token == tag) else { return false; };
+        if invalid {
+            active.journal.forget(message);
+            true
+        } else if edited.is_some() {
+            let verified = match witness { Witness::Verified(version) => Some(version), _ => None };
+            active.journal.finish_edit(message, revision, verified, record_edit)
+        } else {
+            active.journal.finish_removal(message, revision, matches!(witness, Witness::Absent), at)
         }
     });
     if invalid { close_view(); }
+    invalidate_history(tag, changed.then_some(message));
 }
 
 fn setting(key: &str, title: &str, kind: SettingKind) -> Spec {
@@ -634,6 +747,9 @@ impl Plugin for MidnightcordMessageLogger {
             switch(DELETES, "Suivre les suppressions", true),
             switch(IGNORE_BOTS, "Ignorer les messages des bots", true),
             switch(IGNORE_SELF, "Ignorer mes messages", false),
+            switch(IGNORE_SELF_EDITS, "Ignorer mes propres modifications", false),
+            switch(ALLOW_PRIVATE, "Autoriser le journal dans mes messages privés", false),
+            switch(INLINE_EDITS, "Afficher les anciennes versions sous les messages", false),
             setting(TRACK_ROOM, "Suivre les messages visibles de ce salon", SettingKind::Button(None)),
             setting(OPEN, "Ouvrir le journal des messages", SettingKind::Button(None)),
             setting(CLEAR, "Arrêter et effacer le journal", SettingKind::Button(None)),
@@ -647,7 +763,9 @@ impl Plugin for MidnightcordMessageLogger {
         Ok(())
     }
 
-    async fn setting_changed(_key: String, _value: Value) { stop(); }
+    async fn setting_changed(key: String, _value: Value) {
+        if key == INLINE_EDITS { change_inline().await; } else { stop(); }
+    }
 
     async fn setting_pressed(key: String) {
         match key.as_str() {
@@ -679,13 +797,15 @@ impl Plugin for MidnightcordMessageLogger {
             MENU => follow(message, selected).await,
             REMOVE if can_exclude(selected) => {
                 let removed = SESSION.with_borrow_mut(|slot| {
-                    slot.as_mut().is_some_and(|session| session.journal.exclude(selected.selection.message))
+                    let session = slot.as_mut()?;
+                    session.journal.exclude(selected.selection.message).then_some(session.token)
                 });
-                if !removed { return toast("Le journal de ce salon a atteint sa limite d’exclusions."); }
+                let Some(token) = removed else { return toast("Le journal de ce salon a atteint sa limite d’exclusions."); };
                 if CONSENT.get().is_some_and(|consent| consent.message == Some(selected.selection.message)) {
                     CONSENT.set(None);
                 }
                 close_view();
+                invalidate_history(token, Some(selected.selection.message));
                 toast("L’historique de ce message a été effacé.");
             }
             _ => {}
@@ -694,21 +814,29 @@ impl Plugin for MidnightcordMessageLogger {
 
     fn render(tag: u32, id: u64) -> Option<Rendered> {
         if id < 10_000_000_000_000_000 { return None; }
-        let scope = SESSION.try_with(|slot| {
+        let at = now();
+        let (scope, wants_anchor, lines) = SESSION.try_with(|slot| {
             let slot = slot.try_borrow().ok()?;
-            let session = slot.as_ref()?;
-            (session.token == tag && session.anchors.is_some() && session.journal.wants_render(id))
-                .then_some(session.scope)
+            let session = slot.as_ref().filter(|session| session.token == tag && session.journal.current(at))?;
+            let wants_anchor = session.anchors.as_ref().is_some_and(|anchors| anchors.allows(id)) && session.journal.wants_render(id);
+            let lines = if session.inline && inline_fresh(session, at) {
+                session.journal.inline_versions(id).into_iter().map(str::to_owned).collect::<Vec<_>>()
+            } else { Vec::new() };
+            (wants_anchor || !lines.is_empty()).then_some((session.scope, wants_anchor, lines))
         }).ok().flatten()?;
         if !scope.current() { return None; }
-        let at = now();
-        let scheduled = SESSION.try_with(|slot| {
-            let mut slot = slot.try_borrow_mut().ok()?;
-            let session = slot.as_mut().filter(|session| session.token == tag && session.scope == scope)?;
-            Some(session.anchors.as_mut()?.offer(id, at))
-        }).ok().flatten().unwrap_or(false);
-        if scheduled { defer(CAPTURE, u64::from(tag)); }
-        None
+        if wants_anchor {
+            let scheduled = SESSION.try_with(|slot| {
+                let mut slot = slot.try_borrow_mut().ok()?;
+                let session = slot.as_mut().filter(|session| session.token == tag && session.scope == scope)?;
+                Some(session.anchors.as_mut()?.offer(id, at))
+            }).ok().flatten().unwrap_or(false);
+            if scheduled { defer(CAPTURE, u64::from(tag)); }
+        }
+        let pieces = lines.into_iter().map(|line| Piece {
+            text: format!("\nAvant · {line}"), color: None, icons: Vec::new(),
+        }).collect::<Vec<_>>();
+        (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
     }
 
     async fn deferred(tag: u32, id: u64) {
@@ -717,19 +845,16 @@ impl Plugin for MidnightcordMessageLogger {
         if tag != WATCH || current(Some(token)).is_none() { return; }
         sleep(1_000).await;
         let Some((_, scope)) = current(Some(token)) else { return; };
-        let recheck = PANEL.with_borrow(|slot| {
-            let panel = slot.as_ref()?;
-            (panel.session == token && now().saturating_sub(panel.verified_at) >= VERIFY_INTERVAL).then_some(panel.tag)
-        });
-        if let Some(view) = recheck {
+        let at = now();
+        let panel = PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.session == token));
+        let recheck = SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| {
+            (panel || session.inline) && at.saturating_sub(session.verified_at) >= VERIFY_INTERVAL
+        }));
+        if recheck {
             let verified = room_is_verified(scope).await;
             if current(Some(token)).is_none() { return; }
-            let still_visible = PANEL.with_borrow_mut(|slot| {
-                let Some(panel) = slot.as_mut().filter(|panel| panel.tag == view) else { return false; };
-                panel.verified_at = now();
-                true
-            });
-            if still_visible && !verified { return stop(); }
+            if !verified { return stop(); }
+            mark_verified(token);
         }
         // Recover queued draws if the host could not accept an earlier defer.
         capture_anchors(token).await;
@@ -738,7 +863,7 @@ impl Plugin for MidnightcordMessageLogger {
 
     async fn gateway_event(tag: u32, payload: &Payload) {
         let Some((_, scope)) = current(Some(tag)) else { return; };
-        if payload.channel() != Some(scope.channel) || payload.guild().is_some_and(|guild| guild != scope.guild) { return; }
+        if payload.channel() != Some(scope.channel) || payload.guild().is_some_and(|guild| Some(guild) != scope.guild) { return; }
         let event = payload.event();
         let at = now();
         if event == Gateway::MessageDeleteBulk.name() && enabled(DELETES) {
