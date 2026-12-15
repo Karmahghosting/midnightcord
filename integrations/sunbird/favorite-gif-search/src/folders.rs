@@ -91,7 +91,7 @@ impl Error {
             Self::Duplicate => "Un dossier GIF porte déjà ce nom.",
             Self::Full => "La limite des dossiers GIF de ce compte est atteinte.",
             Self::FolderChanged => "Ce dossier a changé. Rouvre-le avant de modifier sa sélection.",
-            Self::FavoritesChanged => "Certains GIF modifiés ne figurent plus dans les favoris Discord. Rouvre le dossier pour vérifier ta sélection.",
+            Self::FavoritesChanged => "Certains GIF sélectionnés ne figurent plus dans les favoris Discord. Vérifie ta sélection.",
             Self::FavoritePresent => "Ce GIF est de nouveau dans tes favoris Discord. Le dossier n’a pas changé.",
         }
     }
@@ -283,15 +283,35 @@ impl Folders {
     }
 
     pub fn create(&mut self, input: &str, initial: Option<&str>, now: u64) -> Result<usize, Error> {
-        if self.0.len() >= MAX_FOLDERS {
-            return Err(Error::Full);
-        }
+        let mut folder = self.draft(input)?;
         if initial.is_some_and(|url| !search::normalized_public_url(url)) {
             return Err(Error::Invalid);
         }
-        let value = self.checked_name(input, None)?;
+        folder.urls.extend(initial.map(str::to_owned));
+        folder.dates = Dates::new(now);
         let index = self.0.len();
-        self.0.push(Folder { name: value, urls: initial.map(str::to_owned).into_iter().collect(), dates: Dates::new(now) });
+        self.0.push(folder);
+        Ok(index)
+    }
+
+    pub fn draft(&self, input: &str) -> Result<Folder, Error> {
+        if self.0.len() >= MAX_FOLDERS {
+            return Err(Error::Full);
+        }
+        let name = self.checked_name(input, None)?;
+        Ok(Folder { name, urls: Vec::new(), dates: Dates::default() })
+    }
+
+    pub fn create_selected(&mut self, draft: &Selection, current: &[Gif], now: u64) -> Result<usize, Error> {
+        if !draft.original.urls.is_empty() || draft.added.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let mut folder = self.draft(draft.name())?;
+        draft.verify(current)?;
+        folder.urls.clone_from(&draft.added);
+        folder.dates = Dates::new(now);
+        let index = self.0.len();
+        self.0.push(folder);
         Ok(index)
     }
 
@@ -393,10 +413,7 @@ impl Folders {
         if folder != &selection.original {
             return Err(Error::FolderChanged);
         }
-        let native: HashSet<_> = current.iter().map(Gif::url).collect();
-        if selection.added.iter().chain(&selection.removed).any(|url| !native.contains(url.as_str())) {
-            return Err(Error::FavoritesChanged);
-        }
+        selection.verify(current)?;
         folder.urls.retain(|url| !selection.removed.contains(url));
         folder.urls.extend(selection.added.iter().cloned());
         if selection.changed() { folder.dates.update(now); }
@@ -459,10 +476,27 @@ impl Selection {
 
     pub fn len(&self) -> usize { self.original.urls.len() - self.removed.len() + self.added.len() }
 
+    pub fn name(&self) -> &str { &self.original.name }
+
     pub fn changed(&self) -> bool { !self.added.is_empty() || !self.removed.is_empty() }
 
     pub fn contains(&self, url: &str) -> bool {
         !self.removed.contains(url) && self.original.urls.iter().chain(&self.added).any(|item| item == url)
+    }
+
+    fn verify(&self, current: &[Gif]) -> Result<(), Error> {
+        let native: HashSet<_> = current.iter().map(Gif::url).collect();
+        if self.added.iter().chain(&self.removed).any(|url| !native.contains(url.as_str())) {
+            return Err(Error::FavoritesChanged);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_draft(&mut self, current: &[Gif], mode: search::Mode) {
+        let available: HashSet<_> = current.iter().map(Gif::url).collect();
+        self.added.retain(|url| available.contains(url.as_str()));
+        self.offset = 0;
+        self.refresh(current, mode);
     }
 
     fn refresh(&mut self, gifs: &[Gif], mode: search::Mode) {
@@ -694,6 +728,43 @@ mod tests {
         assert_eq!(stored.0[0].urls, [missing.url(), gif_rows[1].url(), gif_rows[2].url()]);
         assert_eq!(stored.0[1], other);
         assert_eq!(stored.apply_selection(0, &selection, &reordered, NO_DATE), Err(Error::FolderChanged));
+    }
+
+    #[test]
+    fn a_new_selection_keeps_the_folder_unwritten_until_every_favorite_is_verified() {
+        let mut folders = Folders::default();
+        let original = [gif("chat"), gif("chien"), gif("oiseau")];
+        let mode = search::Mode::Path;
+        let draft = folders.draft(" Animaux ").unwrap();
+        let mut selection = Selection::new(&draft, &original, mode);
+        assert_eq!(folders.counts(), (0, 0));
+        assert_eq!(folders.create_selected(&selection, &original, 150), Err(Error::Invalid));
+        selection.toggle_row(0, 2, &original, mode).unwrap();
+        selection.offset = 2;
+        selection.toggle_row(0, 2, &original, mode).unwrap();
+        assert_eq!(selection.len(), 2);
+        let mut complete = folders.clone();
+        let index = complete.create_selected(&selection, &original, 170).unwrap();
+        assert_eq!(complete.0[index].urls, [original[0].url(), original[2].url()]);
+        assert_eq!(complete.counts(), (1, 2));
+
+        let refreshed = [gif("chat"), gif("chien")];
+        assert_eq!(folders.create_selected(&selection, &refreshed, 200), Err(Error::FavoritesChanged));
+        assert_eq!(folders.counts(), (0, 0));
+        selection.refresh_draft(&refreshed, mode);
+        assert!(selection.contains(refreshed[0].url()));
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.offset, 0);
+
+        let mut concurrent = folders.clone();
+        concurrent.create("animaux", None, 225).unwrap();
+        assert_eq!(concurrent.create_selected(&selection, &refreshed, 250), Err(Error::Duplicate));
+        assert_eq!(concurrent.counts(), (1, 0));
+        let index = folders.create_selected(&selection, &refreshed, 250).unwrap();
+        assert_eq!(folders.0[index].name, "Animaux");
+        assert_eq!(folders.0[index].urls, [refreshed[0].url()]);
+        assert_eq!(folders.0[index].dates, Dates::new(250));
+        assert_eq!(Folders::read(&folders.to_storage().unwrap()).unwrap(), folders);
     }
 
     #[test]

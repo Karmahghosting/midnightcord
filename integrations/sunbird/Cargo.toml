@@ -17,6 +17,7 @@ members = [
     "favorite-gif-link-check",
     "favorite-gif-search",
     "favourite-anything",
+    "font-loader",
     "friendship-ranks",
     "gif-paste",
     "google-that",

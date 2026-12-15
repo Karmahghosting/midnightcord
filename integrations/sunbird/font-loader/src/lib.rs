@@ -1,0 +1,8 @@
+/* Midnightcord port of FontLoader. */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod families;
+
+#[cfg(target_arch = "wasm32")]
+mod plugin;

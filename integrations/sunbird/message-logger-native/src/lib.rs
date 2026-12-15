@@ -15,6 +15,9 @@ mod anchors;
 mod archive;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod archive_exchange;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod excerpt;
 
 #[cfg(any(test, target_arch = "wasm32"))]

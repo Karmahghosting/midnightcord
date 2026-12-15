@@ -23,7 +23,10 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 
 #[path = "archive_workflow.rs"]
 mod archive_workflow;
-use archive_workflow::{erase_archive, open_archive, panel_current, retention_setting, save_archive, verify_panel, watch_archive};
+use archive_workflow::{
+    close_import, erase_archive, export_archive, import_event, open_archive, open_import, panel_current,
+    retention_setting, save_archive, verify_panel, watch_archive, watch_import,
+};
 
 use crate::{
     anchors::Anchors,
@@ -51,6 +54,8 @@ const ARCHIVE_DURATION: &str = "messageLoggerArchiveDuration";
 const SAVE_ARCHIVE: &str = "messageLoggerSaveArchive";
 const OPEN_ARCHIVE: &str = "messageLoggerOpenArchive";
 const ERASE_ARCHIVE: &str = "messageLoggerEraseArchive";
+const EXPORT_ARCHIVE: &str = "messageLoggerExportArchive";
+const IMPORT_ARCHIVE: &str = "messageLoggerImportArchive";
 const TITLE: &str = "Journal des messages";
 const MENU: u32 = 1;
 const REMOVE: u32 = 2;
@@ -58,6 +63,7 @@ const WATCH: u32 = u32::MAX;
 const CAPTURE: u32 = u32::MAX - 1;
 const FILTER_VIEW: u32 = u32::MAX - 2;
 const ARCHIVE_WATCH: u32 = u32::MAX - 3;
+const IMPORT_WATCH: u32 = u32::MAX - 4;
 const TAG_STRIDE: u32 = 16;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
@@ -72,6 +78,7 @@ const KIND_DELETED: u32 = 10;
 const SORT: u32 = 11;
 const SAVE_BUTTON: u32 = 12;
 const ERASE_BUTTON: u32 = 13;
+const EXPORT_BUTTON: u32 = 14;
 const PAGE_SIZE: usize = 6;
 const VERIFY_INTERVAL: u64 = 5_000;
 const ROOM: &str = concat!(
@@ -219,7 +226,7 @@ thread_local! {
 
 fn next_tag() -> Option<u32> {
     let current = NEXT.get();
-    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < ARCHIVE_WATCH)?);
+    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < IMPORT_WATCH)?);
     Some(current)
 }
 
@@ -236,6 +243,7 @@ fn close_view() {
     VIEW_REQUEST.set(None);
     ARCHIVE_REQUEST.set(None);
     PANEL.take();
+    close_import();
 }
 
 fn stop() {
@@ -420,7 +428,7 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool) -> Result<(), U
         }
         Kind::Deleted => {
             if let Some(body) = &entry.before {
-                row.insert(&label(tag, format!("Dernière version vérifiée · {body}"), TextStyle::Body)?, None);
+                row.insert(&label(tag, format!("Dernière version · {body}"), TextStyle::Body)?, None);
             }
         }
     }
@@ -515,6 +523,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Nod
     }
     buttons.insert(&button(tag + REFRESH, "Actualiser", ButtonStyle::Secondary)?, None);
     if saved {
+        buttons.insert(&button(tag + EXPORT_BUTTON, "Copier en JSON", ButtonStyle::Secondary)?, None);
         buttons.insert(&button(tag + ERASE_BUTTON, "Effacer la copie", ButtonStyle::Danger)?, None);
         buttons.insert(&button(tag + STOP, "Fermer", ButtonStyle::Ghost)?, None);
     } else {
@@ -556,8 +565,14 @@ fn mount_panel(tag: u32, history: History, mut view: View) -> Result<Panel, UiEr
     root.insert(&results, None);
     let (heading, subtitle) = match &history {
         History::Active(_) => (TITLE, Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned())),
-        History::Saved(saved) => ("Historique sauvegardé", current_civil_time(saved.archive.expires_at, 0)
-            .map(|date| format!("Expire le {date} UTC"))),
+        History::Saved(saved) => {
+            let heading = if archive::restored(saved.scope.archive_key(), &saved.raw) {
+                "Historique issu d’une copie JSON"
+            } else {
+                "Historique sauvegardé"
+            };
+            (heading, current_civil_time(saved.archive.expires_at, 0).map(|date| format!("Expire le {date} UTC")))
+        }
     };
     let mounted = open_dialog(&Dialog { title: heading.to_owned(), subtitle, size: DialogSize::Medium }, &root, None)?;
     Ok(Panel {
@@ -576,6 +591,7 @@ async fn show(message: Option<u64>) {
     if VIEW_REQUEST.get() != Some(tag) || current(Some(token)).is_none() { return; }
     if !verified { return stop(); }
     mark_verified(token);
+    close_import();
     PANEL.take();
     match mount_panel(tag, History::Active(token), View::new(message)) {
         Ok(panel) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => PANEL.set(Some(panel)),
@@ -991,6 +1007,8 @@ impl Plugin for MidnightcordMessageLogger {
             retention_setting(),
             setting(SAVE_ARCHIVE, "Enregistrer une copie du journal", SettingKind::Button(None)),
             setting(OPEN_ARCHIVE, "Ouvrir l’historique sauvegardé", SettingKind::Button(None)),
+            setting(EXPORT_ARCHIVE, "Copier l’historique sauvegardé en JSON", SettingKind::Button(None)),
+            setting(IMPORT_ARCHIVE, "Importer une copie JSON", SettingKind::Button(None)),
             setting(ERASE_ARCHIVE, "Effacer la copie du journal", SettingKind::Button(None)),
             setting(TRACK_ROOM, "Suivre les messages visibles de ce salon", SettingKind::Button(None)),
             setting(OPEN, "Ouvrir le journal des messages", SettingKind::Button(None)),
@@ -1023,6 +1041,8 @@ impl Plugin for MidnightcordMessageLogger {
             TRACK_ROOM => track_room().await,
             SAVE_ARCHIVE => save_archive(None).await,
             OPEN_ARCHIVE => open_archive().await,
+            EXPORT_ARCHIVE => export_archive(None).await,
+            IMPORT_ARCHIVE => open_import().await,
             ERASE_ARCHIVE => erase_archive(None).await,
             CLEAR => stop(),
             _ => {}
@@ -1096,6 +1116,7 @@ impl Plugin for MidnightcordMessageLogger {
         let Ok(token) = u32::try_from(id) else { return; };
         if tag == CAPTURE { return capture_anchors(token).await; }
         if tag == ARCHIVE_WATCH { return watch_archive(token).await; }
+        if tag == IMPORT_WATCH { return watch_import(token).await; }
         if tag == FILTER_VIEW {
             sleep(80).await;
             return refresh_view(token).await;
@@ -1145,6 +1166,7 @@ impl Plugin for MidnightcordMessageLogger {
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if import_event(tag, &event).await { return; }
         let selected = PANEL.with_borrow(|slot| {
             let panel = slot.as_ref()?;
             let offset = if tag == panel.query_tag {
@@ -1165,6 +1187,7 @@ impl Plugin for MidnightcordMessageLogger {
                 STOP if matches!(pin, HistoryPin::Saved(_)) => close_view(),
                 STOP => stop(),
                 SAVE_BUTTON if matches!(pin, HistoryPin::Active(_)) => save_archive(Some(base)).await,
+                EXPORT_BUTTON if matches!(pin, HistoryPin::Saved(_)) => export_archive(Some(base)).await,
                 ERASE_BUTTON if matches!(pin, HistoryPin::Saved(_)) => erase_archive(Some(base)).await,
                 REFRESH => update_view(base, true, |_| {}),
                 NEXT_PAGE => update_view(base, false, |panel| panel.view.page = panel.view.page.saturating_add(1)),

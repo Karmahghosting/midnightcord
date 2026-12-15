@@ -83,6 +83,7 @@ const REMOVE_MISSING: u32 = 47;
 const OPEN_RESET: u32 = 48;
 const CONFIRM_RESET: u32 = 49;
 const TOGGLE_INSERT_ON_CLICK: u32 = 50;
+const CREATE_WITH_GIFS: u32 = 51;
 const FAVORITES_WRITE_ERROR: &str = "Impossible de vérifier les GIF favoris avant de modifier le dossier.";
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
@@ -140,7 +141,7 @@ struct Browser {
     folder_descending: bool,
     folder: Option<usize>,
     management: Option<FolderPage>,
-    editor: Option<Selection>,
+    editor: Option<Editor>,
     pending_folders: BTreeSet<usize>,
     import: Option<FolderImport>,
     page: Option<Page>,
@@ -153,6 +154,7 @@ enum FolderPage {
     Move { gif: usize, offset: usize },
     MoveConfirm { gif: usize, offset: usize, target: usize },
     Name { rename: Option<usize>, gif: Option<usize> },
+    CreateSelection(usize),
     Delete(usize),
     Information(usize),
     ConfirmMissingRemoval { offset: usize, entry: usize },
@@ -161,6 +163,11 @@ enum FolderPage {
     ImportConfirm(usize),
     Backup(usize),
     Reset(Option<usize>),
+}
+
+struct Editor {
+    selection: Selection,
+    creation_page: Option<usize>,
 }
 
 #[derive(Default)]
@@ -564,9 +571,10 @@ impl Browser {
         Ok(())
     }
 
-    fn selection_page(&self, tag: u32, editor: &Selection) -> Result<Page, UiError> {
+    fn selection_page(&self, tag: u32, editor: &Editor) -> Result<Page, UiError> {
         let root = column(tag)?;
-        let name = self.selected_folder().map_or("Dossier GIF", |folder| folder.name.as_str());
+        let creating = editor.creation_page.is_some();
+        let editor = &editor.selection;
         root.insert(&label(&format!("{} GIF dans la sélection", editor.len()), TextStyle::Muted)?, None);
         root.insert(&Node::create(tag + SEARCH, &Component::Input(Input {
             initial: editor.input.clone().unwrap_or_default(), placeholder: "Rechercher parmi mes favoris…".to_owned(),
@@ -574,8 +582,10 @@ impl Browser {
         }))?, None);
         add_button(&root, tag + SEARCH_NOW, "Rechercher")?;
         add_button(&root, tag + FILTER_SELECTION, if editor.selected_only { "Tous les favoris" } else { "GIF sélectionnés seulement" })?;
-        if editor.changed() { add_button(&root, tag + SAVE_SELECTION, "Enregistrer la sélection")?; }
-        add_button(&root, tag + BACK, "Annuler les modifications")?;
+        if editor.changed() {
+            add_button(&root, tag + SAVE_SELECTION, if creating { "Créer le dossier" } else { "Enregistrer la sélection" })?;
+        }
+        add_button(&root, tag + BACK, if creating { "Annuler la création" } else { "Annuler les modifications" })?;
 
         let count = editor.matching.len();
         let limit = self.page_size();
@@ -593,7 +603,8 @@ impl Browser {
         }
         if editor.offset > 0 { add_button(&root, tag + PREVIOUS, "Précédente")?; }
         if editor.offset + limit < count { add_button(&root, tag + NEXT, "Suivante")?; }
-        open(root, &format!("Modifier la sélection · {name}"), tag)
+        let action = if creating { "Nouveau dossier" } else { "Modifier la sélection" };
+        open(root, &format!("{action} · {}", editor.name()), tag)
     }
 
     fn detail_page(&self, tag: u32, index: usize) -> Result<Page, UiError> {
@@ -652,6 +663,9 @@ impl Browser {
                     add_button(&root, tag + CREATE, if gif.is_some() { "Ranger dans un nouveau dossier" } else { "Nouveau dossier" })?;
                 }
                 if gif.is_none() {
+                    if self.library_available && !self.collection.is_empty() {
+                        add_button(&root, tag + CREATE_WITH_GIFS, "Créer un dossier avec des GIF")?;
+                    }
                     add_button(&root, tag + OPEN_IMPORT, "Importer des dossiers GIF")?;
                     if !folders.0.is_empty() {
                         add_button(&root, tag + OPEN_BACKUP, "Sauvegarder tous mes dossiers GIF")?;
@@ -688,13 +702,15 @@ impl Browser {
                 }
                 "Déplacer le GIF"
             }
-            FolderPage::Name { rename, .. } => {
+            FolderPage::Name { .. } | FolderPage::CreateSelection(_) => {
                 root.insert(&Node::create(tag + NAME, &Component::Input(Input {
                     initial: self.name_draft.clone().unwrap_or_default(), placeholder: "Nom du dossier".to_owned(),
                     style: InputStyle::Plain, multiline: false,
                 }))?, None);
-                add_button(&root, tag + SAVE_NAME, "Enregistrer le nom")?;
-                if rename.is_some() { "Renommer le dossier GIF" } else { "Nouveau dossier GIF" }
+                let choosing = matches!(page, FolderPage::CreateSelection(_));
+                add_button(&root, tag + SAVE_NAME, if choosing { "Choisir les GIF" } else { "Enregistrer le nom" })?;
+                if matches!(page, FolderPage::Name { rename: Some(_), .. }) { "Renommer le dossier GIF" }
+                else { "Nouveau dossier GIF" }
             }
             FolderPage::Delete(index) => {
                 if let Some(folder) = folders.0.get(index) {
@@ -908,6 +924,7 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             browser.management = match page {
                 FolderPage::Name { gif: Some(gif), .. } => Some(FolderPage::AddFavorite { gif, offset: 0 }),
                 FolderPage::Name { rename: None, .. } => Some(FolderPage::List(0)),
+                FolderPage::CreateSelection(offset) => Some(FolderPage::List(offset)),
                 FolderPage::ImportPaste => { browser.import = None; Some(FolderPage::List(0)) }
                 FolderPage::ImportChoose(_) => { browser.import = Some(FolderImport::default()); Some(FolderPage::ImportPaste) }
                 FolderPage::ImportConfirm(offset) => {
@@ -921,6 +938,10 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
             };
         }
         (FolderPage::List(_), CREATE, Event::Press) => browser.begin_folder_name(None, None),
+        (FolderPage::List(offset), CREATE_WITH_GIFS, Event::Press) if browser.library_available && !browser.collection.is_empty() => {
+            browser.name_draft = Some(String::new());
+            browser.management = Some(FolderPage::CreateSelection(offset));
+        }
         (FolderPage::Information(offset), action, Event::Press) if browser.library_available => {
             let Some(folder) = browser.selected_folder() else { return false; };
             let missing = folder.missing_indices(&browser.collection);
@@ -1005,6 +1026,20 @@ fn folder_event(browser: &mut Browser, page: FolderPage, delta: u32, event: Even
         (FolderPage::AddFavorite { gif, .. }, CREATE, Event::Press) if browser.pending_folders.is_empty() => {
             browser.begin_folder_name(None, Some(gif));
         }
+        (FolderPage::CreateSelection(offset), NAME, Event::Submit(value)) => {
+            browser.name_draft = bounded_draft(&value);
+            let Some(folders) = &browser.folders else { return false; };
+            let draft = match folders.draft(&value) {
+                Ok(draft) => draft,
+                Err(error) => { toast(error.label()); return false; }
+            };
+            browser.editor = Some(Editor {
+                selection: Selection::new(&draft, &browser.collection, browser.mode),
+                creation_page: Some(offset),
+            });
+            browser.name_draft = None;
+            browser.management = None;
+        }
         (FolderPage::Name { rename, gif }, NAME, Event::Submit(value)) => {
             browser.name_draft = bounded_draft(&value);
             let link = gif.and_then(|index| browser.collection.get(index)).map(|gif| gif.url().to_owned());
@@ -1082,7 +1117,7 @@ fn folder_offset(browser: &Browser, offset: usize, direction: u32) -> Option<usi
 
 fn selection_event(browser: &mut Browser, delta: u32, event: Event) -> bool {
     let limit = browser.page_size();
-    let Some(editor) = browser.editor.as_mut() else { return false; };
+    let Some(editor) = browser.editor.as_mut().map(|editor| &mut editor.selection) else { return false; };
     let (delta, event) = match (delta, event) {
         (SEARCH, Event::Input(value)) => {
             editor.input = bounded_draft(&value);
@@ -1149,11 +1184,13 @@ async fn fresh_favorites(browser: Browser, tag: u32, failure: &str) -> Option<(B
 
 async fn save_selection(browser: Browser, tag: u32) {
     let Some((mut browser, favorites)) = fresh_favorites(browser, tag, FAVORITES_WRITE_ERROR).await else { return; };
-    let (Some(index), Some(editor)) = (browser.folder, browser.editor.take()) else { return present(browser); };
+    let Some(editor) = browser.editor.take() else { return present(browser); };
+    if editor.creation_page.is_some() { return save_new_selection(browser, editor, favorites); }
+    let Some(index) = browser.folder else { return present(browser); };
     let mut favorites_changed = false;
     let time = now();
     let saved = browser.save_folders(|folders| {
-        let update = folders.apply_selection(index, &editor, &favorites, time);
+        let update = folders.apply_selection(index, &editor.selection, &favorites, time);
         favorites_changed = update == Err(FolderError::FavoritesChanged);
         update
     });
@@ -1162,6 +1199,31 @@ async fn save_selection(browser: Browser, tag: u32) {
         browser.refresh_results();
         if saved { toast("Sélection du dossier enregistrée."); }
     } else if browser.management.is_none() {
+        browser.editor = Some(editor);
+    }
+    present(browser);
+}
+
+fn save_new_selection(mut browser: Browser, mut editor: Editor, favorites: Vec<Gif>) {
+    let mut created = None;
+    let mut favorites_changed = false;
+    let time = now();
+    let saved = browser.save_folders(|folders| {
+        let result = folders.create_selected(&editor.selection, &favorites, time);
+        favorites_changed = result == Err(FolderError::FavoritesChanged);
+        result.map(|index| created = Some(index))
+    });
+    if saved {
+        browser.folder = created;
+        browser.collection = favorites;
+        browser.reset_search();
+        toast("Dossier GIF créé avec sa sélection.");
+    } else if browser.management.is_none() {
+        if favorites_changed {
+            editor.selection.refresh_draft(&favorites, browser.mode);
+            browser.collection = favorites;
+            browser.refresh_results();
+        }
         browser.editor = Some(editor);
     }
     present(browser);
@@ -1379,19 +1441,20 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         if scope_for(place) != Some(browser.scope) { return BROWSER.set(Some(browser)); }
         if delta == BACK && matches!(event, Event::Press) {
             cancel_folder_write(page_tag);
+            if let Some(offset) = editor.creation_page { browser.management = Some(FolderPage::List(offset)); }
             browser.editor = None;
             return present(browser);
         }
         if FOLDER_WRITE.get() == Some(page_tag) && !matches!((delta, &event), (SEARCH, Event::Input(_))) {
             return BROWSER.set(Some(browser));
         }
-        if delta == SAVE_SELECTION && matches!(event, Event::Press) && editor.changed() {
+        if delta == SAVE_SELECTION && matches!(event, Event::Press) && editor.selection.changed() {
             return save_selection(browser, page_tag).await;
         }
         return if selection_event(&mut browser, delta, event) { present(browser) }
             else { BROWSER.set(Some(browser)) };
     }
-    let editing_name = matches!(browser.management, Some(FolderPage::Name { .. }));
+    let editing_name = matches!(browser.management, Some(FolderPage::Name { .. } | FolderPage::CreateSelection(_)));
     let searching = browser.management.is_none() && browser.selection.is_none();
     let (delta, event) = match (delta, event) {
         (SEARCH, Event::Input(value)) if searching => {
@@ -1419,8 +1482,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
     if let Some(folder_page) = browser.management {
         if (matches!(folder_page, FolderPage::ImportPaste | FolderPage::ImportChoose(_) | FolderPage::ImportConfirm(_)
             | FolderPage::Backup(_) | FolderPage::Reset(_) | FolderPage::Move { .. } | FolderPage::MoveConfirm { .. }
-            | FolderPage::Information(_) | FolderPage::ConfirmMissingRemoval { .. }
-            | FolderPage::AddFavorite { .. } | FolderPage::Name { gif: Some(_), .. }) || matches!(delta, OPEN_BACKUP | OPEN_RESET))
+            | FolderPage::Information(_) | FolderPage::ConfirmMissingRemoval { .. } | FolderPage::CreateSelection(_)
+            | FolderPage::AddFavorite { .. } | FolderPage::Name { gif: Some(_), .. })
+            || matches!(delta, OPEN_BACKUP | OPEN_RESET | CREATE_WITH_GIFS))
             && scope_for(place) != Some(browser.scope) {
             return BROWSER.set(Some(browser));
         }
@@ -1473,7 +1537,10 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
             browser.management = Some(FolderPage::Information(0));
         }
         (EDIT_SELECTION, Event::Press) if browser.selection.is_none() && scope_for(place) == Some(browser.scope) => {
-            browser.editor = browser.selected_folder().map(|folder| Selection::new(folder, &browser.collection, browser.mode));
+            browser.editor = browser.selected_folder().map(|folder| Editor {
+                selection: Selection::new(folder, &browser.collection, browser.mode),
+                creation_page: None,
+            });
         }
         (RENAME, Event::Press) if browser.selection.is_none() && browser.folder.is_some() => {
             browser.begin_folder_name(browser.folder, None);

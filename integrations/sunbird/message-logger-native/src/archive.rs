@@ -69,6 +69,8 @@ struct Header {
     scope: StoredScope,
     saved_at: u64,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    restored: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +135,12 @@ pub(crate) fn storage_key(scope: ScopeKey) -> String {
 
 fn time(timestamp: u64) -> bool { (1..=MAX_TIMESTAMP).contains(&timestamp) }
 
+fn is_false(value: &bool) -> bool { !value }
+
+fn valid_lifetime(duration: u64, restored: bool) -> bool {
+    if restored { (1..=RETENTIONS_MS[2]).contains(&duration) } else { RETENTIONS_MS.contains(&duration) }
+}
+
 fn canonical_id(value: &str) -> Option<u64> {
     let id = value.parse::<u64>().ok()?;
     (id >= MIN_SNOWFLAKE && id.to_string() == value).then_some(id)
@@ -148,8 +156,16 @@ fn valid_entry(entry: &Entry, saved_at: u64, excerpts: &Excerpts) -> bool {
 
 pub(crate) fn encode(scope: ScopeKey, entries: &[Entry], saved_at: u64, ttl_ms: u64, excerpts: &Excerpts) -> Option<String> {
     let expires_at = saved_at.checked_add(ttl_ms)?;
+    encode_at(scope, entries, saved_at, expires_at, false, excerpts)
+}
+
+pub(crate) fn encode_restored(scope: ScopeKey, archive: &Archive, excerpts: &Excerpts) -> Option<String> {
+    encode_at(scope, &archive.entries, archive.saved_at, archive.expires_at, true, excerpts)
+}
+
+fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64, restored: bool, excerpts: &Excerpts) -> Option<String> {
     if !scope.valid() || entries.len() > MAX_ENTRIES || !time(saved_at) || !time(expires_at)
-        || !RETENTIONS_MS.contains(&ttl_ms) {
+        || !valid_lifetime(expires_at.checked_sub(saved_at)?, restored) {
         return None;
     }
     let mut stored = Vec::new();
@@ -171,7 +187,7 @@ pub(crate) fn encode(scope: ScopeKey, entries: &[Entry], saved_at: u64, ttl_ms: 
     }
     if stored.is_empty() { return None; }
     let document = Document {
-        header: Header { version: VERSION, scope: scope.into(), saved_at, expires_at },
+        header: Header { version: VERSION, scope: scope.into(), saved_at, expires_at, restored },
         entries: stored,
     };
     let value = serde_json::to_string(&document).ok()?;
@@ -184,12 +200,16 @@ fn read_header(scope: ScopeKey, value: &str) -> Option<Document<&RawValue>> {
     let header = &document.header;
     (header.version == VERSION && header.scope == StoredScope::from(scope)
         && time(header.saved_at) && time(header.expires_at)
-        && RETENTIONS_MS.contains(&header.expires_at.checked_sub(header.saved_at)?)
+        && valid_lifetime(header.expires_at.checked_sub(header.saved_at)?, header.restored)
         && document.entries.get().starts_with('[')).then_some(document)
 }
 
 pub(crate) fn expired(scope: ScopeKey, value: &str, now: u64) -> bool {
     time(now) && read_header(scope, value).is_some_and(|document| now >= document.header.expires_at)
+}
+
+pub(crate) fn restored(scope: ScopeKey, value: &str) -> bool {
+    read_header(scope, value).is_some_and(|document| document.header.restored)
 }
 
 pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts) -> Option<Archive> {
@@ -240,6 +260,23 @@ mod tests {
             before: Some("Avant · [lien masqué]".to_owned()),
             after: (kind == Kind::Edited).then(|| "Après · [spoiler masqué]".to_owned()),
         }
+    }
+
+    #[test]
+    fn restored_archive_preserves_an_earlier_expiration() {
+        let excerpts = Excerpts::new().unwrap();
+        let archive = Archive {
+            saved_at: SAVED_AT,
+            expires_at: SAVED_AT + 400,
+            entries: vec![entry(Kind::Deleted)],
+        };
+        let encoded = encode_restored(ROOM, &archive, &excerpts).unwrap();
+        assert!(restored(ROOM, &encoded));
+        assert!(!restored(PRIVATE, &encoded));
+        assert_eq!(decode(ROOM, &encoded, archive.expires_at - 1, &excerpts).unwrap().expires_at, archive.expires_at);
+        assert!(decode(ROOM, &encoded, archive.expires_at, &excerpts).is_none());
+        assert!(decode(ROOM, &encoded.replace("\"restored\":true", "\"restored\":false"), SAVED_AT, &excerpts).is_none());
+        assert!(encode_restored(ROOM, &Archive { expires_at: SAVED_AT + RETENTIONS_MS[2] + 1, ..archive }, &excerpts).is_none());
     }
 
     #[test]
