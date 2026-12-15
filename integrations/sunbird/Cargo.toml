@@ -52,6 +52,7 @@ members = [
     "timestamp-picker",
     "tone-indicators",
     "typing-indicator",
+    "unindent",
     "unit-converter",
     "user-voice-show",
     "valid-user",

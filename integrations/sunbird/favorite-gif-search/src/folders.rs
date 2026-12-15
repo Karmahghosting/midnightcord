@@ -4,7 +4,7 @@
  */
 
 use super::search::{self, Gif};
-use std::{cmp::Ordering, collections::{BTreeSet, HashSet}};
+use std::{cmp::Ordering, collections::{BTreeSet, HashMap, HashSet}};
 
 pub const MAX_STORAGE_BYTES: usize = 512 * 1024;
 pub const MAX_IMPORT_BYTES: usize = MAX_STORAGE_BYTES * 2;
@@ -173,7 +173,7 @@ pub fn read_import(raw: &str, account: u64) -> Result<Vec<ImportedFolder>, Error
                 let raw_name = row.get("name").and_then(serde_json::Value::as_str).ok_or(Error::Invalid)?;
                 let folder_name = name(raw_name.strip_prefix("gc:").unwrap_or(raw_name)).ok_or(Error::Invalid)?;
                 let gifs = row.get("gifs").and_then(serde_json::Value::as_array).ok_or(Error::Invalid)?;
-                read_imported_folder(folder_name, Dates::from_json(row), gifs.len(), gifs.iter().map(|gif| gif.get("url").and_then(serde_json::Value::as_str)))
+                read_collection(folder_name, Dates::from_json(row), gifs)
             }).collect()
         }
         (Some(classic), None) => {
@@ -212,6 +212,24 @@ fn read_imported_folder<'a>(
         .filter(|url| seen.insert(url.clone())).collect();
     let skipped = count - urls.len();
     Ok(ImportedFolder { folder: Folder { name, urls, dates, saved: Vec::new() }, skipped })
+}
+
+fn read_collection(name: String, dates: Dates, rows: &[serde_json::Value]) -> Result<ImportedFolder, Error> {
+    let urls = rows.iter().map(|row| row.get("url").and_then(serde_json::Value::as_str));
+    let mut imported = read_imported_folder(name, dates, rows.len(), urls)?;
+    let mut media = HashMap::new();
+    for gif in rows.iter().filter_map(|row| {
+        Gif::from_collection(
+            row.get("url")?.as_str()?,
+            row.get("src").and_then(serde_json::Value::as_str),
+            row.get("width")?.as_u64()?,
+            row.get("height")?.as_u64()?,
+        )
+    }) {
+        media.entry(gif.url().to_owned()).or_insert(gif);
+    }
+    imported.folder.saved = imported.folder.urls.iter().filter_map(|url| media.remove(url)).collect();
+    Ok(imported)
 }
 
 fn read_saved(row: &serde_json::Value, urls: &[String]) -> Result<Vec<Gif>, Error> {
@@ -617,6 +635,9 @@ impl Selection {
 impl Folder {
     pub fn is_saved(&self, url: &str) -> bool { self.saved.iter().any(|gif| gif.url() == url) }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn saved_count(&self) -> usize { self.saved.len() }
+
     fn save_gif(&mut self, gif: Gif, now: u64) -> Result<(), Error> {
         if let Some(existing) = self.saved.iter_mut().find(|existing| existing.url() == gif.url()) {
             if *existing != gif {
@@ -842,6 +863,75 @@ mod tests {
         assert!(matches!(local.plan_import(&selected), Err(Error::Full)));
         assert_eq!(local.0.len(), MAX_FOLDERS - 1);
         assert!(local.plan_import(&selected[..1]).is_ok());
+    }
+
+    #[test]
+    fn classic_collection_items_with_public_media_are_visible_without_a_discord_favorite() {
+        let account = 1_234_567_890_123_456_789;
+        let image = "https://tenor.com/view/sunset-cat-33";
+        let preview = "https://media.tenor.com/V18CdgaqAAAC/sunset-cat.gif";
+        let video = "https://giphy.com/gifs/dog-1234";
+        let video_preview = "https://media2.giphy.com/media/abcd1234/giphy.mp4";
+        let link = "https://example.com/gif/without-preview";
+        let data = serde_json::json!({ "collections": [{
+            "type": "Category", "name": "gc:Animaux", "format": 1, "src": preview,
+            "gifs": [
+                { "url": image, "src": "https://other.example/untrusted.gif", "width": 320, "height": 180 },
+                { "id": "gc-item:1", "url": video, "src": video_preview,
+                    "width": 160, "height": 80 },
+                { "id": "gc-item:2", "url": format!("{image}#duplicate"), "src": preview, "width": 480, "height": 240 },
+                { "url": link }
+            ]
+        }] }).to_string();
+        assert_eq!(read_import(&data, 0), Err(Error::Invalid));
+        let parsed = read_import(&data, account).unwrap();
+        assert_eq!(parsed[0].skipped, 1);
+        let folders = Folders::default().plan_import(&parsed).unwrap().after;
+        let storage = folders.to_storage().unwrap();
+        assert!(!storage.contains("untrusted"));
+        let restored = Folders::read(&storage).unwrap();
+        let folder = &restored.0[0];
+        assert_eq!(folder.urls, [image, video, link]);
+        assert_eq!(folder.missing_indices(&[]), [2]);
+        let mut visible = Vec::new();
+        folder.append_saved(&mut visible);
+        assert_eq!(visible.iter().map(Gif::url).collect::<Vec<_>>(), [image, video]);
+        assert_eq!(visible[0].thumbnail(144, 96).unwrap().url, preview);
+        assert!(visible[1].thumbnail(144, 96).is_none());
+        assert_eq!(visible[1].preview_url(), Some(video_preview));
+        assert_eq!(search::results(&visible, "dog", search::Mode::Path), [1]);
+
+        let exported = folder.to_gif_collections(&[]).unwrap();
+        let exported_items = read_import(&exported, account).unwrap();
+        assert_eq!(exported_items[0].folder.saved, visible);
+    }
+
+    #[test]
+    fn unsupported_previews_remain_references_and_attachment_links_are_discarded() {
+        let base = "https://tenor.com/view";
+        let signed = "https://cdn.discordapp.com/attachments/111/222/private.gif?ex=aaa&is=bbb&hm=secret";
+        let data = serde_json::json!({ "collections": [{
+            "type": "Category", "name": "gc:Filtré",
+            "src": "https://untrusted.example/cover.gif",
+            "gifs": [
+                { "url": format!("{base}/outside"), "src": "https://cdn.attacker.com/file.gif", "width": 320, "height": 180 },
+                { "url": format!("{base}/param"), "src": "https://media.tenor.com/V18CdgaqAAAC/cat.gif?redirect=https://localhost", "width": 320, "height": 180 },
+                { "url": format!("{base}/tracked"), "src": "https://media2.giphy.com/media/v1.Y2lkYXQ/abcd1234/giphy.gif?cid=abc&rid=giphy.gif&ct=g", "width": 320, "height": 180 },
+                { "url": format!("{base}/oversize"), "src": "https://media.tenor.com/V18CdgaqAAAC/cat.gif", "width": 4000, "height": 3000 },
+                { "url": format!("{base}/missing-size"), "src": "https://media.tenor.com/V18CdgaqAAAC/cat.gif" },
+                { "url": format!("{base}/private"), "src": signed, "width": 320, "height": 180, "channelId": "111", "attachmentId": "222" },
+                { "url": signed, "src": signed, "width": 320, "height": 180 }
+            ]
+        }] }).to_string();
+        let parsed = read_import(&data, 1_234_567_890_123_456_789).unwrap();
+        assert_eq!(parsed[0].skipped, 1);
+        let storage = Folders::default().plan_import(&parsed).unwrap().after.to_storage().unwrap();
+        let restored = Folders::read(&storage).unwrap();
+        assert_eq!(restored.0[0].missing_indices(&[]), [0, 1, 2, 3, 4, 5]);
+        assert!(restored.0[0].saved.is_empty());
+        for field in ["savedGifs", "cdn.attacker.com", "localhost", "private.gif", "secret", "attachmentId", "untrusted.example", "Y2lkYXQ", "cid=abc"] {
+            assert!(!storage.contains(field));
+        }
     }
 
     #[test]

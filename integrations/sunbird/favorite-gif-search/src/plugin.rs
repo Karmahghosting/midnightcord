@@ -864,15 +864,18 @@ impl Browser {
             }
             FolderPage::ImportConfirm(_) => {
                 if let Some(plan) = self.import.as_ref().and_then(|import| import.plan.as_ref()) {
+                    let mut references = false;
                     for folder in &plan.after.0[plan.first..] {
-                        let absent = folder.missing_indices(self.native_favorites()).len();
-                        let summary = if self.library_available {
-                            format!("{} · {} GIF · {absent} GIF indisponible(s)", folder.name, folder.urls.len())
-                        } else { format!("{} · {} références GIF", folder.name, folder.urls.len()) };
+                        let linked = folder.urls.len() - folder.saved_count();
+                        references |= linked != 0;
+                        let summary = format!("{} · {} GIF enregistrés · {linked} liens vers les favoris",
+                            folder.name, folder.saved_count());
                         root.insert(&label(&summary, TextStyle::Body)?, None);
                     }
-                    root.insert(&label("Les GIF absents apparaîtront dans le dossier quand ils figureront dans tes favoris Discord.",
-                        TextStyle::Muted)?, None);
+                    if references {
+                        root.insert(&label("Les liens vers les favoris affichent les GIF lorsqu’ils figurent dans tes favoris Discord.",
+                            TextStyle::Muted)?, None);
+                    }
                     if plan.skipped != 0 {
                         root.insert(&label(&format!("{} référence(s) en double ou non admissible(s).", plan.skipped), TextStyle::Muted)?, None);
                     }

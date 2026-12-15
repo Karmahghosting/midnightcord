@@ -10,6 +10,7 @@ const MAX_ROWS: usize = 5_000;
 const MAX_URL: usize = 2_048;
 const MAX_EXPORT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
+const MAX_PREVIEW_PIXELS: u32 = 8_000_000;
 const MAX_QUERY: usize = 120;
 const PRIVATE_SUFFIXES: &[&str] = &[
     "localhost", "local", "localdomain", "internal", "test", "invalid", "example", "onion", "lan", "home.arpa",
@@ -168,6 +169,19 @@ fn signed_attachment(host: &str, path: &str, query: &str) -> bool {
     }))
 }
 
+fn media_token(text: &str, max: usize) -> bool {
+    (1..=max).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn media_format(extension: &str) -> Option<u8> {
+    match extension.to_ascii_lowercase().as_str() {
+        "mp4" | "webm" => Some(2),
+        image if IMAGE_EXTENSIONS.contains(&image) => Some(1),
+        _ => None,
+    }
+}
+
 impl PublicLink {
     fn parse(value: &str) -> Option<Self> {
         if value.len() > MAX_URL { return None; }
@@ -207,7 +221,32 @@ impl PublicLink {
     }
 
     fn image(&self) -> bool {
-        self.path.rsplit_once('.').is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        self.path.rsplit_once('.').is_some_and(|(_, extension)| media_format(extension) == Some(1))
+    }
+
+    fn collection_media(&self) -> Option<(Self, u8)> {
+        if self.path != self.encoded_path || self.url.contains('?') { return None; }
+        let (asset, extension) = self.path.strip_prefix('/')?.rsplit_once('.')?;
+        let format = media_format(extension)?;
+        let giphy = matches!(self.host.as_str(), "media.giphy.com" | "media0.giphy.com" | "media1.giphy.com"
+            | "media2.giphy.com" | "media3.giphy.com" | "media4.giphy.com");
+        let allowed = match self.host.as_str() {
+            "media.tenor.com" | "c.tenor.com" => asset.split_once('/')
+                .is_some_and(|(id, name)| id.len() >= 6 && media_token(id, 64) && media_token(name, 100)),
+            "i.imgur.com" => asset.len() >= 5 && media_token(asset, 12),
+            "gif.fxtwitter.com" => extension.eq_ignore_ascii_case("webp")
+                && asset.strip_prefix("tweet_video/").is_some_and(|id| id.len() >= 8 && media_token(id, 32)),
+            "cdn.discordapp.com" | "media.discordapp.net" => format == 1 && asset.strip_prefix("emojis/").is_some_and(|id| {
+                (15..=20).contains(&id.len()) && id.bytes().all(|digit| digit.is_ascii_digit())
+            }),
+            _ if giphy => {
+                asset.strip_prefix("media/").and_then(|media| media.split_once('/')).is_some_and(|(id, name)| {
+                    id.len() >= 3 && media_token(id, 48) && matches!(name, "giphy" | "giphy_s" | "giphy-downsized" | "200" | "200w" | "200_s" | "200w_s")
+                })
+            }
+            _ => false,
+        };
+        allowed.then(|| (self.clone(), format))
     }
 
     fn label(&self) -> String {
@@ -230,6 +269,23 @@ impl Gif {
         Self::new(url, src.unwrap_or_default(), width.min(MAX_DIMENSION), height.min(MAX_DIMENSION))
     }
 
+    pub fn from_collection(url: &str, src: Option<&str>, width: u64, height: u64) -> Option<Self> {
+        let width = u32::try_from(width).ok()?;
+        let height = u32::try_from(height).ok()?;
+        if !preview_dimensions(width, height) { return None; }
+        let link = PublicLink::parse(url)?;
+        let direct = link.collection_media();
+        let source = src.and_then(PublicLink::parse).and_then(|source| source.collection_media());
+        let (preview, format) = match (source, direct) {
+            (Some((_, 2)), Some((image, 1))) => (image, 1),
+            (Some(source), _) | (None, Some(source)) => source,
+            (None, None) => return None,
+        };
+        // The image-only gallery can fall back to the post URL for a video source.
+        if format == 2 && link.media_host() && link.image() { return None; }
+        Some(Self { link, preview: Some(preview), width, height })
+    }
+
     pub fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
 
     pub fn url(&self) -> &str { &self.link.url }
@@ -240,12 +296,7 @@ impl Gif {
 
     pub fn share_preview(&self) -> Option<(&str, u32, u32, u8)> {
         self.preview.iter().chain(self.link.media_host().then_some(&self.link)).find_map(|link| {
-            let extension = link.path.rsplit_once('.')?.1.to_ascii_lowercase();
-            let format = match extension.as_str() {
-                "mp4" | "webm" => 2,
-                ext if IMAGE_EXTENSIONS.contains(&ext) => 1,
-                _ => return None,
-            };
+            let format = media_format(link.path.rsplit_once('.')?.1)?;
             Some((&link.url[..], self.width.min(MAX_DIMENSION), self.height.min(MAX_DIMENSION), format))
         })
     }
@@ -255,9 +306,7 @@ impl Gif {
     pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Option<Image<'_>> {
         let link = self.preview.iter().chain(self.link.media_host().then_some(&self.link)).find(|link| link.image())?;
         let (width, height) = (self.width, self.height);
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
-            || width * height > 8_000_000
-        { return None; }
+        if !preview_dimensions(width, height) { return None; }
         let scale = (f64::from(max_width) / f64::from(width))
             .min(f64::from(max_height) / f64::from(height)).min(1.0);
         Some(Image {
@@ -278,6 +327,11 @@ impl Gif {
             Mode::HostAndPath => format!("{} {value}", link.host),
         }.replace("%20", " ").replace(['_', '-'], " ").to_lowercase()
     }
+}
+
+fn preview_dimensions(width: u32, height: u32) -> bool {
+    (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height)
+        && width * height <= MAX_PREVIEW_PIXELS
 }
 
 pub fn normalized_public_url(url: &str) -> bool {
@@ -353,6 +407,38 @@ pub fn results(gifs: &[Gif], term: &str, mode: Mode) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_previews_use_known_static_paths_even_when_the_post_link_is_different() {
+        let fx = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
+        assert_eq!(Gif::from_collection(fx, None, 480, 300).unwrap().preview_url(), Some(fx));
+
+        let post = "https://giphy.com/gifs/dog-1234";
+        let cdn = "https://media3.giphy.com/media/AbcD1234/giphy.gif";
+        let tracked = format!("{cdn}?rid=giphy.gif&ct=g&cid=profile_lookup");
+        let gif = Gif::from_collection(post, Some(cdn), 400, 200).unwrap();
+        assert_eq!(gif.url(), post);
+        assert_eq!(gif.thumbnail(160, 96).unwrap().url, cdn);
+        assert_eq!(Gif::from_collection(cdn, Some(&tracked), 400, 200).unwrap().preview_url(), Some(cdn));
+
+        for src in [
+            tracked.as_str(),
+            "https://media3.giphy.com/media/v1.Y2lkPT_A/AbcD1234/giphy.gif",
+            "https://media.giphy.com/redirect/a1b2/giphy.gif",
+            "https://media3.giphy.com/media/a1b2/giphy.gif?redirect=https://localhost",
+            "https://media.tenor.com/V18CdgaqAAAC/cat%2Fwave.gif",
+            "https://i.imgur.com.subdomain.net/a9BcD.gif",
+            "https://media.discordapp.net/external/redirect/cat.gif",
+            "https://cdn.discordapp.com/attachments/111/222/private.gif",
+            "https://cdn.discordapp.com/emojis/111222333444555666.gif?ex=aaa&hm=secret",
+        ] {
+            assert!(Gif::from_collection(post, Some(src), 400, 200).is_none());
+        }
+
+        let unapproved_image_link = "https://media.discordapp.net/external/redirect/cat.gif";
+        let video = "https://media3.giphy.com/media/AbcD1234/giphy.mp4";
+        assert!(Gif::from_collection(unapproved_image_link, Some(video), 400, 200).is_none());
+    }
 
     fn gif(url: &str) -> Gif { Gif::new(url, "", 200, 100).unwrap() }
 

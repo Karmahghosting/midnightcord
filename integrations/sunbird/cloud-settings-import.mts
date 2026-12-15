@@ -18,7 +18,7 @@ import { cloudCompanionLabel, registerSunbirdCloudLoopback, supportsSunbirdCloud
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
-import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { resolveSunbirdCommandAccount, sunbirdCloudLocation } from "./command-account.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField, type SunbirdTagSettingsStore } from "./custom-command-tags.mts";
 import { emptyPinDmsCategories, pinDmsCloudField, readCloudPinDmsSetting, type SunbirdPinDmsCloudStore } from "./pin-dms-archive.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
@@ -81,7 +81,7 @@ interface Host {
         installLocalCssForForeground?: InstallLocalCss;
     };
     storage?: Parameters<typeof createSunbirdRememberedCloud>[0];
-    discord?: { me?: Parameters<typeof createSunbirdRememberedCloud>[2]; };
+    discord?: { me?: Parameters<typeof createSunbirdRememberedCloud>[2]; foregroundUser?(): string | null; };
     ui: {
         copy(text: string): void;
         toast?(text: string): void;
@@ -150,9 +150,12 @@ export function registerCloudSettingsImport(
     let activeAccount: string | undefined;
     let pending: object | undefined;
     let pendingExport: { revoked: boolean; } | undefined;
+    const cloudLocation = sunbirdCloudLocation(host);
+    const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
 
     function isActiveAccount(userId: string | null) {
-        return !unloaded && Boolean(userId && /^\d{17,20}$/.test(userId) && (activeAccount === undefined || activeAccount === userId));
+        return !unloaded && Boolean(userId && /^\d{17,20}$/.test(userId) && (activeAccount === undefined || activeAccount === userId)
+            && (!usesForegroundUser || resolveSunbirdCommandAccount(cloudLocation, { currentUserId: userId }) === userId));
     }
 
     const tagDefinition: SettingDefinition = { title: tagField.label, default: "[]" };
@@ -704,11 +707,11 @@ export function registerCloudSettingsImport(
     }
 
     const cloudHost = host.fetch && host.sleep && host.ui.toast ? {
-        commands: host.commands,
+        commands: usesForegroundUser && typeof host.ui.currentPlace !== "function" ? undefined : host.commands,
         fetch: host.fetch.bind(host),
         sleep: host.sleep.bind(host),
         ui: {
-            currentPlace: host.ui.currentPlace?.bind(host.ui),
+            currentPlace: cloudLocation.currentPlace?.bind(cloudLocation),
             chooseLocalFile: host.ui.chooseLocalFile?.bind(host.ui),
             showSheet: host.ui.showSheet.bind(host.ui), toast: host.ui.toast.bind(host.ui), copy: host.ui.copy?.bind(host.ui),
             supportsRevocablePageInput: host.ui.supportsRevocablePageInput,

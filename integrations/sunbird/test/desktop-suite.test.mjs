@@ -18,7 +18,8 @@ async function startFixture(entry, {
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
-    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, nativeChoice, userPanel, openExternalUrl
+    redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
+    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -131,6 +132,7 @@ async function startFixture(entry, {
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
             async me() { return { id: account }; },
+            ...(foregroundUser && { foregroundUser }),
             async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
             async getForForeground(...args) {
                 assert.ok(scopedDiscordRead, "The fixture must not consult Discord without a native action");
@@ -185,9 +187,9 @@ async function startFixture(entry, {
                 registered.serverTooltip++;
                 return Object.assign(() => { registered.serverTooltip--; }, { isLatest: () => false, update() {} });
             },
-            currentPlace() {
+            ...(currentPlaceAvailable && { currentPlace() {
                 return readPlace ? readPlace() : { currentUserId: account, channelId: "223456789012345678", guildId: "323456789012345678" };
-            },
+            } }),
             openPage(options) { pages.push(options); return { close() {} }; },
             openRevocablePage(options) {
                 privatePages.push(options);
@@ -1021,6 +1023,40 @@ test("Cloud and Teams GIF remain usable through native settings without local co
     const form = f.privatePages.at(-1);
     assert.notEqual(form, teams);
     assert.ok(form.sections.some(section => section.type === "input"));
+});
+
+test("Cloud settings read the selected account even without a current channel and discard a key after a switch", async () => {
+    let activeUser = null;
+    const picker = Promise.withResolvers();
+    const sizes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        currentPlaceAvailable: false,
+        foregroundUser: () => activeUser,
+        fetch() { assert.fail("A lost foreground session must not send a Cloud request."); },
+        chooseLocalFile(options) {
+            sizes.push(options.maxBytes);
+            return picker.promise;
+        }
+    });
+    assert.equal(f.commands.has("midnightcord-cloud-direct"), false);
+    f.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual(sizes, []);
+
+    activeUser = account;
+    f.descriptor.midnightcordCloud.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
+    assert.deepEqual(sizes, [64]);
+
+    activeUser = "223456789012345678";
+    const keyBytes = new Uint8Array(44).fill(65);
+    picker.resolve(keyBytes);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(keyBytes.every(byte => byte === 0));
+    assert.deepEqual(f.sheets.map(sheet => sheet.title), ["Configurer le Cloud"]);
+    assert.deepEqual(f.clipboard, []);
 });
 
 test("Cloud setup offers no command fallback when neither commands nor the local picker is available", async () => {

@@ -4,6 +4,25 @@ import { isSnowflake } from "./portable-settings.mjs";
 
 interface Context { currentUserId?: string | null; channelId?: string | null; }
 interface Ui { currentPlace?(): Context; }
+interface CloudHost { ui: Ui; discord?: { foregroundUser?(): string | null; }; }
+
+/** Separate the selected desktop account from the potentially stale Discord cache. */
+export function sunbirdCloudLocation({ discord, ui }: CloudHost): Ui {
+    if (typeof discord?.foregroundUser !== "function") return ui;
+    const foregroundUser = discord.foregroundUser.bind(discord);
+    return {
+        currentPlace() {
+            try {
+                const currentUserId = foregroundUser();
+                if (!isSnowflake(currentUserId)) return { currentUserId: null };
+                const place = ui.currentPlace?.();
+                const channelId = place?.currentUserId === currentUserId && isSnowflake(place.channelId) ? place.channelId : null;
+                if (place && foregroundUser() !== currentUserId) return { currentUserId: null };
+                return { currentUserId, channelId };
+            } catch { return { currentUserId: null }; }
+        }
+    };
+}
 
 /** Desktop command contexts can omit the account even with a signed-in window. */
 export function resolveSunbirdCommandAccount(ui: Ui, context: Context): string | null {
