@@ -45,8 +45,9 @@ function fixture(t) {
         if (!duplicate) tables[table].remove.run(id);
         tables[table].insert.run(id, encode(value));
     };
-    const inspect = ({ localAccount = account, localChannel = channel, localGuild = guild, target = message, writer = author } = {}) => {
-        const rows = statement.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer });
+    const inspect = ({ localAccount = account, localChannel = channel, localGuild = guild, target = message, writer = author,
+        mentions = "0" } = {}) => {
+        const rows = statement.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: target, 5: writer, 6: mentions });
         assert.equal(rows.length, 1);
         return { ...rows[0] };
     };
@@ -55,8 +56,8 @@ function fixture(t) {
     return {
         inspect,
         anchors(ids, { localAccount = account, localChannel = channel, localGuild = guild,
-            ignoreBots = "0", ignoreSelf = "0", json = JSON.stringify(ids) } = {}) {
-            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf })
+            ignoreBots = "0", ignoreSelf = "0", mentions = "0", json = JSON.stringify(ids) } = {}) {
+            return anchors.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: json, 5: ignoreBots, 6: ignoreSelf, 7: mentions })
                 .map(row => ({ ...row }));
         },
         roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
@@ -71,10 +72,10 @@ function fixture(t) {
     };
 }
 
-const missing = state => ({ state, author: null, edited: null, content: null });
-const verified = (content, revision = null, user = author) => ({ state: "verified", author: user, edited: revision, content });
-const status = id => ({ id, author: null, edited: null, content: null });
-const anchor = (id, content, user = author, revision = null) => ({ id, author: user, edited: revision, content });
+const missing = state => ({ state, author: null, edited: null, content: null, mention: null });
+const verified = (content, revision = null, user = author, mention = null) => ({ state: "verified", author: user, edited: revision, content, mention });
+const status = id => ({ id, author: null, edited: null, content: null, mention: null });
+const anchor = (id, content, user = author, revision = null, mention = null) => ({ id, author: user, edited: revision, content, mention });
 
 test("the native MessageLogger witness projects only the selected account's exact message and known text revision", t => {
     const f = fixture(t);
@@ -259,6 +260,50 @@ test("rendered anchors omit invalid message rows and honor bot and self preferen
     assert.deepEqual(f.inspect({ target: ambiguous }), missing("invalid"));
     f.room({ hidden: true });
     assert.deepEqual(f.anchors(requested), [status("unverified")]);
+});
+
+test("native mention witnesses expose only an opted-in class for the exact verified message and revision", t => {
+    const f = fixture(t);
+    const capture = { mentions: "1" };
+    for (const recipient of [{ id: account, username: "nom qui ne doit pas être retourné" }, account]) {
+        f.message({ mentions: [{ id: other }, recipient], mention_everyone: true, edited_timestamp: edited });
+        assert.deepEqual(f.inspect(), verified("Bonjour", edited));
+        assert.deepEqual(f.inspect(capture), verified("Bonjour", edited, author, "direct"));
+        assert.deepEqual(f.anchors([message], capture), [status("verified"), anchor(message, "Bonjour", author, edited, "direct")]);
+    }
+
+    f.message({ mentions: [{ id: other }], mention_everyone: true });
+    assert.deepEqual(f.inspect(capture), verified("Bonjour", null, author, "general"));
+    assert.deepEqual(f.anchors([message], capture), [status("verified"), anchor(message, "Bonjour", author, null, "general")]);
+    f.message({ author: { id: account }, mentions: [{ id: account }], mention_everyone: true });
+    assert.deepEqual(f.inspect({ ...capture, writer: account }), verified("Bonjour", null, account));
+    assert.deepEqual(f.anchors([message], capture), [status("verified"), anchor(message, "Bonjour", account)]);
+    f.message({ hidden: true, mentions: [{ id: account }], mention_everyone: true });
+    assert.deepEqual(f.inspect(capture), missing("invalid"));
+    assert.deepEqual(f.anchors([message], capture), [status("verified")]);
+    assert.deepEqual(f.inspect({ mentions: "true" }), missing("unverified"));
+    assert.deepEqual(f.anchors([message], { mentions: 1 }), [status("invalid")]);
+});
+
+test("mention metadata rejects ambiguous or oversized lists and suppresses general mentions in private rooms", t => {
+    const f = fixture(t);
+    const capture = { mentions: "1" };
+    for (const recipients of [[Number(account)], [account + " "], [{ id: other }], { id: account },
+        Array(101).fill({ id: account })]
+    ) {
+        f.message({ mentions: recipients, mention_everyone: "true" });
+        assert.deepEqual(f.inspect(capture), verified("Bonjour"));
+    }
+    f.raw("messages", messageKey, `{"id":"${message}","channel_id":"${channel}","type":0,"author":{"id":"${author}"},"content":"Bonjour","mentions":[{"id":"${account}","id":"${other}"}]}`);
+    assert.deepEqual(f.inspect(capture), verified("Bonjour"));
+
+    f.remove("channels", channelKey);
+    f.room({ type: 1, recipients: [{ id: author }] }, privateKey);
+    const privateCapture = { ...capture, localGuild: "" };
+    f.message({ mention_everyone: true });
+    assert.deepEqual(f.inspect(privateCapture), verified("Bonjour"));
+    f.message({ mentions: [{ id: account }], mention_everyone: true });
+    assert.deepEqual(f.inspect(privateCapture), verified("Bonjour", null, author, "direct"));
 });
 
 test("private witnesses authorize only the owner and members of the exact one-to-one or group conversation", t => {

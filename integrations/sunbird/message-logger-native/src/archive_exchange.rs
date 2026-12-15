@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::archive::{self, Archive, RETENTIONS_MS, ScopeKey};
 use crate::excerpt::Excerpts;
-use crate::journal::{Entry, Kind};
+use crate::journal::{Entry, GhostMention, Kind};
 
 const FORMAT: &str = "midnightcord.sunbird.message-journal";
 const VERSION: u8 = 1;
@@ -107,6 +107,8 @@ struct ExportedRow<'a> {
     before: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<&'a str>,
+    #[serde(rename = "ghostPing", skip_serializing_if = "Option::is_none")]
+    ghost_mention: Option<GhostMention>,
 }
 
 struct TextChecks {
@@ -153,10 +155,11 @@ fn retention(saved_at: u64, expires_at: u64, now: u64) -> Option<u64> {
 fn valid_row(entry: &Entry, saved_at: u64) -> bool {
     entry.message >= MIN_ID && entry.author >= MIN_ID && 0 < entry.at && entry.at <= saved_at
         && entry.kind != Kind::Followed && (entry.kind != Kind::Deleted || entry.after.is_none())
+        && (entry.kind == Kind::Deleted || entry.ghost_mention.is_none())
 }
 
 pub(crate) fn export(scope: ScopeKey, archive: &Archive, now: u64, excerpts: &Excerpts) -> Option<String> {
-    let scope = WireScope::new(scope)?;
+    let wire_scope = WireScope::new(scope)?;
     let ttl = retention(archive.saved_at, archive.expires_at, now)?;
     let checks = TextChecks::get()?;
     if !(1..=MAX_ROWS).contains(&archive.entries.len()) { return None; }
@@ -165,6 +168,11 @@ pub(crate) fn export(scope: ScopeKey, archive: &Archive, now: u64, excerpts: &Ex
     let mut authors = BTreeMap::new();
     for row in &archive.entries {
         if !valid_row(row, archive.saved_at) || !record_author(&mut authors, row) { return None; }
+        if row.ghost_mention.is_some_and(|mention| {
+            row.author == scope.owner || (scope.guild.is_none() && mention == GhostMention::General)
+        }) {
+            return None;
+        }
         let (kind, after) = match row.kind {
             Kind::Edited => (WireKind::Edit, Some(row.after.as_deref().filter(|text| exact(text)).unwrap_or(UNAVAILABLE))),
             Kind::Deleted => (WireKind::Delete, None),
@@ -177,10 +185,11 @@ pub(crate) fn export(scope: ScopeKey, archive: &Archive, now: u64, excerpts: &Ex
             kind,
             before: row.before.as_deref().filter(|text| exact(text)).unwrap_or(UNAVAILABLE),
             after,
+            ghost_mention: row.ghost_mention,
         });
     }
     let wire = Envelope {
-        format: FORMAT.to_owned(), version: VERSION, scope,
+        format: FORMAT.to_owned(), version: VERSION, scope: wire_scope,
         saved_at: archive.saved_at, expires_at: archive.expires_at,
         restored: !RETENTIONS_MS.contains(&ttl), entries,
     };
@@ -200,6 +209,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             if !record_author(&mut authors, row) { return None; }
             row.before = row.before.as_deref().and_then(|value| checks.excerpt(value, excerpts));
             row.after = row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts));
+            row.ghost_mention = None;
         }
         native.entries.sort_by_key(|row| std::cmp::Reverse(row.at));
         return Some(native);
@@ -234,6 +244,7 @@ pub(crate) fn import(scope: ScopeKey, bytes: &[u8], now: u64, excerpts: &Excerpt
             kind,
             before: checks.excerpt(&row.before, excerpts),
             after: row.after.as_deref().and_then(|value| checks.excerpt(value, excerpts)),
+            ghost_mention: None,
         };
         if !valid_row(&entry, wire.saved_at) || !record_author(&mut authors, &entry) { return None; }
         entries.push(entry);
@@ -296,6 +307,7 @@ mod tests {
         Entry {
             message: MESSAGE, author: AUTHOR, at: SAVED - 1, kind: Kind::Edited,
             before: Some("Avant · Café".to_owned()), after: Some("Après".to_owned()),
+            ghost_mention: None,
         }
     }
 
@@ -440,5 +452,23 @@ mod tests {
         assert!(matches!(merge(&original, &conflict, SAVED), Err(MergeError::Conflict)));
         let full = journal((0..MAX_ROWS).map(|offset| Entry { message: MESSAGE + 10 + offset as u64, ..edited() }).collect());
         assert!(matches!(merge(&full, &original, SAVED), Err(MergeError::Limit)));
+    }
+
+    #[test]
+    fn exported_markers_are_js_compatible_but_never_trusted_from_an_import() {
+        let excerpts = Excerpts::new().unwrap();
+        for (scope, mention, label) in [(ROOM, GhostMention::General, "general"), (PRIVATE, GhostMention::Direct, "direct")] {
+            let marked = Entry { ghost_mention: Some(mention), ..deleted() };
+            let source = journal(vec![marked.clone()]);
+            let portable = export(scope, &source, SAVED, &excerpts).unwrap();
+            let root: Value = serde_json::from_str(&portable).unwrap();
+            assert_eq!(root["entries"][0]["ghostPing"], label);
+            let native = archive::encode(scope, &[marked], SAVED, RETENTIONS_MS[0], &excerpts).unwrap();
+            for value in [portable, native] {
+                let incoming = import(scope, value.as_bytes(), SAVED, &excerpts).unwrap();
+                assert_eq!(incoming.entries[0].author, AUTHOR);
+                assert_eq!(incoming.entries[0].ghost_mention, None);
+            }
+        }
     }
 }

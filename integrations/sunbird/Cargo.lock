@@ -125,6 +125,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "midnightcord-better-gif-alt-text"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-blur-nsfw"
 version = "0.1.0"
 dependencies = [
@@ -422,6 +430,13 @@ dependencies = [
 
 [[package]]
 name = "midnightcord-server-list-indicators"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
+name = "midnightcord-show-timeout-duration"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.2",

@@ -20,7 +20,21 @@
         CASE WHEN JSON_TYPE(doc, '$.content') = 'text'
             AND LENGTH(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB)) <= 4096
             AND INSTR(CAST(JSON_EXTRACT(doc, '$.content') AS BLOB), X'00') = 0
-            THEN JSON_EXTRACT(doc, '$.content') END AS content
+            THEN JSON_EXTRACT(doc, '$.content') END AS content,
+        CASE WHEN check_mentions = '1' AND JSON_EXTRACT(doc, '$.author.id') <> ?1 THEN CASE
+            WHEN EXISTS (
+                SELECT 1 FROM JSON_EACH(CASE WHEN JSON_TYPE(doc, '$.mentions') = 'array'
+                    AND JSON_ARRAY_LENGTH(doc, '$.mentions') BETWEEN 1 AND 100
+                    THEN JSON_EXTRACT(doc, '$.mentions') END) AS recipient
+                WHERE CASE recipient.type
+                    WHEN 'text' THEN recipient.value
+                    WHEN 'object' THEN CASE WHEN JSON_TYPE(recipient.value, '$.id') = 'text'
+                        AND (SELECT COUNT(*) FROM JSON_EACH(recipient.value) WHERE key = 'id') = 1
+                        THEN JSON_EXTRACT(recipient.value, '$.id') END
+                END = ?1
+            ) THEN 'direct'
+            WHEN ?3 <> '' AND JSON_TYPE(doc, '$.mention_everyone') = 'true' THEN 'general'
+        END END AS mention
     FROM candidates
     WHERE JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = id
         AND NOT EXISTS (SELECT 1 FROM JSON_EACH(doc) GROUP BY key HAVING COUNT(*) > 1)

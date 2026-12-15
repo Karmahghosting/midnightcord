@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::excerpt::Excerpts;
-use crate::journal::{Entry, Kind};
+use crate::journal::{Entry, GhostMention, Kind};
 
 const VERSION: u8 = 1;
 const KEY_PREFIX: &str = "midnightcord.message-journal.native.v1";
@@ -97,6 +97,8 @@ struct StoredEntry {
     kind: StoredKind,
     before: Option<String>,
     after: Option<String>,
+    #[serde(rename = "ghostPing", skip_serializing_if = "Option::is_none")]
+    ghost_mention: Option<GhostMention>,
 }
 
 struct BoundedEntries(Vec<StoredEntry>);
@@ -147,9 +149,13 @@ fn canonical_id(value: &str) -> Option<u64> {
     (id >= MIN_SNOWFLAKE && id.to_string() == value).then_some(id)
 }
 
-fn valid_entry(entry: &Entry, saved_at: u64, excerpts: &Excerpts) -> bool {
+fn valid_entry(entry: &Entry, scope: ScopeKey, saved_at: u64, excerpts: &Excerpts) -> bool {
     entry.message >= MIN_SNOWFLAKE && entry.author >= MIN_SNOWFLAKE && time(entry.at) && entry.at <= saved_at
         && (entry.kind != Kind::Deleted || entry.after.is_none())
+        && entry.ghost_mention.is_none_or(|mention| {
+            entry.kind == Kind::Deleted && entry.author != scope.owner
+                && (scope.guild.is_some() || mention == GhostMention::Direct)
+        })
         && [&entry.before, &entry.after].into_iter().all(|text| {
             text.as_deref().is_none_or(|text| excerpts.prepare(text).as_deref() == Some(text))
         })
@@ -191,7 +197,7 @@ fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64,
             Kind::Edited => StoredKind::Edit,
             Kind::Deleted => StoredKind::Delete,
         };
-        if !valid_entry(entry, saved_at, excerpts) { return None; }
+        if !valid_entry(entry, scope, saved_at, excerpts) { return None; }
         stored.push(StoredEntry {
             message: entry.message.to_string(),
             author: entry.author.to_string(),
@@ -199,6 +205,7 @@ fn encode_at(scope: ScopeKey, entries: &[Entry], saved_at: u64, expires_at: u64,
             kind,
             before: entry.before.clone(),
             after: entry.after.clone(),
+            ghost_mention: entry.ghost_mention,
         });
     }
     if stored.is_empty() { return None; }
@@ -246,8 +253,9 @@ pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts
             },
             before: stored.before,
             after: stored.after,
+            ghost_mention: stored.ghost_mention,
         };
-        if !valid_entry(&entry, header.saved_at, excerpts) { return None; }
+        if !valid_entry(&entry, scope, header.saved_at, excerpts) { return None; }
         entries.push(entry);
     }
     Some(Archive { saved_at: header.saved_at, expires_at: header.expires_at, entries })
@@ -275,6 +283,7 @@ mod tests {
             kind,
             before: Some("Avant · [lien masqué]".to_owned()),
             after: (kind == Kind::Edited).then(|| "Après · [spoiler masqué]".to_owned()),
+            ghost_mention: None,
         }
     }
 
@@ -331,6 +340,40 @@ mod tests {
             assert!(after.entries == entries[1..]);
             assert!(decode(PRIVATE, &replacement, original.expires_at, &excerpts).is_none());
         }
+    }
+
+    #[test]
+    fn closed_deleted_mention_markers_survive_local_archive_and_selective_rewrite() {
+        let excerpts = Excerpts::new().unwrap();
+        let plain = Entry { message: MESSAGE + 1, ..entry(Kind::Deleted) };
+        for (scope, mention, label) in [(ROOM, GhostMention::General, "general"), (PRIVATE, GhostMention::Direct, "direct")] {
+            let marked = Entry { ghost_mention: Some(mention), ..entry(Kind::Deleted) };
+            let original = Archive { saved_at: SAVED_AT, expires_at: SAVED_AT + 400, entries: vec![marked.clone(), plain.clone()] };
+            let stored = encode_restored(scope, &original, &excerpts).unwrap();
+            let value: Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(value["entries"][0]["ghostPing"], label);
+            assert!(!value["entries"][1].as_object().unwrap().contains_key("ghostPing"));
+
+            let archive = decode(scope, &stored, SAVED_AT, &excerpts).unwrap();
+            let revised = plan_erase(&archive, &BTreeSet::from([MESSAGE + 1])).unwrap();
+            let rewritten = encode_revised(scope, &revised, restored(scope, &stored), &excerpts).unwrap();
+            assert!(decode(scope, &rewritten, SAVED_AT, &excerpts).unwrap().entries == [marked]);
+        }
+    }
+
+    #[test]
+    fn local_archives_reject_markers_in_ineligible_rows() {
+        let excerpts = Excerpts::new().unwrap();
+        let edited = Entry { ghost_mention: Some(GhostMention::Direct), ..entry(Kind::Edited) };
+        let own = Entry { author: OWNER, ghost_mention: Some(GhostMention::Direct), ..entry(Kind::Deleted) };
+        let general = Entry { ghost_mention: Some(GhostMention::General), ..entry(Kind::Deleted) };
+        assert!(encode(ROOM, &[edited], SAVED_AT, HOUR_MS, &excerpts).is_none());
+        assert!(encode(ROOM, &[own], SAVED_AT, HOUR_MS, &excerpts).is_none());
+        assert!(encode(PRIVATE, &[general.clone()], SAVED_AT, HOUR_MS, &excerpts).is_none());
+        let encoded = encode(ROOM, &[general], SAVED_AT, HOUR_MS, &excerpts).unwrap();
+        assert!(decode(ROOM, &encoded.replace("\"general\"", "\"other\""), SAVED_AT, &excerpts).is_none());
+        let unmarked = encoded.replace(",\"ghostPing\":\"general\"", "");
+        assert_eq!(decode(ROOM, &unmarked, SAVED_AT, &excerpts).unwrap().entries[0].ghost_mention, None);
     }
 
     #[test]

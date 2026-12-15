@@ -36,6 +36,7 @@ pub(crate) struct Filter {
     text: String,
     predicates: Vec<(Predicate, bool)>,
     kind: Option<Kind>,
+    deleted_mentions: bool,
 }
 
 impl Filter {
@@ -70,7 +71,7 @@ impl Filter {
             predicates.push((predicate, prefix == field));
         }
         let text = if predicates.is_empty() { query } else { words.join(" ") };
-        Some(Self { text, predicates, kind: None })
+        Some(Self { text, predicates, ..Self::default() })
     }
 
     pub(crate) fn with_kind(mut self, kind: Option<Kind>) -> Self {
@@ -78,8 +79,15 @@ impl Filter {
         self
     }
 
+    pub(crate) fn with_deleted_mentions(mut self) -> Self {
+        self.kind = Some(Kind::Deleted);
+        self.deleted_mentions = true;
+        self
+    }
+
     pub(crate) fn matches(&self, entry: &Entry) -> bool {
         if self.kind.is_some_and(|kind| entry.kind != kind)
+            || (self.deleted_mentions && entry.ghost_mention.is_none())
             || !self.predicates.iter().all(|(predicate, desired)| predicate.matches(entry) == Some(*desired))
         {
             return false;
@@ -130,7 +138,18 @@ mod tests {
             kind,
             before: Some("Équipe [A+B] a proposé".to_owned()),
             after: Some("Document final".to_owned()),
+            ghost_mention: None,
         }
+    }
+
+    #[test]
+    fn deleted_mentions_filter_requires_a_confirmed_deletion_marker() {
+        let filter = Filter::parse("équipe").unwrap().with_deleted_mentions();
+        let deleted = entry(Kind::Deleted);
+        assert!(!filter.matches(&deleted));
+        let mention = Entry { ghost_mention: Some(crate::journal::GhostMention::Direct), ..deleted };
+        assert!(filter.matches(&mention));
+        assert!(!filter.matches(&Entry { kind: Kind::Edited, ..mention }));
     }
 
     #[test]

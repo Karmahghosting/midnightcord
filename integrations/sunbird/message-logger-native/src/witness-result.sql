@@ -4,4 +4,5 @@ SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM targets) THEN 'unverified'
         ELSE 'invalid' END AS state,
     (SELECT author FROM verified) AS author,
     (SELECT edited FROM verified) AS edited,
-    (SELECT content FROM verified) AS content
+    (SELECT content FROM verified) AS content,
+    (SELECT mention FROM verified) AS mention

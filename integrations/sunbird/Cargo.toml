@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "better-gif-alt-text",
     "blur-nsfw",
     "call-timer",
     "copy-emoji-markdown",
@@ -42,6 +43,7 @@ members = [
     "secret-guard",
     "server-info",
     "server-list-indicators",
+    "show-timeout-duration",
     "silent-message-prefix",
     "silent-typing",
     "timestamp-picker",

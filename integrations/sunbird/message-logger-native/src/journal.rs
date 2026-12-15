@@ -29,10 +29,15 @@ impl Revision {
 pub(crate) struct Version {
     pub(crate) edited: Option<Revision>,
     pub(crate) excerpt: Option<String>,
+    pub(crate) mention: Option<GhostMention>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Followed, Edited, Deleted }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GhostMention { Direct, General }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -42,6 +47,7 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
+    pub(crate) ghost_mention: Option<GhostMention>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +58,7 @@ struct Pending {
     token: u64,
     change: Change,
     record: bool,
+    retain_mention: bool,
 }
 
 struct Tracked {
@@ -86,7 +93,7 @@ impl Journal {
     pub(crate) fn follow(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
         if !self.current(now) || self.tracked.contains_key(&message) || !self.has_capacity() { return false; }
         self.excluded.remove(&message);
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone() });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone(), ghost_mention: None });
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
         true
     }
@@ -120,7 +127,7 @@ impl Journal {
         if tracked.rendered_at.take().is_none() { return; }
         let after = tracked.latest.excerpt.clone();
         let author = tracked.author;
-        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after, ghost_mention: None });
     }
 
     pub(crate) fn author(&self, message: u64) -> Option<u64> {
@@ -154,10 +161,18 @@ impl Journal {
             if Some(edit) <= tracked.latest.edited || Some(edit) <= pending { return None; }
         }
         self.next_token = self.next_token.checked_add(1)?;
+        if edit.is_some() { tracked.latest.mention = None; }
         tracked.pending = Some(Pending {
             token: self.next_token, change: edit.map_or(Change::Remove, Change::Edit), record: true,
+            retain_mention: true,
         });
         Some(self.next_token)
+    }
+
+    pub(crate) fn invalidate_mention(&mut self, message: u64) {
+        let Some(tracked) = self.tracked.get_mut(&message) else { return; };
+        tracked.latest.mention = None;
+        if let Some(pending) = tracked.pending.as_mut() { pending.retain_mention = false; }
     }
 
     pub(crate) fn pending(&self, message: u64, token: u64) -> bool {
@@ -169,14 +184,15 @@ impl Journal {
     pub(crate) fn finish_edit(&mut self, message: u64, token: u64, verified: Option<Version>, record: bool) -> bool {
         if !self.pending(message, token) { return false; }
         let Some(tracked) = self.tracked.get_mut(&message) else { return false; };
-        let Some(Pending { change: Change::Edit(expected), record: publish, .. }) = tracked.pending else { return false; };
+        let Some(Pending { change: Change::Edit(expected), record: publish, retain_mention, .. }) = tracked.pending else { return false; };
         tracked.pending = None;
-        let Some(version) = verified.filter(|version| version.edited == Some(expected)) else { return false; };
+        let Some(mut version) = verified.filter(|version| version.edited == Some(expected)) else { return false; };
+        if !retain_mention { version.mention = None; }
         let before = std::mem::replace(&mut tracked.latest, version);
         if record && publish {
             let after = tracked.latest.excerpt.clone();
             let author = tracked.author;
-            self.add(Entry { message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
+            self.add(Entry { message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after, ghost_mention: None });
         }
         true
     }
@@ -189,9 +205,10 @@ impl Journal {
         if !absent { return false; }
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
+        let ghost_mention = tracked.latest.mention.take();
         if record {
             let author = tracked.author;
-            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None });
+            self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None, ghost_mention });
         }
         true
     }
@@ -260,7 +277,46 @@ mod tests {
     use super::*;
 
     fn version(edited: Option<u64>, text: &str) -> Version {
-        Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()) }
+        Version { edited: edited.map(|timestamp| Revision(timestamp, 0)), excerpt: Some(text.to_owned()), mention: None }
+    }
+
+    #[test]
+    fn only_a_confirmed_removal_uses_the_most_recent_verified_mention() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(3, 5, Version { mention: Some(GhostMention::Direct), ..version(None, "début") }, 2));
+        assert_eq!(journal.entries[0].ghost_mention, None);
+        let absent = journal.begin(3, None).unwrap();
+        assert!(!journal.finish_removal(3, absent, false, 3));
+        assert_eq!(journal.entries.len(), 1);
+        let edit = journal.begin(3, Some(Revision(20, 0))).unwrap();
+        assert!(journal.finish_edit(3, edit, Some(Version {
+            mention: Some(GhostMention::General), ..version(Some(20), "visible")
+        }), true));
+        assert_eq!(journal.entries[0].ghost_mention, None);
+        let removed = journal.begin(3, None).unwrap();
+        assert!(journal.finish_removal(3, removed, true, 21));
+        assert_eq!(journal.entries[0].ghost_mention, Some(GhostMention::General));
+    }
+
+    #[test]
+    fn pending_or_unverifiable_updates_cannot_publish_an_old_mention_on_removal() {
+        let mut journal = Journal::new(1);
+        assert!(journal.follow(3, 5, Version { mention: Some(GhostMention::Direct), ..version(None, "début") }, 2));
+        let stale_edit = journal.begin(3, Some(Revision(20, 0))).unwrap();
+        let removed = journal.begin(3, None).unwrap();
+        assert!(!journal.finish_edit(3, stale_edit, Some(version(Some(20), "inaccessible")), true));
+        assert!(journal.finish_removal(3, removed, true, 21));
+        assert_eq!(journal.entries[0].ghost_mention, None);
+
+        assert!(journal.follow(4, 5, version(None, "message"), 22));
+        let edit = journal.begin(4, Some(Revision(23, 0))).unwrap();
+        journal.invalidate_mention(4);
+        assert!(journal.finish_edit(4, edit, Some(Version {
+            mention: Some(GhostMention::General), ..version(Some(23), "partiel")
+        }), true));
+        let removed = journal.begin(4, None).unwrap();
+        assert!(journal.finish_removal(4, removed, true, 24));
+        assert_eq!(journal.entries[0].ghost_mention, None);
     }
 
     #[test]
