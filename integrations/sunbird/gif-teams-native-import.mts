@@ -30,6 +30,9 @@ const pageSize = 12;
 const nextPageDelay = 5_000;
 const pollDelay = 60_000;
 const maxReadBackoff = 5 * pollDelay;
+const maxUnconfirmedWrites = 3;
+const writeUnconfirmed = "Impossible de confirmer l’ajout des GIF aux favoris Discord.";
+const writeRecovery = "Un ajout de GIF reste à vérifier. Les autres ajouts reprendront après vérification de vos favoris Discord.";
 const unavailable = "Cette version de Sunbird ne peut pas ajouter les GIF aux favoris Discord.";
 
 function identity(value: unknown, length: number): value is string {
@@ -42,6 +45,7 @@ function digest(url: string) {
 }
 
 class ImportLedgerError extends Error { }
+class UnconfirmedNativeFavorite extends Error { }
 
 export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | undefined) {
     if (typeof storage?.get !== "function" || typeof storage.set !== "function") return;
@@ -150,7 +154,10 @@ interface GifImportCursor {
     total?: number;
 }
 
-export type PausedSunbirdGifImport = SunbirdNativeGifImportSelection & GifImportCursor & { remembered?: true; };
+type ImportRecovery = { writes: number; readFailures: number; needsRead: boolean; };
+export type PausedSunbirdGifImport = SunbirdNativeGifImportSelection & GifImportCursor & {
+    remembered?: true; recovery?: ImportRecovery;
+};
 
 export interface SunbirdNativeGifImportSession extends SunbirdNativeGifImportSelection {
     remembered?: true;
@@ -174,6 +181,7 @@ interface ImportOptions {
 interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
     dueAt: number;
     readFailures: number;
+    recovery?: ImportRecovery;
 }
 
 type WriteScope = Pick<SunbirdNativeGifImportSession, "accountId" | "valid" | "maySettleReceipt">;
@@ -200,13 +208,17 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         catch { return false; }
     }
 
-    async function reconcilePendingFavorites(accountId: string, gifs: readonly GifInput[], isCurrent: () => boolean) {
-        if (!reader || !gifs.length || !isCurrent()) return;
-        const pending = receipts.pending(accountId, gifs);
-        if (!pending.size) return;
-        let observed;
-        try { observed = await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows); }
+    async function readFavorites(accountId: string, isCurrent: () => boolean) {
+        if (!reader || !isCurrent()) return;
+        try { return await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows); }
         catch { return; }
+    }
+
+    async function reconcilePendingFavorites(accountId: string, gifs: readonly GifInput[], isCurrent: () => boolean, forceRead = false) {
+        if (!reader || (!gifs.length && !forceRead) || !isCurrent()) return;
+        const pending = receipts.pending(accountId, gifs);
+        if (!pending.size && !forceRead) return;
+        const observed = await readFavorites(accountId, isCurrent);
         if (!observed || !isCurrent()) return;
         const confirmed = new Set(observed.gifs.map(gif => gif.url).filter(url => pending.has(url)));
         // Only positive evidence can settle a receipt. A missing GIF may have been manually removed.
@@ -242,9 +254,9 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
             }
             if (!stillCurrent) return "stale";
             // An ambiguous reply permits a readback only. Keep the reservation if presence cannot be verified.
-            const observed = reader && await readSunbirdNativeGifRows(reader, accountId, isCurrent, maxSunbirdNativeFavoriteRows);
+            const observed = await readFavorites(accountId, isCurrent);
             if (!isCurrent()) return "stale";
-            if (!observed || !observed.gifs.some(item => item.url === gif.url)) throw new Error();
+            if (!observed?.gifs.some(item => item.url === gif.url)) throw new UnconfirmedNativeFavorite();
             // Presence is proven, but authorship of the favorite is unknown. Keep it out of automatic re-sharing.
             receipts.confirm(accountId, receipt, "added");
             return "already-present";
@@ -325,7 +337,16 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         const { gifs } = normalizeSunbirdGifRows(items.filter(item => received.senders.has(item?.memberId)));
         const candidates = gifs.filter(gif => gif.src);
         const isCurrent = () => current(selected);
-        await reconcilePendingFavorites(selected.accountId, candidates, isCurrent);
+        const recovery = selected.recovery;
+        const observed = await reconcilePendingFavorites(selected.accountId, candidates, isCurrent, recovery?.needsRead);
+        if (!isCurrent()) return pollDelay;
+        if (recovery?.needsRead) {
+            if (!observed) {
+                recovery.readFailures = Math.min(recovery.readFailures + 1, 3);
+                return Math.min(pollDelay * 2 ** recovery.readFailures, maxReadBackoff);
+            }
+            recovery.needsRead = false;
+        }
         let added = 0;
         let unsupported = false;
         try {
@@ -335,7 +356,18 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
                 if (result === "stale") break;
                 if (result === "unsupported") { unsupported = true; break; }
                 if (result === "added") added++;
+                if (result === "added" || result === "already-present") selected.recovery = undefined;
             }
+        } catch (error) {
+            if (!(error instanceof UnconfirmedNativeFavorite) || !reader) throw error;
+            if (!isCurrent()) return pollDelay;
+            const writes = (selected.recovery?.writes ?? 0) + 1;
+            const cooldown = pollDelay * 2 ** (writes - 1);
+            nextWorkerTurn = Math.max(nextWorkerTurn, now() + cooldown);
+            if (writes >= maxUnconfirmedWrites) throw error;
+            selected.recovery = { writes, readFailures: 0, needsRead: true };
+            if (writes === 1) notify(writeRecovery);
+            return cooldown;
         } finally {
             if (added && current(selected)) {
                 try { onAdded?.(added); } catch { }
@@ -371,7 +403,7 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
                         jobs.set(selected.teamId, selected);
                     }
                 } catch (error) {
-                    finish(selected, error instanceof ImportLedgerError ? error.message : "Impossible de confirmer l’ajout des GIF aux favoris Discord.");
+                    finish(selected, error instanceof ImportLedgerError ? error.message : writeUnconfirmed);
                 } finally {
                     // Across all teams, reuse the existing delay between bounded pages.
                     nextWorkerTurn = Math.max(nextWorkerTurn, now() + nextPageDelay);
@@ -398,8 +430,8 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
             return addFavorite(selected, gif, () => valid(selected), true);
         },
         pause(): PausedSunbirdGifImport[] {
-            const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total, remembered }) => ({
-                accountId, teamId, viewerId, offset, total, ...(remembered && { remembered })
+            const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total, remembered, recovery }) => ({
+                accountId, teamId, viewerId, offset, total, ...(remembered && { remembered }), ...(recovery && { recovery: { ...recovery } })
             }));
             stop();
             return selections;
@@ -410,7 +442,7 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
             liveJobs();
             if (jobs.has(session.teamId) || jobs.size >= maxTeams) return false;
             const cursor = paused && paused.accountId === session.accountId && paused.teamId === session.teamId && paused.viewerId === session.viewerId
-                ? { offset: paused.offset, total: paused.total } : { offset: 0 };
+                ? { offset: paused.offset, total: paused.total, recovery: paused.recovery && { ...paused.recovery } } : { offset: 0 };
             jobs.set(session.teamId, { ...session, ...cursor, dueAt: now(), readFailures: 0 });
             wake?.();
             void poll();

@@ -587,3 +587,87 @@ test("two approved teams rotate with independent cursors, native acknowledgement
     assert.equal(f.writes().length, 3);
     f.stop();
 });
+
+test("an ambiguous native write keeps its receipt and resumes the same page after verified read access returns", async t => {
+    const first = gif("unconfirmed");
+    const next = gif("still-to-import");
+    let available = false;
+    const f = fixture({
+        items: [first, next],
+        writer(candidate) {
+            if (candidate.url === first.url) throw new Error("Missing acknowledgement");
+            return "added";
+        },
+        readFavorites() {
+            if (!available) throw new Error("Native reader temporarily unavailable");
+            // The first GIF may have been removed before this read.
+            return [];
+        }
+    });
+    t.after(f.stop);
+    assert.ok(f.start());
+    await drain();
+    assert.equal(f.controller.isEnabled(teamId), true);
+    assert.deepEqual(f.writes().map(call => call[2].url), [first.url]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [first, next]), [next]);
+    assert.match(f.messages[0], /reprendront après vérification/);
+    const [paused] = f.controller.pause();
+    assert.ok(f.controller.start(f.session, paused), "a renewed Teams session keeps the authorized recovery");
+    await drain();
+    assert.equal(f.sleeps.at(-1).milliseconds, 60_000);
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.equal(f.sleeps.at(-1).milliseconds, 120_000);
+    assert.deepEqual(f.writes().map(call => call[2].url), [first.url]);
+    available = true;
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.deepEqual(f.writes().map(call => call[2].url), [first.url, next.url]);
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.calls.filter(([kind]) => kind === "page").map(([, offset]) => offset), [0, 0, 0]);
+    assert.deepEqual([...f.data.values()][0].entries.map(([, status]) => status), ["reserved", "added"]);
+    assert.equal(f.controller.isEnabled(teamId), true);
+});
+
+test("repeat ambiguous writes stop before reserving every favorite when the writer is unhealthy", async t => {
+    const items = ["first", "second", "third", "fourth"].map(name => gif(name));
+    const f = fixture({ items, writer() { throw new Error("Missing acknowledgement"); }, readFavorites: () => [] });
+    t.after(f.stop);
+    assert.ok(f.start());
+    await drain();
+    for (const delay of [60_000, 120_000]) {
+        assert.equal(f.controller.isEnabled(teamId), true);
+        assert.equal(f.sleeps.at(-1).milliseconds, delay);
+        f.sleeps.at(-1).resolve();
+        await drain();
+    }
+    assert.equal(f.controller.isEnabled(teamId), false);
+    assert.deepEqual(f.writes().map(call => call[2].url), items.slice(0, 3).map(item => item.url));
+    assert.deepEqual(f.ledger.filterAutomatic(account, items), [items[3]]);
+    assert.equal(f.messages.length, 2);
+    assert.match(f.messages.at(-1), /Impossible de confirmer/);
+});
+
+test("revoking a team during the recovery read leaves its uncertain receipt unresolved", async t => {
+    const shared = gif("scope-expired");
+    const next = gif("later");
+    const recoveryRead = Promise.withResolvers();
+    let reads = 0;
+    const f = fixture({
+        items: [shared, next],
+        writer() { throw new Error("Missing acknowledgement"); },
+        readFavorites() { return ++reads === 1 ? [] : recoveryRead.promise; }
+    });
+    t.after(f.stop);
+    assert.ok(f.start());
+    await drain();
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.equal(reads, 2);
+    f.revoke();
+    recoveryRead.resolve([shared]);
+    await drain();
+    assert.equal(f.controller.isEnabled(teamId), false);
+    assert.deepEqual(f.writes().map(call => call[2].url), [shared.url]);
+    assert.deepEqual([...f.data.values()][0].entries.map(([, status]) => status), ["reserved"]);
+});
