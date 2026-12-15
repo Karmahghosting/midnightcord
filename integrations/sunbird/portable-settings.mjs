@@ -9,6 +9,7 @@ import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isPortableSmartPingKeywords } from "./smart-ping-rules.mjs";
 import { isAuthorNameSeparator, isAuthorNameTemplate } from "./show-me-your-name-options.mjs";
 import { readClassicUrlPatterns, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
+import { isWindowCaptionBrand } from "./window-title-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 // The authenticated loopback companion uses the same bound for requests and responses.
@@ -112,6 +113,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     WordBomb: "wordBombEnabled",
     ClearURLs: "clearUrlsEnabled",
     ToneIndicators: "toneIndicatorsEnabled",
+    Title: "titleEnabled",
     ViewIcons: "viewIconsEnabled",
     MoreCommands: "moreCommandsEnabled",
     MoreUserTags: "moreUserTagsEnabled",
@@ -463,6 +465,7 @@ export const portableSettingFields = [
     { plugin: "Signature", option: "showIcon", key: "signatureShowIcon" },
     { plugin: "Signature", option: "name", key: "signatureName", validateText: isSignatureName },
     { plugin: "Signature", option: "textHeader", key: "signatureHeader", validateText: isSignatureHeader },
+    { plugin: "Title", option: "title", key: "titleWindowBrand", validateText: isWindowCaptionBrand },
     { plugin: "Timezones", option: "showOwnTimezone", key: "timezonesShowOwnTimezone" },
     { plugin: "Timezones", option: "twentyFourHourFormat", key: "timezonesTwentyFourHourFormat" },
     { plugin: "Timezones", option: "showTimezoneInfo", key: "timezonesShowTimezoneInfo" },

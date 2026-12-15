@@ -85,13 +85,14 @@ import { registerUncompressedImages } from "./uncompressed-images.mts";
 import { registerUnitConverter } from "./unit-converter.mjs";
 import { registerUserContextTools } from "./user-context.mts";
 import { registerViewIcons } from "./view-icons.mts";
+import { registerWindowTitle } from "./window-title.mts";
 import { registerWriteUpperCase } from "./write-upper-case.mts";
 import { registerZipPreview } from "./zip-preview.mts";
 
 // Mirrors the desktop TextReplace exceptions for support and rule-sharing channels.
 const programmaticallyWritableText = new Set([
     "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules", "urlHighlighterPatterns",
-    "translateReceivedIgnoredUsers", "translateReceivedIgnoredChannels", "translateReceivedIgnoredGuilds"
+    "translateReceivedIgnoredUsers", "translateReceivedIgnoredChannels", "translateReceivedIgnoredGuilds", "titleWindowBrand"
 ]);
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 
@@ -381,6 +382,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(betterGifAltText, "betterGifAltTextEnabled");
     const avatarViewer = registerAvatarViewer(pluginHost, preferences.ViewIcons);
     addModule(avatarViewer, "viewIconsNativeViewerEnabled");
+    const windowTitle = registerWindowTitle(pluginHost, preferences.Title);
+    addModule(windowTitle);
     const moreCommands = registerMoreCommands({
         ...pluginHost, ...(enableNativeGifSharing && { discord: host.discord, stores: host.stores })
     }, preferences.MoreCommands);
@@ -536,6 +539,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     spotifyIdleActivity?.refresh();
     spotifyVoicePlayback?.refresh();
     avatarViewer?.refresh();
+    windowTitle?.refresh();
     messageColors?.refresh();
     imageLink?.refresh();
     betterGifAltText?.refresh();

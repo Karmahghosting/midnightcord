@@ -19,7 +19,7 @@ async function startFixture(entry, {
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl
+    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -144,6 +144,7 @@ async function startFixture(entry, {
         },
         ui: {
             ...replyDrafts,
+            ...(setWindowCaptionBrand && { setWindowCaptionBrand }),
             ...(visibleVoiceRows && { supportsVisibleChannelDecorationContext: true }),
             ...(openSpotifyResource && { openSpotifyResource }),
             ...(openSteamStoreApp && { openSteamStoreApp }),
@@ -312,6 +313,27 @@ test("the saved language takes precedence over a local Classic build default", a
     assert.equal(saved.descriptor.midnightcordPlugins.title, "Midnightcord plugins");
     assert.equal(saved.values.copyUserUrlsEnabled, true);
     assert.equal(saved.values.midnightcordLanguage, "en");
+});
+
+test("the desktop bundle exposes the Title options only through a supported native host", async () => {
+    const calls = [];
+    const initialPreferences = { Title: { enabled: true, title: "Import Classic" } };
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        initialPreferences,
+        initialSettings: { titleWindowBrand: "Réglage enregistré" },
+        async setWindowCaptionBrand(value) { calls.push(value); return true; }
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.descriptor.titleEnabled.type, "switch");
+    assert.equal(f.descriptor.titleWindowBrand.writable, true);
+    assert.deepEqual(calls, ["Réglage enregistré"]);
+
+    f.values.titleEnabled = false;
+    await f.descriptor.titleEnabled.onChange(false);
+    assert.deepEqual(calls, ["Réglage enregistré", null]);
+
+    const unsupported = await startFixture("desktop-suite-entry.mjs", { initialPreferences });
+    assert.equal(unsupported.descriptor.titleEnabled, undefined);
 });
 
 test("the built desktop bundle suppresses only managed message banners when the foreground account is sharing", async () => {
