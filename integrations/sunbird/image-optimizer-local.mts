@@ -4,10 +4,9 @@ import { base64 } from "@scure/base";
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 import { type ImageOptimizationOptions, maxNativeImageOptimizerBytes } from "./image-optimizer-native.mts";
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 
-interface Library { url: string; sha256: string; }
-interface Native {
-    load(url: string, sha256: string): Promise<number>;
+interface Native extends NativeLibraryLoader {
     call(library: number, symbol: string, data: string): string | null | undefined;
 }
 interface Host {
@@ -32,7 +31,6 @@ export class LocalImageOptimizerError extends Error {}
 const { inspectBytes, planSize } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
 const chunkBytes = 192 * 1024;
 const filename = /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-image-viewer-x64\.dll(?![\s\S])/i;
-const validHash = /^[a-f0-9]{64}(?![\s\S])/u;
 const validId = /^[1-9][0-9]{0,19}(?![\s\S])/u;
 const procedures = {
     info: "midnightcord_optimize_info",
@@ -68,14 +66,14 @@ function originalMatches(width: number, height: number, originalWidth: unknown, 
     return (originalWidth === width && originalHeight === height) || (originalWidth === height && originalHeight === width);
 }
 
-export function createLocalImageOptimizer(host: Host, library: Library | null | undefined): LocalImageOptimizer | undefined {
+export function createLocalImageOptimizer(host: Host, library: NativeLibrary | null | undefined): LocalImageOptimizer | undefined {
     const { native } = host;
-    if (host.platform !== "windows" || !library || !filename.test(library.url) || !validHash.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function" || typeof host.sleep !== "function") return;
-    const load = native.load.bind(native);
+    if (host.platform !== "windows" || typeof native?.call !== "function" || typeof host.sleep !== "function") return;
+    const availableLoad = bindNativeLibrary(native, library, url => filename.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const call = native.call.bind(native);
     const sleep = host.sleep.bind(host);
-    const { url, sha256 } = library;
     type Job = { library?: number; ticket?: string; cancelled: boolean; };
     let running: Job | undefined;
     let loaded: Promise<number> | undefined;
@@ -91,7 +89,7 @@ export function createLocalImageOptimizer(host: Host, library: Library | null | 
     }
 
     function libraryId() {
-        loaded ??= Promise.resolve().then(() => load(url, sha256)).then(id => {
+        loaded ??= Promise.resolve().then(load).then(id => {
             if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new LocalImageOptimizerError(unavailable);
             const info = reply(call(id, procedures.info, "IO1"), 128);
             if (info.version !== 1 || info.chunkBytes !== chunkBytes || info.maximumBytes !== maxNativeImageOptimizerBytes) {

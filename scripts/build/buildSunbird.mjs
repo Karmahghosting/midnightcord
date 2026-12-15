@@ -4,9 +4,10 @@
  */
 
 import { build } from "esbuild";
+import { zipSync } from "fflate";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, link, mkdtemp, readFile, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdtemp, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -44,6 +45,7 @@ const { values } = parseArgs({ options: {
     "native-mic-loopback-library-url": { type: "string" },
     "native-voice-dictation-library-url": { type: "string" },
     "native-discord-bridge-library-url": { type: "string" },
+    "native-local-libraries": { type: "boolean" },
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "wasm-voice-intent": { type: "boolean" },
@@ -71,6 +73,7 @@ if (values.help) {
     console.log("Ajoute --native-mic-loopback-library-url <https://…/Midnightcord-Mic-Loopback-x64.dll> pour inclure le test du micro dans la suite de bureau.");
     console.log("Ajoute --native-voice-dictation-library-url <https://…/Midnightcord-Voice-Dictation-x64.dll> pour inclure la dictée vocale Windows.");
     console.log("Ajoute --native-discord-bridge-library-url <https://…/Midnightcord-Discord-Bridge-x64.dll> pour inclure DiscordBridge sur Windows.");
+    console.log("Utilise --native-local-libraries pour empaqueter les DLL Windows déjà compilées avec les plugins dans une archive de développement locale.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     console.log("Utilise --wasm-voice-intent pour lier CallTimer et VoiceStats à la sélection native du salon dans les SDK compatibles.");
     process.exit(0);
@@ -85,9 +88,14 @@ const restoreJson = values["restore-json"];
 const cloudLoopback = values["cloud-loopback"];
 const cloudLoopbackWrite = values["cloud-loopback-write"];
 const quickCssFile = values["cloud-quickcss"];
-const wasm = values.wasm || values["wasm-voice-intent"];
+const localNative = values["native-local-libraries"] === true;
+const wasm = values.wasm || values["wasm-voice-intent"] || localNative;
+if (localNative && Object.keys(values).some(option => option.startsWith("native-") && option.endsWith("-library-url"))) {
+    throw new Error("Choisis le paquet natif local ou les adresses des bibliothèques hébergées.");
+}
 if (wasm && (restoreJson || cloudLoopback || quickCssFile !== undefined || discordId !== undefined || values["cloud-json"])) {
-    throw new Error("L’option --wasm s’utilise pendant la compilation du plugin.");
+    const option = localNative ? "--native-local-libraries" : "--wasm";
+    throw new Error("L’option " + option + " s’utilise pendant la compilation du plugin.");
 }
 let nativeCloudLibraryUrl;
 if (values["native-cloud-library-url"] !== undefined) {
@@ -126,6 +134,8 @@ function readWindowsLibraryUrl(option, filename) {
     }
     return url;
 }
+const entropyFile = "Midnightcord-CloudEntropy-x64.dll";
+const mediaFile = "Midnightcord-Media-x64.dll";
 const cursorsFile = "Midnightcord-Native-Cursors-x64.dll";
 const imageViewerFile = "Midnightcord-Native-Image-Viewer-x64.dll";
 const streamProofFile = "Midnightcord-Native-Stream-Proof-x64.dll";
@@ -140,8 +150,8 @@ const nativeVcNarratorLibraryUrl = readWindowsLibraryUrl("native-vc-narrator-lib
 const nativeMicLoopbackLibraryUrl = readWindowsLibraryUrl("native-mic-loopback-library-url", micLoopbackFile);
 const nativeVoiceDictationLibraryUrl = readWindowsLibraryUrl("native-voice-dictation-library-url", voiceDictationFile);
 const nativeDiscordBridgeLibraryUrl = readWindowsLibraryUrl("native-discord-bridge-library-url", discordBridgeFile);
-if (values["desktop-suite"] && !nativeCloudLibraryUrl) {
-    throw new Error("L’option --desktop-suite pour un profil existant requiert --native-cloud-library-url.");
+if (values["desktop-suite"] && !nativeCloudLibraryUrl && !localNative) {
+    throw new Error("L’option --desktop-suite requiert une bibliothèque Cloud native, locale ou hébergée.");
 }
 if (quickCssFile !== undefined) {
     if (!values["cloud-key-stdin"] || restoreJson || cloudLoopback || cloudLoopbackWrite || values["cloud-json"]
@@ -424,36 +434,9 @@ if (restoreJson) {
             define: { MIDNIGHTCORD_SUNBIRD_MEMBER_COUNT: JSON.stringify(MemberCount ?? {}) }
         }
     ];
-    let nativeEntropy;
-    if (nativeCloudLibraryUrl) {
-        const path = resolve(root, "dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll");
-        const file = await stat(path).catch(() => undefined);
-        if (!file?.isFile() || file.size < 256 || file.size > 65_536) {
-            throw new Error("Compile d’abord Midnightcord-CloudEntropy-x64.dll avec integrations/sunbird/native-entropy/build.ps1.");
-        }
-        const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
-        nativeEntropy = { url: nativeCloudLibraryUrl.href, sha256 };
-        if (!values["desktop-suite"]) builds.push({
-            entry: "entry.mjs", name: "Midnightcord-CloudBidirectional.js", permissions: "http messages native discord-read", platform: "windows-x86_64",
-            description: "Midnightcord pour Sunbird avec synchronisation Cloud bidirectionnelle",
-            define: {
-                ...defaults,
-                MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "true",
-                MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy)
-            }
-        });
-    }
-    let nativeMedia = null;
-    if (nativeMediaLibraryUrl) {
-        const path = resolve(root, "dist/sunbird/native/Midnightcord-Media-x64.dll");
-        const file = await stat(path).catch(() => undefined);
-        if (!file?.isFile() || file.size < 1_024 || file.size > 8 * 1024 * 1024) {
-            throw new Error("Compile d’abord Midnightcord-Media-x64.dll avec integrations/sunbird/native-media/build.ps1.");
-        }
-        nativeMedia = { url: nativeMediaLibraryUrl.href, sha256: createHash("sha256").update(await readFile(path)).digest("hex") };
-    }
+    const cachedLibraries = new Map();
     async function readWindowsLibrary(url, filename, maxBytes) {
-        if (!url) return null;
+        if (!url && !localNative) return null;
         const path = resolve(root, "dist/sunbird/native", filename);
         const file = await stat(path).catch(() => undefined);
         if (!file?.isFile() || file.size < 1024 || file.size > maxBytes) {
@@ -468,7 +451,44 @@ if (restoreJson) {
             throw new Error(filename + " doit être une bibliothèque Windows x64.");
         }
         const sha256 = createHash("sha256").update(image).digest("hex");
-        return { url: url.href, sha256 };
+        if (url) return { url: url.href, sha256 };
+        cachedLibraries.set(`native/${sha256}.dll`, image);
+        return { cached: true, sha256 };
+    }
+
+    let nativeEntropy = null;
+    if (nativeCloudLibraryUrl) {
+        const path = resolve(root, "dist/sunbird/native", entropyFile);
+        const file = await stat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size < 256 || file.size > 65_536) {
+            throw new Error("Compile d’abord Midnightcord-CloudEntropy-x64.dll avec integrations/sunbird/native-entropy/build.ps1.");
+        }
+        const sha256 = createHash("sha256").update(await readFile(path)).digest("hex");
+        nativeEntropy = { url: nativeCloudLibraryUrl.href, sha256 };
+    } else if (localNative) {
+        nativeEntropy = await readWindowsLibrary(undefined, entropyFile, 65_536);
+    }
+    if (nativeEntropy && !localNative && !values["desktop-suite"]) {
+        builds.push({
+            entry: "entry.mjs", name: "Midnightcord-CloudBidirectional.js", permissions: "http messages native discord-read", platform: "windows-x86_64",
+            description: "Midnightcord pour Sunbird avec synchronisation Cloud bidirectionnelle",
+            define: {
+                ...defaults,
+                MIDNIGHTCORD_SUNBIRD_NATIVE_GIFS: "true",
+                MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: JSON.stringify(nativeEntropy)
+            }
+        });
+    }
+    let nativeMedia = null;
+    if (nativeMediaLibraryUrl) {
+        const path = resolve(root, "dist/sunbird/native", mediaFile);
+        const file = await stat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size < 1_024 || file.size > 8 * 1024 * 1024) {
+            throw new Error("Compile d’abord Midnightcord-Media-x64.dll avec integrations/sunbird/native-media/build.ps1.");
+        }
+        nativeMedia = { url: nativeMediaLibraryUrl.href, sha256: createHash("sha256").update(await readFile(path)).digest("hex") };
+    } else if (localNative) {
+        nativeMedia = await readWindowsLibrary(undefined, mediaFile, 8 * 1024 * 1024);
     }
     const [nativeCursors, nativeImageViewer, nativeStreamProof, nativeVcNarrator, nativeMicLoopback, nativeVoiceDictation, nativeDiscordBridge] = await Promise.all([
         readWindowsLibrary(nativeCursorsLibraryUrl, cursorsFile, 16 * 1024 * 1024),
@@ -524,12 +544,14 @@ if (restoreJson) {
         }
     };
     builds.push(desktopSuite);
+    let wasmComponents = [];
     if (wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
         const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
         const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3), {
             localVoiceIntent: values["wasm-voice-intent"] === true
         });
+        wasmComponents = names;
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
         for (const { id, sha256, writable, syncable } of settingsSidecars) {
             const peer = wasmSettingsSuite + " " + id + " " + sha256;
@@ -560,6 +582,26 @@ if (restoreJson) {
             ...sidecarDeclarations
         ].join("\n") }
     })));
+    if (localNative) {
+        const output = resolve(root, "dist/sunbird");
+        const files = [desktopSuite.name, "Midnightcord-CursorMacOS.js", ...wasmComponents];
+        const plugins = await Promise.all(files.map(async name => [`plugins/${name}`, await readFile(join(output, name))]));
+        const libraries = [...cachedLibraries].sort(([first], [second]) => first.localeCompare(second));
+        const archive = zipSync(Object.fromEntries([...plugins, ...libraries]), { level: 1, mtime: new Date(1980, 0, 1) });
+        const name = "Midnightcord-Sunbird-local.zip";
+        const staging = await mkdtemp(join(output, ".sunbird-local-"));
+        const stagedArchive = join(staging, name);
+        try {
+            await writeFile(stagedArchive, archive, { flag: "wx" });
+            await rename(stagedArchive, join(output, name));
+        } finally {
+            await unlink(stagedArchive).catch(error => {
+                if (error.code !== "ENOENT") throw error;
+            });
+            await rmdir(staging);
+        }
+        console.log("Paquet Sunbird local enregistré dans dist/sunbird/Midnightcord-Sunbird-local.zip.");
+    }
     if (!values["desktop-suite"]) console.log("Sunbird : dist/sunbird/Midnightcord-DesktopSuite.js (réglages Cloud réunis pour les modules de bureau).");
     console.log("Sunbird : dist/sunbird/Midnightcord.js (" + Object.keys(basePreferences).length + " plugin(s) avec des réglages importés).");
     console.log("Sunbird : dist/sunbird/Midnightcord-TeamsGifNative.js (lecture des favoris si Sunbird fournit favoriteGifs).");

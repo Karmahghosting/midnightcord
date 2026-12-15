@@ -1,13 +1,13 @@
 /* Midnightcord port of VoiceDictation. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type SettingsButton = { type: "button"; title: string; onPress(): void; };
 type Visual = { icon: string; label: string; tint: number | null; };
 type Button = (() => void) & { update(patch: Visual): void; };
-type Library = { url: string; sha256: string; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Destination = { accountId: string; channelId: string; guildId: string | null; };
 type Session = {
@@ -32,8 +32,7 @@ type Language = keyof typeof languages;
 
 interface Host {
     platform?: string;
-    native?: {
-        load(url: string, sha256: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call(library: number, name: string, argument: string): string | undefined;
     };
     settings: { define(schema: {
@@ -81,19 +80,19 @@ function spokenText(value: string) {
     if (trimmed) return trimmed;
 }
 
-export function registerVoiceDictation(host: Host, library: Library | null | undefined, defaults: { enabled?: boolean; language?: string; } = {}) {
+export function registerVoiceDictation(host: Host, library: NativeLibrary | null | undefined, defaults: { enabled?: boolean; language?: string; } = {}) {
     const { native, ui } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-voice-dictation-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function" || typeof ui.showSheet !== "function"
+    if (host.platform !== "windows"
+        || typeof native?.call !== "function" || typeof ui.showSheet !== "function"
         || typeof ui.copy !== "function" || typeof host.sleep !== "function" || typeof host.onUnload !== "function"
         || typeof host.onAccountSwitch !== "function") return;
-    const config = library;
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-voice-dictation-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const show = ui.showSheet.bind(ui);
     const copy = ui.copy.bind(ui);
     const sleep = host.sleep.bind(host);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
     const insert = typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
     let active = true;
@@ -146,7 +145,7 @@ export function registerVoiceDictation(host: Host, library: Library | null | und
     }
 
     function openLibrary() {
-        loaded ??= load(config.url, config.sha256).then(id => {
+        loaded ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error("Bibliothèque de dictée indisponible.");
             return id;
         }).catch(error => {

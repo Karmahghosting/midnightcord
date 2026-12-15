@@ -4,6 +4,7 @@
  */
 
 import { createMusicLyrics } from "./music-lyrics.mts";
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { isMusicLyricDelay, isSnowflake } from "./portable-settings.mjs";
 import type { IslandPlayback } from "./dynamic-islande.mts";
 
@@ -44,11 +45,9 @@ type Panel = {
     buttons: Button[];
 };
 type PanelHandle = (() => void) & { update(panel: Panel): void; };
-type Library = { url: string; sha256: string; };
-type Native = {
-    load(url: string, sha256: string): Promise<number>;
+interface Native extends NativeLibraryLoader {
     call(library: number, name: string, argument: string): string | undefined;
-};
+}
 type Switch = { type: "switch"; default: boolean; title: string; onChange?(): void; };
 type NumericalSetting = { type: "number"; default: number; title: string; onChange?(): void; };
 type Position = "above" | "below";
@@ -156,9 +155,7 @@ function parseSeekTime(value: unknown) {
     if (parsed) return (Number(parsed[1]) * 60 + Number(parsed[2])) * 1000;
 }
 
-function createMediaTransport(native: Native, library: Library, sleep: (ms: number) => Promise<void>) {
-    const load = native.load.bind(native);
-    const call = native.call.bind(native);
+function createMediaTransport(load: () => Promise<number>, call: Native["call"], sleep: (ms: number) => Promise<void>) {
     let loaded: Promise<number> | undefined;
     let active: { libraryId: number; ticket: string; } | undefined;
 
@@ -170,7 +167,7 @@ function createMediaTransport(native: Native, library: Library, sleep: (ms: numb
     }
 
     function libraryId() {
-        loaded ??= load(library.url, library.sha256).then(id => {
+        loaded ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error(unavailable);
             return id;
         }).catch(error => {
@@ -214,22 +211,24 @@ function createMediaTransport(native: Native, library: Library, sleep: (ms: numb
     return { request, cancel };
 }
 
-export function registerMusicControls(host: Host, library: Library | null | undefined, defaults: {
+export function registerMusicControls(host: Host, library: NativeLibrary | null | undefined, defaults: {
     enabled?: boolean; showSpotifyControls?: boolean; showTidalControls?: boolean; previousButtonRestartsTrack?: boolean;
     showSpotifyLyrics?: boolean; showTidalLyrics?: boolean; showMusicNoteOnNoLyrics?: boolean; showFailedToasts?: boolean;
     lyricDelay?: number; lyricsPosition?: Position;
 } = {}, version?: string, presentation?: IslandPresentation) {
     const { ui, native } = host;
-    if (host.platform !== "windows" || !library || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-media-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function" || typeof host.sleep !== "function"
+    if (host.platform !== "windows" || typeof native?.call !== "function" || typeof host.sleep !== "function"
         || typeof ui.currentPlace !== "function" || typeof ui.addUserPanel !== "function" || typeof ui.choose !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+
+    const load = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-media-x64\.dll(?![\s\S])/i.test(url));
+    if (!load) return;
 
     const choose = ui.choose.bind(ui);
     const addPanel = ui.addUserPanel.bind(ui);
     const sleep = host.sleep.bind(host);
-    const transport = createMediaTransport({ load: native.load.bind(native), call: native.call.bind(native) }, library, sleep);
+    const transport = createMediaTransport(load, native.call.bind(native), sleep);
     let running = true;
     let generation = 0;
     let selection: Session | undefined;

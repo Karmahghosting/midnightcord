@@ -4,17 +4,12 @@
  */
 
 import type { SunbirdCloudNonceSource } from "./cloud-crypto.mjs";
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { isCloudAccountId, isProtectedCloudKey, isRememberableCloudKey, isSunbirdCloudMode, type SunbirdCloudMode } from "./cloud-remembered.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 
-interface HostNative {
-    load(url: string, sha256: string): Promise<number>;
+interface HostNative extends NativeLibraryLoader {
     call(library: number, name: string, argument?: string): string | undefined;
-}
-
-interface EntropyLibrary {
-    url: string;
-    sha256: string;
 }
 
 const hexDigits = "0123456789abcdef";
@@ -32,16 +27,17 @@ function decodeHex(value: string | undefined, length: number) {
     return bytes;
 }
 
-export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined, library: EntropyLibrary | null | undefined) {
-    if (!library || typeof native?.load !== "function" || typeof native.call !== "function") return;
-    const { url, sha256 } = library;
-    if (!/^https:\/\/[a-z\d][a-z\d.-]+\/[^\s\\?#]+\.dll$/i.test(url) || !/^[a-f0-9]{64}$/.test(sha256)) return;
-    const load = native.load.bind(native);
+export function createSunbirdNativeCloud(native: Partial<HostNative> | undefined, library: NativeLibrary | null | undefined) {
+    if (typeof native?.call !== "function") return;
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]+\/[^\s\\?#]+\.dll$/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const call = native.call.bind(native);
     let loaded: Promise<number> | undefined;
 
     function libraryId() {
-        loaded ??= load(url, sha256).then(id => {
+        loaded ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error("Bibliothèque d’aléa Cloud invalide.");
             return id;
         }).catch(error => {

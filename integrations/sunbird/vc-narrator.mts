@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { sunbirdAccountLocation } from "./command-account.mts";
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
 
-type Library = { url: string; sha256: string; };
 type Name = { username: string; display: string; nickname: string; };
 type Voice = {
     user: string; guild: string | null; channel: string | null; session?: string;
@@ -50,8 +50,7 @@ interface Host {
         toast?(message: string): void;
     };
     stores?: { sql?(sql: string, ...args: string[]): Promise<Record<string, unknown>[]>; };
-    native?: {
-        load?(url: string, hash: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call?(id: number, entry: string, argument?: string): string | undefined;
     };
     gateway?: Partial<Record<"ready" | "voiceStateUpdate" | "voiceStateUpdateBatch" | "callCreate" | "callDelete"
@@ -207,24 +206,24 @@ function voiceOptions(raw: string | undefined): VoiceOption[] | undefined {
     } catch { }
 }
 
-export function registerVcNarrator(host: Host, library: Library | null | undefined) {
+export function registerVcNarrator(host: Host, library: NativeLibrary | null | undefined) {
     const { native, ui, stores, gateway } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-vc-narrator-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function" || typeof ui?.choose !== "function"
+    if (host.platform !== "windows"
+        || typeof native?.call !== "function" || typeof ui?.choose !== "function"
         || typeof ui.currentPlace !== "function" || typeof stores?.sql !== "function" || typeof host.sleep !== "function"
         || typeof host.storage?.get !== "function" || typeof host.storage.set !== "function"
         || !gateway?.ready || !gateway.voiceStateUpdate || typeof host.on !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
 
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-vc-narrator-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const accountLocation = sunbirdAccountLocation({ ui, discord: host.discord });
     const choose = ui.choose.bind(ui);
     const sql = stores.sql.bind(stores);
     const call = native.call.bind(native);
-    const load = native.load.bind(native);
     const sleep = host.sleep.bind(host);
-    const { url, sha256 } = library;
     let active = true;
     let observed: string | null | undefined;
     let ready: { account: string; session: string; name?: Name; } | undefined;
@@ -302,7 +301,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (retry) loadUnavailable = false;
         if (libraryId !== undefined) return Promise.resolve(libraryId);
         if (loadUnavailable) return Promise.reject(new Error());
-        return loading ??= load(url, sha256).then(id => {
+        return loading ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new Error();
             if (active) libraryId = id;
             return id;

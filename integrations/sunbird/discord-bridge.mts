@@ -1,13 +1,13 @@
 /* Midnightcord port of DiscordBridge's local, read-only MCP tools. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { readDiscordBridgeMessages } from "./discord-bridge-cache.mts";
 import { sameLogScope, type MessageLogPlace, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Button = { type: "button"; title: string; onPress(): void; };
-type Library = { url: string; sha256: string; };
 type Page = { revoke(): void; };
 type Scope = MessageLogPlace;
 type Pairing = { scope: Scope; page?: Page; submitting?: true; };
@@ -15,8 +15,7 @@ type Grant = { scope: Scope; code: string; library: number; startedAt: number; a
 
 interface Host {
     platform?: string;
-    native?: {
-        load(url: string, sha256: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call(library: number, name: string, argument: string): string | undefined;
     };
     stores?: MessageLogStores;
@@ -55,24 +54,24 @@ const checkMs = 1_000;
 const refreshMs = 3_000;
 
 export function registerDiscordBridge(
-    host: Host, library: Library | null | undefined, defaults: { enabled?: boolean; } = {}, mayShare?: () => boolean, now = Date.now
+    host: Host, library: NativeLibrary | null | undefined, defaults: { enabled?: boolean; } = {}, mayShare?: () => boolean, now = Date.now
 ) {
     const { native, stores, ui } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-discord-bridge-x64\.dll(?![\s\S])/iu.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/u.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function" || typeof stores?.sql !== "function"
+    if (host.platform !== "windows"
+        || typeof native?.call !== "function" || typeof stores?.sql !== "function"
         || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function" || typeof ui.showSheet !== "function"
         || ui.supportsRevocablePageInput !== true || ui.supportsRevocablePageOnClose !== true
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-discord-bridge-x64\.dll(?![\s\S])/iu.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const where = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
     const sleep = host.sleep.bind(host);
     const cache = stores;
-    const config = library;
     let active = true;
     let foregroundAccount: string | null | undefined;
     let pairing: Pairing | undefined;
@@ -170,7 +169,7 @@ export function registerDiscordBridge(
                 options: ["Autoriser la lecture locale", "Annuler"]
             });
             if (choice !== 0 || !selectedScope()) return;
-            loaded ??= load(config.url, config.sha256).then(id => {
+            loaded ??= load().then(id => {
                 if (!Number.isSafeInteger(id) || id < 0) throw new Error();
                 return id;
             }).catch(error => { loaded = undefined; throw error; });

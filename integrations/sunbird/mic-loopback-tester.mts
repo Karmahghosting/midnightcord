@@ -5,13 +5,13 @@ type Switch = { type: "switch"; title: string; default: boolean; onChange(): voi
 type SettingsButton = { type: "button"; title: string; onPress(): void; };
 type Visual = { icon: string; label: string; tint: number | null; };
 type Button = (() => void) & { update(patch: Visual): void; };
-type Library = { url: string; sha256: string; };
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
+
 type Session = { playback?: { library: number; ticket: string; }; playing: boolean; };
 
 interface Host {
     platform?: string;
-    native?: {
-        load(url: string, sha256: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call(library: number, name: string, argument: string): string | undefined;
     };
     settings: { define(schema: { micLoopbackTesterEnabled: Switch; micLoopbackTesterToggle: SettingsButton; }):
@@ -44,13 +44,15 @@ function isTicket(value: unknown): value is string {
         && (value.length < maxTicket.length || value <= maxTicket);
 }
 
-export function registerMicLoopbackTester(host: Host, library: Library | null | undefined, defaults: { enabled?: boolean; } = {}) {
+export function registerMicLoopbackTester(host: Host, library: NativeLibrary | null | undefined, defaults: { enabled?: boolean; } = {}) {
     const { native, ui } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-mic-loopback-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function"
+    if (host.platform !== "windows"
+        || typeof native?.call !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-mic-loopback-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const sheet = typeof ui.showSheet === "function" ? ui.showSheet.bind(ui) : undefined;
     const choose = typeof ui.choose === "function" ? ui.choose.bind(ui) : undefined;
     const availableConfirm = sheet ? () => sheet({ title, text: disclosure, options: consentOptions })
@@ -58,7 +60,6 @@ export function registerMicLoopbackTester(host: Host, library: Library | null | 
     if (!availableConfirm) return;
     const confirm: () => Promise<number> = availableConfirm;
     const sleep = host.sleep.bind(host);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
     let active = true;
     let loaded: Promise<number> | undefined;
@@ -97,8 +98,8 @@ export function registerMicLoopbackTester(host: Host, library: Library | null | 
         updateButton();
     }
 
-    function libraryId(config: Library) {
-        loaded ??= load(config.url, config.sha256).then(id => {
+    function libraryId() {
+        loaded ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error("Bibliothèque audio indisponible.");
             return id;
         }).catch(error => {
@@ -108,11 +109,11 @@ export function registerMicLoopbackTester(host: Host, library: Library | null | 
         return loaded;
     }
 
-    async function listen(expected: Session, config: Library) {
+    async function listen(expected: Session) {
         try {
             const choice = await confirm();
             if (choice !== 0 || !present(expected)) return;
-            const libraryIdReady = await libraryId(config);
+            const libraryIdReady = await libraryId();
             if (!present(expected)) return;
             const ticket = call(libraryIdReady, startSymbol, "listen");
             if (!isTicket(ticket)) {
@@ -142,12 +143,12 @@ export function registerMicLoopbackTester(host: Host, library: Library | null | 
     }
 
     function toggle() {
-        if (!active || settings.micLoopbackTesterEnabled !== true || !library) return;
+        if (!active || settings.micLoopbackTesterEnabled !== true) return;
         if (session) return stop();
         const expected: Session = { playing: false };
         session = expected;
         updateButton();
-        void listen(expected, library);
+        void listen(expected);
     }
 
     function refresh() {

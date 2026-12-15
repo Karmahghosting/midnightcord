@@ -1,6 +1,7 @@
 /* Midnightcord port of the ImageZoom lens. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { base64 } from "@scure/base";
 
 import {
@@ -14,7 +15,6 @@ type Context = Place & { messageId: string; message?: unknown; };
 type Scope = ImageMessageScope & { account: string; };
 type Selection = { scope: Scope; images: DiscordImageCandidate[]; };
 type Change = { id?: unknown; ids?: unknown; channel_id?: unknown; guild_id?: unknown; };
-type Library = { url: string; sha256: string; };
 type Defaults = {
     enabled?: boolean; saveZoomValues?: boolean; invertScroll?: boolean; square?: boolean;
     nearestNeighbour?: boolean; zoom?: number; size?: number; zoomSpeed?: number;
@@ -34,8 +34,7 @@ interface Host {
     platform?: string;
     settings: { define(schema: Definitions): Values; };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
-    native?: {
-        load?(url: string, sha256: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call?(id: number, entry: string, input: string): string | undefined;
     };
     discord?: { getForForeground?(account: string, path: string): Promise<DiscordImageReply>; };
@@ -85,25 +84,25 @@ function readTicket(value: unknown): value is string {
         && (value.length < 20 || value <= "18446744073709551615");
 }
 
-export function registerImageZoom(host: Host, library: Library | null | undefined, defaults: Defaults = {}) {
+export function registerImageZoom(host: Host, library: NativeLibrary | null | undefined, defaults: Defaults = {}) {
     const { ui, discord, native, gateway, storage } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-image-viewer-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/u.test(library.sha256)
+    if (host.platform !== "windows"
         || typeof ui.currentPlace !== "function" || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function"
-        || typeof discord?.getForForeground !== "function" || typeof native?.load !== "function" || typeof native.call !== "function"
+        || typeof discord?.getForForeground !== "function" || typeof native?.call !== "function"
         || typeof host.fetchBytes !== "function" || typeof host.sleep !== "function" || typeof host.onUnload !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.on !== "function"
         || gateway?.messageUpdate == null || gateway.messageDelete == null || gateway.messageDeleteBulk == null) return;
 
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-image-viewer-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const get = discord.getForForeground.bind(discord);
     const fetch = host.fetchBytes.bind(host);
     const sleep = host.sleep.bind(host);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
     const place = ui.currentPlace.bind(ui);
     const choose = ui.choose.bind(ui);
-    const { url, sha256 } = library;
     let active = true;
     let account: string | null | undefined;
     let offered: Selection | undefined;
@@ -198,7 +197,7 @@ export function registerImageZoom(host: Host, library: Library | null | undefine
     }
 
     function libraryId() {
-        loaded ??= load(url, sha256).then(id => {
+        loaded ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new Error();
             return id;
         }).catch((error: unknown) => { loaded = undefined; throw error; });

@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { sunbirdAccountLocation } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Library = { url: string; sha256: string; };
 type Button = { type: "button"; title: string; onPress(): void; };
 type Ticket = { library: number; token: string; };
 type Approval = { account: string; ticket?: Ticket; };
@@ -14,8 +14,7 @@ type Approval = { account: string; ticket?: Ticket; };
 interface Host {
     platform?: string;
     discord?: { foregroundUser?(): string | null; };
-    native?: {
-        load?(url: string, hash: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call?(id: number, entry: string, argument?: string): string | undefined;
     };
     settings: { define(schema: { streamProofProtect: Button; streamProofRestore: Button; }): unknown; };
@@ -42,21 +41,21 @@ const statuses = new Map([
     ["busy", "Une protection de fenêtre est déjà en cours."]
 ]);
 
-export function registerStreamProof(host: Host, library: Library | null | undefined) {
+export function registerStreamProof(host: Host, library: NativeLibrary | null | undefined) {
     const { native, ui } = host;
     if (!ui) return;
     const accountLocation = sunbirdAccountLocation({ ui, discord: host.discord });
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-stream-proof-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
-        || typeof native?.load !== "function" || typeof native.call !== "function"
+    if (host.platform !== "windows"
+        || typeof native?.call !== "function"
         || typeof accountLocation.currentPlace !== "function" || typeof ui.choose !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-stream-proof-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const choose = ui.choose.bind(ui);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
-    const { url, sha256 } = library;
     let active = true;
     let observed: string | null | undefined;
     let approval: Approval | undefined;
@@ -100,7 +99,7 @@ export function registerStreamProof(host: Host, library: Library | null | undefi
     }
 
     function loadLibrary() {
-        return libraryId ??= load(url, sha256).then(id => {
+        return libraryId ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error();
             return id;
         }).catch(error => {

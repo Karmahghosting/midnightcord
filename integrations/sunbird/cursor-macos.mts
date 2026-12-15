@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-type Library = { url: string; sha256: string; };
+import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
+
 type Option = { value: string; label: string; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Select = { type: "select"; title: string; options: Option[]; default: string; onChange(): void; };
@@ -13,8 +14,7 @@ type State = { account: string; grant?: Grant; };
 
 interface Host {
     platform?: string;
-    native?: {
-        load?(url: string, sha256: string): Promise<number>;
+    native?: NativeLibraryLoader & {
         call?(id: number, entry: string, arg?: string): string | undefined;
     };
     settings: { define(schema: {
@@ -63,22 +63,21 @@ const statusText = new Map([
 
 const validId = (id: unknown): id is string => typeof id === "string" && /^[1-9]\d{16,19}$/.test(id);
 
-export function registerCursorMacOs(host: Host, library: Library | null | undefined, defaults: { style?: string; size?: string; } = {}) {
+export function registerCursorMacOs(host: Host, library: NativeLibrary | null | undefined, defaults: { style?: string; size?: string; } = {}) {
     const { ui, native } = host;
-    if (host.platform !== "windows" || !library
-        || !/^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-cursors-x64\.dll(?![\s\S])/i.test(library.url)
-        || !/^[a-f0-9]{64}$/.test(library.sha256)
+    if (host.platform !== "windows"
         || typeof ui?.currentPlace !== "function" || typeof ui.choose !== "function"
-        || typeof native?.load !== "function" || typeof native.call !== "function"
+        || typeof native?.call !== "function"
         || typeof host.sleep !== "function" || typeof host.onUnload !== "function"
         || typeof host.onAccountSwitch !== "function") return;
 
+    const availableLoad = bindNativeLibrary(native, library,
+        url => /^https:\/\/[a-z\d][a-z\d.-]*\/(?:[^\s\\?#]*\/)?midnightcord-native-cursors-x64\.dll(?![\s\S])/i.test(url));
+    if (!availableLoad) return;
+    const load = availableLoad;
     const choose = ui.choose.bind(ui);
-    const load = native.load.bind(native);
     const call = native.call.bind(native);
     const sleep = host.sleep.bind(host);
-    const libraryUrl = library.url;
-    const libraryHash = library.sha256;
     let active = true;
     let observed: string | null | undefined;
     let lease: State | undefined;
@@ -210,7 +209,7 @@ function followRestore(grant: Grant, show: boolean) {
 
     async function libraryId() {
         if (nativeId !== undefined) return nativeId;
-        loading ??= load(libraryUrl, libraryHash).then(id => {
+        loading ??= load().then(id => {
             if (!Number.isSafeInteger(id) || id < 0) throw new Error();
             nativeId = id;
             return id;
