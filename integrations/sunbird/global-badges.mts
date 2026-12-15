@@ -1,0 +1,252 @@
+/*
+ * Midnightcord port of the GlobalBadges directory by HypedDomi, Wolfie and thororen.
+ * Copyright (c) 2025 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { isSnowflake } from "./portable-settings.mjs";
+
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type Settings = { readonly globalBadgesEnabled: boolean; readonly globalBadgesShowCustom: boolean; };
+type Place = { accountId: string; channelId: string | null; guildId: string | null; };
+type Selection = Place & { userId: string; };
+type UserMenu = { target: string; id: string; userId?: string; currentUserId?: string | null; };
+type Directory = Record<string, unknown>;
+type Section = { type: "text"; title?: string; text: string; };
+type Page = { revoke(): void; };
+
+interface Host {
+    discord?: { foregroundUser?(): string | null; };
+    settings: { define(schema: { globalBadgesEnabled: Switch; globalBadgesShowCustom: Switch; }): Settings; };
+    fetch?(url: string, init: { method: "GET"; }): Promise<{ status: number; ok: boolean; text(): string; }>;
+    sleep?(milliseconds: number): Promise<void>;
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
+        supportsRevocablePageOnClose?: true;
+        addMenuAction?(options: {
+            target: "user"; label: string; visible(context: UserMenu): boolean; onPress(context: UserMenu): void;
+        }): () => void;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        toast?(text: string): void;
+    };
+    onAccountSwitch?(handler: (accountId: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const directoryUrl = "https://badges.equicord.org/users";
+const title = "Badges communautaires";
+const unavailable = "Impossible de charger l’annuaire GlobalBadges.";
+const directoryLifetime = 30 * 60_000;
+const maxDirectoryLength = 8 * 1024 * 1024;
+const maxBadgeEntries = 128;
+const maxVisibleBadges = 24;
+const maxTooltipLength = 120;
+
+const providers = {
+    aero: "Aero",
+    aliucord: "Aliucord",
+    badgevault: "BadgeVault · badge personnalisé",
+    betterdiscord: "BetterDiscord",
+    bunny: "Bunny",
+    enmity: "Enmity",
+    goosemod: "GooseMod",
+    nekocord: "Nekocord",
+    paicord: "Paicord",
+    raincord: "Raincord",
+    record: "ReCord",
+    replugged: "Replugged",
+    revenge: "Revenge",
+    reviewdb: "ReviewDB",
+    velocity: "Velocity",
+    vendroidenhanced: "Vendroid Enhanced"
+};
+
+function record(value: unknown): Directory | undefined {
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Directory;
+}
+
+function readDirectory(text: string) {
+    if (typeof text !== "string" || text.length < 1 || text.length > maxDirectoryLength) return;
+    const directory = record(JSON.parse(text));
+    if (directory && Object.hasOwn(directory, "users")) return record(directory.users);
+}
+
+function badgeSections(directory: Directory, userId: string, showCustom: boolean): Section[] | undefined {
+    if (!Object.hasOwn(directory, userId)) return [];
+    const rows = directory[userId];
+    if (!Array.isArray(rows) || rows.length > maxBadgeEntries) return;
+    const badges: Section[] = [];
+    const seen = new Set<string>();
+    for (const raw of rows) {
+        const row = record(raw);
+        if (!row || typeof row.mod !== "string") return;
+        const provider = row.mod.toLowerCase();
+        if (!Object.hasOwn(providers, provider) || (provider === "badgevault" && !showCustom)) continue;
+        if (typeof row.tooltip !== "string" || row.tooltip.length > maxTooltipLength
+            || /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(row.tooltip)) return;
+        const tooltip = row.tooltip.trim().normalize("NFC");
+        if (!tooltip) return;
+        const key = provider + ":" + tooltip;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (badges.length < maxVisibleBadges) {
+            badges.push({ type: "text", title: providers[provider as keyof typeof providers], text: tooltip });
+        }
+    }
+    return badges;
+}
+
+export function registerGlobalBadges(host: Host, defaults: { enabled?: boolean; showCustom?: boolean; } = {}, now = Date.now) {
+    const { discord, ui } = host;
+    if (typeof discord?.foregroundUser !== "function" || typeof ui.currentPlace !== "function"
+        || typeof ui.addMenuAction !== "function" || typeof ui.openRevocablePage !== "function"
+        || ui.supportsRevocablePageOnClose !== true || typeof ui.toast !== "function"
+        || typeof host.fetch !== "function" || typeof host.sleep !== "function"
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+
+    const activeAccount = discord.foregroundUser.bind(discord);
+    const where = ui.currentPlace.bind(ui);
+    const open = ui.openRevocablePage.bind(ui);
+    const toast = ui.toast.bind(ui);
+    const fetch = host.fetch.bind(host);
+    const sleep = host.sleep.bind(host);
+    let active = true;
+    let switchedAccount: string | null | undefined;
+    let selected: Selection | undefined;
+    let page: Page | undefined;
+    let cache: { directory: Directory; ticket: object; cachedAt: number; } | undefined;
+    let pending: Promise<Directory | undefined> | undefined;
+
+    const settings = host.settings.define({
+        globalBadgesEnabled: {
+            type: "switch", title: "Consulter les badges communautaires", default: defaults.enabled === true,
+            onChange() {
+                revoke();
+                if (settings.globalBadgesEnabled !== true) cache = undefined;
+            }
+        },
+        globalBadgesShowCustom: {
+            type: "switch", title: "Afficher les badges personnalisés BadgeVault", default: defaults.showCustom !== false,
+            onChange: revoke
+        }
+    });
+
+    function foreground(): Place | undefined {
+        if (!active || settings.globalBadgesEnabled !== true) return;
+        try {
+            const place = where();
+            if (!isSnowflake(place?.currentUserId) || activeAccount() !== place.currentUserId
+                || (switchedAccount !== undefined && switchedAccount !== place.currentUserId)
+                || (place.channelId != null && !isSnowflake(place.channelId)) || (place.guildId != null && !isSnowflake(place.guildId))) return;
+            return { accountId: place.currentUserId, channelId: place.channelId ?? null, guildId: place.guildId ?? null };
+        } catch { }
+    }
+
+    function menuPlace(context: UserMenu) {
+        const place = foreground();
+        if (place && context.target === "user" && isSnowflake(context.id) && context.userId === context.id
+            && context.currentUserId === place.accountId) return place;
+    }
+
+    function current(selection: Selection) {
+        if (selected !== selection) return false;
+        const place = foreground();
+        return selection.accountId === place?.accountId && selection.channelId === place.channelId && selection.guildId === place.guildId;
+    }
+
+    function revoke() {
+        const previous = page;
+        page = undefined;
+        selected = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    async function watch(selection: Selection, shown: Page) {
+        try {
+            while (page === shown && current(selection)) await sleep(1_000);
+        } catch { }
+        finally {
+            if (page === shown && selected === selection) revoke();
+        }
+    }
+
+    async function download() {
+        const response = await fetch(directoryUrl, { method: "GET" });
+        if (!active || settings.globalBadgesEnabled !== true || response.status !== 200 || response.ok !== true) return;
+        const directory = readDirectory(response.text());
+        if (!directory) return;
+        const ticket = {};
+        cache = { directory, ticket, cachedAt: now() };
+        void sleep(directoryLifetime).then(() => {
+            if (cache?.ticket === ticket) cache = undefined;
+        }, () => {});
+        return directory;
+    }
+
+    function loadDirectory() {
+        const time = now();
+        if (cache && time >= cache.cachedAt && time - cache.cachedAt < directoryLifetime) return Promise.resolve(cache.directory);
+        cache = undefined;
+        pending ??= download().finally(() => { pending = undefined; });
+        return pending;
+    }
+
+    async function show(selection: Selection) {
+        if (!current(selection)) return;
+        try {
+            const directory = await loadDirectory();
+            if (!current(selection)) return;
+            const badges = directory && badgeSections(directory, selection.userId, settings.globalBadgesShowCustom);
+            if (!badges) {
+                if (cache?.directory === directory) cache = undefined;
+                revoke();
+                toast(unavailable);
+                return;
+            }
+            const view = open({
+                title,
+                sections: badges.length ? badges : [{ type: "text", text: "Aucun badge communautaire trouvé pour cet utilisateur." }],
+                onClose() { if (selected === selection) revoke(); }
+            });
+            if (current(selection)) {
+                page = view;
+                void watch(selection, view);
+            } else view.revoke();
+        } catch {
+            if (current(selection)) {
+                revoke();
+                toast(unavailable);
+            }
+        }
+    }
+
+    const remove = ui.addMenuAction({
+        target: "user", label: "Voir les badges communautaires",
+        visible: context => menuPlace(context) !== undefined,
+        onPress(context) {
+            const place = menuPlace(context);
+            if (!place) return;
+            revoke();
+            const selection: Selection = { ...place, userId: context.id };
+            selected = selection;
+            void show(selection);
+        }
+    });
+    host.onAccountSwitch(accountId => {
+        switchedAccount = isSnowflake(accountId) ? accountId : null;
+        revoke();
+    });
+    host.onUnload(() => {
+        if (!active) return;
+        active = false;
+        revoke();
+        cache = undefined;
+        remove();
+    });
+
+    return {
+        title: "GlobalBadges",
+        description: "Consulte les badges communautaires depuis le menu utilisateur.",
+        enabledSetting: "globalBadgesEnabled" as const
+    };
+}

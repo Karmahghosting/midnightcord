@@ -1081,6 +1081,33 @@ test("Cloud and Teams GIF remain usable through native settings without local co
     assert.ok(form.sections.some(section => section.type === "input"));
 });
 
+test("GlobalBadges restores its native settings and loads the directory only from a user menu", async () => {
+    const userId = "423456789012345678";
+    const requests = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        foregroundUser: () => account,
+        initialPreferences: { GlobalBadges: { enabled: true, showCustom: false } },
+        async fetch(url, options) {
+            requests.push({ url, method: options.method });
+            return { status: 200, ok: true, text: () => JSON.stringify({
+                users: { [userId]: [{ mod: "raincord", tooltip: "Contributeur" }, { mod: "badgevault", tooltip: "Personnalisé" }] }
+            }) };
+        }
+    });
+    const action = f.menuActions.find(item => item.label === "Voir les badges communautaires");
+    const context = { target: "user", id: userId, userId, currentUserId: account };
+    assert.equal(f.descriptor.globalBadgesEnabled.type, "switch");
+    assert.equal(f.values.globalBadgesShowCustom, false);
+    assert.equal(action.visible(context), true);
+    assert.deepEqual(requests, []);
+    action.onPress(context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{ url: "https://badges.equicord.org/users", method: "GET" }]);
+    const shown = f.privatePages.find(page => page.title === "Badges communautaires");
+    assert.deepEqual(Array.from(shown.sections, ({ title, text }) => [title, text]), [["Raincord", "Contributeur"]]);
+});
+
 test("Cloud settings read the selected account even without a current channel and discard a key after a switch", async () => {
     let activeUser = null;
     const picker = Promise.withResolvers();

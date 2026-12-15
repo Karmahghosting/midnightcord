@@ -41,6 +41,7 @@ import { registerFriendTags } from "./friend-tags.mts";
 import { registerFriendshipRanks } from "./friendship-ranks.mts";
 import { registerFriendsSince } from "./friends-since.mts";
 import { registerGhosted } from "./ghosted.mts";
+import { registerGlobalBadges } from "./global-badges.mts";
 import { registerGuildPickerDumper } from "./guild-picker-dumper.mts";
 import { startMidnightcord } from "./index.mjs";
 import { registerIRememberYou } from "./i-remember-you.mts";
@@ -191,6 +192,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerFriendshipRanks(host, preferences.FriendshipRanks), "friendshipRanksEnabled"],
         [registerFriendsSince(host, preferences.FriendsSince), "friendsSinceEnabled"],
         [registerGhosted(host, preferences.Ghosted), "ghostedEnabled"],
+        [registerGlobalBadges(host, preferences.GlobalBadges), "globalBadgesEnabled"],
         [registerGuildPickerDumper(host, preferences.GuildPickerDumper), "guildPickerDumperEnabled"],
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
