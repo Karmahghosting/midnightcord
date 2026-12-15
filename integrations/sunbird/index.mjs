@@ -14,7 +14,7 @@ import { createClientPerformance } from "./client-performance.mts";
 import { cloudCompanionLabel, supportsSunbirdCloudCompanion } from "./cloud-loopback-sync.mts";
 import { createSunbirdNativeCloud } from "./cloud-native-entropy.mts";
 import { registerCloudSettingsImport } from "./cloud-settings-import.mts";
-import { sunbirdCloudLocation } from "./command-account.mts";
+import { sunbirdAccountLocation } from "./command-account.mts";
 import { registerCommandPaletteCalculator } from "./command-palette-calculator.mts";
 import { commandPaletteActions, registerCommandPalette } from "./command-palette.mts";
 import { registerCompactMode } from "./compact-mode.mts";
@@ -120,7 +120,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     let commandPalette;
     const canRegisterCloud = typeof host.onAccountSwitch === "function" && typeof host.onUnload === "function";
     const canRegisterGifTeams = canRegisterCloud && typeof host.fetch === "function" && typeof host.ui.toast === "function";
-    const cloudLocation = sunbirdCloudLocation(host);
+    const cloudLocation = sunbirdAccountLocation(host);
     const canRegisterCloudSync = canRegisterCloud && typeof host.fetch === "function" && typeof host.sleep === "function"
         && typeof cloudLocation.currentPlace === "function" && typeof host.ui.toast === "function";
     const definitions = {

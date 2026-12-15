@@ -5,7 +5,7 @@
 
 import type { GifInput, GifPage, TeamDetail, TeamsResponse, TeamSummary } from "../../src/midnightcordplugins/gifTeams/types.js";
 import { isCloudAccountId } from "./cloud-remembered.mjs";
-import { resolveSunbirdCommandAccount } from "./command-account.mjs";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mjs";
 import {
     maxSunbirdGifFolderExportBytes, normalizeSunbirdGifRows, readSunbirdGifFolderExport, SunbirdGifFolderImportError,
     sunbirdGifPreview, type SunbirdGifPreview
@@ -57,7 +57,7 @@ interface Host {
         text(): string;
     }>;
     sleep?(milliseconds: number): Promise<void>;
-    discord?: Partial<SunbirdNativeGifReader>;
+    discord?: Partial<SunbirdNativeGifReader> & { foregroundUser?(): string | null; };
     gifFavorites?: SunbirdGifFavoritesHost;
     storage?: Partial<SunbirdGifTeamsConsentStorage>;
     commands?: {
@@ -282,6 +282,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     let view = 0;
     let displayedView = 0;
     let sessionVersion = 0;
+    const accountLocation = sunbirdAccountLocation(host);
+    const hasAccountLocation = typeof accountLocation.currentPlace === "function";
+    const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
     const consent = cloudAccess && createSunbirdGifTeamsConsent(host.storage);
     const publicationConsent = cloudAccess && createSunbirdGifPublicationConsent(host.storage);
     const importConsent = cloudAccess && createSunbirdGifImportConsent(host.storage);
@@ -347,6 +350,10 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function getCredential() {
+        if (usesForegroundUser && session?.accountId && currentAccount() !== session.accountId) {
+            clearSession();
+            return;
+        }
         if (session && session.expiresAt <= Date.now()) {
             const previous = session;
             const renew = Boolean(previous.link.resumeScope && previous.accountId && !pairing);
@@ -372,7 +379,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const insertComposer = host.ui.supportsRevocablePageOnClose === true && typeof host.ui.openRevocablePage === "function"
         && typeof host.ui.insertComposerForForeground === "function" ? host.ui.insertComposerForForeground.bind(host.ui) : undefined;
     const importLedger = enableNativeGifSharing ? createSunbirdNativeGifImportLedger(host.storage) : undefined;
-    const nativeImport = typeof host.ui.currentPlace === "function" && typeof host.ui.showSheet === "function"
+    const nativeImport = hasAccountLocation && typeof host.ui.showSheet === "function"
         ? createSunbirdNativeGifImport({
             writer: host.gifFavorites, reader, ledger: importLedger,
             currentAccount, sleep: host.sleep?.bind(host), report: toast,
@@ -395,7 +402,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         )
         : undefined;
     const folderTools = reader && registerSunbirdGifFolders(host, reader,
-        accountId => active && (activeAccount === undefined || activeAccount === accountId),
+        accountId => active && (activeAccount === undefined || activeAccount === accountId)
+            && (!usesForegroundUser || currentAccount() === accountId),
         (autoShare || publicationConsent) ? {
             teams(accountId, folderId) {
                 const live = autoShare?.folderTeams(accountId, folderId) ?? [];
@@ -432,14 +440,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     function currentAccount(context: Pick<CommandContext, "currentUserId" | "channelId"> = {}) {
-        const id = resolveSunbirdCommandAccount(host.ui, context);
+        const id = resolveSunbirdCommandAccount(accountLocation, context);
         if (isCloudAccountId(id) && (activeAccount === undefined || activeAccount === id)) return id;
     }
 
     function foregroundDraft(accountId?: string): DraftPlace | undefined {
         if (!insertComposer || !isSnowflake(accountId) || !active) return;
         try {
-            const place = host.ui.currentPlace?.();
+            const place = accountLocation.currentPlace?.();
             if (place?.currentUserId === accountId && isSnowflake(place.channelId)
                 && (activeAccount === undefined || activeAccount === accountId)) return { accountId, channelId: place.channelId };
         } catch { }
@@ -447,6 +455,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     function activeLink(link: SessionLink, accountId: string) {
         return active && (activeAccount === undefined || activeAccount === accountId)
+            && (!usesForegroundUser || currentAccount() === accountId)
             && (!link.cloud || Boolean(link.cloud.authorization()))
             && (renewing?.link === link || (session?.link === link && session.expiresAt > Date.now()));
     }
@@ -614,7 +623,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const authority = publicationAuthority(link, accountId);
         if (!authority || !reader || !autoShare || restoringPublications === bound) return;
         const linkIsCurrent = () => activeLink(link, accountId)
-            && (typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+            && (!hasAccountLocation || currentAccount() === accountId);
         const valid = () => session === bound && linkIsCurrent();
         if (!valid()) return;
         restoringPublications = bound;
@@ -732,7 +741,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function resumeRemembered(accountId: string, reopenView?: number, previous?: SessionLink) {
         const accountIsActive = () => active && (activeAccount === undefined || activeAccount === accountId)
-            && (typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+            && (!hasAccountLocation || currentAccount() === accountId);
         if (!accountIsActive() || !consent
             || (session && session.expiresAt > Date.now()) || Date.now() < retryAfter) return;
         if (pairing) {
@@ -800,7 +809,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     }
 
     async function pairWithCloud(accountId: string, report: (message: string) => void, commandIsCurrent = () => true) {
-        if (!active || (activeAccount !== undefined && activeAccount !== accountId) || !commandIsCurrent()) return;
+        const accountIsCurrent = () => active && (activeAccount === undefined || activeAccount === accountId)
+            && (!hasAccountLocation || currentAccount() === accountId) && commandIsCurrent();
+        if (!accountIsCurrent()) return;
         if (rememberedPairing?.wake) cancelRememberedPairing();
         if (pairing) return report("Une association Teams GIF est déjà en cours.");
         const cloud = cloudAccess?.get(accountId);
@@ -810,7 +821,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
         const attempt = {};
         pairing = attempt;
-        const current = () => active && pairing === attempt && commandIsCurrent();
+        const current = () => pairing === attempt && accountIsCurrent();
         try {
             const choice = await showSheet.call(host.ui, {
                 title: "Associer Teams GIF avec le Cloud",
@@ -992,7 +1003,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 return reply(context, "Saisissez un code d’association de Teams GIF dans l’option code.");
             }
             const accountId = currentAccount(context);
-            const legacyReadOnly = code.startsWith("mct-link.") && typeof host.ui.currentPlace !== "function" && context.currentUserId == null;
+            const legacyReadOnly = code.startsWith("mct-link.") && !hasAccountLocation && context.currentUserId == null;
             if (!accountId && !legacyReadOnly) return reply(context, "Compte Discord actif indisponible.");
             await pairWithCode(code, accountId, () => currentAccount(context) === accountId, message => reply(context, message),
                 () => reply(context, "Teams GIF associé. Ouvrez Teams GIF dans Midnightcord Backpack."),
@@ -1598,7 +1609,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     function canReadTeamsView(linked: BoundSession | null) {
         return !linked || (session === linked
-            && (!linked.accountId || typeof host.ui.currentPlace !== "function" || currentAccount() === linked.accountId)
+            && (!linked.accountId || !hasAccountLocation || currentAccount() === linked.accountId)
             && (!linked.link.cloud || Boolean(linked.link.cloud.authorization())));
     }
 
@@ -1895,7 +1906,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         teamAction = ticket;
         const isCurrent = () => active && session === linked && getCredential() === credential && selectedView === view
             && selectedView === displayedView && teamAction === ticket
-            && (!accountId || typeof host.ui.currentPlace !== "function" || currentAccount() === accountId);
+            && (!accountId || !hasAccountLocation || currentAccount() === accountId);
         try {
             const result = await exportSunbirdReceivedGifLinks({
                 client, teamId, viewerId, memberId, isCurrent,
@@ -2342,14 +2353,16 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }, bound, thumbnails ? pageTitle : undefined);
     }
 
+    function openFromControls() {
+        if (!active) return;
+        if (hasAccountLocation) backpackAccount = currentAccount();
+        showTeams();
+    }
+
     return {
         title, description: "Retrouvez les GIF que vos teams partagent avec vous.",
-        openFromSettings() {
-            if (!active) return;
-            if (typeof host.ui.currentPlace === "function") backpackAccount = currentAccount();
-            showTeams();
-        },
+        openFromSettings: openFromControls,
         observeAccount(context: CommandContext) { backpackAccount = currentAccount(context); },
-        buttons: [{ label: "Ouvrir Teams GIF", onPress: showTeams }]
+        buttons: [{ label: "Ouvrir Teams GIF", onPress: openFromControls }]
     };
 }

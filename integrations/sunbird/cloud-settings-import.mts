@@ -18,7 +18,7 @@ import { cloudCompanionLabel, registerSunbirdCloudLoopback, supportsSunbirdCloud
 import type { createSunbirdNativeCloud } from "./cloud-native-entropy.mjs";
 import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
-import { resolveSunbirdCommandAccount, sunbirdCloudLocation } from "./command-account.mts";
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField, type SunbirdTagSettingsStore } from "./custom-command-tags.mts";
 import { emptyPinDmsCategories, pinDmsCloudField, readCloudPinDmsSetting, type SunbirdPinDmsCloudStore } from "./pin-dms-archive.mts";
 import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
@@ -150,7 +150,7 @@ export function registerCloudSettingsImport(
     let activeAccount: string | undefined;
     let pending: object | undefined;
     let pendingExport: { revoked: boolean; } | undefined;
-    const cloudLocation = sunbirdCloudLocation(host);
+    const cloudLocation = sunbirdAccountLocation(host);
     const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
 
     function isActiveAccount(userId: string | null) {

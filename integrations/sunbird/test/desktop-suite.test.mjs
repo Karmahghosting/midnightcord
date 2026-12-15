@@ -1051,7 +1051,7 @@ test("Cloud settings read the selected account even without a current channel an
     assert.deepEqual(sizes, [64]);
 
     activeUser = "223456789012345678";
-    const keyBytes = new Uint8Array(44).fill(65);
+    const keyBytes = Uint8Array.from("mcc1-" + "A".repeat(43), char => char.charCodeAt(0));
     picker.resolve(keyBytes);
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(keyBytes.every(byte => byte === 0));

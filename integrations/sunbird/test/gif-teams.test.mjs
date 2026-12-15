@@ -3263,6 +3263,46 @@ test("teams can be associated through settings on a host without a command regis
     assert.doesNotMatch(withoutInput.pages.at(-1).spec.sections[0].text, /\/midnightcord/u);
 });
 
+test("Cloud association and its Teams page use the selected account without a command or a channel", async t => {
+    let selected = account;
+    let confirmation = Promise.withResolvers();
+    const derived = "mc1." + "A".repeat(43);
+    const f = fixture((url, init) => {
+        if (url !== base + "/native-session") return;
+        assert.equal(init.headers.Authorization, "Bearer " + derived);
+        return response({ code, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    }, () => confirmation.promise, undefined, undefined,
+    temporaryCloud(id => id === account ? () => derived : undefined), undefined, {
+        discord: { foregroundUser: () => selected },
+        installCommands: false
+    });
+    t.after(f.unload);
+
+    await f.openSettings();
+    await f.press("Associer avec le Cloud");
+    selected = null;
+    confirmation.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.calls, []);
+
+    selected = account;
+    confirmation = Promise.withResolvers();
+    await f.open();
+    await f.press("Associer avec le Cloud");
+    confirmation.resolve(0);
+    await f.flush();
+    assert.deepEqual(f.calls.map(({ url }) => url), [base + "/native-session", base + "/native-session/redeem", base]);
+    assert.equal(f.commands.size, 0);
+
+    const privatePage = f.pages.at(-1);
+    const openTeam = f.button(name);
+    selected = "223456789012345678";
+    openTeam.onPress();
+    await f.flush();
+    assert.equal(privatePage.open, false);
+    assert.equal(f.calls.length, 3);
+});
+
 test("cancelled or stale membership confirmations do not write", async () => {
     let finish;
     const f = membershipPages(() => new Promise(resolve => { finish = resolve; }));
