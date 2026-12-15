@@ -6,6 +6,7 @@ members = [
     "copy-emoji-markdown",
     "copy-sticker-links",
     "custom-folder-icons",
+    "custom-user-colors",
     "declutter",
     "disable-call-idle",
     "emoji-aliases",

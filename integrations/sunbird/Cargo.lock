@@ -163,6 +163,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-custom-user-colors"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-declutter"
 version = "0.1.0"
 dependencies = [
