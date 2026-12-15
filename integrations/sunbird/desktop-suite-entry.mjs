@@ -93,6 +93,7 @@ import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
+import { registerVcNarrator } from "./vc-narrator.mts";
 import { registerViewIconsMenus } from "./view-icons-menus.mts";
 import { registerViewRawVariant } from "./view-raw-variant.mts";
 import { registerVoiceChannelSearch } from "./voice-channel-search.mts";
@@ -121,6 +122,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     const streamProofLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF : null;
+    const vcNarratorLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR : null;
     const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
     const voiceDictationLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION : null;
     const discordBridgeLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE : null;
@@ -243,6 +245,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
+        [registerVcNarrator(host, vcNarratorLibrary)],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerVoiceJoinMessages(host, preferences.VoiceJoinMessages), "voiceJoinMessagesEnabled"],
         [registerVoiceChatUtilities(host, preferences.VoiceChatUtilities), "voiceChatUtilitiesEnabled"],

@@ -46,7 +46,7 @@ function privateVoice(user, where = dm, extra = {}) {
 }
 
 function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad, pick = 1, busy = false, speechStatus = "spoken",
-    denyNative = false, privateChannel } = {}) {
+    denyNative = false, privateChannel, legacyLibrary = false } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT);");
     db.prepare("INSERT INTO meta VALUES ('me', ?)").run(JSON.stringify({ id: dbOwner }));
@@ -74,6 +74,8 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
     const notices = [];
     const events = {};
     const stored = {};
+    let activeTicket;
+    let serial = 0;
 
     registerVcNarrator({
         platform: "windows",
@@ -88,13 +90,27 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
                     calls.push(["voices"]);
                     return '[{"key":"abcdef0123456789","label":"Microsoft Hortense"}]';
                 }
-                if (operation === "midnightcord_narrator_speak") {
-                    calls.push(["speak", JSON.parse(arg)]);
-                    return busy ? "busy" : speechStatus;
+                if (operation === "midnightcord_narrator_claim") {
+                    if (legacyLibrary) throw new Error("Missing export");
+                    assert.ok(arg === "VN2 call" || arg === "VN2 preview");
+                    assert.equal(activeTicket, undefined);
+                    activeTicket = (++serial).toString(16).padStart(16, "0");
+                    return "ready:" + activeTicket;
                 }
-                assert.equal(operation, "midnightcord_narrator_stop");
-                calls.push(["stop"]);
-                return "stopped";
+                if (operation === "midnightcord_narrator_speak_owned") {
+                    assert.equal(arg.slice(0, 17), activeTicket + "\n");
+                    calls.push(["speak", JSON.parse(arg.slice(17))]);
+                    return busy ? "busy" : typeof speechStatus === "function" ? speechStatus() : speechStatus;
+                }
+                assert.equal(arg, activeTicket);
+                if (operation === "midnightcord_narrator_stop_owned") {
+                    calls.push(["stop"]);
+                    return "stopped";
+                }
+                assert.equal(operation, "midnightcord_narrator_release");
+                activeTicket = undefined;
+                calls.push(["release"]);
+                return "released";
             }
         },
         settings: {
@@ -310,7 +326,7 @@ test("announces observed room arrivals, moves, departures and self-mute changes 
     ]);
     assert.ok(spoken.every(phrase => phrase.volume === 60 && phrase.rate === 3));
     f.stop();
-    assert.deepEqual(f.calls.at(-1), ["stop"]);
+    assert.deepEqual(f.calls.at(-1), ["release"]);
 });
 
 test("does not mistake the initial peer names in a native voice batch for arrivals", async () => {
@@ -354,18 +370,21 @@ test("account switches and leaving voice discard stale permission reads and queu
     assert.deepEqual(stale.calls, []);
     stale.stop();
 
-    const f = fixture({ busy: true });
+    let attempts = 0;
+    const f = fixture({ speechStatus: () => ++attempts === 1 ? "spoken" : "busy" });
     f.set("vcNarratorEnabled", true);
     f.ready();
     f.voice(voice(acct));
     await flush();
     assert.equal(f.speaks().length, 1);
     f.voice(voice(peer));
+    await flush();
+    assert.equal(f.speaks().length, 2);
     f.voice(voice(acct, null));
-    assert.deepEqual(f.calls.at(-1), ["stop"]);
+    assert.deepEqual(f.calls.at(-1), ["release"]);
     f.waiting[0].finish();
     await flush();
-    assert.equal(f.speaks().length, 1);
+    assert.equal(f.speaks().length, 2);
     f.stop();
 });
 
@@ -464,6 +483,22 @@ test("voice choice and test playback are explicit native settings actions", asyn
     f.schema.vcNarratorSample.onPress();
     await flush();
     assert.equal(f.speaks().at(-1).voice, "abcdef0123456789");
+    f.stop();
+});
+
+test("an older voice library lists supported voices but cannot bypass ticketed audio", async () => {
+    const f = fixture({ legacyLibrary: true });
+    f.schema.vcNarratorVoice.onPress();
+    await flush();
+    assert.equal(f.stored["voice:" + acct], "abcdef0123456789");
+    f.schema.vcNarratorSample.onPress();
+    await flush();
+    assert.match(f.notices.at(-1), /Mets à jour/u);
+    f.set("vcNarratorEnabled", true);
+    f.ready();
+    f.voice(voice(acct));
+    await flush();
+    assert.deepEqual(f.speaks(), []);
     f.stop();
 });
 

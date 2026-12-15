@@ -65,9 +65,9 @@ if (values.help) {
     console.log("Ajoute --desktop-suite à --native-cloud-library-url pour réunir les outils de bureau dans le fichier Cloud bidirectionnel existant.");
     console.log("Ajoute --native-media-library-url <https://…/Midnightcord-Media-x64.dll> pour inclure MusicControls dans la suite de bureau.");
     console.log("Ajoute --native-cursors-library-url <https://…/Midnightcord-Native-Cursors-x64.dll> pour le plugin séparé CursorMacOS.");
-    console.log("Ajoute --native-image-viewer-library-url <https://…/Midnightcord-Native-Image-Viewer-x64.dll> pour inclure ImageZoom dans la suite de bureau.");
+    console.log("Ajoute --native-image-viewer-library-url <https://…/Midnightcord-Native-Image-Viewer-x64.dll> pour inclure ImageZoom et ImageOptimizer dans la suite de bureau.");
     console.log("Ajoute --native-stream-proof-library-url <https://…/Midnightcord-Native-Stream-Proof-x64.dll> pour inclure StreamProof dans la suite de bureau et produire le paquet autonome.");
-    console.log("Ajoute --native-vc-narrator-library-url <https://…/Midnightcord-Native-Vc-Narrator-x64.dll> pour les annonces vocales VcNarrator.");
+    console.log("Ajoute --native-vc-narrator-library-url <https://…/Midnightcord-Native-Vc-Narrator-x64.dll> pour inclure VcNarrator dans la suite de bureau et produire le paquet autonome.");
     console.log("Ajoute --native-mic-loopback-library-url <https://…/Midnightcord-Mic-Loopback-x64.dll> pour inclure le test du micro dans la suite de bureau.");
     console.log("Ajoute --native-voice-dictation-library-url <https://…/Midnightcord-Voice-Dictation-x64.dll> pour inclure la dictée vocale Windows.");
     console.log("Ajoute --native-discord-bridge-library-url <https://…/Midnightcord-Discord-Bridge-x64.dll> pour inclure DiscordBridge sur Windows.");
@@ -500,7 +500,7 @@ if (restoreJson) {
             define: { MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator) }
         });
     }
-    const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer || nativeStreamProof
+    const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer || nativeStreamProof || nativeVcNarrator
         || nativeMicLoopback || nativeVoiceDictation || nativeDiscordBridge);
     const desktopSuite = {
         entry: "desktop-suite-entry.mjs",
@@ -515,6 +515,7 @@ if (restoreJson) {
             MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA: JSON.stringify(nativeMedia),
             MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER: JSON.stringify(nativeImageViewer),
             MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF: JSON.stringify(nativeStreamProof),
+            MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator),
             MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK: JSON.stringify(nativeMicLoopback),
             MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION: JSON.stringify(nativeVoiceDictation),
             MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE: JSON.stringify(nativeDiscordBridge),

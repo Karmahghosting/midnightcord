@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sunbirdAccountLocation } from "./command-account.mts";
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
 
 type Library = { url: string; sha256: string; };
@@ -35,12 +36,14 @@ type Room = {
 };
 type Job = { account: string; room?: Room; stateNotice?: StateNotice; text: string; };
 type VoiceOption = { key: string; label: string; };
+type SpeechLease = { id: number; ticket: string; account: string; mode: "call" | "preview"; };
 type PrivateCall = { kind: 1 | 3; title: string; recipients: Map<string, Name>; };
 
 interface Host {
     platform?: string;
     settings: { define(schema: Record<string, Setting>): Record<string, SettingsValue>; };
     storage: { get(key: string): unknown; set(key: string, value: string): void; };
+    discord?: { foregroundUser?(): string | null; };
     ui?: {
         currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
         choose?(options: { title: string; options: string[]; }): Promise<number>;
@@ -127,6 +130,7 @@ const peerStatePhrases = {
 } satisfies Record<StateField, [string, string]>;
 const defaultStateCooldown = 1500;
 const voiceKey = /^(?:default|[a-f0-9]{16})(?![\s\S])/;
+const leaseReply = /^ready:([a-f0-9]{16})(?![\s\S])/;
 const urlLike = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b[^\s.]+\.(?:com|net|org|fr|gg|app)\b)/iu;
 const maxPeers = 64;
 const maxQueue = 6;
@@ -175,7 +179,9 @@ function eventVoice(data: unknown): Voice | undefined {
     const stream = !("self_stream" in row) && session && mute !== undefined && deaf !== undefined
         && typeof row.mute === "boolean" && typeof row.deaf === "boolean" ? false : boolean(row.self_stream);
     return {
-        user: row.user_id, channel: row.channel_id, guild: row.guild_id ?? null,
+        user: row.user_id,
+        channel: typeof row.channel_id === "string" ? row.channel_id : null,
+        guild: typeof row.guild_id === "string" ? row.guild_id : null,
         session, mute, deaf, stream,
         effectiveMute: effectiveVoiceState(mute, row.mute),
         effectiveDeaf: effectiveVoiceState(deaf, row.deaf),
@@ -208,9 +214,11 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         || !/^[a-f0-9]{64}(?![\s\S])/.test(library.sha256)
         || typeof native?.load !== "function" || typeof native.call !== "function" || typeof ui?.choose !== "function"
         || typeof ui.currentPlace !== "function" || typeof stores?.sql !== "function" || typeof host.sleep !== "function"
+        || typeof host.storage?.get !== "function" || typeof host.storage.set !== "function"
         || !gateway?.ready || !gateway.voiceStateUpdate || typeof host.on !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
 
+    const accountLocation = sunbirdAccountLocation({ ui, discord: host.discord });
     const choose = ui.choose.bind(ui);
     const sql = stores.sql.bind(stores);
     const call = native.call.bind(native);
@@ -224,21 +232,27 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
     let libraryId: number | undefined;
     let loading: Promise<number> | undefined;
     let loadUnavailable = false;
+    let speechLease: SpeechLease | undefined;
+    let ownershipUnavailable = false;
+    let occupiedNotice = false;
     let chooser: object | undefined;
     let queue: { jobs: Job[]; running: boolean; } = { jobs: [], running: false };
 
+    const actions = {
+        vcNarratorVoice: { type: "button", title: "Choisir une voix Windows", onPress: () => { void pickVoice(); } },
+        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample }
+    } as const;
     const fields: Record<string, Setting> = {
         vcNarratorEnabled: {
             type: "switch", default: false, title: "Annoncer les événements de mon appel vocal",
-            description: "Le narrateur identifie ta session à la connexion de Discord. Si tu viens d’activer le paquet Sunbird, reconnecte ton compte avant ton appel.",
+            description: "Le narrateur identifie ta session à la connexion de Discord. Après avoir chargé le paquet Sunbird, reconnecte ton compte. La suite et le paquet autonome partagent une seule voix active.",
             onChange() { loadUnavailable = false; resetRoom(); }
         },
         vcNarratorVolume: { type: "number", default: 1, title: "Volume de la narration (0 à 1)", onChange: cancelSpeech },
         vcNarratorRate: { type: "number", default: 1, title: "Vitesse de la narration (0,1 à 10)", onChange: cancelSpeech },
         vcNarratorSayOwnName: { type: "switch", default: false, title: "Prononcer mon nom", onChange: cancelSpeech },
         vcNarratorLatinOnly: { type: "switch", default: false, title: "Garder les lettres latines dans les noms", onChange: cancelSpeech },
-        vcNarratorVoice: { type: "button", title: "Choisir une voix Windows", onPress: () => { void pickVoice(); } },
-        vcNarratorSample: { type: "button", title: "Écouter un exemple de narration", onPress: sample },
+        ...actions,
         announceOthersMute: { type: "switch", default: false, title: "Annoncer les changements de micro des participants", onChange: cancelSpeech },
         announceOthersDeafen: { type: "switch", default: false, title: "Annoncer les changements de son des participants", onChange: cancelSpeech },
         announceOthersStream: { type: "switch", default: false, title: "Annoncer les partages d’écran des participants", onChange: cancelSpeech },
@@ -256,7 +270,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
 
     function account() {
         try {
-            const id = ui?.currentPlace?.().currentUserId;
+            const id = accountLocation.currentPlace?.().currentUserId;
             if (active && validId(id) && (observed === undefined || observed === id)) return id;
         } catch { }
     }
@@ -265,12 +279,23 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
 
     function cancelSpeech() {
         queue = { jobs: [], running: false };
-        if (libraryId !== undefined) try { call(libraryId, "midnightcord_narrator_stop"); } catch { }
+        const lease = speechLease;
+        if (lease) try {
+            if (call(lease.id, "midnightcord_narrator_stop_owned", lease.ticket) === "stale") speechLease = undefined;
+        } catch { }
+    }
+
+    function releaseSpeech() {
+        const lease = speechLease;
+        speechLease = undefined;
+        if (lease) try { call(lease.id, "midnightcord_narrator_release", lease.ticket); } catch { }
     }
 
     function resetRoom() {
         room = undefined;
-        cancelSpeech();
+        queue = { jobs: [], running: false };
+        occupiedNotice = false;
+        releaseSpeech();
     }
 
     function getLibrary(retry = false) {
@@ -278,7 +303,7 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         if (libraryId !== undefined) return Promise.resolve(libraryId);
         if (loadUnavailable) return Promise.reject(new Error());
         return loading ??= load(url, sha256).then(id => {
-            if (!Number.isSafeInteger(id) || id < 0) throw new Error();
+            if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new Error();
             if (active) libraryId = id;
             return id;
         }).catch(error => { loadUnavailable = true; throw error; }).finally(() => { loading = undefined; });
@@ -306,6 +331,35 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
             ? Math.min(max, Math.max(min, option)) : 1;
     }
 
+    function claimSpeech(id: number, job: Job): SpeechLease | undefined {
+        const mode = job.room ? "call" : "preview";
+        const previous = speechLease;
+        if (previous?.id === id && previous.account === job.account
+            && (previous.mode === "call" || mode === "preview")) return previous;
+        releaseSpeech();
+        let response;
+        if (!ownershipUnavailable) {
+            try { response = call(id, "midnightcord_narrator_claim", `VN2 ${mode}`); }
+            catch { ownershipUnavailable = true; }
+        }
+        if (response === "occupied") {
+            if (!job.room || !occupiedNotice) notice("Le narrateur vocal est déjà utilisé par un autre module.");
+            occupiedNotice = true;
+            return;
+        }
+        const ticket = leaseReply.exec(response ?? "")?.[1];
+        if (!ticket || ticket === "0000000000000000") {
+            if (!job.room || !job.room.speechError) {
+                if (job.room) job.room.speechError = true;
+                notice(ownershipUnavailable ? "Mets à jour la bibliothèque du narrateur vocal Windows."
+                    : "Impossible de réserver le narrateur vocal Windows.");
+            }
+            return;
+        }
+        occupiedNotice = false;
+        return speechLease = { id, ticket, account: job.account, mode };
+    }
+
     async function pump(local: typeof queue) {
         try {
             while (queue === local && local.jobs.length) {
@@ -318,18 +372,28 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
                 const id = await getLibrary();
                 if (queue !== local || !current(job)) continue;
                 const argument = JSON.stringify({ text: job.text, voice: voiceFor(job.account), rate, volume });
+                let refreshed = false;
                 for (let attempt = 0; attempt < 20 && queue === local && current(job); attempt++) {
                     if (job.room?.privateCall && !await verifyPrivateSpeech(job.room)) break;
                     if (queue !== local || !current(job)) break;
-                    const status = call(id, "midnightcord_narrator_speak", argument);
+                    const lease = claimSpeech(id, job);
+                    if (!lease) { local.jobs.length = 0; break; }
+                    const status = call(id, "midnightcord_narrator_speak_owned", lease.ticket + "\n" + argument);
+                    if (status === "stale") {
+                        speechLease = undefined;
+                        if (refreshed) break;
+                        refreshed = true;
+                        continue;
+                    }
                     if (status === "busy") {
                         await sleep(150);
                         continue;
                     }
-                    if (status !== "spoken" && (!job.room || !job.room.speechError)) {
+                    if (status !== "spoken" && status !== "silent" && (!job.room || !job.room.speechError)) {
                         if (job.room) job.room.speechError = true;
                         notice("Impossible de lancer la voix Windows choisie.");
                     }
+                    if (status !== "spoken" && lease.mode === "preview") releaseSpeech();
                     break;
                 }
             }
@@ -705,4 +769,10 @@ export function registerVcNarrator(host: Host, library: Library | null | undefin
         chooser = undefined;
         resetRoom();
     });
+    return {
+        title,
+        description: "VcNarrator et VcNarratorCustom annoncent les événements de ton appel avec une voix Windows.",
+        enabledSetting: "vcNarratorEnabled",
+        buttons: Object.values(actions).map(({ title: label, onPress }) => ({ label, onPress }))
+    };
 }
