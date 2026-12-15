@@ -58,6 +58,7 @@ import { registerMessagePeek } from "./message-peek.mts";
 import { registerMicLoopbackTester } from "./mic-loopback-tester.mts";
 import { registerMidnightcordAI } from "./midnightcord-ai.mts";
 import { registerMusicControls } from "./music-controls.mts";
+import { registerNewGuildSettings } from "./new-guild-settings.mts";
 import { registerMutualGroupDms } from "./mutual-group-dms.mts";
 import { registerPauseInvitesForever } from "./pause-invites-forever.mts";
 import { registerPermissionsViewer } from "./permissions-viewer.mts";
@@ -202,6 +203,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerLastActive(host, preferences.LastActive), "lastActiveEnabled"],
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
+        [registerNewGuildSettings(host, preferences.NewGuildSettings), "newGuildSettingsEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [messageLogger, "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],

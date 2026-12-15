@@ -19,6 +19,7 @@ const VERIFIED_RENDERERS: &[(&str, &str)] = &[
     // https://github.com/sunbird-tools/sunbird/commit/5f01ba5b0d9523cd671d34c313409b11dd1d3fb9
     ("2026.12.15.1916", "54c68029b6cdd847520a15d21102dbba0cb237ff"),
     ("2026.12.15.1930", "6dcdc7f4433d3c5bbdd255c21eeef6f7eb1d192f"),
+    ("2026.12.15.1948", "631177cb4e92f21b5d5033a580f202fd8e5d6a92"),
 ];
 
 pub(crate) fn supports_folder_icons(version: &str) -> bool {
@@ -49,6 +50,7 @@ mod tests {
             "2026.12.14.1351-3317fb429cc7577b4db40038a862e60a0e5d6776-pre.1234567890",
             "2026.12.15.1916-54c68029b6",
             "2026.12.15.1930-6dcdc7f443",
+            "2026.12.15.1948-631177cb4e",
         ] {
             assert!(supports_folder_icons(version), "{version}");
         }

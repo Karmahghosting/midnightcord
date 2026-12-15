@@ -19,7 +19,7 @@ async function startFixture(entry, {
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand
+    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -66,7 +66,7 @@ async function startFixture(entry, {
     const accountListeners = [];
     const registered = { channelBadges: 0, serverTooltip: 0 };
     function registerEvent(signal, listener) {
-        const previous = managedMessageAlerts || scopedDiscordPatch ? events.get(signal) : undefined;
+        const previous = managedMessageAlerts || scopedDiscordPatch || nativeNewGuildNotifications ? events.get(signal) : undefined;
         events.set(signal, previous ? (...args) => { previous(...args); listener(...args); } : listener);
     }
     const phoenix = {
@@ -113,6 +113,7 @@ async function startFixture(entry, {
             messageCreate: managedMessageAlerts ? "messageCreate" : {}, ...(cacheUi && { messageUpdate: {}, messageDelete: {}, messageDeleteBulk: {} }),
             ...(voiceUpdates && { voiceStateUpdate: "voiceStateUpdate" }),
             ...(visibleVoiceRows && { guildCreate: "guildCreate", guildDelete: "guildDelete" }),
+            ...(nativeNewGuildNotifications && { guildCreate: "guildCreate" }),
             ...(guildUpdates && { guildMemberUpdate: "guildMemberUpdate" }),
             ...(relationshipUpdates && { relationshipRemove: "relationshipRemove" }),
             ...(logEvents && {
@@ -123,7 +124,8 @@ async function startFixture(entry, {
         },
         on(signal, listener) {
             if (signal === "voiceStateUpdate" || (managedMessageAlerts && signal === "messageCreate")
-                || (scopedDiscordPatch && signal === "guildMemberUpdate")) registerEvent(signal, listener);
+                || (scopedDiscordPatch && signal === "guildMemberUpdate")
+                || (nativeNewGuildNotifications && signal === "guildCreate")) registerEvent(signal, listener);
         },
         ...((guildUpdates || relationshipUpdates || logEvents || managedMessageAlerts || visibleVoiceRows) && {
             hook(signal, handlers) { registerEvent(signal, handlers.after); }
@@ -133,6 +135,7 @@ async function startFixture(entry, {
         discord: {
             async me() { return { id: account }; },
             ...(foregroundUser && { foregroundUser }),
+            ...(nativeNewGuildNotifications && { applyNewGuildNotificationsForForeground: nativeNewGuildNotifications }),
             async get() { assert.fail("This restored setting must not fetch guild data until hover"); },
             async getForForeground(...args) {
                 assert.ok(scopedDiscordRead, "The fixture must not consult Discord without a native action");
@@ -1106,6 +1109,23 @@ test("GlobalBadges restores its native settings and loads the directory only fro
     assert.deepEqual(requests, [{ url: "https://badges.equicord.org/users", method: "GET" }]);
     const shown = f.privatePages.find(page => page.title === "Badges communautaires");
     assert.deepEqual(Array.from(shown.sections, ({ title, text }) => [title, text]), [["Raincord", "Contributeur"]]);
+});
+
+test("the desktop bundle restores NewGuildSettings only with the native account-scoped write", async () => {
+    const initialPreferences = { NewGuildSettings: { enabled: true, guild: false, messages: 2, highlights: false } };
+    const older = await startFixture("desktop-suite-entry.mjs", { initialPreferences, foregroundUser: () => account });
+    assert.equal(older.descriptor.newGuildSettingsEnabled, undefined);
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        initialPreferences,
+        foregroundUser: () => account,
+        scopedDiscordRead() { assert.fail("Importing preferences must not query Discord or apply them to an existing server"); },
+        nativeNewGuildNotifications() { assert.fail("Importing preferences must not update an existing server"); }
+    });
+    assert.equal(f.values.newGuildSettingsEnabled, true);
+    assert.equal(f.values.newGuildSettingsMute, false);
+    assert.equal(f.values.newGuildSettingsMessages, "2");
+    assert.equal(f.values.newGuildSettingsHighlights, false);
+    assert.equal(typeof f.events.get("guildCreate"), "function");
 });
 
 test("Cloud settings read the selected account even without a current channel and discard a key after a switch", async () => {

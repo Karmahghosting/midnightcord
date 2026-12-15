@@ -12,8 +12,8 @@ import { readClassicUrlPatterns, readNativeUrlPatterns, urlPatternField } from "
 import { isWindowCaptionBrand } from "./window-title-options.mjs";
 import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
-// The authenticated loopback companion uses the same bound for requests and responses.
-export const maxPortableSettingsBytes = 40 * 1024;
+// The authenticated loopback companion and its client use the same bound for the full settings envelope.
+export const maxPortableSettingsBytes = 48 * 1024;
 
 /** @param {string} text */
 export function isWithinPortableSettingsLimit(text) {
@@ -52,6 +52,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     FriendsSince: "friendsSinceEnabled",
     Ghosted: "ghostedEnabled",
     GlobalBadges: "globalBadgesEnabled",
+    NewGuildSettings: "newGuildSettingsEnabled",
     MidnightcordAI: "midnightcordAIEnabled",
     AutoCorrect: "autoCorrectEnabled",
     Translate: "translateMessageEnabled",
@@ -452,6 +453,13 @@ export const portableSettingFields = [
     { plugin: "Ghosted", option: "maxInactiveTimeMs", key: "ghostedMaxInactiveTimeMs",
         validateNumber: isGhostedAge, nativeNumericSelect: true },
     { plugin: "GlobalBadges", option: "showCustom", key: "globalBadgesShowCustom" },
+    { plugin: "NewGuildSettings", option: "guild", key: "newGuildSettingsMute" },
+    { plugin: "NewGuildSettings", option: "everyone", key: "newGuildSettingsEveryone" },
+    { plugin: "NewGuildSettings", option: "role", key: "newGuildSettingsRoles" },
+    { plugin: "NewGuildSettings", option: "highlights", key: "newGuildSettingsHighlights" },
+    { plugin: "NewGuildSettings", option: "events", key: "newGuildSettingsEvents" },
+    { plugin: "NewGuildSettings", option: "messages", key: "newGuildSettingsMessages",
+        validateNumber: value => [0, 1, 2, 3].includes(value), nativeNumericSelect: true },
     { plugin: "KeywordNotify", option: "ignoreBots", key: "keywordNotifyIgnoreBots" },
     { plugin: "PrivacyShield", option: "hideNotificationPreviews", key: "privacyShieldHideNotificationPreviews" },
     { plugin: "KeywordNotify", option: "amountToKeep", key: "keywordNotifyAmount",
