@@ -55,6 +55,8 @@ Sur Discord pour Windows, la suite complète les accessoires avec les champs né
 
   **Copier le texte filtré** copie l’extrait d’une entrée du journal en cours ou d’une copie locale. Quand une modification comporte deux extraits, choisis la version à copier. Les masquages restent appliqués dans le presse-papiers.
 
+  Dans le journal WASM en cours, **Copier les extraits du filtre** copie après confirmation les événements correspondants dans l’ordre affiché. La copie garde les masquages et se limite à 32 Kio de lignes complètes.
+
   **Copier un identifiant** copie l’identifiant d’un message ou de son auteur lorsque celui-ci est connu, même si le texte de l’entrée est masqué.
   **Suivre les messages visibles de ce salon** démarre aussi le suivi du salon actif depuis les réglages. **Messages suivis en mémoire** limite le suivi à 32, 64 ou 128 messages, avec 128 par défaut. Les messages suivis individuellement gardent leur place. Toute modification du plafond demande de confirmer à nouveau le suivi. **Exclure ce message du journal** efface son historique et l’exclut du suivi automatique pour cette session.
   **Enregistrer une copie du journal** conserve sur cet appareil les modifications et suppressions affichables après confirmation, pendant 1 h, 6 h ou 24 h. Rouvre la même conversation et choisis **Ouvrir l’historique sauvegardé** pour retrouver la copie et ses filtres. En conversation privée, les participants enregistrés doivent toujours appartenir au groupe. Le composant efface les copies expirées de ce compte après confirmation du compte actif par Sunbird, y compris dans les autres salons. Il efface aussi une copie expirée à l’ouverture vérifiée de son salon. **Effacer la copie du journal** permet aussi de la supprimer après confirmation.

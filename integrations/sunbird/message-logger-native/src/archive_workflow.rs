@@ -355,6 +355,45 @@ pub(super) async fn copy_displayed_value(tag: u32, pin: HistoryPin, action: u32,
     toast(copied);
 }
 
+pub(super) async fn copy_filtered_history(tag: u32, token: u32, action: u32) {
+    let Some(operation) = ArchiveOperation::start() else { return; };
+    let Some((_, scope)) = current(Some(token)) else { return; };
+    let pin = HistoryPin::Active(token);
+    let selection = || {
+        if !operation.current(Some(tag), scope) || !panel_current(tag, pin) { return None; }
+        PANEL.with_borrow(|slot| {
+            let panel = slot.as_ref().filter(|panel| panel.tag == tag && panel.history.pin() == pin
+                && !panel.pending && !panel.refreshing && panel.results.filtered_copy == Some(action))?;
+            let rows = history_rows(&panel.history)?;
+            Some(matching_entries(&rows, scope, &panel.view)?.into_iter().cloned().collect::<Vec<_>>())
+        })
+    };
+    let Some(snapshot) = selection() else { return; };
+    let copy = FILTER.with_borrow(|filter| crate::excerpt_copy::prepare_filter_copy(&snapshot, filter.as_ref()?));
+    let Some(copy) = copy else { return toast("Ce filtre ne contient aucun extrait visible à copier."); };
+    let same_selection = || selection().as_ref() == Some(&snapshot);
+    let verified = async || {
+        if !same_selection() || !verify_panel(tag, pin, true).await || !same_selection() { return false; }
+        archive_authors_are_verified(scope, &copy.authors).await && same_selection()
+    };
+
+    let changed = "Le filtre ou l’accès au salon a changé. Actualise le journal pour réessayer.";
+    if !verified().await { return toast(changed); }
+    let text = if copy.copied < copy.eligible {
+        format!("Copier dans le presse-papiers les extraits des {} premiers événements sur {} ? La copie est limitée à 32 Kio.",
+            copy.copied, copy.eligible)
+    } else if copy.copied == 1 {
+        "Copier l’extrait d’un événement du filtre dans le presse-papiers ?".to_owned()
+    } else {
+        format!("Copier les extraits de {} événements du filtre dans le presse-papiers ?", copy.copied)
+    };
+    let answer = choose(Some(FILTER_COPY_TITLE.to_owned()), Some(text), vec![choice("Copier les extraits"), choice("Annuler")]).await;
+    if answer != Some(0) { return; }
+    if !verified().await { return toast(changed); }
+    sunbird::plugin::ui::copy(&copy.text);
+    toast("Extraits du filtre copiés dans le presse-papiers.");
+}
+
 pub(super) fn close_import() {
     IMPORT.take();
 }

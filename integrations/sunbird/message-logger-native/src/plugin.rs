@@ -26,7 +26,8 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 #[path = "archive_workflow.rs"]
 mod archive_workflow;
 use archive_workflow::{
-    close_import, copy_displayed_value, erase_archive, erase_displayed_history, export_archive, import_event, open_archive,
+    close_import, copy_displayed_value, copy_filtered_history, erase_archive, erase_displayed_history, export_archive,
+    import_event, open_archive,
     open_import, panel_current, reset_archive_expiry, retention_setting, save_archive, verify_panel, watch_archive,
     watch_archive_expiry, watch_import,
 };
@@ -40,7 +41,7 @@ use crate::{
     archive::{self, Archive, ScopeKey},
     diff::differences,
     excerpt::Excerpts,
-    excerpt_copy::{CopyKind, CopyPage},
+    excerpt_copy::{CopyKind, CopyPage, has_filter_excerpt},
     exclusions::{self, Exclusions},
     journal::{CacheLimit, Entry, GhostMention, Journal, Kind, Revision, Version},
     media::MediaMask,
@@ -73,6 +74,7 @@ const ERASE_ARCHIVE: &str = "messageLoggerEraseArchive";
 const EXPORT_ARCHIVE: &str = "messageLoggerExportArchive";
 const IMPORT_ARCHIVE: &str = "messageLoggerImportArchive";
 const TITLE: &str = "Journal des messages";
+const FILTER_COPY_TITLE: &str = "Copier les extraits du filtre";
 const MENU: u32 = 1;
 const REMOVE: u32 = 2;
 const WATCH: u32 = u32::MAX;
@@ -279,6 +281,7 @@ struct PageResults {
     root: Node,
     erase: Option<ErasePage>,
     copy: Option<CopyPage>,
+    filtered_copy: Option<u32>,
 }
 
 struct Panel {
@@ -695,13 +698,16 @@ fn history_rows(history: &History) -> Option<Vec<Entry>> {
     }
 }
 
+fn matching_entries<'a>(rows: &'a [Entry], scope: Scope, view: &View) -> Option<Vec<&'a Entry>> {
+    let filter = QueryFilter::parse(view.query.as_deref()?)?;
+    let filter = view.kind.filter(filter).in_scope(scope.channel, scope.guild);
+    Some(filter.entries(rows, view.message, view.newest))
+}
+
 fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View) -> Result<PageResults, UiError> {
-    let filter = view.query.as_deref().and_then(QueryFilter::parse)
-        .map(|filter| view.kind.filter(filter).in_scope(scope.channel, scope.guild));
-    let mut matching = rows.iter().filter(|entry| {
-        view.message.is_none_or(|id| id == entry.message) && filter.as_ref().is_some_and(|filter| filter.matches(entry))
-    }).collect::<Vec<_>>();
-    if !view.newest { matching.reverse(); }
+    let matching = matching_entries(rows, scope, view);
+    let valid_filter = matching.is_some();
+    let matching = matching.unwrap_or_default();
     let count = matching.len();
     let size = page_length();
     let pages = count.div_ceil(size).max(1);
@@ -709,6 +715,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
     let start = view.page * size;
     let visible = &matching[start..count.min(start + size)];
     let erase = ErasePage::new(rows, visible);
+    let filtered_copy = if !saved && matching.iter().any(|entry| has_filter_excerpt(entry)) { next_tag() } else { None };
     let copy = if visible.is_empty() {
         None
     } else {
@@ -716,7 +723,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
     };
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
-    let summary = if filter.is_none() {
+    let summary = if !valid_filter {
         "Recherche invalide. Vérifie les filtres et les dates.".to_owned()
     } else if count == 0 {
         "Aucune entrée ne correspond à la recherche.".to_owned()
@@ -757,13 +764,16 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
         buttons.insert(&button(tag + ERASE_BUTTON, "Effacer la copie", ButtonStyle::Danger)?, None);
         buttons.insert(&button(tag + STOP, "Fermer", ButtonStyle::Ghost)?, None);
     } else {
+        if let Some(action) = filtered_copy {
+            buttons.insert(&button(action, FILTER_COPY_TITLE, ButtonStyle::Secondary)?, None);
+        }
         if rows.iter().any(|entry| entry.kind != Kind::Followed) {
             buttons.insert(&button(tag + SAVE_BUTTON, "Enregistrer une copie", ButtonStyle::Secondary)?, None);
         }
         buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
     }
     root.insert(&buttons, None);
-    Ok(PageResults { root, erase, copy })
+    Ok(PageResults { root, erase, copy, filtered_copy })
 }
 
 fn search_input(tag: u32) -> Result<Node, UiError> {
@@ -1327,7 +1337,7 @@ struct MidnightcordMessageLogger;
     enabled: false,
     description: "Historique local des modifications et suppressions des messages choisis ou affichés dans le salon actif.",
     author: "Midnightcord",
-    version: "0.1.2",
+    version: "0.1.3",
 )]
 impl Plugin for MidnightcordMessageLogger {
     async fn init() -> Result<(), String> {
@@ -1548,6 +1558,12 @@ impl Plugin for MidnightcordMessageLogger {
             if let Some((base, pin, (messages, expected))) = origin {
                 return erase_displayed_history(base, pin, tag, messages, expected).await;
             }
+            let origin = PANEL.with_borrow(|slot| {
+                let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;
+                let HistoryPin::Active(token) = panel.history.pin() else { return None; };
+                (panel.results.filtered_copy == Some(tag)).then_some((panel.tag, token))
+            });
+            if let Some((base, token)) = origin { return copy_filtered_history(base, token, tag).await; }
         }
         let selected = PANEL.with_borrow(|slot| {
             let panel = slot.as_ref()?;

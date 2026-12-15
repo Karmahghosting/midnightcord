@@ -114,6 +114,14 @@ impl Filter {
         self
     }
 
+    pub(crate) fn entries<'a>(&self, rows: &'a [Entry], message: Option<u64>, newest: bool) -> Vec<&'a Entry> {
+        let mut matches: Vec<_> = rows.iter().filter(|entry| {
+            message.is_none_or(|id| id == entry.message) && self.matches(entry)
+        }).collect();
+        if !newest { matches.reverse(); }
+        matches
+    }
+
     pub(crate) fn matches(&self, entry: &Entry) -> bool {
         if self.kind.is_some_and(|kind| entry.kind != kind)
             || (self.deleted_mentions && entry.ghost_mention.is_none())
@@ -251,6 +259,27 @@ mod tests {
         let not_author = Filter::parse(&format!("!from:{}", AUTHOR + 1)).unwrap();
         assert!(not_author.matches(&followed));
         assert!(!not_author.matches(&Entry { author: 0, ..followed }));
+    }
+
+    #[test]
+    fn full_filter_selection_keeps_scope_kind_single_message_and_order() {
+        let channel = 200_000_000_000_000_001;
+        let guild = 200_000_000_000_000_002;
+        let rows: Vec<_> = (0..32).map(|index| Entry {
+            message: MESSAGE + index,
+            author: AUTHOR + u64::from(index == 1),
+            ..entry(if index == 2 { Kind::Deleted } else { Kind::Edited })
+        }).collect();
+        let filter = Filter::parse(&format!("document from:{AUTHOR} in:{channel} guild:{guild}")).unwrap()
+            .in_scope(channel, Some(guild)).with_kind(Some(Kind::Edited));
+        let newest = filter.entries(&rows, None, true);
+        let oldest = filter.entries(&rows, None, false);
+        assert_eq!(newest.len(), 30);
+        assert_eq!(newest.first().unwrap().message, MESSAGE);
+        assert_eq!(oldest.first().unwrap().message, MESSAGE + 31);
+        assert!(filter.entries(&rows, Some(MESSAGE + 3), true) == [&rows[3]]);
+        assert!(filter.entries(&rows, Some(MESSAGE + 1), true).is_empty());
+        assert!(filter.in_scope(channel + 1, Some(guild)).entries(&rows, None, true).is_empty());
     }
 
     #[test]

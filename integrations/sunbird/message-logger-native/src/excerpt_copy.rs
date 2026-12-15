@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+use std::collections::BTreeSet;
+
 use crate::archive::MIN_SNOWFLAKE;
+use crate::excerpt::Excerpts;
 use crate::journal::{Entry, Kind};
+
+const MAX_FILTER_COPY_BYTES: usize = 32 * 1024;
 
 pub(crate) fn versions(entry: &Entry) -> [Option<&str>; 2] {
     let before = entry.before.as_deref();
@@ -18,6 +23,59 @@ pub(crate) fn identifiers(entry: &Entry) -> Option<(u64, Option<u64>)> {
         entry.message,
         (entry.author >= MIN_SNOWFLAKE).then_some(entry.author),
     ))
+}
+
+fn has_visible_text(mut text: &str) -> bool {
+    const MASKS: [&str; 3] = ["[lien masqué]", "[spoiler masqué]", "[texte sensible masqué]"];
+    loop {
+        text = text.trim_start();
+        if text.is_empty() { return false; }
+        let Some(rest) = MASKS.into_iter().find_map(|mask| text.strip_prefix(mask)) else { return true; };
+        text = rest;
+    }
+}
+
+pub(crate) fn has_filter_excerpt(entry: &Entry) -> bool {
+    entry.kind != Kind::Followed && identifiers(entry).is_some_and(|(_, author)| author.is_some())
+        && versions(entry).into_iter().flatten().any(has_visible_text)
+}
+
+pub(crate) struct FilterCopy {
+    pub(crate) text: String,
+    pub(crate) copied: usize,
+    pub(crate) eligible: usize,
+    pub(crate) authors: BTreeSet<u64>,
+}
+
+pub(crate) fn prepare_filter_copy(rows: &[Entry], excerpts: &Excerpts) -> Option<FilterCopy> {
+    let mut copy = FilterCopy { text: String::new(), copied: 0, eligible: 0, authors: BTreeSet::new() };
+    let mut limited = false;
+    for entry in rows.iter().filter(|entry| has_filter_excerpt(entry)) {
+        let [before, after] = versions(entry).map(|version| version.filter(|&text| {
+            has_visible_text(text) && excerpts.prepare(text).as_deref() == Some(text)
+        }));
+        if before.is_none() && after.is_none() { continue; }
+        copy.eligible += 1;
+        if limited { continue; }
+
+        let row = if let (Kind::Deleted, Some(text)) = (entry.kind, before) {
+            format!("Suppression\nDernier texte · {text}\n\n")
+        } else {
+            let mut row = "Modification\n".to_owned();
+            if let Some(text) = before { row.push_str(&format!("Avant · {text}\n")); }
+            if let Some(text) = after { row.push_str(&format!("Après · {text}\n")); }
+            row.push('\n');
+            row
+        };
+        if copy.text.len() + row.len() > MAX_FILTER_COPY_BYTES {
+            limited = true;
+            continue;
+        }
+        copy.text.push_str(&row);
+        copy.copied += 1;
+        copy.authors.insert(entry.author);
+    }
+    (copy.copied != 0).then_some(copy)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +143,40 @@ mod tests {
             ghost_mention: None,
             media: None,
         }
+    }
+
+    #[test]
+    fn filtered_copy_skips_followed_redacted_or_unverified_rows_without_revealing_raw_values() {
+        let excerpts = Excerpts::new().unwrap();
+        let hidden = entry(Kind::Deleted, Some("[spoiler masqué] [lien masqué]"), None);
+        let empty = entry(Kind::Deleted, None, None);
+        let followed = entry(Kind::Followed, None, Some("Brouillon de suivi"));
+        let unknown = Entry { author: 0, ..entry(Kind::Edited, Some("Auteur inconnu"), None) };
+        let unsafe_row = entry(Kind::Edited, Some("Lien https://example.invalid/path"), Some("Nouvelle version sûre"));
+        let safe = entry(Kind::Deleted, Some("Message [spoiler masqué] supprimé"), Some("Valeur hors suppression"));
+        let copy = prepare_filter_copy(&[hidden.clone(), empty.clone(), followed, unknown, unsafe_row, safe], &excerpts).unwrap();
+        assert_eq!((copy.copied, copy.eligible), (2, 2));
+        assert_eq!(copy.text, "Modification\nAprès · Nouvelle version sûre\n\nSuppression\nDernier texte · Message [spoiler masqué] supprimé\n\n");
+        assert_eq!(copy.authors, BTreeSet::from([100_000_000_000_000_002]));
+        assert!(prepare_filter_copy(&[hidden, empty], &excerpts).is_none());
+    }
+
+    #[test]
+    fn filtered_copy_counts_all_eligible_rows_and_caps_only_at_complete_unicode_entries() {
+        let excerpts = Excerpts::new().unwrap();
+        let text = "😀".repeat(220);
+        let rows: Vec<_> = (0..48).map(|index| Entry {
+            message: 100_000_000_000_000_001 + index,
+            author: 200_000_000_000_000_005 + index,
+            ..entry(Kind::Edited, Some(&text), Some(&text))
+        }).collect();
+        let copy = prepare_filter_copy(&rows, &excerpts).unwrap();
+        assert_eq!(copy.eligible, rows.len());
+        assert!(copy.copied < copy.eligible);
+        assert!(copy.text.len() <= MAX_FILTER_COPY_BYTES);
+        assert!(copy.text.ends_with("\n\n"));
+        assert_eq!(copy.text.matches("Modification\n").count(), copy.copied);
+        assert_eq!(copy.authors, rows[..copy.copied].iter().map(|row| row.author).collect());
     }
 
     #[test]
