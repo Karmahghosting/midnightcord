@@ -62,6 +62,11 @@ impl Scope {
     }
 
     pub fn can_insert(self) -> bool { self.channel.is_some() }
+
+    pub fn allows_insert(self, event: Option<Self>, foreground: Option<Self>) -> bool {
+        self.can_insert() && event == Some(self) && foreground == Some(self)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn account(self) -> u64 { self.account }
 }
@@ -468,5 +473,18 @@ mod tests {
         assert!(Scope::new(Some(0), Some(42), None).is_none());
         assert!(Scope::new(Some(101), Some(0), None).is_none());
         assert!(Scope::new(Some(101), Some(42), Some(0)).is_none());
+    }
+
+    #[test]
+    fn quick_insert_requires_the_results_event_and_current_composer_to_share_a_scope() {
+        let place = Scope::new(Some(101), Some(42), Some(7)).unwrap();
+        let switched_account = Scope::new(Some(102), Some(42), Some(7));
+        let switched_channel = Scope::new(Some(101), Some(43), Some(7));
+        let no_composer = Scope::new(Some(101), None, None).unwrap();
+        assert!(place.allows_insert(Some(place), Some(place)));
+        assert!(!place.allows_insert(Some(place), switched_account));
+        assert!(!place.allows_insert(switched_channel, Some(place)));
+        assert!(!place.allows_insert(None, Some(place)));
+        assert!(!no_composer.allows_insert(Some(no_composer), Some(no_composer)));
     }
 }

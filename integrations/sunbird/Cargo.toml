@@ -29,6 +29,7 @@ members = [
     "no-f1",
     "no-pending-count",
     "no-profile-themes",
+    "normalize-message-links",
     "notification-volume",
     "quick-mention",
     "quiet-hours",

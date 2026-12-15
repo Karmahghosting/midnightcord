@@ -12,8 +12,9 @@ use sunbird::plugin::{
     stores::{Cell, sql},
     types::Place,
     ui::{
-        Action, Align, Button, ButtonStyle, Choice, Component, Decorator, Dialog, DialogSize, MenuAction,
-        Mounted, Node, Piece, Rendered, Scroll, Space, Stack, Text, TextStyle, UiError, add_message_action,
+        Action, Align, Button, ButtonStyle, Choice, Component, Decorator, Dialog, DialogSize, Input,
+        InputStyle, MenuAction, Mounted, Node, Piece, Rendered, Scroll, Space, Stack, Text, TextStyle,
+        UiError, add_message_action,
         choose, current_place, decorate, open_dialog, toast,
     },
 };
@@ -21,9 +22,11 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 
 use crate::{
     anchors::Anchors,
+    diff::differences,
     excerpt::Excerpts,
     journal::{Entry, Journal, Kind, Revision, Version},
     message_menu_scope::Selection,
+    query::{Filter as QueryFilter, MAX_QUERY_BYTES},
     timestamp::current_civil_time,
 };
 
@@ -37,16 +40,25 @@ const IGNORE_SELF: &str = "messageLoggerIgnoreSelf";
 const IGNORE_SELF_EDITS: &str = "messageLoggerIgnoreSelfEdits";
 const ALLOW_PRIVATE: &str = "messageLoggerAllowPrivate";
 const INLINE_EDITS: &str = "messageLoggerInlineEdits";
+const SHOW_DIFFS: &str = "messageLoggerShowEditDiffs";
 const TITLE: &str = "Journal des messages";
 const MENU: u32 = 1;
 const REMOVE: u32 = 2;
 const WATCH: u32 = u32::MAX;
 const CAPTURE: u32 = u32::MAX - 1;
+const FILTER_VIEW: u32 = u32::MAX - 2;
+const TAG_STRIDE: u32 = 16;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
 const NEXT_PAGE: u32 = 3;
 const PREVIOUS: u32 = 4;
 const SHOW_ALL: u32 = 5;
+const QUERY_FIELD: u32 = 6;
+const QUERY_CLEAR: u32 = 7;
+const KIND_ALL: u32 = 8;
+const KIND_EDITED: u32 = 9;
+const KIND_DELETED: u32 = 10;
+const SORT: u32 = 11;
 const PAGE_SIZE: usize = 6;
 const VERIFY_INTERVAL: u64 = 5_000;
 const ROOM: &str = concat!(
@@ -115,11 +127,40 @@ struct Consent {
     message: Option<u64>,
 }
 
+#[derive(Clone)]
+struct View {
+    message: Option<u64>,
+    kind: Option<Kind>,
+    query: Option<String>,
+    newest: bool,
+    page: usize,
+}
+
+impl View {
+    fn new(message: Option<u64>) -> Self {
+        Self { message, kind: None, query: Some(String::new()), newest: true, page: 0 }
+    }
+
+    fn set_query(&mut self, value: String) {
+        self.query = (value.len() <= MAX_QUERY_BYTES).then_some(value);
+        self.page = 0;
+    }
+}
+
 struct Panel {
     tag: u32,
     session: u32,
-    page: usize,
-    message: Option<u64>,
+    view: View,
+    pending: bool,
+    refreshing: bool,
+    force_verify: bool,
+    displayed_kind: Option<Kind>,
+    root: Node,
+    search: Node,
+    query: Node,
+    query_tag: u32,
+    kinds: [Node; 3],
+    results: Node,
     _mount: Mounted,
 }
 
@@ -141,7 +182,7 @@ thread_local! {
 
 fn next_tag() -> Option<u32> {
     let current = NEXT.get();
-    NEXT.set(current.checked_add(8).filter(|tag| *tag < CAPTURE)?);
+    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < FILTER_VIEW)?);
     Some(current)
 }
 
@@ -301,11 +342,15 @@ fn label(tag: u32, text: String, style: TextStyle) -> Result<Node, UiError> {
     Node::create(tag, &Component::Text(Text { value: text, style, color: None }))
 }
 
-fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
-    Node::create(tag, &Component::Button(Button { label: label.to_owned(), icon: None, style, active: false, disabled: false }))
+fn button_style(label: &str, style: ButtonStyle, active: bool) -> Component {
+    Component::Button(Button { label: label.to_owned(), icon: None, style, active, disabled: false })
 }
 
-fn lines(tag: u32, list: &Node, entry: &Entry) -> Result<(), UiError> {
+fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
+    Node::create(tag, &button_style(label, style, false))
+}
+
+fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool) -> Result<(), UiError> {
     let at = current_civil_time(entry.at, 0).map(|time| format!("{time} UTC")).unwrap_or_default();
     let summary = match entry.kind {
         Kind::Followed => "Message suivi",
@@ -314,11 +359,23 @@ fn lines(tag: u32, list: &Node, entry: &Entry) -> Result<(), UiError> {
     };
     let row = Node::create(tag, &Component::Column(Stack { gap: Space::Xs, align: Align::Stretch, wrap: false }))?;
     row.insert(&label(tag, format!("{summary} · {at}"), TextStyle::Label)?, None);
-    row.insert(&label(tag, format!("Message {}", entry.message), TextStyle::Muted)?, None);
+    row.insert(&label(tag, format!("Message {} · Auteur {}", entry.message, entry.author), TextStyle::Muted)?, None);
     match entry.kind {
         Kind::Edited => {
             if let Some(before) = &entry.before { row.insert(&label(tag, format!("Avant · {before}"), TextStyle::Muted)?, None); }
             if let Some(after) = &entry.after { row.insert(&label(tag, format!("Après · {after}"), TextStyle::Body)?, None); }
+            if show_diffs {
+                if let Some(changes) = entry.before.as_deref().zip(entry.after.as_deref())
+                    .and_then(|(before, after)| differences(before, after))
+                {
+                    if !changes.removed.is_empty() {
+                        row.insert(&label(tag, format!("Retiré · {}", changes.removed), TextStyle::Label)?, None);
+                    }
+                    if !changes.added.is_empty() {
+                        row.insert(&label(tag, format!("Ajouté · {}", changes.added), TextStyle::Label)?, None);
+                    }
+                }
+            }
         }
         Kind::Followed => {
             if let Some(body) = &entry.after { row.insert(&label(tag, body.clone(), TextStyle::Body)?, None); }
@@ -371,7 +428,91 @@ fn invalidate_history(token: u32, changed: Option<u64>) {
     for id in redraws { redraw(Some(id)); }
 }
 
-async fn show(request: usize, message: Option<u64>) {
+const KINDS: [(u32, Option<Kind>, &str); 3] = [
+    (KIND_ALL, None, "Tout"),
+    (KIND_EDITED, Some(Kind::Edited), "Modifications"),
+    (KIND_DELETED, Some(Kind::Deleted), "Suppressions"),
+];
+
+fn results(tag: u32, session: u32, view: &mut View) -> Result<Node, UiError> {
+    let filter = view.query.as_deref().and_then(QueryFilter::parse).map(|filter| filter.with_kind(view.kind));
+    let mut matching = SESSION.with_borrow(|slot| {
+        let session = slot.as_ref().filter(|active| active.token == session)?;
+        let Some(filter) = &filter else { return Some(Vec::new()); };
+        Some(session.journal.entries.iter().filter(|entry| {
+            view.message.is_none_or(|id| id == entry.message) && filter.matches(entry)
+        }).cloned().collect::<Vec<_>>())
+    }).ok_or(UiError::Refused)?;
+    if !view.newest { matching.reverse(); }
+    let count = matching.len();
+    let pages = count.div_ceil(PAGE_SIZE).max(1);
+    view.page = view.page.min(pages - 1);
+    let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
+    let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
+    let summary = if filter.is_none() {
+        "Recherche invalide. Vérifie les filtres et les dates.".to_owned()
+    } else if count == 0 {
+        "Aucune entrée ne correspond à la recherche.".to_owned()
+    } else {
+        format!("{count} {} · Page {} sur {pages}", if count == 1 { "entrée" } else { "entrées" }, view.page + 1)
+    };
+    root.insert(&label(tag, summary, TextStyle::Muted)?, None);
+    if count > 0 {
+        let show_diffs = enabled(SHOW_DIFFS);
+        for entry in matching.iter().skip(view.page * PAGE_SIZE).take(PAGE_SIZE) { lines(tag, &list, entry, show_diffs)?; }
+        root.insert(&list, None);
+    }
+    let buttons = Node::create(tag, &Component::Row(Stack { gap: Space::Sm, align: Align::Center, wrap: true }))?;
+    if view.page > 0 { buttons.insert(&button(tag + PREVIOUS, "Précédent", ButtonStyle::Ghost)?, None); }
+    if view.page + 1 < pages { buttons.insert(&button(tag + NEXT_PAGE, "Suivant", ButtonStyle::Ghost)?, None); }
+    if view.message.is_some() { buttons.insert(&button(tag + SHOW_ALL, "Tous les messages", ButtonStyle::Ghost)?, None); }
+    if count > 1 {
+        let order = if view.newest { "Plus anciens d’abord" } else { "Plus récents d’abord" };
+        buttons.insert(&button(tag + SORT, order, ButtonStyle::Ghost)?, None);
+    }
+    buttons.insert(&button(tag + REFRESH, "Actualiser", ButtonStyle::Secondary)?, None);
+    buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
+    root.insert(&buttons, None);
+    Ok(root)
+}
+
+fn search_input(tag: u32) -> Result<Node, UiError> {
+    Node::create(tag, &Component::Input(Input {
+        initial: String::new(), placeholder: "Rechercher un texte, from:ID ou message:ID".to_owned(),
+        style: InputStyle::Search, multiline: false,
+    }))
+}
+
+fn mount_panel(tag: u32, session: u32, mut view: View) -> Result<Panel, UiError> {
+    let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
+    let search = Node::create(tag, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: false }))?;
+    let query_tag = tag + QUERY_FIELD;
+    let query = search_input(query_tag)?;
+    search.insert(&query, None);
+    search.insert(&button(tag + QUERY_CLEAR, "Effacer la recherche", ButtonStyle::Ghost)?, None);
+    root.insert(&search, None);
+    let choices = Node::create(tag, &Component::Row(Stack { gap: Space::Sm, align: Align::Center, wrap: true }))?;
+    let mut kinds = Vec::new();
+    for (offset, kind, title) in KINDS {
+        let item = Node::create(tag + offset, &button_style(title, ButtonStyle::Pill, view.kind == kind))?;
+        choices.insert(&item, None);
+        kinds.push(item);
+    }
+    let kinds = kinds.try_into().map_err(|_| UiError::Failed)?;
+    root.insert(&choices, None);
+    let results = results(tag, session, &mut view)?;
+    root.insert(&results, None);
+    let mounted = open_dialog(&Dialog {
+        title: TITLE.to_owned(), subtitle: Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned()),
+        size: DialogSize::Medium,
+    }, &root, None)?;
+    Ok(Panel {
+        tag, session, displayed_kind: view.kind, view, pending: false, refreshing: false, force_verify: false,
+        root, search, query, query_tag, kinds, results, _mount: mounted,
+    })
+}
+
+async fn show(message: Option<u64>) {
     let Some((token, scope)) = current(None) else {
         return toast("Choisis un message à suivre depuis son menu dans la conversation active.");
     };
@@ -381,42 +522,93 @@ async fn show(request: usize, message: Option<u64>) {
     if VIEW_REQUEST.get() != Some(tag) || current(Some(token)).is_none() { return; }
     if !verified { return stop(); }
     mark_verified(token);
-    let Some((page, pages, rows)) = SESSION.with_borrow(|slot| {
-        let journal = &slot.as_ref()?.journal;
-        let entries = journal.entries.iter().filter(|entry| message.is_none_or(|id| id == entry.message));
-        let pages = entries.clone().count().div_ceil(PAGE_SIZE).max(1);
-        let page = request.min(pages - 1);
-        Some((page, pages, entries.skip(page * PAGE_SIZE).take(PAGE_SIZE).cloned().collect::<Vec<_>>()))
-    }) else { return; };
     PANEL.take();
-    let mounted = (|| {
-        let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
-        let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
-        for entry in &rows { lines(tag, &list, entry)?; }
-        if rows.is_empty() {
-            list.insert(&label(tag, "Aucune entrée dans ce journal.".to_owned(), TextStyle::Muted)?, None);
-        }
-        root.insert(&list, None);
-        let buttons = Node::create(tag, &Component::Row(Stack { gap: Space::Sm, align: Align::Center, wrap: true }))?;
-        if page > 0 { buttons.insert(&button(tag + PREVIOUS, "Précédent", ButtonStyle::Ghost)?, None); }
-        if page + 1 < pages { buttons.insert(&button(tag + NEXT_PAGE, "Suivant", ButtonStyle::Ghost)?, None); }
-        if message.is_some() { buttons.insert(&button(tag + SHOW_ALL, "Tous les messages", ButtonStyle::Ghost)?, None); }
-        buttons.insert(&button(tag + REFRESH, "Actualiser", ButtonStyle::Secondary)?, None);
-        buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
-        root.insert(&buttons, None);
-        open_dialog(&Dialog {
-            title: TITLE.to_owned(), subtitle: Some(format!("{} · Page {} sur {pages}",
-                if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }, page + 1)),
-            size: DialogSize::Medium,
-        }, &root, None)
-    })();
-    match mounted {
-        Ok(dialog) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => {
-            PANEL.set(Some(Panel { tag, session: token, page, message, _mount: dialog }));
-        }
+    match mount_panel(tag, token, View::new(message)) {
+        Ok(panel) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => PANEL.set(Some(panel)),
         Ok(_) => {}
         Err(_) => toast("Impossible d’afficher le journal dans ce client."),
     }
+}
+
+fn update_view(tag: u32, force_verify: bool, update: impl FnOnce(&mut Panel)) {
+    let schedule = PANEL.with_borrow_mut(|slot| {
+        let Some(panel) = slot.as_mut().filter(|panel| panel.tag == tag) else { return false; };
+        update(panel);
+        let schedule = !panel.pending && !panel.refreshing;
+        panel.pending = true;
+        panel.force_verify |= force_verify;
+        schedule
+    });
+    if schedule { defer(FILTER_VIEW, u64::from(tag)); }
+}
+
+fn clear_search(tag: u32) {
+    let Some(query_tag) = next_tag() else { return; };
+    let Ok(input) = search_input(query_tag) else { return toast("Impossible d’effacer le champ de recherche."); };
+    update_view(tag, false, |panel| {
+        panel.search.insert(&input, Some(&panel.query));
+        panel.search.remove(&panel.query);
+        panel.query = input;
+        panel.query_tag = query_tag;
+        panel.view.set_query(String::new());
+    });
+}
+
+fn refresh_visible_history(session: u32, message: u64) {
+    let tag = PANEL.with_borrow(|slot| {
+        let panel = slot.as_ref().filter(|panel| panel.session == session)?;
+        panel.view.message.is_none_or(|selected| selected == message).then_some(panel.tag)
+    });
+    if let Some(tag) = tag { update_view(tag, false, |_| {}); }
+}
+
+async fn refresh_view(tag: u32) {
+    let request = PANEL.with_borrow_mut(|slot| {
+        let panel = slot.as_mut().filter(|panel| panel.tag == tag && panel.pending && !panel.refreshing)?;
+        panel.refreshing = true;
+        Some((panel.session, panel.force_verify))
+    });
+    let Some((token, force)) = request else { return; };
+    let Some((_, scope)) = current(Some(token)) else { return; };
+    let at = now();
+    let fresh = SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| {
+        at >= session.verified_at && at - session.verified_at < VERIFY_INTERVAL
+    }));
+    if force || !fresh {
+        let verified = room_is_verified(scope).await;
+        let same_panel = PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.tag == tag));
+        if !same_panel || current(Some(token)) != Some((token, scope)) { return; }
+        if !verified { return stop(); }
+        mark_verified(token);
+    }
+    let view = PANEL.with_borrow(|slot| {
+        slot.as_ref().filter(|panel| panel.tag == tag).map(|panel| panel.view.clone())
+    });
+    let Some(mut view) = view else { return; };
+    let Ok(updated) = results(tag, token, &mut view) else {
+        close_view();
+        return toast("Impossible d’actualiser le journal.");
+    };
+    if current(Some(token)) != Some((token, scope)) { return; }
+    PANEL.with_borrow_mut(|slot| {
+        if let Some(panel) = slot.as_mut().filter(|panel| panel.tag == tag) {
+            if panel.displayed_kind != view.kind {
+                for ((_, kind, title), node) in KINDS.into_iter().zip(&panel.kinds) {
+                    if (kind == panel.displayed_kind) != (kind == view.kind) {
+                        let _ = node.update(&button_style(title, ButtonStyle::Pill, view.kind == kind));
+                    }
+                }
+                panel.displayed_kind = view.kind;
+            }
+            panel.root.insert(&updated, Some(&panel.results));
+            panel.root.remove(&panel.results);
+            panel.results = updated;
+            panel.view = view;
+            panel.pending = false;
+            panel.refreshing = false;
+            panel.force_verify = false;
+        }
+    });
 }
 
 fn choice(label: &str) -> Choice { Choice { label: label.to_owned(), icon: None, danger: false } }
@@ -485,7 +677,7 @@ async fn change_inline() {
 }
 
 async fn track_room() {
-    if current(None).is_some() && tracking_room() { return show(0, None).await; }
+    if current(None).is_some() && tracking_room() { return show(None).await; }
     if CONSENT.get().is_some() { return; }
     if !enabled(EDITS) && !enabled(DELETES) { return toast("Active le suivi des modifications ou des suppressions."); }
     let Some((owner, place)) = foreground() else { return toast("Ouvre un salon textuel ou une conversation privée autorisée."); };
@@ -612,7 +804,7 @@ async fn follow(message: &Message, selected: Selected) {
             Some(session.token)
         });
         if let Some(token) = token { invalidate_history(token, None); }
-        return show(0, Some(selected.selection.message)).await;
+        return show(Some(selected.selection.message)).await;
     }
     if CONSENT.get().is_some() { return; }
     if !enabled(EDITS) && !enabled(DELETES) { return toast("Active le suivi des modifications ou des suppressions."); }
@@ -669,7 +861,7 @@ async fn follow(message: &Message, selected: Selected) {
     });
     if let Some(token) = added {
         invalidate_history(token, None);
-        show(0, Some(selected.selection.message)).await;
+        show(Some(selected.selection.message)).await;
     }
 }
 
@@ -719,6 +911,7 @@ async fn observe(tag: u32, scope: Scope, message: u64, author_hint: Option<u64>,
     });
     if invalid { close_view(); }
     invalidate_history(tag, changed.then_some(message));
+    if changed && !invalid { refresh_visible_history(tag, message); }
 }
 
 fn setting(key: &str, title: &str, kind: SettingKind) -> Spec {
@@ -750,6 +943,7 @@ impl Plugin for MidnightcordMessageLogger {
             switch(IGNORE_SELF_EDITS, "Ignorer mes propres modifications", false),
             switch(ALLOW_PRIVATE, "Autoriser le journal dans mes messages privés", false),
             switch(INLINE_EDITS, "Afficher les anciennes versions sous les messages", false),
+            switch(SHOW_DIFFS, "Afficher les différences des modifications", false),
             setting(TRACK_ROOM, "Suivre les messages visibles de ce salon", SettingKind::Button(None)),
             setting(OPEN, "Ouvrir le journal des messages", SettingKind::Button(None)),
             setting(CLEAR, "Arrêter et effacer le journal", SettingKind::Button(None)),
@@ -764,12 +958,19 @@ impl Plugin for MidnightcordMessageLogger {
     }
 
     async fn setting_changed(key: String, _value: Value) {
-        if key == INLINE_EDITS { change_inline().await; } else { stop(); }
+        match key.as_str() {
+            INLINE_EDITS => change_inline().await,
+            SHOW_DIFFS => {
+                let tag = PANEL.with_borrow(|slot| slot.as_ref().map(|panel| panel.tag));
+                if let Some(tag) = tag { update_view(tag, false, |_| {}); }
+            }
+            _ => stop(),
+        }
     }
 
     async fn setting_pressed(key: String) {
         match key.as_str() {
-            OPEN => show(0, None).await,
+            OPEN => show(None).await,
             TRACK_ROOM => track_room().await,
             CLEAR => stop(),
             _ => {}
@@ -842,6 +1043,10 @@ impl Plugin for MidnightcordMessageLogger {
     async fn deferred(tag: u32, id: u64) {
         let Ok(token) = u32::try_from(id) else { return; };
         if tag == CAPTURE { return capture_anchors(token).await; }
+        if tag == FILTER_VIEW {
+            sleep(80).await;
+            return refresh_view(token).await;
+        }
         if tag != WATCH || current(Some(token)).is_none() { return; }
         sleep(1_000).await;
         let Some((_, scope)) = current(Some(token)) else { return; };
@@ -856,8 +1061,13 @@ impl Plugin for MidnightcordMessageLogger {
             if !verified { return stop(); }
             mark_verified(token);
         }
-        // Recover queued draws if the host could not accept an earlier defer.
+        // Recover work if the host could not accept an earlier defer.
         capture_anchors(token).await;
+        let waiting_view = PANEL.with_borrow(|slot| {
+            let panel = slot.as_ref().filter(|panel| panel.session == token && panel.pending && !panel.refreshing)?;
+            Some(panel.tag)
+        });
+        if let Some(tag) = waiting_view { refresh_view(tag).await; }
         if current(Some(token)).is_some() { defer(WATCH, id); }
     }
 
@@ -884,18 +1094,34 @@ impl Plugin for MidnightcordMessageLogger {
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
         let selected = PANEL.with_borrow(|slot| {
             let panel = slot.as_ref()?;
-            Some((tag.checked_sub(panel.tag).filter(|offset| *offset < 8)?, panel.session, panel.page, panel.message))
+            let offset = if tag == panel.query_tag {
+                QUERY_FIELD
+            } else {
+                tag.checked_sub(panel.tag).filter(|offset| *offset < TAG_STRIDE && *offset != QUERY_FIELD)?
+            };
+            Some((offset, panel.session, panel.tag))
         });
-        let Some((offset, session, page, message)) = selected else { return; };
+        let Some((offset, session, base)) = selected else { return; };
         if current(Some(session)).is_none() { return; }
-        if offset == 0 && matches!(&event, UiEvent::Dismissed) { close_view(); }
-        if !matches!(&event, UiEvent::Press) { return; }
-        match offset {
-            REFRESH => show(0, message).await,
-            NEXT_PAGE => show(page + 1, message).await,
-            PREVIOUS => show(page.saturating_sub(1), message).await,
-            SHOW_ALL => show(0, None).await,
-            STOP => stop(),
+        match event {
+            UiEvent::Dismissed if offset == 0 => close_view(),
+            UiEvent::Input(value) | UiEvent::Submit(value) if offset == QUERY_FIELD => {
+                update_view(base, false, |panel| panel.view.set_query(value));
+            }
+            UiEvent::Press => match offset {
+                STOP => stop(),
+                REFRESH => update_view(base, true, |_| {}),
+                NEXT_PAGE => update_view(base, false, |panel| panel.view.page = panel.view.page.saturating_add(1)),
+                PREVIOUS => update_view(base, false, |panel| panel.view.page = panel.view.page.saturating_sub(1)),
+                SHOW_ALL => update_view(base, false, |panel| { panel.view.message = None; panel.view.page = 0; }),
+                QUERY_CLEAR => clear_search(base),
+                SORT => update_view(base, false, |panel| { panel.view.newest = !panel.view.newest; panel.view.page = 0; }),
+                offset => {
+                    if let Some((_, kind, _)) = KINDS.into_iter().find(|(kind_tag, _, _)| *kind_tag == offset) {
+                        update_view(base, false, |panel| { panel.view.kind = kind; panel.view.page = 0; });
+                    }
+                }
+            },
             _ => {}
         }
     }

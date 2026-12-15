@@ -37,6 +37,7 @@ pub(crate) enum Kind { Followed, Edited, Deleted }
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) message: u64,
+    pub(crate) author: u64,
     pub(crate) at: u64,
     pub(crate) kind: Kind,
     pub(crate) before: Option<String>,
@@ -78,7 +79,7 @@ impl Journal {
     pub(crate) fn follow(&mut self, message: u64, author: u64, version: Version, now: u64) -> bool {
         if !self.current(now) || self.tracked.contains_key(&message) || !self.has_capacity() { return false; }
         self.excluded.remove(&message);
-        self.add(Entry { message, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone() });
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after: version.excerpt.clone() });
         self.tracked.insert(message, Tracked { author, latest: version, deleted: false, pending: None, rendered_at: None });
         true
     }
@@ -111,7 +112,8 @@ impl Journal {
         let Some(tracked) = self.tracked.get_mut(&message).filter(|tracked| !tracked.deleted) else { return; };
         if tracked.rendered_at.take().is_none() { return; }
         let after = tracked.latest.excerpt.clone();
-        self.add(Entry { message, at: now, kind: Kind::Followed, before: None, after });
+        let author = tracked.author;
+        self.add(Entry { message, author, at: now, kind: Kind::Followed, before: None, after });
     }
 
     pub(crate) fn author(&self, message: u64) -> Option<u64> {
@@ -163,7 +165,8 @@ impl Journal {
         let before = std::mem::replace(&mut tracked.latest, version);
         if record {
             let after = tracked.latest.excerpt.clone();
-            self.add(Entry { message, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
+            let author = tracked.author;
+            self.add(Entry { message, author, at: expected.0, kind: Kind::Edited, before: before.excerpt, after });
         }
         true
     }
@@ -176,7 +179,8 @@ impl Journal {
         if !absent { return false; }
         tracked.deleted = true;
         let before = tracked.latest.excerpt.take();
-        self.add(Entry { message, at, kind: Kind::Deleted, before, after: None });
+        let author = tracked.author;
+        self.add(Entry { message, author, at, kind: Kind::Deleted, before, after: None });
         true
     }
 

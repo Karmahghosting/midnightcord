@@ -17,6 +17,12 @@ mod excerpt;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod journal;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+mod query;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod diff;
+
 #[cfg(target_arch = "wasm32")]
 #[path = "../../message-menu-scope.rs"]
 mod message_menu_scope;

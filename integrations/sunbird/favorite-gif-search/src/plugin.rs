@@ -23,7 +23,7 @@ use sunbird::plugin::{
     types::{Icon, Place},
     ui::{
         Align, Button, ButtonStyle, Choice as MenuChoice, Component, GifAction, Image, Input,
-        InputStyle, Mounted, Node, PickedGif, Space, Stack, Text, TextStyle, UiError,
+        InputStyle, Mounted, Node, PickedGif, Scroll, Space, Stack, Text, TextStyle, Toggle, UiError,
         add_gif_action, choose, copy, current_place, insert_composer, mount, open_page, open_url, toast,
     },
 };
@@ -41,6 +41,7 @@ const RESET_BUTTON: &str = "favoriteGifSearchResetFolders";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
 const LIVE_SEARCH: &str = "favoriteGifSearchLive";
+const INSERT_ON_CLICK: &str = "favoriteGifSearchInsertOnClick";
 const FOLDER_SORT: &str = "favoriteGifSearchFolderSort";
 const FOLDER_DESCENDING: &str = "favoriteGifSearchFolderDescending";
 const REFRESH_RESULTS: u32 = 1;
@@ -81,6 +82,7 @@ const REFRESH_FOLDER_INFO: u32 = 46;
 const REMOVE_MISSING: u32 = 47;
 const OPEN_RESET: u32 = 48;
 const CONFIRM_RESET: u32 = 49;
+const TOGGLE_INSERT_ON_CLICK: u32 = 50;
 const FAVORITES_WRITE_ERROR: &str = "Impossible de vérifier les GIF favoris avant de modifier le dossier.";
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
@@ -130,6 +132,7 @@ struct Browser {
     mode: Mode,
     previews: bool,
     live_search: bool,
+    insert_on_click: bool,
     offset: usize,
     selection: Option<usize>,
     folders: Option<Folders>,
@@ -281,7 +284,7 @@ fn add_button(root: &Node, tag: u32, text: &str) -> Result<(), UiError> {
     Ok(())
 }
 
-fn add_image(root: &Node, gif: &Gif, width: u32, height: u32) {
+fn add_image(root: &Node, gif: &Gif, width: u32, height: u32) -> bool {
     // The host can independently refuse this preview's domain. A text result
     // remains usable without the image grant.
     if let Some(image) = gif.thumbnail(width, height)
@@ -290,6 +293,9 @@ fn add_image(root: &Node, gif: &Gif, width: u32, height: u32) {
         }))
     {
         root.insert(&node, None);
+        true
+    } else {
+        false
     }
 }
 
@@ -306,6 +312,7 @@ impl Browser {
             scope, library_available, collection, matches, term: String::new(), search_draft: Some(String::new()), name_draft: None,
             mode, previews: !matches!(get(PREVIEWS), Value::Switch(false)),
             live_search: !matches!(get(LIVE_SEARCH), Value::Switch(false)),
+            insert_on_click: matches!(get(INSERT_ON_CLICK), Value::Switch(true)),
             folder_sort: match get(FOLDER_SORT) {
                 Value::Text(value) => SortBy::from_setting(&value),
                 _ => SortBy::default(),
@@ -462,6 +469,11 @@ impl Browser {
             style: InputStyle::Search, multiline: false,
         }))?, None);
         add_button(&root, tag + SEARCH_NOW, "Rechercher")?;
+        if self.scope.can_insert() && !self.collection.is_empty() {
+            root.insert(&Node::create(tag + TOGGLE_INSERT_ON_CLICK, &Component::Toggle(Toggle {
+                label: "Insérer au clic".to_owned(), on: self.insert_on_click,
+            }))?, None);
+        }
         let valid = self.search_draft.as_deref().and_then(search::query).is_some();
         let results = self.render_results(valid.then_some((&self.matches, self.offset, self.term.as_str())))?;
         root.insert(&results.node, None);
@@ -506,11 +518,28 @@ impl Browser {
         node.insert(&label(&summary, TextStyle::Muted)?, None);
         let visible = matches.iter().skip(offset).take(limit);
         let rows = visible.len();
+        let gallery = if self.previews && rows != 0 {
+            Node::create(0, &Component::Scroll(Scroll { columns: 2, max_height: Some(296) })).ok()
+        } else { None };
         for (row, &index) in visible.enumerate() {
             let gif = &self.collection[index];
-            if self.previews { add_image(&node, gif, 144, 96); }
-            add_button(&node, base + FIRST_ROW + row as u32, &gif.label())?;
+            let tag = base + FIRST_ROW + row as u32;
+            let name = gif.label();
+            if let Some(gallery) = &gallery {
+                let tile = column(0)?;
+                if !add_image(&tile, gif, 144, 96) {
+                    tile.insert(&label("Aperçu indisponible", TextStyle::Muted)?, None);
+                }
+                let mut caption: String = name.chars().take(36).collect();
+                if caption.len() < name.len() { caption.push('…'); }
+                add_button(&tile, tag, &caption)?;
+                gallery.insert(&tile, None);
+            } else {
+                if self.previews { add_image(&node, gif, 144, 96); }
+                add_button(&node, tag, &name)?;
+            }
         }
+        if let Some(gallery) = gallery { node.insert(&gallery, None); }
         if offset > 0 { add_button(&node, base + PREVIOUS, "Précédente")?; }
         if offset + limit < count { add_button(&node, base + NEXT, "Suivante")?; }
         Ok(RenderedResults { tags: ResultTags { base, rows }, node, valid: true })
@@ -1312,6 +1341,18 @@ fn confirm_folder_reset(mut browser: Browser, return_offset: Option<usize>) {
     present(browser);
 }
 
+fn insert_favorite(browser: Browser, index: usize, event_place: Place) {
+    let scope = browser.scope;
+    let event = scope_for(event_place);
+    if !scope.allows_insert(event, active_scope()) { return BROWSER.set(Some(browser)); }
+    let Some(gif) = browser.collection.get(index) else { return BROWSER.set(Some(browser)); };
+    let text = format!("{} ", gif.url());
+    drop(browser);
+    if scope.allows_insert(event, active_scope()) && insert_composer(&text).is_err() {
+        toast("Impossible d’insérer le GIF dans ce brouillon.");
+    }
+}
+
 async fn dispatch(tag: u32, event: Event, place: Place) {
     if LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag))
         && matches!(event, Event::Dismissed)
@@ -1420,6 +1461,9 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
             browser.search_draft = bounded_draft(&value);
             return refresh_search_panel(browser);
         }
+        (TOGGLE_INSERT_ON_CLICK, Event::Toggled(on)) if searching && scope_for(place) == Some(browser.scope) => {
+            browser.insert_on_click = on && browser.scope.can_insert();
+        }
         (FOLDERS, Event::Press) if browser.selection.is_none() => browser.management = Some(FolderPage::List(0)),
         (SHOW_ALL, Event::Press) if browser.selection.is_none() && browser.folder.is_some() => {
             browser.folder = None;
@@ -1459,20 +1503,18 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
         }
         (BACK, Event::Press) if browser.selection.is_some() => browser.selection = None,
         (row, Event::Press) if browser.selection.is_none() && (FIRST_ROW..FIRST_ROW + browser.page_size() as u32).contains(&row) => {
-            browser.selection = browser.matches.get(browser.offset + (row - FIRST_ROW) as usize).copied();
+            let Some(index) = browser.matches.get(browser.offset + (row - FIRST_ROW) as usize).copied()
+                else { return BROWSER.set(Some(browser)); };
+            if browser.insert_on_click && browser.scope.can_insert() { return insert_favorite(browser, index, place); }
+            browser.selection = Some(index);
         }
-        (action @ (INSERT | COPY | OPEN_PREVIEW), Event::Press) => {
+        (INSERT, Event::Press) => {
+            let Some(index) = browser.selection else { return BROWSER.set(Some(browser)); };
+            return insert_favorite(browser, index, place);
+        }
+        (action @ (COPY | OPEN_PREVIEW), Event::Press) => {
             let Some(gif) = browser.selection.map(|index| &browser.collection[index]) else { return BROWSER.set(Some(browser)); };
             match action {
-                INSERT if browser.scope.can_insert() && scope_for(place) == Some(browser.scope) => {
-                    let text = format!("{} ", gif.url());
-                    let scope = browser.scope;
-                    drop(browser);
-                    if active_scope() == Some(scope) && insert_composer(&text).is_err() {
-                        toast("Impossible d’insérer le GIF dans ce brouillon.");
-                    }
-                    return;
-                }
                 COPY => { copy(gif.url()); toast("Lien du GIF copié."); }
                 OPEN_PREVIEW => {
                     if let Some(url) = gif.preview_url() && open_url(url).is_err() {
@@ -1537,6 +1579,11 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 description: None, kind: Kind::Switch(SwitchSpec { default: true, holds: None }),
             },
             Spec {
+                key: INSERT_ON_CLICK.to_owned(), title: "Insérer au clic dans les résultats GIF".to_owned(),
+                description: Some("Clique sur un résultat pour insérer le GIF dans le brouillon. Désactive « Insérer au clic » dans la recherche pour rouvrir les fiches.".to_owned()),
+                kind: Kind::Switch(SwitchSpec { default: false, holds: None }),
+            },
+            Spec {
                 key: FOLDER_SORT.to_owned(), title: "Trier les dossiers GIF par".to_owned(),
                 description: None, kind: Kind::Select(Select {
                     options: [
@@ -1575,7 +1622,7 @@ impl Plugin for MidnightcordFavoriteGifSearch {
 
     async fn setting_changed(key: String, _value: Value) {
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON | PICKER_FOLDER_ACTION | MODE | PREVIEWS
-            | LIVE_SEARCH | FOLDER_SORT | FOLDER_DESCENDING) { close(); }
+            | LIVE_SEARCH | INSERT_ON_CLICK | FOLDER_SORT | FOLDER_DESCENDING) { close(); }
         if matches!(key.as_str(), PICKER_BUTTON | PICKER_FOLDERS_BUTTON) { picker_buttons(); }
         if matches!(key.as_str(), PICKER_FOLDER_ACTION | PICKER_COPY_ACTION) { picker_gif_actions(); }
     }
