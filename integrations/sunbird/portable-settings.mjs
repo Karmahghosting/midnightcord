@@ -65,6 +65,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     LastActive: "lastActiveEnabled",
     LastSeen: "lastSeenEnabled",
     FastPing: "fastPingEnabled",
+    FrequentQuickSwitcher: "frequentQuickSwitcherEnabled",
     KeywordNotify: "keywordNotifyEnabled",
     AnonymiseFileNames: "anonymiseFileNamesEnabled",
     AntiNickname: "antiNicknameEnabled",

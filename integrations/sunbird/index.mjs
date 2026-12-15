@@ -26,6 +26,7 @@ import { registerDearrow } from "./dearrow.mts";
 import { registerDeclutter } from "./declutter.mts";
 import { registerDisableCallIdle } from "./disable-call-idle.mts";
 import { registerFontLoader } from "./font-loader.mts";
+import { registerFrequentQuickSwitcher } from "./frequent-quick-switcher.mts";
 import { registerGifConvertor } from "./gif-convertor.mts";
 import { registerGifTeams } from "./gif-teams.mts";
 import { registerGoogleThat } from "./google-that.mts";
@@ -384,6 +385,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(avatarViewer, "viewIconsNativeViewerEnabled");
     const windowTitle = registerWindowTitle(pluginHost, preferences.Title);
     addModule(windowTitle);
+    const frequentQuickSwitcher = typeof registerDesktopTools === "function" ? registerFrequentQuickSwitcher({
+        ...pluginHost, discord: host.discord, stores: host.stores
+    }, preferences.FrequentQuickSwitcher) : undefined;
+    addModule(frequentQuickSwitcher, "frequentQuickSwitcherEnabled");
     const moreCommands = registerMoreCommands({
         ...pluginHost, ...(enableNativeGifSharing && { discord: host.discord, stores: host.stores })
     }, preferences.MoreCommands);
@@ -540,6 +545,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     spotifyVoicePlayback?.refresh();
     avatarViewer?.refresh();
     windowTitle?.refresh();
+    frequentQuickSwitcher?.refresh();
     messageColors?.refresh();
     imageLink?.refresh();
     betterGifAltText?.refresh();
