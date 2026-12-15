@@ -36,6 +36,21 @@ export const wasmSettingsProviders = [
         fields: [switchSetting("enabled", "sunbirdPlainFolderIconEnabled", "Afficher une icône simple sur les dossiers fermés")]
     },
     {
+        id: "Midnightcord-BetterFolders",
+        package: "midnightcord-better-folders",
+        plugin: "BetterFolders",
+        title: "Navigation des dossiers",
+        consentLabel: "les réglages de navigation des dossiers",
+        fields: [
+            switchSetting("sidebar", "sunbirdBetterFoldersSidebar", "Barre latérale des dossiers"),
+            switchSetting("closeAllFolders", "sunbirdBetterFoldersCloseOutside", "Fermer les dossiers hors de leurs serveurs", false),
+            switchSetting("closeAllHomeButton", "sunbirdBetterFoldersCloseOnHome", "Fermer les dossiers en cliquant sur Accueil", false),
+            switchSetting("closeOthers", "sunbirdBetterFoldersCloseOthers", "Fermer les autres dossiers", false),
+            switchSetting("closeServerFolder", "sunbirdBetterFoldersCloseSelected", "Fermer le dossier après avoir choisi un serveur", false),
+            switchSetting("forceOpen", "sunbirdBetterFoldersForceOpen", "Ouvrir le dossier du serveur sélectionné", false)
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",

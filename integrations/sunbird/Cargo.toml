@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "better-folders",
     "better-gif-alt-text",
     "blur-nsfw",
     "call-timer",
