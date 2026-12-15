@@ -12,6 +12,9 @@ mod discord_timestamp;
 mod anchors;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod archive;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod excerpt;
 
 #[cfg(any(test, target_arch = "wasm32"))]

@@ -221,6 +221,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-favorite-gif-link-check"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-favorite-gif-search"
 version = "0.1.0"
 dependencies = [
@@ -271,6 +278,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-member-count"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-message-click-actions"
 version = "0.1.0"
 dependencies = [
@@ -290,6 +305,8 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "regex",
+ "serde",
+ "serde_json",
  "sunbird-sdk 0.8.2",
  "unicode-normalization",
 ]

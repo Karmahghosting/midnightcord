@@ -1,0 +1,350 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::value::RawValue;
+use std::fmt;
+
+use crate::excerpt::Excerpts;
+use crate::journal::{Entry, Kind};
+
+const VERSION: u8 = 1;
+const KEY_PREFIX: &str = "midnightcord.message-journal.native.v1";
+const HOUR_MS: u64 = 3_600_000;
+pub(crate) const RETENTIONS_MS: [u64; 3] = [HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS];
+const MAX_ARCHIVE_BYTES: usize = 128 * 1024;
+const MAX_ENTRIES: usize = 48;
+const MIN_SNOWFLAKE: u64 = 10_000_000_000_000_000;
+const MAX_TIMESTAMP: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScopeKey {
+    pub(crate) owner: u64,
+    pub(crate) channel: u64,
+    pub(crate) guild: Option<u64>,
+}
+
+impl ScopeKey {
+    fn valid(self) -> bool {
+        self.owner >= MIN_SNOWFLAKE && self.channel >= MIN_SNOWFLAKE
+            && self.guild.is_none_or(|id| id >= MIN_SNOWFLAKE)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Archive {
+    pub(crate) saved_at: u64,
+    pub(crate) expires_at: u64,
+    pub(crate) entries: Vec<Entry>,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredRoom {
+    Guild(String),
+    Private,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredScope {
+    owner: String,
+    channel: String,
+    room: StoredRoom,
+}
+
+impl From<ScopeKey> for StoredScope {
+    fn from(scope: ScopeKey) -> Self {
+        Self {
+            owner: scope.owner.to_string(),
+            channel: scope.channel.to_string(),
+            room: scope.guild.map_or(StoredRoom::Private, |id| StoredRoom::Guild(id.to_string())),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Header {
+    version: u8,
+    scope: StoredScope,
+    saved_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Document<Rows> {
+    header: Header,
+    entries: Rows,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredKind {
+    Edit,
+    Delete,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEntry {
+    message: String,
+    author: String,
+    at: u64,
+    kind: StoredKind,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+struct BoundedEntries(Vec<StoredEntry>);
+
+impl<'de> Deserialize<'de> for BoundedEntries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = BoundedEntries;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "an archive of at most {MAX_ENTRIES} entries")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while entries.len() < MAX_ENTRIES {
+                    let Some(entry) = sequence.next_element()? else { return Ok(BoundedEntries(entries)); };
+                    entries.push(entry);
+                }
+                if sequence.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(MAX_ENTRIES + 1, &self));
+                }
+                Ok(BoundedEntries(entries))
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+pub(crate) fn storage_key(scope: ScopeKey) -> String {
+    let room = scope.guild.map_or_else(|| "private".to_owned(), |id| id.to_string());
+    format!("{KEY_PREFIX}:{}:{room}:{}", scope.owner, scope.channel)
+}
+
+fn time(timestamp: u64) -> bool { (1..=MAX_TIMESTAMP).contains(&timestamp) }
+
+fn canonical_id(value: &str) -> Option<u64> {
+    let id = value.parse::<u64>().ok()?;
+    (id >= MIN_SNOWFLAKE && id.to_string() == value).then_some(id)
+}
+
+fn valid_entry(entry: &Entry, saved_at: u64, excerpts: &Excerpts) -> bool {
+    entry.message >= MIN_SNOWFLAKE && entry.author >= MIN_SNOWFLAKE && time(entry.at) && entry.at <= saved_at
+        && (entry.kind != Kind::Deleted || entry.after.is_none())
+        && [&entry.before, &entry.after].into_iter().all(|text| {
+            text.as_deref().is_none_or(|text| excerpts.prepare(text).as_deref() == Some(text))
+        })
+}
+
+pub(crate) fn encode(scope: ScopeKey, entries: &[Entry], saved_at: u64, ttl_ms: u64, excerpts: &Excerpts) -> Option<String> {
+    let expires_at = saved_at.checked_add(ttl_ms)?;
+    if !scope.valid() || entries.len() > MAX_ENTRIES || !time(saved_at) || !time(expires_at)
+        || !RETENTIONS_MS.contains(&ttl_ms) {
+        return None;
+    }
+    let mut stored = Vec::new();
+    for entry in entries {
+        let kind = match entry.kind {
+            Kind::Followed => continue,
+            Kind::Edited => StoredKind::Edit,
+            Kind::Deleted => StoredKind::Delete,
+        };
+        if !valid_entry(entry, saved_at, excerpts) { return None; }
+        stored.push(StoredEntry {
+            message: entry.message.to_string(),
+            author: entry.author.to_string(),
+            at: entry.at,
+            kind,
+            before: entry.before.clone(),
+            after: entry.after.clone(),
+        });
+    }
+    if stored.is_empty() { return None; }
+    let document = Document {
+        header: Header { version: VERSION, scope: scope.into(), saved_at, expires_at },
+        entries: stored,
+    };
+    let value = serde_json::to_string(&document).ok()?;
+    (value.len() <= MAX_ARCHIVE_BYTES).then_some(value)
+}
+
+fn read_header(scope: ScopeKey, value: &str) -> Option<Document<&RawValue>> {
+    if !scope.valid() || value.len() > MAX_ARCHIVE_BYTES { return None; }
+    let document: Document<&RawValue> = serde_json::from_str(value).ok()?;
+    let header = &document.header;
+    (header.version == VERSION && header.scope == StoredScope::from(scope)
+        && time(header.saved_at) && time(header.expires_at)
+        && RETENTIONS_MS.contains(&header.expires_at.checked_sub(header.saved_at)?)
+        && document.entries.get().starts_with('[')).then_some(document)
+}
+
+pub(crate) fn expired(scope: ScopeKey, value: &str, now: u64) -> bool {
+    time(now) && read_header(scope, value).is_some_and(|document| now >= document.header.expires_at)
+}
+
+pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts) -> Option<Archive> {
+    let Document { header, entries } = read_header(scope, value)?;
+    if now < header.saved_at || now >= header.expires_at { return None; }
+    let BoundedEntries(stored) = serde_json::from_str(entries.get()).ok()?;
+    if stored.is_empty() { return None; }
+
+    let mut entries = Vec::with_capacity(stored.len());
+    for stored in stored {
+        let entry = Entry {
+            message: canonical_id(&stored.message)?,
+            author: canonical_id(&stored.author)?,
+            at: stored.at,
+            kind: match stored.kind {
+                StoredKind::Edit => Kind::Edited,
+                StoredKind::Delete => Kind::Deleted,
+            },
+            before: stored.before,
+            after: stored.after,
+        };
+        if !valid_entry(&entry, header.saved_at, excerpts) { return None; }
+        entries.push(entry);
+    }
+    Some(Archive { saved_at: header.saved_at, expires_at: header.expires_at, entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const OWNER: u64 = 100_000_000_000_000_001;
+    const CHANNEL: u64 = 100_000_000_000_000_002;
+    const GUILD: u64 = 100_000_000_000_000_003;
+    const MESSAGE: u64 = 100_000_000_000_000_004;
+    const AUTHOR: u64 = 100_000_000_000_000_005;
+    const SAVED_AT: u64 = 1_798_000_000_000;
+    const ROOM: ScopeKey = ScopeKey { owner: OWNER, channel: CHANNEL, guild: Some(GUILD) };
+    const PRIVATE: ScopeKey = ScopeKey { guild: None, ..ROOM };
+
+    fn entry(kind: Kind) -> Entry {
+        Entry {
+            message: MESSAGE,
+            author: AUTHOR,
+            at: SAVED_AT - 1,
+            kind,
+            before: Some("Avant · [lien masqué]".to_owned()),
+            after: (kind == Kind::Edited).then(|| "Après · [spoiler masqué]".to_owned()),
+        }
+    }
+
+    #[test]
+    fn keeps_only_changes_in_the_exact_account_room_and_preserves_safe_excerpts() {
+        let excerpts = Excerpts::new().unwrap();
+        let input = [entry(Kind::Deleted), entry(Kind::Followed), entry(Kind::Edited)];
+        for scope in [ROOM, PRIVATE] {
+            let value = encode(scope, &input, SAVED_AT, HOUR_MS, &excerpts).unwrap();
+            let archived = decode(scope, &value, SAVED_AT, &excerpts).unwrap();
+            assert_eq!(archived.saved_at, SAVED_AT);
+            assert_eq!(archived.expires_at, SAVED_AT + HOUR_MS);
+            assert_eq!(archived.entries.len(), 2);
+            let edited = &archived.entries[1];
+            assert!(edited.kind == Kind::Edited);
+            assert_eq!((edited.message, edited.author, edited.at), (MESSAGE, AUTHOR, SAVED_AT - 1));
+            assert_eq!(edited.before, input[2].before);
+            assert_eq!(edited.after, input[2].after);
+            assert!(archived.entries[0].kind == Kind::Deleted);
+            assert_eq!(archived.entries[0].after, None);
+            for other in [ScopeKey { owner: OWNER + 1, ..scope }, ScopeKey { channel: CHANNEL + 1, ..scope },
+                ScopeKey { guild: if scope.guild.is_none() { Some(GUILD) } else { None }, ..scope }]
+            {
+                assert_ne!(storage_key(other), storage_key(scope));
+                assert!(decode(other, &value, SAVED_AT, &excerpts).is_none());
+                assert!(!expired(other, &value, SAVED_AT + HOUR_MS));
+            }
+        }
+    }
+
+    #[test]
+    fn honors_only_the_available_retention_choices_and_checks_expiry_before_reading_rows() {
+        let excerpts = Excerpts::new().unwrap();
+        let input = [entry(Kind::Edited)];
+        for ttl in RETENTIONS_MS {
+            let value = encode(ROOM, &input, SAVED_AT, ttl, &excerpts).unwrap();
+            assert!(decode(ROOM, &value, SAVED_AT - 1, &excerpts).is_none());
+            assert!(decode(ROOM, &value, SAVED_AT + ttl - 1, &excerpts).is_some());
+            assert!(decode(ROOM, &value, SAVED_AT + ttl, &excerpts).is_none());
+            assert!(!expired(ROOM, &value, SAVED_AT + ttl - 1));
+            assert!(expired(ROOM, &value, SAVED_AT + ttl));
+            let mut document: Value = serde_json::from_str(&value).unwrap();
+            document["entries"] = json!([{"unreadable": true}]);
+            assert!(expired(ROOM, &document.to_string(), SAVED_AT + ttl));
+            assert!(decode(ROOM, &document.to_string(), SAVED_AT, &excerpts).is_none());
+            document["entries"] = json!("not an array");
+            assert!(!expired(ROOM, &document.to_string(), SAVED_AT + ttl));
+        }
+        for invalid in [0, HOUR_MS + 1, 25 * HOUR_MS, u64::MAX] {
+            assert!(encode(ROOM, &input, SAVED_AT, invalid, &excerpts).is_none());
+        }
+        assert!(encode(ROOM, &input, MAX_TIMESTAMP, HOUR_MS, &excerpts).is_none());
+        assert!(encode(ROOM, &[entry(Kind::Followed)], SAVED_AT, HOUR_MS, &excerpts).is_none());
+    }
+
+    #[test]
+    fn rejects_unsanitized_text_and_wrongly_shaped_or_oversized_entries() {
+        let excerpts = Excerpts::new().unwrap();
+        let valid = entry(Kind::Edited);
+        let value = encode(ROOM, &[valid.clone()], SAVED_AT, HOUR_MS, &excerpts).unwrap();
+        let document: Value = serde_json::from_str(&value).unwrap();
+        for text in ["https://example.invalid/path", "Phrase ||privée||", "mot\nligne",
+            "client_secret=synthetic-012345-xyz"]
+        {
+            let invalid = Entry { before: Some(text.to_owned()), ..valid.clone() };
+            assert!(encode(ROOM, &[invalid], SAVED_AT, HOUR_MS, &excerpts).is_none());
+            let mut corrupted = document.clone();
+            corrupted["entries"][0]["before"] = json!(text);
+            assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+        }
+        let mut corrupted = document.clone();
+        corrupted["entries"][0]["author"] = json!(format!("0{AUTHOR}"));
+        assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+        corrupted["entries"][0]["author"] = json!(AUTHOR);
+        assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+        corrupted["entries"][0]["author"] = json!(AUTHOR.to_string());
+        corrupted["entries"][0]["at"] = json!(SAVED_AT + 1);
+        assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+        corrupted["entries"][0]["at"] = json!(SAVED_AT);
+        corrupted["entries"][0]["kind"] = json!("delete");
+        assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+
+        corrupted["entries"] = json!(vec![document["entries"][0].clone(); MAX_ENTRIES + 1]);
+        assert!(decode(ROOM, &corrupted.to_string(), SAVED_AT, &excerpts).is_none());
+        assert!(encode(ROOM, &vec![valid; MAX_ENTRIES + 1], SAVED_AT, HOUR_MS, &excerpts).is_none());
+        let oversized = " ".repeat(MAX_ARCHIVE_BYTES) + &value;
+        assert!(decode(ROOM, &oversized, SAVED_AT, &excerpts).is_none());
+        assert!(!expired(ROOM, &oversized, SAVED_AT + HOUR_MS));
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_headers_never_authorize_purge() {
+        let excerpts = Excerpts::new().unwrap();
+        let value = encode(PRIVATE, &[entry(Kind::Deleted)], SAVED_AT, HOUR_MS, &excerpts).unwrap();
+        let document: Value = serde_json::from_str(&value).unwrap();
+        for changed in [json!({"guild": "private"}), json!({"private": {"guild": GUILD.to_string()}}),
+            json!(null), json!(GUILD)]
+        {
+            let mut corrupted = document.clone();
+            corrupted["header"]["scope"]["room"] = changed;
+            assert!(!expired(PRIVATE, &corrupted.to_string(), SAVED_AT + HOUR_MS));
+        }
+        let duplicate = value.replace("\"version\":1", "\"version\":1,\"version\":1");
+        assert!(!expired(PRIVATE, &duplicate, SAVED_AT + HOUR_MS));
+        let mut corrupted = document;
+        corrupted["header"]["scope"]["owner"] = json!(format!("0{OWNER}"));
+        assert!(!expired(PRIVATE, &corrupted.to_string(), SAVED_AT + HOUR_MS));
+    }
+}

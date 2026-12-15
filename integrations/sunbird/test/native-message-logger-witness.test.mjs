@@ -10,6 +10,7 @@ const roomQuery = sql("scope");
 const verifiedMessage = sql("verified-message");
 const query = roomQuery + sql("witness") + verifiedMessage + sql("witness-result");
 const anchorQuery = roomQuery + sql("rendered-anchors") + verifiedMessage + sql("rendered-anchors-result");
+const archiveQuery = roomQuery + sql("archive-witness");
 const account = "100000000000000001";
 const channel = "100000000000000002";
 const guild = "100000000000000003";
@@ -32,6 +33,7 @@ function fixture(t) {
     const statement = database.prepare(query);
     const anchors = database.prepare(anchorQuery);
     const roomOnly = database.prepare(roomQuery + "SELECT 1 AS verified FROM scope");
+    const archive = database.prepare(archiveQuery);
     const owner = { id: account };
     const room = { id: channel, type: 0 };
     const row = { id: message, channel_id: channel, type: 0, author: { id: author }, content: "Bonjour", edited_timestamp: null };
@@ -58,6 +60,9 @@ function fixture(t) {
                 .map(row => ({ ...row }));
         },
         roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
+        archiveIsVerified(authors, { localAccount = account, localChannel = channel, localGuild = guild } = {}) {
+            return archive.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: JSON.stringify(authors) }).length === 1;
+        },
         owner: value => write("meta", "me", value),
         room: (fields = {}, id = channelKey) => write("channels", id, { ...room, ...fields }),
         message: (fields = {}, id = message) => write("messages", key(channel, id), { ...row, id, ...fields }),
@@ -332,4 +337,60 @@ test("private scopes reject conflicting keys, incomplete rosters and ineligible 
     assert.deepEqual(f.inspect({ localGuild: null }), missing("unverified"));
     f.owner({ id: other });
     assert.deepEqual(f.inspect({ localGuild: "" }), missing("unverified"));
+});
+
+test("the archive witness verifies the exact account and visible public room", t => {
+    const f = fixture(t);
+    const authors = [account, author, other];
+    assert.equal(f.archiveIsVerified(authors), true);
+    for (const invalid of [[], { author }, [0], [author + "\0"], ["18446744073709551616"], Array(49).fill(author)]) {
+        assert.equal(f.archiveIsVerified(invalid), false);
+    }
+    assert.equal(f.archiveIsVerified(authors, { localAccount: other }), false);
+    assert.equal(f.archiveIsVerified(authors, { localChannel: other }), false);
+    assert.equal(f.archiveIsVerified(authors, { localGuild: other }), false);
+    assert.equal(f.archiveIsVerified(authors, { localGuild: "" }), false);
+    f.room({ hidden: true });
+    assert.equal(f.archiveIsVerified(authors), false);
+    f.room();
+    f.room({ type: 3, recipients: [{ id: author }] }, privateKey);
+    assert.equal(f.archiveIsVerified(authors), false);
+});
+
+test("a private archive requires every saved author to remain in the current account and participant roster", t => {
+    const f = fixture(t);
+    const privateScope = { localGuild: "" };
+    const outsider = "100000000000000007";
+    f.remove("channels", channelKey);
+    f.room({ type: 1, recipients: [{ id: author }] }, privateKey);
+    assert.equal(f.archiveIsVerified([account], privateScope), true);
+    assert.equal(f.archiveIsVerified([account, author], privateScope), true);
+    assert.equal(f.archiveIsVerified([account, outsider], privateScope), false);
+    assert.equal(f.archiveIsVerified([author, Number(author)], privateScope), false);
+
+    f.room({ type: 3, owner_id: account, recipients: [{ id: author }, { id: other }] }, privateKey);
+    assert.equal(f.archiveIsVerified([author, other], privateScope), true);
+    assert.equal(f.archiveIsVerified([author, other, outsider], privateScope), false);
+    f.room({ type: 3, owner_id: account, recipients: [{ id: author }] }, privateKey);
+    assert.equal(f.archiveIsVerified([author, other], privateScope), false);
+    assert.equal(f.archiveIsVerified([account, author], privateScope), true);
+    assert.equal(f.archiveIsVerified([account], { ...privateScope, localAccount: other }), false);
+});
+
+test("missing and ambiguous private channel rosters cannot authorize an archive of only your messages", t => {
+    const f = fixture(t);
+    const privateScope = { localGuild: "" };
+    f.remove("channels", channelKey);
+    for (const recipients of [undefined, [], [{ id: author }, { id: author }], [{ id: author }, null]]) {
+        f.room({ type: 3, recipients }, privateKey);
+        assert.equal(f.archiveIsVerified([account], privateScope), false, JSON.stringify(recipients));
+    }
+    const room = { id: channel, type: 3, recipients: [{ id: author }, { id: other }] };
+    f.room(room, privateKey);
+    assert.equal(f.archiveIsVerified([account], privateScope), true);
+    f.raw("channels", privateKey, room, true);
+    assert.equal(f.archiveIsVerified([account], privateScope), false);
+    f.room(room, privateKey);
+    f.room();
+    assert.equal(f.archiveIsVerified([account], privateScope), false);
 });

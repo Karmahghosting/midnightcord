@@ -34,7 +34,7 @@ pub(crate) struct Version {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Followed, Edited, Deleted }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) message: u64,
     pub(crate) author: u64,
@@ -326,8 +326,10 @@ mod tests {
         let edit = journal.begin(101, Some(Revision(140, 0))).unwrap();
         assert!(journal.finish_edit(101, edit, Some(version(Some(140), "corrigé")), true));
         assert_eq!(journal.inline_versions(101), ["affiché"]);
+        assert!(journal.inline_ids().contains(&101));
         assert!(journal.remember_rendered(999, 50, version(None, "affiché"), 150));
         assert!(!journal.contains(101));
+        assert!(!journal.inline_ids().contains(&101));
         assert!(journal.take_redraws().contains(&101));
     }
 

@@ -8,7 +8,8 @@ use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
     host::{current_user, defer, now, sleep},
     json::{Kind as JsonKind, Value as JsonValue},
-    settings::{Kind as SettingKind, Spec, SwitchSpec, Value, define, get},
+    settings::{Choice as SettingChoice, Kind as SettingKind, Select, Spec, SwitchSpec, Value, define, get},
+    storage,
     stores::{Cell, sql},
     types::Place,
     ui::{
@@ -20,8 +21,13 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::{Decoration, Event as Gateway};
 
+#[path = "archive_workflow.rs"]
+mod archive_workflow;
+use archive_workflow::{erase_archive, open_archive, panel_current, retention_setting, save_archive, verify_panel, watch_archive};
+
 use crate::{
     anchors::Anchors,
+    archive::{self, Archive, ScopeKey},
     diff::differences,
     excerpt::Excerpts,
     journal::{Entry, Journal, Kind, Revision, Version},
@@ -41,12 +47,17 @@ const IGNORE_SELF_EDITS: &str = "messageLoggerIgnoreSelfEdits";
 const ALLOW_PRIVATE: &str = "messageLoggerAllowPrivate";
 const INLINE_EDITS: &str = "messageLoggerInlineEdits";
 const SHOW_DIFFS: &str = "messageLoggerShowEditDiffs";
+const ARCHIVE_DURATION: &str = "messageLoggerArchiveDuration";
+const SAVE_ARCHIVE: &str = "messageLoggerSaveArchive";
+const OPEN_ARCHIVE: &str = "messageLoggerOpenArchive";
+const ERASE_ARCHIVE: &str = "messageLoggerEraseArchive";
 const TITLE: &str = "Journal des messages";
 const MENU: u32 = 1;
 const REMOVE: u32 = 2;
 const WATCH: u32 = u32::MAX;
 const CAPTURE: u32 = u32::MAX - 1;
 const FILTER_VIEW: u32 = u32::MAX - 2;
+const ARCHIVE_WATCH: u32 = u32::MAX - 3;
 const TAG_STRIDE: u32 = 16;
 const REFRESH: u32 = 1;
 const STOP: u32 = 2;
@@ -59,6 +70,8 @@ const KIND_ALL: u32 = 8;
 const KIND_EDITED: u32 = 9;
 const KIND_DELETED: u32 = 10;
 const SORT: u32 = 11;
+const SAVE_BUTTON: u32 = 12;
+const ERASE_BUTTON: u32 = 13;
 const PAGE_SIZE: usize = 6;
 const VERIFY_INTERVAL: u64 = 5_000;
 const ROOM: &str = concat!(
@@ -67,6 +80,7 @@ const ROOM: &str = concat!(
     include_str!("../../event-logs/src/verify-active.sql"),
 );
 const VERIFY_SCOPE: &str = concat!(include_str!("scope.sql"), "SELECT 1 FROM scope");
+const VERIFY_ARCHIVE_SCOPE: &str = concat!(include_str!("scope.sql"), include_str!("archive-witness.sql"));
 const WITNESS: &str = concat!(
     include_str!("scope.sql"), include_str!("witness.sql"),
     include_str!("verified-message.sql"), include_str!("witness-result.sql"),
@@ -95,6 +109,10 @@ impl Scope {
     fn accepts(self, selection: Selection) -> bool {
         selection.account == self.owner && selection.channel == self.channel
             && selection.guild.is_none_or(|guild| Some(guild) == self.guild)
+    }
+
+    fn archive_key(self) -> ScopeKey {
+        ScopeKey { owner: self.owner, channel: self.channel, guild: self.guild }
     }
 
     fn args(self) -> Vec<String> {
@@ -147,9 +165,27 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryPin { Active(u32), Saved(Scope) }
+
+struct SavedJournal {
+    scope: Scope,
+    raw: String,
+    archive: Archive,
+    checked_at: u64,
+}
+
+enum History { Active(u32), Saved(SavedJournal) }
+
+impl History {
+    fn pin(&self) -> HistoryPin {
+        match self { Self::Active(token) => HistoryPin::Active(*token), Self::Saved(saved) => HistoryPin::Saved(saved.scope) }
+    }
+}
+
 struct Panel {
     tag: u32,
-    session: u32,
+    history: History,
     view: View,
     pending: bool,
     refreshing: bool,
@@ -177,12 +213,13 @@ thread_local! {
     static DRAWING: RefCell<Option<Decorator>> = const { RefCell::new(None) };
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
     static VIEW_REQUEST: LocalCell<Option<u32>> = const { LocalCell::new(None) };
+    static ARCHIVE_REQUEST: LocalCell<Option<u32>> = const { LocalCell::new(None) };
     static MENU_ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
 }
 
 fn next_tag() -> Option<u32> {
     let current = NEXT.get();
-    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < FILTER_VIEW)?);
+    NEXT.set(current.checked_add(TAG_STRIDE).filter(|tag| *tag < ARCHIVE_WATCH)?);
     Some(current)
 }
 
@@ -197,6 +234,7 @@ fn foreground() -> Option<(u64, Place)> {
 
 fn close_view() {
     VIEW_REQUEST.set(None);
+    ARCHIVE_REQUEST.set(None);
     PANEL.take();
 }
 
@@ -434,15 +472,20 @@ const KINDS: [(u32, Option<Kind>, &str); 3] = [
     (KIND_DELETED, Some(Kind::Deleted), "Suppressions"),
 ];
 
-fn results(tag: u32, session: u32, view: &mut View) -> Result<Node, UiError> {
+fn history_rows(history: &History) -> Option<Vec<Entry>> {
+    match history {
+        History::Active(token) => SESSION.with_borrow(|slot| {
+            slot.as_ref().filter(|session| session.token == *token).map(|session| session.journal.entries.iter().cloned().collect())
+        }),
+        History::Saved(saved) => Some(saved.archive.entries.clone()),
+    }
+}
+
+fn results(tag: u32, rows: &[Entry], saved: bool, view: &mut View) -> Result<Node, UiError> {
     let filter = view.query.as_deref().and_then(QueryFilter::parse).map(|filter| filter.with_kind(view.kind));
-    let mut matching = SESSION.with_borrow(|slot| {
-        let session = slot.as_ref().filter(|active| active.token == session)?;
-        let Some(filter) = &filter else { return Some(Vec::new()); };
-        Some(session.journal.entries.iter().filter(|entry| {
-            view.message.is_none_or(|id| id == entry.message) && filter.matches(entry)
-        }).cloned().collect::<Vec<_>>())
-    }).ok_or(UiError::Refused)?;
+    let mut matching = rows.iter().filter(|entry| {
+        view.message.is_none_or(|id| id == entry.message) && filter.as_ref().is_some_and(|filter| filter.matches(entry))
+    }).collect::<Vec<_>>();
     if !view.newest { matching.reverse(); }
     let count = matching.len();
     let pages = count.div_ceil(PAGE_SIZE).max(1);
@@ -471,7 +514,15 @@ fn results(tag: u32, session: u32, view: &mut View) -> Result<Node, UiError> {
         buttons.insert(&button(tag + SORT, order, ButtonStyle::Ghost)?, None);
     }
     buttons.insert(&button(tag + REFRESH, "Actualiser", ButtonStyle::Secondary)?, None);
-    buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
+    if saved {
+        buttons.insert(&button(tag + ERASE_BUTTON, "Effacer la copie", ButtonStyle::Danger)?, None);
+        buttons.insert(&button(tag + STOP, "Fermer", ButtonStyle::Ghost)?, None);
+    } else {
+        if rows.iter().any(|entry| entry.kind != Kind::Followed) {
+            buttons.insert(&button(tag + SAVE_BUTTON, "Enregistrer une copie", ButtonStyle::Secondary)?, None);
+        }
+        buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
+    }
     root.insert(&buttons, None);
     Ok(root)
 }
@@ -483,7 +534,7 @@ fn search_input(tag: u32) -> Result<Node, UiError> {
     }))
 }
 
-fn mount_panel(tag: u32, session: u32, mut view: View) -> Result<Panel, UiError> {
+fn mount_panel(tag: u32, history: History, mut view: View) -> Result<Panel, UiError> {
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let search = Node::create(tag, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: false }))?;
     let query_tag = tag + QUERY_FIELD;
@@ -500,14 +551,17 @@ fn mount_panel(tag: u32, session: u32, mut view: View) -> Result<Panel, UiError>
     }
     let kinds = kinds.try_into().map_err(|_| UiError::Failed)?;
     root.insert(&choices, None);
-    let results = results(tag, session, &mut view)?;
+    let rows = history_rows(&history).ok_or(UiError::Refused)?;
+    let results = results(tag, &rows, matches!(history, History::Saved(_)), &mut view)?;
     root.insert(&results, None);
-    let mounted = open_dialog(&Dialog {
-        title: TITLE.to_owned(), subtitle: Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned()),
-        size: DialogSize::Medium,
-    }, &root, None)?;
+    let (heading, subtitle) = match &history {
+        History::Active(_) => (TITLE, Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned())),
+        History::Saved(saved) => ("Historique sauvegardé", current_civil_time(saved.archive.expires_at, 0)
+            .map(|date| format!("Expire le {date} UTC"))),
+    };
+    let mounted = open_dialog(&Dialog { title: heading.to_owned(), subtitle, size: DialogSize::Medium }, &root, None)?;
     Ok(Panel {
-        tag, session, displayed_kind: view.kind, view, pending: false, refreshing: false, force_verify: false,
+        tag, history, displayed_kind: view.kind, view, pending: false, refreshing: false, force_verify: false,
         root, search, query, query_tag, kinds, results, _mount: mounted,
     })
 }
@@ -523,7 +577,7 @@ async fn show(message: Option<u64>) {
     if !verified { return stop(); }
     mark_verified(token);
     PANEL.take();
-    match mount_panel(tag, token, View::new(message)) {
+    match mount_panel(tag, History::Active(token), View::new(message)) {
         Ok(panel) if VIEW_REQUEST.get() == Some(tag) && current(Some(token)).is_some() => PANEL.set(Some(panel)),
         Ok(_) => {}
         Err(_) => toast("Impossible d’afficher le journal dans ce client."),
@@ -556,7 +610,7 @@ fn clear_search(tag: u32) {
 
 fn refresh_visible_history(session: u32, message: u64) {
     let tag = PANEL.with_borrow(|slot| {
-        let panel = slot.as_ref().filter(|panel| panel.session == session)?;
+        let panel = slot.as_ref().filter(|panel| panel.history.pin() == HistoryPin::Active(session))?;
         panel.view.message.is_none_or(|selected| selected == message).then_some(panel.tag)
     });
     if let Some(tag) = tag { update_view(tag, false, |_| {}); }
@@ -566,30 +620,20 @@ async fn refresh_view(tag: u32) {
     let request = PANEL.with_borrow_mut(|slot| {
         let panel = slot.as_mut().filter(|panel| panel.tag == tag && panel.pending && !panel.refreshing)?;
         panel.refreshing = true;
-        Some((panel.session, panel.force_verify))
+        Some((panel.history.pin(), panel.force_verify))
     });
-    let Some((token, force)) = request else { return; };
-    let Some((_, scope)) = current(Some(token)) else { return; };
-    let at = now();
-    let fresh = SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| {
-        at >= session.verified_at && at - session.verified_at < VERIFY_INTERVAL
-    }));
-    if force || !fresh {
-        let verified = room_is_verified(scope).await;
-        let same_panel = PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.tag == tag));
-        if !same_panel || current(Some(token)) != Some((token, scope)) { return; }
-        if !verified { return stop(); }
-        mark_verified(token);
-    }
-    let view = PANEL.with_borrow(|slot| {
-        slot.as_ref().filter(|panel| panel.tag == tag).map(|panel| panel.view.clone())
+    let Some((pin, force)) = request else { return; };
+    if !verify_panel(tag, pin, force).await { return; }
+    let current_view = PANEL.with_borrow(|slot| {
+        let panel = slot.as_ref().filter(|panel| panel.tag == tag && panel.history.pin() == pin)?;
+        Some((panel.view.clone(), history_rows(&panel.history)?))
     });
-    let Some(mut view) = view else { return; };
-    let Ok(updated) = results(tag, token, &mut view) else {
+    let Some((mut view, rows)) = current_view else { return; };
+    let Ok(updated) = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), &mut view) else {
         close_view();
         return toast("Impossible d’actualiser le journal.");
     };
-    if current(Some(token)) != Some((token, scope)) { return; }
+    if !panel_current(tag, pin) { return; }
     PANEL.with_borrow_mut(|slot| {
         if let Some(panel) = slot.as_mut().filter(|panel| panel.tag == tag) {
             if panel.displayed_kind != view.kind {
@@ -944,6 +988,10 @@ impl Plugin for MidnightcordMessageLogger {
             switch(ALLOW_PRIVATE, "Autoriser le journal dans mes messages privés", false),
             switch(INLINE_EDITS, "Afficher les anciennes versions sous les messages", false),
             switch(SHOW_DIFFS, "Afficher les différences des modifications", false),
+            retention_setting(),
+            setting(SAVE_ARCHIVE, "Enregistrer une copie du journal", SettingKind::Button(None)),
+            setting(OPEN_ARCHIVE, "Ouvrir l’historique sauvegardé", SettingKind::Button(None)),
+            setting(ERASE_ARCHIVE, "Effacer la copie du journal", SettingKind::Button(None)),
             setting(TRACK_ROOM, "Suivre les messages visibles de ce salon", SettingKind::Button(None)),
             setting(OPEN, "Ouvrir le journal des messages", SettingKind::Button(None)),
             setting(CLEAR, "Arrêter et effacer le journal", SettingKind::Button(None)),
@@ -960,6 +1008,7 @@ impl Plugin for MidnightcordMessageLogger {
     async fn setting_changed(key: String, _value: Value) {
         match key.as_str() {
             INLINE_EDITS => change_inline().await,
+            ARCHIVE_DURATION => ARCHIVE_REQUEST.set(None),
             SHOW_DIFFS => {
                 let tag = PANEL.with_borrow(|slot| slot.as_ref().map(|panel| panel.tag));
                 if let Some(tag) = tag { update_view(tag, false, |_| {}); }
@@ -972,6 +1021,9 @@ impl Plugin for MidnightcordMessageLogger {
         match key.as_str() {
             OPEN => show(None).await,
             TRACK_ROOM => track_room().await,
+            SAVE_ARCHIVE => save_archive(None).await,
+            OPEN_ARCHIVE => open_archive().await,
+            ERASE_ARCHIVE => erase_archive(None).await,
             CLEAR => stop(),
             _ => {}
         }
@@ -1043,6 +1095,7 @@ impl Plugin for MidnightcordMessageLogger {
     async fn deferred(tag: u32, id: u64) {
         let Ok(token) = u32::try_from(id) else { return; };
         if tag == CAPTURE { return capture_anchors(token).await; }
+        if tag == ARCHIVE_WATCH { return watch_archive(token).await; }
         if tag == FILTER_VIEW {
             sleep(80).await;
             return refresh_view(token).await;
@@ -1051,7 +1104,7 @@ impl Plugin for MidnightcordMessageLogger {
         sleep(1_000).await;
         let Some((_, scope)) = current(Some(token)) else { return; };
         let at = now();
-        let panel = PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.session == token));
+        let panel = PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.history.pin() == HistoryPin::Active(token)));
         let recheck = SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| {
             (panel || session.inline) && at.saturating_sub(session.verified_at) >= VERIFY_INTERVAL
         }));
@@ -1064,7 +1117,7 @@ impl Plugin for MidnightcordMessageLogger {
         // Recover work if the host could not accept an earlier defer.
         capture_anchors(token).await;
         let waiting_view = PANEL.with_borrow(|slot| {
-            let panel = slot.as_ref().filter(|panel| panel.session == token && panel.pending && !panel.refreshing)?;
+            let panel = slot.as_ref().filter(|panel| panel.history.pin() == HistoryPin::Active(token) && panel.pending && !panel.refreshing)?;
             Some(panel.tag)
         });
         if let Some(tag) = waiting_view { refresh_view(tag).await; }
@@ -1099,17 +1152,20 @@ impl Plugin for MidnightcordMessageLogger {
             } else {
                 tag.checked_sub(panel.tag).filter(|offset| *offset < TAG_STRIDE && *offset != QUERY_FIELD)?
             };
-            Some((offset, panel.session, panel.tag))
+            Some((offset, panel.history.pin(), panel.tag))
         });
-        let Some((offset, session, base)) = selected else { return; };
-        if current(Some(session)).is_none() { return; }
+        let Some((offset, pin, base)) = selected else { return; };
+        if !panel_current(base, pin) { return; }
         match event {
             UiEvent::Dismissed if offset == 0 => close_view(),
             UiEvent::Input(value) | UiEvent::Submit(value) if offset == QUERY_FIELD => {
                 update_view(base, false, |panel| panel.view.set_query(value));
             }
             UiEvent::Press => match offset {
+                STOP if matches!(pin, HistoryPin::Saved(_)) => close_view(),
                 STOP => stop(),
+                SAVE_BUTTON if matches!(pin, HistoryPin::Active(_)) => save_archive(Some(base)).await,
+                ERASE_BUTTON if matches!(pin, HistoryPin::Saved(_)) => erase_archive(Some(base)).await,
                 REFRESH => update_view(base, true, |_| {}),
                 NEXT_PAGE => update_view(base, false, |panel| panel.view.page = panel.view.page.saturating_add(1)),
                 PREVIOUS => update_view(base, false, |panel| panel.view.page = panel.view.page.saturating_sub(1)),
