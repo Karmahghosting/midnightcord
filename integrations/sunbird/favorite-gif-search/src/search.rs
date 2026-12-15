@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 const MAX_ROWS: usize = 5_000;
 const MAX_URL: usize = 2_048;
+const MAX_EXPORT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_QUERY: usize = 120;
 const PRIVATE_SUFFIXES: &[&str] = &[
@@ -90,6 +91,16 @@ pub struct Image<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LibraryError { TooMany, NoPublicLinks }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExportError { Empty, TooMany, TooLarge, NoPublicLinks }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FavoritesExport {
+    pub text: String,
+    pub count: usize,
+    pub skipped: usize,
+}
 
 pub fn unsafe_text(character: char) -> bool {
     character.is_control() || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}'
@@ -278,6 +289,24 @@ pub fn library<R>(rows: Vec<R>, convert: impl Fn(R) -> Option<Gif>) -> Result<Ve
     Ok(gifs)
 }
 
+pub fn favorites_export<'a>(urls: impl ExactSizeIterator<Item = &'a str>) -> Result<FavoritesExport, ExportError> {
+    let rows = urls.len();
+    if rows == 0 { return Err(ExportError::Empty); }
+    if rows > MAX_ROWS { return Err(ExportError::TooMany); }
+    let mut seen = HashSet::new();
+    let mut text = String::new();
+    for url in urls.filter_map(canonical_public_url) {
+        if seen.contains(&url) { continue; }
+        let separator = usize::from(!text.is_empty());
+        if text.len() + separator + url.len() > MAX_EXPORT_BYTES { return Err(ExportError::TooLarge); }
+        if separator != 0 { text.push('\n'); }
+        text.push_str(&url);
+        seen.insert(url);
+    }
+    if seen.is_empty() { return Err(ExportError::NoPublicLinks); }
+    Ok(FavoritesExport { text, count: seen.len(), skipped: rows - seen.len() })
+}
+
 fn score(term: &str, candidate: &str) -> Option<i32> {
     let mut expected = term.encode_utf16();
     let mut next = expected.next()?;
@@ -376,6 +405,35 @@ mod tests {
         assert_eq!(results.iter().map(Gif::url).collect::<Vec<_>>(), ["https://x.com/1", "https://x.com/2"]);
         assert_eq!(library(vec!["https://localhost/fake"], convert), Err(LibraryError::NoPublicLinks));
         assert_eq!(library(vec!["https://x.com/1"; MAX_ROWS + 1], convert), Err(LibraryError::TooMany));
+    }
+
+    #[test]
+    fn exports_public_favorite_urls_in_discord_order_one_per_line() {
+        let urls = [
+            "HTTPS://GIPHY.COM/gifs/second?cid=abc#ignored",
+            "https://giphy.com/gifs/first",
+            "https://giphy.com/gifs/second?cid=abc",
+            "https://localhost/a.gif",
+            "https://cdn.discordapp.com/attachments/1/2/gif.webp?ex=1&is=2&hm=secret",
+            "https://giphy.com/first%0Ahttps%3A%2F%2Ffake.com",
+        ];
+        let expected = FavoritesExport {
+            text: "https://giphy.com/gifs/second?cid=abc\nhttps://giphy.com/gifs/first".to_owned(),
+            count: 2,
+            skipped: 4,
+        };
+        assert_eq!(favorites_export(urls.into_iter()), Ok(expected));
+    }
+
+    #[test]
+    fn blocks_empty_and_oversized_exports_without_partial_output() {
+        assert_eq!(favorites_export(std::iter::empty()), Err(ExportError::Empty));
+        assert_eq!(favorites_export(["https://192.168.1.1/cat.gif"].into_iter()), Err(ExportError::NoPublicLinks));
+        let overflow = vec!["https://giphy.com/a"; MAX_ROWS + 1];
+        assert_eq!(favorites_export(overflow.into_iter()), Err(ExportError::TooMany));
+        let filler = "x".repeat(2_000);
+        let large: Vec<_> = (0..MAX_ROWS).map(|id| format!("https://giphy.com/{filler}/{id}")).collect();
+        assert_eq!(favorites_export(large.iter().map(String::as_str)), Err(ExportError::TooLarge));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::{
     folders::{Error as FolderError, Folder, FolderImportPlan, Folders, ImportedFolder,
         MAX_GIFS, MAX_IMPORT_BYTES, Selection, read_import},
     picker::{Destination, GifActionDestination, Shortcut},
-    search::{self, Gif, LibraryError, Mode, Scope},
+    search::{self, ExportError, Gif, LibraryError, Mode, Scope},
 };
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
@@ -22,7 +22,7 @@ use sunbird::plugin::{
     ui::{
         Align, Button, ButtonStyle, Choice as MenuChoice, Component, GifAction, Image, Input,
         InputStyle, Mounted, Node, PickedGif, Space, Stack, Text, TextStyle, UiError,
-        add_gif_action, copy, current_place, insert_composer, mount, open_page, open_url, toast,
+        add_gif_action, choose, copy, current_place, insert_composer, mount, open_page, open_url, toast,
     },
 };
 use sunbird_sdk::Slot;
@@ -34,6 +34,7 @@ const PICKER_FOLDER_ACTION: &str = "favoriteGifSearchFolderMenu";
 const PICKER_COPY_ACTION: &str = "favoriteGifSearchCopyLinkMenu";
 const OPEN_BUTTON: &str = "favoriteGifSearchOpen";
 const FOLDERS_BUTTON: &str = "favoriteGifSearchFolders";
+const EXPORT_BUTTON: &str = "favoriteGifSearchExport";
 const MODE: &str = "favoriteGifSearchOption";
 const PREVIEWS: &str = "favoriteGifSearchPreviewResults";
 const TAGS_PER_PAGE: u32 = 64;
@@ -70,6 +71,7 @@ const SAVE_MOVE: u32 = 40;
 const OPEN_BACKUP: u32 = 41;
 const COPY_BACKUP: u32 = 42;
 const SAVE_ARRANGEMENT: u32 = 43;
+const COPY_FAVORITES: u32 = 44;
 const FOLDERS_PER_PAGE: usize = 6;
 const MAX_DRAFT_BYTES: usize = 480;
 const IMAGE_PAGE_SIZE: usize = 4;
@@ -416,6 +418,9 @@ impl Browser {
             open(root, &folder.name, tag)
         } else {
             add_button(&root, tag + FOLDERS, "Mes dossiers GIF")?;
+            if !self.collection.is_empty() {
+                add_button(&root, tag + COPY_FAVORITES, "Copier tous les liens favoris…")?;
+            }
             open(root, TITLE, tag)
         }
     }
@@ -1015,6 +1020,60 @@ async fn copy_folder(browser: Browser, tag: u32) {
     }
 }
 
+async fn copy_favorites(scope: Scope) {
+    if active_scope() != Some(scope) || EXPORTING.get().is_some() { return; }
+    let Some(tag) = next_tag() else { return; };
+    EXPORTING.set(Some(tag));
+    let result = favorite_gifs().await;
+    if EXPORTING.get() != Some(tag) { return; }
+    if active_scope() != Some(scope) {
+        EXPORTING.set(None);
+        return;
+    }
+
+    let export = result.map_err(|error| match error {
+        FavoritesError::NoSessionYet => "Discord n’a pas encore ouvert la session de ce compte.",
+        _ => "Impossible de lire les GIF favoris Discord.",
+    }).and_then(|rows| search::favorites_export(rows.iter().map(|gif| gif.url.as_str())).map_err(|error| match error {
+        ExportError::Empty => "Tu n’as encore aucun GIF favori.",
+        ExportError::TooMany => "La liste dépasse la limite de 5 000 GIF.",
+        ExportError::TooLarge => "Les liens dépassent la limite d’export de 8 Mio.",
+        ExportError::NoPublicLinks => "Aucun lien public valide dans ces favoris.",
+    }));
+    let export = match export {
+        Ok(export) => export,
+        Err(message) => {
+            EXPORTING.set(None);
+            return toast(message);
+        }
+    };
+
+    let mut message = if export.count == 1 {
+        "Le lien sera copié dans ton presse-papiers.".to_owned()
+    } else {
+        format!("{} liens seront copiés dans ton presse-papiers, un par ligne.", export.count)
+    };
+    match export.skipped {
+        0 => {},
+        1 => message.push_str(" Une entrée est ignorée car elle est en double ou sans lien public valide."),
+        count => message.push_str(&format!(" {count} entrées sont ignorées car elles sont en double ou sans lien public valide.")),
+    }
+    let accepted = choose(
+        Some("Exporter mes GIF favoris".to_owned()),
+        Some(message),
+        vec![
+            MenuChoice { label: "Copier".to_owned(), icon: None, danger: false },
+            MenuChoice { label: "Annuler".to_owned(), icon: None, danger: false },
+        ],
+    ).await;
+    if EXPORTING.get() != Some(tag) { return; }
+    EXPORTING.set(None);
+    if accepted == Some(0) && active_scope() == Some(scope) {
+        copy(&export.text);
+        toast("Liens des GIF favoris copiés.");
+    }
+}
+
 async fn dispatch(tag: u32, event: Event, place: Place) {
     if LOADING.with_borrow(|page| page.as_ref().is_some_and(|page| page.tag == tag))
         && matches!(event, Event::Dismissed)
@@ -1133,6 +1192,11 @@ async fn dispatch(tag: u32, event: Event, place: Place) {
             copy_folder(browser, tag - delta).await;
             return;
         }
+        (COPY_FAVORITES, Event::Press) if searching && browser.folder.is_none() && scope_for(place) == Some(browser.scope) => {
+            let scope = browser.scope;
+            BROWSER.set(Some(browser));
+            return copy_favorites(scope).await;
+        }
         (ARRANGE, Event::Press) if browser.folders.is_some() => {
             browser.management = browser.selection.map(|gif| FolderPage::AddFavorite { gif, offset: 0 });
         }
@@ -1181,7 +1245,7 @@ struct MidnightcordFavoriteGifSearch;
 #[sunbird_sdk::plugin(
     grants: [discord_read],
     platform: "desktop",
-    description: "Recherche et dossiers de favoris depuis le sélecteur GIF et les réglages natifs de Discord.",
+    description: "Recherche, dossiers et export des favoris depuis le sélecteur GIF et les réglages natifs de Discord.",
     version: "0.1.0",
     author: "Midnightcord",
     enabled: false,
@@ -1228,6 +1292,11 @@ impl Plugin for MidnightcordFavoriteGifSearch {
                 key: FOLDERS_BUTTON.to_owned(), title: "Mes dossiers GIF".to_owned(),
                 description: None, kind: Kind::Button(None),
             },
+            Spec {
+                key: EXPORT_BUTTON.to_owned(), title: "Copier tous les liens favoris…".to_owned(),
+                description: Some("Exporte les liens publics des GIF favoris en texte, un par ligne.".to_owned()),
+                kind: Kind::Button(None),
+            },
         ]);
         picker_buttons();
         picker_gif_actions();
@@ -1244,6 +1313,10 @@ impl Plugin for MidnightcordFavoriteGifSearch {
         match key.as_str() {
             OPEN_BUTTON => browse(None, OpenView::Results).await,
             FOLDERS_BUTTON => browse(None, OpenView::Folders).await,
+            EXPORT_BUTTON => match active_scope() {
+                Some(scope) => copy_favorites(scope).await,
+                None => toast("Compte Discord actif indisponible."),
+            },
             _ => {}
         }
     }

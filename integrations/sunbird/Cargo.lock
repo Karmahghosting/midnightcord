@@ -222,6 +222,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-friendship-ranks"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
 name = "midnightcord-gif-paste"
 version = "0.1.0"
 dependencies = [
@@ -323,6 +330,13 @@ dependencies = [
 
 [[package]]
 name = "midnightcord-reply-timestamp"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.2",
+]
+
+[[package]]
+name = "midnightcord-reverse-image-search"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk 0.8.2",

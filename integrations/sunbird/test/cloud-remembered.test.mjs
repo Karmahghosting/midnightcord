@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 
 import cloudCrypto from "../../../src/api/SettingsSync/cloudCrypto.ts";
@@ -24,6 +25,8 @@ const identityAction = "Vérifier l’identité Cloud";
 const unlinkAction = "Dissocier cet appareil";
 const historyAction = "Consulter l’historique Cloud";
 const downloadAction = "Télécharger du Cloud";
+const uploadAction = "Envoyer vers le Cloud";
+const uploadCssAction = "Envoyer le QuickCSS";
 const library = { url: "https://port-fixture.invalid/Midnightcord-CloudEntropy-x64.dll", sha256: "a".repeat(64) };
 const blob = "af".repeat(278);
 const cloudKey = cloudCrypto.createCloudKey();
@@ -449,11 +452,12 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
     }, identity.cached ?? (async () => ({ id: activeAccount })));
     const direct = registerSunbirdCloudDirect({
         remembered, themes: identity.themes, prepareSettingsDownload: identity.prepareSettingsDownload,
+        prepareInitialSettings: identity.prepareInitialSettings,
         prepareWasmRestore: identity.prepareWasmRestore, pinDmsReceiveEnabled: identity.pinDmsReceiveEnabled,
         createKey: () => assert.fail("Retrying Cloud must not generate a key"),
         async prepareNonceSource() {
             await waitForNonceSource();
-            return () => assert.fail("No nonce is needed for an unchanged backup");
+            return identity.nonceSource ?? (() => assert.fail("No nonce is needed for an unchanged backup"));
         },
         commands: { register() {} },
         async fetch(url, init) {
@@ -654,7 +658,7 @@ test("native Cloud settings can retry an unlock without replacing the identity o
 
     const setup = f.direct.openNativeSettings();
     const { sheet, choose } = f.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, downloadAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, downloadAction, uploadAction, "Fermer"]);
     await f.direct.openNativeSettings();
     assert.equal(f.prompts.length, 1);
     assert.equal(f.accesses.length, 1);
@@ -1180,7 +1184,7 @@ test("native pause preserves one linked account and its signed Teams choices acr
     assert.deepEqual(restarted.requests, []);
     const failed = restarted.direct.openNativeSettings();
     const { sheet, choose } = restarted.prompts.at(-1);
-    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, downloadAction, "Fermer"]);
+    assert.deepEqual(sheet.options, ["Reprendre la synchronisation", "Associer une autre clé", recoveryKeyAction, unlinkAction, identityAction, historyAction, downloadAction, uploadAction, "Fermer"]);
     assert.match(sheet.text, /en pause/);
     choose(0);
     await failed;
@@ -1628,6 +1632,184 @@ test("an upload-only remembered association offers no one-time download", async 
         assert.deepEqual(f.accesses, []);
         assert.deepEqual(f.requests, []);
         assert.deepEqual(f.storage.get(profileKey(owner)), profile);
+    }
+});
+
+function startRememberedUpload(f, action = uploadAction) {
+    const finished = f.direct.openNativeSettings();
+    const menu = f.prompts.at(-1);
+    assert.ok(menu.sheet.options.includes(action));
+    menu.choose(menu.sheet.options.indexOf(action));
+    return finished;
+}
+
+test("one-time settings uploads preserve the existing Cloud backup and association without starting sync", async t => {
+    const preferences = { UnitConverter: { myUnits: "imperial" } };
+    const original = {
+        settings: { plugins: { UnitConverter: { myUnits: "metric" }, ClassicOnly: { enabled: true } }, enabledThemes: ["other.theme.css"] }
+    };
+    const encrypted = await cloudCrypto.encryptCloudPayload(cloudKey, JSON.stringify(original));
+    const originalChecksum = await cloudCrypto.checksumBytes(encrypted);
+    const existing = { ...entry, size: encrypted.length, checksum: originalChecksum, etag: '"1-' + originalChecksum + '"' };
+    for (const mode of ["write", "push"]) {
+        let revision;
+        const f = nativeRecovery(t, undefined, undefined, {
+            nonceSource: () => randomBytes(12),
+            themes: { quickCss: () => assert.fail("A settings-only mode cannot read QuickCSS") },
+            capture(uploadOnly, accountId) {
+                assert.equal(uploadOnly, mode === "push");
+                assert.equal(accountId, owner);
+                return {};
+            },
+            prepareInitialSettings(accountId) {
+                assert.equal(accountId, owner);
+                return { all: { preferences, preview: "Système d’unités · impérial", isUnchanged: () => true } };
+            },
+            prepareSettingsDownload: () => assert.fail("An upload does not stage a settings download"),
+            reconcileSettings: () => assert.fail("An upload is not an automatic sync"),
+            recordSettingsUpload(sent, progress, initial) {
+                assert.deepEqual(sent, preferences);
+                assert.equal(initial, undefined);
+                progress.record("unitConverterUnits", sent.UnitConverter.myUnits);
+            },
+            async respond(path, _response, init) {
+                if (path === manifestPath) return historyResponse({ schema: 1, entries: [existing] });
+                assert.equal(path, itemPath);
+                if (init.method === "GET") return historyResponse({ entry: existing, data: Buffer.from(encrypted).toString("base64url") });
+                assert.equal(init.method, "PUT");
+                assert.equal(init.headers["If-Match"], existing.etag);
+                const ciphertext = Buffer.from(JSON.parse(init.body).data, "base64url");
+                const updated = JSON.parse(await cloudCrypto.decryptCloudPayload(cloudKey, ciphertext));
+                const sentChecksum = await cloudCrypto.checksumBytes(ciphertext);
+                assert.equal(init.headers["X-Midnightcord-Checksum"], sentChecksum);
+                assert.deepEqual(updated, {
+                    settings: { plugins: { UnitConverter: { myUnits: "imperial" }, ClassicOnly: { enabled: true } }, enabledThemes: ["other.theme.css"] }
+                });
+                revision = '"2-' + sentChecksum + '"';
+                return historyResponse({ ...existing, version: 2, size: ciphertext.length, checksum: sentChecksum, etag: revision });
+            }
+        });
+        const profile = { mode, protectedKey: blob, ...(mode === "write" && { paused: true }),
+            ...(mode === "write" && { checkpoints: { baseTheme: "mcp1.fixture-theme" } }) };
+        f.storage.set(profileKey(owner), profile);
+        f.allowUnlock();
+
+        const finished = startRememberedUpload(f);
+        await pause();
+        const review = f.prompts.at(-1);
+        assert.match(review.sheet.text, /Système d’unités · impérial/);
+        assert.deepEqual(review.sheet.options, ["Confirmer l’envoi", "Annuler"]);
+        assert.deepEqual(f.requests, [{ path: manifestPath, method: "GET", authorization }]);
+        review.choose(0);
+        await finished;
+
+        assert.deepEqual(f.requests, [[manifestPath, "GET"], [itemPath, "GET"], [itemPath, "PUT"]]
+            .map(([path, method]) => ({ path, method, authorization })));
+        assert.equal(f.direct.isActive(), false);
+        assert.equal(f.direct.gifTeamsCloudAccess.get(owner), undefined);
+        const saved = f.storage.get(profileKey(owner));
+        assert.equal(saved.paused, profile.paused);
+        assert.equal(saved.protectedKey, blob);
+        assert.equal(saved.checkpoints.baseTheme, profile.checkpoints?.baseTheme);
+        const codec = createUploadCheckpoint(f.crypto, { accountId: owner, mode, protectedKey: blob, item: "settings" });
+        assert.equal(codec.decode(saved.checkpoints.settings)?.etag, revision);
+        assert.ok(codec.decode(saved.checkpoints.settings)?.fields.unitConverterUnits);
+        assert.match(f.toasts.at(-1), /Sauvegarde chiffrée envoyée/);
+    }
+});
+
+test("a one-time upload rejects stale consent, edits and competing Cloud revisions", async t => {
+    for (const decision of ["cancel", "account", "profile", "local", "conflict"]) {
+        const profile = { mode: "write", protectedKey: blob, paused: true };
+        let cached = owner, unchanged = true, readComplete = false, checksAfterRead = 0;
+        const f = nativeRecovery(t, undefined, undefined, {
+            nonceSource: () => randomBytes(12),
+            async cached() {
+                if (readComplete && ++checksAfterRead === 2 && decision === "local") unchanged = false;
+                return { id: cached };
+            },
+            prepareInitialSettings: () => ({
+                all: { preferences: { UnitConverter: { myUnits: "imperial" } }, preview: "Système d’unités", isUnchanged: () => unchanged }
+            }),
+            recordSettingsUpload: () => assert.fail("A rejected write must not update the sync checkpoint"),
+            respond(path, response, init) {
+                if (path === itemPath && init.method === "GET") readComplete = true;
+                if (init.method === "PUT") {
+                    assert.equal(decision, "conflict");
+                    assert.equal(init.headers["If-Match"], entry.etag);
+                    return historyResponse({}, 412);
+                }
+                return response;
+            }
+        });
+        f.storage.set(profileKey(owner), profile);
+        f.allowUnlock();
+        const finished = startRememberedUpload(f);
+        await pause();
+        const review = f.prompts.at(-1);
+        const replacement = { ...profile, protectedKey: "ab" };
+        if (decision === "account") cached = other;
+        if (decision === "profile") f.storage.set(profileKey(owner), replacement);
+        review.choose(decision === "cancel" ? 1 : 0);
+        await finished;
+
+        assert.deepEqual(f.storage.get(profileKey(owner)), decision === "profile" ? replacement : profile);
+        assert.equal(f.direct.isActive(), false);
+        assert.deepEqual(f.requests.map(({ method }) => method), decision === "conflict" ? ["GET", "GET", "PUT"]
+            : decision === "local" ? ["GET", "GET"] : ["GET"]);
+        if (decision === "conflict") assert.match(f.toasts.at(-1), /sauvegarde a changé/);
+        if (decision === "local") assert.match(f.toasts.at(-1), /valeurs locales ont changé/);
+    }
+});
+
+test("QuickCSS-only uploads create an encrypted CSS revision and receive-only modes offer no upload", async t => {
+    const cssPath = "/v1/cloud/data/quickCss";
+    const css = ".ma-classe {}";
+    for (const mode of ["writeCssOnly", "pushCssOnly", "cssOnly", "receive", "css"]) {
+        let revision;
+        const f = nativeRecovery(t, undefined, undefined, {
+            nonceSource: () => randomBytes(12),
+            themes: { quickCss: () => css },
+            prepareInitialSettings: () => assert.fail("QuickCSS-only does not read settings"),
+            capture: () => assert.fail("QuickCSS-only does not capture settings"),
+            async respond(path, _response, init) {
+                if (path === manifestPath) return historyResponse({ schema: 1, entries: [entry] });
+                assert.equal(path, cssPath);
+                assert.equal(init.method, "PUT");
+                assert.equal(init.headers["If-Match"], "*");
+                const ciphertext = Buffer.from(JSON.parse(init.body).data, "base64url");
+                assert.equal(await cloudCrypto.decryptCloudPayload(cloudKey, ciphertext), css);
+                const sentChecksum = await cloudCrypto.checksumBytes(ciphertext);
+                revision = '"1-' + sentChecksum + '"';
+                const created = { ...entry, key: "quickCss", size: ciphertext.length, checksum: sentChecksum, etag: revision };
+                return { status: 201, ok: true, text: () => JSON.stringify(created) };
+            }
+        });
+        const profile = { mode, protectedKey: blob, paused: true };
+        f.storage.set(profileKey(owner), profile);
+        f.allowUnlock();
+        if (mode === "writeCssOnly" || mode === "pushCssOnly") {
+            const finished = startRememberedUpload(f, uploadCssAction);
+            await pause();
+            const review = f.prompts.at(-1);
+            assert.match(review.sheet.text, /ma-classe/);
+            review.choose(0);
+            await finished;
+            assert.deepEqual(f.requests, [{ path: manifestPath, method: "GET", authorization }, { path: cssPath, method: "PUT", authorization }]);
+            const saved = f.storage.get(profileKey(owner));
+            const codec = createUploadCheckpoint(f.crypto, { accountId: owner, mode, protectedKey: blob, item: "quickCss" });
+            assert.equal(codec.decode(saved.checkpoints.quickCss)?.etag, revision);
+            assert.equal(saved.paused, true);
+            assert.equal(f.direct.isActive(), false);
+        } else {
+            const finished = f.direct.openNativeSettings();
+            const menu = f.prompts.at(-1);
+            assert.ok(!menu.sheet.options.includes(uploadAction) && !menu.sheet.options.includes(uploadCssAction));
+            menu.choose(menu.sheet.options.indexOf("Fermer"));
+            await finished;
+            assert.deepEqual(f.requests, []);
+            assert.deepEqual(f.storage.get(profileKey(owner)), profile);
+        }
     }
 });
 
