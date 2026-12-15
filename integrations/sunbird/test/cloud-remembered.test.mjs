@@ -227,7 +227,9 @@ test("pausing a protected profile preserves its latest checkpoints and prevents 
     assert.deepEqual(remembered.read(owner), { ...stored, checkpoints: paused.checkpoints });
 });
 
-function fixture(storage, firstAccount = owner, loadGate, { signedMode = "receive", themes, remote = entry, includeQuickCss = false } = {}) {
+function fixture(storage, firstAccount = owner, loadGate, {
+    signedMode = "receive", themes, remote = entry, includeQuickCss = false, strictForeground = false, cachedAccount
+} = {}) {
     const commands = new Map();
     const requests = [];
     const nativeCalls = [];
@@ -267,9 +269,16 @@ function fixture(storage, firstAccount = owner, loadGate, { signedMode = "receiv
     const settings = { get unitConverterUnits() { return units; }, set unitConverterUnits(value) { units = value; } };
     const module = registerCloudSettingsImport({
         storage, themes,
-        discord: { async me() { usedCachedIdentity++; return { id: activeAccount }; } },
+        discord: {
+            ...(strictForeground && { foregroundUser() { return activeAccount; } }),
+            ...(cachedAccount !== null && { async me() {
+                usedCachedIdentity++;
+                return { id: cachedAccount ?? activeAccount };
+            } })
+        },
         commands: { register(command) { commands.set(command.name, command); } },
         ui: {
+            ...(strictForeground && { currentPlace() { return { currentUserId: activeAccount, channelId: null, guildId: null }; } }),
             copy() {},
             toast(value) { toasts.push(value); },
             showSheet(sheet) {
@@ -347,6 +356,41 @@ test("a protected profile resumes only for its owner and explicit stop forgets o
     assert.deepEqual(storage.get(profileKey(other)), { mode: "receive", protectedKey: "ab" });
     assert.ok([...first.toasts, ...second.toasts].every(value => !value.includes(cloudKey) && !value.includes(authorization)));
     second.unload();
+});
+
+test("resumes a remembered Cloud profile using the exact foreground account without a selected channel", async t => {
+    for (const [label, cachedAccount] of [["stale cache", other], ["no cache API", null]]) await t.test(label, async t => {
+        const profile = { mode: "receive", protectedKey: blob };
+        const storage = memory([[profileKey(owner), profile]]);
+        const f = fixture(storage, owner, undefined, { strictForeground: true, cachedAccount });
+        t.after(f.unload);
+        await pause();
+        assert.deepEqual(f.methods(), [0, 1]);
+        assert.deepEqual(f.nativeCalls, ["midnightcord_cloud_unprotect"]);
+        assert.deepEqual(f.requests, [manifestPath, itemPath]);
+        assert.equal(f.settings.unitConverterUnits, "metric");
+        assert.ok(f.gifTeamsAccess.get(owner));
+        assert.equal(f.gifTeamsAccess.get(other), undefined);
+        assert.deepEqual(storage.get(profileKey(owner)), profile);
+        assert.equal(f.prompts.length, 0);
+    });
+});
+
+test("a missing strict foreground account never resumes the cached account's Cloud profile", async t => {
+    const profile = { mode: "receive", protectedKey: blob };
+    const f = fixture(memory([[profileKey(owner), profile]]), null, undefined, {
+        strictForeground: true, cachedAccount: owner
+    });
+    t.after(f.unload);
+    await pause();
+    assert.deepEqual(f.methods(), [0, 0]);
+    assert.deepEqual(f.nativeCalls, []);
+    assert.deepEqual(f.requests, []);
+    f.switchTo(owner);
+    await pause();
+    assert.deepEqual(f.methods(), [0, 1]);
+    assert.deepEqual(f.requests, [manifestPath, itemPath]);
+    assert.equal(f.settings.unitConverterUnits, "metric");
 });
 
 for (const mode of ["css", "writeCss", "pushCss"]) {

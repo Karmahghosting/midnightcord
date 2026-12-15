@@ -727,7 +727,12 @@ export function registerCloudSettingsImport(
             () => !direct?.isActive() && !direct?.isSetupOpen() && !pending)
         : undefined;
     if (cloudHost) {
-        const getAccount = typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
+        const getAccount = usesForegroundUser
+            ? async () => {
+                const id = resolveSunbirdCommandAccount(cloudLocation, { currentUserId: null });
+                return id && isActiveAccount(id) ? { id } : null;
+            }
+            : typeof host.discord?.me === "function" ? host.discord.me.bind(host.discord) : undefined;
         const remembered = nativeCloud && createSunbirdRememberedCloud(host.storage, nativeCloud, getAccount);
         direct = registerSunbirdCloudDirect(
             {
