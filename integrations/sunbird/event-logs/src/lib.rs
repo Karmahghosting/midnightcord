@@ -33,3 +33,9 @@ mod members;
 
 #[cfg(target_arch = "wasm32")]
 mod member_plugin;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod timeline;
+
+#[cfg(target_arch = "wasm32")]
+mod timeline_plugin;

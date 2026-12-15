@@ -34,7 +34,7 @@ pub(crate) struct Relation { pub(crate) kind: Kind, pub(crate) name: Option<Stri
 
 pub(crate) enum Change { Added(Kind), Removed(Option<Kind>) }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) user: u64,
     pub(crate) relation: Relation,

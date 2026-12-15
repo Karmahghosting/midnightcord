@@ -15,6 +15,7 @@ use crate::{
             Node, Space, Stack, Text, TextStyle, UiError, choose, open_dialog, toast},
     },
     relations::{Change, Journal, Kind, MAX_RELATIONS, Relation},
+    timeline::Event as TimelineEvent,
     timestamp::current_civil_time,
 };
 use sunbird_sdk::Event as GatewayEvent;
@@ -99,6 +100,21 @@ pub(crate) fn stop() {
 pub(crate) fn account_switched(account: u64) {
     EXPECTED.set(Some(account));
     stop();
+}
+
+pub(super) fn timeline(owner: u64, entries: &mut Vec<TimelineEvent>) {
+    let Some((verified, ticket, _)) = current(None) else { return; };
+    if verified != owner { return; }
+    SESSION.with_borrow(|slot| {
+        if let Some(session) = slot.as_ref().filter(|session| session.ticket == ticket) {
+            entries.extend(session.journal.entries.iter().cloned().map(|entry| TimelineEvent::Relationship(ticket, entry)));
+        }
+    });
+}
+
+pub(super) fn timeline_current(owner: u64, ticket: u64, entry: &crate::relations::Entry) -> bool {
+    current(Some(ticket)).is_some_and(|(active, _, _)| active == owner)
+        && SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.journal.entries.contains(entry)))
 }
 
 fn current(get_ticket: Option<u64>) -> Option<(u64, u64, u64)> {

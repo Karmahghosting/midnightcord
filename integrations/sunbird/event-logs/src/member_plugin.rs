@@ -6,6 +6,7 @@ use crate::{
     members::{Journal, Kind, LIFETIME, MIN_ID, Witness, id, search, timestamp},
     mentions::{Position, Scope},
     plugin::{cached_scope, exports::sunbird::plugin::ui_handler::Event as UiEvent},
+    timeline::Event as TimelineEvent,
     timestamp::current_civil_time,
 };
 use crate::plugin::sunbird::plugin::{
@@ -121,6 +122,23 @@ pub(super) fn stop() {
 pub(super) fn account_switched(account: u64) {
     EXPECTED.set(Some(account));
     stop();
+}
+
+pub(super) fn timeline(scope: Scope, entries: &mut Vec<TimelineEvent>) {
+    let Some((ticket, verified, _)) = current(None) else { return; };
+    if verified != scope { return; }
+    SESSION.with_borrow(|slot| {
+        if let Some(session) = slot.as_ref().filter(|session| session.ticket == ticket) {
+            entries.extend(session.journal.timeline_entries().cloned()
+                .map(|entry| TimelineEvent::Member(ticket, scope, entry)));
+        }
+    });
+}
+
+pub(super) fn timeline_current(ticket: u32, scope: Scope, entry: &crate::members::Entry) -> bool {
+    current(Some(ticket)).is_some_and(|(_, active, _)| active == scope)
+        && SESSION.with_borrow(|slot| slot.as_ref()
+            .is_some_and(|session| session.journal.timeline_entries().any(|row| row == entry)))
 }
 
 fn current(ticket: Option<u32>) -> Option<(u32, Scope, u64)> {

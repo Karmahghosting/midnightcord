@@ -1,0 +1,14 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
+WITH owners AS MATERIALIZED (
+    SELECT CASE WHEN LENGTH(CAST(v AS BLOB)) <= 65536 AND JSON_VALID(CAST(v AS TEXT))
+        THEN CAST(v AS TEXT) END AS doc
+    FROM meta WHERE k = 'me' LIMIT 2
+)
+SELECT 1 FROM owners
+WHERE (SELECT COUNT(*) FROM owners) = 1
+    AND TYPEOF(?1) = 'text' AND LENGTH(CAST(?1 AS BLOB)) BETWEEN 17 AND 20
+    AND INSTR(CAST(?1 AS BLOB), X'00') = 0 AND ?1 NOT GLOB '*[^0-9]*' AND ?1 NOT GLOB '0*'
+    AND (LENGTH(?1) < 20 OR ?1 <= '18446744073709551615')
+    AND JSON_TYPE(doc) = 'object'
+    AND JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = ?1
+    AND NOT EXISTS (SELECT 1 FROM JSON_EACH(doc) GROUP BY key HAVING COUNT(*) > 1);

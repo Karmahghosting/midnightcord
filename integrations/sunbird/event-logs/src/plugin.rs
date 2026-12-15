@@ -6,6 +6,7 @@ use crate::mentions::{Entry, Kind, PAGE_SIZE, Position, Scope, Session, valid_ed
 use crate::relationship_plugin as relationships;
 use crate::timeout_plugin as timeouts;
 use crate::timestamp::current_civil_time;
+use crate::{timeline::Event as TimelineEvent, timeline_plugin as timeline};
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
@@ -70,7 +71,7 @@ enum Witness { Verified(u64), Absent, Unpublished, Rejected }
 
 fn next_tag() -> Option<u32> {
     let tag = TAG.get();
-    TAG.set(tag.checked_add(VIEW_TAGS).filter(|next| *next < members::FIRST_TAG)?);
+    TAG.set(tag.checked_add(VIEW_TAGS).filter(|next| *next < timeline::FIRST_TAG)?);
     Some(tag)
 }
 
@@ -137,6 +138,25 @@ async fn read_mention(scope: Scope, message: u64, author: Option<u64>, edited: O
     }
 }
 
+pub(super) fn timeline(scope: Scope, entries: &mut Vec<TimelineEvent>) {
+    let Some(tag) = log_tag().filter(|&tag| scope_for(tag) == Some(scope)) else { return; };
+    ACTIVE.with_borrow(|slot| {
+        if let Some(active) = slot.as_ref().filter(|active| active.tag == tag) {
+            entries.extend(active.session.timeline_entries().map(|entry| TimelineEvent::Mention(tag, scope, entry)));
+        }
+    });
+}
+
+pub(super) fn timeline_current(tag: u32, scope: Scope, entry: Entry) -> bool {
+    scope_for(tag) == Some(scope)
+        && ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(entry.message)) == Some(entry))
+}
+
+pub(super) async fn timeline_visible(scope: Scope, entry: Entry) -> bool {
+    entry.deleted_at.is_some() || matches!(read_mention(scope, entry.message, Some(entry.author), None).await,
+        Witness::Verified(author) if author == entry.author)
+}
+
 fn row(tag: u32, text: &str, style: ButtonStyle, disabled: bool) -> Result<Node, UiError> {
     Node::create(tag, &Component::Button(Button {
         label: text.to_owned(), icon: None, style, active: false, disabled,
@@ -146,7 +166,7 @@ fn row(tag: u32, text: &str, style: ButtonStyle, disabled: bool) -> Result<Node,
 fn entry_label(entry: Entry) -> String {
     let date = host::local_offset(entry.at).and_then(|offset| current_civil_time(entry.at, offset))
         .map_or_else(|| "Date locale indisponible".to_owned(), |value| value.to_string());
-    let kind = match (entry.kind, entry.deleted) {
+    let kind = match (entry.kind, entry.deleted_at.is_some()) {
         (_, true) => "Message supprimé",
         (Kind::New, false) => "Nouveau message",
         (Kind::Edited, false) => "Message modifié",
@@ -170,7 +190,7 @@ fn show(tag: u32, request_page: usize) {
             else { format!("Page {} sur {pages} · Sélectionne une mention pour copier son lien.", page + 1) };
         root.insert(&Node::create(base, &Component::Text(Text { value: header, style: TextStyle::Muted, color: None }))?, None);
         for (index, entry) in entries.iter().copied().enumerate() {
-            root.insert(&row(base + FIRST_ROW + index as u32, &entry_label(entry), ButtonStyle::Secondary, entry.deleted)?, None);
+            root.insert(&row(base + FIRST_ROW + index as u32, &entry_label(entry), ButtonStyle::Secondary, entry.deleted_at.is_some())?, None);
         }
         if page > 0 { root.insert(&row(base + PREVIOUS, "Page précédente", ButtonStyle::Ghost, false)?, None); }
         if page + 1 < pages { root.insert(&row(base + NEXT, "Page suivante", ButtonStyle::Ghost, false)?, None); }
@@ -234,7 +254,7 @@ async fn start() {
 }
 
 async fn copy_entry(tag: u32, view: u32, entry: Entry) {
-    if entry.deleted { return; }
+    if entry.deleted_at.is_some() { return; }
     let Some(scope) = scope_for(tag) else { return; };
     let started = VIEW.with_borrow_mut(|current| {
         let Some(active) = current.as_mut().filter(|active| active.tag == view && !active.copying) else { return false; };
@@ -250,7 +270,7 @@ async fn copy_entry(tag: u32, view: u32, entry: Entry) {
     });
     if !showing || scope_for(tag) != Some(scope) { return; }
     let saved = ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(entry.message)));
-    if saved.is_none_or(|saved| saved.deleted || saved.author != entry.author) { return; }
+    if saved.is_none_or(|saved| saved.deleted_at.is_some() || saved.author != entry.author) { return; }
     if matches!(witness, Witness::Verified(author) if author == entry.author) {
         copy(&scope.url(entry.message));
         toast("Lien de la mention copié.");
@@ -266,7 +286,8 @@ async fn event(tag: u32, payload: &Payload) {
     let name = payload.event();
     if name == Event::MessageDelete.name() {
         let existing = ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(message)));
-        let Some(existing) = existing.filter(|entry| !entry.deleted) else { return; };
+        let Some(existing) = existing.filter(|entry| entry.deleted_at.is_none()) else { return; };
+        let at = host::now();
         let mut witness = read_mention(scope, message, Some(existing.author), None).await;
         if matches!(witness, Witness::Verified(_)) && scope_for(tag) == Some(scope) {
             host::sleep(125).await;
@@ -275,7 +296,9 @@ async fn event(tag: u32, payload: &Payload) {
         }
         if matches!(witness, Witness::Absent) && scope_for(tag) == Some(scope) {
             ACTIVE.with_borrow_mut(|slot| {
-                if let Some(active) = slot.as_mut() { active.session.deleted(message); }
+                if let Some(active) = slot.as_mut().filter(|active| active.session.find(message) == Some(existing)) {
+                    active.session.deleted(message, at);
+                }
             });
         }
         return;
@@ -328,6 +351,7 @@ impl Plugin for MidnightcordEventLogs {
         settings.extend(relationships::settings());
         settings.extend(timeouts::settings());
         settings.extend(members::settings());
+        settings.push(timeline::setting());
         define(&settings);
         ENABLE.set(matches!(get(ENABLED), Value::Switch(true)));
         let action = add_message_action(MESSAGE_MENU, &MessageAction {
@@ -355,6 +379,7 @@ impl Plugin for MidnightcordEventLogs {
             relationships::OPEN => relationships::open().await,
             timeouts::OPEN => timeouts::open().await,
             members::OPEN => members::open().await,
+            timeline::OPEN => timeline::open().await,
             _ => {}
         }
     }
@@ -364,10 +389,12 @@ impl Plugin for MidnightcordEventLogs {
         relationships::account_switched(user);
         timeouts::account_switched(user);
         members::account_switched(user);
+        timeline::account_switched(user);
     }
 
     async fn deferred(tag: u32, id: u64) {
         if tag == relationships::WATCH { return relationships::watch(id).await; }
+        if tag == timeline::WATCH { return timeline::watch(id).await; }
         if members::owns(tag) { return members::deferred(tag, id).await; }
         if timeouts::owns(tag) {
             if let Ok(ticket) = u32::try_from(id) {
@@ -411,6 +438,7 @@ impl Plugin for MidnightcordEventLogs {
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if timeline::owns(tag) { return timeline::ui_event(tag, event).await; }
         if members::owns(tag) { return members::ui_event(tag, event).await; }
         if timeouts::owns(tag) { return timeouts::ui_event(tag, event).await; }
         if tag >= 0x8000_0000 { return relationships::ui_event(tag, event); }

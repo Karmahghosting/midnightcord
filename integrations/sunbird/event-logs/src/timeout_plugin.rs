@@ -5,6 +5,7 @@ use std::cell::{Cell as LocalCell, RefCell};
 use crate::{
     mentions::{Position, Scope},
     plugin::{cached_scope, exports::sunbird::plugin::ui_handler::Event as UiEvent},
+    timeline::Event as TimelineEvent,
     timeouts::{Deadline, Entry, Journal, Kind, LIFETIME, PAGE_SIZE},
     timestamp::current_civil_time,
 };
@@ -125,6 +126,22 @@ pub(super) fn stop() {
 pub(super) fn account_switched(account: u64) {
     EXPECTED.set(Some(account));
     stop();
+}
+
+pub(super) fn timeline(scope: Scope, entries: &mut Vec<TimelineEvent>) {
+    let Some((ticket, verified, _)) = current(None) else { return; };
+    if verified != scope { return; }
+    SESSION.with_borrow(|slot| {
+        if let Some(session) = slot.as_ref().filter(|session| session.ticket == ticket) {
+            entries.extend(session.journal.entries(None).map(|entry| TimelineEvent::Timeout(ticket, scope, entry)));
+        }
+    });
+}
+
+pub(super) fn timeline_current(ticket: u32, scope: Scope, entry: Entry) -> bool {
+    current(Some(ticket)).is_some_and(|(_, active, _)| active == scope)
+        && SESSION.with_borrow(|slot| slot.as_ref()
+            .is_some_and(|session| session.journal.entries(None).any(|row| row == entry)))
 }
 
 fn current(ticket: Option<u32>) -> Option<(u32, Scope, u64)> {

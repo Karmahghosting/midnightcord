@@ -50,7 +50,7 @@ pub(crate) struct Entry {
     pub(crate) author: u64,
     pub(crate) at: u64,
     pub(crate) kind: Kind,
-    pub(crate) deleted: bool,
+    pub(crate) deleted_at: Option<u64>,
 }
 
 pub(crate) struct Session {
@@ -86,19 +86,19 @@ impl Session {
         self.pending.swap_remove(pending);
         let Some(author) = author.filter(|id| *id != 0 && *id != self.scope.account) else { return false; };
         if let Some(existing) = self.find(message) {
-            if existing.deleted || kind == Kind::New { return false; }
+            if existing.deleted_at.is_some() || kind == Kind::New { return false; }
         }
         self.entries.retain(|entry| entry.message != message);
-        self.entries.push_front(Entry { message, author, at, kind, deleted: false });
+        self.entries.push_front(Entry { message, author, at, kind, deleted_at: None });
         self.entries.truncate(MAX_ENTRIES);
         true
     }
 
-    pub(crate) fn deleted(&mut self, message: u64) -> bool {
+    pub(crate) fn deleted(&mut self, message: u64, at: u64) -> bool {
         self.pending.retain(|entry| entry.0 != message);
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.message == message) else { return false; };
-        if entry.deleted { return false; }
-        entry.deleted = true;
+        if entry.deleted_at.is_some() { return false; }
+        entry.deleted_at = Some(at.max(entry.at));
         true
     }
 
@@ -111,6 +111,11 @@ impl Session {
 
     pub(crate) fn page(&self, page: usize) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().skip(page.saturating_mul(PAGE_SIZE)).take(PAGE_SIZE).copied()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn timeline_entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.entries.iter().copied()
     }
 
     pub(crate) fn find(&self, message: u64) -> Option<Entry> {
@@ -166,10 +171,10 @@ mod tests {
         assert!(session.finish(4, Kind::Edited, edited, Some(5), 2));
         assert_eq!(session.find(4).unwrap().kind, Kind::Edited);
         let removed = session.reserve(6, Kind::New).unwrap();
-        assert!(!session.deleted(6));
+        assert!(!session.deleted(6, 105));
         assert!(!session.finish(6, Kind::New, removed, Some(5), 3));
-        assert!(session.deleted(4));
-        assert!(session.find(4).unwrap().deleted);
+        assert!(session.deleted(4, 106));
+        assert_eq!(session.find(4).unwrap().deleted_at, Some(106));
         let prior = session.reserve(7, Kind::New).unwrap();
         session.clear();
         let current = session.reserve(7, Kind::New).unwrap();

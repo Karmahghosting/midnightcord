@@ -173,6 +173,11 @@ impl Journal {
         let rows = entries.into_iter().skip(index * PAGE_SIZE).take(PAGE_SIZE).collect();
         Page { index, count, rows }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn timeline_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().map(|(_, entry)| entry)
+    }
 }
 
 #[cfg(test)]
