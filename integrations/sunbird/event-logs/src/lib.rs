@@ -27,3 +27,9 @@ mod timeouts;
 
 #[cfg(target_arch = "wasm32")]
 mod timeout_plugin;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod members;
+
+#[cfg(target_arch = "wasm32")]
+mod member_plugin;

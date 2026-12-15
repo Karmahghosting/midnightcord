@@ -1,6 +1,7 @@
 /* Midnightcord port of the EventLogs mentions journal. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+use crate::member_plugin as members;
 use crate::mentions::{Entry, Kind, PAGE_SIZE, Position, Scope, Session, valid_edit_timestamp};
 use crate::relationship_plugin as relationships;
 use crate::timeout_plugin as timeouts;
@@ -69,7 +70,7 @@ enum Witness { Verified(u64), Absent, Unpublished, Rejected }
 
 fn next_tag() -> Option<u32> {
     let tag = TAG.get();
-    TAG.set(tag.checked_add(VIEW_TAGS).filter(|next| *next < timeouts::FIRST_TAG)?);
+    TAG.set(tag.checked_add(VIEW_TAGS).filter(|next| *next < members::FIRST_TAG)?);
     Some(tag)
 }
 
@@ -309,7 +310,7 @@ struct MidnightcordEventLogs;
 #[sunbird_sdk::plugin(
     platform: "desktop",
     grants: [gateway],
-    description: "Journaux temporaires des mentions, relations Discord et exclusions de ton compte.",
+    description: "Journaux temporaires des mentions, des arrivées et départs, des relations Discord et des exclusions de ton compte.",
     version: "0.1.0",
     author: "Midnightcord",
     enabled: false,
@@ -326,6 +327,7 @@ impl Plugin for MidnightcordEventLogs {
         ];
         settings.extend(relationships::settings());
         settings.extend(timeouts::settings());
+        settings.extend(members::settings());
         define(&settings);
         ENABLE.set(matches!(get(ENABLED), Value::Switch(true)));
         let action = add_message_action(MESSAGE_MENU, &MessageAction {
@@ -339,6 +341,7 @@ impl Plugin for MidnightcordEventLogs {
     async fn setting_changed(key: String, _value: Value) {
         if key == relationships::ENABLED { relationships::stop(); }
         if key == timeouts::ENABLED { timeouts::stop(); }
+        if key == members::ENABLED { members::stop(); }
         if key == ENABLED {
             ENABLE.set(matches!(get(ENABLED), Value::Switch(true)));
             if !ENABLE.get() { stop(); }
@@ -351,6 +354,7 @@ impl Plugin for MidnightcordEventLogs {
             STOP => stop(),
             relationships::OPEN => relationships::open().await,
             timeouts::OPEN => timeouts::open().await,
+            members::OPEN => members::open().await,
             _ => {}
         }
     }
@@ -359,10 +363,12 @@ impl Plugin for MidnightcordEventLogs {
         stop();
         relationships::account_switched(user);
         timeouts::account_switched(user);
+        members::account_switched(user);
     }
 
     async fn deferred(tag: u32, id: u64) {
         if tag == relationships::WATCH { return relationships::watch(id).await; }
+        if members::owns(tag) { return members::deferred(tag, id).await; }
         if timeouts::owns(tag) {
             if let Ok(ticket) = u32::try_from(id) {
                 match tag {
@@ -383,6 +389,7 @@ impl Plugin for MidnightcordEventLogs {
 
     async fn gateway_event(tag: u32, payload: &Payload) {
         if tag == relationships::SIGNAL { return relationships::observe(payload).await; }
+        if members::owns(tag) { return members::observe(tag, payload); }
         if timeouts::owns(tag) { return timeouts::observe(tag, payload); }
         event(tag, payload).await;
     }
@@ -404,6 +411,7 @@ impl Plugin for MidnightcordEventLogs {
     }
 
     async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if members::owns(tag) { return members::ui_event(tag, event).await; }
         if timeouts::owns(tag) { return timeouts::ui_event(tag, event).await; }
         if tag >= 0x8000_0000 { return relationships::ui_event(tag, event); }
         let view = VIEW.with_borrow(|slot| {
