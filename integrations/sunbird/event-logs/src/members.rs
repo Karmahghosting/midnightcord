@@ -162,9 +162,10 @@ impl Journal {
 
     pub(super) fn page(&self, filter: Option<Kind>, query: &str, requested: usize) -> Page<'_> {
         let query = query.trim().to_lowercase();
+        let searched_member = id(&query);
         let entries = self.entries.iter().map(|(_, entry)| entry).filter(|entry| {
             filter.is_none_or(|kind| entry.kind == kind)
-                && (query.is_empty() || entry.label.to_lowercase().contains(&query)
+                && (query.is_empty() || searched_member == Some(entry.member) || entry.label.to_lowercase().contains(&query)
                     || entry.kind.label().to_lowercase().contains(&query))
         }).collect::<Vec<_>>();
         let count = entries.len().div_ceil(PAGE_SIZE).max(1);
@@ -245,6 +246,9 @@ mod tests {
         let results = journal.page(Some(Kind::Left), "PÔLE", 99);
         assert_eq!((results.index, results.count, results.rows.len()), (7, 8, 6));
         assert_eq!(results.rows.last().unwrap().member, MEMBER + 12);
+        let by_id = journal.page(None, &(MEMBER + 12).to_string(), 0);
+        assert_eq!(by_id.rows.len(), 1);
+        assert_eq!(by_id.rows[0].label, "Pôle");
         assert_eq!(journal.page(None, "départ ou retrait", 0).rows.len(), 6);
         assert!(journal.page(Some(Kind::Joined), "pôle", 0).rows.is_empty());
         assert_eq!(search(" Élise ".to_owned()).as_deref(), Some(" Élise "));
