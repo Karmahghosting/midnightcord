@@ -8,6 +8,8 @@
 mod folder_icons;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod editor;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod loader;
 
 // The SDK settings derives resolve bindings from the crate root.
 #[cfg(target_arch = "wasm32")]

@@ -38,6 +38,7 @@ members = [
     "no-profile-themes",
     "normalize-message-links",
     "notification-volume",
+    "plain-folder-icon",
     "quick-mention",
     "quiet-hours",
     "repeat-messages",

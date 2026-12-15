@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+// The release and prerelease branches diverged before the folder renderer fix.
+// A newer timestamp alone can still identify a build with the old renderer.
+// Add a build only after verifying that its source carries the rewritten renderer.
+const VERIFIED_RENDERERS: &[(&str, &str)] = &[
+    ("2026.12.13.2208", "6e2a14fcb6288cf0721e0b9f6937738ecf33322a"),
+    ("2026.12.14.0159", "ab5e874af5b5b13b08611260728f88443260b00f"),
+    ("2026.12.14.1313", "5f01ba5b0d9523cd671d34c313409b11dd1d3fb9"),
+    ("2026.12.14.1346", "3e0092355b70b517aeffbff0e6503c203622407e"),
+    ("2026.12.14.1346", "d6214adabae5fd29ffb29529c409592066103a34"),
+    ("2026.12.14.1346", "8b204b12f95f43f31df88ba1938b9b86820bc698"),
+    ("2026.12.14.1346", "146b1f94d800d87c1d71ae9c3d06819ee1434cae"),
+    ("2026.12.14.1346", "b14e19f9106cf3a853abf31372216549c37bafe6"),
+    ("2026.12.14.1346", "2a9a690519c0ab9b2bc2fdf0ac01936ce7027f2e"),
+    ("2026.12.14.1346", "3e141dd8a6d4532f1aca337dce9663ade7d245af"),
+    ("2026.12.14.1351", "3317fb429cc7577b4db40038a862e60a0e5d6776"),
+    // The Midnightcord SDK merge carries the verified upstream renderer.
+    // https://github.com/sunbird-tools/sunbird/commit/5f01ba5b0d9523cd671d34c313409b11dd1d3fb9
+    ("2026.12.15.1916", "54c68029b6cdd847520a15d21102dbba0cb237ff"),
+];
+
+pub(crate) fn supports_folder_icons(version: &str) -> bool {
+    // Sunbird 0.8.1 reports the commit's UTC timestamp and Git abbreviation.
+    let Some((timestamp, revision)) = version.split_once('-') else { return false };
+    let revision = if let Some((revision, run)) = revision.split_once("-pre.") {
+        if run.is_empty() || run.len() > 10 || !run.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        revision
+    } else {
+        revision
+    };
+    revision.len() >= 7 && VERIFIED_RENDERERS.iter().any(|&(built_at, commit)| {
+        timestamp == built_at && commit.starts_with(revision)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_verified_upstream_and_midnightcord_sdk_builds() {
+        for version in [
+            "2026.12.13.2208-6e2a14f",
+            "2026.12.14.1313-5f01ba5b0d-pre.2",
+            "2026.12.14.1351-3317fb429cc7577b4db40038a862e60a0e5d6776-pre.1234567890",
+            "2026.12.15.1916-54c68029b6",
+        ] {
+            assert!(supports_folder_icons(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn refuses_older_or_unverified_loaders_even_with_a_newer_timestamp() {
+        for version in [
+            "",
+            "0",
+            "0-pre.3",
+            "v0.8.4",
+            "2026.12.13.2207-6e2a14f",
+            "2026.12.15.0340-de41595",
+            "2026.12.15.1832-5dce00a",
+            "2026.12.14.1313-0000000",
+            "2027.01.01.0010-3317fb4",
+        ] {
+            assert!(!supports_folder_icons(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn refuses_partial_or_malformed_build_identities() {
+        for version in [
+            "2026.12.13.2208",
+            "2026.12.13.2208-6e2a14",
+            "2026.12.13.2208-6e2a14fzz",
+            "2026.12.13.2208-6e2a14f-pre.",
+            "2026.12.13.2208-6e2a14f-pre.1-extra",
+            "2026.12.13.2208-6e2a14f-pre.12345678901",
+        ] {
+            assert!(!supports_folder_icons(version), "{version}");
+        }
+    }
+}

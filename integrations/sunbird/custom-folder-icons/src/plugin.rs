@@ -9,6 +9,7 @@ use crate::editor::{
     ROOT, SAVE, ViewScope, read_editor_values,
 };
 use crate::folder_icons::{Icons, MAX_ICON_URL, MountedIcons, numeric_id, parse_icons, update_icons};
+use crate::loader::supports_folder_icons;
 use exports::sunbird::plugin::ui_handler::Event;
 use std::cell::{Cell, RefCell};
 use sunbird::plugin::{
@@ -27,6 +28,7 @@ const OPEN_KEY: &str = "openFolderIconEditor";
 const REFRESH_ACCOUNT: u32 = 1;
 const TITLE: &str = "Icônes de dossiers";
 const UNKNOWN_ACCOUNT: &str = "Compte Discord actif indisponible.";
+const UNSUPPORTED_LOADER: &str = "Icônes de dossiers indisponibles. Utilise une version vérifiée de Sunbird avec le rendu des dossiers corrigé.";
 const INVALID_STORAGE: &str = "Impossible de lire les personnalisations de ce compte.";
 const LIMIT: &str = "Utilise jusqu’à 32 icônes de dossiers et des liens PNG Discord directs.";
 const STORE_FAILED: &str = "Impossible d’enregistrer la personnalisation.";
@@ -78,7 +80,12 @@ fn base_icons() -> Result<Icons, String> {
     }))
 }
 
+fn require_folder_renderer() -> Result<(), &'static str> {
+    supports_folder_icons(&host::sunbird_version()).then_some(()).ok_or(UNSUPPORTED_LOADER)
+}
+
 fn apply(owner: Option<u64>, icons: Icons, save: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    require_folder_renderer()?;
     if account() != owner { return Err(UNKNOWN_ACCOUNT) }
     if OWNER.replace(owner) != owner {
         ICONS.with_borrow_mut(MountedIcons::clear);
@@ -286,12 +293,17 @@ struct MidnightcordCustomFolderIcons;
     platform: "desktop",
     grants: [],
     description: "Personnalise les icônes des dossiers de serveurs repliés avec des PNG Discord.",
-    version: "0.1.0",
+    version: "0.1.1",
     author: "Midnightcord, port de CustomFolderIcons par sadan",
     enabled: false,
+    min_sunbird: "2026.12.13.2208",
 )]
 impl Plugin for MidnightcordCustomFolderIcons {
     async fn init() -> Result<(), String> {
+        if let Err(message) = require_folder_renderer() {
+            toast(message);
+            return Err(message.to_owned());
+        }
         define(&[
             Spec {
                 key: OPEN_KEY.to_owned(), title: "Gérer les icônes de dossiers".to_owned(),

@@ -28,6 +28,14 @@ const notificationVolumeProvider = {
 export const wasmSettingsProviders = [
     notificationVolumeProvider,
     {
+        id: "Midnightcord-PlainFolderIcon",
+        package: "midnightcord-plain-folder-icon",
+        plugin: "PlainFolderIcon",
+        title: "Dossiers de serveurs",
+        consentLabel: "l’apparence des dossiers",
+        fields: [switchSetting("enabled", "sunbirdPlainFolderIconEnabled", "Afficher une icône simple sur les dossiers fermés")]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",
