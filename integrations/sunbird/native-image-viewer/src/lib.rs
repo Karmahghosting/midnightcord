@@ -9,6 +9,8 @@ pub mod windows;
 mod request;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod animation;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod optimizer;
 
 const MAX_IMAGE_EDGE: u32 = 8_192;
 const MAX_IMAGE_PIXELS: u64 = 16_000_000;

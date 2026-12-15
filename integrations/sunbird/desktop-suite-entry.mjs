@@ -104,6 +104,8 @@ import { registerWasmSettingsBackup } from "./wasm-settings-backup.mts";
 import { registerWhoReacted } from "./who-reacted.mts";
 import { registerWordBomb } from "./word-bomb.mts";
 
+const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
+
 function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const host = {
         ...pluginHost,
@@ -118,7 +120,6 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
-    const imageViewer = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_IMAGE_VIEWER : null;
     const streamProofLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF : null;
     const micLoopbackLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MIC_LOOPBACK : null;
     const voiceDictationLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VOICE_DICTATION : null;
@@ -255,4 +256,4 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
 }
 
 const installedVersion = typeof MIDNIGHTCORD_SUNBIRD_VERSION === "string" ? MIDNIGHTCORD_SUNBIRD_VERSION : undefined;
-startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools, installedVersion);
+startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools, installedVersion, imageViewer);

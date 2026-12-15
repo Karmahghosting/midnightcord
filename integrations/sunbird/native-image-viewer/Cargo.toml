@@ -11,6 +11,8 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 base64 = "=0.23.1"
 gif = { version = "=0.14.2", default-features = false, features = ["std"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+libwebp-sys = "=0.14.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"

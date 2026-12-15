@@ -17,3 +17,19 @@ L’appelant doit vérifier la pièce jointe et le compte actif, puis appeler `m
 `integrations/sunbird/native-image-viewer/build.ps1 -OutputDirectory dist/sunbird/native` produit la DLL sur Windows x64. Passe son adresse HTTPS à `buildSunbird --native-image-viewer-library-url` pour intégrer ImageZoom à la suite de bureau avec son empreinte SHA-256. Le menu vérifie l’image du salon actif, utilise le lien signé renvoyé par Discord et ouvre la loupe après le clic. [Liens signés des pièces jointes Discord](https://docs.discord.com/developers/reference#signed-attachment-cdn-urls)
 
 `cargo test --locked --manifest-path integrations/sunbird/native-image-viewer/Cargo.toml` vérifie la géométrie, le décodage, les délais GIF et les pixels peints en mémoire, sans créer de fenêtre. La validation visuelle dans le client réel reste à faire.
+
+## ImageOptimizer sous Windows
+
+La même bibliothèque fournit ImageOptimizer à la suite de bureau dont le SDK expose les sélecteurs de fichiers. Le bouton **Optimiser une image locale** ouvre les réglages de la copie. Le traitement utilise les octets choisis par l’utilisateur et garde le résultat en mémoire jusqu’au sélecteur d’enregistrement.
+
+PNG, JPEG et WebP statiques sont acceptés jusqu’à 8 Mio, 16 000 000 pixels et 16 384 px par côté. La sortie est limitée à 8 Mio et 4 096 px par côté. L’encodeur applique l’orientation disponible avant le redimensionnement et recrée l’image. PNG et WebP gardent la transparence. Le JPEG utilise le fond blanc ou noir sélectionné. JPEG et WebP appliquent la qualité de 10 à 100. [Image](https://docs.rs/crate/image/latest) · [Encodeur WebP](https://developers.google.com/speed/webp/docs/api)
+
+Le protocole `IO1` utilise le même chargement natif épinglé par SHA-256 que l’interface de loupe.
+
+- `midnightcord_optimize_info` reçoit `IO1` et annonce la version, la limite d’octets et la taille de lecture.
+- `midnightcord_optimize_start` reçoit `IO1 <taille> <png|jpeg|webp> <qualite> <white|black>`, un saut de ligne et les octets de l’image en Base64 standard. Un ticket réserve un seul traitement de l’image en arrière-plan.
+- `midnightcord_optimize_poll` reçoit le ticket et annonce la progression ou les dimensions, le format et la taille du résultat.
+- `midnightcord_optimize_read` reçoit le ticket et un décalage. Le résultat est lu par blocs Base64 de 192 Kio d’octets décodés.
+- `midnightcord_optimize_cancel` révoque le ticket et libère le résultat. Un résultat disponible expire après deux minutes.
+
+Les tests Windows incluent les trois encodeurs, la qualité JPEG et WebP, l’orientation, la transparence, les refus d’images animées, la révocation et les échanges par blocs.

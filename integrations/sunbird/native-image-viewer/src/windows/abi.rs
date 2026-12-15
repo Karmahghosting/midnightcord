@@ -8,7 +8,7 @@ use std::{
 use super::window::{Control, Phase};
 use crate::request::{self, MAX_REQUEST};
 
-type Reply = unsafe extern "C" fn(slot: *mut c_void, data: *const u8, size: usize);
+pub(super) type Reply = unsafe extern "C" fn(slot: *mut c_void, data: *const u8, size: usize);
 
 struct Session {
     ticket: u64,
@@ -38,7 +38,7 @@ impl State {
 
 static STATE: Mutex<State> = Mutex::new(State { enabled: false, next_ticket: 0, session: None });
 
-fn valid_ticket(value: &[u8]) -> Option<u64> {
+pub(super) fn valid_ticket(value: &[u8]) -> Option<u64> {
     if value.is_empty() || value.len() > 20 || value[0] == b'0' {
         return None;
     }
@@ -48,7 +48,7 @@ fn valid_ticket(value: &[u8]) -> Option<u64> {
     })
 }
 
-fn with_request(
+pub(super) fn with_request(
     data: *const u8,
     size: usize,
     callback: Option<Reply>,
@@ -79,12 +79,14 @@ pub unsafe extern "C" fn sunbird_native_init(api: *const u32) -> i32 {
         return 1;
     }
     set_enabled(true);
+    super::optimizer_abi::set_enabled(true);
     0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sunbird_native_unload() {
     set_enabled(false);
+    super::optimizer_abi::set_enabled(false);
 }
 
 #[unsafe(no_mangle)]

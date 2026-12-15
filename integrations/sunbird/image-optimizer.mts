@@ -8,6 +8,7 @@ import { base64urlnopad } from "@scure/base";
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { type LocalImageOptimizer, LocalImageOptimizerError } from "./image-optimizer-local.mts";
 import {
     createNativeImageOptimizer, imageOptimizationDefaults, imageOptimizerPairingCode, maxNativeImageOptimizerBytes,
     type ImageOptimizationOptions, type ImageOptimizerInput, type ImageOptimizerNativeUi
@@ -115,23 +116,37 @@ function readReceipt(data: Record<string, unknown>, maximum: number): Receipt | 
     return { id, width, height, originalWidth, originalHeight, mime: mime as ImageMime, bytes };
 }
 
-export function registerImageOptimizer(host: Host, preferences: { enabled?: boolean; } = {}) {
+function summary(name: string, receipt: Omit<Receipt, "id" | "mime">, originalBytes: number) {
+    const change = receipt.bytes < originalBytes
+        ? "Réduction de " + ((1 - receipt.bytes / originalBytes) * 100).toFixed(1) + " %."
+        : "La copie est aussi lourde ou plus lourde que l’original.";
+    return name + "\n" + receipt.originalWidth + " × " + receipt.originalHeight
+        + " → " + receipt.width + " × " + receipt.height + " px\n"
+        + filesize(originalBytes) + " → " + filesize(receipt.bytes) + "\n" + change;
+}
+
+export function registerImageOptimizer(host: Host, preferences: { enabled?: boolean; } = {}, encoder?: LocalImageOptimizer) {
     const { commands, ui } = host;
-    if (typeof ui?.showSheet !== "function" || typeof host.fetch !== "function" || typeof host.sleep !== "function"
-        || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
-    const fetch = host.fetch.bind(host);
-    const sleep = host.sleep.bind(host);
+    if (typeof ui?.showSheet !== "function" || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
+    const fetch = typeof host.fetch === "function" ? host.fetch.bind(host) : undefined;
+    const sleep = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
     const showSheet = ui.showSheet.bind(ui);
     const offerFileDownload = ui.offerFileDownload?.bind(ui);
+    const companion = fetch && sleep;
+    const direct = offerFileDownload && encoder;
+    if (!companion && !direct) return;
     let account: string | undefined;
     let active = true;
     let pending: Job | undefined;
+    let localRun: (() => boolean) | undefined;
     const accountIsCurrent = (id: string) => !account || account === id;
     const native = createNativeImageOptimizer(host, () => active && settings.imageOptimizerEnabled, accountIsCurrent, MAX_OUTPUT_EDGE,
-        (code, image, options, current, report) => optimize(code, image, options, current, report, true), current => {
+        (code, image, options, current, report) => direct ? optimizeLocally(image, options, current, report)
+            : optimize(code, image, options, current, report, true), current => {
             if (pending?.current === current) cancel(pending);
-        });
-    if (typeof commands?.register !== "function" && !native) return;
+            if (localRun === current) direct?.cancel();
+        }, !!direct);
+    if ((!companion || typeof commands?.register !== "function") && !native) return;
     const settings = host.settings.define({
         imageOptimizerEnabled: {
             type: "switch", title: "Activer la préparation d’images avec ImageOptimizer", default: preferences.enabled === true,
@@ -142,6 +157,7 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
     const unregisterAction = native?.registerMessageAction();
 
     function request(method: "POST" | "GET" | "PUT" | "DELETE", code: string, id?: string, body?: string) {
+        if (!fetch) throw new Error("Le compagnon ImageOptimizer est indisponible.");
         return fetch(id ? endpoint + "/" + id : endpoint, {
             method, headers: {
                 Authorization: "Bearer " + code,
@@ -163,14 +179,52 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
     function invalidate() {
         native?.invalidate();
         cancel();
+        direct?.cancel();
     }
     host.onAccountSwitch(id => { account = id; invalidate(); });
     host.onUnload(() => { active = false; invalidate(); unregisterAction?.(); });
 
+    async function optimizeLocally(image: ImageOptimizerInput, options: ImageOptimizationOptions, current: () => boolean,
+        report: (text: string) => void) {
+        const ready = () => active && settings.imageOptimizerEnabled && current();
+        if (!direct || !offerFileDownload || !ready() || pending || localRun) {
+            image.data.fill(0);
+            if (ready()) report("Termine la préparation de l’image en cours.");
+            return;
+        }
+        localRun = current;
+        let output: Uint8Array | undefined;
+        try {
+            const originalBytes = image.data.length;
+            const result = await direct.encode(image.data, options, ready);
+            output = result?.data;
+            if (!ready() || !result || !output) return;
+            const name = outputName(image.filename, result.mime);
+            const answer = await showSheet({
+                title: "ImageOptimizer",
+                text: summary(name, { ...result, bytes: output.length }, originalBytes),
+                options: ["Choisir un fichier de destination", "Annuler"]
+            });
+            if (answer !== 0 || !ready()) return;
+            const saved = await offerFileDownload({ filename: name, data: output });
+            if (!ready() || saved === "cancelled") return;
+            if (saved === "saved") report("Copie optimisée enregistrée.");
+            else if (saved === "exists") report("Ce fichier de destination existe déjà. Choisis un nouveau nom.");
+            else if (saved === "invalid-location") report("Choisis un dossier local pour enregistrer la copie.");
+            else report("Impossible d’enregistrer la copie avec le sélecteur Sunbird.");
+        } catch (error) {
+            if (ready()) report(error instanceof LocalImageOptimizerError ? error.message : "Impossible de préparer cette image.");
+        } finally {
+            image.data.fill(0);
+            output?.fill(0);
+            localRun = undefined;
+        }
+    }
+
     async function optimize(code: string, image: ImageOptimizerInput, options: ImageOptimizationOptions, current: () => boolean,
         report: (text: string) => void, owned = false) {
         const ready = () => active && settings.imageOptimizerEnabled && current();
-        if (!ready() || pending) {
+        if (!sleep || !ready() || pending || localRun) {
             if (owned) image.data.fill(0);
             if (ready()) report("Termine la préparation de l’image en cours.");
             return;
@@ -213,15 +267,10 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
             if (!canShow()) return;
             if (!receipt) throw new Error(waitExpired);
             const name = outputName(image.filename, receipt.mime);
-            const change = receipt.bytes < originalBytes
-                ? "Réduction de " + ((1 - receipt.bytes / originalBytes) * 100).toFixed(1) + " %."
-                : "La copie est aussi lourde ou plus lourde que l’original.";
             const download = receipt.bytes <= maxNativeImageOptimizerBytes ? offerFileDownload : undefined;
             const choice = await showSheet({
                 title: "ImageOptimizer",
-                text: name + "\n"
-                    + receipt.originalWidth + " × " + receipt.originalHeight + " → " + receipt.width + " × " + receipt.height + " px\n"
-                    + filesize(originalBytes) + " → " + filesize(receipt.bytes) + "\n" + change,
+                text: summary(name, receipt, originalBytes),
                 options: download ? ["Choisir un fichier de destination", "Enregistrer dans le dossier du compagnon", "Annuler"]
                     : ["Enregistrer une copie", "Annuler"]
             });
@@ -268,7 +317,7 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
         }
     }
 
-    if (typeof commands?.register === "function") commands.register({
+    if (companion && typeof commands?.register === "function") commands.register({
         name: "midnightcord-optimiser-image",
         description: "Préparer une copie d’image compressée localement",
         options: [
@@ -290,7 +339,7 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
                 context.reply("Active ImageOptimizer dans les réglages Midnightcord.");
                 return;
             }
-            if (pending) {
+            if (pending || localRun) {
                 context.reply("Termine la préparation de l’image en cours.");
                 return;
             }
@@ -315,7 +364,8 @@ export function registerImageOptimizer(host: Host, preferences: { enabled?: bool
 
     return {
         title: "ImageOptimizer",
-        description: "Prépare une copie compressée avec le compagnon ImageOptimizer local.",
+        description: direct ? "Prépare une copie PNG, JPEG ou WebP dans l’optimiseur natif Windows."
+            : "Prépare une copie compressée avec le compagnon ImageOptimizer local.",
         ...(native?.openFile && { buttons: [{ label: native.label, onPress: native.openFile }] })
     };
 }

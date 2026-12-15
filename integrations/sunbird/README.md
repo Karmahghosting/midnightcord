@@ -348,13 +348,13 @@ Choisis **Lire le texte d’un PNG** dans les réglages Midnightcord ou Backpack
 
 ### Optimisation d’images
 
-Active **ImageOptimizer** dans les réglages Midnightcord et démarre le compagnon avec un dossier de destination existant. Il utilise un navigateur Chromium sans fenêtre et travaille sur cet appareil.
+Sous Windows, active **ImageOptimizer** dans les réglages Midnightcord, puis choisis **Optimiser une image locale** dans les réglages ou Backpack. La suite de bureau doit inclure la [bibliothèque d’images Midnightcord](native-image-viewer/README.md) et le SDK doit fournir les sélecteurs natifs. **Optimiser une copie de l’image** apparaît aussi dans le menu d’un message qui contient une pièce jointe visible si le SDK fournit le téléchargement CDN borné.
+
+Règle la taille, le format PNG, JPEG ou WebP, la qualité du JPEG ou du WebP et le fond JPEG. Le traitement se fait en arrière-plan sur l’appareil. Après avoir vérifié les dimensions et le poids de la copie, choisis son emplacement dans le sélecteur Sunbird. Les entrées et les copies natives sont limitées à 8 Mio. Les images doivent être statiques et faire au plus 16 mégapixels. La copie a au plus 4 096 px sur son côté le plus long.
+
+Sur les configurations qui utilisent le compagnon Chromium, indique un dossier de destination existant et saisis le code affiché par le compagnon dans les réglages. La commande locale **/midnightcord-optimiser-image** accepte jusqu’à 20 Mio et conserve les mêmes limites de dimensions. Le compagnon écoute sur `127.0.0.1:43921` pendant 30 minutes.
 
     node --import tsx integrations/sunbird/image-optimizer-companion.mjs "<dossier-de-sortie>"
-
-Choisis **Optimiser une image locale** dans les réglages Midnightcord ou Backpack avec un sélecteur natif compatible. Depuis un message, **Optimiser une copie de l’image** lit la pièce jointe visible que tu choisis si le SDK fournit le téléchargement CDN borné. Les entrées natives acceptent 8 Mio. La commande locale **/midnightcord-optimiser-image** reste disponible et accepte jusqu’à 20 Mio. Saisis le code temporaire du compagnon, puis règle la taille, le format PNG, JPEG ou WebP, la qualité et le fond JPEG. Le dialogue affiche les dimensions et le poids de la copie avant l’enregistrement. Sous Windows, le SDK Sunbird candidat permet de choisir la destination dans un dialogue natif pour les copies allant jusqu’à 8 Mio. Tu peux joindre la copie depuis le composeur après l’avoir enregistrée. Le compagnon écoute sur 127.0.0.1:43921 pendant 30 minutes.
-
-Le fichier doit être statique et respecter les limites de 20 Mio et 16 mégapixels. La taille de sortie est limitée à 4 096 px sur le côté le plus long.
 
 ### Conversion en GIF
 

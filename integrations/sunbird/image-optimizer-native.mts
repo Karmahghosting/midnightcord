@@ -23,7 +23,8 @@ type Section =
 export interface ImageOptimizerNativeUi {
     currentPlace?(): Place;
     supportsRevocablePageInput?: true;
-    openRevocablePage?(page: { title: string; sections: Section[]; }): Page;
+    supportsRevocablePageOnClose?: true;
+    openRevocablePage?(page: { title: string; sections: Section[]; onClose?(): void; }): Page;
     choose?(sheet: { title: string; options: string[]; }): Promise<number>;
     chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
     chooseLocalFiles?(options: { maxBytes: number; maxFiles: 1; }): Promise<ImageOptimizerInput[] | null>;
@@ -87,7 +88,7 @@ type Run = (code: string, input: ImageOptimizerInput, options: ImageOptimization
 type Load = (current: Current) => Promise<ImageOptimizerInput | undefined>;
 
 export function createNativeImageOptimizer(host: NativeHost, enabled: Current, accountIsCurrent: (account: string) => boolean,
-    maximumEdge: number, run: Run, cancel: (current: Current) => void) {
+    maximumEdge: number, run: Run, cancel: (current: Current) => void, direct = false) {
     const { ui } = host;
     if (ui?.supportsRevocablePageInput !== true || typeof ui.currentPlace !== "function" || typeof ui.openRevocablePage !== "function"
         || typeof ui.toast !== "function") return;
@@ -168,7 +169,11 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
             const frame = {};
             ticket.frame = frame;
             const onView = () => ticket.frame === frame && current();
-            const page = open({ title: panelTitle, sections: sections(onView) });
+            const page = open({ title: panelTitle, sections: sections(onView),
+                ...(ui.supportsRevocablePageOnClose === true && { onClose() {
+                    if (onView()) { invalidate(); cancel(current); }
+                } })
+            });
             if (onView()) ticket.page = page;
             else page.revoke();
         }
@@ -191,13 +196,13 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
                         } };
                     }
                     const sections: Section[] = [
-                        { type: "input", label: code ? "Changer le code du compagnon" : "Code temporaire du compagnon", maxLength: 48, onSubmit(text) {
+                        ...(!direct ? [{ type: "input" as const, label: code ? "Changer le code du compagnon" : "Code temporaire du compagnon", maxLength: 48, onSubmit(text: string) {
                             if (!onView()) return;
                             const next = text.trim();
                             if (!imageOptimizerPairingCode.test(next)) return report("Saisis le code temporaire affiché par le compagnon.");
                             code = next;
                             showEditor();
-                        } },
+                        } }] : []),
                         number("Côté le plus long (px)", "maximum", 64, maximumEdge),
                         { type: "buttons", buttons: formats.map(format => press((format.value === options.format ? "✓ " : "") + format.label, () => {
                             options.format = format.value;
@@ -221,7 +226,7 @@ export function createNativeImageOptimizer(host: NativeHost, enabled: Current, a
         }
 
         async function submit() {
-            if (!code) return report("Saisis le code temporaire affiché par le compagnon.");
+            if (!direct && !code) return report("Saisis le code temporaire affiché par le compagnon.");
             if (!current() || running) return;
             running = true;
             const confirmedCode = code;

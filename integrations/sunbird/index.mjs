@@ -34,6 +34,7 @@ import { registerImageLink } from "./image-link.mts";
 import { registerImageFilename } from "./image-filename.mts";
 import { registerIngtoninator } from "./ingtoninator.mts";
 import { registerImageOptimizer } from "./image-optimizer.mts";
+import { createLocalImageOptimizer } from "./image-optimizer-local.mts";
 import { registerLocalOcr } from "./local-ocr.mts";
 import { registerMarkdownTables } from "./markdown-tables.mts";
 import { registerMessageColors } from "./message-colors.mts";
@@ -98,7 +99,7 @@ const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745
 const classicPluginNames = new Map(portableSettingFields.filter(field => field.option === "enabled")
     .map(({ key, plugin }) => [key, plugin]));
 
-export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion) {
+export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion, nativeImageViewer) {
     if (typeof host?.ui?.addComposerButton !== "function"
         || typeof host.ui.openPage !== "function"
         || typeof host.ui.addMessageAction !== "function"
@@ -401,7 +402,8 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     }
     const googleThat = registerGoogleThat(pluginHost, preferences.GoogleThat);
     addModule(googleThat, "googleThatEnabled");
-    addModule(registerImageOptimizer(pluginHost, preferences.ImageOptimizer), "imageOptimizerEnabled");
+    const localImageOptimizer = createLocalImageOptimizer(host, nativeImageViewer);
+    addModule(registerImageOptimizer(pluginHost, preferences.ImageOptimizer, localImageOptimizer), "imageOptimizerEnabled");
     addModule(registerGifConvertor(pluginHost, preferences.GifConvertor), "gifConvertorEnabled");
     const localOcr = registerLocalOcr(pluginHost, preferences.LocalOCR);
     addModule(localOcr, "localOcrEnabled");

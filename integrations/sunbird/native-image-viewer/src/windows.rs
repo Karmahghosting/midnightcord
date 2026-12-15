@@ -19,6 +19,8 @@ mod abi;
 #[cfg(target_arch = "x86_64")]
 mod decoded;
 #[cfg(target_arch = "x86_64")]
+mod optimizer_abi;
+#[cfg(target_arch = "x86_64")]
 mod window;
 
 fn status(code: Status) -> Result<(), Status> {

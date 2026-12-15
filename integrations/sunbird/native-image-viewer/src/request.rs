@@ -67,7 +67,7 @@ pub(super) fn inspect(bytes: &[u8]) -> Option<PixelSize> {
     (size.within(MAX_IMAGE_EDGE) && size.area() <= MAX_IMAGE_PIXELS).then_some(size)
 }
 
-fn png_size(bytes: &[u8]) -> Option<PixelSize> {
+pub(super) fn png_size(bytes: &[u8]) -> Option<PixelSize> {
     let mut rest = bytes.get(PNG_SIGNATURE.len()..)?;
     let mut size = None;
     let mut has_data = false;
@@ -96,7 +96,7 @@ fn png_size(bytes: &[u8]) -> Option<PixelSize> {
     None
 }
 
-fn jpeg_size(bytes: &[u8]) -> Option<PixelSize> {
+pub(super) fn jpeg_size(bytes: &[u8]) -> Option<PixelSize> {
     let mut rest = bytes.get(2..bytes.len() - 2)?;
     let mut size = None;
     for _ in 0..MAX_SEGMENTS {
