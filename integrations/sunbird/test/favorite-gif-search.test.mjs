@@ -313,6 +313,22 @@ test("renders bounded thumbnails for real native favorites and hides them on req
     assert.deepEqual(f.calls.opened, []);
 });
 
+test("shows a supported direct WebP in the favorites list when Discord has no saved dimensions", async () => {
+    const f = fixture({ enabled: true }, { input: true, images: true, foreground: true, scopedReader: true });
+    const direct = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
+    f.read(async () => [{ url: direct, src: "", width: 0, height: 0 }]);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+
+    const results = f.calls.pages.at(-1);
+    assert.deepEqual(f.calls.scopedReads, [userId]);
+    assert.deepEqual(results.sections.filter(section => section.type === "image"), [
+        { type: "image", url: direct, width: 144, height: 81 }
+    ]);
+    assert.deepEqual(f.calls.opened, []);
+    assert.deepEqual(f.calls.copies, []);
+});
+
 test("revokes a thumbnail page if the SDK switches accounts while mounting it", async () => {
     const f = fixture({ enabled: true }, { input: true, images: true, onOpen: switchAccount => switchAccount() });
     f.schema.favoriteGifSearchOpen.onPress();

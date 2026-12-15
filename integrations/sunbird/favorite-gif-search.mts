@@ -242,7 +242,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
                     })
                 });
                 for (const gif of gifs.slice(offset, offset + perPage)) {
-                    const image = thumbnails && gif.width && gif.height ? sunbirdGifPreview(gif, 144, 96) : undefined;
+                    const image = thumbnails ? sunbirdGifPreview(gif, 144, 96) : undefined;
                     if (image) sections.push(image);
                     sections.push({ type: "buttons", buttons: [button(rowLabel(gif), () => preview(gif, offset))] });
                 }
