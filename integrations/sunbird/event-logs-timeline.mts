@@ -69,18 +69,23 @@ export async function makeEventTimelineSnapshot<Entry>(
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Scope = { accountId: string; guildId: string | null; channelId: string | null; };
 type Button = { label: string; onPress(): void; };
+type Header = { accountId?: string; remove?(): void; };
 type Section = { type: "text"; title?: string; text: string; }
     | { type: "buttons"; buttons: Button[]; }
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(value: string): void; };
 type Page = { revoke(): void; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 interface Host {
-    settings: { define(schema: { eventLogsTimelineOpen: { type: "button"; title: string; onPress(): void; }; }): unknown; };
+    settings: { define(schema: {
+        eventLogsTimelineOpen: { type: "button"; title: string; onPress(): void; };
+        eventLogsTimelineHeader?: { type: "switch"; title: string; default: boolean; onChange(): void; };
+    }): { readonly eventLogsTimelineHeader?: boolean; }; };
     sleep?(milliseconds: number): Promise<void>;
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
         currentPlace?(): Place;
+        addHeaderButton?(options: { label: string; icon: string; onPress(context?: Place): void; }): () => void;
         supportsRevocablePageOnClose?: true;
         supportsRevocablePageInput?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
@@ -136,6 +141,7 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
     if (!sources.length || !host.onAccountSwitch || !host.onUnload || !host.sleep || !ui.currentPlace
         || ui.supportsRevocablePageOnClose !== true || !ui.openRevocablePage || !ui.showSheet) return;
     const place = ui.currentPlace.bind(ui);
+    const addHeader = ui.addHeaderButton?.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const ask = ui.showSheet.bind(ui);
     const offer = ui.offerFileDownload?.bind(ui);
@@ -144,6 +150,7 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
     let active = true;
     let view: View | undefined;
     let pending: object | undefined;
+    let header: Header | undefined;
     let exportInFlight = false;
 
     function selected(): Scope | undefined {
@@ -168,6 +175,33 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         try { opened?.revoke(); } catch { }
     }
 
+    function removeHeader() {
+        const previous = header;
+        header = undefined;
+        try { previous?.remove?.(); } catch { }
+    }
+
+    function refreshHeader() {
+        if (!addHeader) return;
+        if (!active || account === null || settings.eventLogsTimelineHeader !== true) return removeHeader();
+        if (header) return;
+        const mounted: Header = header = { accountId: account ?? selected()?.accountId };
+        try {
+            const remove = addHeader({ label: title, icon: "res://ic_mana_code", onPress(context) {
+                if (header !== mounted || settings.eventLogsTimelineHeader !== true) return;
+                const scope = selected();
+                if (!scope?.channelId || (mounted.accountId !== undefined && mounted.accountId !== scope.accountId)
+                    || (context?.currentUserId != null && context.currentUserId !== scope.accountId)
+                    || (context?.channelId != null && context.channelId !== scope.channelId)) return;
+                mounted.accountId = scope.accountId;
+                close();
+                void collect(scope, initial, undefined, mounted);
+            } });
+            if (header === mounted) mounted.remove = remove;
+            else remove();
+        } catch { if (header === mounted) header = undefined; }
+    }
+
     function current(expected: View) {
         return view === expected && sameScope(expected.scope) && expected.snapshots.every(snapshot => snapshot.current());
     }
@@ -190,10 +224,11 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         }
     }
 
-    async function collect(scope: Scope, options: ViewOptions, previous?: View) {
+    async function collect(scope: Scope, options: ViewOptions, previous?: View, fromHeader?: Header) {
         if (previous && !current(previous)) return;
         const ticket = pending = {};
-        const stillSelected = () => pending === ticket && sameScope(scope) && (!previous || current(previous));
+        const stillSelected = () => pending === ticket && sameScope(scope) && (!previous || current(previous))
+            && (!fromHeader || header === fromHeader);
         const results = await Promise.allSettled(sources.map(async source => source(scope.accountId)));
         if (!stillSelected()) return;
         pending = undefined;
@@ -390,11 +425,25 @@ export function registerEventLogsTimeline(host: Host, sources: readonly EventTim
         } catch { if (view === expected) close(); }
     }
 
-    host.settings.define({ eventLogsTimelineOpen: { type: "button", title: "Ouvrir le journal des événements", onPress: browse } });
-    host.onAccountSwitch(next => { account = isSnowflake(next) ? next : null; close(); });
-    host.onUnload(() => { active = false; close(); });
+    const settings = host.settings.define({
+        eventLogsTimelineOpen: { type: "button", title: "Ouvrir le journal des événements", onPress: browse },
+        ...(addHeader && {
+            eventLogsTimelineHeader: {
+                type: "switch", title: "Afficher le journal des événements dans l’en-tête du salon", default: false, onChange: refreshHeader
+            }
+        })
+    });
+    host.onAccountSwitch(next => {
+        account = isSnowflake(next) ? next : null;
+        close();
+        removeHeader();
+        refreshHeader();
+    });
+    host.onUnload(() => { active = false; close(); removeHeader(); });
+    refreshHeader();
     return {
         title, description: "Réunit les événements confirmés par tes journaux actifs dans l’ordre chronologique.",
+        refresh: refreshHeader,
         buttons: [{ label: "Ouvrir le journal des événements", onPress: browse }]
     };
 }

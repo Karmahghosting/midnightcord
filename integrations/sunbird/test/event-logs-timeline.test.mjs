@@ -34,12 +34,13 @@ function source(category, list, withReadState = false, guildId) {
     return events;
 }
 
-function fixture(t, sources, { supportsInput = true } = {}) {
+function fixture(t, sources, { supportsInput = true, supportsHeader = false, headerEnabled = false } = {}) {
     const location = { currentUserId: account, channelId: channel, guildId: guild };
-    const pages = [], downloads = [], toasts = [], prompts = [], waits = [];
+    const pages = [], downloads = [], toasts = [], prompts = [], waits = [], headers = [];
+    const settings = { eventLogsTimelineHeader: headerEnabled };
     let onAccountSwitch, unload, schema, answer = 0, nextSheet;
     const module = registerEventLogsTimeline({
-        settings: { define(spec) { schema = spec; } },
+        settings: { define(spec) { schema = spec; return settings; } },
         onAccountSwitch(callback) { onAccountSwitch = callback; },
         onUnload(callback) { unload = callback; },
         sleep(ms) {
@@ -50,6 +51,11 @@ function fixture(t, sources, { supportsInput = true } = {}) {
         },
         ui: {
             currentPlace: () => ({ ...location }),
+            ...(supportsHeader && { addHeaderButton(options) {
+                const button = { ...options, removed: false };
+                headers.push(button);
+                return () => { button.removed = true; };
+            } }),
             supportsRevocablePageOnClose: true,
             ...(supportsInput && { supportsRevocablePageInput: true }),
             openRevocablePage(options) {
@@ -73,8 +79,13 @@ function fixture(t, sources, { supportsInput = true } = {}) {
     t.after(() => unload());
     function newest() { return pages.at(-1); }
     return {
-        module, location, pages, downloads, toasts, prompts, newest, unload,
+        module, location, pages, downloads, toasts, prompts, newest, unload, headers,
         open() { schema.eventLogsTimelineOpen.onPress(); },
+        headerSetting() { return schema.eventLogsTimelineHeader; },
+        setHeader(enabled) {
+            settings.eventLogsTimelineHeader = enabled;
+            schema.eventLogsTimelineHeader.onChange();
+        },
         choose(value) { answer = value; },
         deferChoice(promise) { nextSheet = promise; },
         switchTo(id) { location.currentUserId = id; onAccountSwitch(id); },
@@ -126,6 +137,75 @@ test("unifies already active EventLogs from native settings and Backpack by time
     await tick();
     assert.equal(previous.revoked, true);
     assert.deepEqual(f.prompts, []);
+});
+
+test("the optional native channel toolbar opens the unified log in the verified conversation", async t => {
+    const mentions = source("mentions", [["Mention directe", 3]]);
+    const f = fixture(t, [mentions], { supportsHeader: true });
+    assert.equal(f.headerSetting().default, false);
+    assert.equal(f.headers.length, 0);
+    f.setHeader(true);
+    f.module.refresh();
+    assert.equal(f.headers.length, 1);
+    assert.equal(mentions.reads, 0);
+    const [header] = f.headers;
+    assert.equal(header.label, "Journal des événements");
+    header.onPress({ currentUserId: another, channelId: channel });
+    header.onPress({ currentUserId: account, channelId: differentChannel });
+    await tick();
+    assert.equal(mentions.reads, 0);
+
+    // The pinned Desktop SDK leaves the header callback context empty.
+    header.onPress({ currentUserId: null, channelId: null });
+    await tick();
+    assert.equal(f.newest().title, "Journal des événements");
+    assert.deepEqual(f.textRows().map(row => row.title), ["Mention directe"]);
+
+    const pending = Promise.withResolvers();
+    mentions.nextRead = pending.promise;
+    header.onPress();
+    f.setHeader(false);
+    assert.equal(header.removed, true);
+    pending.resolve();
+    await tick();
+    assert.equal(f.pages.length, 1);
+    header.onPress();
+    await tick();
+    assert.equal(mentions.reads, 2);
+    f.open();
+    await tick();
+    assert.equal(f.pages.length, 2);
+});
+
+test("replaces the restored toolbar on account switches and prevents stale journal reads", async t => {
+    const mentions = source("mentions", [["Mention directe", 3]]);
+    const f = fixture(t, [mentions], { supportsHeader: true, headerEnabled: true });
+    const first = f.headers[0];
+    const pending = Promise.withResolvers();
+    mentions.nextRead = pending.promise;
+    first.onPress();
+    f.switchTo(another);
+    f.switchTo(account);
+    pending.resolve();
+    await tick();
+    assert.equal(first.removed, true);
+    assert.equal(f.headers.length, 3);
+    assert.equal(f.pages.length, 0);
+
+    first.onPress();
+    await tick();
+    assert.equal(mentions.reads, 1);
+    const last = f.headers.at(-1);
+    last.onPress();
+    await tick();
+    assert.equal(f.pages.length, 1);
+
+    f.unload();
+    assert.equal(last.removed, true);
+    assert.equal(f.newest().revoked, true);
+    last.onPress();
+    await tick();
+    assert.equal(mentions.reads, 2);
 });
 
 test("filters and exports the full selection across pages while keeping local summaries only", async t => {
