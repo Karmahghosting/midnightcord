@@ -25,7 +25,7 @@ use sunbird::plugin::{
     host,
     json::{Kind, Value},
     settings::{Kind as SettingKind, Spec, SwitchSpec, Value as SettingValue, define, get},
-    soundboard_media::{SaveResult, SaveTicket, Sound, new_save_ticket, save_for_foreground},
+    soundboard_media::{SaveResult, SaveTicket, Sound, new_save_ticket, save_for_foreground, save_wav_for_foreground},
     soundboard_preview::{PreviewResult, PreviewTicket, Sound as PreviewSound, new_preview_ticket, preview_for_foreground},
     stores::{Cell, sql},
     types::Place,
@@ -239,14 +239,14 @@ impl LogView {
 
 #[derive(Clone)]
 enum SoundTicket {
-    Save(Rc<SaveTicket>),
+    Save { handle: Rc<SaveTicket>, wav: bool },
     Preview { handle: Rc<PreviewTicket>, volume: u8 },
 }
 
 impl SoundTicket {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Save(left), Self::Save(right)) => Rc::ptr_eq(left, right),
+            (Self::Save { handle: left, .. }, Self::Save { handle: right, .. }) => Rc::ptr_eq(left, right),
             (Self::Preview { handle: left, .. }, Self::Preview { handle: right, .. }) => Rc::ptr_eq(left, right),
             _ => false,
         }
@@ -254,7 +254,11 @@ impl SoundTicket {
 
     async fn run(&self, sound: Sound) -> SoundResult {
         match self {
-            Self::Save(ticket) => SoundResult::Save(save_for_foreground(ticket, sound).await),
+            Self::Save { handle, wav } => SoundResult::Save(if *wav {
+                save_wav_for_foreground(handle, sound).await
+            } else {
+                save_for_foreground(handle, sound).await
+            }),
             Self::Preview { handle, volume } => {
                 let Sound { account, guild, channel, sound_id } = sound;
                 SoundResult::Preview(preview_for_foreground(handle, PreviewSound {
@@ -273,7 +277,7 @@ struct ActiveSound {
 impl Drop for ActiveSound {
     fn drop(&mut self) {
         match &self.ticket {
-            SoundTicket::Save(ticket) => ticket.cancel(),
+            SoundTicket::Save { handle, .. } => handle.cancel(),
             SoundTicket::Preview { handle, .. } => handle.cancel(),
         }
     }
@@ -473,12 +477,14 @@ impl State {
                 let preview = self.preview_volume > 0;
                 let choices: Vec<_> = sound_rows(&self.journal, view.index).flat_map(|(row, _, _)| {
                     sound_actions(preview).iter().map(move |action| {
-                        let prefix = match action {
-                            SoundAction::Copy => "Copier le lien de la ligne",
-                            SoundAction::Save => "Enregistrer le son de la ligne",
-                            SoundAction::Preview => "Écouter le son de la ligne",
+                        let line = row + 1;
+                        let label = match action {
+                            SoundAction::Copy => format!("Copier le lien de la ligne {line}"),
+                            SoundAction::SaveOriginal => format!("Enregistrer le son original de la ligne {line}"),
+                            SoundAction::SaveWav => format!("Enregistrer le son de la ligne {line} en WAV"),
+                            SoundAction::Preview => format!("Écouter le son de la ligne {line}"),
                         };
-                        Choice { label: format!("{prefix} {}", row + 1), icon: None, danger: false }
+                        Choice { label, icon: None, danger: false }
                     })
                 }).collect();
                 if !choices.is_empty() {
@@ -526,8 +532,8 @@ impl State {
                 copy(&sound_url(sound));
                 return None;
             }
-            SoundAction::Save => match new_save_ticket() {
-                Ok(ticket) => SoundTicket::Save(Rc::new(ticket)),
+            SoundAction::SaveOriginal | SoundAction::SaveWav => match new_save_ticket() {
+                Ok(ticket) => SoundTicket::Save { handle: Rc::new(ticket), wav: action == SoundAction::SaveWav },
                 Err(error) => {
                     report_sound_result(SoundResult::Save(error));
                     return None;
@@ -570,7 +576,7 @@ fn report_sound_result(result: SoundResult) {
     match result {
         SoundResult::Save(SaveResult::Saved) => toast("Son enregistré."),
         SoundResult::Save(SaveResult::Exists) => toast("Un fichier porte déjà ce nom."),
-        SoundResult::Save(SaveResult::InvalidLocation) => toast("Choisis un autre emplacement."),
+        SoundResult::Save(SaveResult::InvalidLocation) => toast("Choisis un emplacement valide et conserve l’extension proposée."),
         SoundResult::Save(SaveResult::InvalidAudio) | SoundResult::Preview(PreviewResult::InvalidAudio) => {
             toast("Discord n’a pas fourni un fichier audio lisible.");
         }
@@ -983,8 +989,8 @@ struct MidnightcordVoiceChannelLog;
     enabled: false,
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
-    min_sunbird: "2026.12.16.1501",
-    version: "0.1.3",
+    min_sunbird: "2026.12.16.1509",
+    version: "0.1.4",
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {

@@ -16,15 +16,16 @@ pub(crate) const TAG_COUNT: u32 = 6;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SoundAction {
     Copy,
-    Save,
+    SaveOriginal,
+    SaveWav,
     Preview,
 }
 
 pub(crate) fn sound_actions(preview: bool) -> &'static [SoundAction] {
     if preview {
-        &[SoundAction::Copy, SoundAction::Save, SoundAction::Preview]
+        &[SoundAction::Copy, SoundAction::SaveOriginal, SoundAction::SaveWav, SoundAction::Preview]
     } else {
-        &[SoundAction::Copy, SoundAction::Save]
+        &[SoundAction::Copy, SoundAction::SaveOriginal, SoundAction::SaveWav]
     }
 }
 
@@ -157,15 +158,16 @@ mod tests {
     }
 
     #[test]
-    fn sound_choices_keep_each_copy_and_save_action_bound_to_its_row() {
+    fn sound_choices_keep_copy_save_and_preview_bound_to_their_rows() {
         assert_eq!(sound_choice(0, false), (0, SoundAction::Copy));
-        assert_eq!(sound_choice(1, false), (0, SoundAction::Save));
-        assert_eq!(sound_choice(2, false), (1, SoundAction::Copy));
-        assert_eq!(sound_choice(3, false), (1, SoundAction::Save));
-        assert_eq!(sound_choice(2, true), (0, SoundAction::Preview));
-        assert_eq!(sound_choice(3, true), (1, SoundAction::Copy));
-        assert_eq!(sound_choice(4, true), (1, SoundAction::Save));
-        assert_eq!(sound_choice(5, true), (1, SoundAction::Preview));
+        assert_eq!(sound_choice(1, false), (0, SoundAction::SaveOriginal));
+        assert_eq!(sound_choice(2, false), (0, SoundAction::SaveWav));
+        assert_eq!(sound_choice(3, false), (1, SoundAction::Copy));
+        assert_eq!(sound_choice(3, true), (0, SoundAction::Preview));
+        assert_eq!(sound_choice(4, true), (1, SoundAction::Copy));
+        assert_eq!(sound_choice(5, true), (1, SoundAction::SaveOriginal));
+        assert_eq!(sound_choice(6, true), (1, SoundAction::SaveWav));
+        assert_eq!(sound_choice(7, true), (1, SoundAction::Preview));
     }
 
     #[test]
