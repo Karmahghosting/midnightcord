@@ -17,12 +17,12 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativeBridge, nativePageInput, visibleVoiceRows = false, commandsAvailable = true,
+    nativeBridge, nativeNarrator, nativePageInput, visibleVoiceRows = false, commandsAvailable = true,
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, canPatchForForeground, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers, startupTimings
+    currentPlaceAvailable = true, nativeChoice, showNativeSheet, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers, startupTimings
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -41,6 +41,9 @@ async function startFixture(entry, {
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Voice-Dictation-x64.dll", sha256: "d".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_NATIVE_DISCORD_BRIDGE: nativeBridge
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Discord-Bridge-x64.dll", sha256: "e".repeat(64) }) : "null",
+            MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: nativeNarrator
+                ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Native-Vc-Narrator-x64.dll", sha256: "f".repeat(64) }) : "null",
+            MIDNIGHTCORD_SUNBIRD_VC_NARRATOR: JSON.stringify(initialPreferences.VcNarratorCustom ?? {}),
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
@@ -84,7 +87,7 @@ async function startFixture(entry, {
         ...(spotify && { spotify }),
         ...(themes && { themes }),
         ...(onSend && { messages: { onSend } }),
-        ...((native || nativeMedia || nativeMic || nativeDictation || nativeBridge) && { native: {
+        ...((native || nativeMedia || nativeMic || nativeDictation || nativeBridge || nativeNarrator) && { native: {
             load() { assert.fail("Restoring a preference must never load a native DLL"); },
             call() { assert.fail("Restoring a preference must never call native code"); }
         } }),
@@ -223,7 +226,7 @@ async function startFixture(entry, {
             toast() {},
             choose(options) { if (nativeChoice) return nativeChoice(options); assert.fail("This fixture must not open a file choice"); },
             copy(value) { clipboard.push(value); if (value.startsWith("{")) copies.push(JSON.parse(value)); },
-            async showSheet(options) { sheets.push(options); return 0; }
+            async showSheet(options) { sheets.push(options); return showNativeSheet ? showNativeSheet(options) : 0; }
         }
     };
     runInNewContext(outputFiles[0].text, { phoenix, Uint8Array });
@@ -542,6 +545,78 @@ test("the desktop bundle registers the imported Classic role tint in the native 
     assert.equal(accessory.placement, "content");
     const result = await accessory.render({ messageId, currentUserId: null, channelId: null });
     assert.equal(result?.textColor, 0x66123456);
+});
+
+test("the desktop catalogue loads and sparsely restores portable narrator choices without starting speech", async () => {
+    const storage = new Map(), approvals = [], replies = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        nativeNarrator: true, storage, cacheUi: true, nativePageInput: true, logEvents: true, voiceUpdates: true,
+        strictSettingsAccessors: true,
+        initialPreferences: { VcNarratorCustom: { announceOthersMute: true, announceOthersStream: true } },
+        initialSettings: { announceOthersStream: false },
+        showNativeSheet() {
+            const approval = Promise.withResolvers();
+            approvals.push(approval.resolve);
+            return approval.promise;
+        }
+    });
+    const restore = options => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: { VcNarratorCustom: options } })) } },
+        reply(message) { replies.push(message); }
+    });
+    assert.equal(f.descriptor.announceOthersMute.default, true);
+    assert.equal(f.descriptor.announceOthersStream.default, true);
+    assert.equal(f.values.announceOthersStream, false);
+    assert.equal(f.values.vcNarratorEnabled, false);
+    f.descriptor.midnightcordPlugins.onPress();
+    f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit("Narrateur vocal");
+    const entry = f.privatePages.at(-1).sections.find(section => section.type === "text" && section.title === "Narrateur vocal");
+    assert.ok(entry, "The narrator is available in the settings catalogue while disabled");
+
+    const updated = restore({ announceSelfStream: true, announceOthersStream: "true", enabled: true, voice: "fixture-local-voice" });
+    assert.equal(approvals.length, 1);
+    assert.match(f.sheets.at(-1).text, /Annoncer mes partages d’écran/u);
+    assert.doesNotMatch(f.sheets.at(-1).text, /fixture-local-voice/u);
+    assert.equal(f.values.announceSelfStream, false);
+    approvals[0](0);
+    await updated;
+    assert.equal(f.values.announceSelfStream, true);
+    assert.equal(f.values.announceOthersMute, true);
+    assert.equal(f.values.announceOthersStream, false);
+    assert.equal(f.values.vcNarratorEnabled, false);
+
+    const stale = restore({ announceOthersDeafen: true });
+    assert.equal(approvals.length, 2);
+    f.values.announceOthersDeafen = true;
+    approvals[1](0);
+    await stale;
+    assert.match(replies.at(-1), /Les réglages ont changé pendant l’aperçu/u);
+
+    const toolbox = openCompactBackpackTools(f);
+    toolbox.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.VcNarratorCustom, {
+        announceOthersMute: true, announceOthersDeafen: true, announceOthersStream: false, announceSelfStream: true
+    });
+    assert.deepEqual(f.queryCalls, []);
+    assert.equal(storage.size, 0);
+});
+
+test("the built standalone narrator loads portable defaults with its local switch off", async () => {
+    const storage = new Map();
+    const f = await startFixture("vc-narrator-entry.mjs", {
+        nativeNarrator: true, storage, logEvents: true, voiceUpdates: true,
+        initialPreferences: {
+            VcNarratorCustom: { announceOthersMute: true, announceOthersDeafen: false, announceSelfStream: true, enabled: true }
+        }
+    });
+    assert.equal(f.values.vcNarratorEnabled, false);
+    assert.equal(f.values.announceOthersMute, true);
+    assert.equal(f.values.announceOthersDeafen, false);
+    assert.equal(f.values.announceOthersStream, false);
+    assert.equal(f.values.announceSelfStream, true);
+    assert.deepEqual(f.queryCalls, []);
+    assert.equal(storage.size, 0);
 });
 
 test("the built desktop bundle exposes the native event journals and restores LastSeen without collecting anything", async () => {

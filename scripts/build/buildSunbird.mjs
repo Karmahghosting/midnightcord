@@ -517,7 +517,10 @@ if (restoreJson) {
         builds.push({
             entry: "vc-narrator-entry.mjs", name: "Midnightcord-VcNarrator.js", permissions: "gateway native", platform: "windows-x86_64",
             description: "Midnightcord · Annonces des événements vocaux",
-            define: { MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator) }
+            define: {
+                MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(nativeVcNarrator),
+                MIDNIGHTCORD_SUNBIRD_VC_NARRATOR: JSON.stringify(preferences.VcNarratorCustom ?? {})
+            }
         });
     }
     const desktopNative = Boolean(nativeEntropy || nativeMedia || nativeImageViewer || nativeStreamProof || nativeVcNarrator

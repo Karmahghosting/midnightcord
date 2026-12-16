@@ -259,7 +259,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
-        [registerVcNarrator(host, vcNarratorLibrary)],
+        [registerVcNarrator(host, vcNarratorLibrary, preferences.VcNarratorCustom)],
         [registerVoiceChannelSearch(host, preferences.VoiceChannelSearch), "voiceChannelSearchEnabled"],
         [registerVoiceJoinMessages(host, preferences.VoiceJoinMessages), "voiceJoinMessagesEnabled"],
         [registerVoiceChatUtilities(host, preferences.VoiceChatUtilities), "voiceChatUtilitiesEnabled"],

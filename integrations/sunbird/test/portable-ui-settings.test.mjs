@@ -9,7 +9,7 @@ import { registerDisableCallIdle } from "../disable-call-idle.mts";
 import { registerNoPendingCount } from "../no-pending-count.mts";
 import preferencesModule from "../preferences.ts";
 
-const { mergeSunbirdPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
+const { mergeSunbirdDirectPreferences, mergeSunbirdPreferences, readSunbirdDirectPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
 const account = "1290070000000000001";
 
 function fixture(preferences = {}, writable = true) {
@@ -164,4 +164,32 @@ test("merges sparse Cloud changes with legacy aliases and unsupported options pr
         DisableCallIdle: { enabled: false }
     });
     assert.equal(mergeSunbirdPreferences(remote, patch), 0);
+});
+
+test("the Classic narrator snapshot transfers only the four supported booleans and keeps sparse changes", () => {
+    const snapshot = { settings: { plugins: {
+        VcNarrator: { enabled: true, announceSelfStream: true },
+        VcNarratorCustom: {
+            enabled: true, announceOthersMute: false, announceOthersDeafen: true,
+            announceOthersStream: true, announceSelfStream: false, voice: "fixture-local-voice",
+            userVoiceMap: "fixture-user-voice", joinMessage: "fixture-local-text", stateChangeCooldownMs: 250
+        }
+    } } };
+    const choices = { announceOthersMute: false, announceOthersDeafen: true, announceOthersStream: true, announceSelfStream: false };
+    assert.deepEqual(readSunbirdPreferencesFromObject(snapshot), { VcNarratorCustom: choices });
+    assert.deepEqual(readSunbirdDirectPreferences(snapshot), { VcNarratorCustom: choices });
+
+    const sparse = readSunbirdDirectPreferences({ plugins: {
+        VcNarratorCustom: { announceOthersMute: true, announceOthersStream: "false", enabled: false }
+    } });
+    assert.deepEqual(sparse, { VcNarratorCustom: { announceOthersMute: true } });
+    assert.equal(mergeSunbirdDirectPreferences(snapshot.settings.plugins, sparse), 1);
+    assert.equal(mergeSunbirdDirectPreferences(snapshot.settings.plugins, sparse), 0);
+    assert.deepEqual(snapshot.settings.plugins, {
+        VcNarrator: { enabled: true, announceSelfStream: true },
+        VcNarratorCustom: {
+            enabled: true, ...choices, announceOthersMute: true, voice: "fixture-local-voice",
+            userVoiceMap: "fixture-user-voice", joinMessage: "fixture-local-text", stateChangeCooldownMs: 250
+        }
+    });
 });

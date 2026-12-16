@@ -17,6 +17,7 @@ type PhraseKind = "join" | "leave" | "move" | "mute" | "unmute" | "deafen" | "un
 type StateField = "effectiveMute" | "effectiveDeaf" | "stream";
 type StateNotice = { user: string; session: string; field: StateField; value: boolean; time: number; };
 type SettingsValue = boolean | number | string | undefined;
+type AnnouncementPreferences = Partial<Record<"announceOthersMute" | "announceOthersDeafen" | "announceOthersStream" | "announceSelfStream", boolean>>;
 type Setting = {
     title: string; description?: string; onChange?(): void;
 } & ({ type: "switch"; default: boolean; }
@@ -206,7 +207,7 @@ function voiceOptions(raw: string | undefined): VoiceOption[] | undefined {
     } catch { }
 }
 
-export function registerVcNarrator(host: Host, library: NativeLibrary | null | undefined) {
+export function registerVcNarrator(host: Host, library: NativeLibrary | null | undefined, defaults: AnnouncementPreferences = {}) {
     const { native, ui, stores, gateway } = host;
     if (host.platform !== "windows"
         || typeof native?.call !== "function" || typeof ui?.choose !== "function"
@@ -252,10 +253,10 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         vcNarratorSayOwnName: { type: "switch", default: false, title: "Prononcer mon nom", onChange: cancelSpeech },
         vcNarratorLatinOnly: { type: "switch", default: false, title: "Garder les lettres latines dans les noms", onChange: cancelSpeech },
         ...actions,
-        announceOthersMute: { type: "switch", default: false, title: "Annoncer les changements de micro des participants", onChange: cancelSpeech },
-        announceOthersDeafen: { type: "switch", default: false, title: "Annoncer les changements de son des participants", onChange: cancelSpeech },
-        announceOthersStream: { type: "switch", default: false, title: "Annoncer les partages d’écran des participants", onChange: cancelSpeech },
-        announceSelfStream: { type: "switch", default: false, title: "Annoncer mes partages d’écran", onChange: cancelSpeech },
+        announceOthersMute: { type: "switch", default: defaults.announceOthersMute === true, title: "Annoncer les changements de micro des participants", onChange: cancelSpeech },
+        announceOthersDeafen: { type: "switch", default: defaults.announceOthersDeafen === true, title: "Annoncer les changements de son des participants", onChange: cancelSpeech },
+        announceOthersStream: { type: "switch", default: defaults.announceOthersStream === true, title: "Annoncer les partages d’écran des participants", onChange: cancelSpeech },
+        announceSelfStream: { type: "switch", default: defaults.announceSelfStream === true, title: "Annoncer mes partages d’écran", onChange: cancelSpeech },
         stateChangeCooldownMs: {
             type: "number", default: defaultStateCooldown, title: "Délai entre annonces du même type (ms)",
             description: "De 0 à 10 000 ms, par participant et type de changement.",

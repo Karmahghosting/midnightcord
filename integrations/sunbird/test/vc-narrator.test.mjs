@@ -46,7 +46,7 @@ function privateVoice(user, where = dm, extra = {}) {
 }
 
 function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad, pick = 1, busy = false, speechStatus = "spoken",
-    denyNative = false, privateChannel, legacyLibrary = false } = {}) {
+    denyNative = false, privateChannel, legacyLibrary = false, preferences } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE channels(k TEXT PRIMARY KEY, v TEXT);");
     db.prepare("INSERT INTO meta VALUES ('me', ?)").run(JSON.stringify({ id: dbOwner }));
@@ -151,7 +151,7 @@ function fixture({ kind = 2, dbOwner = acct, hidden = false, lookup, nativeLoad,
             waiting.push(pause);
             return pause.promise;
         }
-    }, library);
+    }, library, preferences);
     return {
         schema, settings, calls, reads, stored, notices, waiting,
         speaks: () => calls.filter(call => call[0] === "speak").map(call => call[1]),
@@ -519,6 +519,36 @@ test("keeps all extra announcements off, including at the first state snapshot",
     await flush();
     assert.equal(f.speaks().length, 1);
     f.stop();
+});
+
+test("imported announcement preferences only affect transitions after local narrator activation", async () => {
+    const f = fixture({ preferences: {
+        enabled: true, announceOthersMute: true, announceOthersDeafen: false, announceOthersStream: "true", announceSelfStream: true
+    } });
+    try {
+        assert.equal(f.settings.vcNarratorEnabled, false);
+        assert.equal(f.settings.announceOthersMute, true);
+        assert.equal(f.settings.announceOthersDeafen, false);
+        assert.equal(f.settings.announceOthersStream, false);
+        assert.equal(f.settings.announceSelfStream, true);
+        f.ready();
+        f.batch([voice(acct), voice(peer, channel, { self_stream: true })]);
+        await flush();
+        assert.deepEqual(f.calls, []);
+        assert.deepEqual(f.reads, []);
+
+        f.set("vcNarratorEnabled", true);
+        f.batch([voice(acct), voice(peer)]);
+        await flush();
+        f.voice(voice(peer, channel, { self_stream: true }));
+        await flush();
+        f.voice(voice(peer, channel, { self_stream: true, self_mute: true }));
+        await flush();
+        f.voice(voice(acct, channel, { self_stream: true }));
+        await flush();
+        assert.deepEqual(f.speaks().map(({ text }) => text),
+            ["Tu as rejoint l’appel", "Chloé a le micro coupé", "Tu as lancé un partage d’écran"]);
+    } finally { f.stop(); }
 });
 
 test("announces the current call's verified Go Live transitions and independent audio controls", async () => {
