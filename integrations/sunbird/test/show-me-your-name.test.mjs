@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { registerShowMeYourName } from "../show-me-your-name.mts";
@@ -21,7 +22,7 @@ const guildContext = (nick, message = {}) => ({
     message: { id: messageId, channel_id: channelId, guild_id: guildId, author, member: { nick }, ...message }
 });
 
-function fixture(defaults, native = false) {
+function fixture(defaults, native = false, headers) {
     let action;
     let unload;
     let switchAccount;
@@ -54,14 +55,37 @@ function fixture(defaults, native = false) {
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload: cleanup => { unload = cleanup; }
     };
+    if (headers) {
+        host.platform = "windows";
+        host.stores = { sql: headers.sql };
+        host.sleep = headers.sleep ?? (() => new Promise(() => {}));
+        host.ui.addMessageHeaderDecoration = headers.add;
+    }
     const module = registerShowMeYourName(host, defaults);
     return {
         module, host, action, settings, sheets, pages, unload: () => unload(),
         get removed() { return removed; },
         setPlace(next) { place = next; },
-        switchTo(next) { place = next; switchAccount(); },
+        switchTo(next) { place = next; switchAccount(next.currentUserId); },
         change(key, value) { settings[key] = value; definitions[key].onChange(); }
     };
+}
+
+function headerFixture(defaults, sql, sleep) {
+    const decorations = [];
+    const f = fixture(defaults, true, {
+        sql,
+        sleep,
+        add({ render }) {
+            const decoration = { render, updates: [], removed: false };
+            decorations.push(decoration);
+            return Object.assign(() => { decoration.removed = true; }, {
+                update: id => decoration.updates.push(id)
+            });
+        }
+    });
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    return { ...f, decorations, flush };
 }
 
 test("shows cached names only after opt-in and an explicit menu action", async () => {
@@ -199,4 +223,91 @@ test("Classic name templates preserve fallbacks, affixes, ordering, separator an
     f.change("showMeYourNameIncludedNames", "intrus {nick}{user}");
     await f.action.onPress(contextFor(author));
     assert.equal(f.sheets.at(-1).text, "Nom d’utilisateur · @fixture\nNom d’affichage · Fixture Name");
+});
+
+test("adds text in the native message header only after enabling the new setting", async () => {
+    const calls = [];
+    const f = headerFixture({ enabled: true }, async (sql, ...args) => {
+        calls.push(args);
+        return [{ ...author, bot: 1 }];
+    });
+    assert.equal(f.settings.showMeYourNameInChat, false);
+    assert.equal(f.decorations.length, 0);
+    assert.equal(fixture({ enabled: true }).settings.showMeYourNameInChat, undefined);
+    f.change("showMeYourNameInChat", true);
+    const decoration = f.decorations[0];
+    assert.equal(decoration.render({ userId: "unknown" }), null);
+    assert.equal(decoration.render({ userId: author.id }), null);
+    assert.equal(decoration.render({ userId: author.id }), null);
+    await f.flush();
+    assert.deepEqual(calls, [[account, author.id.padStart(20, "0")]]);
+    assert.deepEqual(decoration.updates, [author.id]);
+    assert.equal(decoration.render({ userId: author.id }), "(@fixture#1234)");
+
+    f.change("showMeYourNameEnabled", false);
+    assert.equal(decoration.removed, true);
+    assert.equal(decoration.render({ userId: author.id }), null);
+    f.change("showMeYourNameEnabled", true);
+    assert.equal(f.decorations.length, 2);
+    f.unload();
+    assert.equal(f.decorations[1].removed, true);
+    assert.equal(f.decorations[1].render({ userId: author.id }), null);
+});
+
+test("projects only the requested public names from the exact selected account’s cache", async t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB); CREATE TABLE users (k TEXT PRIMARY KEY, v BLOB)");
+    const setAccount = id => db.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").run("me", JSON.stringify({ id }));
+    const setAuthor = (id, value) => db.prepare("INSERT OR REPLACE INTO users VALUES (?, ?)").run(id.padStart(20, "0"), JSON.stringify(value));
+    const unrelated = "123456789012345684";
+    setAuthor(author.id, { ...author, nick: "Sur un autre serveur", private: "not projected" });
+    setAuthor(unrelated, { ...author, id: elsewhere, username: "Ne pas afficher" });
+    setAccount(elsewhere);
+    const f = headerFixture({ enabled: true, includedNames: "{custom, friend, nick} [{display}] (@{user})", nameSeparator: " · " },
+        async (query, ...args) => db.prepare(query).all(...args));
+    f.change("showMeYourNameInChat", true);
+    const { render } = f.decorations[0];
+    render({ userId: author.id });
+    await f.flush();
+    assert.equal(render({ userId: author.id }), null);
+
+    setAccount(account);
+    f.module.refresh();
+    render({ userId: author.id });
+    render({ userId: unrelated });
+    await f.flush();
+    assert.equal(render({ userId: author.id }), "[Fixture Name] · (@fixture#1234)");
+    assert.equal(render({ userId: unrelated }), null);
+    f.change("showMeYourNameIncludedNames", "{custom, friend, nick}");
+    render({ userId: author.id });
+    await f.flush();
+    assert.equal(render({ userId: author.id }), null);
+});
+
+test("suppresses stale read results and clears decorations on account switch and expiration", async () => {
+    const fromPrevious = Promise.withResolvers();
+    const expiration = Promise.withResolvers();
+    const f = headerFixture({ enabled: true, discriminators: false }, async (query, selected) => (
+        selected === account ? fromPrevious.promise : [{ ...author, username: "current", global_name: "Current" }]
+    ), () => expiration.promise);
+    f.change("showMeYourNameInChat", true);
+    const decoration = f.decorations[0];
+    decoration.render({ userId: author.id });
+    await f.flush();
+    f.switchTo({ ...initialPlace, currentUserId: elsewhere });
+    fromPrevious.resolve([author]);
+    await f.flush();
+    assert.deepEqual(decoration.updates, [undefined]);
+    assert.equal(decoration.render({ userId: author.id }), null);
+    await f.flush();
+    assert.equal(decoration.render({ userId: author.id }), null, "same-name labels are suppressed by default");
+    f.change("showMeYourNameRemoveDuplicates", false);
+    decoration.render({ userId: author.id });
+    await f.flush();
+    assert.equal(decoration.render({ userId: author.id }), "(@current)");
+    expiration.resolve();
+    await f.flush();
+    assert.equal(decoration.updates.at(-1), undefined);
+    f.unload();
 });

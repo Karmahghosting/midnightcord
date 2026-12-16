@@ -191,7 +191,7 @@ Dans **Versions enregistrées**, **Exporter ce message en JSON** enregistre tout
 - **RealtimeTimestamps** affiche l’heure précise à côté de l’horodatage Discord avec les quatre formats d’origine, dont ceux avec millisecondes.
 - **CustomTimestamps** ajoute dans l’en-tête du message une date au format choisi. Les modes calendrier et relatif sont aussi disponibles.
 - **ShowBadgesInChat** affiche les libellés des badges de profil Discord publics fournis par le cache de Sunbird dans l’en-tête du message.
-- **ShowMeYourName** affiche les noms de l’auteur depuis le menu du message. Le surnom du serveur apparaît si le client l’a mis en cache et peut l’afficher dans une vue liée au compte actif. Le format, le séparateur, le suffixe des bots et le masquage des doublons sont portables.
+- **ShowMeYourName** affiche les noms de l’auteur depuis le menu du message. Sur Windows avec la suite de bureau, active **Afficher les noms dans les en-têtes de messages** pour afficher les noms publics à côté du nom Discord. Le surnom du serveur reste dans le menu du message lorsque Discord l’a mis en cache pour le salon et le compte actifs. Le format, le séparateur, le suffixe des bots et le masquage des doublons sont portables.
 - **MessageColors** affiche sous le message un aperçu de sa première couleur visible en HEX, RGB, RGBA ou HSL.
 - **MarkdownTables** ouvre un tableau aligné depuis le menu du message, avec une option pour consulter le Markdown brut.
 - **ShikiCodeblocks** ouvre les blocs de code complets depuis le menu du message dans le lecteur coloré de Sunbird. Avec Unindent, l’aperçu retire l’indentation commune et permet de copier aussi le code original.

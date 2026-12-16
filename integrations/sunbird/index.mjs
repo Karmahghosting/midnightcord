@@ -332,7 +332,9 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(customTimestamps, "customTimestampsEnabled");
     const showBadgesInChat = registerShowBadgesInChat(withMessage(pluginHost, "showBadgesInChatEnabled", "header"), preferences.ShowBadgesInChat);
     addModule(showBadgesInChat, "showBadgesInChatEnabled");
-    const showMeYourName = registerShowMeYourName(pluginHost, preferences.ShowMeYourName);
+    const showMeYourName = registerShowMeYourName({
+        ...pluginHost, ...(registerDesktopTools && { stores: host.stores })
+    }, preferences.ShowMeYourName);
     addModule(showMeYourName, "showMeYourNameEnabled");
     const showTimeoutDuration = registerShowTimeoutDuration(withMessage(pluginHost, "showTimeoutDurationEnabled", "header"), preferences.ShowTimeoutDuration);
     addModule(showTimeoutDuration, "showTimeoutDurationEnabled");
@@ -543,6 +545,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     realtimeTimestamps?.refresh();
     customTimestamps?.refresh();
     showBadgesInChat?.refresh();
+    showMeYourName?.refresh();
     showTimeoutDuration?.refresh();
     spotifyIdleActivity?.refresh();
     spotifyVoicePlayback?.refresh();
