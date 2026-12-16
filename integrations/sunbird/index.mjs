@@ -89,6 +89,7 @@ import { registerViewIcons } from "./view-icons.mts";
 import { registerWindowTitle } from "./window-title.mts";
 import { registerWriteUpperCase } from "./write-upper-case.mts";
 import { registerZipPreview } from "./zip-preview.mts";
+import { createNativeZipInflator } from "./zip-preview-native.mts";
 
 // Text fields explicitly writable from native editors or settings restoration.
 const programmaticallyWritableText = new Set([
@@ -353,7 +354,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(shikiCodeblocks, "shikiCodeblocksEnabled");
     const messageLinkTooltip = registerMessageLinkTooltip(pluginHost, preferences.MessageLinkTooltip);
     addModule(messageLinkTooltip, "messageLinkTooltipEnabled");
-    const zipPreview = registerZipPreview(pluginHost, preferences.ZipPreview);
+    const zipPreview = registerZipPreview(pluginHost, preferences.ZipPreview, createNativeZipInflator(host, nativeImageViewer));
     addModule(zipPreview, "zipPreviewEnabled");
     const copyFileContents = registerCopyFileContents(pluginHost, preferences.CopyFileContents);
     addModule(copyFileContents, "copyFileContentsEnabled");

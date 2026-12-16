@@ -178,6 +178,7 @@ dependencies = [
  "gif",
  "image",
  "libwebp-sys",
+ "miniz_oxide 0.8.9",
  "windows-core",
  "windows-sys",
 ]

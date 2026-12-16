@@ -89,6 +89,29 @@ pub extern "C" fn sunbird_native_unload() {
     super::optimizer_abi::set_enabled(false);
 }
 
+/// Decodes one bounded, versioned raw ZIP member request.
+///
+/// # Safety
+/// The request and callback must follow the documented Sunbird native.call ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn midnightcord_zip_inflate(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void) {
+    let Some(reply) = callback else { return };
+    let mut response = if data.is_null() || size == 0 || size > crate::zip_inflate::MAX_REQUEST {
+        None
+    } else {
+        // SAFETY: Sunbird lends exactly `size` bytes for this call.
+        crate::zip_inflate::reply(unsafe { std::slice::from_raw_parts(data, size) })
+    };
+    if let Some(bytes) = &mut response {
+        // SAFETY: Sunbird copies the returned UTF-8 bytes synchronously.
+        unsafe { reply(slot, bytes.as_ptr(), bytes.len()) };
+        bytes.fill(0);
+    } else {
+        // SAFETY: The error response is immutable and lives for the whole call.
+        unsafe { reply(slot, b"ERR".as_ptr(), 3) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn midnightcord_image_open(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void) {
     with_request(data, size, callback, slot, MAX_REQUEST, |bytes| {
@@ -154,6 +177,27 @@ pub extern "C" fn midnightcord_image_close(data: *const u8, size: usize, callbac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_inflate_abi_answers_once_even_for_an_invalid_request() {
+        unsafe extern "C" fn capture(slot: *mut c_void, data: *const u8, size: usize) {
+            // SAFETY: The test passes a writable Vec and the ABI borrows its output for this callback.
+            let target = unsafe { &mut *slot.cast::<Vec<Vec<u8>>>() };
+            target.push(unsafe { std::slice::from_raw_parts(data, size) }.to_vec());
+        }
+        let encoded = miniz_oxide::deflate::compress_to_vec(b"a", 3);
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let valid = format!("ZIP1 1\n{}", STANDARD.encode(encoded));
+        let mut responses = Vec::<Vec<u8>>::new();
+        let slot = (&raw mut responses).cast();
+        // SAFETY: The request and callback slot are valid for these synchronous calls.
+        unsafe {
+            midnightcord_zip_inflate(valid.as_ptr(), valid.len(), Some(capture), slot);
+            midnightcord_zip_inflate(std::ptr::null(), 0, Some(capture), slot);
+        }
+        assert_eq!(responses, vec![b"ZIP1 YQ==".to_vec(), b"ERR".to_vec()]);
+    }
+
     #[test]
     fn rejects_all_ticket_formats_except_canonical_positive_u64() {
         assert_eq!(valid_ticket(b"1"), Some(1));

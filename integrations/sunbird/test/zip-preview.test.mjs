@@ -5,9 +5,11 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inflateRawSync } from "node:zlib";
 
-import { strToU8, zipSync } from "fflate";
+import { Zip, ZipDeflate, strToU8, zipSync } from "fflate";
 
+import { createNativeZipInflator } from "../zip-preview-native.mts";
 import { registerZipPreview } from "../zip-preview.mts";
 
 const accountId = "123456789012345678";
@@ -85,7 +87,7 @@ function fixture(defaults, options = {}) {
         },
         onAccountSwitch(handler) { accountChange = handler; },
         onUnload(handler) { cleanup = handler; }
-    }, defaults);
+    }, defaults, options.inflate);
     return {
         module, replies, sheets, pages, picks, fetches, toasts, copies,
         get command() { return command; },
@@ -120,6 +122,156 @@ function nativeButtons(page) {
 function storedZip(entries = { "notes.txt": strToU8("bonjour") }) {
     return zipSync(entries, { level: 0 });
 }
+
+function streamedZip(entries) {
+    const chunks = [];
+    let finished = false;
+    const zip = new Zip((error, chunk, done) => {
+        assert.ifError(error);
+        chunks.push(chunk);
+        finished = done;
+    });
+    for (const [name, text] of Object.entries(entries)) {
+        const entry = new ZipDeflate(name, { level: 3 });
+        zip.add(entry);
+        entry.push(strToU8(text), true);
+    }
+    zip.end();
+    assert.ok(finished);
+    return Uint8Array.from(Buffer.concat(chunks));
+}
+
+const library = { cached: true, sha256: "1".repeat(64) };
+
+test("the native ZIP path accepts the exact signed-descriptor archive emitted by the AutoZipper compression format", async () => {
+    const contents = "Réunion le mardi.\n".repeat(50);
+    const archive = streamedZip({ "notes/README": contents, "notes/other.txt": "Autre texte privé" });
+    const log = [];
+    const inflate = createNativeZipInflator({ platform: "windows", native: {
+        async loadCached(hash) { log.push("load"); assert.equal(hash, library.sha256); return 7; },
+        call(id, symbol, request) {
+            log.push("call");
+            assert.equal(id, 7);
+            assert.equal(symbol, "midnightcord_zip_inflate");
+            assert.ok(archive.every(value => value === 0));
+            const [header, encoded] = request.split("\n");
+            assert.equal(header, `ZIP1 ${Buffer.byteLength(contents)}`);
+            const output = inflateRawSync(Buffer.from(encoded, "base64"), { maxOutputLength: Buffer.byteLength(contents) });
+            assert.equal(output.toString(), contents);
+            return `ZIP1 ${output.toString("base64")}`;
+        }
+    } }, library);
+    const f = fixture({ enabled: true }, { chooseFile: () => archive, textPreview: true, inflate });
+    f.open.onPress();
+    await settled();
+    const buttons = nativeButtons(f.pages[0]);
+    assert.deepEqual(buttons.map(button => button.label), ["notes/other.txt", "notes/README", "Fermer"]);
+    assert.deepEqual(log, []);
+    buttons.find(button => button.label === "notes/README").onPress();
+    await settled();
+    assert.deepEqual(log, ["load", "call"]);
+    assert.equal(f.pages[1].spec.sections[0].text, contents);
+    assert.deepEqual(f.copies, []);
+    nativeButtons(f.pages[1])[0].onPress();
+    assert.deepEqual(f.copies, [contents]);
+});
+
+test("a malformed signed ZIP32 descriptor never exposes a selectable DEFLATE entry", async t => {
+    for (const field of ["extent", "signature", "CRC", "packed size", "output size"]) await t.test(field, async () => {
+        const bytes = streamedZip({ "notes.txt": "abc ".repeat(80) });
+        const view = new DataView(bytes.buffer);
+        const directory = view.getUint32(bytes.length - 6, true);
+        const descriptor = directory - 16;
+        assert.equal(view.getUint32(descriptor, true), 0x08074b50);
+        if (field === "extent") view.setUint32(directory + 20, view.getUint32(directory + 20, true) + 1, true);
+        else view.setUint32(descriptor + ["signature", "CRC", "packed size", "output size"].indexOf(field) * 4, 0, true);
+        const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true, inflate() { assert.fail(); } });
+        f.open.onPress();
+        await settled();
+        assert.equal(f.pages.length, 1);
+        assert.deepEqual(nativeButtons(f.pages[0]), []);
+        assert.ok(bytes.every(value => value === 0));
+    });
+});
+
+test("an obsolete native ZIP request wipes its isolated input and late output after navigation", async () => {
+    const bytes = streamedZip({ "notes.txt": "Bonjour" });
+    const output = strToU8("Bonjour");
+    let complete, captured;
+    const response = new Promise(resolve => { complete = resolve; });
+    const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true, async inflate(input) {
+        assert.ok(bytes.every(value => value === 0));
+        captured = input;
+        return response;
+    } });
+    f.open.onPress();
+    await settled();
+    nativeButtons(f.pages[0])[0].onPress();
+    assert.ok(captured.some(Boolean));
+    f.switchChannel("323456789012345678");
+    f.tick();
+    f.tick();
+    await settled();
+    assert.ok(captured.every(value => value === 0));
+    complete(output);
+    await settled();
+    assert.ok(output.every(value => value === 0));
+    assert.equal(f.pages.length, 1);
+    assert.deepEqual(f.copies, []);
+    assert.deepEqual(f.toasts, []);
+});
+
+test("a late native loader or malformed reply cannot hand data to the ZIP preview", async () => {
+    let finish, current = true, calls = 0;
+    const load = new Promise(resolve => { finish = resolve; });
+    const deferred = createNativeZipInflator({ platform: "windows", native: {
+        loadCached: () => load,
+        call() { calls++; assert.fail("obsolete foreground"); }
+    } }, library);
+    const pending = deferred(Uint8Array.of(1), 1, () => current);
+    current = false;
+    finish(7);
+    assert.equal(await pending, undefined);
+    assert.equal(calls, 0);
+
+    for (const raw of ["ZIP1 YQ==YQ==", "ZIP1 YR==", "ZIP1 YWI=", "other YQ==", "ERR", undefined]) {
+        const decode = createNativeZipInflator({ platform: "windows", native: {
+            async loadCached() { return 7; },
+            call() { return raw; }
+        } }, library);
+        assert.equal(await decode(Uint8Array.of(1), 1, () => true), undefined);
+    }
+});
+
+test("bad ZIP content or a missing native export keeps stored text available on the next archive open", async t => {
+    for (const mode of ["CRC", "missing export"]) await t.test(mode, async () => {
+        let archive;
+        const contents = strToU8("bonjour".repeat(80));
+        const inflate = createNativeZipInflator({ platform: "windows", native: {
+            async loadCached() { return 7; },
+            call() {
+                if (mode === "missing export") throw new Error("Missing symbol");
+                return "ZIP1 " + Buffer.alloc(contents.length, 0x61).toString("base64");
+            }
+        } }, library);
+        const f = fixture({ enabled: true }, { chooseFile: () => archive, textPreview: true, inflate });
+        archive = streamedZip({ "deflate.txt": "bonjour".repeat(80) });
+        f.open.onPress();
+        await settled();
+        nativeButtons(f.pages[0])[0].onPress();
+        await settled();
+        assert.equal(f.pages.length, 1);
+        assert.equal(f.toasts.length, 1);
+        assert.ok(archive.every(value => value === 0));
+
+        archive = storedZip({ README: strToU8("Contenu local") });
+        f.open.onPress();
+        await settled();
+        nativeButtons(f.pages[1])[0].onPress();
+        assert.equal(f.pages[2].spec.sections[0].text, "Contenu local");
+        assert.deepEqual(f.copies, []);
+    });
+});
 
 test("the revocable local ZIP view reads only the explicitly selected stored UTF-8 entry and wipes the archive before display", async () => {
     const contents = "Salut **Brise**\nAucun HTML interprété";
