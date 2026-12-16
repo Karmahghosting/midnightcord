@@ -1221,6 +1221,34 @@ test("Cloud and Teams GIF remain usable through native settings without local co
     assert.ok(form.sections.some(section => section.type === "input"));
 });
 
+test("FriendCodes registers the native settings and loads only the current account’s friend codes on request", async () => {
+    const reads = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        foregroundUser: () => account,
+        initialPreferences: { FriendCodes: { enabled: true } },
+        async scopedDiscordRead(id, path) {
+            reads.push([id, path]);
+            return {
+                ok: true, status: 200,
+                text: () => JSON.stringify([{ type: 2, code: "MyFriend123", inviter: { id: account }, expires_at: null, uses: 0, max_uses: 5 }])
+            };
+        }
+    });
+    assert.equal(f.values.friendCodesEnabled, true);
+    assert.deepEqual(reads, []);
+    f.descriptor.friendCodesOpen.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    const page = f.privatePages.at(-1);
+    assert.equal(page.title, "Mes codes d’ami");
+    assert.equal(page.sections[0].title, "MyFriend123");
+    assert.deepEqual(f.clipboard, []);
+    page.sections[1].buttons[0].onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.clipboard, ["https://discord.gg/MyFriend123"]);
+    assert.deepEqual(reads, [[account, "/users/@me/invites"], [account, "/users/@me/invites"]]);
+});
+
 test("GlobalBadges restores its native settings and loads the directory only from a user menu", async () => {
     const userId = "423456789012345678";
     const requests = [];

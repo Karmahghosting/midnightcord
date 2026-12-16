@@ -49,6 +49,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     SmartPingFilters: "smartPingFiltersEnabled",
     ReplyPingControl: "replyPingControlEnabled",
     MutualGroupDMs: "mutualGroupDmsEnabled",
+    FriendCodes: "friendCodesEnabled",
     FriendTags: "friendTagsEnabled",
     FriendshipRanks: "friendshipRanksEnabled",
     FriendsSince: "friendsSinceEnabled",

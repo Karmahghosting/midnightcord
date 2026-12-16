@@ -37,6 +37,7 @@ import { registerFastPing } from "./fast-ping.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
 import { registerForceOwnerCrown } from "./force-owner-crown.mts";
+import { registerFriendCodes } from "./friend-codes.mts";
 import { registerFriendTags } from "./friend-tags.mts";
 import { registerFriendshipRanks } from "./friendship-ranks.mts";
 import { registerFriendsSince } from "./friends-since.mts";
@@ -191,6 +192,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
         [registerForceOwnerCrown(host, preferences.ForceOwnerCrown), "forceOwnerCrownEnabled"],
+        [registerFriendCodes(host, preferences.FriendCodes), "friendCodesEnabled"],
         [registerFriendTags(host, preferences.FriendTags), "friendTagsEnabled"],
         [registerFriendshipRanks(host, preferences.FriendshipRanks), "friendshipRanksEnabled"],
         [registerFriendsSince(host, preferences.FriendsSince), "friendsSinceEnabled"],

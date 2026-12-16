@@ -1,0 +1,214 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import test from "node:test";
+
+import { registerFriendCodes } from "../friend-codes.mts";
+
+const account = "123456789012345678";
+const otherAccount = "223456789012345678";
+const route = "/users/@me/invites";
+const expiry = "2026-12-17T17:14:00.000000+00:00";
+const sampleCode = "Friend-X";
+const hiddenContent = "response-private-fixture";
+
+function invite(code = sampleCode, fields = {}) {
+    return { type: 2, code, expires_at: expiry, uses: 1, max_uses: 5, inviter: { id: account }, ...fields };
+}
+
+function fixture({ enabled = true, routeAllowed = true, hasScopedRead = true } = {}) {
+    const calls = [], pages = [], copies = [], notices = [];
+    const placeAccount = account;
+    let activeAccount = account;
+    let now = Date.parse("2026-12-16T17:14:00Z");
+    let schema, onSwitch, onUnload;
+    const values = {};
+    const module = registerFriendCodes({
+        settings: { define(spec) {
+            schema = spec;
+            values.friendCodesEnabled = spec.friendCodesEnabled.default;
+            return values;
+        } },
+        discord: {
+            foregroundUser: () => activeAccount,
+            canReadForForeground(path) { assert.equal(path, route); return routeAllowed; },
+            ...(hasScopedRead && { getForForeground(...args) {
+                const pending = Promise.withResolvers();
+                calls.push({ args, pending });
+                return pending.promise;
+            } })
+        },
+        ui: {
+            currentPlace: () => ({ currentUserId: placeAccount, channelId: null }),
+            supportsRevocablePageOnClose: true,
+            openRevocablePage(options) {
+                const page = { ...options, revoked: false };
+                pages.push(page);
+                return { revoke() {
+                    if (page.revoked) return;
+                    page.revoked = true;
+                    options.onClose();
+                } };
+            },
+            copy: text => copies.push(text),
+            toast: text => notices.push(text)
+        },
+        onAccountSwitch(fn) { onSwitch = fn; },
+        onUnload(fn) { onUnload = fn; }
+    }, { enabled }, () => now);
+    return {
+        module, schema, calls, pages, copies, notices,
+        open() { schema.friendCodesOpen.onPress(); },
+        setEnabled(value) { values.friendCodesEnabled = value; schema.friendCodesEnabled.onChange(); },
+        advance(ms) { now += ms; },
+        switchTo(id, emit = true) {
+            activeAccount = id;
+            if (emit) onSwitch(id);
+        },
+        unload() { onUnload(); },
+        button(label, page = pages.at(-1), index = 0) {
+            const button = page.sections.flatMap(section => section.buttons ?? []).filter(button => button.label === label)[index];
+            assert.ok(button, "Unknown button " + label);
+            return button;
+        },
+        async answer(body, status = 200) {
+            const text = typeof body === "function" ? body : () => JSON.stringify(body);
+            calls.at(-1).pending.resolve({ status, ok: status === 200, text });
+            await setImmediate();
+        }
+    };
+}
+
+test("registers an opt-in settings button and Backpack action only with the channel-independent scoped read", () => {
+    assert.equal(fixture({ routeAllowed: false }).module, undefined);
+    assert.equal(fixture({ hasScopedRead: false }).module, undefined);
+    const f = fixture({ enabled: false });
+    assert.equal(f.module.enabledSetting, "friendCodesEnabled");
+    assert.equal(f.schema.friendCodesOpen.onPress, f.module.buttons[0].onPress);
+    f.open();
+    assert.deepEqual(f.calls, []);
+    f.setEnabled(true);
+    assert.deepEqual(f.calls, []);
+    f.module.buttons[0].onPress();
+    f.open();
+    assert.deepEqual(f.calls.map(({ args }) => args), [[account, route]]);
+    assert.equal(f.pages[0].title, "Mes codes d’ami");
+    assert.deepEqual(f.copies, []);
+});
+
+test("displays only valid own friend invites, expiry and uses", async () => {
+    const f = fixture();
+    f.open();
+    await f.answer([
+        invite(sampleCode, { secret: hiddenContent, channel: { id: otherAccount } }),
+        invite("no-expiry", { expires_at: null, uses: 2, max_uses: 0 }),
+        invite("guild", { type: 0 }), invite("group", { type: 1 }),
+        invite("foreign", { inviter: { id: otherAccount } }), invite("anonymous", { inviter: undefined }),
+        invite("slash/code"), invite("newline\n"),
+        invite("spent", { uses: 5 }), invite("past", { expires_at: "2026-12-16T16:00:00Z" }),
+        invite("invalid-date", { expires_at: "2027-02-29T17:30:00Z" }), invite("invalid-count", { uses: 0.1 })
+    ]);
+    assert.equal(f.pages[0].revoked, true);
+    assert.deepEqual(f.pages[1].sections.filter(section => section.type === "text"), [
+        { type: "text", title: sampleCode, text: "Expire le 2026-12-17 à 17:14 UTC · 1/5 utilisations" },
+        { type: "text", title: "no-expiry", text: "Sans expiration · 2 utilisations · sans limite" }
+    ]);
+    assert.doesNotMatch(JSON.stringify(f.pages), /response-private-fixture|223456789012345678/);
+    assert.deepEqual(f.copies, []);
+});
+
+test("copy re-reads the exact account list and copies only the chosen valid URL", async () => {
+    const f = fixture();
+    f.open();
+    await f.answer([invite(), invite("another")]);
+    const page = f.pages.at(-1);
+    const chosen = f.button("Copier le lien", page, 1);
+    chosen.onPress();
+    chosen.onPress();
+    assert.deepEqual(f.copies, []);
+    assert.deepEqual(f.calls.map(({ args }) => args), [[account, route], [account, route]]);
+    await f.answer([invite("another", { uses: 2 }), invite()]);
+    assert.deepEqual(f.copies, ["https://discord.gg/another"]);
+    assert.deepEqual(f.notices, ["Lien d’invitation copié."]);
+    assert.match(f.pages.at(-1).sections[0].text, /2\/5 utilisations/u);
+    chosen.onPress();
+    assert.equal(f.calls.length, 2);
+});
+
+test("expiry, revocation or exhaustion on a fresh read prevents copying", async t => {
+    for (const reason of ["expired", "revoked", "exhausted"]) await t.test(reason, async () => {
+        const f = fixture();
+        f.open();
+        await f.answer([invite()]);
+        f.button("Copier le lien").onPress();
+        if (reason === "expired") f.advance(86_400_000);
+        await f.answer(reason === "revoked" ? [] : [invite(sampleCode, reason === "exhausted" ? { uses: 5 } : {})]);
+        assert.deepEqual(f.copies, []);
+        assert.deepEqual(f.notices, ["Ce code d’ami n’est plus actif."]);
+        assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", text: "Aucun code d’ami actif disponible." }]);
+    });
+});
+
+test("rejects prior-page results on close, account change, toggle or unload", async t => {
+    for (const reason of ["close loading", "close copy", "session changed", "account returned", "toggle", "unload"]) {
+        await t.test(reason, async () => {
+            const f = fixture();
+            f.open();
+            if (reason !== "close loading") {
+                await f.answer([invite()]);
+                f.button("Copier le lien").onPress();
+            }
+            const previous = f.pages.at(-1);
+            const pageCount = f.pages.length;
+            if (reason.startsWith("close")) previous.onClose();
+            if (reason === "session changed") f.switchTo(otherAccount, false);
+            if (reason === "account returned") { f.switchTo(otherAccount); f.switchTo(account); }
+            if (reason === "toggle") f.setEnabled(false);
+            if (reason === "unload") f.unload();
+            await f.answer(() => assert.fail("A revoked response body must not be read"));
+            assert.equal(previous.revoked, true);
+            assert.equal(f.pages.length, pageCount);
+            assert.deepEqual(f.copies, []);
+            assert.deepEqual(f.notices, []);
+        });
+    }
+});
+
+test("pages through a bounded list locally and ignores the replaced page's close callback", async () => {
+    const f = fixture();
+    f.open();
+    await f.answer(Array.from({ length: 7 }, (_, index) => invite("invite-" + (index + 1))));
+    const first = f.pages.at(-1);
+    f.button("Page suivante").onPress();
+    first.onClose();
+    assert.equal(f.pages.at(-1).revoked, false);
+    assert.deepEqual(f.pages.at(-1).sections.filter(section => section.type === "text").map(section => section.title),
+        ["invite-6", "invite-7"]);
+    assert.equal(f.calls.length, 1);
+    f.button("Copier le lien", first).onPress();
+    assert.equal(f.calls.length, 1);
+    f.button("Page précédente").onPress();
+    assert.equal(f.pages.at(-1).sections[0].title, "invite-1");
+    assert.equal(f.calls.length, 1);
+});
+
+test("bounds parsing and page output, and keeps service errors out of the interface", async t => {
+    for (const [label, body, status] of [
+        ["too many rows", Array.from({ length: 51 }, (_, index) => invite("too-many-" + index)), 200],
+        ["oversized body", () => " ".repeat(32 * 1024 + 1), 200],
+        ["duplicate active codes", [invite(), invite()], 200],
+        ["malformed JSON", () => hiddenContent, 200],
+        ["wrong response shape", { response: hiddenContent }, 200],
+        ["rate limited", () => assert.fail("Error body must not be read"), 429]
+    ]) await t.test(label, async () => {
+        const f = fixture();
+        f.open();
+        await f.answer(body, status);
+        const shown = f.pages.at(-1);
+        assert.deepEqual(shown.sections.map(section => section.type), ["text"]);
+        assert.match(shown.sections[0].text, status === 429 ? /limite la consultation/u : /Impossible de consulter/u);
+        assert.doesNotMatch(JSON.stringify(shown), /response-private-fixture|Friend-X/u);
+        assert.deepEqual(f.copies, []);
+    });
+});

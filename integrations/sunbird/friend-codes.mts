@@ -1,0 +1,239 @@
+/*
+ * Midnightcord port of the FriendCodes invite list by HypedDomi.
+ * Copyright (c) 2025 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
+
+type Button = { label: string; onPress(): void; };
+type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
+type Page = { revoke(): void; };
+type Screen = { page?: Page; };
+type Invite = { code: string; expiresAt: number | null; uses: number; maxUses: number; };
+type View = { accountId: string; invites: Invite[]; screen?: Screen; busy: boolean; };
+type Response = { status: number; ok: boolean; text(): string; };
+
+interface Host {
+    settings: { define(schema: {
+        friendCodesEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
+        friendCodesOpen: { type: "button"; title: string; onPress(): void; };
+    }): { readonly friendCodesEnabled: boolean; }; };
+    discord?: {
+        foregroundUser?(): string | null;
+        getForForeground?(accountId: string, path: string): Promise<Response>;
+        canReadForForeground?(path: string): boolean;
+    };
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; };
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        copy?(text: string): void;
+        toast?(text: string): void;
+    };
+    onAccountSwitch?(handler: (accountId: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+}
+
+const title = "Mes codes d’ami";
+const path = "/users/@me/invites";
+const unavailable = "Impossible de consulter tes codes d’ami.";
+const maxBodyLength = 32 * 1024;
+const maxRows = 50;
+const pageSize = 5;
+const inviteCode = /^[a-zA-Z0-9_-]{2,32}(?![\s\S])/u;
+const isoTimestamp = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)(?![\s\S])/u;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function expiration(value: unknown) {
+    if (value === null) return null;
+    if (typeof value !== "string") return;
+    const calendar = isoTimestamp.exec(value)?.[1];
+    if (!calendar) return;
+    const day = new Date(calendar + "T00:00:00Z");
+    const stamp = Date.parse(value);
+    if (Number.isFinite(stamp) && Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === calendar) return stamp;
+}
+
+function isCount(value: unknown): value is number {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function readInvite(raw: unknown, accountId: string, now: number): Invite | undefined {
+    const row = record(raw);
+    if (row?.type !== 2 || record(row.inviter)?.id !== accountId || typeof row.code !== "string" || !inviteCode.test(row.code)
+        || !isCount(row.uses) || !isCount(row.max_uses) || (row.max_uses > 0 && row.uses >= row.max_uses)) return;
+    const expiresAt = expiration(row.expires_at);
+    if (expiresAt === undefined || (expiresAt !== null && expiresAt <= now)) return;
+    return { code: row.code, expiresAt, uses: row.uses, maxUses: row.max_uses };
+}
+
+function readInvites(text: string, accountId: string, now: number) {
+    if (typeof text !== "string" || text.length > maxBodyLength || !Number.isFinite(now)) throw new Error(unavailable);
+    const rows: unknown = JSON.parse(text);
+    if (!Array.isArray(rows) || rows.length > maxRows) throw new Error(unavailable);
+    const invites = new Map<string, Invite>();
+    for (const raw of rows) {
+        const invite = readInvite(raw, accountId, now);
+        if (!invite) continue;
+        if (invites.has(invite.code)) throw new Error(unavailable);
+        invites.set(invite.code, invite);
+    }
+    return [...invites.values()];
+}
+
+function describe({ expiresAt, uses, maxUses }: Invite) {
+    const date = expiresAt === null ? "Sans expiration" : "Expire le " + new Date(expiresAt).toISOString().slice(0, 16).replace("T", " à ") + " UTC";
+    const usage = maxUses > 0 ? `${uses}/${maxUses} utilisations`
+        : `${uses} utilisation${uses === 1 ? "" : "s"} · sans limite`;
+    return date + " · " + usage;
+}
+
+export function registerFriendCodes(host: Host, defaults: { enabled?: boolean; } = {}, now = Date.now) {
+    const { discord, ui } = host;
+    const location = sunbirdAccountLocation(host);
+    if (typeof discord?.getForForeground !== "function" || typeof location.currentPlace !== "function"
+        || ui.supportsRevocablePageOnClose !== true || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function"
+        || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
+    try { if (discord.canReadForForeground && !discord.canReadForForeground(path)) return; }
+    catch { return; }
+    const get = discord.getForForeground.bind(discord);
+    const open = ui.openRevocablePage.bind(ui);
+    const copy = ui.copy.bind(ui);
+    let active = true;
+    let switchedAccount: string | null | undefined;
+    let view: View | undefined;
+
+    const settings = host.settings.define({
+        friendCodesEnabled: { type: "switch", title: "Afficher mes codes d’ami", default: defaults.enabled === true, onChange: close },
+        friendCodesOpen: { type: "button", title, onPress: browse }
+    });
+
+    function foreground() {
+        if (!active || settings.friendCodesEnabled !== true) return;
+        const id = resolveSunbirdCommandAccount(location, {});
+        if (id && (switchedAccount === undefined || switchedAccount === id)) return id;
+    }
+
+    function current(panel: View, screen?: Screen) {
+        if (view !== panel || (screen !== undefined && panel.screen !== screen)) return false;
+        if (foreground() === panel.accountId) return true;
+        close();
+        return false;
+    }
+
+    function unmount(panel: View) {
+        const previous = panel.screen;
+        panel.screen = undefined;
+        try { previous?.page?.revoke(); } catch { }
+    }
+
+    function close() {
+        const previous = view;
+        view = undefined;
+        if (!previous) return;
+        previous.invites = [];
+        unmount(previous);
+    }
+
+    function notice(message: string) { try { ui.toast?.(message); } catch { } }
+
+    function mount(panel: View, sections: (screen: Screen) => Section[]) {
+        if (!current(panel)) return;
+        unmount(panel);
+        if (!current(panel)) return;
+        const screen: Screen = panel.screen = {};
+        try {
+            const page = open({
+                title, sections: sections(screen),
+                onClose() { if (view === panel && panel.screen === screen) close(); }
+            });
+            if (current(panel, screen)) {
+                screen.page = page;
+                return screen;
+            }
+            page.revoke();
+        } catch { if (current(panel, screen)) notice(unavailable); }
+        if (view === panel && panel.screen === screen) close();
+    }
+
+    function showText(panel: View, text: string) {
+        return mount(panel, () => [{ type: "text", text }]);
+    }
+
+    function showInvites(panel: View, start: number) {
+        if (!panel.invites.length) return showText(panel, "Aucun code d’ami actif disponible.");
+        const offset = Math.min(start, Math.floor((panel.invites.length - 1) / pageSize) * pageSize);
+        mount(panel, screen => {
+            const sections: Section[] = [];
+            for (const [index, invite] of panel.invites.slice(offset, offset + pageSize).entries()) {
+                sections.push({ type: "text", title: invite.code, text: describe(invite) });
+                sections.push({ type: "buttons", buttons: [{ label: "Copier le lien", onPress() {
+                    if (current(panel, screen)) {
+                        const selected = panel.invites[offset + index];
+                        if (selected) void refresh(panel, screen, offset, selected.code);
+                    }
+                } }] });
+            }
+            const buttons: Button[] = [];
+            function turn(next: number) {
+                if (!panel.busy && current(panel, screen)) showInvites(panel, next);
+            }
+            if (offset > 0) buttons.push({ label: "Page précédente", onPress() { turn(offset - pageSize); } });
+            if (offset + pageSize < panel.invites.length) buttons.push({ label: "Page suivante", onPress() { turn(offset + pageSize); } });
+            if (buttons.length) sections.push({ type: "buttons", buttons });
+            return sections;
+        });
+    }
+
+    async function refresh(panel: View, screen: Screen, offset: number, code?: string) {
+        if (panel.busy || !current(panel, screen)) return;
+        panel.busy = true;
+        const failed = (message: string) => {
+            if (!current(panel, screen)) return;
+            if (code === undefined) showText(panel, message);
+            else notice(message);
+        };
+        try {
+            const response = await get(panel.accountId, path);
+            if (!current(panel, screen)) return;
+            if (!response.ok || response.status !== 200) return failed(response.status === 429
+                ? "Discord limite la consultation des codes d’ami. Réessaie dans un moment." : unavailable);
+            const invites = readInvites(response.text(), panel.accountId, now());
+            if (!current(panel, screen)) return;
+            if (code !== undefined) {
+                const invite = invites.find(invite => invite.code === code);
+                if (!invite || (invite.expiresAt !== null && invite.expiresAt <= now())) notice("Ce code d’ami n’est plus actif.");
+                else {
+                    copy("https://discord.gg/" + invite.code);
+                    if (current(panel, screen)) notice("Lien d’invitation copié.");
+                }
+            }
+            if (!current(panel, screen)) return;
+            panel.invites = invites;
+            showInvites(panel, offset);
+        } catch { failed(unavailable); }
+        finally { panel.busy = false; }
+    }
+
+    function browse() {
+        const accountId = foreground();
+        if (!accountId || view?.accountId === accountId) return;
+        close();
+        const panel: View = view = { accountId, invites: [], busy: false };
+        const screen = showText(panel, "Chargement de tes codes d’ami…");
+        if (screen) void refresh(panel, screen, 0);
+    }
+
+    host.onAccountSwitch(accountId => { switchedAccount = accountId; close(); });
+    host.onUnload(() => { active = false; close(); });
+    return {
+        title: "FriendCodes",
+        description: "Consulte et copie les invitations d’ami de ton compte Discord.",
+        enabledSetting: "friendCodesEnabled" as const,
+        buttons: [{ label: title, onPress: browse }]
+    };
+}
