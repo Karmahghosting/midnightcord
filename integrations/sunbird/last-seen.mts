@@ -26,6 +26,11 @@ type VoiceBatch = Voice[] | { voice_states?: Voice[]; };
 type Status = "online" | "idle" | "dnd" | "offline";
 type Activity = { at: number; kind?: "typing" | "reaction" | "presence" | "voice"; };
 type Profile = { userId?: string | null; currentUserId?: string | null; };
+type UserMenu = Profile & { target: string; id: string; };
+type MenuPlace = { accountId: string; guildId: string | null; channelId: string | null; };
+type MenuSelection = MenuPlace & { userId: string; };
+type ActivityPage = { revoke(): void; };
+type Preview = { selection: MenuSelection; page?: ActivityPage; };
 type Entry = { user: string; } & Activity;
 type Book = { account: string; entries: Map<string, Activity>; };
 type PresenceChange = { user: string; status: Status; at: number; };
@@ -37,7 +42,7 @@ type Preferences = { enabled?: boolean; language?: Language; };
 interface Host {
     settings: { define(schema: {
         lastSeenEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
-        lastSeenLanguage: { type: "select"; title: string; default: Language; options: { value: Language; label: string; }[]; };
+        lastSeenLanguage: { type: "select"; title: string; default: Language; options: { value: Language; label: string; }[]; onChange(): void; };
         lastSeenClear: { type: "button"; title: string; onPress(): void; };
     }): { readonly lastSeenEnabled: boolean; readonly lastSeenLanguage: Language; }; };
     gateway?: {
@@ -53,10 +58,14 @@ interface Host {
     ui: {
         currentPlace?(): Place;
         addProfileSection?(section: { title: string; render(profile: Profile): string | null; }): () => void;
+        supportsRevocablePageOnClose?: true;
+        addMenuAction?(options: { target: "user"; label: string; visible(context: UserMenu): boolean; onPress(context: UserMenu): void; }): () => void;
+        openRevocablePage?(options: { title: string; sections: { type: "text"; text: string; }[]; onClose(): void; }): ActivityPage;
         toast?(text: string): void;
     };
 }
 
+const title = "Dernière activité visible";
 const storagePrefix = "midnightcord.last-seen.v1:";
 const lifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const writeIntervalMs = 60 * 1000;
@@ -164,15 +173,23 @@ function formatSeen({ at, kind }: Activity, current: number, language: Language)
     return dateText + separator + time + " (" + descriptionByKind[kind ?? "message"][language] + ")";
 }
 
+function sameMenuPlace(current: MenuPlace | undefined, previous: MenuPlace) {
+    return current?.accountId === previous.accountId && current.channelId === previous.channelId && current.guildId === previous.guildId;
+}
+
 export function registerLastSeen(host: Host, preferences: Preferences = {}, now = Date.now) {
     const { gateway, ui, stores, storage } = host;
+    const wait = host.sleep?.bind(host);
+    const addSection = typeof ui.addProfileSection === "function" ? ui.addProfileSection.bind(ui) : undefined;
+    const open = wait && ui.supportsRevocablePageOnClose === true && typeof ui.openRevocablePage === "function"
+        ? ui.openRevocablePage.bind(ui) : undefined;
+    const addAction = open && typeof ui.addMenuAction === "function" ? ui.addMenuAction.bind(ui) : undefined;
     if (!gateway?.messageCreate || typeof host.hook !== "function" || typeof stores?.sql !== "function"
         || typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof storage.delete !== "function"
-        || typeof ui.addProfileSection !== "function" || typeof ui.currentPlace !== "function"
+        || (!addSection && !addAction) || typeof ui.currentPlace !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const sql = stores.sql.bind(stores);
     const currentPlace = ui.currentPlace.bind(ui);
-    const wait = host.sleep?.bind(host);
     const pending = new Map<string, Pending>();
     const observedPresence = new Map<string, PresenceChange & { scope: MessageLogScope; }>();
     const voicePeers = new Map<string, string>();
@@ -181,11 +198,14 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     let book: Book | undefined;
     let ready: { account: string; session: string; } | undefined;
     let call: Call | undefined;
+    let offered: MenuSelection | undefined;
+    let preview: Preview | undefined;
     const settings = host.settings.define({
-        lastSeenEnabled: { type: "switch", title: "Dernière activité visible sur les profils", default: preferences.enabled === true, onChange: reset },
+        lastSeenEnabled: { type: "switch", title: "Afficher la dernière activité observée", default: preferences.enabled === true, onChange: reset },
         lastSeenLanguage: {
             type: "select", title: "Langue de la dernière activité", default: preferences.language === "fr" ? "fr" : "en",
-            options: [{ value: "en", label: "English" }, { value: "fr", label: "Français" }]
+            options: [{ value: "en", label: "English" }, { value: "fr", label: "Français" }],
+            onChange: closePreview
         },
         lastSeenClear: { type: "button", title: "Effacer mes dernières activités observées", onPress: clear }
     });
@@ -206,6 +226,8 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
     }
 
     function reset() {
+        offered = undefined;
+        closePreview();
         pending.clear();
         observedPresence.clear();
         voicePeers.clear();
@@ -316,22 +338,80 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
             return { scope, user };
     }
 
-    const removeSection = ui.addProfileSection({
-        title: "Dernière activité visible",
-        render({ userId, currentUserId }) {
-            const selected = settings.lastSeenEnabled === true ? place() : undefined;
-            if (!selected || (currentUserId != null && currentUserId !== selected.currentUserId)
-                || !isSnowflake(userId) || userId === selected.currentUserId) return null;
-            const current = now();
-            const language = settings.lastSeenLanguage === "fr" ? "fr" : "en";
+    function renderActivity({ userId, currentUserId }: Profile) {
+        const selected = settings.lastSeenEnabled === true ? place() : undefined;
+        if (!selected || (currentUserId != null && currentUserId !== selected.currentUserId)
+            || !isSnowflake(userId) || userId === selected.currentUserId) return null;
+        const current = now();
+        const language = settings.lastSeenLanguage === "fr" ? "fr" : "en";
+        try {
+            const presence = observedPresence.get(userId);
+            if (!pending.get(userId)?.presence && !pending.get(userId)?.queued && presence && presence.status !== "offline"
+                && sameLogScope(presence.scope, currentScope()) && current >= presence.at && current - presence.at < presenceLifetimeMs)
+                return statusLabels[presence.status][language] + " (" + descriptionByKind.presence[language] + ")";
+            const found = entries(selected.currentUserId, current).get(userId);
+            return found && usable(found.at, current) ? formatSeen(found, current, language) : null;
+        } catch { return null; }
+    }
+
+    function closePreview() {
+        const previous = preview;
+        preview = undefined;
+        try { previous?.page?.revoke(); } catch { }
+    }
+
+    function menuPlace(): MenuPlace | undefined {
+        const selected = settings.lastSeenEnabled === true ? place() : undefined;
+        if (!selected) return;
+        const { currentUserId: accountId, guildId, channelId } = selected;
+        if ((isSnowflake(channelId) && (guildId === null || isSnowflake(guildId))) || (channelId === null && guildId === null))
+            return { accountId, guildId, channelId };
+    }
+
+    function menuSelection(context: UserMenu): MenuSelection | undefined {
+        const selected = menuPlace();
+        const { id, userId, currentUserId } = context;
+        if (selected && context.target === "user" && id === userId && isSnowflake(userId)
+            && userId !== selected.accountId && currentUserId === selected.accountId) return { ...selected, userId };
+    }
+
+    async function watchPreview(shown: Preview, sleep: (milliseconds: number) => Promise<void>) {
+        try {
+            while (preview === shown && sameMenuPlace(menuPlace(), shown.selection)) await sleep(1_000);
+        } catch { }
+        if (preview === shown) closePreview();
+    }
+
+    const removeSection = addSection?.({ title, render: renderActivity });
+    const removeAction = addAction && open && wait && addAction({
+        target: "user", label: title,
+        visible(context) {
+            offered = menuSelection(context);
+            return offered !== undefined;
+        },
+        onPress(context) {
+            const selection = offered;
+            offered = undefined;
+            const clicked = menuSelection(context);
+            if (!selection || clicked?.userId !== selection.userId || !sameMenuPlace(clicked, selection)) return;
+            closePreview();
+            const shown: Preview = preview = { selection };
+            const { userId, accountId } = selection;
+            const text = renderActivity({ userId, currentUserId: accountId });
+            if (preview !== shown) return;
+            if (!sameMenuPlace(menuPlace(), selection)) { closePreview(); return; }
             try {
-                const presence = observedPresence.get(userId);
-                if (!pending.get(userId)?.presence && !pending.get(userId)?.queued && presence && presence.status !== "offline"
-                    && sameLogScope(presence.scope, currentScope()) && current >= presence.at && current - presence.at < presenceLifetimeMs)
-                    return statusLabels[presence.status][language] + " (" + descriptionByKind.presence[language] + ")";
-                const found = entries(selected.currentUserId, current).get(userId);
-                return found && usable(found.at, current) ? formatSeen(found, current, language) : null;
-            } catch { return null; }
+                const page = open({
+                    title, sections: [{ type: "text", text: text ?? "Aucune activité observée pour cet utilisateur." }],
+                    onClose() { if (preview === shown) closePreview(); }
+                });
+                if (preview === shown && sameMenuPlace(menuPlace(), selection)) {
+                    shown.page = page;
+                    void watchPreview(shown, wait);
+                } else page.revoke();
+            } catch {
+                if (preview === shown) closePreview();
+            }
         }
     });
     host.hook<Message>(gateway.messageCreate, {
@@ -427,11 +507,18 @@ export function registerLastSeen(host: Host, preferences: Preferences = {}, now 
         });
     }
     host.onAccountSwitch(next => { account = next; ready = undefined; clearCall(); reset(); });
-    host.onUnload(() => { active = false; ready = undefined; clearCall(); reset(); removeSection(); });
+    host.onUnload(() => {
+        active = false;
+        ready = undefined;
+        clearCall();
+        reset();
+        try { removeSection?.(); } catch { }
+        try { removeAction?.(); } catch { }
+    });
 
     return {
-        title: "Dernière activité visible",
-        description: "Affiche sur les profils les dernières activités vérifiées dans les salons consultés.",
+        title,
+        description: "Affiche les dernières activités vérifiées dans les salons consultés.",
         buttons: [{ label: "Effacer mes dernières activités observées", onPress: clear }]
     };
 }

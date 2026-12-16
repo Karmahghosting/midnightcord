@@ -582,6 +582,33 @@ test("the built desktop bundle exposes the native event journals and restores La
     assert.equal(storage.size, 0);
 });
 
+test("the built desktop bundle opens a LastSeen observation without a native profile-section renderer", async () => {
+    const userId = "523456789012345678";
+    const key = "midnightcord.last-seen.v1:" + account;
+    const observed = [{ user: userId, at: Date.now() - 60_000, kind: "reaction" }];
+    const storage = new Map([[key, observed]]);
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true, logEvents: true, storage, commandsAvailable: false,
+        initialPreferences: { LastSeen: { enabled: true, language: "fr" } },
+        fetch() { assert.fail("Looking at a saved LastSeen observation must stay local"); }
+    });
+    assert.equal(f.profileBlocks.length, 0);
+    assert.equal(f.descriptor.lastSeenEnabled.type, "switch");
+    const action = f.menuActions.find(item => item.target === "user" && item.label === "Dernière activité visible");
+    const context = { target: "user", id: userId, userId, currentUserId: account };
+    const before = f.privatePages.length;
+    assert.equal(action.visible(context), true);
+    assert.equal(f.privatePages.length, before);
+    action.onPress(context);
+    const page = f.privatePages.at(-1);
+    assert.equal(f.privatePages.length, before + 1);
+    assert.equal(page.title, "Dernière activité visible");
+    assert.match(page.sections[0].text, /réaction dans un salon consulté/u);
+    assert.equal(typeof page.onClose, "function");
+    assert.deepEqual(f.queryCalls, []);
+    assert.deepEqual(storage.get(key), observed);
+});
+
 test("the built desktop bundle exposes the microphone tester only with its pinned Windows library", async () => {
     const without = await startFixture("desktop-suite-entry.mjs");
     assert.equal(without.descriptor.micLoopbackTesterEnabled, undefined);
