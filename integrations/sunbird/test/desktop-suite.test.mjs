@@ -578,13 +578,17 @@ test("the desktop bundle registers the imported Classic role tint in the native 
     assert.equal(result?.textColor, 0x66123456);
 });
 
-test("the desktop catalogue loads and sparsely restores portable narrator choices without starting speech", async () => {
-    const storage = new Map(), approvals = [], replies = [];
+test("the desktop catalogue restores Classic narrator choices and an exact cooldown without starting speech", async t => {
+    const storage = new Map(), approvals = [], replies = [], backups = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
         nativeNarrator: true, storage, cacheUi: true, nativePageInput: true, logEvents: true, voiceUpdates: true,
-        strictSettingsAccessors: true,
-        initialPreferences: { VcNarratorCustom: { announceOthersMute: true, announceOthersStream: true } },
-        initialSettings: { announceOthersStream: false },
+        strictSettingsAccessors: true, nativeWritableNumbers: true,
+        initialPreferences: { VcNarratorCustom: { announceOthersMute: true, announceOthersStream: true, stateChangeCooldownMs: 250 } },
+        initialSettings: { announceOthersStream: false, stateChangeCooldownMs: 750 },
+        async saveLocalFile({ data }) {
+            backups.push(JSON.parse(new TextDecoder().decode(data)));
+            return "saved";
+        },
         showNativeSheet() {
             const approval = Promise.withResolvers();
             approvals.push(approval.resolve);
@@ -600,22 +604,44 @@ test("the desktop catalogue loads and sparsely restores portable narrator choice
     assert.equal(f.descriptor.announceOthersStream.default, true);
     assert.equal(f.values.announceOthersStream, false);
     assert.equal(f.values.vcNarratorEnabled, false);
+    const cooldown = f.descriptor.stateChangeCooldownMs;
+    assert.deepEqual([cooldown.type, cooldown.writable, cooldown.min, cooldown.max, cooldown.default],
+        ["number", true, 0, 10_000, 250]);
+    assert.equal(f.values.stateChangeCooldownMs, 750);
+    const exportSettings = async () => {
+        const index = backups.length;
+        f.descriptor.midnightcordSaveExport.onPress();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(backups.length, index + 1);
+        return backups[index].settings.plugins.VcNarratorCustom;
+    };
+    assert.equal(Object.hasOwn(await exportSettings(), "stateChangeCooldownMs"), false);
     f.descriptor.midnightcordPlugins.onPress();
     f.privatePages.at(-1).sections.find(section => section.type === "input").onSubmit("Narrateur vocal");
     const entry = f.privatePages.at(-1).sections.find(section => section.type === "text" && section.title === "Narrateur vocal");
     assert.ok(entry, "The narrator is available in the settings catalogue while disabled");
 
-    const updated = restore({ announceSelfStream: true, announceOthersStream: "true", enabled: true, voice: "fixture-local-voice" });
+    const updated = restore({
+        announceSelfStream: true, announceOthersStream: "true", enabled: true, voice: "fixture-local-voice",
+        stateChangeCooldownMs: 10_000
+    });
     assert.equal(approvals.length, 1);
     assert.match(f.sheets.at(-1).text, /Annoncer mes partages d’écran/u);
+    assert.match(f.sheets.at(-1).text, /Délai entre annonces du même type/u);
     assert.doesNotMatch(f.sheets.at(-1).text, /fixture-local-voice/u);
     assert.equal(f.values.announceSelfStream, false);
+    assert.equal(f.values.stateChangeCooldownMs, 750);
     approvals[0](0);
     await updated;
     assert.equal(f.values.announceSelfStream, true);
     assert.equal(f.values.announceOthersMute, true);
     assert.equal(f.values.announceOthersStream, false);
     assert.equal(f.values.vcNarratorEnabled, false);
+    assert.equal(f.values.stateChangeCooldownMs, 10_000);
+    assert.equal((await exportSettings()).stateChangeCooldownMs, 10_000);
+    for (const value of [-1, 750, "250", 10_001]) await restore({ stateChangeCooldownMs: value });
+    assert.equal(approvals.length, 1);
+    assert.equal(f.values.stateChangeCooldownMs, 10_000);
 
     const stale = restore({ announceOthersDeafen: true });
     assert.equal(approvals.length, 2);
@@ -624,13 +650,36 @@ test("the desktop catalogue loads and sparsely restores portable narrator choice
     await stale;
     assert.match(replies.at(-1), /Les réglages ont changé pendant l’aperçu/u);
 
-    const toolbox = openCompactBackpackTools(f);
-    toolbox.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
-    assert.deepEqual(f.copies.at(-1).plugins.VcNarratorCustom, {
-        announceOthersMute: true, announceOthersDeafen: true, announceOthersStream: false, announceSelfStream: true
+    const zero = restore({ stateChangeCooldownMs: 0 });
+    assert.equal(approvals.length, 3);
+    approvals[2](0);
+    await zero;
+    assert.equal(f.values.stateChangeCooldownMs, 0);
+    assert.deepEqual(await exportSettings(), {
+        announceOthersMute: true, announceOthersDeafen: true, announceOthersStream: false, announceSelfStream: true,
+        stateChangeCooldownMs: 0
     });
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
+
+    await t.test("an older desktop keeps its locally chosen cooldown", async () => {
+        const previous = await startFixture("desktop-suite-entry.mjs", {
+            nativeNarrator: true, storage: new Map(), strictSettingsAccessors: true, logEvents: true, voiceUpdates: true,
+            initialSettings: { stateChangeCooldownMs: 1337 }
+        });
+        const replies = [];
+        const changes = { plugins: { VcNarratorCustom: { stateChangeCooldownMs: 500 } } };
+        await previous.commands.get("midnightcord-restaurer").execute("", {
+            currentUserId: account, channelId: "223456789012345678",
+            options: { fichier: { data: new TextEncoder().encode(JSON.stringify(changes)) } },
+            reply(message) { replies.push(message); }
+        });
+        assert.match(replies.at(-1), /Aucun réglage modifiable sur cette version/u);
+        assert.equal(previous.values.stateChangeCooldownMs, 1337);
+        assert.equal(previous.values.vcNarratorEnabled, false);
+        assert.deepEqual(previous.sheets, []);
+        assert.deepEqual(previous.queryCalls, []);
+    });
 });
 
 test("the built standalone narrator loads portable defaults with its local switch off", async () => {
@@ -638,7 +687,10 @@ test("the built standalone narrator loads portable defaults with its local switc
     const f = await startFixture("vc-narrator-entry.mjs", {
         nativeNarrator: true, storage, logEvents: true, voiceUpdates: true,
         initialPreferences: {
-            VcNarratorCustom: { announceOthersMute: true, announceOthersDeafen: false, announceSelfStream: true, enabled: true }
+            VcNarratorCustom: {
+                announceOthersMute: true, announceOthersDeafen: false, announceSelfStream: true, enabled: true,
+                stateChangeCooldownMs: 500
+            }
         }
     });
     assert.equal(f.values.vcNarratorEnabled, false);
@@ -646,6 +698,7 @@ test("the built standalone narrator loads portable defaults with its local switc
     assert.equal(f.values.announceOthersDeafen, false);
     assert.equal(f.values.announceOthersStream, false);
     assert.equal(f.values.announceSelfStream, true);
+    assert.equal(f.values.stateChangeCooldownMs, 500);
     assert.deepEqual(f.queryCalls, []);
     assert.equal(storage.size, 0);
 });

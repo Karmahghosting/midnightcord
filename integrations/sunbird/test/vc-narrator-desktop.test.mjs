@@ -16,7 +16,7 @@ const session = "fixture-owned-voice-session";
 const library = { url: "https://example.test/Midnightcord-Native-Vc-Narrator-x64.dll", sha256: "ab".repeat(32) };
 const classicPreferences = {
     VcNarrator: { enabled: true },
-    VcNarratorCustom: { enabled: true, announceOthersMute: true, announceOthersDeafen: true }
+    VcNarratorCustom: { enabled: true, announceOthersMute: true, announceOthersDeafen: true, stateChangeCooldownMs: 250 }
 };
 
 function sharedNative() {
@@ -134,7 +134,7 @@ const items = fixture => fixture.pages.at(-1).sections.flatMap(section => sectio
 const speaks = fixture => fixture.calls.filter(([name]) => name === "midnightcord_narrator_speak_owned")
     .map(([, argument]) => JSON.parse(argument.slice(17)));
 
-test("the pinned desktop narrator imports four announcement choices and requires local activation", async () => {
+test("the pinned narrator imports announcement choices and a Classic cooldown without local activation", async () => {
     const absent = await desktop({ manifest: null });
     assert.equal(absent.schema.vcNarratorEnabled, undefined);
     absent.unload();
@@ -144,7 +144,8 @@ test("the pinned desktop narrator imports four announcement choices and requires
         ["VcNarratorCustom", "announceOthersMute", "announceOthersMute"],
         ["VcNarratorCustom", "announceOthersDeafen", "announceOthersDeafen"],
         ["VcNarratorCustom", "announceOthersStream", "announceOthersStream"],
-        ["VcNarratorCustom", "announceSelfStream", "announceSelfStream"]
+        ["VcNarratorCustom", "announceSelfStream", "announceSelfStream"],
+        ["VcNarratorCustom", "stateChangeCooldownMs", "stateChangeCooldownMs"]
     ]);
     for (const standalone of [false, true]) {
         const fixture = await desktop({ standalone });
@@ -154,6 +155,10 @@ test("the pinned desktop narrator imports four announcement choices and requires
         assert.equal(fixture.settings.announceOthersDeafen, true);
         assert.equal(fixture.settings.announceOthersStream, false);
         assert.equal(fixture.settings.announceSelfStream, false);
+        const cooldown = fixture.schema.stateChangeCooldownMs;
+        assert.deepEqual([cooldown.type, cooldown.writable, cooldown.min, cooldown.max, cooldown.default],
+            ["number", true, 0, 10_000, 250]);
+        assert.equal(fixture.settings.stateChangeCooldownMs, 250);
         fixture.ready();
         fixture.voice();
         await setImmediate();

@@ -6,6 +6,7 @@
 import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
 import { sunbirdAccountLocation } from "./command-account.mts";
 import { logCacheDocument, logCacheKey, logScopeArgs, verifiedPrivateLogChannel } from "./message-log-cache-scope.mts";
+import { isPortableNarratorStateCooldownMs } from "./portable-settings.mjs";
 
 type Name = { username: string; display: string; nickname: string; };
 type Voice = {
@@ -17,11 +18,14 @@ type PhraseKind = "join" | "leave" | "move" | "mute" | "unmute" | "deafen" | "un
 type StateField = "effectiveMute" | "effectiveDeaf" | "stream";
 type StateNotice = { user: string; session: string; field: StateField; value: boolean; time: number; };
 type SettingsValue = boolean | number | string | undefined;
-type AnnouncementPreferences = Partial<Record<"announceOthersMute" | "announceOthersDeafen" | "announceOthersStream" | "announceSelfStream", boolean>>;
+type AnnouncementPreferences = Partial<Record<"announceOthersMute" | "announceOthersDeafen" | "announceOthersStream" | "announceSelfStream", boolean>> & {
+    stateChangeCooldownMs?: number;
+};
 type Setting = {
     title: string; description?: string; onChange?(): void;
 } & ({ type: "switch"; default: boolean; }
-    | { type: "number"; default: number; }
+    | { type: "number"; default: number; writable?: false; }
+    | { type: "number"; default: number; writable: true; min: number; max: number; }
     | { type: "text"; default: string; }
     | { type: "button"; onPress(): void; });
 type Room = {
@@ -258,7 +262,9 @@ export function registerVcNarrator(host: Host, library: NativeLibrary | null | u
         announceOthersStream: { type: "switch", default: defaults.announceOthersStream === true, title: "Annoncer les partages d’écran des participants", onChange: cancelSpeech },
         announceSelfStream: { type: "switch", default: defaults.announceSelfStream === true, title: "Annoncer mes partages d’écran", onChange: cancelSpeech },
         stateChangeCooldownMs: {
-            type: "number", default: defaultStateCooldown, title: "Délai entre annonces du même type (ms)",
+            type: "number", writable: true, min: 0, max: 10_000,
+            default: isPortableNarratorStateCooldownMs(defaults.stateChangeCooldownMs) ? defaults.stateChangeCooldownMs : defaultStateCooldown,
+            title: "Délai entre annonces du même type (ms)",
             description: "De 0 à 10 000 ms, par participant et type de changement.",
             onChange: cancelSpeech
         }

@@ -186,7 +186,7 @@ test("keeps image address and quiet digest choices independent of device-specifi
     } }, { preserveMissing: true }), {});
 });
 
-test("the Classic narrator snapshot transfers only the four supported booleans and keeps sparse changes", () => {
+test("the Classic narrator snapshot transfers its switches and exact cooldown markers with sparse changes", () => {
     const snapshot = { settings: { plugins: {
         VcNarrator: { enabled: true, announceSelfStream: true },
         VcNarratorCustom: {
@@ -195,14 +195,24 @@ test("the Classic narrator snapshot transfers only the four supported booleans a
             userVoiceMap: "fixture-user-voice", joinMessage: "fixture-local-text", stateChangeCooldownMs: 250
         }
     } } };
-    const choices = { announceOthersMute: false, announceOthersDeafen: true, announceOthersStream: true, announceSelfStream: false };
+    const choices = {
+        announceOthersMute: false, announceOthersDeafen: true, announceOthersStream: true, announceSelfStream: false,
+        stateChangeCooldownMs: 250
+    };
     assert.deepEqual(readSunbirdPreferencesFromObject(snapshot), { VcNarratorCustom: choices });
     assert.deepEqual(readSunbirdDirectPreferences(snapshot), { VcNarratorCustom: choices });
 
     const sparse = readSunbirdDirectPreferences({ plugins: {
-        VcNarratorCustom: { announceOthersMute: true, announceOthersStream: "false", enabled: false }
+        VcNarratorCustom: { announceOthersMute: true, announceOthersStream: "false", enabled: false, stateChangeCooldownMs: 750 }
     } });
     assert.deepEqual(sparse, { VcNarratorCustom: { announceOthersMute: true } });
+    for (const value of [0, 250, 500, 1000, 1500, 2500, 5000, 10_000]) {
+        assert.deepEqual(readSunbirdDirectPreferences({ plugins: { VcNarratorCustom: { stateChangeCooldownMs: value } } }),
+            { VcNarratorCustom: { stateChangeCooldownMs: value } });
+    }
+    for (const value of [-1, 0.5, 750, "250", 10_001, Infinity]) {
+        assert.deepEqual(readSunbirdDirectPreferences({ plugins: { VcNarratorCustom: { stateChangeCooldownMs: value } } }), {});
+    }
     assert.equal(mergeSunbirdDirectPreferences(snapshot.settings.plugins, sparse), 1);
     assert.equal(mergeSunbirdDirectPreferences(snapshot.settings.plugins, sparse), 0);
     assert.deepEqual(snapshot.settings.plugins, {

@@ -639,6 +639,36 @@ test("throttles repeated changes by participant and field using the Classic dela
     f.stop();
 });
 
+test("keeps a custom local cooldown and cancels existing speech without queuing a new announcement", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
+    const f = fixture({ preferences: { stateChangeCooldownMs: 750 } });
+    assert.equal(f.schema.stateChangeCooldownMs.default, 1500);
+    f.set("vcNarratorEnabled", true);
+    f.set("announceOthersStream", true);
+    f.ready();
+    f.batch([voice(acct), voice(peer)]);
+    await flush();
+
+    f.voice(voice(peer, channel, { self_stream: true }));
+    await flush();
+    const before = f.calls.length;
+    const queries = f.reads.length;
+    f.set("stateChangeCooldownMs", 750);
+    await flush();
+    assert.deepEqual(f.calls.slice(before), [["stop"]]);
+    assert.equal(f.reads.length, queries);
+
+    t.mock.timers.tick(500);
+    f.voice(voice(peer));
+    await flush();
+    assert.match(f.speaks().at(-1).text, /Chloé a lancé/u);
+    t.mock.timers.tick(250);
+    f.voice(voice(peer, channel, { self_stream: true }));
+    await flush();
+    assert.equal(f.speaks().filter(({ text }) => text === "Chloé a lancé un partage d’écran").length, 2);
+    f.stop();
+});
+
 test("drops queued state speech after a participant leaves or the account changes", async () => {
     for (const rotateAccount of [false, true]) {
         const f = fixture({ busy: true });

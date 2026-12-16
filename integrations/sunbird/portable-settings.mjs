@@ -363,6 +363,8 @@ export const portableSettingFields = [
     { plugin: "VcNarratorCustom", option: "announceOthersDeafen", key: "announceOthersDeafen" },
     { plugin: "VcNarratorCustom", option: "announceOthersStream", key: "announceOthersStream" },
     { plugin: "VcNarratorCustom", option: "announceSelfStream", key: "announceSelfStream" },
+    { plugin: "VcNarratorCustom", option: "stateChangeCooldownMs", key: "stateChangeCooldownMs",
+        validateNumber: isPortableNarratorStateCooldownMs },
     { plugin: "FastPing", option: "trailingSpace", key: "fastPingTrailingSpace" },
     { plugin: "GoogleThat", option: "defaultEngine", key: "googleThatEngine", choices: portableChoices.GoogleThat.defaultEngine },
     { plugin: "ReplaceGoogleSearch", option: "replacementEngine", key: "replaceGoogleSearchEngine",
@@ -559,6 +561,13 @@ export const portableSettingFields = [
 /** @param {unknown} value @returns {value is string} */
 export function isMessageFetchTimerColor(value) {
     return typeof value === "string" && /^#(?:[\da-f]{3}|[\da-f]{6})(?![\s\S])/i.test(value);
+}
+
+const narratorStateCooldownMarkers = [0, 250, 500, 1000, 1500, 2500, 5000, 10_000];
+
+/** @param {unknown} value @returns {value is number} */
+export function isPortableNarratorStateCooldownMs(value) {
+    return typeof value === "number" && narratorStateCooldownMarkers.includes(value);
 }
 
 /** @param {unknown} value @returns {value is number} */
