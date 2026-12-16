@@ -36,6 +36,9 @@ mod media;
 mod query;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod source_navigation;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 mod diff;
 
 #[cfg(target_arch = "wasm32")]

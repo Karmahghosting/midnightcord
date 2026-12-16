@@ -27,7 +27,7 @@ use sunbird_sdk::{Decoration, Event as Gateway};
 mod archive_workflow;
 use archive_workflow::{
     close_import, copy_displayed_value, copy_filtered_history, erase_archive, erase_displayed_history, export_archive,
-    import_event, open_archive,
+    import_event, open_archive, open_displayed_source,
     open_import, panel_current, reset_archive_expiry, retention_setting, save_archive, verify_panel, watch_archive,
     watch_archive_expiry, watch_import,
 };
@@ -47,6 +47,7 @@ use crate::{
     media::MediaMask,
     message_menu_scope::Selection,
     query::{Filter as QueryFilter, MAX_QUERY_BYTES},
+    source_navigation::{Destination, SourceEntry, SourcePage},
     timestamp::current_civil_time,
 };
 
@@ -125,6 +126,11 @@ const ANCHORS: &str = concat!(
     include_str!("verified-message.sql"),
 );
 const WITNESS_RESULT: &str = include_str!("witness-result.sql");
+const SOURCE_WITNESS: &str = concat!(
+    include_str!("scope.sql"), include_str!("witness.sql"),
+    include_str!("capture-policy.sql"), include_str!("verified-message.sql"),
+    "SELECT 1 FROM verified",
+);
 const ANCHORS_RESULT: &str = include_str!("rendered-anchors-result.sql");
 const MEDIA_EVIDENCE: &str = include_str!("media-evidence.sql");
 const MEDIA_DISABLED: &str = include_str!("media-disabled.sql");
@@ -245,6 +251,23 @@ impl History {
     fn pin(&self) -> HistoryPin {
         match self { Self::Active(token) => HistoryPin::Active(*token), Self::Saved(saved) => HistoryPin::Saved(saved.scope) }
     }
+
+    fn allows_sources(&self) -> bool {
+        match self {
+            Self::Active(_) => true,
+            Self::Saved(saved) => archive::has_local_provenance(saved.scope.archive_key(), &saved.raw),
+        }
+    }
+
+    fn contains_source(&self, entry: SourceEntry) -> bool {
+        let matches = |row: &Entry| SourceEntry::from_entry(row) == Some(entry);
+        match self {
+            Self::Active(token) => SESSION.with_borrow(|slot| {
+                slot.as_ref().is_some_and(|session| session.token == *token && session.journal.entries.iter().any(matches))
+            }),
+            Self::Saved(saved) => saved.archive.entries.iter().any(matches),
+        }
+    }
 }
 
 struct ErasePage {
@@ -281,6 +304,7 @@ struct PageResults {
     root: Node,
     erase: Option<ErasePage>,
     copy: Option<CopyPage>,
+    sources: Option<SourcePage>,
     filtered_copy: Option<u32>,
 }
 
@@ -557,6 +581,13 @@ async fn read(scope: Scope, message: u64, author: u64, indexing: Indexing, captu
     }
 }
 
+async fn source_message_is_verified(scope: Scope, source: SourceEntry, capture: &str) -> bool {
+    let mut args = scope.args();
+    args.extend([source.message.to_string(), source.author.to_string(), "0".to_owned(), capture.to_owned(), "0".to_owned()]);
+    sql(SOURCE_WITNESS.to_owned(), args).await
+        .is_ok_and(|proof| matches!(proof.rows.as_slice(), [row] if matches!(row.as_slice(), [Cell::Integer(1)])))
+}
+
 fn label(tag: u32, text: String, style: TextStyle) -> Result<Node, UiError> {
     Node::create(tag, &Component::Text(Text { value: text, style, color: None }))
 }
@@ -569,7 +600,9 @@ fn button(tag: u32, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
     Node::create(tag, &button_style(label, style, false))
 }
 
-fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u32>, copy: [Option<u32>; CopyKind::ALL.len()]) -> Result<(), UiError> {
+fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u32>, copy: [Option<u32>; CopyKind::ALL.len()],
+    source: Option<(u32, Destination)>
+) -> Result<(), UiError> {
     let at = current_civil_time(entry.at, 0).map(|time| format!("{time} UTC")).unwrap_or_default();
     let summary = match entry.kind {
         Kind::Followed => "Message suivi",
@@ -623,6 +656,9 @@ fn lines(tag: u32, list: &Node, entry: &Entry, show_diffs: bool, erase: Option<u
     }
     if let Some(erase) = erase {
         row.insert(&button(erase, "Effacer l’historique de ce message", ButtonStyle::Ghost)?, None);
+    }
+    if let Some((action, destination)) = source {
+        row.insert(&button(action, destination.label(), ButtonStyle::Ghost)?, None);
     }
     list.insert(&row, None);
     Ok(())
@@ -704,7 +740,7 @@ fn matching_entries<'a>(rows: &'a [Entry], scope: Scope, view: &View) -> Option<
     Some(filter.entries(rows, view.message, view.newest))
 }
 
-fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View) -> Result<PageResults, UiError> {
+fn results(tag: u32, rows: &[Entry], saved: bool, allow_sources: bool, scope: Scope, view: &mut View) -> Result<PageResults, UiError> {
     let matching = matching_entries(rows, scope, view);
     let valid_filter = matching.is_some();
     let matching = matching.unwrap_or_default();
@@ -721,6 +757,9 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
     } else {
         next_tag().zip(next_tag()).map(|(text, ids)| CopyPage::new([text, ids], visible))
     };
+    let sources = if allow_sources && !visible.is_empty() {
+        next_tag().and_then(|tag| SourcePage::new(tag, visible))
+    } else { None };
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let list = Node::create(tag, &Component::Scroll(Scroll { max_height: Some(360), columns: 1 }))?;
     let summary = if !valid_filter {
@@ -741,7 +780,8 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
                 shown.insert(entry.message).then_some(actions.tag + 1 + index as u32)
             });
             let copy_actions = CopyKind::ALL.map(|kind| copy.as_ref().and_then(|page| page.action_at(kind, index)));
-            lines(tag, &list, entry, show_diffs, action, copy_actions)?;
+            let source = sources.as_ref().and_then(|page| page.action_at(index));
+            lines(tag, &list, entry, show_diffs, action, copy_actions, source)?;
         }
         root.insert(&list, None);
     }
@@ -773,7 +813,7 @@ fn results(tag: u32, rows: &[Entry], saved: bool, scope: Scope, view: &mut View)
         buttons.insert(&button(tag + STOP, "Arrêter et effacer", ButtonStyle::Danger)?, None);
     }
     root.insert(&buttons, None);
-    Ok(PageResults { root, erase, copy, filtered_copy })
+    Ok(PageResults { root, erase, copy, filtered_copy, sources })
 }
 
 fn search_input(tag: u32) -> Result<Node, UiError> {
@@ -802,7 +842,7 @@ fn mount_panel(tag: u32, history: History, mut view: View) -> Result<Panel, UiEr
     let rows = history_rows(&history).ok_or(UiError::Refused)?;
     let pin = history.pin();
     let scope = pin.scope().ok_or(UiError::Refused)?;
-    let results = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), scope, &mut view)?;
+    let results = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), history.allows_sources(), scope, &mut view)?;
     root.insert(&results.root, None);
     let (heading, subtitle) = match &history {
         History::Active(_) => (TITLE, Some(if tracking_room() { "Suivi des messages visibles" } else { "Messages suivis individuellement" }.to_owned())),
@@ -885,10 +925,10 @@ async fn refresh_view(tag: u32) {
     let Some(scope) = pin.scope() else { return; };
     let current_view = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref().filter(|panel| panel.tag == tag && panel.history.pin() == pin)?;
-        Some((panel.view.clone(), history_rows(&panel.history)?))
+        Some((panel.view.clone(), history_rows(&panel.history)?, panel.history.allows_sources()))
     });
-    let Some((mut view, rows)) = current_view else { return; };
-    let Ok(updated) = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), scope, &mut view) else {
+    let Some((mut view, rows, allow_sources)) = current_view else { return; };
+    let Ok(updated) = results(tag, &rows, matches!(pin, HistoryPin::Saved(_)), allow_sources, scope, &mut view) else {
         close_view();
         return toast("Impossible d’actualiser le journal.");
     };
@@ -1337,7 +1377,7 @@ struct MidnightcordMessageLogger;
     enabled: false,
     description: "Historique local des modifications et suppressions des messages choisis ou affichés dans le salon actif.",
     author: "Midnightcord",
-    version: "0.1.3",
+    version: "0.1.4",
 )]
 impl Plugin for MidnightcordMessageLogger {
     async fn init() -> Result<(), String> {
@@ -1542,6 +1582,14 @@ impl Plugin for MidnightcordMessageLogger {
         if exclusion_event(tag, &event) { return; }
         if import_event(tag, &event).await { return; }
         if matches!(&event, UiEvent::Press) {
+            let source = PANEL.with_borrow(|slot| {
+                let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;
+                let entry = panel.results.sources.as_ref()?.selection(tag)?;
+                Some((panel.tag, panel.history.pin(), entry))
+            });
+            if let Some((base, pin, entry)) = source {
+                return open_displayed_source(base, pin, tag, entry).await;
+            }
             let copy = PANEL.with_borrow(|slot| {
                 let panel = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing)?;
                 let (kind, entry) = panel.results.copy.as_ref()?.selection(tag)?;

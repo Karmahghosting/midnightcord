@@ -285,6 +285,10 @@ pub(crate) fn restored(scope: ScopeKey, value: &str) -> bool {
     read_header(scope, value).is_some_and(|document| document.header.restored)
 }
 
+pub(crate) fn has_local_provenance(scope: ScopeKey, value: &str) -> bool {
+    read_header(scope, value).is_some_and(|document| !document.header.restored)
+}
+
 pub(crate) fn decode(scope: ScopeKey, value: &str, now: u64, excerpts: &Excerpts) -> Option<Archive> {
     let Document { header, entries } = read_header(scope, value)?;
     if now < header.saved_at || now >= header.expires_at { return None; }
@@ -352,6 +356,11 @@ mod tests {
         let encoded = encode_restored(ROOM, &archive, &excerpts).unwrap();
         assert!(restored(ROOM, &encoded));
         assert!(!restored(PRIVATE, &encoded));
+        assert!(!has_local_provenance(ROOM, &encoded));
+        assert!(!has_local_provenance(ROOM, "{}"));
+        let local = encode(ROOM, &archive.entries, SAVED_AT, RETENTIONS_MS[0], &excerpts).unwrap();
+        assert!(has_local_provenance(ROOM, &local));
+        assert!(!has_local_provenance(PRIVATE, &local));
         assert_eq!(decode(ROOM, &encoded, archive.expires_at - 1, &excerpts).unwrap().expires_at, archive.expires_at);
         assert!(decode(ROOM, &encoded, archive.expires_at, &excerpts).is_none());
         assert!(decode(ROOM, &encoded.replace("\"restored\":true", "\"restored\":false"), SAVED_AT, &excerpts).is_none());

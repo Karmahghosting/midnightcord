@@ -14,6 +14,7 @@ const disabledMedia = sql("media-disabled");
 const captureQuery = roomQuery + sql("capture-scope") + capturePolicy + "SELECT 1 AS verified FROM capture_scope";
 const query = roomQuery + sql("witness") + capturePolicy + verifiedMessage + mediaEvidence + sql("witness-result");
 const anchorQuery = roomQuery + sql("rendered-anchors") + capturePolicy + verifiedMessage + mediaEvidence + sql("rendered-anchors-result");
+const sourceQuery = roomQuery + sql("witness") + capturePolicy + verifiedMessage + "SELECT 1 FROM verified";
 const archiveQuery = roomQuery + sql("archive-witness");
 const account = "100000000000000001";
 const channel = "100000000000000002";
@@ -43,6 +44,7 @@ function fixture(t) {
     let indexedStatement;
     let indexedAnchors;
     const roomOnly = database.prepare(roomQuery + "SELECT 1 AS verified FROM scope");
+    const source = database.prepare(sourceQuery);
     const capture = database.prepare(captureQuery);
     const archive = database.prepare(archiveQuery);
     const owner = { id: account };
@@ -74,6 +76,9 @@ function fixture(t) {
                 .map(row => ({ ...row }));
         },
         roomIsVerified: (localGuild = guild) => roomOnly.all({ 1: account, 2: channel, 3: localGuild }).length === 1,
+        verifySource: (writer = author, rules = policy(account)) => source.all({
+            1: account, 2: channel, 3: guild, 4: message, 5: writer, 6: "0", 7: rules, 8: "0"
+        }).map(row => Object.values(row)),
         captureIsVerified: (rules, localGuild = guild) => capture.all({ 1: account, 2: channel, 3: localGuild, 4: rules }).length === 1,
         archiveIsVerified(authors, { localAccount = account, localChannel = channel, localGuild = guild } = {}) {
             return archive.all({ 1: localAccount, 2: localChannel, 3: localGuild, 4: JSON.stringify(authors) }).length === 1;
@@ -90,6 +95,19 @@ const missing = state => ({ state, author: null, edited: null, content: null, me
 const verified = (content, revision = null, user = author, mention = null) => ({ state: "verified", author: user, edited: revision, content, mention, media: null });
 const status = id => ({ id, author: null, edited: null, content: null, mention: null, media: null });
 const anchor = (id, content, user = author, revision = null, mention = null) => ({ id, author: user, edited: revision, content, mention, media: null });
+
+test("native source navigation confirms only the original visible message under the current capture policy", t => {
+    const f = fixture(t);
+    f.message({ content: "Contenu du cache", edited_timestamp: edited });
+    assert.deepEqual(f.verifySource(), [[1]]);
+    assert.deepEqual(f.verifySource(other), []);
+    assert.deepEqual(f.verifySource(author, policy(account, { authors: [author] })), []);
+    f.message({ deleted: true });
+    assert.deepEqual(f.verifySource(), []);
+    f.message();
+    f.owner({ id: other });
+    assert.deepEqual(f.verifySource(), []);
+});
 
 test("native media evidence emits only a typed mask when indexing is enabled", t => {
     const f = fixture(t);

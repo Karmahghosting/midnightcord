@@ -355,6 +355,37 @@ pub(super) async fn copy_displayed_value(tag: u32, pin: HistoryPin, action: u32,
     toast(copied);
 }
 
+pub(super) async fn open_displayed_source(tag: u32, pin: HistoryPin, action: u32, entry: SourceEntry) {
+    let Some(operation) = ArchiveOperation::start() else { return; };
+    let Some(scope) = pin.scope() else { return; };
+    let selection_is_current = || {
+        operation.current(Some(tag), scope) && panel_current(tag, pin) && PANEL.with_borrow(|slot| {
+            let Some(panel) = slot.as_ref().filter(|panel| !panel.pending && !panel.refreshing) else { return false; };
+            if !panel.history.allows_sources() || !panel.history.contains_source(entry)
+                || panel.results.sources.as_ref().and_then(|page| page.selection(action)) != Some(entry)
+            {
+                return false;
+            }
+            match &panel.history {
+                History::Active(_) => true,
+                History::Saved(saved) => storage::get(&archive::storage_key(saved.scope.archive_key())).as_deref() == Some(saved.raw.as_str()),
+            }
+        })
+    };
+    if !selection_is_current() || !verify_panel(tag, pin, true).await || !selection_is_current() { return; }
+    let Some(policy) = CapturePolicy::for_account(scope.owner).filter(|policy| policy.accepts(scope, entry.author)) else { return; };
+    let verified = match entry.destination {
+        Destination::Message => source_message_is_verified(scope, entry, &policy.encoded).await,
+        Destination::Channel => archive_authors_are_verified(scope, &BTreeSet::from([entry.author])).await,
+    };
+    if !selection_is_current() || !policy.current() { return; }
+    if !verified { return toast("La destination de cet événement n’est plus disponible."); }
+    let Some(url) = entry.url(scope.guild, scope.channel) else { return; };
+    if sunbird::plugin::ui::open_url(&url).is_err() {
+        if selection_is_current() { toast("Impossible d’ouvrir cette destination dans Discord."); }
+    } else if panel_current(tag, pin) { close_view(); }
+}
+
 pub(super) async fn copy_filtered_history(tag: u32, token: u32, action: u32) {
     let Some(operation) = ArchiveOperation::start() else { return; };
     let Some((_, scope)) = current(Some(token)) else { return; };
