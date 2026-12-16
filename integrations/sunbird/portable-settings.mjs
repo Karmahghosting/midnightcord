@@ -190,6 +190,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
 }));
 
 export const slowCallThresholds = Object.freeze([8, 16, 33, 50, 100]);
+export const polishPunctuationFrequencyBounds = Object.freeze({ min: 0, max: 100 });
 
 export const portableChoices = Object.freeze(/** @type {const} */ ({
     UnitConverter: { myUnits: ["imperial", "metric"] },
@@ -251,6 +252,12 @@ export function isPortableUpperCaseBlockedWords(value) {
 export function isPortablePolishBlockedWords(value) {
     return typeof value === "string" && value.length <= 128 && (value === ""
         || /^[A-Za-z0-9_][A-Za-z0-9_'-]{0,23}(?:, ?[A-Za-z0-9_][A-Za-z0-9_'-]{0,23})*(?![\s\S])/.test(value));
+}
+
+/** @param {unknown} value @returns {value is number} */
+export function isPolishPunctuationFrequency(value) {
+    return typeof value === "number" && Number.isFinite(value)
+        && value >= polishPunctuationFrequencyBounds.min && value <= polishPunctuationFrequencyBounds.max;
 }
 
 /** @param {unknown} value @returns {value is string} */
@@ -393,6 +400,8 @@ export const portableSettingFields = [
     { plugin: "PolishWording", option: "expandContractions", key: "polishWordingExpandContractions" },
     { plugin: "PolishWording", option: "fixCapitalization", key: "polishWordingFixCapitalization" },
     { plugin: "PolishWording", option: "fixPunctuation", key: "polishWordingFixPunctuation" },
+    { plugin: "PolishWording", option: "fixPunctuationFrequency", key: "polishWordingFixPunctuationFrequency",
+        validateNumber: isPolishPunctuationFrequency },
     { plugin: "ToneIndicators", option: "prefix", key: "toneIndicatorsPrefix", validateText: isPortableToneIndicatorPrefix },
     { plugin: "WriteUpperCase", option: "blockedWords", key: "writeUpperCaseBlockedWords", validateText: isPortableUpperCaseBlockedWords },
     { plugin: "MessageLogger", option: "logEdits", key: "messageLoggerLogEdits" },

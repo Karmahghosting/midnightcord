@@ -17,7 +17,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativeBridge, nativeNarrator, nativePageInput, visibleVoiceRows = false, commandsAvailable = true,
+    nativeBridge, nativeNarrator, nativePageInput, nativeWritableNumbers = false, visibleVoiceRows = false, commandsAvailable = true,
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, canPatchForForeground, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -105,12 +105,16 @@ async function startFixture(entry, {
                 for (const [key, spec] of Object.entries(schema)) {
                     if (strictSettingsAccessors && (spec.type === "button" || spec.type === "notice")) continue;
                     if (!Object.hasOwn(values, key)) values[key] = initialSettings[key] ?? spec.default;
+                    const writableNumber = nativeWritableNumbers && spec.type === "number" && spec.writable === true;
                     const writable = !strictSettingsAccessors || spec.type === "switch" || spec.type === "select"
-                        || (spec.type === "text" && spec.writable === true);
+                        || (spec.type === "text" && spec.writable === true) || writableNumber;
                     Object.defineProperty(storage, key, {
                         enumerable: true,
                         get: () => values[key],
-                        ...(writable && { set: value => { values[key] = value; } })
+                        ...(writable && { set: value => {
+                            if (writableNumber) assert.ok(Number.isFinite(value) && value >= spec.min && value <= spec.max);
+                            values[key] = value;
+                        } })
                     });
                 }
                 return storage;
@@ -2253,6 +2257,71 @@ test("the bundled replacement editor writes the declared setting and changes the
     onPage("Enregistrer la règle");
     assert.equal(JSON.parse(f.values.textReplaceStringRules)[0].replace, "rendez-vous");
     assert.equal(intercept("rdv.", { channelId: "223456789012345678", currentUserId: account }), "rendez-vous");
+});
+
+test("the desktop bundle restores the Classic punctuation frequency only through a native numeric setter", async t => {
+    const key = "polishWordingFixPunctuationFrequency";
+    for (const nativeWritableNumbers of [true, false]) {
+        await t.test(nativeWritableNumbers ? "opted-in numeric setter" : "older host with a numeric getter", async () => {
+            let intercept;
+            const approvals = [], replies = [], exports = [];
+            const f = await startFixture("desktop-suite-entry.mjs", {
+                strictSettingsAccessors: true, nativeWritableNumbers,
+                initialPreferences: { PolishWording: { enabled: true, fixPunctuation: true, fixPunctuationFrequency: 87.5 } },
+                initialSettings: { [key]: 0 },
+                onSend(handler) { intercept = handler; return () => {}; },
+                fetch() { assert.fail("Importing punctuation must never perform a request"); },
+                async saveLocalFile({ data }) {
+                    exports.push(JSON.parse(new TextDecoder().decode(data)));
+                    return "saved";
+                },
+                showNativeSheet() {
+                    const pending = Promise.withResolvers();
+                    approvals.push(pending.resolve);
+                    return pending.promise;
+                }
+            });
+            const sample = () => intercept("bonjour", { channelId: "223456789012345678", currentUserId: account }) ?? "bonjour";
+            const restore = value => f.commands.get("midnightcord-restaurer").execute("", {
+                currentUserId: account, channelId: "223456789012345678",
+                options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
+                    plugins: { PolishWording: { fixPunctuationFrequency: value } }
+                })) } },
+                reply(message) { replies.push(message); }
+            });
+            const spec = f.descriptor[key];
+            assert.deepEqual([spec.type, spec.default, spec.writable, spec.min, spec.max], ["number", 87.5, true, 0, 100]);
+            assert.equal(f.values[key], 0);
+            assert.equal(sample(), "bonjour");
+
+            await restore(100.01);
+            assert.match(replies.at(-1), /Aucun réglage à modifier/u);
+            assert.equal(approvals.length, 0);
+            const pending = restore(97.25);
+            if (nativeWritableNumbers) {
+                assert.equal(approvals.length, 1);
+                assert.match(f.sheets.at(-1).text, /0 → 97\.25/u);
+                assert.equal(f.values[key], 0);
+                approvals[0](0);
+                await pending;
+                assert.equal(f.values[key], 97.25);
+            } else {
+                await pending;
+                assert.equal(approvals.length, 0);
+                assert.match(replies.at(-1), /Aucun réglage modifiable sur cette version/u);
+                assert.equal(f.values[key], 0);
+            }
+
+            f.descriptor.midnightcordSaveExport.onPress();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(exports[0].settings.plugins.PolishWording.fixPunctuationFrequency, nativeWritableNumbers ? 97.25 : 0);
+
+            f.values[key] = 100;
+            assert.equal(sample(), "bonjour.");
+            assert.equal(f.values.polishWordingFixPunctuation, true);
+            assert.deepEqual(f.queryCalls, []);
+        });
+    }
 });
 
 test("the bundled file tools use the named native picker from settings", async () => {

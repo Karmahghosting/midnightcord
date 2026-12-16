@@ -18,7 +18,7 @@ import { registerToneIndicators } from "../tone-indicators.mts";
 import { readClassicUrlPatterns, urlHighlighterLimits } from "../url-highlighter-settings.mjs";
 import { registerWriteUpperCase } from "../write-upper-case.mts";
 
-const { mergeSunbirdPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
+const { mergeSunbirdDirectPreferences, mergeSunbirdPreferences, readSunbirdDirectPreferences, readSunbirdPreferencesFromObject } = preferencesModule;
 const account = "1290070000000000001";
 const anotherAccount = "1290070000000000002";
 const local = new Date(2026, 11, 12, 14, 30);
@@ -106,7 +106,8 @@ const selected = {
     MessageLatency: { enabled: true, showMillis: true, ignoreSelf: true, latency: 1, detectDiscordKotlin: false },
     SendTimestamps: { enabled: true, replaceMessageContents: false },
     PolishWording: {
-        enabled: true, quickDisable: false, blockedWords: "", fixApostrophes: false, expandContractions: true, fixCapitalization: false, fixPunctuation: false
+        enabled: true, quickDisable: false, blockedWords: "", fixApostrophes: false, expandContractions: true,
+        fixCapitalization: false, fixPunctuation: false, fixPunctuationFrequency: 25.5
     }
 };
 
@@ -115,7 +116,7 @@ test("reads only matching Classic fields and applies the saved native startup be
         plugins: {
             MessageLatency: selected.MessageLatency,
             SendTimestamps: selected.SendTimestamps,
-            PolishWording: { ...selected.PolishWording, fixPunctuationFrequency: 25 }
+            PolishWording: selected.PolishWording
         }
     });
     assert.deepEqual(preferences, selected);
@@ -140,7 +141,7 @@ test("live restore changes the exact mapped options after confirmation and prese
     const pending = tool.restore({
         MessageLatency: { showMillis: true, ignoreSelf: true, latency: 3.5, detectDiscordKotlin: false },
         SendTimestamps: { replaceMessageContents: false },
-        PolishWording: { fixApostrophes: false }
+        PolishWording: { fixApostrophes: false, fixPunctuationFrequency: 25.5 }
     });
     assert.match(tool.latency(account), /2 s$/);
     assert.equal(tool.polish("we dont agree"), "we don't agree");
@@ -193,9 +194,29 @@ test("merges sparse message preferences without overwriting unsupported or inval
     assert.equal(mergeSunbirdPreferences(remote, patch), 0);
 });
 
+test("sparse Cloud settings round-trip the Classic punctuation frequency and omit invalid numbers", () => {
+    const plugins = { PolishWording: { enabled: true, fixPunctuation: true, fixPunctuationFrequency: 87.5 } };
+    const sparse = value => ({ settings: { plugins: { PolishWording: { fixPunctuationFrequency: value } } } });
+    for (const invalid of [-0.01, 100.01, Infinity, -Infinity, NaN, "12.5", true, null]) {
+        assert.deepEqual(readSunbirdDirectPreferences(sparse(invalid)), {});
+        assert.equal(mergeSunbirdDirectPreferences(plugins, sparse(invalid).settings.plugins), 0);
+    }
+    assert.equal(plugins.PolishWording.fixPunctuationFrequency, 87.5);
+    for (const valid of [0, 12.5, 100]) {
+        const patch = readSunbirdDirectPreferences(sparse(valid));
+        assert.deepEqual(patch, { PolishWording: { fixPunctuationFrequency: valid } });
+        assert.equal(mergeSunbirdDirectPreferences(plugins, patch), 1);
+        assert.deepEqual(plugins.PolishWording, { enabled: true, fixPunctuation: true, fixPunctuationFrequency: valid });
+        assert.equal(mergeSunbirdDirectPreferences(plugins, patch), 0);
+    }
+});
+
 test("the matching text tools preserve validated startup, live restore and Classic backup values", async () => {
     const backup = {
-        PolishWording: { enabled: true, quickDisable: false, blockedWords: "toto", fixApostrophes: false, expandContractions: false, fixCapitalization: true, fixPunctuation: true },
+        PolishWording: {
+            enabled: true, quickDisable: false, blockedWords: "toto", fixApostrophes: false, expandContractions: false,
+            fixCapitalization: true, fixPunctuation: true, fixPunctuationFrequency: 100
+        },
         ToneIndicators: { enabled: true, prefix: "~" },
         WriteUpperCase: { enabled: true, blockedWords: "bonjour, ok" }
     };
@@ -324,6 +345,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "toastNotificationsTimeout") value = 15;
         else if (field.key === "toastNotificationsMax") value = 5;
         else if (field.key === "musicControlsLyricsDelay") value = -2500;
+        else if (field.key === "polishWordingFixPunctuationFrequency") value = 0.0000012345678901234567;
         else if (field.key === "imageZoomFactor") value = 49.99999999999999;
         else if (field.key === "imageZoomDiameter") value = 999.9999999999999;
         else if (field.key === "imageZoomSpeed") value = 0.10000000000000002;

@@ -76,6 +76,20 @@ test("punctuation is optional and preserves original whitespace and line endings
     assert.equal(tool.transform("un test  \r\n\r\nété\nbonjour!\n"), "un test.  \r\n\r\nété.\nbonjour!\n");
 });
 
+test("decimal startup frequency uses the Classic threshold and invalid defaults use 100 percent", t => {
+    const tool = fixture({ enabled: true, fixPunctuation: true, fixPunctuationFrequency: 12.5 });
+    let roll = 0.12;
+    t.mock.method(Math, "random", () => roll);
+    assert.equal(tool.transform("bonjour"), "bonjour.");
+    roll = 0.125;
+    assert.equal(tool.transform("bonjour"), "bonjour");
+    for (const invalid of [-1, 101, Infinity, NaN, "12.5"]) {
+        const fallback = fixture({ enabled: true, fixPunctuation: true, fixPunctuationFrequency: invalid });
+        assert.equal(fallback.settings.polishWordingFixPunctuationFrequency, 100);
+        assert.equal(fallback.transform("bonjour"), "bonjour.");
+    }
+});
+
 test("code, mentions, and link or email tokens are left untouched around editable prose", () => {
     const tool = fixture({ enabled: true });
     Object.assign(tool.settings, {

@@ -5,7 +5,7 @@
  */
 
 import { transformOutsideCode } from "./outgoing-text.mjs";
-import { isPortablePolishBlockedWords } from "./portable-settings.mjs";
+import { isPolishPunctuationFrequency, isPortablePolishBlockedWords, polishPunctuationFrequencyBounds } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; };
 interface Host {
@@ -17,7 +17,7 @@ interface Host {
             polishWordingExpandContractions: Switch;
             polishWordingFixCapitalization: Switch;
             polishWordingFixPunctuation: Switch;
-            polishWordingFixPunctuationFrequency: { type: "number"; title: string; default: number; };
+            polishWordingFixPunctuationFrequency: { type: "number"; title: string; default: number; writable: true; min: number; max: number; };
             polishWordingBlockedWords: { type: "text"; title: string; default: string; };
         }): {
             readonly polishWordingEnabled: boolean;
@@ -177,6 +177,7 @@ interface Preferences {
     expandContractions?: boolean;
     fixCapitalization?: boolean;
     fixPunctuation?: boolean;
+    fixPunctuationFrequency?: number;
 }
 
 export function registerPolishWording(host: Host, defaults: Preferences = {}) {
@@ -204,7 +205,10 @@ export function registerPolishWording(host: Host, defaults: Preferences = {}) {
             type: "switch", title: "Ajouter un point à la fin des lignes de texte", default: defaults.fixPunctuation === true
         },
         polishWordingFixPunctuationFrequency: {
-            type: "number", title: "Fréquence d’ajout de points (0 à 100 %)", default: 100
+            type: "number", title: "Fréquence d’ajout de points (0 à 100 %)",
+            default: isPolishPunctuationFrequency(defaults.fixPunctuationFrequency)
+                ? defaults.fixPunctuationFrequency : polishPunctuationFrequencyBounds.max,
+            writable: true, ...polishPunctuationFrequencyBounds
         }
     });
 
