@@ -12,6 +12,8 @@ const A = "123456789012345678";
 const B = "223456789012345678";
 const guildId = "323456789012345678";
 const otherGuild = "423456789012345678";
+const channelId = "523456789012345678";
+const otherChannel = "623456789012345678";
 const prefix = "midnightcord.profile-images.v1:";
 const guildKey = (owner = A, guild = guildId) => "midnightcord.server-profiles.v1:" + owner + ":" + guild;
 const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNS0AAAAASUVORK5CYII=";
@@ -35,14 +37,15 @@ const member = (account, fields = {}, status = 200) => ({ status, ok: status ===
 }) });
 
 function fixture(options = {}) {
-    const pages = [], choices = [], notices = [], gets = [], patches = [], writes = [], files = [], exports = [], downloads = [];
+    const pages = [], choices = [], notices = [], gets = [], patches = [], guildPatches = [], writes = [], files = [], exports = [], downloads = [];
     const storage = options.storage ?? new Map();
-    let actor = A, guild, define, onSwitch, dispose;
+    let actor = A, guild, visibleChannel = options.channel, define, onSwitch, dispose;
     let read = account => profile(account);
     let update = (account, body) => profile(account, {
         ...(Object.hasOwn(body, "avatar") && { avatar: "b".repeat(32) }),
         ...(Object.hasOwn(body, "banner") && { banner: "c".repeat(32) })
     });
+    let updateGuild = () => ({ status: 200, ok: true, text() { return "{}"; } });
     let localFile = () => exportClassic.slice();
     let offer = () => "saved";
     let download = () => ({ status: 200, body: pngBytes() });
@@ -65,6 +68,10 @@ function fixture(options = {}) {
                 return read(account, route);
             },
             ...(options.canPatch && { canPatchForForeground: options.canPatch }),
+            ...(options.scopedGuildPatch && { async patchGuildProfileForForeground(account, server, selectedChannel, body) {
+                guildPatches.push([account, server, selectedChannel, body]);
+                return updateGuild(account, server, selectedChannel, body);
+            } }),
             async patchForForeground(account, route, body) {
                 patches.push([account, route, body]);
                 return update(account, body, route);
@@ -78,7 +85,7 @@ function fixture(options = {}) {
         ...(options.canCaptureBanner && { supportsDiscordBannerBytes: true }),
         settings: { define(schema) { define = schema; } },
         ui: {
-            ...(!options.stock && { currentPlace: () => ({ currentUserId: actor, guildId: guild }) }),
+            ...(!options.stock && { currentPlace: () => ({ currentUserId: actor, guildId: guild, channelId: visibleChannel }) }),
             supportsRevocablePageOnClose: true,
             ...((options.canRename || options.canCapture) && options.supportsNameInput !== false && { supportsRevocablePageInput: true }),
             ...(options.canExport && { async offerFileDownload(file) {
@@ -113,17 +120,19 @@ function fixture(options = {}) {
         return match;
     }
     return {
-        module, save: storage, pages, choices, gets, patches, writes, files, exports, downloads, notices, button, host,
+        module, save: storage, pages, choices, gets, patches, guildPatches, writes, files, exports, downloads, notices, button, host,
         get settings() { return define; },
         open() { define.profileSetsOpen.onPress(); },
         openServer(id) { guild = id; define.profileSetsServerOpen.onPress(); },
         viewGuild(id) { guild = id; },
+        viewChannel(id) { visibleChannel = id; },
         async press(label) { button(label).onPress(); await tick(); },
         async answer(choice) { choices.at(-1).resolve(choice); await tick(); },
         move(id, signal = true) { actor = id; if (signal) onSwitch(id); },
         unload() { dispose(); },
         onGet(fn) { read = fn; },
         onPatch(fn) { update = fn; },
+        onGuildPatch(fn) { updateGuild = fn; },
         onFile(fn) { localFile = fn; },
         onOffer(fn) { offer = fn; },
         onDownload(fn) { download = fn; },
@@ -236,6 +245,63 @@ test("stale server profiles and a changed account or guild prevent applying an a
         else f.onGet(() => member(B));
         await f.answer(0);
         assert.deepEqual(f.patches, []);
+    });
+});
+
+test("the native guild adapter binds the selected channel and confirms the image and text with a follow-up read", async () => {
+    const preset = { name: "Test", nick: "Pseudo choisi", bio: "Présentation", avatar: png, banner: gif };
+    const f = fixture({ storage: new Map([[guildKey(), [preset]]]), scopedGuildPatch: true,
+        channel: channelId, canPatch: route => route === "/users/@me" });
+    let applied = false;
+    f.onGet(account => member(account, applied ? { nick: preset.nick, bio: preset.bio, avatar: "b".repeat(32), banner: "a_" + "c".repeat(32) } : {}));
+    f.onGuildPatch(() => {
+        applied = true;
+        return { status: 200, ok: true, text() { assert.fail("PATCH does not establish the final profile projection"); } };
+    });
+    f.openServer(guildId);
+    await f.press("Test");
+    await f.press("Appliquer tous les champs");
+    assert.deepEqual(f.guildPatches, []);
+    await f.answer(0);
+    const { name, ...body } = preset;
+    assert.deepEqual(f.guildPatches, [[A, guildId, channelId, body]]);
+    assert.deepEqual(f.patches, []);
+    assert.deepEqual(f.gets, Array(3).fill([A, "/users/@me/guilds/" + guildId + "/member"]));
+    assert.match(f.notices.at(-1), /mis à jour/u);
+});
+
+test("a scoped guild write stays in the reviewed channel and requires a verified result", async t => {
+    for (const change of ["no channel", "before confirmation", "after dispatch", "unchanged", "rate limited"]) await t.test(change, async () => {
+        const f = fixture({ storage: new Map([[guildKey(), [{ name: "Test", nick: "Nouveau pseudo" }]]]), scopedGuildPatch: true,
+            channel: change === "no channel" ? undefined : channelId, canPatch: route => route === "/users/@me" });
+        f.onGet(account => member(account));
+        f.openServer(guildId);
+        await f.press("Test");
+        if (change === "no channel") {
+            assert.ok(!f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).some(button => button.label.startsWith("Appliquer")));
+            return;
+        }
+        await f.press("Appliquer · Pseudo");
+        const dispatched = Promise.withResolvers();
+        if (change === "before confirmation") f.viewChannel(otherChannel);
+        if (change === "after dispatch") f.onGuildPatch(() => dispatched.promise);
+        if (change === "rate limited") f.onGuildPatch(() => ({ status: 429, ok: false, text: () => "{}" }));
+        await f.answer(0);
+        if (change === "before confirmation") {
+            assert.deepEqual(f.guildPatches, []);
+            assert.equal(f.gets.length, 1);
+            return;
+        }
+        assert.equal(f.guildPatches.length, 1);
+        if (change === "after dispatch") {
+            f.viewChannel(otherChannel);
+            dispatched.resolve({ status: 200, ok: true, text: () => "{}" });
+            await tick();
+            assert.deepEqual(f.notices, []);
+        }
+        if (change === "unchanged") assert.match(f.notices.at(-1), /n’a pas confirmé la mise à jour/u);
+        if (change === "rate limited") assert.match(f.notices.at(-1), /Discord limite/u);
+        assert.equal(f.gets.length, change === "unchanged" ? 3 : 2);
     });
 });
 

@@ -15,7 +15,7 @@ import type { ProfileSetsHost, ProfileSetsPage, ProfileSetsResponse } from "./pr
 type Field = "nick" | "bio" | "avatar" | "banner";
 type Values = Partial<Record<Field, string>>;
 type Preset = Values & { name: string; };
-type Scope = { account: string; guild: string; };
+type Scope = { account: string; guild: string; channel?: string; };
 type View = { scope: Scope; handle?: { revoke(): void; }; };
 type Section = ProfileSetsPage["sections"][number];
 
@@ -114,6 +114,7 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
         || typeof ui.chooseLocalFile !== "function" || typeof ui.showSheet !== "function") return;
     const get = discord.getForForeground.bind(discord);
     const patch = discord.patchForForeground?.bind(discord);
+    const patchGuild = discord.patchGuildProfileForForeground?.bind(discord);
     const storageGet = storage.get.bind(storage);
     const save = storage.set.bind(storage);
     const confirm = ui.showSheet.bind(ui);
@@ -131,13 +132,16 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
         if (!owner) return;
         try {
             const current = place();
-            if (current.currentUserId === owner && isSnowflake(current.guildId)) return { account: owner, guild: current.guildId };
+            if (current.currentUserId === owner && isSnowflake(current.guildId)) {
+                const channel = isSnowflake(current.channelId) ? current.channelId : undefined;
+                return { account: owner, guild: current.guildId, channel };
+            }
         } catch { }
     }
 
     function matches(scope: Scope) {
         const active = foreground();
-        return active?.account === scope.account && active.guild === scope.guild;
+        return active?.account === scope.account && active.guild === scope.guild && active.channel === scope.channel;
     }
 
     function notice(message: string) { try { ui.toast?.(message); } catch { } }
@@ -173,6 +177,10 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
 
     function memberPath(scope: Scope) { return "/guilds/" + scope.guild + "/members/@me"; }
 
+    function writable(scope: Scope) {
+        return (scope.channel !== undefined && patchGuild !== undefined) || (patch !== undefined && allowsForegroundPatch(discord, memberPath(scope)));
+    }
+
     function render(scope: Scope, records: Preset[], item?: Preset, capture = false) {
         close();
         if (!matches(scope)) return;
@@ -190,11 +198,11 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
             sections.push(...available.map(field => ({
                 type: "text" as const, title: labels[field], text: field === "nick" || field === "bio" ? item[field]! : "Image du fichier Classic."
             })));
-            const writable = patch !== undefined && allowsForegroundPatch(discord, memberPath(scope));
+            const canApply = writable(scope);
             sections.push({ type: "buttons", buttons: [
-                ...(writable && available.length > 1 && patchBody(item, available)
+                ...(canApply && available.length > 1 && patchBody(item, available)
                     ? [button("Appliquer tous les champs", () => apply(selected, item, available))] : []),
-                ...(writable ? available.map(field => button("Appliquer · " + labels[field], () => apply(selected, item, [field]))) : []),
+                ...(canApply ? available.map(field => button("Appliquer · " + labels[field], () => apply(selected, item, [field]))) : []),
                 button("Retirer ce profil", () => remove(selected, item), true),
                 button("Retour", () => render(scope, records))
             ] });
@@ -305,11 +313,9 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
     }
 
     function apply(selected: View, item: Preset, requested: Field[]) {
-        if (!patch) return;
         run(selected, async current => {
             const { scope } = selected;
-            const path = memberPath(scope);
-            if (!allowsForegroundPatch(discord, path)) return;
+            if (!writable(scope)) return;
             const stored = find(scope, item);
             const body = stored && patchBody(stored, requested);
             if (!body) return notice("Le profil a changé ou les images doivent être appliquées séparément.");
@@ -324,14 +330,20 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
             if (!current()) return;
             if (!latest || requested.some((field, position) => memberValue(latest, field) !== expected[position])
                 || !find(scope, item)) return notice("Le profil a changé depuis l’aperçu. Rouvre-le avant de l’appliquer.");
-            if (!current() || !allowsForegroundPatch(discord, path)) return;
+            if (!current() || !writable(scope)) return;
+            const channel = scope.channel;
             writing = true;
-            let response: ProfileSetsResponse;
-            try { response = await patch(scope.account, path, body); }
-            finally { writing = false; }
+            let updated: ReturnType<typeof readMember>;
+            try {
+                const response = patchGuild && channel
+                    ? await patchGuild(scope.account, scope.guild, channel, body)
+                    : await patch?.(scope.account, memberPath(scope), body);
+                if (!current() || !response) return;
+                if (response.status === 429) return notice("Discord limite les changements de profil. Réessaie dans un moment.");
+                if (!response.ok || response.status !== 200) return notice("Discord n’a pas confirmé la mise à jour de ce profil serveur.");
+                updated = patchGuild && channel ? await getMember(scope) : readMember(response, scope);
+            } finally { writing = false; }
             if (!current()) return;
-            if (response.status === 429) return notice("Discord limite les changements de profil. Réessaie dans un moment.");
-            const updated = readMember(response, scope);
             if (!updated || requested.some((field, position) => {
                 const applied = memberValue(updated, field);
                 return field === "nick" || field === "bio" ? applied !== body[field]

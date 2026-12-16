@@ -36,6 +36,8 @@ export interface ProfileSetsHost {
         getForForeground?(account: string, path: string): Promise<ProfileSetsResponse>;
         canPatchForForeground?(path: string): boolean;
         patchForForeground?(account: string, path: string, body: Partial<Record<ImageField | "nick" | "bio", string>>): Promise<ProfileSetsResponse>;
+        patchGuildProfileForForeground?(account: string, guild: string, channel: string,
+            body: Partial<Record<ImageField | "nick" | "bio", string>>): Promise<ProfileSetsResponse>;
     };
     settings: { define(schema: {
         profileSetsEnabled?: SettingsSwitch;
@@ -48,7 +50,7 @@ export interface ProfileSetsHost {
     ui: {
         supportsRevocablePageOnClose?: true;
         supportsRevocablePageInput?: true;
-        currentPlace?(): { currentUserId?: string | null; guildId?: string | null; };
+        currentPlace?(): { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
         openRevocablePage?(options: ProfileSetsPage): { revoke(): void; };
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
@@ -521,7 +523,7 @@ export function registerProfileSets(host: ProfileSetsHost, defaults?: { enabled?
             type: "switch", title: "Activer les profils d’images", default: defaults.enabled === true, onChange: reset
         } }),
         profileSetsOpen: profileControl,
-        ...(server && { profileSetsServerOpen: server.control })
+        ...(server && { profileSetsServerOpen: { ...server.control, onPress() { if (enabled()) server.control.onPress(); } } })
     });
     host.onAccountSwitch(owner => { expectedAccount = owner; reset(); });
     host.onUnload(() => { active = false; reset(); });
