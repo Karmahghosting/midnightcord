@@ -30,6 +30,7 @@ interface Host {
         currentPlace?(): { currentUserId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         copy?(text: string): void;
+        openUrl?(url: string): void;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (account: string | null) => void): void;
@@ -125,6 +126,7 @@ export function registerBetterBlockedUsers(host: Host, defaults: { enabled?: boo
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
+    const openProfile = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     let loaded = true;
     let account: string | null | undefined;
     let view: View | undefined;
@@ -258,6 +260,12 @@ export function registerBetterBlockedUsers(host: Host, defaults: { enabled?: boo
             const buttons: Button[] = [];
             if (entry.username || entry.globalName) buttons.push({ label: "Copier le nom", onPress() { copyVerified(entry.username ? "username" : "globalName"); } });
             buttons.push({ label: "Copier l’identifiant", onPress() { copyVerified("id"); } });
+            if (openProfile) buttons.push({ label: "Ouvrir le profil Discord", onPress() {
+                void verifiedEntry(current, valid, entry.id, fresh => {
+                    try { openProfile(`https://discord.com/users/${fresh.id}`); }
+                    catch { notice("Impossible d’ouvrir ce profil Discord."); }
+                });
+            } });
             buttons.push({ label: "Retour à la liste", onPress() { if (valid()) list(current); } });
             return [{ type: "text", title: entry.label, text: entry.id }, { type: "buttons", buttons }];
         });

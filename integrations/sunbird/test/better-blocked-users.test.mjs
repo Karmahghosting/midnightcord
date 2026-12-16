@@ -16,6 +16,7 @@ const ignored = "100000000000000006";
 const conflict = "100000000000000007";
 const requests = "100000000000000008";
 const damaged = "100000000000000009";
+const openProfile = "Ouvrir le profil Discord";
 
 function later() {
     let resolve;
@@ -23,7 +24,7 @@ function later() {
     return { promise, resolve };
 }
 
-function fixture(t, { enabled = true, input = true } = {}) {
+function fixture(t, { enabled = true, input = true, links = true } = {}) {
     const sql = new DatabaseSync(":memory:");
     t.after(() => sql.close());
     sql.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE relationships(k TEXT PRIMARY KEY,v BLOB); CREATE TABLE users(k TEXT PRIMARY KEY,v BLOB)");
@@ -33,6 +34,7 @@ function fixture(t, { enabled = true, input = true } = {}) {
     const pages = [];
     const notices = [];
     const copies = [];
+    const opened = [];
     const reads = [];
     const options = { betterBlockedUsersEnabled: enabled };
     const methods = { delay: undefined };
@@ -57,6 +59,7 @@ function fixture(t, { enabled = true, input = true } = {}) {
                 return panel;
             },
             copy(value) { copies.push(value); },
+            ...(links && { openUrl(url) { opened.push(url); } }),
             toast(value) { notices.push(value); }
         },
         onAccountSwitch(change) { switchAccount = change; },
@@ -72,7 +75,7 @@ function fixture(t, { enabled = true, input = true } = {}) {
         button.onPress();
     }
     return {
-        pages, notices, copies, reads, module, settings, owner, currentPage, sections, labels, press,
+        pages, notices, copies, opened, reads, module, settings, owner, currentPage, sections, labels, press,
         controls: methods,
         settingsOpen() { settings.betterBlockedUsersOpen.onPress(); },
         move(id) { activeAccount = id; switchAccount(id); },
@@ -145,6 +148,60 @@ test("copy rechecks the exact relationship and uses the latest eligible name", a
     assert.deepEqual(f.copies, ["modified"]);
     assert.match(JSON.stringify(f.sections()), /Aucun utilisateur/);
     assert.match(f.notices.at(-1), /Aucun blocage confirmé/);
+});
+
+test("opens only the fixed Discord URL for the freshly confirmed blocked account", async t => {
+    const f = fixture(t);
+    f.relationship(alice, { user: { id: alice, username: "alice", url: "https://example.invalid/fixture" } });
+    f.relationship(bob, { user: { id: bob, username: "bob" } });
+    f.settingsOpen();
+    await setImmediate();
+    assert.ok(!f.labels().includes(openProfile));
+    f.press("alice");
+    await setImmediate();
+    f.user(alice, { username: "alice2", url: "https://example.invalid/fixture" });
+    assert.deepEqual(f.opened, []);
+    f.press(openProfile);
+    await setImmediate();
+    assert.deepEqual(f.opened, [`https://discord.com/users/${alice}`]);
+    assert.deepEqual(f.reads, [[account, ""], [account, alice], [account, alice]]);
+});
+
+test("does not open a blocked user's profile after the view, account or relationship changes during verification", async t => {
+    const cases = [
+        ["revoked view", f => f.currentPage().revoke()],
+        ["account switch and return", f => { f.move(otherAccount); f.move(account); }],
+        ["user unblocked", f => f.relationship(alice, { type: 1 })]
+    ];
+    for (const [label, invalidate] of cases) await t.test(label, async child => {
+        const f = fixture(child);
+        f.relationship(alice, { user: { id: alice, username: "alice" } });
+        f.settingsOpen();
+        await setImmediate();
+        f.press("alice");
+        await setImmediate();
+        const read = later();
+        f.controls.delay = () => read.promise;
+        f.press(openProfile);
+        f.press(openProfile);
+        invalidate(f);
+        read.resolve();
+        await setImmediate();
+        assert.deepEqual(f.opened, []);
+        assert.deepEqual(f.reads, [[account, ""], [account, alice], [account, alice]]);
+        if (label === "user unblocked") assert.match(f.notices.at(-1), /Aucun blocage confirmé/);
+    });
+});
+
+test("keeps the blocked user detail available without the optional openUrl capability", async t => {
+    const f = fixture(t, { links: false });
+    f.relationship(alice, { user: { id: alice, username: "alice" } });
+    f.settingsOpen();
+    await setImmediate();
+    f.press("alice");
+    await setImmediate();
+    assert.deepEqual(f.labels(), ["Copier le nom", "Copier l’identifiant", "Retour à la liste"]);
+    assert.deepEqual(f.opened, []);
 });
 
 test("foreign database and unavailable capabilities never render a blocked list", async t => {
