@@ -17,7 +17,7 @@ use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, sound_url, soundboard_event};
 use crate::view::{
     CLEAR, CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, SOUNDS, SoundAction, SoundRequest, TAG_COUNT,
-    ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows,
+    ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows, wall_time,
 };
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
@@ -188,6 +188,8 @@ impl LogDialog {
         }))?;
         let mut entries = page_entries(journal, index).peekable();
         let empty = entries.peek().is_none();
+        let now = host::now();
+        let now_offset = (!empty).then(|| host::local_offset(now)).flatten();
         for entry in entries {
             let row = Node::create(tag, &Component::Row(Stack {
                 gap: Space::Sm, align: Align::Center, wrap: true,
@@ -199,9 +201,17 @@ impl LogDialog {
                 Some(image) => image,
                 None => Node::create(tag, &dialog_text(avatar::initials(entry.name.as_deref()), TextStyle::Label))?,
             };
-            let label = Node::create(tag, &dialog_text(entry_label(entry, false), TextStyle::Body))?;
             row.insert(&marker, None);
-            row.insert(&label, None);
+            let details = Node::create(tag, &Component::Column(Stack {
+                gap: Space::Xs, align: Align::Start, wrap: false,
+            }))?;
+            let label = Node::create(tag, &dialog_text(entry_label(entry, false), TextStyle::Body))?;
+            details.insert(&label, None);
+            if let Some(time) = wall_time(entry.at_ms, host::local_offset(entry.at_ms), now, now_offset) {
+                let at = Node::create(tag, &dialog_text(time, TextStyle::Muted))?;
+                details.insert(&at, None);
+            }
+            row.insert(&details, None);
             history.insert(&row, None);
         }
         if let Some(notice) = history_notice(blocked_ready, empty) {
@@ -1098,7 +1108,7 @@ struct MidnightcordVoiceChannelLog;
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
     min_sunbird: "2026.12.16.1509",
-    version: "0.1.5",
+    version: "0.1.6",
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {

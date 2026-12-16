@@ -16,6 +16,10 @@ mod room_feed;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod soundboard;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[allow(dead_code)]
+#[path = "../../timestamp-picker/src/timestamp.rs"]
+mod timestamp;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod voice_batch;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod view;

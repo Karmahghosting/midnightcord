@@ -92,6 +92,7 @@ struct Member {
 
 #[derive(Debug)]
 pub(crate) struct Entry {
+    pub(crate) at_ms: u64,
     pub(crate) elapsed_ms: u64,
     pub(crate) user: u64,
     pub(crate) name: Option<String>,
@@ -405,7 +406,7 @@ impl Journal {
         if self.entries.len() >= MAX_ENTRIES {
             self.entries.pop_front();
         }
-        self.entries.push_back(Entry { elapsed_ms: now.saturating_sub(self.started), user, name, action });
+        self.entries.push_back(Entry { at_ms: now, elapsed_ms: now.saturating_sub(self.started), user, name, action });
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -734,6 +735,16 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_observed_wall_time_when_the_clock_moves_backwards() {
+        let mut journal = joined();
+        let in_room = Location::Joined(ROOM);
+        journal.observe(2, in_room, Flags::default(), None, 1_100, FILTERS);
+        journal.observe(2, Location::Left(ROOM.guild), Flags::default(), None, 750, FILTERS);
+        let entry = journal.entries().next().unwrap();
+        assert_eq!((entry.at_ms, entry.elapsed_ms), (750, 0));
+    }
+
+    #[test]
     fn distinguishes_participant_mute_controls_from_server_changes() {
         let mut journal = joined();
         let room = Location::Joined(ROOM);
@@ -850,7 +861,7 @@ mod tests {
         journal.observe(2, disconnect, flags, None, 1_800, FILTERS);
 
         assert_eq!(actions(&journal), [Action::MovedOut, Action::Joined, Action::Left]);
-        let Entry { elapsed_ms, user, name, action: _ } = journal.entries().next().unwrap();
+        let Entry { elapsed_ms, user, name, .. } = journal.entries().next().unwrap();
         assert_eq!((*elapsed_ms, *user, name.as_deref()), (400, 2, Some("Camille")));
         assert_eq!(journal.room(Some(1)), Some(ROOM));
     }
