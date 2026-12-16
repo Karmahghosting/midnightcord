@@ -5,7 +5,7 @@
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
 import { createGifRoulette } from "./gif-roulette.mts";
-import type { SunbirdNativeGifReader } from "./gif-teams-native-favorites.mts";
+import type { SunbirdGifReadHost } from "./gif-teams-native-favorites.mts";
 import { type CountdownCommand, registerLocalCountdown } from "./local-countdown.mts";
 import type { MessageLogStores } from "./message-log-cache-scope.mts";
 import { createNativeMoreCommands, type MoreCommandsNativeUi } from "./more-commands-native.mts";
@@ -26,7 +26,8 @@ interface Subcommand {
     description: string;
     options?: CommandOption[];
 }
-export type LocalTool = Subcommand & { title: string; run(options: Options): string; };
+export type ToolResult = { text: string; draft?: true; };
+export type LocalTool = Subcommand & { title: string; run(options: Options): string | ToolResult; };
 interface ToolsContext {
     subcommand?: string[];
     options?: Options;
@@ -34,7 +35,7 @@ interface ToolsContext {
 }
 interface Host {
     platform?: string;
-    discord?: Partial<SunbirdNativeGifReader>;
+    discord?: SunbirdGifReadHost;
     stores?: MessageLogStores;
     settings: {
         define(schema: {
@@ -42,7 +43,7 @@ interface Host {
             moreCommandsOpen?: { type: "button"; title: string; onPress(): void; };
         }): { readonly moreCommandsEnabled: boolean; };
     };
-    ui?: MoreCommandsNativeUi & { currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; }; };
+    ui?: MoreCommandsNativeUi;
     commands?: {
         register(command: CountdownCommand | {
             name: string;
@@ -98,7 +99,7 @@ function formatTime(date: Date) {
     return `Heure locale du ${calendar} à ${clock}`;
 }
 
-function transformText(options: Options) {
+function transformText(options: Options): string | ToolResult {
     let value = text(options.text);
     if (!value) return "Entre un texte à transformer.";
     switch (options.mode) {
@@ -119,10 +120,10 @@ function transformText(options: Options) {
     const repeat = options.repeat ?? 1;
     if (!inRange(repeat, 1, 100)) return "Entre un nombre de répétitions compris entre 1 et 100.";
     if (value.length * repeat > maxOutput) return "Le résultat dépasse 2 000 caractères.";
-    return value.repeat(repeat);
+    return { text: value.repeat(repeat), draft: true };
 }
 
-function convertMorse(input: unknown) {
+function convertMorse(input: unknown): string | ToolResult {
     const value = text(input)?.trim().replace(/\s+/gu, " ");
     if (!value) return "Entre du texte ou du code morse.";
 
@@ -130,18 +131,19 @@ function convertMorse(input: unknown) {
         const letters = value.split(" ").map(code => morseText.get(code));
         if (letters.some(letter => letter === undefined)) return "Le code morse contient un symbole inconnu.";
         const decoded = letters.join("").trim().toLowerCase();
-        return decoded ? decoded[0].toUpperCase() + decoded.slice(1) : "Le code morse est vide.";
+        return decoded ? { text: decoded[0].toUpperCase() + decoded.slice(1), draft: true } : "Le code morse est vide.";
     }
 
     const normalized = value.normalize("NFD").replace(/\p{M}/gu, "").toUpperCase();
     const codes = [...normalized].map(letter => morseChars.get(letter));
     if (codes.some(code => code === undefined)) return "Utilise des lettres et des chiffres pour le texte à convertir en morse.";
-    return codes.join(" ");
+    return { text: codes.join(" "), draft: true };
 }
 
-function runTool(tool: LocalTool, options: Options) {
-    const result = tool.run(options);
-    return result.length <= maxOutput ? result : "Le résultat dépasse 2 000 caractères.";
+function runTool(tool: LocalTool, options: Options): ToolResult {
+    const output = tool.run(options);
+    const result = typeof output === "string" ? { text: output } : output;
+    return result.text.length <= maxOutput ? result : { text: "Le résultat dépasse 2 000 caractères." };
 }
 
 export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; } = {}, {
@@ -276,7 +278,8 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             options: [textOption("text", "Texte à convertir")],
             run(options) {
                 const input = text(options.text);
-                return input ? Array.from(input, (letter, index) => index % 2 ? letter.toUpperCase() : letter.toLowerCase()).join("") : "Entre un texte à convertir.";
+                if (!input) return "Entre un texte à convertir.";
+                return { text: Array.from(input, (letter, index) => index % 2 ? letter.toUpperCase() : letter.toLowerCase()).join(""), draft: true };
             }
         },
         {
@@ -299,7 +302,7 @@ export function registerMoreCommands(host: Host, defaults: { enabled?: boolean; 
             const subcommand = context.subcommand;
             const command = subcommand?.length === 1 ? tools.find(entry => entry.name === subcommand[0]) : undefined;
             if (!command) return;
-            context.reply(runTool(command, context.options ?? {}));
+            context.reply(runTool(command, context.options ?? {}).text);
         }
     });
 

@@ -2,7 +2,8 @@
 
 import type { GifRoulette, RouletteScope } from "./gif-roulette.mts";
 import { maximumCountdownSeconds, type registerLocalCountdown } from "./local-countdown.mts";
-import type { LocalTool } from "./more-commands.mts";
+import type { LocalTool, ToolResult } from "./more-commands.mts";
+import { isSnowflake } from "./portable-settings.mjs";
 
 type Page = { revoke(): void; };
 type Button = { label: string; onPress(): void; };
@@ -11,8 +12,11 @@ type Section =
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; }
     | { type: "buttons"; title?: string; buttons: Button[]; };
 type Guard = <Args extends unknown[]>(run: (...args: Args) => void) => (...args: Args) => void;
+type DraftPlace = { accountId: string; channelId: string; };
+type DraftFeedback = { stale: string; inserted: string; failed: string; };
 
 export interface MoreCommandsNativeUi {
+    currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
     supportsRevocablePageInput?: true;
     supportsRevocablePageOnClose?: true;
     openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
@@ -26,7 +30,7 @@ interface Services {
     enabled(): boolean;
     foreground(): string | undefined;
     tools(): readonly LocalTool[];
-    run(tool: LocalTool, options: Record<string, unknown>): string;
+    run(tool: LocalTool, options: Record<string, unknown>): ToolResult;
     gifRoulette?: GifRoulette;
     countdown(): ReturnType<typeof registerLocalCountdown>;
 }
@@ -36,13 +40,22 @@ const drawLabel = "Tirer un GIF favori au hasard";
 const gifTitle = "Roulette des GIF";
 const gifDrawFailed = "Impossible de tirer un GIF à partir de tes favoris.";
 const wrongPlace = "Le salon actif a changé. Relance le tirage depuis le salon voulu.";
+const gifFeedback = {
+    stale: wrongPlace, inserted: "GIF ajouté au brouillon.", failed: "Impossible d’insérer le GIF dans ce brouillon."
+};
+const textFeedback = {
+    stale: "Le salon actif a changé. Ouvre l’outil depuis le salon voulu.",
+    inserted: "Résultat ajouté au brouillon.",
+    failed: "Impossible d’insérer le résultat dans ce brouillon."
+};
 const unsafeInput = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u;
 
 export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Services) {
     if (ui.supportsRevocablePageInput !== true || typeof ui.openRevocablePage !== "function" || typeof ui.toast !== "function") return;
     const open = ui.openRevocablePage.bind(ui);
     const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
-    const insert = typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
+    const insert = ui.supportsRevocablePageOnClose === true && typeof ui.insertComposerForForeground === "function"
+        ? ui.insertComposerForForeground.bind(ui) : undefined;
     const roulette = ui.supportsRevocablePageOnClose === true && (copy || insert) ? services.gifRoulette : undefined;
     let view: { page?: Page; } | undefined;
     let timer: object | undefined;
@@ -151,7 +164,9 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
             show(gifTitle, guard => [
                 { type: "text", text: url },
                 { type: "buttons", buttons: [
-                    ...(insert ? [{ label: "Insérer le GIF dans le brouillon", onPress: guard(() => { void insertGif(scope, url); }) }] : []),
+                    ...(insert ? [{ label: "Insérer le GIF dans le brouillon", onPress: guard(() => {
+                        void insertDraft(scope, url + " ", () => roulette.stillInPlace(scope), () => gifResult(scope, url), gifFeedback);
+                    }) }] : []),
                     ...(copy ? [{ label: "Copier le lien du GIF", onPress: guard(() => {
                         if (!roulette.stillInPlace(scope)) return report(wrongPlace);
                         copy(url);
@@ -166,12 +181,14 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
             ]);
         }
 
-        async function insertGif(scope: RouletteScope, url: string) {
+        async function insertDraft({ accountId, channelId }: DraftPlace, text: string, stillInPlace: () => boolean, restore: () => void,
+            feedback: DraftFeedback
+        ) {
             const previous = view;
-            if (!insert || !roulette || !previous?.page || !roulette.stillInPlace(scope)) return report(wrongPlace);
+            if (!insert || !previous?.page || !stillInPlace()) return report(feedback.stale);
             const pending = {};
             view = pending;
-            const current = () => view === pending && inAccount() && roulette.stillInPlace(scope);
+            const current = () => view === pending && inAccount() && stillInPlace();
             try { previous.page.revoke(); }
             catch {
                 if (current()) { view = previous; report("Impossible de revenir au composeur."); }
@@ -182,29 +199,40 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
                 return;
             }
             let inserted = false;
-            const { accountId, channelId } = scope;
-            try { inserted = await insert({ accountId, channelId, text: url + " " }); } catch { }
+            try { inserted = await insert({ accountId, channelId, text }); } catch { }
             if (!current()) {
                 if (view === pending) close();
                 return;
             }
             if (inserted) {
                 close();
-                report("GIF ajouté au brouillon.");
+                report(feedback.inserted);
             } else {
-                gifResult(scope, url);
-                report("Impossible d’insérer le GIF dans ce brouillon.");
+                restore();
+                report(feedback.failed);
             }
+        }
+
+        function composerChannel() {
+            try {
+                const place = ui.currentPlace?.();
+                if (place?.currentUserId === account && isSnowflake(place.channelId)) return place.channelId;
+            } catch { }
         }
 
         function toolPage(tool: LocalTool) {
             const options: Record<string, unknown> = {};
             const fields = tool.options ?? [];
+            const channelId = insert ? composerChannel() : undefined;
             function result() {
                 if (fields.some(field => field.required && !Object.hasOwn(options, field.name))) {
                     return report("Renseigne tous les champs obligatoires.");
                 }
-                const text = services.run(tool, options);
+                presentResult(services.run(tool, options));
+            }
+
+            function presentResult(output: ToolResult) {
+                const { text, draft } = output;
                 show(tool.title, guard => {
                     const buttons: Button[] = [
                         { label: fields.length ? "Modifier les options" : "Relancer", onPress: guard(fields.length ? form : result) },
@@ -214,6 +242,12 @@ export function createNativeMoreCommands(ui: MoreCommandsNativeUi, services: Ser
                         try { copy(text); report("Résultat copié."); }
                         catch { report("Impossible de copier le résultat."); }
                     }) });
+                    if (draft && channelId && composerChannel() === channelId) buttons.unshift({
+                        label: "Insérer le résultat dans le brouillon", onPress: guard(() => {
+                            void insertDraft({ accountId: account, channelId }, text, () => composerChannel() === channelId,
+                                () => presentResult(output), textFeedback);
+                        })
+                    });
                     return [{ type: "text", text }, { type: "buttons", buttons }];
                 });
             }

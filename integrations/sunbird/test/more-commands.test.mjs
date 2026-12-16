@@ -17,6 +17,7 @@ const guild = "423456789012345678";
 const secondChannel = "523456789012345678";
 const supportGuilds = ["1173279886065029291", "1015060230222131221"];
 const drawLabel = "Tirer un GIF favori au hasard";
+const insertResultLabel = "Insérer le résultat dans le brouillon";
 const gifUrls = ["https://tenor.com/view/exemple-1", "https://media.tenor.com/exemple-2.gif"];
 const nativeGif = url => ({ url, src: url, width: 120, height: 80 });
 
@@ -432,6 +433,109 @@ test("native inputs and copy are bounded and revoked across page and account cha
     noClipboard.press("Pile ou face");
     assert.equal(noClipboard.result(), "Face.");
     assert.equal(noClipboard.buttons().some(button => button.label === "Copier le résultat"), false);
+});
+
+test("native text tools insert exactly a reviewed Classic conversion into its original composer", async () => {
+    const calls = [];
+    let preview;
+    const f = fixture({ native: true, userDismissal: true, canCopy: false, insert: async draft => {
+        assert.equal(preview.revoked, true);
+        calls.push(draft);
+        return true;
+    } });
+    f.place.channelId = channel;
+    const cases = [
+        ["Transformer du texte", "Texte à transformer", "  réveil 💡 ", "  RÉVEIL 💡 "],
+        ["Convertir le morse", "Texte ou code morse", "SOS 2", "... --- ... / ..---"],
+        ["Alterner la casse", "Texte à convertir", "Bébé 💡b", "bÉbÉ 💡b"]
+    ];
+    for (const [tool, field, input, result] of cases) {
+        f.launcher.onPress();
+        f.press(tool);
+        f.field(field).onSubmit(input);
+        if (tool === "Transformer du texte") f.press("Majuscules");
+        f.press("Exécuter");
+        assert.equal(f.result(), result);
+        preview = f.pages.at(-1);
+        f.press(insertResultLabel);
+        f.press(insertResultLabel);
+        await setImmediate();
+        assert.deepEqual(calls.at(-1), { accountId: account, channelId: channel, text: result });
+        assert.match(f.notices.at(-1), /Résultat ajouté au brouillon/u);
+    }
+    assert.equal(calls.length, 3);
+    assert.deepEqual(f.copied, []);
+});
+
+test("only successful text conversions in a verified original room have a native insert action", () => {
+    const insert = async () => assert.fail("This result cannot be inserted");
+    const f = fixture({ native: true, userDismissal: true, insert });
+    f.place.channelId = channel;
+    f.launcher.onPress();
+    f.press("Convertir le morse");
+    f.field("Texte ou code morse").onSubmit("....--");
+    f.press("Exécuter");
+    assert.match(f.result(), /symbole inconnu/u);
+    assert.ok(!f.buttons().some(button => button.label === insertResultLabel));
+    f.press("Modifier les options");
+    f.field("Texte ou code morse").onSubmit("0".repeat(1_000));
+    f.press("Exécuter");
+    assert.match(f.result(), /dépasse 2 000 caractères/u);
+    assert.ok(!f.buttons().some(button => button.label === insertResultLabel));
+    f.press("Retour aux outils");
+    f.press("Pile ou face");
+    assert.ok(!f.buttons().some(button => button.label === insertResultLabel));
+    f.press("Retour aux outils");
+    f.press("Alterner la casse");
+    f.field("Texte à convertir").onSubmit("Texte");
+    f.place.channelId = secondChannel;
+    f.press("Exécuter");
+    assert.equal(f.result(), "tExTe");
+    assert.ok(!f.buttons().some(button => button.label === insertResultLabel));
+    f.press("Copier le résultat");
+    assert.deepEqual(f.copied, ["tExTe"]);
+
+    for (const options of [{ userDismissal: true }, { insert }, { insert, userDismissal: true, channelId: null }]) {
+        const host = fixture({ native: true, ...options });
+        host.place.channelId = Object.hasOwn(options, "channelId") ? options.channelId : channel;
+        host.launcher.onPress();
+        host.press("Convertir le morse");
+        host.field("Texte ou code morse").onSubmit("SOS");
+        host.press("Exécuter");
+        assert.ok(!host.buttons().some(button => button.label === insertResultLabel));
+    }
+});
+
+test("draft insertion ignores stale text actions and a failed write only restores its original preview", async () => {
+    for (const reason of ["closed page", "changed before click", "account switched", "disabled", "changed during call", "same scope"]) {
+        const pending = Promise.withResolvers();
+        const calls = [];
+        const f = fixture({ native: true, userDismissal: true, insert: draft => { calls.push(draft); return pending.promise; } });
+        f.place.channelId = channel;
+        f.launcher.onPress();
+        f.press("Convertir le morse");
+        f.field("Texte ou code morse").onSubmit("... --- ...");
+        f.press("Exécuter");
+        const preview = f.pages.at(-1);
+        if (reason === "closed page") preview.onClose();
+        else if (reason === "changed before click") f.place.channelId = secondChannel;
+        f.press(insertResultLabel);
+        if (reason === "account switched") { f.place.currentUserId = otherAccount; f.signalSwitch(otherAccount); }
+        else if (reason === "disabled") f.setEnabled(false);
+        else if (reason === "changed during call") f.place.channelId = secondChannel;
+        pending.resolve(reason === "changed during call");
+        await setImmediate();
+        if (reason === "closed page" || reason === "changed before click") assert.deepEqual(calls, []);
+        else assert.deepEqual(calls, [{ accountId: account, channelId: channel, text: "Sos" }]);
+        if (reason === "same scope") {
+            assert.notEqual(f.pages.at(-1), preview);
+            assert.equal(f.result(), "Sos");
+            assert.match(f.notices.at(-1), /Impossible d’insérer le résultat/u);
+        } else {
+            assert.equal(f.pages.at(-1), preview);
+            assert.doesNotMatch(f.notices.join("\n"), /Résultat ajouté|Impossible d’insérer le résultat/u);
+        }
+    }
 });
 
 test("the native countdown keeps one-second local cadence without reopening a dismissed page", async () => {
