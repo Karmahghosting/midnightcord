@@ -3752,6 +3752,47 @@ test("a native page can preview an explicitly selected FxTwitter WebP and return
     assert.deepEqual(f.copied, []);
 });
 
+test("a link confirmation from a preview cannot copy while returning to the GIF list", async t => {
+    const confirmation = Promise.withResolvers();
+    const loading = Promise.withResolvers();
+    const result = response({ items: [gif], total: 1, offset: 0, nextOffset: null });
+    let listReads = 0;
+    let prompts = 0;
+    const f = fixture(path => path.includes("/gifs?") ? (++listReads === 2 ? loading.promise : result) : undefined, sheet => {
+        assert.equal(sheet.title, "Copier un lien de GIF");
+        return ++prompts === 1 ? confirmation.promise : Promise.resolve(1);
+    }, undefined, undefined, undefined, undefined, {
+        nativeCommands: true, revocablePages: true, nativePageImages: true, nativePageClose: true
+    });
+    t.after(f.unload);
+    await f.execute();
+    await f.open();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    await f.press(`Exemple · ${displayName}`);
+    const preview = f.pages.at(-1);
+    const copy = f.button("Copier le lien");
+    await f.press("Copier le lien");
+    assert.equal(prompts, 1);
+
+    await f.press("Revenir aux GIF");
+    assert.equal(listReads, 2);
+    assert.equal(preview.open, true, "the native detail stays mounted while its previous list loads");
+    confirmation.resolve(1);
+    await f.flush();
+    assert.deepEqual(f.copied, []);
+    copy.onPress();
+    await f.flush();
+    assert.equal(prompts, 1);
+
+    loading.resolve(result);
+    await f.flush();
+    assert.equal(preview.revoked, true);
+    await f.press(`Exemple · ${displayName}`);
+    await f.press("Copier le lien");
+    assert.deepEqual(f.copied, [gif.src]);
+});
+
 test("displays bounded native thumbnails for the selected GIF page and keeps its mode on navigation", async t => {
     const webp = "https://gif.fxtwitter.com/tweet_video/HQoRP4IbwAAzfCG.webp";
     const rows = Array.from({ length: 14 }, (_, index) => ({

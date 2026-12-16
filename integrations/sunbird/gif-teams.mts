@@ -2107,14 +2107,14 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
 
     async function chooseGifLink(gif: GifPage["items"][number], current: () => boolean) {
         const credential = getCredential();
-        if (!credential || !current()) return;
+        const expectedView = displayedView;
+        if (!credential || expectedView !== view || !current()) return;
         const hasDirectMedia = gif.src !== gif.url && /\.(?:gif|webp|avif|png|jpe?g|mp4|webm)$/i.test(gif.src.split("?", 1)[0]);
         if (!host.ui.showSheet || !hasDirectMedia) {
             copyGifLink(gif.url);
             return;
         }
 
-        const previousView = displayedView;
         let selection: number;
         try {
             selection = await host.ui.showSheet({
@@ -2123,7 +2123,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 options: ["Copier le lien d’origine", "Copier le lien du média"]
             });
         } catch { return; }
-        if (!active || displayedView !== previousView || getCredential() !== credential || !current()) return;
+        if (!active || expectedView !== view || displayedView !== expectedView || getCredential() !== credential || !current()) return;
         if (selection === 0) copyGifLink(gif.url);
         if (selection === 1) copyGifLink(gif.src);
     }
