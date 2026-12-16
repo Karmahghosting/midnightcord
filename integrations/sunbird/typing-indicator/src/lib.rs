@@ -5,6 +5,7 @@
  */
 
 mod activity;
+mod blocked;
 mod foreground;
 
 #[cfg(target_arch = "wasm32")]

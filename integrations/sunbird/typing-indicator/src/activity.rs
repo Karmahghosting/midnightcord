@@ -39,9 +39,17 @@ impl Activity {
         self.scope == Some(scope) && self.rows.contains_key(&channel)
     }
 
-    pub fn is_active(&self, scope: Scope, channel: u64, now: u64) -> bool {
+    pub fn is_active(&self, scope: Scope, channel: u64, now: u64, allowed: impl Fn(u64) -> bool) -> bool {
         self.scope == Some(scope)
-            && self.rows.get(&channel).is_some_and(|users| users.iter().any(|&(_, end)| end > now))
+            && self.rows.get(&channel).is_some_and(|users| users.iter().any(|&(user, end)| end > now && allowed(user)))
+    }
+
+    pub fn forget(&mut self, allowed: impl Fn(u64) -> bool) -> Vec<u64> {
+        self.rows.iter_mut().filter_map(|(&channel, users)| {
+            let before = users.len();
+            users.retain(|&(user, _)| allowed(user));
+            (users.len() != before).then_some(channel)
+        }).collect()
     }
 
     // True requests a redraw only when recording a new visible indicator.
@@ -112,7 +120,7 @@ mod tests {
         assert!(!activity.typing(SCOPE, 3, SCOPE.account, 100, NOW));
         assert!(activity.typing(SCOPE, 3, 5, 100, NOW));
         assert!(!activity.typing(SCOPE, 3, 5, 100, NOW));
-        assert!(activity.is_active(SCOPE, 3, NOW));
+        assert!(activity.is_active(SCOPE, 3, NOW, |_| true));
     }
 
     #[test]
@@ -124,7 +132,7 @@ mod tests {
         assert!(!activity.sent(SCOPE, 3, 7, NOW));
         assert!(!activity.sent(SCOPE, 3, 5, NOW));
         assert!(activity.sent(SCOPE, 3, 6, NOW));
-        assert!(!activity.is_active(SCOPE, 3, NOW));
+        assert!(!activity.is_active(SCOPE, 3, NOW, |_| true));
     }
 
     #[test]
@@ -137,7 +145,7 @@ mod tests {
         assert!(!activity.typing(SCOPE, 3, 5, 100, NOW));
         assert!(!activity.typing(SCOPE, 3, 5, 98, NOW));
         assert!(activity.expire(109_999).is_empty());
-        assert!(!activity.is_active(SCOPE, 3, 110_000));
+        assert!(!activity.is_active(SCOPE, 3, 110_000, |_| true));
         assert_eq!(activity.expire(110_000), [3]);
         assert!(activity.expire(120_000).is_empty());
         assert!(activity.typing(SCOPE, 3, 5, 122, 120_000));
@@ -151,14 +159,14 @@ mod tests {
         assert!(!activity.set_scope(Some(SCOPE)));
         let other = Scope { account: 6, ..SCOPE };
         assert!(activity.set_scope(Some(other)));
-        assert!(!activity.is_active(other, 3, NOW));
+        assert!(!activity.is_active(other, 3, NOW, |_| true));
         assert!(!activity.typing(other, 3, 5, 100, NOW));
         activity.register_row(other, 3);
         assert!(!activity.typing(SCOPE, 3, 5, 100, NOW));
         assert!(activity.typing(other, 3, 5, 100, NOW));
         let different_guild = Scope { guild: 7, ..other };
         assert!(activity.set_scope(Some(different_guild)));
-        assert!(!activity.is_active(different_guild, 3, NOW));
+        assert!(!activity.is_active(different_guild, 3, NOW, |_| true));
         assert!(activity.set_scope(None));
     }
 
@@ -173,6 +181,20 @@ mod tests {
         }
         assert_eq!(activity.rows.len(), MAX_ROWS);
         assert!(activity.rows.values().all(|users| users.len() <= MAX_TYPERS_PER_ROW));
-        assert!(!activity.is_active(SCOPE, 1_999, NOW));
+        assert!(!activity.is_active(SCOPE, 1_999, NOW, |_| true));
+    }
+
+    #[test]
+    fn filtering_counts_only_allowed_typers_and_redraws_when_an_author_is_removed() {
+        let mut activity = seen_row();
+        activity.typing(SCOPE, 3, 5, 100, NOW);
+        activity.typing(SCOPE, 3, 6, 100, NOW);
+        assert!(activity.is_active(SCOPE, 3, NOW, |_| true));
+        assert!(!activity.is_active(SCOPE, 3, NOW, |_| false));
+        assert!(activity.is_active(SCOPE, 3, NOW, |id| id == 5));
+        assert_eq!(activity.forget(|id| id != 5), [3]);
+        assert!(!activity.is_active(SCOPE, 3, NOW, |id| id == 5));
+        assert!(activity.is_active(SCOPE, 3, NOW, |id| id == 6));
+        assert!(activity.forget(|id| id != 5).is_empty());
     }
 }

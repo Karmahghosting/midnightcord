@@ -61,7 +61,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-BetterFolders", ["sidebar", "closeAllFolders", "closeAllHomeButton", "closeOthers", "closeServerFolder", "forceOpen"]],
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
-        ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
+        ["Midnightcord-TypingIndicator", ["includeCurrentChannel", "includeBlockedUsers"]],
         ["Midnightcord-SilentTyping", ["enabledGlobally", "defaultHidden"]],
         ["Midnightcord-StreamingCodecDisabler", ["disableAv1Codec", "disableH265Codec", "disableH264Codec", "disableVP8Codec", "disableVP9Codec"]],
         ["Midnightcord-CallTimer", ["showSeconds", "allCallTimers", "trackSelf"]]

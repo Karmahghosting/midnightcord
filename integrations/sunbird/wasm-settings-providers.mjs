@@ -138,7 +138,10 @@ export const wasmSettingsProviders = [
         plugin: "TypingIndicator",
         title: "Indicateur de saisie",
         consentLabel: "les réglages de l’indicateur de saisie",
-        fields: [switchSetting("includeCurrentChannel", "sunbirdTypingIncludeCurrentChannel", "Afficher dans le salon ouvert")]
+        fields: [
+            switchSetting("includeCurrentChannel", "sunbirdTypingIncludeCurrentChannel", "Afficher dans le salon ouvert"),
+            switchSetting("includeBlockedUsers", "sunbirdTypingIncludeBlockedUsers", "Inclure les utilisateurs bloqués", false)
+        ]
     },
     {
         id: "Midnightcord-MoreQuickReactions",
