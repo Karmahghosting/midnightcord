@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::reminders::{
-    Error, HOUR, MAX_BACKUP_BYTES, POLL_INTERVAL, Reminders, Source, custom_date, date_text, selected_guild,
+    Error, HOUR, MAX_BACKUP_BYTES, MessageMenuItem, POLL_INTERVAL, Reminders, Source, custom_date, date_text, selected_guild,
     still_selected_guild, storage_key, tomorrow,
 };
 use exports::sunbird::plugin::ui_handler::Event;
@@ -383,8 +383,8 @@ impl Plugin for MidnightcordMessageReminders {
         let action = add_message_action(REMIND, &MessageAction {
             row: Choice { label: "Me rappeler ce message".to_owned(), icon: None, danger: false },
             priority: 0, conditional: true,
-            children: ["Dans 1 h", "Demain à 9 h", "Choisir une date…"].into_iter()
-                .map(|label| Choice { label: label.to_owned(), icon: None, danger: false }).collect(),
+            children: MessageMenuItem::OPTIONS.into_iter()
+                .map(|(_, label)| Choice { label: label.to_owned(), icon: None, danger: false }).collect(),
         }).map_err(|error| error.name().to_owned())?;
         ACTION.set(Some(action));
         ACTIVE.set(matches!(get(ENABLED), Value::Switch(true)));
@@ -430,11 +430,12 @@ impl Plugin for MidnightcordMessageReminders {
         let Some(selected) = MENU.take() else { return; };
         if target(message).as_ref() != Some(&selected) { return; }
         let time = now();
-        match child {
-            Some(0) => schedule(&selected, Ok(time.saturating_add(HOUR))),
-            Some(1) => schedule(&selected, tomorrow(time, local_offset)),
-            Some(2) => show_date(selected),
-            _ => {}
+        match MessageMenuItem::at(child) {
+            Some(MessageMenuItem::InAnHour) => schedule(&selected, Ok(time.saturating_add(HOUR))),
+            Some(MessageMenuItem::Tomorrow) => schedule(&selected, tomorrow(time, local_offset)),
+            Some(MessageMenuItem::CustomDate) => show_date(selected),
+            Some(MessageMenuItem::Manage) => show_list(selected.account, 0),
+            None => {}
         }
     }
 

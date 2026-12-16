@@ -12,6 +12,28 @@ const MAX_REMINDERS: usize = 200;
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
 const DAY_SECONDS: i64 = 86_400;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MessageMenuItem {
+    InAnHour,
+    Tomorrow,
+    CustomDate,
+    Manage,
+}
+
+impl MessageMenuItem {
+    pub(crate) const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::InAnHour, "Dans 1 h"),
+        (Self::Tomorrow, "Demain à 9 h"),
+        (Self::CustomDate, "Choisir une date…"),
+        (Self::Manage, "Mes rappels"),
+    ];
+
+    pub(crate) fn at(index: Option<u32>) -> Option<Self> {
+        let (item, _) = Self::OPTIONS.get(index? as usize)?;
+        Some(*item)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
@@ -265,6 +287,26 @@ mod tests {
     fn utc(_: u64) -> Option<i32> { Some(0) }
 
     const NOW: u64 = 1_767_225_600_000;
+
+    #[test]
+    fn message_menu_adds_the_manager_after_the_existing_reminder_presets() {
+        use MessageMenuItem::{CustomDate, InAnHour, Manage, Tomorrow};
+
+        assert_eq!(MessageMenuItem::OPTIONS[3], (Manage, "Mes rappels"));
+        assert_eq!((0..4).map(|index| MessageMenuItem::at(Some(index))).collect::<Vec<_>>(),
+            [Some(InAnHour), Some(Tomorrow), Some(CustomDate), Some(Manage)]);
+        assert_eq!(MessageMenuItem::at(Some(4)), None);
+        assert_eq!(MessageMenuItem::at(None), None);
+    }
+
+    #[test]
+    fn the_prefilled_custom_date_can_be_confirmed_without_editing() {
+        let offset = |_| Some(-1_800);
+        let form_value = date_text(NOW + HOUR, offset).unwrap();
+        assert_eq!(form_value, "2026-01-01 00:30");
+        assert_eq!(custom_date(&form_value, NOW, offset), Ok(NOW + HOUR));
+        assert_eq!(date_text(NOW + HOUR, |_| None), None);
+    }
 
     #[test]
     fn stores_and_reloads_one_reminder_per_visible_message_with_string_ids() {
