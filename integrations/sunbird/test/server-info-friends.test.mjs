@@ -14,6 +14,7 @@ const otherGuild = "423456789012345678";
 const channel = "523456789012345678";
 const ada = "623456789012345678";
 const zoe = "723456789012345678";
+const thirdGuild = "823456789012345678";
 const pad = id => id.padStart(20, "0");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const textSections = page => page.sections.filter(section => section.type === "text");
@@ -26,7 +27,7 @@ function press(page, label) {
 
 function fixture(t, { enabled = true, capable = true, sorting, readGate } = {}) {
     const db = new DatabaseSync(":memory:");
-    db.exec(["meta", "guilds", "members", "relationships", "users"].map(table => "CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)").join(";"));
+    db.exec(["meta", "guilds", "members", "relationships", "users", "channels"].map(table => "CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v BLOB NOT NULL)").join(";"));
     t.after(() => db.close());
     const place = { currentUserId: account, guildId: guild, channelId: channel };
     const queries = [], rows = [], pages = [], notices = [], timers = [];
@@ -36,8 +37,10 @@ function fixture(t, { enabled = true, capable = true, sorting, readGate } = {}) 
         db.prepare("INSERT OR REPLACE INTO " + table + " (k, v) VALUES (?, ?)").run(k, Buffer.from(JSON.stringify(row)));
     }
     write("meta", "me", { id: account });
-    write("guilds", pad(guild), { properties: { id: guild, name: "fixture guild" } });
-    write("members", logCacheKey(guild, account), { user_id: account });
+    write("guilds", pad(guild), { properties: { id: guild, name: "fixture guild", owner_id: otherAccount },
+        roles: [{ id: guild, permissions: "1024" }] });
+    write("members", logCacheKey(guild, account), { user_id: account, roles: [] });
+    write("channels", logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 0, permission_overwrites: [] });
     const module = registerServerInfoFriends({
         settings: { define(spec) {
             schema = spec;
@@ -84,11 +87,146 @@ function fixture(t, { enabled = true, capable = true, sorting, readGate } = {}) 
         account(next, updatePlace = true) { if (updatePlace) place.currentUserId = next; switchAccount(next); },
         advance(ms) { now += ms; },
         write,
+        server(id, patch = {}) { write("guilds", pad(id), { properties: { id, name: "private guild name" }, ...patch }); },
+        activeChannel(patch = {}) { write("channels", logCacheKey(guild, channel), {
+            id: channel, guild_id: guild, type: 0, permission_overwrites: [], ...patch
+        }); },
         relation(id, patch = {}, key = pad(id)) { write("relationships", key, { id, type: 1, ...patch }); },
         member(id, patch = {}, server = guild) { write("members", logCacheKey(server, id), { user_id: id, guild_id: server, ...patch }); },
         profile(id, patch = {}) { write("users", pad(id), { id, ...patch }); }
     };
 }
+
+test("the mutual view counts only exact memberships in local available servers", async t => {
+    const f = fixture(t);
+    f.server(otherGuild);
+    f.server(thirdGuild, { unavailable: true });
+    f.member(account, {}, otherGuild);
+    f.member(account, {}, thirdGuild);
+    f.member(ada);
+    f.member(ada, {}, otherGuild);
+    f.member(ada, {}, thirdGuild);
+    f.member(zoe);
+    f.member(zoe, { user_id: ada }, otherGuild);
+    f.profile(ada, { global_name: "Ada", bio: "private profile text" });
+    f.profile(zoe, { global_name: "Zoe" });
+    await f.open();
+    assert.equal(f.queries.length, 1, "opening ServerInfo does not scan other servers");
+    press(f.pages[0], "Serveurs en commun");
+    await tick();
+    const page = f.pages.at(-1);
+    assert.equal(page.title, "Membres de serveurs en commun");
+    assert.match(textSections(page)[0].text, /Un membre en commun figure dans le cache/);
+    assert.deepEqual(textSections(page)[1], {
+        type: "text", title: "Ada", text: "Au moins 2 serveurs en commun confirmés dans le cache."
+    });
+    assert.doesNotMatch(JSON.stringify(page), /Zoe|private profile|private guild name|423456789012345678/);
+    assert.ok(!page.sections.flatMap(section => section.buttons ?? []).some(button => /copier|exporter/i.test(button.label)));
+});
+
+test("unproven memberships and servers remain unknown in the mutual view", async t => {
+    for (const [label, prepare] of [
+        ["own membership missing", f => f.member(ada, {}, otherGuild)],
+        ["wrong guild record", f => { f.server(otherGuild, { id: thirdGuild }); f.member(account, {}, otherGuild); f.member(ada, {}, otherGuild); }],
+        ["contradictory origin membership", f => {
+            f.member(ada, { guild_id: otherGuild });
+            f.member(account, {}, otherGuild);
+            f.member(ada, {}, otherGuild);
+        }],
+        ["other membership pending", f => { f.member(account, {}, otherGuild); f.member(ada, { pending: true }, otherGuild); }]
+    ]) await t.test(label, async sub => {
+        const f = fixture(sub);
+        f.server(otherGuild);
+        f.member(ada);
+        f.profile(ada, { global_name: "Ada" });
+        prepare(f);
+        await f.open();
+        press(f.pages[0], "Serveurs en commun");
+        await tick();
+        const shown = f.pages.at(-1);
+        assert.match(textSections(shown)[0].text, /Aucun membre en commun confirmé dans le cache/);
+        assert.match(textSections(shown)[0].text, /dépend des adhésions connues/);
+        assert.doesNotMatch(JSON.stringify(shown), /Ada/);
+    });
+});
+
+test("refuses an unproven active channel and revokes an open mutual view when proofs change", async t => {
+    for (const when of ["before", "after permission", "after membership", "after channel", "after account"]) await t.test(when, async sub => {
+        const f = fixture(sub);
+        f.server(otherGuild);
+        f.member(account, {}, otherGuild);
+        f.member(ada);
+        f.member(ada, {}, otherGuild);
+        f.profile(ada, { global_name: "Ada" });
+        await f.open();
+        const deny = () => f.activeChannel({ permission_overwrites: [{ id: guild, type: 0, allow: "0", deny: "1024" }] });
+        if (when === "before") deny();
+        press(f.pages[0], "Serveurs en commun");
+        await tick();
+        const shown = f.pages.at(-1);
+        if (when === "before") {
+            assert.match(textSections(shown)[0].text, /Impossible de vérifier le serveur/);
+            assert.doesNotMatch(JSON.stringify(shown), /Ada/);
+            assert.equal(f.queries.length, 2, "no candidate scan without VIEW_CHANNEL");
+            return;
+        }
+        assert.match(JSON.stringify(shown), /Ada/);
+        if (when === "after permission") deny();
+        if (when === "after membership") f.member(account, { deleted: true }, otherGuild);
+        if (when === "after channel") f.place.channelId = ada;
+        if (when === "after account") f.account(otherAccount);
+        f.timers[0].resolve();
+        await tick();
+        assert.equal(shown.revoked, true);
+    });
+});
+
+test("withdraws a mutual result when the active permission changes during discovery", async t => {
+    const gate = Promise.withResolvers();
+    const f = fixture(t, { readGate: (_key, index) => index === 3 ? gate.promise : undefined });
+    f.server(otherGuild);
+    f.member(account, {}, otherGuild);
+    f.member(ada);
+    f.member(ada, {}, otherGuild);
+    f.profile(ada, { global_name: "Membre retardé" });
+    await f.open();
+    press(f.pages[0], "Serveurs en commun");
+    const loading = f.pages.at(-1);
+    await tick();
+    assert.equal(f.queries.length, 3);
+    f.activeChannel({ permission_overwrites: [{ id: account, type: 1, allow: "0", deny: "1024" }] });
+    gate.resolve();
+    await tick();
+    assert.equal(loading.revoked, true);
+    assert.doesNotMatch(JSON.stringify(f.pages), /Membre retardé/);
+});
+
+test("bounds mutual discovery and verifies exact memberships again before showing a later page", async t => {
+    const f = fixture(t, { sorting: "none" });
+    f.server(otherGuild);
+    f.member(account, {}, otherGuild);
+    for (let index = 0; index < 134; index++) {
+        const id = String(923456789012345678n + BigInt(index));
+        f.member(id);
+        f.member(id, {}, otherGuild);
+        f.profile(id, { global_name: "Page membre " + index });
+    }
+    await f.open();
+    press(f.pages[0], "Serveurs en commun");
+    await tick();
+    const first = f.pages.at(-1);
+    assert.match(textSections(first)[0].text, /127 membres en commun.*limite locale/);
+    assert.equal(textSections(first).length, 9);
+    assert.doesNotMatch(JSON.stringify(first), /Page membre 8/);
+    f.member("923456789012345686", { deleted: true }, otherGuild);
+    press(first, "Suivante");
+    await tick();
+    assert.equal(first.revoked, true);
+    assert.doesNotMatch(JSON.stringify(f.pages), /Page membre 8/);
+    const checkedPairs = JSON.parse(f.queries.at(-1).at(-1));
+    assert.equal(checkedPairs.length, 8);
+    assert.deepEqual(checkedPairs[0], ["923456789012345686", otherGuild]);
+});
 
 test("reads only confirmed friends in the chosen guild and projects only needed names", async t => {
     const f = fixture(t);

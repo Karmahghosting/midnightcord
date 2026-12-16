@@ -3,18 +3,19 @@
 import { logCacheKey, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
+import { type MutualContact, readMutualMembers, verifyMutualMembersPage } from "./server-info-mutual-members.mts";
 
 type Place = { account: string; guild: string; channel: string | null; };
 type NativePlace = { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
 type GuildMenu = { target: string; id: string; currentUserId?: string | null; guildId?: string | null; };
-type Contact = { id: string; username?: string; displayName?: string; };
+type Contact = { id: string; username?: string; displayName?: string; mutualGuilds?: string[]; };
 type Feed = { contacts: Contact[]; bounded: boolean; };
 type Section = { type: "text"; title?: string; text: string; }
     | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Page = { revoke(): void; };
-type List = "friends" | "blocked" | "ignored";
-type Selection = { list: List; };
-type Ticket = { place: Place; expiresAt: number; selection?: Selection; page?: Page; };
+type List = "friends" | "blocked" | "ignored" | "mutual";
+type Selection = { list: List; checkingPage?: boolean; };
+type Ticket = { place: Place; expiresAt: number; selection?: Selection; page?: Page; visibleMutuals?: MutualContact[]; };
 type Sort = "username" | "displayname" | "none";
 type Preferences = { enabled?: boolean; sorting?: Sort; };
 
@@ -45,11 +46,12 @@ const maxRelationships = 2_048;
 const maxContacts = 100;
 const pageSize = 8;
 const viewLifetime = 30_000;
-const lists = ["friends", "blocked", "ignored"] as const;
+const lists = ["friends", "blocked", "ignored", "mutual"] as const;
 const listLabels = {
     friends: { button: "Amis", title, singular: "ami", plural: "amis" },
     blocked: { button: "Utilisateurs bloqués", title: "Utilisateurs bloqués dans ce serveur", singular: "utilisateur bloqué", plural: "utilisateurs bloqués" },
-    ignored: { button: "Utilisateurs ignorés", title: "Utilisateurs ignorés dans ce serveur", singular: "utilisateur ignoré", plural: "utilisateurs ignorés" }
+    ignored: { button: "Utilisateurs ignorés", title: "Utilisateurs ignorés dans ce serveur", singular: "utilisateur ignoré", plural: "utilisateurs ignorés" },
+    mutual: { button: "Serveurs en commun", title: "Membres de serveurs en commun", singular: "membre en commun", plural: "membres en commun" }
 };
 const options: { value: Sort; label: string; }[] = [
     { value: "displayname", label: "Nom d’affichage" },
@@ -145,7 +147,15 @@ function sortMode(value: unknown): Sort {
     return value === "username" || value === "none" ? value : "displayname";
 }
 
-async function readContactList(store: MessageLogStores, place: Place, list: List, sorting: Sort): Promise<Feed | undefined> {
+function sortContacts(contacts: Contact[], sorting: Sort) {
+    function sortLabel(contact: Contact) {
+        return sorting === "username" ? contact.username ?? contact.displayName ?? contact.id
+            : contact.displayName ?? contact.username ?? contact.id;
+    }
+    if (sorting !== "none") contacts.sort((a, b) => sortLabel(a).localeCompare(sortLabel(b)) || a.id.localeCompare(b.id));
+}
+
+async function readContactList(store: MessageLogStores, place: Place, list: Exclude<List, "mutual">, sorting: Sort): Promise<Feed | undefined> {
     const rows = await store.sql<{
         kind?: unknown; id?: unknown; username?: unknown; displayName?: unknown; bounded?: unknown;
     }>(contactsInGuildSql, place.account, place.guild, place.guild.padStart(20, "0"), logCacheKey(place.guild, place.account), list);
@@ -161,11 +171,7 @@ async function readContactList(store: MessageLogStores, place: Place, list: List
         if (contacts.length >= maxContacts) continue;
         contacts.push({ id, username: safeProfileName(row.username) ?? undefined, displayName: safeProfileName(row.displayName) ?? undefined });
     }
-    function sortLabel(contact: Contact) {
-        return sorting === "username" ? contact.username ?? contact.displayName ?? contact.id
-            : contact.displayName ?? contact.username ?? contact.id;
-    }
-    if (sorting !== "none") contacts.sort((a, b) => sortLabel(a).localeCompare(sortLabel(b)) || a.id.localeCompare(b.id));
+    sortContacts(contacts, sorting);
     return { contacts, bounded: witness.bounded === 1 };
 }
 
@@ -214,11 +220,25 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
     }
 
     async function expire(ticket: Ticket) {
+        let checking = false;
         try {
-            for (let elapsed = 0; elapsed < viewLifetime && current(ticket); elapsed += 1000) await sleep(1000);
+            for (let elapsed = 0; elapsed < viewLifetime && current(ticket); elapsed += 1000) {
+                await sleep(1000);
+                const contacts = ticket.visibleMutuals;
+                if (!contacts || !current(ticket) || checking) continue;
+                const showing = () => current(ticket) && ticket.visibleMutuals === contacts;
+                checking = true;
+                void verifyMutualMembersPage(cache, ticket.place, contacts, showing).catch(() => false).then(valid => {
+                    if (!valid && showing()) invalidate();
+                }).finally(() => { checking = false; });
+            }
         } finally {
             if (viewing === ticket) invalidate();
         }
+    }
+
+    function membersOnPage(contacts: Contact[], start: number) {
+        return contacts.slice(start, start + pageSize).filter((contact): contact is MutualContact => Boolean(contact.mutualGuilds));
     }
 
     function show(ticket: Ticket, selection: Selection, result: Feed | string, pageIndex = 0) {
@@ -231,7 +251,9 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
         const countLabel = contacts.length === 0 ? `Aucun ${label.singular} confirmé dans le cache de ce serveur.`
             : contacts.length === 1 ? `Un ${label.singular} figure dans le cache de ce serveur.`
             : `${contacts.length} ${label.plural} figurent dans le cache de ce serveur.`;
-        const text = typeof result === "string" ? result : result.bounded ? countLabel + " La recherche a atteint sa limite locale." : countLabel;
+        const note = typeof result !== "string" && result.bounded ? " La recherche a atteint sa limite locale."
+            : selection.list === "mutual" ? " La liste dépend des adhésions connues sur cet appareil." : "";
+        const text = typeof result === "string" ? result : countLabel + note;
         let next: Page | undefined;
         const buttons = lists.filter(list => list !== selection.list).map(list => ({
             label: listLabels[list].button,
@@ -240,14 +262,18 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
         const sections: Section[] = [
             { type: "buttons", buttons },
             { type: "text", text },
-            ...contacts.slice(start, start + pageSize).map(({ id, username, displayName }) => ({
-                type: "text" as const, title: displayName ?? username ?? id, text: username && displayName && username !== displayName ? "@" + username + " · " + id : id
+            ...contacts.slice(start, start + pageSize).map(({ id, username, displayName, mutualGuilds }) => ({
+                type: "text" as const, title: displayName ?? username ?? id,
+                text: mutualGuilds ? `Au moins ${mutualGuilds.length + 1} serveurs en commun confirmés dans le cache.`
+                    : username && displayName && username !== displayName ? "@" + username + " · " + id : id
             }))
         ];
         const pagination = [];
-        const navigate = (label: string, index: number) => ({
-            label, onPress() { if (ticket.page === next) show(ticket, selection, result, index); }
-        });
+        const navigate = (label: string, index: number) => ({ label, onPress() {
+            if (ticket.page !== next) return;
+            if (selection.list !== "mutual") { show(ticket, selection, result, index); return; }
+            void showMutualPage(ticket, selection, result, index, next);
+        } });
         if (pageIndex > 0) pagination.push(navigate("Précédente", pageIndex - 1));
         if (start + pageSize < contacts.length) pagination.push(navigate("Suivante", pageIndex + 1));
         if (pagination.length) sections.push({ type: "buttons", buttons: pagination });
@@ -256,7 +282,23 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
         } catch { invalidate(); return; }
         if (!current(ticket) || ticket.selection !== selection) { next.revoke(); return; }
         ticket.page = next;
+        ticket.visibleMutuals = selection.list === "mutual" && typeof result !== "string" ? membersOnPage(contacts, start) : undefined;
         previous?.revoke();
+    }
+
+    async function showMutualPage(ticket: Ticket, selection: Selection, result: Feed | string, index: number, page?: Page) {
+        if (typeof result === "string") return;
+        const showing = () => current(ticket) && ticket.selection === selection && ticket.page === page;
+        if (!showing() || selection.checkingPage) return;
+        selection.checkingPage = true;
+        try {
+            if (await verifyMutualMembersPage(cache, ticket.place, membersOnPage(result.contacts, index * pageSize), showing)) {
+                show(ticket, selection, result, index);
+                return;
+            }
+        } catch { }
+        finally { selection.checkingPage = false; }
+        if (showing()) invalidate();
     }
 
     async function browse(ticket: Ticket, list: List) {
@@ -271,10 +313,17 @@ export function registerServerInfoFriends(host: Host, defaults: Preferences = {}
             else { invalidate(); ui.toast?.(text); }
         }
         try {
-            const result = await readContactList(cache, ticket.place, list, sortMode(settings.serverInfoFriendsSorting));
+            const sorting = sortMode(settings.serverInfoFriendsSorting);
+            const result = list === "mutual"
+                ? await readMutualMembers(cache, ticket.place, isCurrent)
+                : await readContactList(cache, ticket.place, list, sorting);
             if (!isCurrent()) return;
-            if (result) show(ticket, selection, result);
-            else failure("Impossible de vérifier le serveur dans le cache du compte actif.");
+            if (!result) return failure("Impossible de vérifier le serveur dans le cache du compte actif.");
+            if (list === "mutual") {
+                if (sorting === "none") result.contacts.sort((a, b) => (b.mutualGuilds?.length ?? 0) - (a.mutualGuilds?.length ?? 0));
+                else sortContacts(result.contacts, sorting);
+                await showMutualPage(ticket, selection, result, 0, ticket.page);
+            } else show(ticket, selection, result);
         } catch {
             failure("Impossible de lire cette liste dans le cache du serveur.");
         }
