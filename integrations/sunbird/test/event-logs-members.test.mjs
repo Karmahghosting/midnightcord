@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { registerEventLogsMembers } from "../event-logs-members.mts";
+import { memberHistoryKey, memberHistoryLifetimeMs } from "../event-logs-members-archive.mts";
 import { logCacheKey, messageLogCacheRetryMs } from "../message-log-cache-scope.mts";
 
 const account = "123456789012345678";
@@ -12,25 +13,39 @@ const guild = "223456789012345678";
 const channel = "323456789012345678";
 const member = "423456789012345678";
 const different = "523456789012345678";
+const owner = "623456789012345678";
+const role = "723456789012345678";
 const initial = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const exportTitle = "Exporter les arrivées et départs";
+const savedTitle = "Historique enregistré des arrivées et départs";
+const deleteTitle = "Effacer l’historique des arrivées et départs de ce serveur";
 
-function fixture(t, { input = true, save = true } = {}) {
+function fixture(t, { input = true, save = true, history, accountId = account, guildId = guild, channelId = channel } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     const inserts = {};
-    for (const table of ["meta", "channels", "members"]) {
+    for (const table of ["meta", "channels", "members", "guilds"]) {
         db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID");
         const put = db.prepare("INSERT OR REPLACE INTO " + table + " (k, v) VALUES (?, ?)");
         inserts[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
-    inserts.meta("me", { id: account });
-    inserts.channels(logCacheKey(guild, channel), { id: channel, guild_id: guild, type: 0 });
-    const currentPlace = { currentUserId: account, channelId: channel, guildId: guild };
+    inserts.meta("me", { id: accountId });
+    const setChannel = (patch = {}) => inserts.channels(logCacheKey(guildId, channelId), {
+        id: channelId, guild_id: guildId, type: 0, permission_overwrites: [], ...patch
+    });
+    const setGuildRole = (permissions = "1024") => inserts.guilds(guildId.padStart(20, "0"), {
+        id: guildId, owner_id: owner, roles: [{ id: guildId, permissions: "0" }, { id: role, permissions }]
+    });
+    setChannel();
+    if (history) {
+        setGuildRole();
+        inserts.members(logCacheKey(guildId, accountId), { user_id: accountId, guild_id: guildId, roles: [role] });
+    }
+    const currentPlace = { currentUserId: accountId, channelId, guildId };
     const gateway = { guildMemberAdd: {}, guildMemberRemove: {} };
-    const observers = new Map(), pages = [], waits = [], prompts = [], reads = [], saves = [], toasts = [];
-    const settings = { eventLogsMembersEnabled: false };
+    const observers = new Map(), pages = [], waits = [], prompts = [], reads = [], saves = [], toasts = [], writes = [];
+    const settings = { eventLogsMembersEnabled: false, eventLogsMembersRemember: false };
     let schema, changeAccount, unload, pauseChoice, nextChoice = 0, pauseRead, clock = initial;
     const host = {
         gateway,
@@ -39,6 +54,11 @@ function fixture(t, { input = true, save = true } = {}) {
             observers.set(signal, handler.after);
         },
         settings: { define(spec) { schema = spec; return settings; } },
+        ...(history && { storage: {
+            get(key) { return history.get(key); },
+            set(key, value) { writes.push({ key, value }); history.set(key, value); },
+            delete(key) { writes.push({ key }); history.delete(key); }
+        } }),
         stores: { async sql(query, ...args) {
             const rows = db.prepare(query).all(...args).map(row => ({ ...row }));
             reads.push({ rows, args });
@@ -82,8 +102,14 @@ function fixture(t, { input = true, save = true } = {}) {
     t.after(() => unload());
     const when = () => new Date(clock).toISOString();
     return {
-        module, currentPlace, pages, prompts, reads, waits, saves, toasts, tick, when,
+        module, currentPlace, pages, prompts, reads, waits, saves, toasts, writes, tick, when, setChannel, setGuildRole,
         open() { schema.eventLogsMembersOpen.onPress(); },
+        openSaved() { schema.eventLogsMembersOpenSaved.onPress(); },
+        deleteSaved() { schema.eventLogsMembersDeleteSaved.onPress(); },
+        remember(value = true) {
+            settings.eventLogsMembersRemember = value;
+            schema.eventLogsMembersRemember.onChange();
+        },
         enable(value = true) {
             settings.eventLogsMembersEnabled = value;
             schema.eventLogsMembersEnabled.onChange();
@@ -95,12 +121,12 @@ function fixture(t, { input = true, save = true } = {}) {
         replaceOwner(id) { inserts.meta("me", { id }); },
         changeAccount,
         add(id = member, joinedAt = when(), patch = {}) {
-            inserts.members(logCacheKey(guild, id), { user: { id }, joined_at: joinedAt, ...patch });
+            inserts.members(logCacheKey(guildId, id), { user: { id }, joined_at: joinedAt, ...patch });
         },
-        remove(id = member) { db.prepare("DELETE FROM members WHERE k = ?").run(logCacheKey(guild, id)); },
+        remove(id = member) { db.prepare("DELETE FROM members WHERE k = ?").run(logCacheKey(guildId, id)); },
         notify(kind, patch = {}, ok = true) {
             const signal = kind === "joined" ? gateway.guildMemberAdd : gateway.guildMemberRemove;
-            observers.get(signal)({ guild_id: guild, user: { id: member, global_name: "Membre de test" }, joined_at: when(), ...patch }, ok);
+            observers.get(signal)({ guild_id: guildId, user: { id: member, global_name: "Membre de test" }, joined_at: when(), ...patch }, ok);
         },
         click(label) {
             const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
@@ -451,4 +477,247 @@ test("provides the timeline only with confirmed membership rows from the exact s
     assert.equal(await f.module.timeline(account), undefined);
     f.currentPlace.channelId = different;
     assert.equal(snapshot.current(), false);
+});
+
+test("history needs a fresh opt-in and archives only the verified membership stamp", async t => {
+    const history = new Map(), f = fixture(t, { history });
+    const key = memberHistoryKey(account);
+    f.enable();
+    f.open();
+    await tick();
+    f.remember();
+    f.notify("left");
+    await tick();
+    assert.deepEqual(f.writes, []);
+    f.click("Arrêter et effacer");
+
+    f.choose(1);
+    f.open();
+    await tick();
+    f.notify("left");
+    assert.equal(history.has(key), false);
+    assert.match(f.prompts.at(-1).text, /24 h/);
+    f.choose(0);
+    f.open();
+    await tick();
+    f.advance(1000);
+    f.add();
+    const user = { id: member, global_name: "Membre de test" };
+    f.notify("joined", { user, guild_id: different });
+    f.notify("joined", { user, joined_at: new Date(initial).toISOString() });
+    await tick();
+    assert.deepEqual(f.writes, []);
+    f.waits.at(-1).resolve();
+    await tick();
+    f.notify("joined", { user, content: "Contenu absent de l’archive" });
+    await tick();
+    const expected = { version: 1, accountId: account, guilds: [
+        { guildId: guild, entries: [{ kind: "joined", id: member, at: initial + 1000, joinedAt: initial + 1000 }] }
+    ] };
+    assert.deepEqual(JSON.parse(history.get(key)), expected);
+    f.click("Arrêter le suivi");
+    assert.deepEqual(JSON.parse(history.get(key)), expected);
+
+    const restarted = fixture(t, { history, channelId: different });
+    restarted.advance(2000);
+    restarted.openSaved();
+    await tick();
+    assert.equal(restarted.pages.at(-1).title, savedTitle);
+    assert.deepEqual(restarted.entries().map(row => row.text), ["Membre " + member + "\n2026-12-12T10:00:01.000Z"]);
+    const snapshot = await restarted.module.timeline(account);
+    assert.deepEqual(snapshot.rows, [{ at: initial + 1000, title: "Arrivée confirmée", detail: "Membre " + member }]);
+    restarted.click(exportTitle);
+    await tick();
+    assert.match(restarted.saves[0].text, new RegExp("Arrivée confirmée\\tMembre " + member));
+    assert.doesNotMatch(restarted.saves[0].text, /Membre de test|Contenu absent/);
+});
+
+function historyDocument(guilds, accountId = account) {
+    return JSON.stringify({ version: 1, accountId, guilds });
+}
+
+function savedGuild(guildId = guild, at = initial) {
+    return { guildId, entries: [{ kind: "left", id: member, at }] };
+}
+
+test("saved history is scoped to the selected cache owner, server and page", async t => {
+    const key = memberHistoryKey(account);
+    const original = historyDocument([savedGuild()]);
+    const history = new Map([[key, original]]);
+    const otherAccount = fixture(t, { history, accountId: different });
+    const otherGuild = fixture(t, { history, guildId: different });
+    otherAccount.openSaved();
+    otherGuild.openSaved();
+    await tick();
+    assert.deepEqual(otherAccount.pages, []);
+    assert.deepEqual(otherGuild.pages, []);
+
+    const f = fixture(t, { history });
+    f.openSaved();
+    await tick();
+    const page = f.pages.at(-1);
+    const snapshot = await f.module.timeline(account);
+    const exportGate = Promise.withResolvers();
+    f.deferChoice(exportGate.promise);
+    f.click(exportTitle);
+    await tick();
+    f.changeAccount(different);
+    exportGate.resolve(0);
+    await tick();
+    assert.equal(page.revoked, true);
+    assert.deepEqual(f.saves, []);
+    assert.equal(snapshot.current(), false);
+    assert.equal(history.get(key), original);
+
+    f.changeAccount(account);
+    f.openSaved();
+    await tick();
+    const deletionGate = Promise.withResolvers();
+    f.deferChoice(deletionGate.promise);
+    f.click(deleteTitle);
+    await tick();
+    f.pages.at(-1).onClose();
+    deletionGate.resolve(0);
+    await tick();
+    assert.equal(history.get(key), original);
+    f.replaceOwner(different);
+    f.openSaved();
+    await tick();
+    assert.equal(f.pages.length, 2);
+});
+
+test("archive scope requires an effective visible role and revokes an open page if access is lost", async t => {
+    const key = memberHistoryKey(account), original = historyDocument([savedGuild()]);
+    const history = new Map([[key, original]]);
+    const f = fixture(t, { history });
+    f.setGuildRole("0");
+    f.openSaved();
+    await tick();
+    assert.deepEqual(f.pages, []);
+    f.setGuildRole();
+    f.setChannel({ hidden: true });
+    f.openSaved();
+    await tick();
+    assert.deepEqual(f.pages, []);
+    f.setChannel();
+    f.openSaved();
+    await tick();
+    const saved = f.pages.at(-1);
+    const snapshot = await f.module.timeline(account);
+    assert.equal(await snapshot.verify(), true);
+    f.setChannel({ permission_overwrites: [{ id: role, type: 0, allow: "0", deny: "1024" }] });
+    f.advance(5000);
+    f.waits.at(-1).resolve();
+    await tick();
+    assert.equal(saved.revoked, true);
+    assert.equal(await snapshot.verify(), false);
+    assert.equal(history.get(key), original);
+
+    f.setChannel();
+    f.enable();
+    f.remember();
+    f.open();
+    await tick();
+    f.setGuildRole("0");
+    f.advance(1000);
+    f.notify("left", { user: { id: different } });
+    await tick();
+    f.click("Actualiser");
+    assert.equal(f.entries()[0].title, "Départ ou retrait");
+    assert.equal(history.get(key), original);
+    assert.deepEqual(f.writes, []);
+});
+
+test("deletion rechecks the confirmation and the exact archive while keeping other servers", async t => {
+    const key = memberHistoryKey(account);
+    const sibling = savedGuild(different);
+    const original = historyDocument([savedGuild(), sibling]);
+    const history = new Map([[key, original]]);
+    const f = fixture(t, { history });
+    f.enable();
+    f.remember();
+    f.open();
+    await tick();
+
+    f.choose(1);
+    f.deleteSaved();
+    await tick();
+    assert.equal(history.get(key), original);
+    const gate = Promise.withResolvers();
+    f.deferChoice(gate.promise);
+    f.deleteSaved();
+    await tick();
+    const newer = historyDocument([savedGuild(guild, initial + 1000), sibling]);
+    history.set(key, newer);
+    gate.resolve(0);
+    await tick();
+    assert.equal(history.get(key), newer);
+    assert.deepEqual(f.writes, []);
+
+    f.choose(0);
+    f.deleteSaved();
+    await tick();
+    const remaining = history.get(key);
+    assert.deepEqual(JSON.parse(remaining).guilds, [sibling]);
+    assert.equal(f.hasButton("Arrêter et effacer"), true);
+    f.advance(2000);
+    f.add();
+    f.notify("joined");
+    await tick();
+    f.click("Actualiser");
+    assert.equal(f.entries()[0].title, "Arrivée confirmée");
+    assert.equal(history.get(key), remaining);
+    assert.equal(f.writes.length, 1);
+});
+
+test("reopening removes expired stamps and each account keeps eight servers and 48 stamps per server", async t => {
+    const key = memberHistoryKey(account);
+    const recentlyExpired = { kind: "left", id: member, at: initial - memberHistoryLifetimeMs };
+    const oldGuilds = Array.from({ length: 8 }, (_, index) =>
+        savedGuild(String(700000000000000000n + BigInt(index)), initial - 1000 - index));
+    oldGuilds[0].entries.push(recentlyExpired);
+    const history = new Map([[key, historyDocument(oldGuilds)]]);
+    const f = fixture(t, { history });
+    f.enable();
+    f.remember();
+    f.open();
+    await tick();
+    assert.deepEqual(JSON.parse(history.get(key)).guilds[0].entries, oldGuilds[0].entries.slice(0, 1));
+    for (let index = 1; index <= 50; index++) {
+        f.advance(1000);
+        f.notify("left", { user: { id: String(800000000000000000n + BigInt(index)) } });
+        await tick();
+    }
+    const { guilds } = JSON.parse(history.get(key));
+    assert.deepEqual(guilds.map(server => server.guildId), [guild, ...oldGuilds.slice(0, 7).map(server => server.guildId)]);
+    assert.deepEqual(guilds[0].entries.map(({ id }) => id),
+        Array.from({ length: 48 }, (_, index) => String(800000000000000050n - BigInt(index))));
+    f.advance(memberHistoryLifetimeMs);
+    f.openSaved();
+    await tick();
+    assert.equal(history.has(key), false);
+    assert.equal(f.pages.length, 1);
+});
+
+test("malformed or foreign archive data fails closed without overwriting the record", async t => {
+    const key = memberHistoryKey(account);
+    const guildWithExtraField = savedGuild();
+    guildWithExtraField.entries[0].content = "invalid";
+    for (const original of [historyDocument([guildWithExtraField]), historyDocument([savedGuild()], different)]) {
+        const history = new Map([[key, original]]);
+        const f = fixture(t, { history });
+        f.openSaved();
+        await tick();
+        assert.deepEqual(f.pages, []);
+        f.enable();
+        f.remember();
+        f.open();
+        await tick();
+        f.notify("left");
+        await tick();
+        f.click("Actualiser");
+        assert.equal(f.entries()[0].title, "Départ ou retrait");
+        assert.equal(history.get(key), original);
+        assert.deepEqual(f.writes, []);
+    }
 });
