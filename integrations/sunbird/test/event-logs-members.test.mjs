@@ -21,6 +21,7 @@ const copyTitle = "Copier l’identifiant d’un membre";
 const exportTitle = "Exporter les arrivées et départs";
 const savedTitle = "Historique enregistré des arrivées et départs";
 const deleteTitle = "Effacer l’historique des arrivées et départs de ce serveur";
+const clearFilterTitle = "Effacer les événements du filtre";
 
 function fixture(t, { input = true, save = true, copy = false, history, accountId = account, guildId = guild, channelId = channel } = {}) {
     const db = new DatabaseSync(":memory:");
@@ -542,6 +543,90 @@ function historyDocument(guilds, accountId = account) {
 function savedGuild(guildId = guild, at = initial) {
     return { guildId, entries: [{ kind: "left", id: member, at }] };
 }
+
+test("the saved membership journal clears only its confirmed filter across all pages", async t => {
+    const key = memberHistoryKey(account);
+    const joins = Array.from({ length: 8 }, (_, index) => {
+        const id = String(900000000000000000n + BigInt(index)), at = initial - 1000 - index;
+        return { kind: "joined", id, at, joinedAt: at };
+    });
+    const otherJoin = { kind: "joined", id: different, at: initial - 2_000, joinedAt: initial - 2_000 };
+    const departure = { kind: "left", id: joins[0].id, at: initial };
+    const sibling = savedGuild(different);
+    const original = historyDocument([{ guildId: guild, entries: [departure, ...joins, otherJoin] }, sibling]);
+    const history = new Map([[key, original]]);
+    const f = fixture(t, { history });
+    f.enable();
+    f.remember();
+    f.open();
+    await tick();
+    assert.equal(f.hasButton(clearFilterTitle), false);
+    f.openSaved();
+    await tick();
+    assert.equal(f.hasButton(clearFilterTitle), false);
+    f.choose(1);
+    f.click("Filtrer · Tous");
+    await tick();
+    f.searchInput().onSubmit("900000");
+    await tick();
+    assert.equal(f.entries().length, 6);
+    assert.equal(f.hasButton("Plus anciens"), true);
+    f.choose(0);
+    f.click(clearFilterTitle);
+    await tick();
+    assert.match(f.prompts.at(-1).text, /8 événements de ce filtre/u);
+    assert.deepEqual(JSON.parse(history.get(key)).guilds, [{ guildId: guild, entries: [departure, otherJoin] }, sibling]);
+    assert.deepEqual(f.entries(), []);
+    assert.equal(f.hasButton(deleteTitle), true);
+    assert.equal(f.hasButton(clearFilterTitle), false);
+    f.click("Effacer la recherche");
+    await tick();
+    assert.deepEqual(f.entries().map(row => row.title), ["Arrivée confirmée"]);
+
+    f.advance(1000);
+    f.notify("left");
+    await tick();
+    assert.equal(f.writes.length, 2, "recording still accepts subsequent verified events");
+    assert.deepEqual(JSON.parse(history.get(key)).guilds, [{ guildId: guild, entries: [
+        { kind: "left", id: member, at: initial + 1000 }, departure, otherJoin
+    ] }, sibling]);
+});
+
+test("saved filter erasure is revoked by cancellation, stale pages, archive changes or lost access", async t => {
+    const key = memberHistoryKey(account);
+    const { entries } = savedGuild();
+    const join = { kind: "joined", id: different, at: initial - 1000, joinedAt: initial - 1000 };
+    const original = historyDocument([{ guildId: guild, entries: [...entries, join] }, savedGuild(different)]);
+    for (const reason of ["cancel", "closed", "searched", "navigation", "account", "role", "concurrent archive"]) {
+        await t.test(reason, async subtest => {
+            const history = new Map([[key, original]]);
+            const f = fixture(subtest, { history });
+            f.openSaved();
+            await tick();
+            f.searchInput().onSubmit(member);
+            await tick();
+            assert.equal(f.entries().length, 1);
+            const decision = Promise.withResolvers();
+            f.deferChoice(decision.promise);
+            f.click(clearFilterTitle);
+            await tick();
+            assert.match(f.prompts.at(-1).text, /l’événement de ce filtre/u);
+            const replacement = historyDocument([{ guildId: guild, entries: [join] }, savedGuild(different)]);
+            if (reason === "closed") f.pages.at(-1).onClose();
+            else if (reason === "searched") {
+                f.searchInput().onSubmit(different);
+                await tick();
+            } else if (reason === "navigation") f.currentPlace.channelId = different;
+            else if (reason === "account") f.changeAccount(different);
+            else if (reason === "role") f.setGuildRole("0");
+            else if (reason === "concurrent archive") history.set(key, replacement);
+            decision.resolve(reason === "cancel" ? 1 : 0);
+            await tick();
+            assert.deepEqual(f.writes, []);
+            assert.equal(history.get(key), reason === "concurrent archive" ? replacement : original);
+        });
+    }
+});
 
 test("the member ID selector copies only one choice from the visible page and current search", async t => {
     const f = fixture(t, { copy: true });

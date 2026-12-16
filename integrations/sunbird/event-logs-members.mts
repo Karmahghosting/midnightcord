@@ -64,6 +64,7 @@ interface Host {
 const title = "Journal des arrivées et départs";
 const savedTitle = "Historique enregistré des arrivées et départs";
 const deleteTitle = "Effacer l’historique des arrivées et départs de ce serveur";
+const clearFilterTitle = "Effacer les événements du filtre";
 const lifetime = 30 * 60_000;
 const pageSize = 6;
 const maxPending = 8;
@@ -314,6 +315,40 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         } finally { copyInFlight = false; }
     }
 
+    async function clearSavedFilter(expected: SavedJournal, entries: readonly Member[], stillShown: () => boolean, refresh: () => void) {
+        if (!savedStorage || archiveRequest || !stillShown()) return;
+        const request = archiveRequest = {};
+        const selected = new Set(entries);
+        const stillSelected = () => archiveRequest === request && stillShown() && entries.every(entry => expected.entries.includes(entry));
+        const { scope } = expected;
+        try {
+            if (!await verifySaved(expected) || !stillSelected()) return;
+            const choice = await ask({
+                title: clearFilterTitle,
+                text: `Supprimer ${selected.size === 1 ? "l’événement de ce filtre" : `les ${selected.size} événements de ce filtre`} dans l’historique enregistré de ce serveur ?`,
+                options: ["Effacer les événements du filtre", "Annuler"]
+            });
+            if (choice !== 0 || !stillSelected() || !await verifySaved(expected) || !stillSelected()) return;
+            const original = expected.original;
+            const archive = readMemberHistory(original, scope.accountId, now());
+            const server = archive?.guilds.find(guild => guild.guildId === scope.guildId);
+            if (!archive || !server) return;
+            const keys = new Set(entries.map(memberStampKey));
+            const remaining = server.entries.filter(entry => !keys.has(memberStampKey(entry)));
+            if (!remaining.length || server.entries.length - remaining.length !== keys.size) return;
+            const guilds = archive.guilds.map(guild => guild === server ? { ...guild, entries: remaining } : guild);
+            const result = writeMemberHistory(savedStorage, scope.accountId, archive, guilds, stillSelected);
+            if (journal?.archive?.original === original && sameLogScope(journal.scope, scope)) journal.archive = result;
+            if (result.original === undefined) return forget(expected);
+            expected.original = result.original;
+            expected.entries = expected.entries.filter(entry => !selected.has(entry));
+            refresh();
+            if (current(expected)) ui.toast?.("Les événements du filtre ont été effacés de l’historique enregistré.");
+        } catch {
+            if (stillShown()) ui.toast?.("Impossible d’effacer les événements du filtre.");
+        } finally { if (archiveRequest === request) archiveRequest = undefined; }
+    }
+
     function show(expected: OpenJournal, requestedPage = 0, query = "") {
         if (!current(expected)) return;
         close();
@@ -383,6 +418,11 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
             label: exportTitle, onPress() { if (!ticket.filtering) void exportEntries(expected, entries, stillShown); }
         });
         if (expected.kind === "saved") {
+            if (entries.length && entries.length < expected.entries.length) actions.push({
+                label: clearFilterTitle, onPress() {
+                    if (!ticket.filtering) void clearSavedFilter(expected, entries, stillShown, () => show(expected, page, query));
+                }
+            });
             actions.push({ label: deleteTitle, onPress() { if (stillShown()) void manageArchive("delete", stillShown); } });
             if (journal && current(journal)) actions.push({
                 label: "Revenir au suivi en cours", onPress() {
