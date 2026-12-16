@@ -11,8 +11,10 @@ import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
 
 export type DiscordBridgeMessage = { id: string; authorId: string; text: string; };
+type ChannelContext = { type: 0 | 1 | 3; name: string | null; };
+type DiscordBridgeSnapshot = { messages: DiscordBridgeMessage[]; channel?: ChannelContext; };
 type Witness = CachedChannelPermissions & { fingerprint: unknown; };
-type MessageRow = { verified: unknown; id: unknown; authorId: unknown; content: unknown; };
+type MessageRow = { verified: unknown; id: unknown; authorId: unknown; content: unknown; channelType?: unknown; channelName?: unknown; };
 
 const maxMessages = 20;
 const maxCandidateRows = 80;
@@ -20,6 +22,7 @@ const maxRecipients = 32;
 const maxSourceLength = 4_096;
 const maxSourceBytes = maxSourceLength * 4;
 const maxPreviewLength = 240;
+const maxChannelNameLength = 100;
 const maxFingerprintLength = 128 * 1024;
 const readPermissions = (1n << 10n) | (1n << 16n); // VIEW_CHANNEL and READ_MESSAGE_HISTORY
 const hiddenChannel = 1 << 17;
@@ -86,7 +89,7 @@ const privateWitness = verifiedPrivateLogChannel + `, private_channel AS (
         AND (SELECT COUNT(DISTINCT id) FROM peers) = JSON_ARRAY_LENGTH(recipients)
 )`;
 
-function messageSql(privateChannel: boolean) {
+function messageSql(privateChannel: boolean, includeChannelContext = false) {
     const witness = privateChannel ? privateWitness : guildWitness + `, admitted AS (
         SELECT 0 AS kind FROM guild_witness WHERE fingerprint = ?7
     )`;
@@ -96,6 +99,10 @@ function messageSql(privateChannel: boolean) {
         : `(JSON_EXTRACT(doc, '$.guild_id') IS NULL OR JSON_EXTRACT(doc, '$.guild_id') = ?4)`;
     const lower = privateChannel ? "?5" : "?8";
     const upper = privateChannel ? "?6" : "?9";
+    const context = includeChannelContext ? `, admitted.kind AS channelType,
+        CASE WHEN admitted.kind IN (0, 3) AND JSON_TYPE(channel.doc, '$.name') = 'text'
+            AND LENGTH(CAST(JSON_EXTRACT(channel.doc, '$.name') AS BLOB)) <= ${maxChannelNameLength * 4}
+            THEN JSON_EXTRACT(channel.doc, '$.name') END AS channelName` : "";
     return witness + `, recent AS MATERIALIZED (
         SELECT k, ${logCacheDocument} AS doc FROM messages
         WHERE k >= ${lower} AND k < ${upper} AND LENGTH(k) = 41 AND SUBSTR(k, 22) NOT GLOB '*[^0-9]*'
@@ -125,12 +132,15 @@ function messageSql(privateChannel: boolean) {
         WHERE ${snowflake("id")} AND ${snowflake("authorId")} AND ${inScope}
         ORDER BY k DESC LIMIT ${maxMessages}
     )
-    SELECT 1 AS verified, NULL AS id, NULL AS authorId, NULL AS content FROM admitted
-    UNION ALL SELECT 0, id, authorId, content FROM eligible`;
+    SELECT 1 AS verified, NULL AS id, NULL AS authorId, NULL AS content${context}
+    FROM admitted${includeChannelContext ? " CROSS JOIN channel" : ""}
+    UNION ALL SELECT 0, id, authorId, content${includeChannelContext ? ", NULL, NULL" : ""} FROM eligible`;
 }
 
 const guildMessagesSql = messageSql(false);
 const privateMessagesSql = messageSql(true);
+const guildSnapshotSql = messageSql(false, true);
+const privateSnapshotSql = messageSql(true, true);
 
 const control = /[\p{Cc}\p{Cf}\p{Surrogate}\u2028\u2029]/gu;
 const localCredential = /\b(?:mcdb1\.[a-f\d]{32}\.[a-f\d]{64}|(?:mcc1-|mc1\.|mct1\.|mct-link\.|mcl[12]\.)[a-z\d_-]{22,})/iu;
@@ -142,7 +152,7 @@ function hasSecrets(text: string) {
     return secrets === "tooLong" || secrets.length > 0 || localCredential.test(text) || sessionCredential.test(text);
 }
 
-function safeText(value: unknown) {
+function safeText(value: unknown, limit = maxPreviewLength) {
     if (typeof value !== "string" || value.length > maxSourceLength) return;
     const folded = value.normalize("NFKC");
     const compact = folded.replace(control, "");
@@ -154,18 +164,21 @@ function safeText(value: unknown) {
         .replace(/%2f/giu, "/").replace(/%2e/giu, ".").replace(/%3a/giu, ":");
     if (linkLike.test(text) || linkLike.test(routes) || /\/(?:ephemeral-)?attachments\//iu.test(routes)) return "[lien masqué]";
     const preview = text.replace(/<[@#][!&]?[1-9]\d{16,19}>/gu, "[mention masquée]");
-    if (preview.length <= maxPreviewLength) return preview;
-    return preview.slice(0, maxPreviewLength - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+    if (preview.length <= limit) return preview;
+    return preview.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
-export async function readDiscordBridgeMessages(stores: MessageLogStores, scope: MessageLogPlace): Promise<DiscordBridgeMessage[] | undefined> {
+export async function readDiscordBridgeSnapshot(
+    stores: MessageLogStores, scope: MessageLogPlace, includeChannelContext = false
+): Promise<DiscordBridgeSnapshot | undefined> {
     const args = logScopeArgs(scope, true);
     if (!args) return;
     const prefix = scope.channelId.padStart(20, "0");
     try {
         let rows: MessageRow[];
         if (scope.guildId === null) {
-            rows = await stores.sql<MessageRow>(privateMessagesSql, ...args, prefix + ":", prefix + ";");
+            rows = await stores.sql<MessageRow>(includeChannelContext ? privateSnapshotSql : privateMessagesSql,
+                ...args, prefix + ":", prefix + ";");
         } else {
             const guild = { ...scope, guildId: scope.guildId };
             const membership = [guild.guildId.padStart(20, "0"), logCacheKey(guild.guildId, guild.accountId)];
@@ -175,10 +188,17 @@ export async function readDiscordBridgeMessages(stores: MessageLogStores, scope:
             const permissions = effectiveCachedPermissions(guild, witness);
             if (permissions === undefined || (permissions & readPermissions) !== readPermissions
                 || typeof witness.fingerprint !== "string" || witness.fingerprint.length > maxFingerprintLength) return;
-            rows = await stores.sql<MessageRow>(guildMessagesSql, ...args, ...membership, witness.fingerprint, prefix + ":", prefix + ";");
+            rows = await stores.sql<MessageRow>(includeChannelContext ? guildSnapshotSql : guildMessagesSql,
+                ...args, ...membership, witness.fingerprint, prefix + ":", prefix + ";");
         }
         const [proof, ...messages] = rows;
         if (proof?.verified !== 1 || proof.id !== null || proof.authorId !== null || proof.content !== null || messages.length > maxMessages) return;
+        let channel: ChannelContext | undefined;
+        if (includeChannelContext) {
+            const type = proof.channelType;
+            if (type !== 0 && type !== 1 && type !== 3 || (scope.guildId === null) === (type === 0)) return;
+            channel = { type, name: type === 1 ? null : safeText(proof.channelName, maxChannelNameLength) ?? null };
+        }
         const result: DiscordBridgeMessage[] = [];
         const seen = new Set<string>();
         for (const { verified, id, authorId, content } of messages) {
@@ -187,7 +207,12 @@ export async function readDiscordBridgeMessages(stores: MessageLogStores, scope:
             const text = safeText(content);
             if (text) result.push({ id, authorId, text });
         }
-        return result.sort((left, right) => right.id.length - left.id.length
+        result.sort((left, right) => right.id.length - left.id.length
             || (left.id === right.id ? 0 : left.id < right.id ? 1 : -1));
+        return { messages: result, ...(channel && { channel }) };
     } catch { }
+}
+
+export async function readDiscordBridgeMessages(stores: MessageLogStores, scope: MessageLogPlace): Promise<DiscordBridgeMessage[] | undefined> {
+    return (await readDiscordBridgeSnapshot(stores, scope))?.messages;
 }

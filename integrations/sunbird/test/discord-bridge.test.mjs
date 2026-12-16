@@ -108,6 +108,50 @@ test("native settings pair only after enablement and explicit confirmation of th
     assert.equal(f.calls.length, 2);
 });
 
+test("only the chosen tagged pairing queries channel context and uses an extended frame", async t => {
+    for (const [choice, starts, includesContext] of [[0, true, true], [1, true, false], [2, false, false]]) {
+        await t.test("confirmation " + choice, async () => {
+            const f = fixture({ enabled: true, read: query => [
+                query.includes("AS channelType") ? { ...proof, channelType: 3, channelName: "Équipe" } : proof,
+                initialMessage
+            ] });
+            f.open();
+            await f.submit(code + ".ctx");
+            assert.deepEqual(f.sheets[0].options, ["Partager les extraits et le titre du salon", "Partager seulement les extraits", "Annuler"]);
+            assert.deepEqual(f.loads, []);
+            assert.deepEqual(f.reads, []);
+            assert.deepEqual(f.calls, []);
+            await f.choose(choice);
+            assert.equal(f.loads.length, Number(starts));
+            assert.equal(f.reads.length, Number(starts));
+            assert.equal(f.calls.length, Number(starts));
+            if (!starts) return;
+
+            assert.equal(f.reads[0][0].includes("AS channelType"), includesContext);
+            assert.equal(f.calls[0].version, includesContext ? 2 : 1);
+            if (includesContext) assert.deepEqual(f.calls[0].channel, { type: 3, name: "Équipe" });
+            else assert.equal(Object.hasOwn(f.calls[0], "channel"), false);
+            f.stop();
+            assert.equal(f.calls[1].version, 1);
+            assert.equal(f.calls[1].expiresAt, 0);
+            assert.equal(Object.hasOwn(f.calls[1], "channel"), false);
+        });
+    }
+});
+
+test("an account switch during the approved context lookup prevents transmission", async () => {
+    const pending = Promise.withResolvers();
+    const f = fixture({ enabled: true, read: () => pending.promise });
+    f.open();
+    await f.submit(code + ".ctx");
+    await f.choose();
+    assert.equal(f.reads.length, 1);
+    f.move({ currentUserId: "523456789012345678", channelId: channel }, true);
+    pending.resolve([{ ...proof, channelType: 3, channelName: "Équipe" }, initialMessage]);
+    await setImmediate();
+    assert.deepEqual(f.calls, []);
+});
+
 test("the verified latest messages refresh only while the same scope and time window remain active", async () => {
     let count = 0;
     const f = fixture({ enabled: true, read: () => [proof, { ...initialMessage, content: "Dernier message " + ++count }] });

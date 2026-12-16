@@ -45,11 +45,11 @@ async function publish(code, payload) {
     assert.equal(Buffer.concat(output).toString(), "ok");
 }
 
-test("the Windows DLL can publish and revoke the current salon through the actual MCP companion", {
+for (const channelContext of [false, true]) test("the Windows DLL publishes and revokes " + (channelContext ? "optional channel context" : "the ordinary channel share"), {
     skip: process.platform !== "win32" || !library,
     timeout: 12_000
 }, async () => {
-    const companion = await startDiscordBridgeCompanion();
+    const companion = await startDiscordBridgeCompanion({ channelContext });
     try {
         let id = 0;
         const request = (method, params) => companion.handle({ jsonrpc: "2.0", id: ++id, method, params });
@@ -62,6 +62,8 @@ test("the Windows DLL can publish and revoke the current salon through the actua
         const guildId = "323456789012345678";
         const message = { id: "423456789012345678", authorId: "523456789012345678", text: "Essai chiffré" };
         const scope = { version: 1, accountId, channelId, guildId };
+        const code = channelContext ? companion.pairingCode.slice(0, -4) : companion.pairingCode;
+        const extra = channelContext ? { version: 2, channel: { type: 0, name: "Essai de contexte" } } : {};
         const waitForShared = async expected => {
             for (let attempt = 0; attempt < 30; attempt++) {
                 if (call("get_status", {}).shared === expected) return;
@@ -71,13 +73,16 @@ test("the Windows DLL can publish and revoke the current salon through the actua
         };
         assert.equal(call("get_status", {}).shared, false);
         const issuedAt = Date.now();
-        await publish(companion.pairingCode, { ...scope, issuedAt, expiresAt: issuedAt + 6500, messages: [message] });
+        await publish(code, { ...scope, ...extra, issuedAt, expiresAt: issuedAt + 6500, messages: [message] });
         await waitForShared(true);
         assert.deepEqual(call("read_messages", { channel_id: channelId }).messages,
             [{ id: message.id, author_id: message.authorId, text: message.text }]);
         assert.equal(call("read_messages", { channel_id: "623456789012345678" }).error, "scope_mismatch");
-        await publish(companion.pairingCode, { ...scope, issuedAt: Date.now(), expiresAt: 0, messages: [] });
+        if (channelContext) assert.deepEqual(call("get_channel", { channel_id: channelId }).channel,
+            { id: channelId, guild_id: guildId, type: 0, name: "Essai de contexte" });
+        await publish(code, { ...scope, issuedAt: Date.now(), expiresAt: 0, messages: [] });
         await waitForShared(false);
+        if (channelContext) assert.equal(call("get_channel", { channel_id: channelId }).error, "no_session");
     } finally {
         await companion.close();
     }

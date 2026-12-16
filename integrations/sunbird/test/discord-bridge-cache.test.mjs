@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { readDiscordBridgeMessages } from "../discord-bridge-cache.mts";
+import { readDiscordBridgeMessages, readDiscordBridgeSnapshot } from "../discord-bridge-cache.mts";
 import { logCacheKey } from "../message-log-cache-scope.mts";
 
 const accountId = "123456789012345678";
@@ -95,6 +95,35 @@ test("reads only the latest twenty eligible text records from the exact selected
     assert.doesNotMatch(JSON.stringify(rows), /AUTRE |INÉLIGIBLE/u);
     assert.equal(f.calls.length, 2);
     assert.deepEqual(f.calls[1].args.slice(-2), [channelId.padStart(20, "0") + ":", channelId.padStart(20, "0") + ";"]);
+});
+
+test("projects the bounded title only from a proved current channel and only when requested", async t => {
+    const f = fixture(t);
+    const title = "Les archives";
+    f.channel(scope, { name: title, topic: "Sujet hors partage" });
+    f.channel({ ...scope, channelId: otherChannel }, { name: "Autre salon privé" });
+
+    assert.deepEqual(await f.read(), []);
+    assert.deepEqual(f.calls[1].rows.map(row => ({ ...row })), [{ verified: 1, id: null, authorId: null, content: null }]);
+    assert.deepEqual(await readDiscordBridgeSnapshot(f.stores, scope, true), { messages: [], channel: { type: 0, name: title } });
+    f.channel(scope, { name: "mcdb1." + "a".repeat(32) + "." + "b".repeat(64) + ".ctx" });
+    assert.deepEqual(await readDiscordBridgeSnapshot(f.stores, scope, true), {
+        messages: [], channel: { type: 0, name: "[donnée sensible masquée]" }
+    });
+
+    f.guild("1024");
+    assert.equal(await readDiscordBridgeSnapshot(f.stores, scope, true), undefined);
+});
+
+test("does not derive private conversation titles from recipients", async t => {
+    const f = fixture(t);
+    f.channel(dm, { name: "Nom individuel", recipients: [{ id: peer, username: "Ne pas transmettre" }] });
+    assert.deepEqual(await readDiscordBridgeSnapshot(f.stores, dm, true), { messages: [], channel: { type: 1, name: null } });
+    const recipients = [{ id: peer, username: "Ne pas transmettre" }, { id: outsider, username: "Ne pas transmettre non plus" }];
+    f.channel(dm, { type: 3, recipients });
+    assert.deepEqual(await readDiscordBridgeSnapshot(f.stores, dm, true), { messages: [], channel: { type: 3, name: null } });
+    f.channel(dm, { type: 3, name: "Équipe", recipients });
+    assert.deepEqual(await readDiscordBridgeSnapshot(f.stores, dm, true), { messages: [], channel: { type: 3, name: "Équipe" } });
 });
 
 test("requires current foreground cache ownership and both effective guild permissions before reading text", async t => {

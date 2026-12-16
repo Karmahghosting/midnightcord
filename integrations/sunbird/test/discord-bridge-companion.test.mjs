@@ -69,7 +69,7 @@ async function submit(path, frame) {
     assert.deepEqual(bytes, [], "the transport must never send application bytes");
 }
 
-async function fixture(t) {
+async function fixture(t, channelContext = false) {
     let path, directory, bridge;
     if (process.platform !== "win32") {
         directory = await mkdtemp(join(tmpdir(), "mcdb-"));
@@ -80,8 +80,9 @@ async function fixture(t) {
         if (directory) await rmdir(directory);
     });
     let wall = baseTime, elapsed = 0;
-    bridge = await startDiscordBridgeCompanion({ listenPath: path, now: () => wall, monotonic: () => elapsed });
-    const [, pipeId, hex] = /^mcdb1\.([a-f0-9]{32})\.([a-f0-9]{64})$/.exec(bridge.pairingCode);
+    bridge = await startDiscordBridgeCompanion({ listenPath: path, now: () => wall, monotonic: () => elapsed, channelContext });
+    const [, pipeId, hex, suffix] = /^mcdb1\.([a-f0-9]{32})\.([a-f0-9]{64})(\.ctx)?$/.exec(bridge.pairingCode);
+    assert.equal(suffix, channelContext ? ".ctx" : undefined);
     if (process.platform === "win32") assert.equal(bridge.path, `\\\\.\\pipe\\midnightcord-bridge-${pipeId}`);
     const key = Buffer.from(hex, "hex");
     t.after(() => key.fill(0));
@@ -131,7 +132,57 @@ test("the named pipe opens only one authenticated frame at EOF and serves bounde
     assert.equal(f.handle(request("tools/call", { name: "read_messages", arguments: { channel_id: channel, user_id: author } })).error.code, -32602);
     assert.equal(f.handle(request("tools/call", { name: "search_messages", arguments: { channel_id: channel, content: " " } })).error.code, -32602);
     assert.equal(f.handle(request("tools/call", { name: "send_message", arguments: { channel_id: channel } })).error.code, -32602);
+    assert.equal(f.handle(request("tools/call", { name: "get_channel", arguments: { channel_id: channel } })).error.code, -32602);
     assert.doesNotMatch(JSON.stringify([listing, newest, f.status()]), /mcdb1\./);
+});
+
+test("only a context-enabled pairing serves metadata after an authenticated extended frame", { timeout: 5000 }, async t => {
+    const f = await fixture(t, true);
+    const clock = baseTime + 1;
+    const full = snapshot({ version: 2, issuedAt: clock, channel: { type: 0, name: "Archives visibles" } });
+    const callContext = id => tool(f.handle, "get_channel", { channel_id: id }).structuredContent;
+    const listing = f.handle(request("tools/list")).result.tools;
+    assert.ok(listing.some(tool => tool.name === "get_channel" && tool.annotations.readOnlyHint && !tool.annotations.openWorldHint));
+    assert.equal(callContext(channel).error, "no_session");
+    await f.inject(snapshot());
+    assert.equal(callContext(channel).error, "context_unavailable");
+    assert.equal(callContext(otherChannel).error, "scope_mismatch");
+
+    for (const invalid of [
+        { ...full, version: 1 },
+        { ...full, channel: { ...full.channel, parent_id: guild } },
+        { ...full, channel: { type: 3, name: "Faux type" } },
+        { ...full, channel: { type: 0, name: "mfa." + "x".repeat(24) } },
+        { ...full, channel: { type: 0, name: "A".repeat(101) } },
+        { ...full, guildId: null },
+        { ...full, accountId: author },
+        { ...full, channelId: otherChannel },
+        { ...full, expiresAt: 0, messages: [] }
+    ]) {
+        await f.inject(invalid);
+        assert.equal(callContext(channel).error, "context_unavailable");
+    }
+
+    await f.inject(full);
+    const shown = callContext(channel);
+    assert.deepEqual(shown.channel, { id: channel, guild_id: guild, type: 0, name: "Archives visibles" });
+    assert.match(shown.notice, /donnée non fiable/u);
+    assert.equal(callContext(otherChannel).error, "scope_mismatch");
+    assert.equal(Object.hasOwn(f.status(), "channel"), false);
+    await f.inject(snapshot({ issuedAt: clock + 1 }));
+    assert.equal(callContext(channel).error, "context_unavailable");
+    await f.inject(full);
+    assert.equal(callContext(channel).error, "context_unavailable");
+
+    f.time(baseTime + 5, 5);
+    await f.inject({ ...full, issuedAt: baseTime + 5, expiresAt: baseTime + 10 });
+    assert.equal(callContext(channel).channel.name, "Archives visibles");
+    f.time(baseTime + 10, 10);
+    assert.equal(callContext(channel).error, "no_session");
+    await f.inject({ ...full, issuedAt: baseTime + 11, expiresAt: baseTime + 20 });
+    assert.equal(callContext(channel).channel.name, "Archives visibles");
+    await f.inject(snapshot({ issuedAt: baseTime + 12, expiresAt: 0, messages: [] }));
+    assert.equal(callContext(channel).error, "no_session");
 });
 
 test("authentication, strict schema, Discord credential defense, and bounded ingress reject malformed frames", { timeout: 5000 }, async t => {
@@ -139,7 +190,8 @@ test("authentication, strict schema, Discord credential defense, and bounded ing
     const tampered = encryptedFrame(f.key, snapshot());
     tampered[tampered.length - 1] ^= 0x80;
     const invalid = [
-        snapshot({ version: 2 }), snapshot({ extra: true }), snapshot({ accountId: 123 }),
+        snapshot({ version: 2 }), snapshot({ version: 2, channel: { type: 0, name: "Contexte absent de cette paire" } }),
+        snapshot({ extra: true }), snapshot({ accountId: 123 }),
         snapshot({ channelId: "00123456789012345678" }), snapshot({ guildId: "18446744073709551616" }),
         snapshot({ messages: [snapshot().messages[0], snapshot().messages[0]] }),
         snapshot({ messages: Array.from({ length: 21 }, () => snapshot().messages[0]) }),

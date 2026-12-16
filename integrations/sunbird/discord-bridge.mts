@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { bindNativeLibrary, type NativeLibrary, type NativeLibraryLoader } from "./native-library.mts";
-import { readDiscordBridgeMessages } from "./discord-bridge-cache.mts";
+import { readDiscordBridgeSnapshot } from "./discord-bridge-cache.mts";
 import { sameLogScope, type MessageLogPlace, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -11,7 +11,7 @@ type Button = { type: "button"; title: string; onPress(): void; };
 type Page = { revoke(): void; };
 type Scope = MessageLogPlace;
 type Pairing = { scope: Scope; page?: Page; submitting?: true; };
-type Grant = { scope: Scope; code: string; library: number; startedAt: number; attempted?: true; };
+type Grant = { scope: Scope; code: string; library: number; startedAt: number; channelContext: boolean; attempted?: true; };
 
 interface Host {
     platform?: string;
@@ -46,7 +46,7 @@ interface Host {
 const title = "DiscordBridge";
 const pairTitle = "Associer un outil MCP à ce salon";
 const stopTitle = "Arrêter le partage MCP";
-const pairingCode = /^mcdb1\.[a-f0-9]{32}\.[a-f0-9]{64}(?![\s\S])/u;
+const pairingCode = /^(mcdb1\.[a-f0-9]{32}\.[a-f0-9]{64})(\.ctx)?(?![\s\S])/u;
 const publishSymbol = "midnightcord_bridge_publish";
 const leaseMs = 5 * 60_000;
 const frameLifetimeMs = 6_000;
@@ -109,12 +109,16 @@ export function registerDiscordBridge(
         try { previous?.page?.revoke(); } catch { }
     }
 
-    function publish(expected: Grant, messages?: Awaited<ReturnType<typeof readDiscordBridgeMessages>>) {
+    function publish(expected: Grant, snapshot?: Awaited<ReturnType<typeof readDiscordBridgeSnapshot>>) {
         const issuedAt = lastIssuedAt = Math.max(lastIssuedAt + 1, now());
-        const expiresAt = messages === undefined ? 0 : issuedAt + frameLifetimeMs;
-        const snapshot = { version: 1, ...expected.scope, issuedAt, expiresAt, messages: messages ?? [] };
-        if (messages !== undefined) expected.attempted = true;
-        try { return call(expected.library, publishSymbol, expected.code + "\n" + JSON.stringify(snapshot)) === "ok"; }
+        const expiresAt = snapshot === undefined ? 0 : issuedAt + frameLifetimeMs;
+        const channel = expected.channelContext ? snapshot?.channel : undefined;
+        const frame = {
+            version: channel ? 2 : 1, ...expected.scope, issuedAt, expiresAt,
+            messages: snapshot?.messages ?? [], ...(channel && { channel })
+        };
+        if (snapshot !== undefined) expected.attempted = true;
+        try { return call(expected.library, publishSymbol, expected.code + "\n" + JSON.stringify(frame)) === "ok"; }
         catch { return false; }
     }
 
@@ -136,10 +140,10 @@ export function registerDiscordBridge(
         try {
             while (current(expected)) {
                 if (now() >= nextRead) {
-                    const messages = await readDiscordBridgeMessages(cache, expected.scope);
+                    const snapshot = await readDiscordBridgeSnapshot(cache, expected.scope, expected.channelContext);
                     if (!current(expected)) return;
-                    if (!messages) return toast("Impossible de vérifier l’accès à ce salon pour le partage MCP.");
-                    if (!publish(expected, messages)) return toast("Le compagnon MCP local est indisponible.");
+                    if (!snapshot) return toast("Impossible de vérifier l’accès à ce salon pour le partage MCP.");
+                    if (!publish(expected, snapshot)) return toast("Le compagnon MCP local est indisponible.");
                     nextRead = now() + refreshMs;
                     if (!announced) {
                         announced = true;
@@ -158,17 +162,24 @@ export function registerDiscordBridge(
     async function authorize(selected: Pairing, code: string) {
         const selectedScope = () => pairing === selected && sameLogScope(selected.scope, foreground());
         if (!selectedScope() || selected.submitting) return;
-        if (!pairingCode.test(code)) return toast("Colle le code d’association fourni par le compagnon MCP local.");
+        const match = pairingCode.exec(code);
+        if (!match) return toast("Colle le code d’association fourni par le compagnon MCP local.");
+        const [, nativeCode, contextSuffix] = match;
+        const contextRequested = contextSuffix !== undefined;
         selected.submitting = true;
         try {
             selected.page?.revoke();
+            const text = "Autoriser l’outil associé à lire jusqu’à 20 messages récents visibles du salon " + selected.scope.channelId
+                + " pendant cinq minutes ? Le partage s’arrête si tu quittes ce salon.";
             const choice = await confirm({
                 title: pairTitle,
-                text: "Autoriser l’outil associé à lire jusqu’à 20 messages récents visibles du salon " + selected.scope.channelId
-                    + " pendant cinq minutes ? Le partage s’arrête si tu quittes ce salon.",
-                options: ["Autoriser la lecture locale", "Annuler"]
+                text: contextRequested ? text + " Tu peux aussi partager le titre et le type de ce salon." : text,
+                options: contextRequested
+                    ? ["Partager les extraits et le titre du salon", "Partager seulement les extraits", "Annuler"]
+                    : ["Autoriser la lecture locale", "Annuler"]
             });
-            if (choice !== 0 || !selectedScope()) return;
+            if (!selectedScope() || (choice !== 0 && !(contextRequested && choice === 1))) return;
+            const channelContext = contextRequested && choice === 0;
             loaded ??= load().then(id => {
                 if (!Number.isSafeInteger(id) || id < 0) throw new Error();
                 return id;
@@ -176,7 +187,7 @@ export function registerDiscordBridge(
             const id = await loaded;
             if (!selectedScope()) return;
             pairing = undefined;
-            const expected = grant = { scope: selected.scope, code, library: id, startedAt: now() };
+            const expected = grant = { scope: selected.scope, code: nativeCode, library: id, startedAt: now(), channelContext };
             void share(expected);
         } catch {
             if (selectedScope()) toast("Impossible d’ouvrir le compagnon MCP local.");
@@ -197,7 +208,7 @@ export function registerDiscordBridge(
                 title: pairTitle,
                 sections: [
                     { type: "text", text: "Colle le code de ton compagnon MCP local. Pour partager un autre salon, utilise un nouveau code." },
-                    { type: "input", label: "Code d’association local", initial: "", maxLength: 103, onSubmit(code) {
+                    { type: "input", label: "Code d’association local", initial: "", maxLength: 107, onSubmit(code) {
                         void authorize(selected, code.trim());
                     } }
                 ],

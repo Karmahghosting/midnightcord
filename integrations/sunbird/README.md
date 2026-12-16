@@ -326,6 +326,8 @@ DiscordBridge fournit un serveur MCP local en lecture seule sous Windows x64. Ut
 
 Le compagnon reçoit au plus 20 extraits du salon actif, après vérification des droits du compte. Il masque les liens, les spoilers et les secrets détectés. Les extraits transitent par un tube nommé Windows chiffré et restent en mémoire. Le partage dure au plus cinq minutes et s’arrête en quittant le salon, en changeant de compte ou depuis les réglages Midnightcord.
 
+Ajoute `--channel-context` après le chemin du compagnon pour utiliser aussi `get_channel`. Après avoir collé le code de ce mode dans Discord, choisis si tu partages le titre et le type du salon en plus des extraits. Le titre passe par le même filtre que les extraits. Dans un message privé individuel, l’outil indique le type de conversation sans partager le nom du contact.
+
 Cette variante demande un SDK Sunbird avec consultation du salon actif, pages révocables et chargement de bibliothèques natives. Depuis PowerShell avec les outils de compilation Visual Studio x64, compile la DLL avec `./integrations/sunbird/native-discord-bridge/build.ps1 -OutputDirectory dist/sunbird/native`. Ajoute `--native-discord-bridge-library-url` à la commande de compilation de la suite de bureau avec l’URL HTTPS de cette DLL. Le bundle fixe son empreinte SHA-256 et charge la bibliothèque après confirmation de l’association.
 
 ### Traduction de messages
