@@ -22,6 +22,7 @@ type Journal = {
     baseline: Map<string, Relationship>;
     pending: Map<string, object>;
     entries: JournalEntry[];
+    dismissed: WeakSet<JournalEntry>;
     filter: Filter;
     saved?: { value: string | undefined; };
 };
@@ -49,6 +50,7 @@ interface Host {
 }
 
 const title = "Journal de mes relations Discord";
+const clearFilterTitle = "Effacer les événements du filtre affiché";
 const lifetime = 30 * 60_000;
 const maxRelationships = 1_500;
 const maxPending = 24;
@@ -253,7 +255,8 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
                 if (!stored) ui.toast?.("Impossible de relire le journal enregistré. Le suivi reste en mémoire.");
             }
             const expected = journal = {
-                account, expires: now() + lifetime, baseline: baseline.relations, pending: new Map(), entries, filter: "all", saved: stored
+                account, expires: now() + lifetime, baseline: baseline.relations, pending: new Map(), entries,
+                dismissed: new WeakSet<JournalEntry>(), filter: "all", saved: stored
             };
             display(expected);
             void watch(expected);
@@ -316,13 +319,38 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         finally { if (dialog === ticket) dialog = undefined; }
     }
 
+    async function clearFilter(expected: Journal, entries: readonly JournalEntry[], visible: () => boolean) {
+        if (dialog || !visible()) return;
+        const selected = new Set(entries.filter(entry => expected.entries.includes(entry) && !expected.dismissed.has(entry)));
+        const count = selected.size;
+        if (!count) return;
+        const ticket = dialog = {};
+        const allowed = () => dialog === ticket && visible();
+        try {
+            if (!await ownsCache(expected.account) || !allowed()) return;
+            const choice = await showSheet({
+                title: clearFilterTitle,
+                text: `Retirer ${count === 1 ? "l’événement affiché" : `les ${count} événements affichés`} par ce filtre de la session en cours ?${expected.saved ? " L’historique enregistré se gère depuis « Effacer l’historique enregistré »." : ""}`,
+                options: ["Effacer de la session", "Annuler"]
+            });
+            if (choice !== 0 || !allowed() || !await ownsCache(expected.account) || !allowed()) return;
+            if (expected.saved) {
+                // Keep the confirmed entries used for subsequent writes to the opt-in archive.
+                for (const entry of selected) expected.dismissed.add(entry);
+            } else expected.entries = expected.entries.filter(entry => !selected.has(entry));
+            display(expected);
+        } catch { if (allowed()) ui.toast?.("Impossible d’effacer les événements du filtre."); }
+        finally { if (dialog === ticket) dialog = undefined; }
+    }
+
     function display(expected: Journal, requestedPage = 0) {
         if (!current(expected)) return;
         close();
         const generation = view = {};
         const visible = () => view === generation && current(expected);
         const entries = expected.entries
-            .filter(entry => expected.filter === "all" || lifecycleLabels[entry.type].category === expected.filter)
+            .filter(entry => !expected.dismissed.has(entry)
+                && (expected.filter === "all" || lifecycleLabels[entry.type].category === expected.filter))
             .sort((left, right) => right.at - left.at);
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(requestedPage, last);
@@ -341,6 +369,9 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         const actions: Button[] = [{ label: "Actualiser", onPress() { void goto(0); } }];
         if (position > 0) actions.push({ label: "Plus récents", onPress() { void goto(position - 1); } });
         if (position < last) actions.push({ label: "Plus anciens", onPress() { void goto(position + 1); } });
+        if (expected.filter !== "all" && entries.length) {
+            actions.push({ label: clearFilterTitle, onPress() { void clearFilter(expected, entries, visible); } });
+        }
         if (canStore) actions.push({ label: "Effacer l’historique enregistré", onPress() { void eraseSaved(expected, visible); } });
         actions.push({ label: expected.saved ? "Arrêter le suivi" : "Arrêter et effacer", onPress() { if (visible()) stop(); } });
         sections.push({ type: "buttons", buttons: filters.filter(filter => filter !== expected.filter)
@@ -404,11 +435,11 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
     const timeline: EventTimelineSource = async accountId => {
         const expected = journal;
         if (!expected || expected.account !== accountId || !current(expected)) return;
-        return makeEventTimelineSnapshot("relationships", [...expected.entries],
+        return makeEventTimelineSnapshot("relationships", expected.entries.filter(entry => !expected.dismissed.has(entry)),
             entry => ({
                 at: entry.at, title: lifecycleLabels[entry.type][entry.removed ? "removed" : "added"], detail: entry.name
             }),
-            () => current(expected), entry => expected.entries.includes(entry),
+            () => current(expected), entry => expected.entries.includes(entry) && !expected.dismissed.has(entry),
             async entries => await ownsCache(expected.account) ? entries : undefined,
             { readState: { unread: entry => entry.unread, markRead(entry) { entry.unread = false; } } });
     };

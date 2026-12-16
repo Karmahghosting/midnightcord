@@ -14,6 +14,8 @@ const blocked = "523456789012345678";
 const delayCache = 125;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const readSettings = /eventLogsRelationships/;
+const clearFilterTitle = "Effacer les événements du filtre affiché";
+const archiveKey = "midnightcord.event-logs-relationships.v1:" + owner;
 
 function fixture(t, options = {}) {
     const db = new DatabaseSync(":memory:");
@@ -104,6 +106,10 @@ function act(page, label) {
     const button = page.sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
     assert.ok(button, "Missing action " + label);
     button.onPress();
+}
+
+function hasAction(page, label) {
+    return page.sections.some(section => section.buttons?.some(button => button.label === label));
 }
 
 function statuses(page) {
@@ -198,6 +204,119 @@ test("switches to in-memory capture if another session replaces the saved relati
     act(f.current(), "Actualiser");
     await tick();
     assert.deepEqual(statuses(f.current()).map(row => row.status), ["Ami ajouté"]);
+});
+
+test("clears the reviewed relationship category across all pages while keeping later activity", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    f.change(blocked, 2, "Sacha");
+    f.fire("add", { id: blocked, type: 2 });
+    await tick();
+    for (let index = 0; index < 8; index++) {
+        f.advance(1000);
+        const id = String(900000000000000000n + BigInt(index));
+        f.change(id, 3, "Contact-" + index);
+        f.fire("add", { id, type: 3 });
+        await tick();
+    }
+    act(f.current(), "Actualiser");
+    await tick();
+    assert.equal(hasAction(f.current(), clearFilterTitle), false);
+    act(f.current(), "Demandes d’ami");
+    await tick();
+    assert.equal(statuses(f.current()).length, 6);
+    assert.equal(hasAction(f.current(), "Plus anciens"), true);
+    const previous = await f.plugin.timeline(owner);
+    const reply = Promise.withResolvers();
+    f.decide(() => reply.promise);
+    act(f.current(), clearFilterTitle);
+    act(f.current(), clearFilterTitle);
+    await tick();
+    assert.equal(f.confirmations.filter(sheet => sheet.title === clearFilterTitle).length, 1);
+    assert.match(f.confirmations.at(-1).text, /8 événements affichés/u);
+    f.advance(1000);
+    f.change(secondContact, 4, "Demande plus récente");
+    f.fire("add", { id: secondContact, type: 4 });
+    await tick();
+    reply.resolve(0);
+    await tick();
+    assert.deepEqual(statuses(f.current()).map(row => row.status), ["Demande d’ami envoyée"]);
+    assert.equal(await previous.verify(), false);
+    assert.equal(previous.rows[0].unread(), false);
+    assert.deepEqual((await f.plugin.timeline(owner)).rows.map(row => row.title), ["Demande d’ami envoyée", "Compte bloqué"]);
+    act(f.current(), "Blocages");
+    await tick();
+    assert.deepEqual(statuses(f.current()).map(row => row.status), ["Compte bloqué"]);
+});
+
+test("a live relationship dismissal leaves the opted-in archive intact before and after the next confirmed event", async t => {
+    const saved = new Map(), f = fixture(t, { saved });
+    f.enable();
+    f.keep();
+    f.show();
+    await tick();
+    f.change(firstContact, 3, "Mina");
+    f.fire("add", { id: firstContact, type: 3 });
+    await tick();
+    const original = saved.get(archiveKey);
+    act(f.current(), "Demandes d’ami");
+    await tick();
+    act(f.current(), clearFilterTitle);
+    await tick();
+    assert.match(f.confirmations.at(-1).text, /l’événement affiché.*Effacer l’historique enregistré/u);
+    assert.deepEqual(statuses(f.current()), []);
+    assert.equal(await f.plugin.timeline(owner), undefined);
+    assert.equal(saved.get(archiveKey), original);
+    assert.equal(hasAction(f.current(), "Effacer l’historique enregistré"), true);
+    f.advance(1000);
+    f.change(blocked, 2, "Sacha");
+    f.fire("add", { id: blocked, type: 2 });
+    await tick();
+    assert.deepEqual(JSON.parse(saved.get(archiveKey)).entries.map(row => row.id), [blocked, firstContact]);
+    assert.deepEqual((await f.plugin.timeline(owner)).rows.map(row => row.title), ["Compte bloqué"]);
+    f.unload();
+
+    const restored = fixture(t, { saved });
+    restored.enable();
+    restored.keep();
+    restored.advance(1000);
+    restored.show();
+    await tick();
+    assert.deepEqual(statuses(restored.current()).map(row => row.status), ["Compte bloqué", "Demande d’ami reçue"]);
+});
+
+test("an unanswered relationship dismissal cannot outlive its approval, page, or exact cache account", async t => {
+    for (const reason of ["cancel", "closed", "filter changed", "account switched", "cache owner changed"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest);
+            f.enable();
+            f.show();
+            await tick();
+            f.change(firstContact, 3, "Mina");
+            f.fire("add", { id: firstContact, type: 3 });
+            await tick();
+            act(f.current(), "Demandes d’ami");
+            await tick();
+            const choice = Promise.withResolvers();
+            f.decide(() => choice.promise);
+            act(f.current(), clearFilterTitle);
+            await tick();
+            const reviewing = f.current();
+            if (reason === "closed") reviewing.onClose();
+            else if (reason === "filter changed") {
+                act(reviewing, "Toutes");
+                await tick();
+            } else if (reason === "account switched") { f.switch(secondOwner); f.switch(owner); }
+            else if (reason === "cache owner changed") f.setCacheOwner(secondOwner);
+            choice.resolve(reason === "cancel" ? 1 : 0);
+            await tick();
+            f.setCacheOwner(owner);
+            if (reason === "account switched") assert.equal(await f.plugin.timeline(owner), undefined);
+            else assert.deepEqual((await f.plugin.timeline(owner)).rows.map(row => row.title), ["Demande d’ami reçue"]);
+        });
+    }
 });
 
 test("EventLogs offers the native relationship journal only with required SDK capabilities", t => {
