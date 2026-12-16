@@ -45,6 +45,8 @@ type Bounds = { min: number; max: number; };
 type NumberSetting = Setting<number> & Bounds & { writable: true; };
 type Incoming = { id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; author?: { id?: unknown; }; };
 type Cached = { type: unknown; author: unknown; body: unknown; channelName?: unknown; guildName?: unknown; };
+type Destination = { scope: MessageLogPlace; id: string; author: string; type: number; };
+type CacheRead = { preview?: boolean; location?: boolean; navigation?: boolean; };
 
 interface Host {
     settings: { define(schema: { [K in keyof Settings]: Settings[K] extends number ? NumberSetting : Setting<Settings[K]> } & {
@@ -57,8 +59,9 @@ interface Host {
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
     ui: {
-        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; };
-        notify?(options: { title: string; body: string; durationMs: number; }): () => void;
+        currentPlace?(): { channelId?: string | null; currentUserId?: string | null; guildId?: string | null; };
+        notify?(options: { title: string; body: string; durationMs: number; onPress?(): void; }): () => void;
+        openUrl?(url: string): void;
     };
 }
 
@@ -116,7 +119,11 @@ const exactLocation = `,
     ) END AS guildName`;
 
 // Select message text only when the current device enables previews.
-const readExactMessage = (includeLocation: boolean) => `,
+const verifiedNavigationChannel = `AND (
+    (?4 = '' AND COALESCE(JSON_TYPE(channel.doc, '$.hidden'), 'null') IN ('null', 'false'))
+    OR (${guildChannelLocation})
+)`;
+const readExactMessage = (includeLocation: boolean, navigation = false) => `,
 message AS (SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?5)
 SELECT JSON_EXTRACT(channel.doc, '$.type') AS type,
     CASE WHEN ?8 = 'preview' AND LENGTH(${authorName}) <= 200 THEN ${authorName} END AS author,
@@ -132,6 +139,7 @@ WHERE JSON_EXTRACT(message.doc, '$.id') = ?6 AND JSON_EXTRACT(message.doc, '$.au
     AND COALESCE(JSON_TYPE(channel.doc, '$.is_message_request'), 'false') = 'false'
     AND COALESCE(JSON_TYPE(channel.doc, '$.is_spam'), 'false') = 'false'
     AND COALESCE(JSON_TYPE(channel.doc, '$.muted'), 'false') = 'false'
+    ${navigation ? verifiedNavigationChannel : ""}
     AND (JSON_TYPE(message.doc, '$.flags') IS NULL OR (JSON_TYPE(message.doc, '$.flags') = 'integer'
         AND JSON_EXTRACT(message.doc, '$.flags') BETWEEN 0 AND 4294967295 AND (JSON_EXTRACT(message.doc, '$.flags') & ${hiddenOrSilent}) = 0))
 LIMIT 1`;
@@ -161,7 +169,10 @@ function defaultIds(value: string | undefined) {
     return value !== undefined && parseReplyMentionIds(value) ? value : "";
 }
 
-export function registerToastNotifications(host: Host, defaults: Preferences = {}, allowAlert?: AllowMessageAlert, suppressMention?: SuppressMentionAlert) {
+export function registerToastNotifications(
+    host: Host, defaults: Preferences = {}, allowAlert?: AllowMessageAlert,
+    suppressMention?: SuppressMentionAlert, mayNavigate?: () => boolean
+) {
     const { messageCreate } = host.gateway ?? {};
     const { ui, stores } = host;
     if (messageCreate == null || typeof host.on !== "function" || typeof stores?.sql !== "function"
@@ -169,6 +180,7 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
     const where = ui.currentPlace.bind(ui);
     const notify = ui.notify.bind(ui);
+    const openUrl = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const sql = stores.sql.bind(stores);
     const notices = new Map<object, () => void>();
@@ -219,32 +231,67 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
         for (const key of notices.keys()) dismiss(key);
     }
 
-    function foreground(channel?: string) {
+    function foregroundPlace() {
         if (!active) return;
         try {
-            const place = where();
-            if (isSnowflake(place?.currentUserId) && (selectedAccount === undefined || selectedAccount === place.currentUserId)
-                && (channel === undefined || place.channelId !== channel)) return place.currentUserId;
+            const { currentUserId, channelId, guildId } = where();
+            if (isSnowflake(currentUserId) && (selectedAccount === undefined || selectedAccount === currentUserId)) {
+                return { currentUserId, channelId, guildId };
+            }
         } catch { }
     }
 
-    function display(title: string, body: string) {
+    function foreground(channel?: string) {
+        const place = foregroundPlace();
+        if (place && (channel === undefined || place.channelId !== channel)) return place.currentUserId;
+    }
+
+    async function openDestination(destination: Destination, currentNotice: () => boolean) {
+        const { scope, id, author, type } = destination;
+        const origin = foregroundPlace();
+        const allowed = () => {
+            const place = foregroundPlace();
+            return currentNotice() && settings.toastNotificationsEnabled === true && origin?.currentUserId === scope.accountId
+                && place?.currentUserId === scope.accountId && place.channelId === origin.channelId && place.guildId === origin.guildId
+                && (mayNavigate?.() ?? true);
+        };
+        try {
+            if (!openUrl || !allowed()) return;
+            const source = await readCached(scope, id, author, { navigation: true });
+            if (source?.type !== type || !allowed()) return;
+            openUrl(`discord://-/channels/${scope.guildId ?? "@me"}/${scope.channelId}`);
+        } catch { }
+    }
+
+    function display(title: string, body: string, destination?: Destination) {
         const durationMs = boundedInteger(settings.toastNotificationsTimeout, timeoutBounds, 5) * 1_000;
         const max = boundedInteger(settings.toastNotificationsMax, maxNoticesBounds, 3);
         while (notices.size >= max) dismiss(notices.keys().next().value!);
         try {
             const key = {};
-            notices.set(key, notify({ title, body, durationMs }));
+            const version = generation;
+            let pressed = false;
+            const currentNotice = () => generation === version && notices.has(key);
+            notices.set(key, notify({
+                title, body, durationMs,
+                ...(openUrl && destination && {
+                    onPress() {
+                        if (pressed || !currentNotice()) return;
+                        pressed = true;
+                        void openDestination(destination, currentNotice).finally(() => dismiss(key));
+                    }
+                })
+            }));
             void sleep(durationMs).then(() => notices.delete(key), () => dismiss(key));
         } catch { }
     }
 
-    async function readCached(scope: MessageLogPlace, id: string, author: string, includePreview: boolean, includeLocation: boolean) {
+    async function readCached(scope: MessageLogPlace, id: string, author: string, { preview, location, navigation }: CacheRead) {
         const args = logScopeArgs(scope, true);
         if (!args) return;
-        const parameters = [...args, logCacheKey(scope.channelId, id), id, author, includePreview ? "preview" : ""];
+        const parameters = [...args, logCacheKey(scope.channelId, id), id, author, preview ? "preview" : ""];
         const channelScope = scope.guildId === null ? verifiedPrivateLogChannel : verifiedLogChannel;
-        if (includeLocation && scope.guildId !== null) {
+        if (location && scope.guildId !== null) {
             try {
                 const rows = await sql<Cached>(channelScope + readExactMessage(true), ...parameters,
                     scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId));
@@ -253,7 +300,7 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
                 // Older caches can still provide the original banner without location metadata.
             }
         }
-        const rows = await sql<Cached>(channelScope + readExactMessage(false), ...parameters);
+        const rows = await sql<Cached>(channelScope + readExactMessage(false, navigation), ...parameters);
         if (rows.length === 1) return rows[0];
     }
 
@@ -280,21 +327,23 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
             && settings.toastNotificationsEnabled === true && foreground(channel) === owner;
         const include = settings.toastNotificationsPreview === true;
         const includeLocation = include && guild != null && settings.toastNotificationsContextTitle === true;
+        const options = { preview: include, location: includeLocation };
         const scope = { accountId: owner, guildId: guild ?? null, channelId: channel };
         try {
             if (friends && !guildMatch) {
                 const approved = await readCachedFriends({ sql }, owner, [authorId]);
                 if (!current() || !approved.has(authorId)) return;
             }
-            let message = await readCached(scope, id, authorId, include, includeLocation);
+            let message = await readCached(scope, id, authorId, options);
             if (!message && current()) {
                 await sleep(messageLogCacheRetryMs);
-                if (current()) message = await readCached(scope, id, authorId, include, includeLocation);
+                if (current()) message = await readCached(scope, id, authorId, options);
             }
             if (!current() || !message) return;
 
             const { type, author, body } = message;
-            const source = typeof type === "number" && contextLabel.get(type);
+            if (typeof type !== "number") return;
+            const source = contextLabel.get(type);
             if (!source || (type === 1 && !settings.toastNotificationsDirect) || (type === 3 && !settings.toastNotificationsGroups)) return;
             if (suppressMention && (await suppressMention(scope, id, authorId) || !current())) return;
             if (allowAlert?.(owner, authorId, id) === false) return;
@@ -304,7 +353,8 @@ export function registerToastNotifications(host: Host, defaults: Preferences = {
             const label = preview && safePreview(author, 60);
             const channelLabel = preview && includeLocation && settings.toastNotificationsContextTitle === true ? safeLocationName(message.channelName) : "";
             const guildLabel = channelLabel ? safeLocationName(message.guildName) : "";
-            display([source, label, channelLabel && "#" + channelLabel, guildLabel].filter(Boolean).join(" · "), preview || "Discord");
+            display([source, label, channelLabel && "#" + channelLabel, guildLabel].filter(Boolean).join(" · "), preview || "Discord",
+                { scope, id, author: authorId, type });
         } catch { }
         finally { if (pending.get(key) === ticket) pending.delete(key); }
     }

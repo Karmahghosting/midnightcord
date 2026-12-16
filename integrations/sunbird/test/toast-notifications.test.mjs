@@ -17,7 +17,7 @@ const guild = "623456789012345678";
 const room = "723456789012345678";
 const first = BigInt("823456789012345678");
 
-function fixture(t, defaults = {}, allowAlert) {
+function fixture(t, defaults = {}, allowAlert, navigation) {
     const db = new DatabaseSync(":memory:");
     for (const table of ["meta", "channels", "messages", "relationships", "guilds", "members"]) {
         db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v TEXT)");
@@ -29,8 +29,10 @@ function fixture(t, defaults = {}, allowAlert) {
     const settings = {};
     const queries = [];
     const notices = [];
+    const opened = [];
+    const deadlines = [];
     const signal = {};
-    let readGate, onChange, onUnload, receive, schema;
+    let readGate, resultGate, onChange, onUnload, receive, schema;
     const flush = () => new Promise(resolve => setImmediate(resolve));
     const module = registerToastNotifications({
         gateway: { messageCreate: signal },
@@ -44,6 +46,7 @@ function fixture(t, defaults = {}, allowAlert) {
         },
         ui: {
             currentPlace: () => ({ ...where }),
+            ...(navigation && { openUrl(url) { opened.push(url); } }),
             notify(options) {
                 const notice = { ...options, closed: false };
                 notices.push(notice);
@@ -56,19 +59,26 @@ function fixture(t, defaults = {}, allowAlert) {
                 const bindings = Object.fromEntries(args.map((value, i) => [String(i + 1), value]));
                 const rows = db.prepare(query).all(bindings);
                 queries.push({ args, rows });
+                if (resultGate) await resultGate;
                 return rows;
             }
         },
-        sleep(ms) { return ms < 1000 ? Promise.resolve() : new Promise(() => {}); },
+        sleep(ms) {
+            if (ms < 1000) return Promise.resolve();
+            const deadline = Promise.withResolvers();
+            deadlines.push(deadline.resolve);
+            return deadline.promise;
+        },
         onAccountSwitch(listener) { onChange = listener; },
         onUnload(listener) { onUnload = listener; }
-    }, defaults, allowAlert);
+    }, defaults, allowAlert, undefined, navigation?.allowed);
     const set = (key, value) => { settings[key] = value; schema[key].onChange(); };
     return {
-        module, settings, notices, queries, where, flush, set, receive, schema,
+        module, settings, notices, queries, where, flush, set, receive, schema, opened, deadlines,
         switchTo(id) { onChange(id); where.currentUserId = id; },
         unload() { onUnload(); },
         hold(promise) { readGate = promise; },
+        holdResult(promise) { resultGate = promise; },
         example() { schema.toastNotificationsExample.onPress(); },
         owner(id) { setRow("meta", "me", { id }); },
         channel(id, type, guildId = null, extra = {}) {
@@ -82,6 +92,9 @@ function fixture(t, defaults = {}, allowAlert) {
             const event = { id, channel_id: channel, guild_id: guildId, author: { id: peer, username: "Synthetic author" }, type: 0 };
             setRow("messages", logCacheKey(channel, id), { ...event, content: "Synthetic body", ...extra });
             return event;
+        },
+        removeMessage(event) {
+            db.prepare("DELETE FROM messages WHERE k = ?").run(logCacheKey(event.channel_id, event.id));
         },
         befriend(id) { setRow("relationships", id, { id, type: 1 }); },
         async push(event) { receive(event); await flush(); }
@@ -303,4 +316,120 @@ test("respects quiet-hour filtering, the maximum, and invalidation during a cach
     f.unload();
     f.example();
     assert.equal(f.notices.length, 2);
+});
+
+test("opens only the channel or conversation proven for the banner whose native Open button was pressed", async t => {
+    const f = fixture(t, { notifyFor: room }, undefined, {});
+    f.set("toastNotificationsEnabled", true);
+    f.set("toastNotificationsPreview", true);
+    f.example();
+    assert.equal(f.notices[0].onPress, undefined);
+    assert.deepEqual(f.opened, []);
+
+    const destinations = [[room, 0, guild], [dm, 1, null], [group, 3, null]];
+    for (const [index, [channelId, type, guildId]] of destinations.entries()) {
+        f.channel(channelId, type, guildId);
+        const event = f.message(index + 1, channelId, guildId);
+        await f.push(event);
+        const banner = f.notices.at(-1);
+        assert.equal(typeof banner.onPress, "function");
+        assert.equal(f.opened.length, index);
+        const before = f.queries.length;
+
+        banner.onPress();
+        banner.onPress();
+        await f.flush();
+        assert.equal(f.opened.at(-1), "discord://-/channels/" + (guildId ?? "@me") + "/" + channelId);
+        assert.equal(f.opened.length, index + 1);
+        assert.equal(f.queries.length, before + 1);
+        const fresh = f.queries.at(-1);
+        assert.deepEqual(fresh.args, [me, logCacheKey(guildId ?? "0", channelId), channelId, guildId ?? "",
+            logCacheKey(channelId, event.id), event.id, peer, ""]);
+        assert.deepEqual(fresh.rows.map(row => ({ ...row })), [{ type, author: null, body: null }]);
+        assert.equal(banner.closed, true);
+        banner.onPress();
+        await f.flush();
+        assert.equal(f.opened.length, index + 1);
+        assert.equal(f.queries.length, before + 1);
+    }
+});
+
+test("rejects opening when the matching message, author, or channel is no longer visible in the cache", async t => {
+    const changes = [
+        (f, event) => f.removeMessage(event),
+        f => f.message(1, room, guild, { author: { id: other } }),
+        f => f.channel(room, 0, guild, { hidden: true }),
+        f => f.channel(room, 0, guild, { unavailable: true }),
+        f => f.channel(room, 0, guild, { guild_id: other }),
+        f => f.owner(other)
+    ];
+    for (const change of changes) {
+        const f = fixture(t, { notifyFor: room }, undefined, {});
+        f.set("toastNotificationsEnabled", true);
+        f.channel(room, 0, guild);
+        const event = f.message(1, room, guild);
+        await f.push(event);
+        const banner = f.notices[0];
+        change(f, event);
+        banner.onPress();
+        await f.flush();
+        assert.deepEqual(f.queries.at(-1).rows, []);
+        assert.deepEqual(f.opened, []);
+        assert.equal(banner.closed, true);
+    }
+});
+
+test("invalidates clicks while a successful lookup is pending after a user action, privacy change or deadline", async t => {
+    const changes = [
+        f => f.switchTo(other),
+        f => { f.where.channelId = group; },
+        f => f.set("toastNotificationsPreview", true),
+        f => f.set("toastNotificationsEnabled", false),
+        (f, hide) => hide(),
+        f => f.deadlines[0](),
+        f => f.unload()
+    ];
+    for (const change of changes) {
+        let visible = true;
+        const f = fixture(t, {}, undefined, { allowed: () => visible });
+        f.set("toastNotificationsEnabled", true);
+        f.channel(dm, 1);
+        await f.push(f.message(1, dm));
+        const banner = f.notices[0];
+        const gate = Promise.withResolvers();
+        f.holdResult(gate.promise);
+        banner.onPress();
+        await f.flush();
+        assert.equal(f.queries.at(-1).rows[0].type, 1, "the permission race occurs after a successful cache read");
+        change(f, () => { visible = false; });
+        gate.resolve();
+        await f.flush();
+        banner.onPress();
+        await f.flush();
+        assert.deepEqual(f.opened, []);
+        assert.equal(f.queries.length, 2);
+    }
+});
+
+test("ignores expired, evicted, and privacy-blocked banner callbacks without reading the cache again", async t => {
+    let visible = true;
+    const f = fixture(t, { maxNotifications: 1 }, undefined, { allowed: () => visible });
+    f.set("toastNotificationsEnabled", true);
+    f.channel(dm, 1);
+    await f.push(f.message(1, dm));
+    await f.push(f.message(2, dm));
+    assert.equal(f.notices[0].closed, true);
+    f.notices[0].onPress();
+    f.deadlines[1]();
+    await f.flush();
+    f.notices[1].onPress();
+    assert.equal(f.queries.length, 2);
+
+    await f.push(f.message(3, dm));
+    visible = false;
+    f.notices[2].onPress();
+    await f.flush();
+    assert.deepEqual(f.opened, []);
+    assert.equal(f.queries.length, 3);
+    assert.equal(f.notices[2].closed, true);
 });

@@ -2478,6 +2478,50 @@ test("the desktop bundle restores bounded banner duration and count while keepin
     assert.equal(f.notifications[0].options.durationMs, 12000);
 });
 
+test("the bundled banner opens its verified conversation and PrivacyShield revokes a pending click", async () => {
+    const channel = "523456789012345678";
+    const author = "623456789012345678";
+    const message = (id) => ({ id, channel_id: channel, guild_id: null, type: 0, author: { id: author } });
+    const opened = [];
+    const checked = { type: 1, author: "Nora", body: "Un message de test" };
+    const modes = [];
+    let checking;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        managedMessageAlerts: true, voiceUpdates: true,
+        initialSettings: { toastNotificationsEnabled: true, toastNotificationsPreview: true, privacyShieldEnabled: true },
+        readStore(query, ...args) {
+            assert.match(query, /message AS \(SELECT/u);
+            assert.equal(args[0], account);
+            assert.equal(args[2], channel);
+            assert.equal(args[6], author);
+            const mode = args[7];
+            modes.push(mode);
+            return checking?.promise ?? [checked];
+        },
+        openExternalUrl(url) { opened.push(url); }
+    });
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    f.events.get("messageCreate")(message("723456789012345678"), true);
+    await flush();
+    assert.equal(f.notifications[0].options.body, checked.body);
+    f.notifications[0].options.onPress();
+    await flush();
+    assert.deepEqual(opened, ["discord://-/channels/@me/" + channel]);
+    assert.deepEqual(modes, ["preview", ""]);
+    assert.equal(f.notifications[0].dismissed, true);
+
+    f.events.get("messageCreate")(message("823456789012345678"), true);
+    await flush();
+    checking = Promise.withResolvers();
+    f.notifications[1].options.onPress();
+    await flush();
+    assert.deepEqual(modes, ["preview", "", "preview", ""]);
+    f.events.get("voiceStateUpdate")({ user_id: account, channel_id: channel, session_id: "fixture-voice", self_stream: true }, true);
+    checking.resolve([checked]);
+    await flush();
+    assert.deepEqual(opened, ["discord://-/channels/@me/" + channel]);
+});
+
 test("the bundled file tools use the named native picker from settings", async () => {
     const picked = [];
     const f = await startFixture("desktop-suite-entry.mjs", {
