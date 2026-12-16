@@ -10,8 +10,20 @@ pub(crate) const OLDER: u32 = 1;
 pub(crate) const CLOSE: u32 = 2;
 pub(crate) const DIALOG: u32 = 3;
 pub(crate) const CLEAR: u32 = 4;
-pub(crate) const COPY_SOUND: u32 = 5;
+pub(crate) const SOUNDS: u32 = 5;
 pub(crate) const TAG_COUNT: u32 = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SoundAction {
+    Copy,
+    Save,
+}
+
+pub(crate) const SOUND_ACTIONS: [SoundAction; 2] = [SoundAction::Copy, SoundAction::Save];
+
+pub(crate) fn sound_choice(choice: usize) -> (usize, SoundAction) {
+    (choice / SOUND_ACTIONS.len(), SOUND_ACTIONS[choice % SOUND_ACTIONS.len()])
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ViewToken {
@@ -67,7 +79,7 @@ pub(crate) enum Press {
     Page(usize),
     Close,
     Clear(ViewToken),
-    CopySound(ViewToken),
+    Sound(ViewToken),
 }
 
 pub(crate) fn page_press(
@@ -82,7 +94,7 @@ pub(crate) fn page_press(
         OLDER => Some(Press::Page(index.saturating_add(1).min(last))),
         CLOSE => Some(Press::Close),
         CLEAR => Some(Press::Clear(ViewToken { scope, first_tag })),
-        COPY_SOUND => Some(Press::CopySound(ViewToken { scope, first_tag })),
+        SOUNDS => Some(Press::Sound(ViewToken { scope, first_tag })),
         _ => None,
     }
 }
@@ -104,7 +116,7 @@ mod tests {
         assert_eq!(press(10 + OLDER, 2), Some(Press::Page(2)));
         assert_eq!(press(10 + CLOSE, 2), Some(Press::Close));
         assert_eq!(press(10 + CLEAR, 2), Some(Press::Clear(ViewToken { scope: SCOPE, first_tag: 10 })));
-        assert_eq!(press(10 + COPY_SOUND, 2), Some(Press::CopySound(ViewToken { scope: SCOPE, first_tag: 10 })));
+        assert_eq!(press(10 + SOUNDS, 2), Some(Press::Sound(ViewToken { scope: SCOPE, first_tag: 10 })));
         assert_eq!(press(10 + DIALOG, 2), None);
         assert_eq!(press(10 + TAG_COUNT, 2), None);
         assert_eq!(press(9, 2), None);
@@ -134,6 +146,14 @@ mod tests {
         assert_eq!(last_page(3), 0);
         assert_eq!(last_page(4), 1);
         assert_eq!(last_page(48), 15);
+    }
+
+    #[test]
+    fn sound_choices_keep_each_copy_and_save_action_bound_to_its_row() {
+        assert_eq!(sound_choice(0), (0, SoundAction::Copy));
+        assert_eq!(sound_choice(1), (0, SoundAction::Save));
+        assert_eq!(sound_choice(2), (1, SoundAction::Copy));
+        assert_eq!(sound_choice(3), (1, SoundAction::Save));
     }
 
     #[test]
