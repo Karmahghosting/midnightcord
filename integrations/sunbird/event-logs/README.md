@@ -28,4 +28,6 @@ Filtre les arrivées ou les départs et retraits, puis cherche un membre par nom
 
 Dans les réglages EventLogs, ouvre **Journal des événements** pour retrouver les mentions, les arrivées et départs, les exclusions de ton compte et les relations Discord des suivis en cours. Les événements sont classés du plus récent au plus ancien et datés en UTC. **Serveur affiché** limite la vue aux événements du serveur actif. **Ouvrir dans Discord** ouvre le message de la mention choisie si celle-ci est toujours vérifiable dans le salon actif.
 
+**Non lus uniquement** affiche les mentions et changements de relations que tu n’as pas encore marqués comme lus. **Marquer les événements affichés comme lus** s’applique aux lignes vérifiées de la page ouverte. Leur état de lecture disparaît avec les événements du journal local.
+
 Les filtres permettent de choisir une catégorie, de chercher un événement et d’indiquer une date ou une période au format `2026-12-15..2026-12-16`. **Actualiser** récupère les événements récents des journaux en cours. La fenêtre se ferme si le compte ou le salon change, si le cache perd sa preuve ou si les événements affichés quittent leur journal d’origine.

@@ -62,6 +62,19 @@ pub(crate) struct Entry {
     pub(crate) deleted_at: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LoggedEntry {
+    pub(super) entry: Entry,
+    pub(super) revision: u64,
+    pub(super) unread: bool,
+}
+
+impl LoggedEntry {
+    fn matches(self, other: Self) -> bool {
+        self.revision == other.revision && self.entry == other.entry
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SourceAction { Copy, Open }
 
@@ -109,7 +122,7 @@ pub(crate) struct Session {
     started: u64,
     pending: Vec<(u64, Kind, u64)>,
     next_ticket: u64,
-    entries: VecDeque<Entry>,
+    entries: VecDeque<LoggedEntry>,
 }
 
 impl Session {
@@ -139,15 +152,21 @@ impl Session {
         if let Some(existing) = self.find(message) {
             if existing.deleted_at.is_some() || kind == Kind::New { return false; }
         }
-        self.entries.retain(|entry| entry.message != message);
-        self.entries.push_front(Entry { message, author, at, kind, deleted_at: None });
+        self.entries.retain(|row| row.entry.message != message);
+        self.entries.push_front(LoggedEntry {
+            entry: Entry { message, author, at, kind, deleted_at: None },
+            revision: ticket,
+            unread: true,
+        });
         self.entries.truncate(MAX_ENTRIES);
         true
     }
 
     pub(crate) fn deleted(&mut self, message: u64, at: u64) -> bool {
         self.pending.retain(|entry| entry.0 != message);
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.message == message) else { return false; };
+        let Some(entry) = self.entries.iter_mut().map(|row| &mut row.entry).find(|entry| entry.message == message) else {
+            return false;
+        };
         if entry.deleted_at.is_some() { return false; }
         entry.deleted_at = Some(at.max(entry.at));
         true
@@ -161,16 +180,25 @@ impl Session {
     pub(crate) fn page_count(&self) -> usize { self.entries.len().div_ceil(PAGE_SIZE).max(1) }
 
     pub(crate) fn page(&self, page: usize) -> impl Iterator<Item = Entry> + '_ {
-        self.entries.iter().skip(page.saturating_mul(PAGE_SIZE)).take(PAGE_SIZE).copied()
+        self.entries.iter().skip(page.saturating_mul(PAGE_SIZE)).take(PAGE_SIZE).map(|row| row.entry)
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn timeline_entries(&self) -> impl Iterator<Item = Entry> + '_ {
+    pub(super) fn timeline_entries(&self) -> impl Iterator<Item = LoggedEntry> + '_ {
         self.entries.iter().copied()
     }
 
+    pub(super) fn timeline_contains(&self, displayed: LoggedEntry) -> bool {
+        self.entries.iter().any(|row| row.matches(displayed))
+    }
+
+    pub(super) fn mark_read(&mut self, displayed: LoggedEntry) {
+        if let Some(row) = self.entries.iter_mut().find(|row| row.matches(displayed)) {
+            row.unread = false;
+        }
+    }
+
     pub(crate) fn find(&self, message: u64) -> Option<Entry> {
-        self.entries.iter().find(|entry| entry.message == message).copied()
+        self.entries.iter().map(|row| row.entry).find(|entry| entry.message == message)
     }
 }
 
@@ -243,6 +271,58 @@ mod tests {
         let mut deletion = SourceRequest::new(entry).unwrap();
         deletion.invalidate(entry.message, None);
         assert!(!deletion.permits(Some(entry)));
+    }
+
+    #[test]
+    fn a_read_marker_does_not_change_source_identity_or_acknowledge_a_new_same_time_revision() {
+        let mut session = Session::new(Scope::new(PLACE, 3).unwrap(), 0);
+        let ticket = session.reserve(4, Kind::Edited).unwrap();
+        assert!(session.finish(4, Kind::Edited, ticket, Some(5), 1));
+        let first = session.timeline_entries().next().unwrap();
+        let source = SourceRequest::new(first.entry).unwrap();
+        assert!(first.unread);
+        session.mark_read(first);
+        assert!(source.permits(session.find(4)));
+        assert!(session.timeline_contains(first));
+        assert!(!session.timeline_entries().next().unwrap().unread);
+
+        let ticket = session.reserve(4, Kind::Edited).unwrap();
+        assert!(session.finish(4, Kind::Edited, ticket, Some(5), 1));
+        let next = session.timeline_entries().next().unwrap();
+        assert_eq!(next.entry, first.entry);
+        assert!(!session.timeline_contains(first));
+        session.mark_read(first);
+        assert!(session.timeline_entries().next().unwrap().unread);
+        session.mark_read(next);
+        assert!(session.deleted(4, 2));
+        assert!(!session.timeline_contains(next));
+        assert!(!session.timeline_entries().next().unwrap().unread);
+    }
+
+    #[test]
+    fn evicting_or_clearing_mentions_discards_the_exact_read_marker() {
+        let mut session = Session::new(Scope::new(PLACE, 3).unwrap(), 0);
+        let first = 10;
+        for id in first..first + MAX_ENTRIES as u64 {
+            let ticket = session.reserve(id, Kind::New).unwrap();
+            assert!(session.finish(id, Kind::New, ticket, Some(5), 1));
+        }
+        let oldest = session.timeline_entries().last().unwrap();
+        session.mark_read(oldest);
+        let ticket = session.reserve(1000, Kind::New).unwrap();
+        assert!(session.finish(1000, Kind::New, ticket, Some(5), 1));
+        assert!(!session.timeline_contains(oldest));
+        session.mark_read(oldest);
+        assert!(session.timeline_entries().all(|row| row.unread));
+
+        let latest = session.timeline_entries().next().unwrap();
+        session.mark_read(latest);
+        session.clear();
+        let ticket = session.reserve(latest.entry.message, Kind::New).unwrap();
+        assert!(session.finish(latest.entry.message, Kind::New, ticket, Some(5), 1));
+        assert!(!session.timeline_contains(latest));
+        session.mark_read(latest);
+        assert!(session.timeline_entries().next().unwrap().unread);
     }
 
     #[test]

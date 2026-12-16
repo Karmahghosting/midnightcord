@@ -114,16 +114,26 @@ pub(super) fn timeline(owner: u64, entries: &mut Vec<TimelineEvent>) {
     if verified != owner { return; }
     SESSION.with_borrow(|slot| {
         if let Some(session) = slot.as_ref().filter(|session| session.ticket == ticket) {
-            entries.extend(session.journal.entries.iter().map(|entry| TimelineEvent::Relationship(ticket, entry.as_ref().clone())));
+            entries.extend(session.journal.entries.iter().map(|row| TimelineEvent::Relationship {
+                ticket, entry: row.entry.as_ref().clone(), displayed: Rc::downgrade(&row.entry), unread: row.unread,
+            }));
         }
     });
 }
 
-pub(super) fn timeline_current(owner: u64, ticket: u64, entry: &Entry) -> bool {
+pub(super) fn timeline_current(owner: u64, ticket: u64, displayed: &Weak<Entry>) -> bool {
     current(Some(ticket)).is_some_and(|(active, _, _)| active == owner)
         && SESSION.with_borrow(|slot| {
-            slot.as_ref().is_some_and(|session| session.journal.entries.iter().any(|retained| retained.as_ref() == entry))
+            slot.as_ref().is_some_and(|session| session.journal.displayed_user(displayed).is_some())
         })
+}
+
+pub(super) fn mark_read(owner: u64, ticket: u64, displayed: &Weak<Entry>) {
+    if current(Some(ticket)).is_some_and(|(active, _, _)| active == owner) {
+        SESSION.with_borrow_mut(|slot| {
+            if let Some(session) = slot.as_mut() { session.journal.mark_read(displayed); }
+        });
+    }
 }
 
 fn current(get_ticket: Option<u64>) -> Option<(u64, u64, u64)> {
@@ -184,7 +194,7 @@ fn show(page: usize) {
     let Some((_, ticket, _)) = current(None) else { return; };
     let Some((group, pages, page, entries)) = SESSION.with_borrow(|slot| {
         let session = slot.as_ref()?;
-        let visible = session.journal.entries.iter().filter(|entry| session.group.accepts(entry.relation.kind));
+        let visible = session.journal.entries.iter().map(|row| &row.entry).filter(|entry| session.group.accepts(entry.relation.kind));
         let pages = visible.clone().count().div_ceil(PAGE_SIZE).max(1);
         let page = page.min(pages - 1);
         let entries = visible.skip(page * PAGE_SIZE).take(PAGE_SIZE).cloned().collect::<Vec<_>>();

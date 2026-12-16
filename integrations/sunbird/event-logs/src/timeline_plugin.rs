@@ -7,7 +7,7 @@ use crate::{
     mentions::{Position, Scope, SourceRequest},
     plugin::{self as mentions, cached_scope, exports::sunbird::plugin::ui_handler::Event as UiEvent},
     relationship_plugin as relationships,
-    timeline::{Category, Event, PAGE_SIZE, Period, filtered, page, search, utc},
+    timeline::{Category, Event, PAGE_SIZE, Period, filtered, page, search, unread_rows, utc},
     timeout_plugin as timeouts,
 };
 use crate::plugin::sunbird::plugin::{
@@ -37,7 +37,9 @@ const SERVER: u32 = 8;
 const FIRST_CATEGORY: u32 = 9;
 const CATEGORY_COUNT: u32 = 5;
 const FIRST_SOURCE: u32 = FIRST_CATEGORY + CATEGORY_COUNT;
-const STRIDE: u32 = FIRST_SOURCE + PAGE_SIZE as u32;
+const UNREAD_ONLY: u32 = FIRST_SOURCE + PAGE_SIZE as u32;
+const MARK_READ: u32 = UNREAD_ONLY + 1;
+const STRIDE: u32 = MARK_READ + 1;
 const OWNER_SQL: &str = include_str!("timeline-owner.sql");
 const ROOM_SQL: &str = concat!(
     include_str!("../../message-logger-native/src/scope.sql"),
@@ -66,6 +68,7 @@ struct View {
     query: String,
     date: String,
     server_only: bool,
+    unread_only: bool,
     page: usize,
 }
 
@@ -77,6 +80,7 @@ struct Panel {
     date: Option<String>,
     entries: Vec<Event>,
     source: Option<(u32, SourceRequest)>,
+    marking: bool,
     _mount: Mounted,
 }
 
@@ -137,10 +141,10 @@ fn selected() -> Option<Context> {
 
 fn current(context: Context, entry: &Event) -> bool {
     match entry {
-        Event::Mention(ticket, scope, entry) => mentions::timeline_current(*ticket, *scope, *entry),
+        Event::Mention(ticket, scope, row) => mentions::timeline_contains(*ticket, *scope, *row),
         Event::Member(ticket, scope, entry) => members::timeline_current(*ticket, *scope, entry),
         Event::Timeout(ticket, scope, entry) => timeouts::timeline_current(*ticket, *scope, *entry),
-        Event::Relationship(ticket, entry) => relationships::timeline_current(context.owner, *ticket, entry),
+        Event::Relationship { ticket, displayed, .. } => relationships::timeline_current(context.owner, *ticket, displayed),
     }
 }
 
@@ -156,8 +160,18 @@ async fn verify(context: Context, room: Option<Scope>) -> bool {
 }
 
 async fn visible(entry: &Event) -> bool {
-    if let Event::Mention(_, room, mention) = entry {
-        return mentions::timeline_visible(*room, *mention).await;
+    if let Event::Mention(_, room, row) = entry {
+        return mentions::timeline_visible(*room, row.entry).await;
+    }
+    true
+}
+
+async fn verify_rows(context: Context, entries: &[Event], here: impl Fn() -> bool) -> bool {
+    if !here() || !verify(context, entries.iter().find_map(Event::room)).await || !here() {
+        return false;
+    }
+    for entry in entries {
+        if !visible(entry).await || !here() { return false; }
     }
     true
 }
@@ -176,7 +190,7 @@ fn button(tag: u32, label: &str, active: bool) -> Result<Node, UiError> {
     }))
 }
 
-fn mount(tag: u32, context: Context, view: View, server: bool, pages: usize, entries: Vec<Event>) -> Result<Panel, UiError> {
+fn mount(tag: u32, context: Context, view: View, server: bool, has_unread: bool, pages: usize, entries: Vec<Event>) -> Result<Panel, UiError> {
     let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
     let filters = row(tag)?;
     for (index, category) in CATEGORIES.iter().enumerate() {
@@ -185,6 +199,10 @@ fn mount(tag: u32, context: Context, view: View, server: bool, pages: usize, ent
     }
     if server || view.server_only {
         filters.insert(&button(tag + SERVER, "Serveur affiché", view.server_only)?, None);
+    }
+    if has_unread || view.unread_only {
+        let label = if view.unread_only { "Afficher tous les événements" } else { "Non lus uniquement" };
+        filters.insert(&button(tag + UNREAD_ONLY, label, view.unread_only)?, None);
     }
     root.insert(&filters, None);
     let fields = row(tag)?;
@@ -207,7 +225,8 @@ fn mount(tag: u32, context: Context, view: View, server: bool, pages: usize, ent
     for (index, entry) in entries.iter().enumerate() {
         let name = entry.detail().map_or_else(|| entry.title().to_owned(), |detail| format!("{} · {detail}", entry.title()));
         let date = utc(entry.at()).unwrap_or_else(|| "Date indisponible".to_owned());
-        root.insert(&line(tag, format!("{name}\n{} · {date}", entry.category().label()), TextStyle::Body)?, None);
+        let unread = if entry.unread() { " · Non lu" } else { "" };
+        root.insert(&line(tag, format!("{name}\n{} · {date}{unread}", entry.category().label()), TextStyle::Body)?, None);
         if entry.mention_source().is_some() {
             root.insert(&button(tag + FIRST_SOURCE + index as u32, "Ouvrir dans Discord", false)?, None);
         }
@@ -216,12 +235,15 @@ fn mount(tag: u32, context: Context, view: View, server: bool, pages: usize, ent
     if view.page > 0 { controls.insert(&button(tag + PREVIOUS, "Plus récents", false)?, None); }
     if view.page + 1 < pages { controls.insert(&button(tag + NEXT, "Plus anciens", false)?, None); }
     controls.insert(&button(tag + REFRESH, "Actualiser", false)?, None);
+    if unread_rows(&entries).next().is_some() {
+        controls.insert(&button(tag + MARK_READ, "Marquer les événements affichés comme lus", false)?, None);
+    }
     root.insert(&controls, None);
     let subtitle = Some(format!("Journaux actifs · Page {} sur {pages}", view.page + 1));
     let mounted = open_dialog(&Dialog { title: TITLE.to_owned(), subtitle, size: DialogSize::Medium }, &root, None)?;
     Ok(Panel {
         context, tag, query: Some(view.query.clone()), date: Some(view.date.clone()), view, entries,
-        source: None, _mount: mounted,
+        source: None, marking: false, _mount: mounted,
     })
 }
 
@@ -258,6 +280,8 @@ async fn show(context: Context, mut view: View) {
         members::timeline(room, &mut entries);
         timeouts::timeline(room, &mut entries);
     }
+    let has_unread = unread_rows(&entries).next().is_some();
+    if view.unread_only { entries.retain(Event::unread); }
     let entries = filtered(entries, view.category, &view.query, Period::parse(&view.date), view.server_only);
     let (index, pages, candidates) = page(&entries, view.page);
     view.page = index;
@@ -273,7 +297,7 @@ async fn show(context: Context, mut view: View) {
     if !verified { close(); return toast("Le contexte du journal a changé."); }
     visible_rows.retain(|entry| current(context, entry));
     PANEL.take();
-    match mount(tag, context, view, room.is_some(), pages, visible_rows) {
+    match mount(tag, context, view, room.is_some(), has_unread, pages, visible_rows) {
         Ok(panel) if here() => {
             PANEL.set(Some(panel));
             defer(WATCH, u64::from(tag));
@@ -300,10 +324,7 @@ pub(super) async fn watch(id: u64) {
         sleep(1_000).await;
         if !here() { return remove_panel(tag); }
     }
-    if !verify(context, entries.iter().find_map(Event::room)).await || !here() { return remove_panel(tag); }
-    for entry in &entries {
-        if !visible(entry).await || !here() { return remove_panel(tag); }
-    }
+    if !verify_rows(context, &entries, here).await { return remove_panel(tag); }
     defer(WATCH, id);
 }
 
@@ -315,7 +336,7 @@ fn date_input(value: String) -> Option<String> {
 
 async fn open_mention(context: Context, base: u32, index: usize) {
     let target = PANEL.with_borrow_mut(|slot| {
-        let panel = slot.as_mut().filter(|panel| panel.tag == base && panel.source.is_none())?;
+        let panel = slot.as_mut().filter(|panel| panel.tag == base && panel.source.is_none() && !panel.marking)?;
         let (session, scope, entry) = panel.entries.get(index)?.mention_source()?;
         panel.source = Some((session, SourceRequest::new(entry)?));
         Some((session, scope, entry))
@@ -341,6 +362,35 @@ async fn open_mention(context: Context, base: u32, index: usize) {
     }
 }
 
+async fn mark_displayed(context: Context, base: u32) {
+    let targets = PANEL.with_borrow_mut(|slot| {
+        let panel = slot.as_mut().filter(|panel| panel.tag == base && !panel.marking && panel.source.is_none())?;
+        let entries = unread_rows(&panel.entries).cloned().collect::<Vec<_>>();
+        if entries.is_empty() { return None; }
+        panel.marking = true;
+        Some((panel.view.clone(), entries))
+    });
+    let Some((mut view, entries)) = targets else { return; };
+    let here = || REQUEST.get() == Some(base) && selected() == Some(context)
+        && PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.tag == base))
+        && entries.iter().all(|entry| current(context, entry));
+    if !verify_rows(context, &entries, here).await {
+        PANEL.with_borrow_mut(|slot| {
+            if let Some(panel) = slot.as_mut().filter(|panel| panel.tag == base) { panel.marking = false; }
+        });
+        return;
+    }
+    for entry in entries {
+        match entry {
+            Event::Mention(ticket, scope, row) => mentions::mark_read(ticket, scope, row),
+            Event::Relationship { ticket, displayed, .. } => relationships::mark_read(context.owner, ticket, &displayed),
+            _ => {}
+        }
+    }
+    if view.unread_only { view.page = 0; }
+    show(context, view).await;
+}
+
 pub(super) async fn ui_event(tag: u32, event: UiEvent) {
     let hit = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref()?;
@@ -350,8 +400,11 @@ pub(super) async fn ui_event(tag: u32, event: UiEvent) {
     let Some((context, base, offset)) = hit else { return; };
     if selected() != Some(context) || (offset == 0 && matches!(event, UiEvent::Dismissed)) { return close(); }
     if REQUEST.get() != Some(base) { return; }
-    if matches!(event, UiEvent::Press) && let Some(index) = offset.checked_sub(FIRST_SOURCE) {
-        return open_mention(context, base, index as usize).await;
+    if matches!(event, UiEvent::Press) {
+        if offset == MARK_READ { return mark_displayed(context, base).await; }
+        if (FIRST_SOURCE..UNREAD_ONLY).contains(&offset) {
+            return open_mention(context, base, (offset - FIRST_SOURCE) as usize).await;
+        }
     }
     let view = PANEL.with_borrow_mut(|slot| {
         let panel = slot.as_mut().filter(|panel| panel.tag == base)?;
@@ -367,6 +420,7 @@ pub(super) async fn ui_event(tag: u32, event: UiEvent) {
             (NEXT, UiEvent::Press) => { view.page = view.page.saturating_add(1); false }
             (REFRESH, UiEvent::Press) => false,
             (SERVER, UiEvent::Press) => { view.server_only = !view.server_only; view.page = 0; false }
+            (UNREAD_ONLY, UiEvent::Press) => { view.unread_only = !view.unread_only; view.page = 0; false }
             (category, UiEvent::Press) if (FIRST_CATEGORY..FIRST_CATEGORY + CATEGORY_COUNT).contains(&category) => {
                 view.category = CATEGORIES[(category - FIRST_CATEGORY) as usize];
                 view.page = 0;

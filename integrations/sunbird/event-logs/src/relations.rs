@@ -43,11 +43,16 @@ pub(crate) struct Entry {
     pub(crate) at: u64,
 }
 
+pub(super) struct LoggedEntry {
+    pub(super) entry: Rc<Entry>,
+    pub(super) unread: bool,
+}
+
 pub(crate) struct Journal {
     baseline: BTreeMap<u64, Relation>,
     pending: BTreeMap<u64, u64>,
     revision: u64,
-    pub(crate) entries: VecDeque<Rc<Entry>>,
+    pub(super) entries: VecDeque<LoggedEntry>,
 }
 
 impl Journal {
@@ -55,9 +60,19 @@ impl Journal {
         Self { baseline, pending: BTreeMap::new(), revision: 0, entries: VecDeque::new() }
     }
 
-    pub(crate) fn displayed_user(&self, displayed: &Weak<Entry>) -> Option<u64> {
+    fn displayed_index(&self, displayed: &Weak<Entry>) -> Option<usize> {
         let entry = displayed.upgrade()?;
-        self.entries.iter().any(|retained| Rc::ptr_eq(retained, &entry)).then_some(entry.user)
+        self.entries.iter().position(|row| Rc::ptr_eq(&row.entry, &entry))
+    }
+
+    pub(crate) fn displayed_user(&self, displayed: &Weak<Entry>) -> Option<u64> {
+        self.displayed_index(displayed).map(|index| self.entries[index].entry.user)
+    }
+
+    pub(super) fn mark_read(&mut self, displayed: &Weak<Entry>) {
+        if let Some(index) = self.displayed_index(displayed) {
+            self.entries[index].unread = false;
+        }
     }
 
     pub(crate) fn begin(&mut self, user: u64, change: &Change) -> Option<u64> {
@@ -94,7 +109,10 @@ impl Journal {
             _ => return,
         };
         if let Some(relation) = relation {
-            self.entries.push_front(Rc::new(Entry { user, relation, removed, at }));
+            self.entries.push_front(LoggedEntry {
+                entry: Rc::new(Entry { user, relation, removed, at }),
+                unread: true,
+            });
             self.entries.truncate(MAX_ENTRIES);
         }
     }
@@ -117,8 +135,8 @@ mod tests {
         assert!(journal.entries.is_empty());
         let removal = journal.begin(1, &Change::Removed(None)).unwrap();
         journal.apply(1, removal, Change::Removed(None), 3, Some((0, None)));
-        assert_eq!(journal.entries[0].relation.kind, Kind::Friend);
-        assert!(journal.entries[0].removed);
+        assert_eq!(journal.entries[0].entry.relation.kind, Kind::Friend);
+        assert!(journal.entries[0].entry.removed);
         assert!(journal.begin(1, &Change::Removed(None)).is_none());
     }
 
@@ -141,8 +159,8 @@ mod tests {
             }
         }
         assert_eq!(journal.entries.len(), 48);
-        assert_eq!(journal.entries.front().unwrap().user, 64);
-        assert_eq!(journal.entries.back().unwrap().user, 17);
+        assert_eq!(journal.entries.front().unwrap().entry.user, 64);
+        assert_eq!(journal.entries.back().unwrap().entry.user, 17);
     }
 
     #[test]
@@ -152,11 +170,14 @@ mod tests {
             let token = journal.begin(user, &Change::Added(Kind::Friend)).unwrap();
             journal.apply(user, token, Change::Added(Kind::Friend), user, Some((1, Some(friend()))));
         }
-        let selected = Rc::downgrade(&journal.entries[6]);
+        let selected = Rc::downgrade(&journal.entries[6].entry);
         let token = journal.begin(9, &Change::Added(Kind::Friend)).unwrap();
         journal.apply(9, token, Change::Added(Kind::Friend), 9, Some((1, Some(friend()))));
-        assert_eq!(journal.entries[6].user, 3);
+        assert_eq!(journal.entries[6].entry.user, 3);
         assert_eq!(journal.displayed_user(&selected), Some(2));
+        journal.mark_read(&selected);
+        assert!(journal.entries[6].unread);
+        assert!(!journal.entries[7].unread);
     }
 
     #[test]
@@ -164,19 +185,25 @@ mod tests {
         let mut journal = Journal::new(BTreeMap::new());
         let token = journal.begin(17, &Change::Added(Kind::Friend)).unwrap();
         journal.apply(17, token, Change::Added(Kind::Friend), 100, Some((1, Some(friend()))));
-        let old = Rc::clone(journal.entries.front().unwrap());
+        let old = Rc::clone(&journal.entries.front().unwrap().entry);
         let displayed = Rc::downgrade(&old);
         assert_eq!(journal.displayed_user(&displayed), Some(17));
+        journal.mark_read(&displayed);
+        assert!(!journal.entries.front().unwrap().unread);
         let mut replacement = Journal::new(BTreeMap::new());
         let token = replacement.begin(17, &Change::Added(Kind::Friend)).unwrap();
         replacement.apply(17, token, Change::Added(Kind::Friend), 100, Some((1, Some(friend()))));
-        assert_eq!(replacement.entries.front(), Some(&old));
+        assert_eq!(replacement.entries.front().map(|row| &row.entry), Some(&old));
         assert_eq!(replacement.displayed_user(&displayed), None);
+        replacement.mark_read(&displayed);
+        assert!(replacement.entries.front().unwrap().unread);
         for user in 100..100 + MAX_ENTRIES as u64 {
             let token = journal.begin(user, &Change::Added(Kind::Friend)).unwrap();
             journal.apply(user, token, Change::Added(Kind::Friend), user, Some((1, Some(friend()))));
         }
         assert_eq!(journal.displayed_user(&displayed), None);
+        journal.mark_read(&displayed);
+        assert!(journal.entries.iter().all(|row| row.unread));
         drop(old);
         assert!(displayed.upgrade().is_none());
     }

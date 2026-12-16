@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::member_plugin as members;
-use crate::mentions::{Entry, Kind, Position, Scope, Session, SourceAction, SourceRequest, valid_edit_timestamp};
+use crate::mentions::{Entry, Kind, LoggedEntry, Position, Scope, Session, SourceAction, SourceRequest, valid_edit_timestamp};
 use crate::relationship_plugin as relationships;
 use crate::timeout_plugin as timeouts;
 use crate::timestamp::current_civil_time;
@@ -150,6 +150,20 @@ pub(super) fn timeline(scope: Scope, entries: &mut Vec<TimelineEvent>) {
 pub(super) fn timeline_current(tag: u32, scope: Scope, entry: Entry) -> bool {
     scope_for(tag) == Some(scope)
         && ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(entry.message)) == Some(entry))
+}
+
+pub(super) fn timeline_contains(tag: u32, scope: Scope, entry: LoggedEntry) -> bool {
+    scope_for(tag) == Some(scope) && ACTIVE.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|active| active.session.timeline_contains(entry))
+    })
+}
+
+pub(super) fn mark_read(tag: u32, scope: Scope, entry: LoggedEntry) {
+    if scope_for(tag) == Some(scope) {
+        ACTIVE.with_borrow_mut(|slot| {
+            if let Some(active) = slot.as_mut() { active.session.mark_read(entry); }
+        });
+    }
 }
 
 pub(super) async fn timeline_visible(scope: Scope, entry: Entry) -> bool {
