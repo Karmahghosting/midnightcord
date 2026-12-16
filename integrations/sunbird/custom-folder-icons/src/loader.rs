@@ -26,6 +26,7 @@ const VERIFIED_RENDERERS: &[(&str, &str)] = &[
     ("2026.12.15.2026", "b968f69ec1cc522dac624470658edc84affae939"),
     ("2026.12.16.1407", "f8de67ffee0f714bda7913290f644d265d625176"),
     ("2026.12.16.1407", "6434a67e8b0d82e91417c259014ab0b359964aa5"),
+    ("2026.12.16.1416", "74d7526e703b61c3abab44c74ba118556872c717"),
 ];
 
 pub(crate) fn supports_folder_icons(version: &str) -> bool {
@@ -63,6 +64,7 @@ mod tests {
             "2026.12.15.2026-b968f69ec1",
             "2026.12.16.1407-f8de67ffee",
             "2026.12.16.1407-6434a67e8b",
+            "2026.12.16.1416-74d7526e70",
         ] {
             assert!(supports_folder_icons(version), "{version}");
         }
