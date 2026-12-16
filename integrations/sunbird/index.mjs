@@ -95,7 +95,10 @@ const programmaticallyWritableText = new Set([
     "abbreviationEntries", "keywordNotifyRules", "textReplaceStringRules", "textReplaceRegexRules", "urlHighlighterPatterns",
     "translateReceivedIgnoredUsers", "translateReceivedIgnoredChannels", "translateReceivedIgnoredGuilds", "titleWindowBrand",
     "customTimestampsCozyFormat", "customTimestampsSameDayFormat", "customTimestampsLastDayFormat",
-    "customTimestampsLastWeekFormat", "customTimestampsSameElseFormat"
+    "customTimestampsLastWeekFormat", "customTimestampsSameElseFormat",
+    "showMeYourNameIncludedNames", "showMeYourNameNameSeparator", "quoterWatermark", "messageFetchTimerIconColor",
+    "polishWordingBlockedWords", "toneIndicatorsPrefix", "writeUpperCaseBlockedWords",
+    "anonymiseFileNamesConsistent", "anonymiseFileNamesDateFormat"
 ]);
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 

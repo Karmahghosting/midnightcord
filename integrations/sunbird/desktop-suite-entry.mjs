@@ -53,6 +53,7 @@ import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerLastActive } from "./last-active.mts";
 import { registerLastSeen } from "./last-seen.mts";
 import { registerMemberCount } from "./member-count.mts";
+import { registerMessageFetchTimer } from "./message-fetch-timer.mts";
 import { registerMessageLinkEmbeds } from "./message-link-embeds.mts";
 import { registerMessageLogger } from "./message-logger.mts";
 import { registerMessageNotifier } from "./message-notifier.mts";
@@ -211,6 +212,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerLastSeen(host, preferences.LastSeen), "lastSeenEnabled"],
         [registerMemberCount(host, preferences.MemberCount, Date.now, true), "memberCountEnabled"],
         [registerNewGuildSettings(host, preferences.NewGuildSettings), "newGuildSettingsEnabled"],
+        [registerMessageFetchTimer(host, preferences.MessageFetchTimer), "messageFetchTimerEnabled"],
         [registerMessageLinkEmbeds(withMessage(host, "messageLinkEmbedsEnabled", "body"), preferences.MessageLinkEmbeds), "messageLinkEmbedsEnabled"],
         [messageLogger, "messageLoggerEnabled"],
         [registerMessageNotifier(messageNotificationsHost, preferences.MessageNotifier, quietHours?.allowAlert, smartPing?.suppressAlert), "messageNotifierEnabled"],

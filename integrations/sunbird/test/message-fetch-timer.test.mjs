@@ -61,10 +61,13 @@ function fixture(defaults, { nativeButton = true, failRegistration = false } = {
         requestHook: () => requestHook,
         responseHook: () => responseHook,
         request(url = path, method = "GET") {
-            assert.equal(requestHook.observe({ method, path: url, get body() { assert.fail("request body was read"); } }), undefined);
+            assert.equal(requestHook.observe({ method, path: url,
+                get headers() { assert.fail("request headers were read"); },
+                get body() { assert.fail("request body was read"); } }), undefined);
         },
         respond(url = path, status = 200, method = "GET", transport = {}) {
             assert.equal(responseHook.observe({ method, path: url, status, ...transport, json() { assert.fail("response JSON was read"); },
+                get headers() { assert.fail("response headers were read"); },
                 get body() { assert.fail("response body was read"); } }), undefined);
         },
         show() { schema.messageFetchTimerShow.onPress(); return toasts.at(-1); },
@@ -191,6 +194,7 @@ test("preserves the icon, colour and time unit preferences and cleans up observe
     assert.equal(f.buttons[0].tint, 0xffaaff33);
     f.change("messageFetchTimerIconColor", "#123456");
     assert.equal(f.buttons[0].tint, 0xff123456);
+    assert.deepEqual(f.events, ["start response", "start request"], "changing the tint keeps the existing observers");
     f.change("messageFetchTimerIconColor", "url(https://example.invalid)");
     assert.equal(f.buttons[0].tint, 0xff00d166);
     const oldRequest = f.requestHook();

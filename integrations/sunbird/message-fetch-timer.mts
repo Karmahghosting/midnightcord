@@ -99,7 +99,8 @@ export function registerMessageFetchTimer(host: Host, defaults: Preferences = {}
     function foreground() {
         try {
             const { currentUserId: account, channelId: channel } = currentPlace();
-            if (isSnowflake(account) && (owner === undefined || owner === account) && isSnowflake(channel)) return { account, channel };
+            if (typeof account === "string" && isSnowflake(account) && (owner === undefined || owner === account)
+                && typeof channel === "string" && isSnowflake(channel)) return { account, channel };
         } catch { }
     }
 

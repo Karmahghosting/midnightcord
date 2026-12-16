@@ -22,7 +22,7 @@ async function startFixture(entry, {
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, showNativeSheet, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers, startupTimings
+    currentPlaceAvailable = true, nativeChoice, showNativeSheet, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers, startupTimings, requestTimingHooks
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -147,6 +147,7 @@ async function startFixture(entry, {
         sleep(ms) { return waitFor ? waitFor(ms) : new Promise(() => {}); },
         stores: { async sql(...args) { queryCalls.push(args); return readStore ? readStore(...args) : []; } },
         discord: {
+            ...requestTimingHooks,
             async me() { return { id: account }; },
             ...(foregroundUser && { foregroundUser }),
             ...(nativeNewGuildNotifications && { applyNewGuildNotificationsForForeground: nativeNewGuildNotifications }),
@@ -2534,22 +2535,107 @@ test("the built desktop bundle registers and releases the optional Spotify voice
 
 test("the desktop bundle migrates Quoter preferences without contacting the media companion", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true,
         fetch() { assert.fail("Importing, enabling or exporting options must stay offline"); }
     });
-    const options = { enabled: true, quoteFont: "Lora", grayscale: false, showWatermark: true, watermark: "Équipe", saveAsGif: true };
-    const plugins = { Quoter: { ...options, localCode: "fixture-private" } };
-    assert.equal(f.values.quoterEnabled, false);
-    await f.commands.get("midnightcord-restaurer").execute("", {
+    const restore = plugins => f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account,
         options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins })) } },
         reply() {}
     });
+    const options = { enabled: true, quoteFont: "Lora", grayscale: false, showWatermark: true, watermark: "Équipe", saveAsGif: true };
+    const plugins = { Quoter: { ...options, localCode: "fixture-private" } };
+    assert.equal(f.descriptor.quoterWatermark.writable, true);
+    assert.equal(f.values.quoterEnabled, false);
+    await restore({ Quoter: { watermark: "Équipe" } });
+    assert.equal(f.values.quoterWatermark, "Équipe");
+    assert.equal(f.values.quoterEnabled, false);
+    await restore({ Quoter: { watermark: "x".repeat(33) } });
+    assert.equal(f.values.quoterWatermark, "Équipe");
+    await restore(plugins);
     assert.equal(f.values.quoterEnabled, true);
     assert.ok(f.commands.has("midnightcord-quoter-local"));
     assert.ok(f.messageActions.some(action => action.label === "Créer une citation"));
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
     f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
     assert.deepEqual(f.copies.at(-1).plugins.Quoter, options);
+});
+
+test("the desktop bundle restores only the validated text choices for formatting and file names", async () => {
+    const exports = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true, cacheUi: true,
+        onSend() { return () => {}; },
+        fetch() { assert.fail("Restoring a formatting choice must not send a request"); },
+        async saveLocalFile({ data }) {
+            exports.push(JSON.parse(new TextDecoder().decode(data)));
+            return "saved";
+        }
+    });
+    const restore = plugins => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins })) } },
+        reply() {}
+    });
+    const settings = [
+        ["ShowMeYourName", "includedNames", "showMeYourNameIncludedNames", "({user}) {nick}"],
+        ["ShowMeYourName", "nameSeparator", "showMeYourNameNameSeparator", " · "],
+        ["PolishWording", "blockedWords", "polishWordingBlockedWords", "svp"],
+        ["ToneIndicators", "prefix", "toneIndicatorsPrefix", "~"],
+        ["WriteUpperCase", "blockedWords", "writeUpperCaseBlockedWords", "rdv, skip"],
+        ["AnonymiseFileNames", "consistent", "anonymiseFileNamesConsistent", "copie locale"],
+        ["AnonymiseFileNames", "dateFormat", "anonymiseFileNamesDateFormat", "YYYY_MM_DD"]
+    ];
+    const plugins = {};
+    for (const [plugin, option, key, value] of settings) {
+        (plugins[plugin] ??= {})[option] = value;
+        assert.equal(f.descriptor[key].writable, true, key);
+    }
+    await restore(plugins);
+    await restore({
+        ShowMeYourName: { includedNames: "{inconnu}" },
+        ToneIndicators: { prefix: "deux mots" },
+        AnonymiseFileNames: { consistent: "copie/test", dateFormat: "YYYY/MM/DD" }
+    });
+    f.descriptor.midnightcordSaveExport.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    for (const [plugin, option, key, value] of settings) {
+        assert.equal(f.values[key], value, key);
+        assert.equal(exports[0].settings.plugins[plugin][option], value, option);
+    }
+    assert.deepEqual(f.queryCalls, []);
+});
+
+test("the desktop bundle restores network timing color and only observes history when enabled", async () => {
+    const observers = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true,
+        requestTimingHooks: {
+            onRequest(filter) { observers.push(["request", filter]); return () => {}; },
+            onResponse(filter) { observers.push(["response", filter]); return () => {}; }
+        },
+        fetch() { assert.fail("Restoring a timing choice must not send a request"); }
+    });
+    const restoreColor = iconColor => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: { MessageFetchTimer: { iconColor } } })) } },
+        reply() {}
+    });
+    assert.equal(f.descriptor.messageFetchTimerIconColor.writable, true);
+    assert.equal(f.values.messageFetchTimerEnabled, false);
+    await restoreColor("#AbC");
+    const savedColor = f.values.messageFetchTimerIconColor;
+    assert.equal(savedColor.toLowerCase(), "#abc");
+    await restoreColor("red");
+    assert.equal(f.values.messageFetchTimerIconColor, savedColor);
+    assert.deepEqual(observers, []);
+    assert.deepEqual(f.queryCalls, []);
+
+    f.values.messageFetchTimerEnabled = true;
+    f.descriptor.messageFetchTimerEnabled.onChange();
+    const history = { method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" };
+    assert.deepEqual(observers.map(([phase, filter]) => [phase, { ...filter }]), [["response", history], ["request", history]]);
+    assert.equal(f.composer.find(button => button.label === "Temps de réponse réseau des messages").tint, 0xffaabbcc);
 });
 
 test("the built desktop bundle announces the installed package version after an update", async () => {
