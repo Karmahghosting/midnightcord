@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of the ShowMeYourName plugin's chat names.
+ * Midnightcord port of the ShowMeYourName plugin.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -22,7 +22,7 @@ const guildContext = (nick, message = {}) => ({
     message: { id: messageId, channel_id: channelId, guild_id: guildId, author, member: { nick }, ...message }
 });
 
-function fixture(defaults, native = false, headers) {
+function fixture(defaults, native = false, decorators) {
     let action;
     let unload;
     let switchAccount;
@@ -55,11 +55,12 @@ function fixture(defaults, native = false, headers) {
         onAccountSwitch(listener) { switchAccount = listener; },
         onUnload: cleanup => { unload = cleanup; }
     };
-    if (headers) {
+    if (decorators) {
         host.platform = "windows";
-        host.stores = { sql: headers.sql };
-        host.sleep = headers.sleep ?? (() => new Promise(() => {}));
-        host.ui.addMessageHeaderDecoration = headers.add;
+        host.stores = { sql: decorators.sql };
+        host.sleep = decorators.sleep ?? (() => new Promise(() => {}));
+        host.ui.addMessageHeaderDecoration = decorators.addHeader;
+        host.ui.addMemberDecoration = decorators.addMember;
     }
     const module = registerShowMeYourName(host, defaults);
     return {
@@ -71,21 +72,21 @@ function fixture(defaults, native = false, headers) {
     };
 }
 
-function headerFixture(defaults, sql, sleep) {
+function decorationFixture(defaults, sql, sleep, { headers = true, members = true } = {}) {
     const decorations = [];
-    const f = fixture(defaults, true, {
-        sql,
-        sleep,
-        add({ render }) {
-            const decoration = { render, updates: [], removed: false };
-            decorations.push(decoration);
-            return Object.assign(() => { decoration.removed = true; }, {
-                update: id => decoration.updates.push(id)
-            });
-        }
-    });
+    const memberDecorations = [];
+    const addTo = list => ({ render }) => {
+        const decoration = { render, updates: [], removed: false };
+        list.push(decoration);
+        return Object.assign(() => { decoration.removed = true; }, {
+            update: id => decoration.updates.push(id)
+        });
+    };
+    const f = fixture(defaults, true, { sql, sleep,
+        addHeader: headers ? addTo(decorations) : undefined,
+        addMember: members ? addTo(memberDecorations) : undefined });
     const flush = () => new Promise(resolve => setImmediate(resolve));
-    return { ...f, decorations, flush };
+    return { ...f, decorations, memberDecorations, flush };
 }
 
 test("shows cached names only after opt-in and an explicit menu action", async () => {
@@ -227,7 +228,7 @@ test("Classic name templates preserve fallbacks, affixes, ordering, separator an
 
 test("adds text in the native message header only after enabling the new setting", async () => {
     const calls = [];
-    const f = headerFixture({ enabled: true }, async (sql, ...args) => {
+    const f = decorationFixture({ enabled: true }, async (sql, ...args) => {
         calls.push(args);
         return [{ ...author, bot: 1 }];
     });
@@ -264,7 +265,7 @@ test("projects only the requested public names from the exact selected accountâ€
     setAuthor(author.id, { ...author, nick: "Sur un autre serveur", private: "not projected" });
     setAuthor(unrelated, { ...author, id: elsewhere, username: "Ne pas afficher" });
     setAccount(elsewhere);
-    const f = headerFixture({ enabled: true, includedNames: "{custom, friend, nick} [{display}] (@{user})", nameSeparator: " Â· " },
+    const f = decorationFixture({ enabled: true, includedNames: "{custom, friend, nick} [{display}] (@{user})", nameSeparator: " Â· " },
         async (query, ...args) => db.prepare(query).all(...args));
     f.change("showMeYourNameInChat", true);
     const { render } = f.decorations[0];
@@ -288,7 +289,7 @@ test("projects only the requested public names from the exact selected accountâ€
 test("suppresses stale read results and clears decorations on account switch and expiration", async () => {
     const fromPrevious = Promise.withResolvers();
     const expiration = Promise.withResolvers();
-    const f = headerFixture({ enabled: true, discriminators: false }, async (query, selected) => (
+    const f = decorationFixture({ enabled: true, discriminators: false }, async (query, selected) => (
         selected === account ? fromPrevious.promise : [{ ...author, username: "current", global_name: "Current" }]
     ), () => expiration.promise);
     f.change("showMeYourNameInChat", true);
@@ -309,5 +310,105 @@ test("suppresses stale read results and clears decorations on account switch and
     expiration.resolve();
     await f.flush();
     assert.equal(decoration.updates.at(-1), undefined);
+    f.unload();
+});
+
+test("the native member and DM list names are independently opt-in and use the first available public name", async () => {
+    const f = decorationFixture({ includedNames: "[{nick, display}] (@{user})" }, async () => [{
+        ...author, nick: "Un autre serveur", bot: 1
+    }], undefined, { headers: false });
+    assert.equal(f.settings.showMeYourNameInChat, undefined);
+    assert.equal(f.settings.showMeYourNameInMemberList, false);
+    assert.equal(fixture({ enabled: true }).settings.showMeYourNameInMemberList, undefined);
+    f.change("showMeYourNameInMemberList", true);
+    assert.equal(f.memberDecorations.length, 0);
+    f.change("showMeYourNameEnabled", true);
+    assert.equal(f.memberDecorations.length, 1);
+    const members = f.memberDecorations[0];
+    assert.equal(members.render({ userId: author.id }), null);
+    await f.flush();
+    assert.deepEqual(members.updates, [author.id]);
+    assert.equal(members.render({ userId: author.id }), "[Fixture Name]");
+    f.setPlace({ ...initialPlace, guildId: null });
+    assert.equal(members.render({ userId: author.id }), "[Fixture Name]");
+    f.setPlace({ ...initialPlace, channelId: null });
+    assert.equal(members.render({ userId: author.id }), null);
+    f.unload();
+    assert.equal(members.removed, true);
+    assert.equal(members.render({ userId: author.id }), null);
+});
+
+test("member rows share the account read with message headers and refresh only the waiting decorations", async () => {
+    const otherAuthor = { id: "123456789012345684", username: "other", global_name: "Other Name", bot: 0 };
+    const calls = [];
+    const f = decorationFixture({ enabled: true }, async (query, selected, ...ids) => {
+        calls.push([selected, ...ids]);
+        return [{ ...author, bot: 1 }, otherAuthor].filter(user => ids.includes(user.id.padStart(20, "0")));
+    });
+    f.change("showMeYourNameInMemberList", true);
+    f.change("showMeYourNameInChat", true);
+    const [header] = f.decorations;
+    const [members] = f.memberDecorations;
+    assert.equal(header.render({ userId: author.id }), null);
+    assert.equal(members.render({ userId: author.id }), null);
+    assert.equal(members.render({ userId: otherAuthor.id }), null);
+    await f.flush();
+    assert.deepEqual(calls, [[account, author.id.padStart(20, "0"), otherAuthor.id.padStart(20, "0")]]);
+    assert.deepEqual(header.updates, [author.id]);
+    assert.deepEqual(members.updates, [author.id, otherAuthor.id]);
+    assert.equal(header.render({ userId: author.id }), "(@fixture#1234)");
+    assert.equal(members.render({ userId: author.id }), "(@fixture#1234)");
+    f.change("showMeYourNameInMemberList", false);
+    assert.equal(members.removed, true);
+    assert.equal(members.render({ userId: author.id }), null);
+    assert.equal(header.render({ userId: author.id }), "(@fixture#1234)");
+    assert.deepEqual(header.updates, [author.id]);
+    assert.equal(calls.length, 1);
+    f.unload();
+});
+
+test("both decorations discard names from the previous account after an asynchronous cache read", async () => {
+    const pending = Promise.withResolvers();
+    const f = decorationFixture({ enabled: true }, async (query, selected) => selected === account ? pending.promise
+        : [{ ...author, username: "new_account_name" }]);
+    f.change("showMeYourNameInMemberList", true);
+    f.change("showMeYourNameInChat", true);
+    const [header] = f.decorations;
+    const [members] = f.memberDecorations;
+    members.render({ userId: author.id });
+    await f.flush();
+    f.switchTo({ ...initialPlace, currentUserId: elsewhere });
+    pending.resolve([author]);
+    await f.flush();
+    assert.deepEqual(members.updates, [undefined]);
+    assert.deepEqual(header.updates, [undefined]);
+    assert.equal(members.render({ userId: author.id }), null);
+    await f.flush();
+    assert.equal(members.render({ userId: author.id }), "(@new_account_name)");
+    assert.deepEqual(header.updates, [undefined]);
+    f.change("showMeYourNameEnabled", false);
+    assert.equal(members.removed, true);
+    assert.equal(header.removed, true);
+});
+
+test("a long member list cannot consume the lookup budget for message authors", async () => {
+    const calls = [];
+    const f = decorationFixture({ enabled: true }, async (query, selected, ...ids) => {
+        calls.push(ids);
+        return ids.includes(author.id.padStart(20, "0")) ? [{ ...author, bot: 1 }] : [];
+    });
+    f.change("showMeYourNameInMemberList", true);
+    f.change("showMeYourNameInChat", true);
+    const [header] = f.decorations;
+    const [members] = f.memberDecorations;
+    for (let index = 0; index < 280; index++) {
+        members.render({ userId: `1234567890124${String(index).padStart(5, "0")}` });
+    }
+    header.render({ userId: author.id });
+    await f.flush();
+    assert.equal(calls.flat().length, 257);
+    assert.ok(calls.every(ids => ids.length <= 32));
+    assert.equal(header.render({ userId: author.id }), "(@fixture#1234)");
+    assert.deepEqual(members.updates, []);
     f.unload();
 });

@@ -1,5 +1,5 @@
 /*
- * Midnightcord port of the ShowMeYourName plugin's chat names.
+ * Midnightcord port of the ShowMeYourName plugin.
  * Copyright (c) 2023 rini
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -11,16 +11,26 @@ import type { NameKind, NamePart } from "./show-me-your-name-options.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
 
 type SettingKey = "showMeYourNameEnabled" | "showMeYourNameDiscriminators" | "showMeYourNameRemoveDuplicates";
+type DecorationKey = "showMeYourNameInChat" | "showMeYourNameInMemberList";
 type TextKey = "showMeYourNameIncludedNames" | "showMeYourNameNameSeparator";
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type TextSetting = { type: "text"; title: string; default: string; onChange(): void; };
-type Settings = Readonly<Record<SettingKey, boolean> & Record<TextKey, string> & { showMeYourNameInChat?: boolean; }>;
+type Settings = Readonly<Record<SettingKey, boolean> & Record<TextKey, string> & Partial<Record<DecorationKey, boolean>>>;
 type Names = Partial<Record<NameKind, string>> & { user: string; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Page = { revoke(): void; };
-type HeaderDecoration = { (): void; update?(userId?: string): void; };
+type Decoration = { (): void; update?(userId?: string): void; };
+type NameRender = (context: { userId: string; }) => string | null;
+type AddDecoration = (options: { render: NameRender; }) => Decoration;
 type CachedAuthor = { id: unknown; username?: unknown; global_name?: unknown; discriminator?: unknown; bot?: unknown; };
-type NameCache = { account: string; names: Map<string, Names | null>; queue: string[]; reading: boolean; };
+type CachedName = { names?: Names; waiting: Set<DecorationKey>; };
+type NameCache = {
+    account: string;
+    names: Map<string, CachedName>;
+    requested: Partial<Record<DecorationKey, number>>;
+    queue: string[];
+    reading: boolean;
+};
 
 interface MessageContext extends Place {
     messageId: string;
@@ -39,9 +49,10 @@ interface Host {
     platform?: string;
     stores?: MessageLogStores;
     sleep?(milliseconds: number): Promise<void>;
-    settings: { define(schema: Record<SettingKey, Switch> & Record<TextKey, TextSetting> & { showMeYourNameInChat?: Switch; }): Settings; };
+    settings: { define(schema: Record<SettingKey, Switch> & Record<TextKey, TextSetting> & Partial<Record<DecorationKey, Switch>>): Settings; };
     ui: {
-        addMessageHeaderDecoration?(options: { render(context: { userId: string; }): string | null; }): HeaderDecoration;
+        addMessageHeaderDecoration?: AddDecoration;
+        addMemberDecoration?: AddDecoration;
         addMessageAction?(options: {
             label: string;
             visible(context: MessageContext): boolean;
@@ -57,7 +68,7 @@ interface Host {
 
 const title = "Noms de l’auteur";
 const nameCacheLifetime = 60_000;
-const maxCachedNames = 256;
+const maxCachedNamesPerSurface = 256;
 const maxNameBatch = 32;
 
 function name(value: unknown) {
@@ -68,7 +79,7 @@ function nameSeparator(value: unknown) {
     return isAuthorNameSeparator(value) ? value : " ";
 }
 
-function formatNames(parts: readonly NamePart[], values: Names, removeDuplicates: boolean, separator: string) {
+function formatNames(parts: readonly NamePart[], values: Names, removeDuplicates: boolean, separator: string, firstOnly = false) {
     const entries = parts.flatMap(part => {
         const kind = part.names.find(item => values[item] !== undefined);
         return kind === undefined ? [] : [{ kind, value: values[kind]!, prefix: part.prefix, suffix: part.suffix }];
@@ -83,8 +94,9 @@ function formatNames(parts: readonly NamePart[], values: Names, removeDuplicates
         }
     }
     const chosen = removeDuplicates ? entries.filter((entry, index) => preferred.get(entry.value.toLowerCase()) === index) : entries;
-    return { text: chosen.map(entry => entry.prefix + entry.value + entry.suffix).join(separator),
-        usesNickname: chosen.some(entry => entry.kind === "nick") };
+    const displayed = firstOnly ? chosen.slice(0, 1) : chosen;
+    return { text: displayed.map(entry => entry.prefix + entry.value + entry.suffix).join(separator),
+        usesNickname: displayed.some(entry => entry.kind === "nick") };
 }
 
 function authorNames(author: CachedAuthor, showDiscriminators: boolean): (Names & { username: string; }) | undefined {
@@ -125,10 +137,17 @@ export function registerShowMeYourName(host: Host, defaults: {
 } = {}) {
     const { ui } = host;
     if (typeof ui.addMessageAction !== "function" || typeof ui.showSheet !== "function") return;
-    const addHeader = host.platform === "windows" && typeof ui.addMessageHeaderDecoration === "function"
+    const canDecorate = host.platform === "windows"
         && typeof ui.currentPlace === "function" && typeof host.stores?.sql === "function" && typeof host.sleep === "function"
-        && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function"
-        ? ui.addMessageHeaderDecoration.bind(ui) : undefined;
+        && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function";
+    const surfaces: { key: DecorationKey; title: string; add: AddDecoration; handle?: Decoration; }[] = [];
+    if (canDecorate && typeof ui.addMessageHeaderDecoration === "function") surfaces.push({
+        key: "showMeYourNameInChat", title: "Afficher les noms dans les en-têtes de messages", add: ui.addMessageHeaderDecoration.bind(ui)
+    });
+    if (canDecorate && typeof ui.addMemberDecoration === "function") surfaces.push({
+        key: "showMeYourNameInMemberList", title: "Ajouter les noms publics dans les listes des membres et des DM",
+        add: ui.addMemberDecoration.bind(ui)
+    });
     const open = typeof ui.currentPlace === "function" && typeof ui.openRevocablePage === "function"
         && typeof host.onUnload === "function" && typeof host.onAccountSwitch === "function" ? ui.openRevocablePage.bind(ui) : undefined;
     let active = true;
@@ -136,20 +155,18 @@ export function registerShowMeYourName(host: Host, defaults: {
     let view = 0;
     let page: Page | undefined;
     let selectedAccount: string | null | undefined;
-    let header: HeaderDecoration | undefined;
     let cache: NameCache | undefined;
     const includedNames = defaults.includedNames ?? "";
+    const decorationSettings: Partial<Record<DecorationKey, Switch>> = {};
+    for (const { key, title } of surfaces) {
+        decorationSettings[key] = { type: "switch", title, default: false, onChange: syncDecorations };
+    }
     const settings = host.settings.define({
         showMeYourNameEnabled: {
-            type: "switch", title: addHeader ? "Activer les noms des auteurs" : "Ajouter les noms de l’auteur au menu des messages",
+            type: "switch", title: surfaces.length ? "Activer l’affichage des noms" : "Ajouter les noms de l’auteur au menu des messages",
             default: defaults.enabled === true && defaults.messages !== false, onChange: refresh
         },
-        ...(addHeader && {
-            showMeYourNameInChat: {
-                type: "switch" as const, title: "Afficher les noms dans les en-têtes de messages",
-                default: false, onChange: refresh
-            }
-        }),
+        ...decorationSettings,
         showMeYourNameDiscriminators: {
             type: "switch", title: "Afficher le suffixe des bots", default: defaults.discriminators !== false, onChange: refresh
         },
@@ -172,12 +189,12 @@ export function registerShowMeYourName(host: Host, defaults: {
         try { previous?.revoke(); } catch { }
     }
 
-    function headersEnabled() {
-        return active && settings.showMeYourNameEnabled === true && settings.showMeYourNameInChat === true;
+    function enabled(key: DecorationKey) {
+        return active && settings.showMeYourNameEnabled === true && settings[key] === true;
     }
 
     function foreground() {
-        if (!headersEnabled()) return;
+        if (!surfaces.some(surface => enabled(surface.key))) return;
         try {
             const place = ui.currentPlace?.();
             if (isSnowflake(place?.currentUserId) && isSnowflake(place.channelId)
@@ -185,30 +202,38 @@ export function registerShowMeYourName(host: Host, defaults: {
         } catch { }
     }
 
-    function redraw(user?: string) {
-        try {
-            if (user === undefined) header?.update?.();
-            else header?.update?.(user);
-        } catch { }
+    function redrawDecorations() {
+        for (const surface of surfaces) {
+            if (enabled(surface.key)) {
+                try { surface.handle?.update?.(); } catch { }
+            }
+        }
     }
 
-    function refreshHeader() {
+    function clearNameCache() {
         cache = undefined;
-        if (headersEnabled()) {
-            if (header) redraw();
-            else {
-                try { header = addHeader?.({ render: renderHeader }); } catch { }
+        redrawDecorations();
+    }
+
+    function syncDecorations() {
+        for (const surface of surfaces) {
+            if (enabled(surface.key)) {
+                if (!surface.handle) {
+                    try { surface.handle = surface.add({ render: ({ userId }) => renderName(surface.key, userId) }); } catch { }
+                }
+            } else if (surface.handle) {
+                const remove = surface.handle;
+                surface.handle = undefined;
+                try { remove(); } catch { }
             }
-        } else {
-            const previous = header;
-            header = undefined;
-            try { previous?.(); } catch { }
         }
+        if (!surfaces.some(surface => surface.handle)) cache = undefined;
     }
 
     function refresh() {
         close();
-        refreshHeader();
+        clearNameCache();
+        syncDecorations();
     }
 
     function isCurrent(state: NameCache) {
@@ -229,9 +254,14 @@ export function registerShowMeYourName(host: Host, defaults: {
                     if (matches.length !== 1) continue;
                     const row = matches[0];
                     const names = authorNames({ ...row, bot: row.bot === 1 }, settings.showMeYourNameDiscriminators === true);
-                    if (!names) continue;
-                    state.names.set(id, names);
-                    redraw(id);
+                    const entry = state.names.get(id);
+                    if (!names || !entry) continue;
+                    entry.names = names;
+                    for (const surface of surfaces) {
+                        if (!entry.waiting.has(surface.key) || !enabled(surface.key)) continue;
+                        try { surface.handle?.update?.(id); } catch { }
+                    }
+                    entry.waiting.clear();
                 }
             }
         } finally { state.reading = false; }
@@ -239,37 +269,46 @@ export function registerShowMeYourName(host: Host, defaults: {
 
     function startNameCache(account: string) {
         const previous = cache;
-        const state: NameCache = { account, names: new Map(), queue: [], reading: false };
+        const state: NameCache = { account, names: new Map(), requested: {}, queue: [], reading: false };
         cache = state;
         void Promise.resolve().then(async () => {
             if (!isCurrent(state)) return;
-            if (previous) redraw();
+            if (previous) redrawDecorations();
             try { await host.sleep?.(nameCacheLifetime); } catch { return; }
-            if (cache === state) refreshHeader();
+            if (cache === state) clearNameCache();
         });
         return state;
     }
 
-    function renderHeader({ userId }: { userId: string; }) {
+    function renderName(surface: DecorationKey, userId: string) {
+        if (!enabled(surface) || !isSnowflake(userId)) return null;
         const account = foreground();
-        if (!account || !isSnowflake(userId)) return null;
+        if (!account) return null;
         const state = cache?.account === account ? cache : startNameCache(account);
-        if (!state.names.has(userId) && state.names.size < maxCachedNames) {
-            state.names.set(userId, null);
+        let entry = state.names.get(userId);
+        const requested = state.requested[surface] ?? 0;
+        if (!entry && requested < maxCachedNamesPerSurface) {
+            entry = { waiting: new Set() };
+            state.names.set(userId, entry);
+            state.requested[surface] = requested + 1;
             state.queue.push(userId);
             if (!state.reading) {
                 state.reading = true;
                 void Promise.resolve().then(() => readNames(state)).catch(() => undefined);
             }
         }
-        const names = state.names.get(userId);
-        if (!names) return null;
+        if (!entry?.names) {
+            entry?.waiting.add(surface);
+            return null;
+        }
+        const { names } = entry;
         const removeDuplicates = settings.showMeYourNameRemoveDuplicates === true;
         const template = parseAuthorNameTemplate(settings.showMeYourNameIncludedNames);
         let text = `(@${names.user})`;
         if (template) {
             if (!template.some(part => part.names.some(kind => names[kind] !== undefined))) return null;
-            text = formatNames(template, names, removeDuplicates, nameSeparator(settings.showMeYourNameNameSeparator)).text;
+            text = formatNames(template, names, removeDuplicates, nameSeparator(settings.showMeYourNameNameSeparator),
+                surface === "showMeYourNameInMemberList").text;
         } else if (removeDuplicates && names.user.toLowerCase() === names.display?.toLowerCase()) return null;
         return text && isSafeAuthorNameText(text, 192) ? text : null;
     }
@@ -334,11 +373,11 @@ export function registerShowMeYourName(host: Host, defaults: {
     });
     host.onAccountSwitch?.(account => { selectedAccount = account; refresh(); });
     host.onUnload?.(() => { active = false; refresh(); removeAction?.(); });
-    refreshHeader();
+    syncDecorations();
 
     return {
         title: "Noms des auteurs",
-        description: addHeader ? "Affiche les noms publics dans les en-têtes et le surnom serveur dans le menu d’un message."
+        description: surfaces.length ? "Affiche les noms publics aux emplacements activés et le surnom serveur dans le menu d’un message."
             : "Affiche les noms et le surnom serveur disponibles dans le menu d’un message.",
         refresh
     };
