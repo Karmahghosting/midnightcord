@@ -290,7 +290,8 @@ test("the compiled plugin runs the new adapters with imported settings and no br
         plugins: {
             MessageReminders: { enabled: true },
             SecretGuard: { enabled: true },
-            CopyEmojiMarkdown: { enabled: true }
+            CopyEmojiMarkdown: { enabled: true },
+            UncompressedImages: { enabled: true }
         }
     }));
     const { outputFiles } = await build({
@@ -311,10 +312,22 @@ test("the compiled plugin runs the new adapters with imported settings and no br
     const commands = new Map();
     const switchHandlers = [];
     const unloadHandlers = [];
+    const opened = [];
+    const reads = [];
+    let currentPlace;
+    let selectedMessage;
     let composer;
     let preSend;
 
     const phoenix = {
+        gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        on() {},
+        discord: {
+            async getForForeground(account, route) {
+                reads.push([account, route]);
+                return { ok: true, status: 200, text: () => JSON.stringify(selectedMessage) };
+            }
+        },
         storage: { get() {}, set() {} },
         sleep: () => new Promise(() => {}),
         onAccountSwitch(handler) { switchHandlers.push(handler); },
@@ -338,6 +351,8 @@ test("the compiled plugin runs the new adapters with imported settings and no br
                 return () => actions.delete(options.label);
             },
             openPage(options) { pages.push(options); return { close() {} }; },
+            currentPlace: () => currentPlace,
+            openUrl(url) { opened.push(url); },
             copy(text) { clipboard.push(text); },
             async showSheet({ title }) { return title === "Restauration Cloud" ? 0 : -1; },
             notify() { return () => {}; },
@@ -353,6 +368,7 @@ test("the compiled plugin runs the new adapters with imported settings and no br
     const context = {
         currentUserId: "123456789012345678",
         channelId: "123456789012345679",
+        guildId: "123456789012345681",
         messageId: "123456789012345680",
         message: {
             id: "123456789012345680",
@@ -361,6 +377,7 @@ test("the compiled plugin runs the new adapters with imported settings and no br
             content: "<a:wave:123456789012345682>"
         }
     };
+    currentPlace = context;
     composer.onPress(context);
     assert(pages[0].sections.some(section => /rappel/i.test(section.title ?? "")));
     assert([...actions.keys()].some(label => /rappel/i.test(label)));
@@ -376,6 +393,20 @@ test("the compiled plugin runs the new adapters with imported settings and no br
     assert.equal(copy.visible(context), true);
     copy.onPress(context);
     assert.deepEqual(clipboard, ["<a:wave:123456789012345682>"]);
+
+    const attachmentId = "123456789012345751";
+    const original = `https://cdn.discordapp.com/attachments/${context.channelId}/${attachmentId}/example.png`;
+    selectedMessage = { ...context.message, attachments: [{
+        id: attachmentId, filename: "example.png", url: original, width: 1200, height: 800, content_type: "image/png"
+    }] };
+    const imageContext = { ...context, message: selectedMessage };
+    const imageAction = [...actions.values()].find(action => action.label.includes("l’image originale"));
+    assert.equal(settings.uncompressedImagesEnabled, true);
+    assert.equal(imageAction?.visible(imageContext), true);
+    imageAction.onPress(imageContext);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads, [[context.currentUserId, `/channels/${context.channelId}/messages/${context.messageId}`]]);
+    assert.deepEqual(opened, [original]);
     switchHandlers.forEach(handler => handler("123456789012345683"));
     copy.onPress(context);
     assert.equal(clipboard.length, 1);

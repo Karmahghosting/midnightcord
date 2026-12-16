@@ -15,6 +15,10 @@ const attachmentId = "1290070000000000003";
 const accountId = "1290070000000000004";
 const nextAccountId = "1290070000000000005";
 const otherAttachmentId = "1290070000000000006";
+const hiddenAttachmentId = "1290070000000000007";
+const changedChannelId = "1290070000000000008";
+const guildId = "1290070000000000009";
+const messagePath = `/channels/${channelId}/messages/${messageId}`;
 const filename = "image étoile.png";
 const address = `https://cdn.discordapp.com/attachments/${channelId}/${attachmentId}/${encodeURIComponent(filename)}`;
 const secondAddress = `https://cdn.discordapp.com/attachments/${channelId}/${otherAttachmentId}/another.webp`;
@@ -25,9 +29,13 @@ function context(attachment = {}, message = {}) {
     return {
         messageId,
         currentUserId: accountId,
+        channelId,
+        guildId,
         message: {
             id: messageId,
             channel_id: channelId,
+            guild_id: guildId,
+            type: 0,
             attachments: [{ id: attachmentId, filename, url: thumbnail, width: 4000, height: 2000, content_type: "image/png", ...attachment }],
             ...message
         }
@@ -38,15 +46,23 @@ function multiple() {
     const candidate = context();
     candidate.message.attachments.push(
         { id: otherAttachmentId, filename: "another.webp", url: secondAddress, width: 600, height: 450 },
-        { ...candidate.message.attachments[0], flags: 1 << 3 }
+        { ...candidate.message.attachments[0], id: hiddenAttachmentId, flags: 1 << 3 }
     );
     return candidate;
 }
 
-function fixture({ enabled, chooser = true, failed = false } = {}) {
+function response(message, status = 200) {
+    return { status, ok: status === 200, text: () => JSON.stringify(message) };
+}
+
+function fixture({ enabled, chooser = true, failed = false, lookup } = {}) {
     const opened = [];
     const toasts = [];
     const choices = [];
+    const reads = [];
+    const events = new Map();
+    let place = { currentUserId: accountId, channelId, guildId };
+    let verified;
     let action, accountSwitch, unload, schema, setting;
     let removalCount = 0;
     const module = registerUncompressedImages({
@@ -57,7 +73,16 @@ function fixture({ enabled, chooser = true, failed = false } = {}) {
                 return { get uncompressedImagesEnabled() { return setting; } };
             }
         },
+        discord: {
+            getForForeground(account, route) {
+                reads.push([account, route]);
+                return lookup ? lookup(account, route) : Promise.resolve(response(verified));
+            }
+        },
+        gateway: { messageUpdate: "update", messageDelete: "delete", messageDeleteBulk: "bulk" },
+        on(event, handler) { events.set(event, handler); },
         ui: {
+            currentPlace: () => place,
             addMessageAction(registered) {
                 action = registered;
                 return () => { removalCount++; };
@@ -73,13 +98,24 @@ function fixture({ enabled, chooser = true, failed = false } = {}) {
         onUnload(handler) { unload = handler; }
     }, { enabled });
     return {
-        module, action, accountSwitch, unload, choices, opened, toasts,
+        module, action, unload, choices, opened, reads, toasts,
+        switchAccount(value) {
+            place = { ...place, currentUserId: value };
+            accountSwitch(value);
+        },
+        move(value) { place = { ...place, ...value }; },
+        change(event, payload) { events.get(event)(payload); },
+        click(candidate, fresh = candidate.message) {
+            action.visible(candidate);
+            verified = fresh;
+            action.onPress(candidate);
+        },
         setEnabled(value) { setting = value; schema.onChange(); },
         get removalCount() { return removalCount; }
     };
 }
 
-test("opens the signed original explicitly and leaves the thumbnail URL and dimensions intact", () => {
+test("opens the refreshed signed original explicitly and leaves the thumbnail and dimensions intact", async () => {
     assert.equal(registerUncompressedImages({ ui: {} }), undefined);
     const tool = fixture();
     const candidate = context();
@@ -89,10 +125,15 @@ test("opens the signed original explicitly and leaves the thumbnail URL and dime
     tool.setEnabled(true);
     assert.equal(tool.action.visible(candidate), true);
     assert.deepEqual(tool.opened, []);
-    tool.action.onPress(candidate);
-    tool.action.onPress(context({ url: `${address}?ex=1`, proxy_url: thumbnail.replace("cdn.discordapp.com", "media.discordapp.net") }));
-    tool.action.onPress(context({ url: address }));
-    assert.deepEqual(tool.opened, [`${address}?${signature}`, `${address}?${signature}`, address]);
+    const renewed = `is=2aa23&hm=${"e".repeat(64)}&ex=2bb23`;
+    tool.click(candidate, context({ url: `${address}?${renewed}` }).message);
+    await setImmediate();
+    tool.click(context({ url: `${address}?ex=1`, proxy_url: thumbnail.replace("cdn.discordapp.com", "media.discordapp.net") }));
+    await setImmediate();
+    tool.click(context({ url: address }));
+    await setImmediate();
+    assert.deepEqual(tool.reads, Array.from({ length: 3 }, () => [accountId, messagePath]));
+    assert.deepEqual(tool.opened, [`${address}?${renewed}`, `${address}?${signature}`, address]);
     assert.deepEqual(candidate, context());
 });
 
@@ -120,7 +161,13 @@ test("omits hidden or non-image attachments and rejects invalid CDN paths and qu
         context({ is_spoiler: true }),
         context({ filename: `SPOILER_${filename}`, url: address.replace("/image", "/SPOILER_image") }),
         ...[1, 3, 4, 6, 7].map(bit => context({ flags: 1 << bit })),
-        ...[6, 15].map(bit => context({}, { flags: 1 << bit })),
+        ...[6, 7, 14, 15].map(bit => context({}, { flags: 1 << bit })),
+        context({ filename: "\u202eknown.png" }),
+        context({ content_type: ["image/png"] }),
+        context({}, { guild_id: changedChannelId }),
+        context({}, { type: 20 }),
+        context({}, { deleted: true }),
+        { ...context(), channelId: changedChannelId },
         { ...context(), messageId: otherAttachmentId },
         { ...context(), currentUserId: null }
     ];
@@ -136,14 +183,15 @@ test("selects a specific visible image, and a single image needs no chooser", as
     assert.equal(standalone.action.visible(context()), true);
     assert.equal(standalone.action.visible(multiple()), false);
     standalone.action.onPress(multiple());
-    standalone.action.onPress(context());
+    standalone.click(context());
+    await setImmediate();
     assert.deepEqual(standalone.opened, [`${address}?${signature}`]);
 
     const tool = fixture({ enabled: true });
     const candidate = multiple();
     assert.equal(tool.action.visible(candidate), true);
-    tool.action.onPress(candidate);
-    tool.action.onPress(candidate);
+    tool.click(candidate);
+    tool.click(candidate);
     assert.equal(tool.choices.length, 1);
     assert.deepEqual(tool.choices[0].options.options, [filename, "another.webp"]);
     assert.deepEqual(tool.opened, []);
@@ -155,22 +203,22 @@ test("selects a specific visible image, and a single image needs no chooser", as
 test("ignores dismissed selections and pending work invalidated by setting, account, or unload", async () => {
     const tool = fixture({ enabled: true });
     const candidate = multiple();
-    tool.action.onPress(candidate);
+    tool.click(candidate);
     tool.choices[0].resolve(-1);
     await setImmediate();
-    tool.action.onPress(candidate);
+    tool.click(candidate);
     tool.setEnabled(false);
     tool.setEnabled(true);
     tool.choices[1].resolve(1);
     await setImmediate();
-    tool.action.onPress(candidate);
-    tool.accountSwitch(nextAccountId);
+    tool.click(candidate);
+    tool.switchAccount(nextAccountId);
     tool.choices[2].resolve(1);
     await setImmediate();
     assert.equal(tool.action.visible(candidate), false);
     const next = { ...candidate, currentUserId: nextAccountId };
     assert.equal(tool.action.visible(next), true);
-    tool.action.onPress(next);
+    tool.click(next);
     tool.unload();
     tool.unload();
     tool.choices[3].resolve(1);
@@ -180,8 +228,61 @@ test("ignores dismissed selections and pending work invalidated by setting, acco
     assert.deepEqual(tool.opened, []);
 });
 
-test("shows a plain local error if native openUrl fails", () => {
+test("shows a plain local error if native openUrl fails", async () => {
     const tool = fixture({ enabled: true, failed: true });
-    tool.action.onPress(context());
+    tool.click(context());
+    await setImmediate();
     assert.deepEqual(tool.toasts, ["Impossible d’ouvrir l’image originale."]);
+});
+
+test("refuses an old menu after a channel change and a substituted image without making a Discord read", () => {
+    const tool = fixture({ enabled: true });
+    const candidate = context();
+    assert.equal(tool.action.visible(candidate), true);
+    tool.move({ channelId: changedChannelId });
+    tool.action.onPress(candidate);
+    tool.move({ channelId });
+    tool.action.onPress(candidate);
+    assert.equal(tool.action.visible(candidate), true);
+    tool.action.onPress(context({ width: 999 }));
+    assert.deepEqual(tool.reads, []);
+    assert.deepEqual(tool.opened, []);
+});
+
+test("revokes the image choice or Discord read on source changes", async () => {
+    let resolve;
+    const tool = fixture({ enabled: true, lookup: () => new Promise(complete => { resolve = complete; }) });
+    tool.click(multiple());
+    tool.change("bulk", { channel_id: channelId, guild_id: guildId, ids: [messageId] });
+    tool.choices[0].resolve(0);
+    await setImmediate();
+    assert.deepEqual(tool.reads, []);
+
+    tool.click(context());
+    tool.change("update", { channel_id: channelId, guild_id: guildId, id: messageId });
+    resolve(response(context().message));
+    await setImmediate();
+    assert.equal(tool.reads.length, 1);
+    assert.deepEqual(tool.opened, []);
+    assert.deepEqual(tool.toasts, []);
+});
+
+test("rejects a channel switch after read and rejects images missing from the verified message", async () => {
+    let resolve;
+    const tool = fixture({ enabled: true, lookup: () => new Promise(complete => { resolve = complete; }) });
+    tool.click(context());
+    tool.move({ channelId: changedChannelId });
+    resolve(response(context().message));
+    await setImmediate();
+    assert.deepEqual(tool.toasts, []);
+    tool.move({ channelId });
+    tool.click(context());
+    resolve(response(context({ flags: 1 << 3 }).message));
+    await setImmediate();
+    tool.click(context());
+    resolve(response(context().message, 403));
+    await setImmediate();
+    assert.deepEqual(tool.reads, Array.from({ length: 3 }, () => [accountId, messagePath]));
+    assert.deepEqual(tool.opened, []);
+    assert.deepEqual(tool.toasts, Array(2).fill("Cette image du message n’est plus disponible."));
 });

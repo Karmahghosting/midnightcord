@@ -388,7 +388,10 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(viewIcons, "viewIconsEnabled");
     const imageLink = registerImageLink(withMessage(pluginHost, "imageLinkEnabled", "media"), preferences.ImageLink);
     addModule(imageLink, "imageLinkEnabled");
-    const uncompressedImages = registerUncompressedImages(pluginHost, preferences.UncompressedImages);
+    const uncompressedImages = registerUncompressedImages({
+        ...pluginHost, discord: host.discord, gateway: host.gateway,
+        on: typeof host.on === "function" ? host.on.bind(host) : undefined
+    }, preferences.UncompressedImages);
     addModule(uncompressedImages, "uncompressedImagesEnabled");
     const betterGifAltText = registerBetterGifAltText(withMessage(pluginHost, "betterGifAltTextEnabled", "media"), preferences.BetterGifAltText);
     addModule(betterGifAltText, "betterGifAltTextEnabled");
