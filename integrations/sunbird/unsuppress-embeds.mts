@@ -18,6 +18,65 @@ type Context = Place & { messageId: string; message?: Message; };
 type Selection = { account: string; channel: string; guild: string | null; id: string; author: string; hidden: boolean; };
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 type Response = { status: number; ok: boolean; text(): string; };
+type OwnResult = "hidden" | "shown" | "stale" | "refused" | "unavailable" | "unconfirmed";
+
+interface OwnHost {
+    settings: { define(schema: { unsuppressEmbedsEnabled: Switch; }): { readonly unsuppressEmbedsEnabled: boolean; }; };
+    ui: {
+        addOwnEmbedVisibilityActions?(onResult: (status: OwnResult) => void): () => void;
+        toast?(text: string): void;
+    };
+    onUnload?(cleanup: () => void): void;
+}
+
+const ownResultMessages: Record<OwnResult, string> = {
+    hidden: "Aperçus masqués.",
+    shown: "Aperçus réaffichés.",
+    stale: "Le message ou le salon a changé. Rouvre le menu du message.",
+    refused: "Discord a refusé la modification des aperçus.",
+    unavailable: "Impossible de vérifier les aperçus de ce message.",
+    unconfirmed: "Discord n’a pas confirmé la modification des aperçus."
+};
+
+export function registerOwnUnsuppressEmbeds(host: OwnHost, defaults: { enabled?: boolean; } = {}) {
+    const { ui } = host;
+    if (typeof ui.addOwnEmbedVisibilityActions !== "function" || typeof host.onUnload !== "function") return;
+    const mount = ui.addOwnEmbedVisibilityActions.bind(ui);
+    let active = true;
+    let remove: (() => void) | undefined;
+    const settings = host.settings.define({
+        unsuppressEmbedsEnabled: {
+            type: "switch", default: defaults.enabled === true, title: "Masquer et réafficher les aperçus de mes messages",
+            onChange: refresh
+        }
+    });
+
+    function refresh() {
+        if (!active || settings.unsuppressEmbedsEnabled !== true) {
+            const previous = remove;
+            remove = undefined;
+            try { previous?.(); } catch { }
+            return;
+        }
+        if (remove) return;
+        try {
+            const current = mount(status => {
+                if (active && remove && remove === current && settings.unsuppressEmbedsEnabled === true && Object.hasOwn(ownResultMessages, status)) {
+                    try { ui.toast?.(ownResultMessages[status]); } catch { }
+                }
+            });
+            if (typeof current === "function") remove = current;
+        } catch { }
+    }
+
+    host.onUnload(() => { active = false; refresh(); });
+    refresh();
+    return {
+        title: "UnsuppressEmbeds",
+        description: "Masque ou réaffiche les aperçus de liens de tes messages depuis leur menu.",
+        refresh
+    };
+}
 
 interface Host {
     settings: { define(schema: { unsuppressEmbedsEnabled: Switch; unsuppressEmbedsModeration: Switch; }):

@@ -17,7 +17,7 @@ const account = "123456789012345678";
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, shareWasmChoices = false, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
-    nativeBridge, nativeNarrator, nativePageInput, nativeWritableNumbers = false, visibleVoiceRows = false, commandsAvailable = true,
+    nativeBridge, nativeNarrator, nativePageInput, nativeOwnEmbedActions, nativeWritableNumbers = false, visibleVoiceRows = false, commandsAvailable = true,
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, canPatchForForeground, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
@@ -166,6 +166,7 @@ async function startFixture(entry, {
         },
         ui: {
             ...replyDrafts,
+            ...(nativeOwnEmbedActions && { addOwnEmbedVisibilityActions: nativeOwnEmbedActions }),
             ...(setWindowCaptionBrand && { setWindowCaptionBrand }),
             ...(visibleVoiceRows && { supportsVisibleChannelDecorationContext: true }),
             ...(openSpotifyResource && { openSpotifyResource }),
@@ -2872,6 +2873,35 @@ test("the desktop bundle restores network timing color and only observes history
     const history = { method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" };
     assert.deepEqual(observers.map(([phase, filter]) => [phase, { ...filter }]), [["response", history], ["request", history]]);
     assert.equal(f.composer.find(button => button.label === "Temps de réponse réseau des messages").tint, 0xffaabbcc);
+});
+
+test("the desktop bundle enables own embed actions only through the dedicated native capability", async () => {
+    let active = 0;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true,
+        nativeOwnEmbedActions(onResult) {
+            assert.equal(typeof onResult, "function");
+            active++;
+            return () => { active--; };
+        },
+        fetch() { assert.fail("Enabling native menu actions must not perform a request"); }
+    });
+    const spec = f.descriptor.unsuppressEmbedsEnabled;
+    assert.equal(spec.type, "switch");
+    assert.equal(f.values.unsuppressEmbedsEnabled, false);
+    assert.equal(f.descriptor.unsuppressEmbedsModeration, undefined);
+    assert.equal(active, 0);
+    f.values.unsuppressEmbedsEnabled = true;
+    spec.onChange();
+    spec.onChange();
+    assert.equal(active, 1);
+    assert.deepEqual(f.queryCalls, []);
+    f.values.unsuppressEmbedsEnabled = false;
+    spec.onChange();
+    assert.equal(active, 0);
+
+    const older = await startFixture("desktop-suite-entry.mjs");
+    assert.equal(older.descriptor.unsuppressEmbedsEnabled, undefined);
 });
 
 test("the built desktop bundle announces the installed package version after an update", async () => {

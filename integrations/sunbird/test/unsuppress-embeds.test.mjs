@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { registerUnsuppressEmbeds } from "../unsuppress-embeds.mts";
+import { registerOwnUnsuppressEmbeds, registerUnsuppressEmbeds } from "../unsuppress-embeds.mts";
 
 const account = "123456789012345678";
 const channel = "223456789012345678";
@@ -62,6 +62,56 @@ function fixture({ get, patch, choose, enabled = true } = {}) {
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("the own-message setting mounts the SDK action once and ignores results from an old registration", () => {
+    const mounted = [];
+    const toasts = [];
+    const setting = { unsuppressEmbedsEnabled: false };
+    let schema, unload;
+    const module = registerOwnUnsuppressEmbeds({
+        settings: { define(spec) { schema = spec; return setting; } },
+        ui: {
+            addOwnEmbedVisibilityActions(onResult) {
+                const row = { onResult, removed: false };
+                mounted.push(row);
+                return () => { row.removed = true; };
+            },
+            toast: text => toasts.push(text)
+        },
+        onUnload(handler) { unload = handler; }
+    });
+    const enable = value => { setting.unsuppressEmbedsEnabled = value; schema.unsuppressEmbedsEnabled.onChange(); };
+    assert.equal(module.title, "UnsuppressEmbeds");
+    assert.equal(schema.unsuppressEmbedsModeration, undefined);
+    assert.deepEqual(mounted, []);
+    enable(true);
+    module.refresh();
+    assert.equal(mounted.length, 1);
+    mounted[0].onResult("hidden");
+    assert.deepEqual(toasts, ["Aperçus masqués."]);
+    enable(false);
+    assert.equal(mounted[0].removed, true);
+    enable(true);
+    assert.equal(mounted.length, 2);
+    mounted[0].onResult("shown");
+    mounted[1].onResult("unconfirmed");
+    assert.deepEqual(toasts, ["Aperçus masqués.", "Discord n’a pas confirmé la modification des aperçus."]);
+    unload();
+    assert.equal(mounted[1].removed, true);
+    mounted[1].onResult("shown");
+    module.refresh();
+    assert.equal(toasts.length, 2);
+    assert.equal(mounted.length, 2);
+});
+
+test("the own-message setting is absent without the explicit SDK capability", () => {
+    const host = {
+        ui: {},
+        onUnload() { assert.fail("This host has no native embed controls"); },
+        settings: { define() { assert.fail("An unsupported setting must not be offered"); } }
+    };
+    assert.equal(registerOwnUnsuppressEmbeds(host), undefined);
+});
 
 test("an explicit click edits only the suppress bit and preserves unrelated flags and attachments", async () => {
     const f = fixture();

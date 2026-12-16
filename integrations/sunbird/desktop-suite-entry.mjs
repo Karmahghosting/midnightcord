@@ -96,6 +96,7 @@ import { registerStreaks } from "./streaks.mts";
 import { registerStreamProof } from "./stream-proof.mts";
 import { registerTimezones } from "./timezones.mts";
 import { registerToastNotifications } from "./toast-notifications.mts";
+import { registerOwnUnsuppressEmbeds } from "./unsuppress-embeds.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
@@ -260,6 +261,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
             { ...preferences.Translate, filters: preferences.MessageTranslate }), "translateReceivedEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter), "urlHighlighterEnabled"],
+        [registerOwnUnsuppressEmbeds(host, preferences.UnsuppressEmbeds), "unsuppressEmbedsEnabled"],
         [registerUserMessagesPronouns(withMessage(host, "userMessagesPronounsEnabled", "header"),
             preferences.UserMessagesPronouns), "userMessagesPronounsEnabled"],
         [registerVcNarrator(host, vcNarratorLibrary, preferences.VcNarratorCustom)],
