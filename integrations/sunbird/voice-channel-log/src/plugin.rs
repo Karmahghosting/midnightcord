@@ -17,7 +17,7 @@ use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, sound_url, soundboard_event};
 use crate::view::{
     CLEAR, CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, SOUNDS, SoundAction, SoundRequest, TAG_COUNT,
-    PageCalendar, ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows,
+    InlineSoundPage, PageCalendar, ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows,
 };
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
@@ -130,6 +130,7 @@ struct LogDialog {
     root: Node,
     title: Node,
     history: Node,
+    inline_sounds: Option<InlineSoundPage>,
     actions: Node,
     avatars: AvatarPage,
     recent: Node,
@@ -149,13 +150,13 @@ fn dialog_button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
 }
 
 impl LogDialog {
-    fn open(tag: u32, content: &Panel, journal: &Journal, blocked_ready: bool) -> Result<Self, UiError> {
+    fn open(tag: u32, content: &Panel, journal: &Journal, blocked_ready: bool, inline_sounds: Option<InlineSoundPage>) -> Result<Self, UiError> {
         let root = Node::create(tag + DIALOG, &Component::Column(Stack {
             gap: Space::Sm, align: Align::Stretch, wrap: false,
         }))?;
         let title = Node::create(tag + DIALOG, &Self::page_label(content))?;
         let avatars = AvatarPage::default();
-        let history = Self::history(tag + DIALOG, journal, 0, blocked_ready, &avatars)?;
+        let history = Self::history(tag + DIALOG, journal, 0, blocked_ready, &avatars, inline_sounds)?;
         root.insert(&title, None);
         root.insert(&history, None);
 
@@ -179,10 +180,13 @@ impl LogDialog {
             subtitle: None,
             size: DialogSize::Medium,
         }, &root, None)?;
-        Ok(Self { _mounted: mounted, root, title, history, actions, avatars, recent, older, sounds, clear })
+        Ok(Self { _mounted: mounted, root, title, history, inline_sounds, actions, avatars, recent, older, sounds, clear })
     }
 
-    fn history(tag: u32, journal: &Journal, index: usize, blocked_ready: bool, avatars: &AvatarPage) -> Result<Node, UiError> {
+    fn history(
+        tag: u32, journal: &Journal, index: usize, blocked_ready: bool, avatars: &AvatarPage,
+        inline_sounds: Option<InlineSoundPage>,
+    ) -> Result<Node, UiError> {
         let history = Node::create(tag, &Component::Column(Stack {
             gap: Space::Sm, align: Align::Stretch, wrap: false,
         }))?;
@@ -191,6 +195,7 @@ impl LogDialog {
         let now = host::now();
         let now_offset = (!empty).then(|| host::local_offset(now)).flatten();
         let mut calendar = PageCalendar::new(now, now_offset);
+        let mut sound_choice = 0;
         for entry in entries {
             let row = Node::create(tag, &Component::Row(Stack {
                 gap: Space::Sm, align: Align::Center, wrap: true,
@@ -217,6 +222,17 @@ impl LogDialog {
                 details.insert(&at, None);
             }
             row.insert(&details, None);
+            if matches!(entry.action, Action::Soundboard(Some(_))) {
+                if let Some((preview_tag, save_tag)) = inline_sounds.and_then(|page| page.tags(sound_choice)) {
+                    if let Some(preview_tag) = preview_tag {
+                        let play = Node::create(preview_tag, &dialog_button("Écouter", ButtonStyle::Secondary, false))?;
+                        row.insert(&play, None);
+                    }
+                    let save = Node::create(save_tag, &dialog_button("Enregistrer", ButtonStyle::Secondary, false))?;
+                    row.insert(&save, None);
+                }
+                sound_choice += 1;
+            }
             history.insert(&row, None);
         }
         if let Some(notice) = history_notice(blocked_ready, empty) {
@@ -235,13 +251,18 @@ impl LogDialog {
         content.buttons.iter().any(|button| button.tag == tag)
     }
 
-    fn update(&mut self, tag: u32, content: &Panel, journal: &Journal, index: usize, blocked_ready: bool) {
+    fn update(
+        &mut self, tag: u32, content: &Panel, journal: &Journal, index: usize, blocked_ready: bool,
+        inline_sounds: Option<InlineSoundPage>,
+    ) {
         let _ = self.title.update(&Self::page_label(content));
-        let history = Self::history(tag + DIALOG, journal, index, blocked_ready, &self.avatars);
+        let history = Self::history(tag + DIALOG, journal, index, blocked_ready, &self.avatars, inline_sounds);
         self.root.remove(&self.history);
+        self.inline_sounds = None;
         if let Ok(history) = history {
             self.root.insert(&history, Some(&self.actions));
             self.history = history;
+            self.inline_sounds = inline_sounds;
         }
         let _ = self.recent.update(&dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)));
         let _ = self.older.update(&dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)));
@@ -277,11 +298,20 @@ struct LogView {
 }
 
 impl LogView {
-    fn paint(&mut self, journal: &Journal) {
+    fn paint(&mut self, journal: &Journal, preview: bool, next_tag: &mut u32) {
         let content = render_log(journal, self.index, self.first_tag, self.blocked_ready, self.sound_enabled);
         match &mut self.handle {
             LogHandle::Panel(panel) => panel.update(Some(&content)),
-            LogHandle::Dialog(dialog) => dialog.update(self.first_tag, &content, journal, self.index, self.blocked_ready),
+            LogHandle::Dialog(dialog) => {
+                let request = SoundRequest {
+                    view: ViewToken { scope: self.scope, first_tag: self.first_tag },
+                    page: self.index,
+                    revision: journal.revision(),
+                };
+                let sounds = (self.blocked_ready && self.sound_enabled)
+                    .then(|| InlineSoundPage::allocate(request, journal, preview, next_tag)).flatten();
+                dialog.update(self.first_tag, &content, journal, self.index, self.blocked_ready, sounds);
+            }
         }
     }
 
@@ -346,6 +376,7 @@ enum SoundResult {
 enum ViewRequest {
     Clear(ViewToken),
     Sound { request: SoundRequest, preview: bool, choices: Vec<Choice> },
+    StartSound(SoundTicket, Sound),
 }
 
 #[derive(Default)]
@@ -479,7 +510,9 @@ impl State {
         if let Some(view) = &mut self.view {
             let mut paint = view.revision != revision || view.blocked_ready != blocked_ready || view.sound_enabled != sound_enabled;
             view.index = view.index.min(last_page(self.journal.entries().count()));
+            let preview = self.preview_volume > 0;
             if let LogHandle::Dialog(dialog) = &mut view.handle {
+                paint |= dialog.inline_sounds.is_some_and(|sounds| sounds.preview != preview);
                 let users = if blocked_ready && host::foreground_user() == account {
                     avatar::visible_users(&self.journal, view.index)
                 } else {
@@ -499,7 +532,7 @@ impl State {
             view.revision = revision;
             view.blocked_ready = blocked_ready;
             view.sound_enabled = sound_enabled;
-            if paint { view.paint(&self.journal); }
+            if paint { view.paint(&self.journal, preview, &mut self.next_view_tag); }
         }
     }
 
@@ -524,7 +557,7 @@ impl State {
         if let Some(view) = &mut self.view && let LogHandle::Dialog(dialog) = &mut view.handle
             && dialog.avatars.finish(ticket, urls)
         {
-            view.paint(&self.journal);
+            view.paint(&self.journal, self.preview_volume > 0, &mut self.next_view_tag);
         }
     }
 
@@ -542,7 +575,15 @@ impl State {
         let content = render_log(&self.journal, 0, first_tag, blocked_ready, sound_enabled);
         let handle = match surface {
             Surface::Panel => LogHandle::Panel(add_user_panel(Some(&content))?),
-            Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content, &self.journal, blocked_ready)?),
+            Surface::Dialog => {
+                let request = SoundRequest {
+                    view: ViewToken { scope, first_tag }, page: 0, revision: self.journal.revision(),
+                };
+                let sounds = (blocked_ready && sound_enabled).then(|| {
+                    InlineSoundPage::allocate(request, &self.journal, self.preview_volume > 0, &mut self.next_view_tag)
+                }).flatten();
+                LogHandle::Dialog(LogDialog::open(first_tag, &content, &self.journal, blocked_ready, sounds)?)
+            }
         };
         self.view = Some(LogView {
             first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, sound_enabled,
@@ -553,6 +594,17 @@ impl State {
 
     fn view_press(&mut self, account: Option<u64>, tag: u32) -> Option<ViewRequest> {
         let view = self.view.as_mut()?;
+        if !view.pending && let LogHandle::Dialog(dialog) = &view.handle
+            && let Some(sounds) = dialog.inline_sounds
+            && let Some((choice, action)) = sounds.press(tag)
+        {
+            if visible_sound_account(view.scope.room) != Some(view.scope.account) {
+                toast("Affiche le salon de l’appel pour accéder au son.");
+                return None;
+            }
+            return self.start_sound(sounds.request, choice, action)
+                .map(|(ticket, sound)| ViewRequest::StartSound(ticket, sound));
+        }
         let action = page_press(view.scope, account, self.journal.room(account), view.first_tag, tag,
             view.index, last_page(self.journal.entries().count()));
         match action {
@@ -560,7 +612,7 @@ impl State {
             Some(Press::Page(index)) if index != view.index => {
                 view.cancel_sound();
                 view.index = index;
-                view.paint(&self.journal);
+                view.paint(&self.journal, self.preview_volume > 0, &mut self.next_view_tag);
             }
             Some(Press::Clear(request)) if !view.pending && self.journal.entries().next().is_some()
                 && (request.scope.room.guild.is_some() || selected(request.scope.room)) =>
@@ -612,16 +664,20 @@ impl State {
     }
 
     fn finish_sound_choice(&mut self, request: SoundRequest, preview: bool, choice: Option<u32>) -> Option<(SoundTicket, Sound)> {
-        let enabled = self.sound_enabled() && self.blocked_ready();
         let view = self.view.as_mut()?;
-        let token = ViewToken { scope: view.scope, first_tag: view.first_tag };
-        if !view.pending || request.view != token { return None; }
+        if !view.pending || request.view != (ViewToken { scope: view.scope, first_tag: view.first_tag }) { return None; }
         view.pending = false;
-        let page = view.index;
-        let (choice, action) = sound_choice(choice.filter(|_| enabled)? as usize, preview);
+        let (choice, action) = sound_choice(choice? as usize, preview);
+        self.start_sound(request, choice, action)
+    }
+
+    fn start_sound(&mut self, request: SoundRequest, choice: usize, action: SoundAction) -> Option<(SoundTicket, Sound)> {
+        let view = self.view.as_ref()?;
+        if view.pending || !self.sound_enabled() || !self.blocked_ready() { return None; }
+        let token = ViewToken { scope: view.scope, first_tag: view.first_tag };
         let scope = token.scope;
         let account = visible_sound_account(scope.room)?;
-        let (sender, sound) = request.selection(token, Some(account), Some(scope.room), &self.journal, page, choice)?;
+        let (sender, sound) = request.selection(token, Some(account), Some(scope.room), &self.journal, view.index, choice)?;
         if !self.allows_peer(account, scope.room, sender) || visible_sound_account(scope.room) != Some(account) {
             return None;
         }
@@ -1305,7 +1361,7 @@ impl Plugin for MidnightcordVoiceChannelLog {
             UiEvent::Press if tag >= FIRST_PANEL_TAG => {
                 let mut request = None;
                 update(|state, account| request = state.view_press(account, tag));
-                match request {
+                let operation = match request {
                     Some(ViewRequest::Clear(request)) => {
                         let accepted = choose(
                             Some(CLEAR_TITLE.to_owned()),
@@ -1316,17 +1372,20 @@ impl Plugin for MidnightcordVoiceChannelLog {
                             ],
                         ).await == Some(0);
                         update(|state, account| state.finish_clear(account, request, accepted));
+                        None
                     }
                     Some(ViewRequest::Sound { request, preview, choices }) => {
                         let choice = choose(Some(SOUND_TITLE.to_owned()), None, choices).await;
                         let mut operation = None;
                         update(|state, _| operation = state.finish_sound_choice(request, preview, choice));
-                        if let Some((ticket, sound)) = operation {
-                            let result = ticket.run(sound).await;
-                            update(|state, _| state.finish_sound(&ticket, result));
-                        }
+                        operation
                     }
-                    None => {}
+                    Some(ViewRequest::StartSound(ticket, sound)) => Some((ticket, sound)),
+                    None => None,
+                };
+                if let Some((ticket, sound)) = operation {
+                    let result = ticket.run(sound).await;
+                    update(|state, _| state.finish_sound(&ticket, result));
                 }
             }
             UiEvent::Dismissed if tag >= FIRST_PANEL_TAG => update(|state, _| state.dismiss(tag)),

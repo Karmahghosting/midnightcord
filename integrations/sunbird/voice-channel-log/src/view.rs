@@ -121,6 +121,43 @@ impl SoundRequest {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InlineSoundPage {
+    pub(crate) request: SoundRequest,
+    pub(crate) preview: bool,
+    first_tag: u32,
+    count: u32,
+}
+
+impl InlineSoundPage {
+    pub(crate) fn allocate(request: SoundRequest, journal: &Journal, preview: bool, next_tag: &mut u32) -> Option<Self> {
+        let count = sound_rows(journal, request.page).count() as u32;
+        if count == 0 { return None; }
+        let first_tag = *next_tag;
+        *next_tag = first_tag.checked_add(count * 2)?;
+        Some(Self { request, preview, first_tag, count })
+    }
+
+    pub(crate) fn tags(self, choice: u32) -> Option<(Option<u32>, u32)> {
+        if choice >= self.count { return None; }
+        let tag = self.first_tag + choice * 2;
+        Some((self.preview.then_some(tag), tag + 1))
+    }
+
+    pub(crate) fn press(self, tag: u32) -> Option<(usize, SoundAction)> {
+        let offset = tag.checked_sub(self.first_tag)?;
+        if offset >= self.count * 2 { return None; }
+        let action = if offset % 2 == 1 {
+            SoundAction::SaveOriginal
+        } else if self.preview {
+            SoundAction::Preview
+        } else {
+            return None;
+        };
+        Some((offset as usize / 2, action))
+    }
+}
+
 pub(crate) fn page_entries(journal: &Journal, index: usize) -> impl Iterator<Item = &Entry> {
     journal.entries().rev().skip(index.saturating_mul(EVENTS_PER_PAGE)).take(EVENTS_PER_PAGE)
 }
@@ -306,5 +343,53 @@ mod tests {
         assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 0), None);
         journal.clear_entries();
         assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 0), None);
+    }
+
+    #[test]
+    fn inline_buttons_bind_to_the_rendered_sound_and_reject_a_changed_page() {
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
+        let filters = Filters { soundboard: true, ..Filters::default() };
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(42), 1_001, filters);
+        journal.soundboard(1, ROOM, 1, None, 1_002, filters);
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(99), 1_003, filters);
+        let view = ViewToken { scope: SCOPE, first_tag: 10 };
+        let request = SoundRequest { view, page: 0, revision: journal.revision() };
+        let mut next_tag = view.first_tag + TAG_COUNT;
+        let original = InlineSoundPage::allocate(request, &journal, true, &mut next_tag).unwrap();
+        let (play, save) = original.tags(1).unwrap();
+        assert_eq!(original.press(play.unwrap()), Some((1, SoundAction::Preview)));
+        let (choice, action) = original.press(save).unwrap();
+        assert_eq!(action, SoundAction::SaveOriginal);
+        assert_eq!(original.request.selection(view, Some(1), Some(ROOM), &journal, 0, choice),
+            Some((1, NonZeroU64::new(42).unwrap())));
+        assert_eq!(original.tags(2), None);
+        assert_eq!(original.press(view.first_tag + SOUNDS), None);
+        assert_eq!(original.press(next_tag), None);
+        assert_eq!(original.request.selection(view, Some(1), Some(ROOM), &journal, 1, choice), None);
+
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(123), 1_004, filters);
+        assert_eq!(original.request.selection(view, Some(1), Some(ROOM), &journal, 0, choice), None);
+        let request = SoundRequest { revision: journal.revision(), ..request };
+        let replacement = InlineSoundPage::allocate(request, &journal, false, &mut next_tag).unwrap();
+        assert_eq!(replacement.press(save), None);
+        let (play, new_save) = replacement.tags(1).unwrap();
+        assert_eq!(play, None);
+        assert_eq!(replacement.press(new_save - 1), None);
+        assert_eq!(replacement.press(new_save), Some((1, SoundAction::SaveOriginal)));
+        assert_eq!(replacement.request.selection(view, Some(1), Some(ROOM), &journal, 0, choice),
+            Some((1, NonZeroU64::new(99).unwrap())));
+        assert_eq!(replacement.request.selection(view, Some(2), Some(ROOM), &journal, 0, choice), None);
+        assert_eq!(replacement.request.selection(view, Some(1), None, &journal, 0, choice), None);
+
+        let mut exhausted = u32::MAX;
+        assert!(InlineSoundPage::allocate(request, &journal, true, &mut exhausted).is_none());
+        assert_eq!(exhausted, u32::MAX);
+        journal.drop_sound_links();
+        let spent = next_tag;
+        assert!(InlineSoundPage::allocate(request, &journal, true, &mut next_tag).is_none());
+        assert_eq!(next_tag, spent);
     }
 }
