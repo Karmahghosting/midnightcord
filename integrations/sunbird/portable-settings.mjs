@@ -4,6 +4,7 @@ import { isFilenameDateFormat, isFilenameMethod, isFilenameRandomLength, isSafeF
 import { parseAutoZipperExtensions } from "./auto-zipper-options.mjs";
 import { isEncryptedMessageIterations } from "./encrypted-message-options.mjs";
 import { isGhostedAge } from "./ghosted-options.mjs";
+import { globalBadgeModStyles, globalBadgeProviders } from "./global-badges-settings.mjs";
 import { isMessageLoggerCacheLimit, isMessageLoggerPageSize } from "./message-logger-options.mjs";
 import { isSignatureHeader, isSignatureName } from "./signature-options.mjs";
 import { isPortableSmartPingKeywords } from "./smart-ping-rules.mjs";
@@ -452,7 +453,8 @@ export const portableSettingFields = [
     { plugin: "Ghosted", option: "ignoreBots", key: "ghostedIgnoreBots" },
     { plugin: "Ghosted", option: "maxInactiveTimeMs", key: "ghostedMaxInactiveTimeMs",
         validateNumber: isGhostedAge, nativeNumericSelect: true },
-    { plugin: "GlobalBadges", option: "showCustom", key: "globalBadgesShowCustom" },
+    ...globalBadgeProviders.map(({ option, key }) => ({ plugin: "GlobalBadges", option, key })),
+    { plugin: "GlobalBadges", option: "showModStyle", key: "globalBadgesModStyle", choices: globalBadgeModStyles.map(({ value }) => value) },
     { plugin: "NewGuildSettings", option: "guild", key: "newGuildSettingsMute" },
     { plugin: "NewGuildSettings", option: "everyone", key: "newGuildSettingsEveryone" },
     { plugin: "NewGuildSettings", option: "role", key: "newGuildSettingsRoles" },

@@ -8,7 +8,7 @@ Avec le SDK Windows qui fournit `ui.supportsComposerPanelAnchor`, un clic sur le
 
 ## Modules en test
 
-- **GlobalBadges** ajoute **Voir les badges communautaires** au menu utilisateur quand le module est activé dans les réglages Midnightcord. La page affiche les libellés des badges de l’annuaire Equicord, avec un réglage pour les badges personnalisés BadgeVault. La consultation télécharge l’annuaire à la demande sans transmettre l’identifiant sélectionné. Les badges sur la fiche Discord et les filtres par fournisseur restent à porter. [Annuaire Equicord](https://badges.equicord.org/)
+- **GlobalBadges** ajoute **Voir les badges communautaires** au menu utilisateur quand le module est activé dans les réglages Midnightcord. Choisis parmi les 16 fournisseurs et règle la position de leur nom dans les libellés. Les préférences équivalentes de Classic sont importables. La consultation télécharge l’annuaire Equicord à la demande sans transmettre l’identifiant sélectionné. L’affichage des badges sur la fiche Discord reste à porter. [Annuaire Equicord](https://badges.equicord.org/)
 
 - **NewGuildSettings** applique les préférences personnelles de notification aux serveurs que tu viens de rejoindre. Choisis la sourdine, les mentions, les événements, les messages à la une et le niveau des notifications dans les réglages Midnightcord. Le SDK vérifie l’adhésion récente et le compte actif avant d’appliquer ces préférences. L’application depuis le menu d’un serveur, les notifications mobiles, l’affichage des salons et les options vocales restent à porter.
 

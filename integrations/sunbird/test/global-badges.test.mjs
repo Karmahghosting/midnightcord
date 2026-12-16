@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { globalBadgeProviders } from "../global-badges-settings.mjs";
 import { registerGlobalBadges } from "../global-badges.mts";
+import preferencesModule from "../preferences.ts";
 
 const account = "123456789012345678";
 const secondAccount = "223456789012345678";
@@ -86,6 +88,7 @@ test("opens only explicitly requested community badges without sending a selecte
     assert.equal(f.module.enabledSetting, "globalBadgesEnabled");
     assert.equal(f.values.globalBadgesEnabled, false);
     assert.equal(f.values.globalBadgesShowCustom, true);
+    assert.equal(f.values.globalBadgesModStyle, "none");
     assert.equal(f.visible(), false);
     await f.press();
     assert.deepEqual(f.calls, []);
@@ -101,6 +104,7 @@ test("opens only explicitly requested community badges without sending a selecte
             badge("discord", "Discord Staff"),
             badge("vencord", "Skipped Vencord"),
             badge("equicord", "Skipped Equicord"),
+            badge("constructor", "Unknown inherited name"),
             badge("unknown.example", "Unknown provider")
         ],
         [bob]: [badge("aero", "Another person's badge", bob)]
@@ -109,16 +113,59 @@ test("opens only explicitly requested community badges without sending a selecte
     assert.deepEqual(f.calls, [[directory, { method: "GET" }]]);
     assert.equal(f.pages.at(-1).title, "Badges communautaires");
     assert.deepEqual(f.pages.at(-1).sections, [
-        { type: "text", title: "Nekocord", text: "Contributor" },
-        { type: "text", title: "BadgeVault · badge personnalisé", text: "Community event" }
+        { type: "text", text: "Contributor" },
+        { type: "text", text: "Community event" }
     ]);
 
     f.set("globalBadgesShowCustom", false);
     assert.equal(f.pages[0].revoked, true);
     await f.press();
     assert.deepEqual(f.calls, [[directory, { method: "GET" }]]);
-    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", title: "Nekocord", text: "Contributor" }]);
+    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", text: "Contributor" }]);
     assert.deepEqual(f.notices, []);
+});
+
+test("applies the selected providers and Classic label styles to the same lazy catalogue", async () => {
+    const f = fixture({ enabled: true, showNekocord: false, showModStyle: "suffix" });
+    f.respond(() => response({ [alice]: [
+        badge("nekocord", "Contributor"),
+        badge("ReviewDB", "Reviewer"),
+        badge("aero", "Supporter")
+    ] }));
+    await f.press();
+    assert.deepEqual(f.pages[0].sections.map(section => section.text), ["Reviewer - ReviewDB", "Supporter - Aero"]);
+
+    f.set("globalBadgesModStyle", "prefix");
+    f.set("globalBadgesShowReviewDB", false);
+    assert.equal(f.pages[0].revoked, true);
+    await f.press();
+    assert.deepEqual(f.pages[1].sections.map(section => section.text), ["Aero - Supporter"]);
+    assert.deepEqual(f.calls, [[directory, { method: "GET" }]]);
+});
+
+test("offers no badge rows or catalogue fetch with all providers disabled", async () => {
+    const f = fixture({ enabled: true, ...Object.fromEntries(globalBadgeProviders.map(({ option }) => [option, false])) });
+    await f.press();
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.pages[0].sections, [{ type: "text", text: "Aucun badge communautaire trouvé pour cet utilisateur." }]);
+});
+
+test("round-trips Classic provider and label settings without the remote API configuration", () => {
+    const { readSunbirdPreferencesFromObject, mergeSunbirdPreferences } = preferencesModule;
+    const accepted = {
+        enabled: true, showCustom: false, showNekocord: false, showReviewDB: true, showAero: true, showAliucord: false,
+        showRaincord: true, showVelocity: true, showEnmity: true, showPaicord: true, showBunny: true, showGooseMod: true,
+        showReplugged: true, showBetterDiscord: false, showVendroidEnhanced: true, showRevenge: false, showReCord: true,
+        showModStyle: "prefix"
+    };
+    const rejected = { apiUrl: "https://example.invalid/", showUnknown: true };
+    const parsed = readSunbirdPreferencesFromObject({ plugins: { GlobalBadges: { ...accepted, ...rejected } } });
+    assert.deepEqual(parsed, { GlobalBadges: accepted });
+    const restored = {};
+    assert.equal(mergeSunbirdPreferences(restored, parsed), Object.keys(accepted).length);
+    assert.deepEqual(restored, { GlobalBadges: accepted });
+    const malformed = readSunbirdPreferencesFromObject({ plugins: { GlobalBadges: { showAero: "true", showModStyle: "unknown", ...rejected } } });
+    assert.deepEqual(malformed, {});
 });
 
 test("deduplicates an in-flight static directory request and caches it only for the configured interval", async () => {
@@ -134,18 +181,18 @@ test("deduplicates an in-flight static directory request and caches it only for 
         [bob]: [badge("aliucord", "Latest selection", bob)]
     }));
     await flush();
-    assert.deepEqual(f.pages[0].sections, [{ type: "text", title: "Aliucord", text: "Latest selection" }]);
+    assert.deepEqual(f.pages[0].sections, [{ type: "text", text: "Latest selection" }]);
 
     await f.press(alice);
     assert.equal(f.calls.length, 1);
-    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", title: "Nekocord", text: "First" }]);
+    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", text: "First" }]);
     assert.equal(f.waits[0].duration, 30 * 60_000);
     f.advance(f.waits[0].duration);
     f.waits[0].resolve();
     f.respond(() => response({ [bob]: [badge("aero", "Refreshed", bob)] }));
     await f.press(bob);
     assert.equal(f.calls.length, 2);
-    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", title: "Aero", text: "Refreshed" }]);
+    assert.deepEqual(f.pages.at(-1).sections, [{ type: "text", text: "Refreshed" }]);
 });
 
 test("withholds the menu and request for malformed or unverified native context", async () => {
@@ -165,7 +212,7 @@ test("withholds the menu and request for malformed or unverified native context"
 });
 
 test("discards late results after navigation, an account switch, a settings change or unload", async t => {
-    for (const change of ["navigate", "account", "account returned", "disable", "unload"]) await t.test(change, async () => {
+    for (const change of ["navigate", "account", "account returned", "disable", "provider", "style", "unload"]) await t.test(change, async () => {
         const f = fixture({ enabled: true });
         const pending = Promise.withResolvers();
         f.respond(() => pending.promise);
@@ -177,6 +224,8 @@ test("discards late results after navigation, an account switch, a settings chan
             f.switchTo(account);
         }
         if (change === "disable") f.set("globalBadgesEnabled", false);
+        if (change === "provider") f.set("globalBadgesShowNekocord", false);
+        if (change === "style") f.set("globalBadgesModStyle", "prefix");
         if (change === "unload") f.unload();
         pending.resolve(response({ [alice]: [badge("nekocord", "Late result")] }));
         await flush();

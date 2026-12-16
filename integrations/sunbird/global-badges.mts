@@ -4,20 +4,24 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { globalBadgeModStyles, globalBadgeProviders } from "./global-badges-settings.mjs";
 import { isSnowflake } from "./portable-settings.mjs";
 
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
-type Settings = { readonly globalBadgesEnabled: boolean; readonly globalBadgesShowCustom: boolean; };
+type ModStyle = typeof globalBadgeModStyles[number]["value"];
+type ProviderSetting = typeof globalBadgeProviders[number]["key"];
+type Select = { type: "select"; title: string; default: ModStyle; options: { value: ModStyle; label: string; }[]; onChange(): void; };
+type Settings = Readonly<{ globalBadgesEnabled: boolean; globalBadgesModStyle: ModStyle; } & Record<ProviderSetting, boolean>>;
 type Place = { accountId: string; channelId: string | null; guildId: string | null; };
 type Selection = Place & { userId: string; };
 type UserMenu = { target: string; id: string; userId?: string; currentUserId?: string | null; };
 type Directory = Record<string, unknown>;
-type Section = { type: "text"; title?: string; text: string; };
+type Section = { type: "text"; text: string; };
 type Page = { revoke(): void; };
 
 interface Host {
     discord?: { foregroundUser?(): string | null; };
-    settings: { define(schema: { globalBadgesEnabled: Switch; globalBadgesShowCustom: Switch; }): Settings; };
+    settings: { define(schema: { globalBadgesEnabled: Switch; globalBadgesModStyle: Select; } & Record<ProviderSetting, Switch>): Settings; };
     fetch?(url: string, init: { method: "GET"; }): Promise<{ status: number; ok: boolean; text(): string; }>;
     sleep?(milliseconds: number): Promise<void>;
     ui: {
@@ -42,25 +46,6 @@ const maxBadgeEntries = 128;
 const maxVisibleBadges = 24;
 const maxTooltipLength = 120;
 
-const providers = {
-    aero: "Aero",
-    aliucord: "Aliucord",
-    badgevault: "BadgeVault · badge personnalisé",
-    betterdiscord: "BetterDiscord",
-    bunny: "Bunny",
-    enmity: "Enmity",
-    goosemod: "GooseMod",
-    nekocord: "Nekocord",
-    paicord: "Paicord",
-    raincord: "Raincord",
-    record: "ReCord",
-    replugged: "Replugged",
-    revenge: "Revenge",
-    reviewdb: "ReviewDB",
-    velocity: "Velocity",
-    vendroidenhanced: "Vendroid Enhanced"
-};
-
 function record(value: unknown): Directory | undefined {
     if (value && typeof value === "object" && !Array.isArray(value)) return value as Directory;
 }
@@ -71,7 +56,7 @@ function readDirectory(text: string) {
     if (directory && Object.hasOwn(directory, "users")) return record(directory.users);
 }
 
-function badgeSections(directory: Directory, userId: string, showCustom: boolean): Section[] | undefined {
+function badgeSections(directory: Directory, userId: string, selectedProviders: ReadonlyMap<string, string>, style: ModStyle): Section[] | undefined {
     if (!Object.hasOwn(directory, userId)) return [];
     const rows = directory[userId];
     if (!Array.isArray(rows) || rows.length > maxBadgeEntries) return;
@@ -81,7 +66,8 @@ function badgeSections(directory: Directory, userId: string, showCustom: boolean
         const row = record(raw);
         if (!row || typeof row.mod !== "string") return;
         const provider = row.mod.toLowerCase();
-        if (!Object.hasOwn(providers, provider) || (provider === "badgevault" && !showCustom)) continue;
+        const label = selectedProviders.get(provider);
+        if (!label) continue;
         if (typeof row.tooltip !== "string" || row.tooltip.length > maxTooltipLength
             || /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u.test(row.tooltip)) return;
         const tooltip = row.tooltip.trim().normalize("NFC");
@@ -90,13 +76,14 @@ function badgeSections(directory: Directory, userId: string, showCustom: boolean
         if (seen.has(key)) continue;
         seen.add(key);
         if (badges.length < maxVisibleBadges) {
-            badges.push({ type: "text", title: providers[provider as keyof typeof providers], text: tooltip });
+            const text = style === "prefix" ? label + " - " + tooltip : style === "suffix" ? tooltip + " - " + label : tooltip;
+            badges.push({ type: "text", text });
         }
     }
     return badges;
 }
 
-export function registerGlobalBadges(host: Host, defaults: { enabled?: boolean; showCustom?: boolean; } = {}, now = Date.now) {
+export function registerGlobalBadges(host: Host, defaults: Record<string, unknown> = {}, now = Date.now) {
     const { discord, ui } = host;
     if (typeof discord?.foregroundUser !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.addMenuAction !== "function" || typeof ui.openRevocablePage !== "function"
@@ -125,10 +112,13 @@ export function registerGlobalBadges(host: Host, defaults: { enabled?: boolean; 
                 if (settings.globalBadgesEnabled !== true) cache = undefined;
             }
         },
-        globalBadgesShowCustom: {
-            type: "switch", title: "Afficher les badges personnalisés BadgeVault", default: defaults.showCustom !== false,
-            onChange: revoke
-        }
+        globalBadgesModStyle: {
+            type: "select", title: "Nom du fournisseur", default: globalBadgeModStyles.find(({ value }) => value === defaults.showModStyle)?.value ?? "none",
+            options: Array.from(globalBadgeModStyles), onChange: revoke
+        },
+        ...Object.fromEntries(globalBadgeProviders.map(({ label, key, option }) => [key, {
+            type: "switch", title: "Afficher les badges de " + label, default: defaults[option] !== false, onChange: revoke
+        } satisfies Switch]))
     });
 
     function foreground(): Place | undefined {
@@ -194,9 +184,12 @@ export function registerGlobalBadges(host: Host, defaults: { enabled?: boolean; 
     async function show(selection: Selection) {
         if (!current(selection)) return;
         try {
-            const directory = await loadDirectory();
+            const selectedProviders = new Map(globalBadgeProviders.filter(({ key }) => settings[key] === true)
+                .map(({ mod, label }) => [mod, label]));
+            const directory = selectedProviders.size ? await loadDirectory() : undefined;
             if (!current(selection)) return;
-            const badges = directory && badgeSections(directory, selection.userId, settings.globalBadgesShowCustom);
+            const badges = selectedProviders.size
+                ? directory && badgeSections(directory, selection.userId, selectedProviders, settings.globalBadgesModStyle) : [];
             if (!badges) {
                 if (cache?.directory === directory) cache = undefined;
                 revoke();
