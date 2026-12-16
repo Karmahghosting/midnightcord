@@ -78,7 +78,7 @@ function decodeText(data: Uint8Array) {
     return decodeURIComponent(bytes).replace(/^\uFEFF/, "");
 }
 
-function fileText(data: Uint8Array) {
+export function fileText(data: Uint8Array) {
     const text = decodeText(data);
     if (binaryControls.test(text)) throw new Error("Invalid file text");
     return text;

@@ -29,8 +29,14 @@ function fixture(defaults, options = {}) {
     const picks = [];
     const fetches = [];
     const toasts = [];
+    const copies = [];
+    const sleepers = [];
     const module = registerZipPreview({
         platform: options.platform ?? "windows",
+        ...(options.textPreview && { sleep(ms) {
+            assert.equal(ms, 1_000);
+            return new Promise(resolve => sleepers.push(resolve));
+        } }),
         ...(options.fetchBytes && { async fetchBytes(address, limits) {
             fetches.push({ address, limits });
             return options.fetchBytes(address, limits);
@@ -52,6 +58,7 @@ function fixture(defaults, options = {}) {
         },
         ui: {
             async showSheet(sheet) { sheets.push(sheet); return -1; },
+            ...(options.textPreview && { supportsRevocablePageOnClose: true, copy(text) { copies.push(text); } }),
             ...(options.chooseFile && {
                 async chooseLocalFile(request) {
                     picks.push(request);
@@ -80,7 +87,7 @@ function fixture(defaults, options = {}) {
         onUnload(handler) { cleanup = handler; }
     }, defaults);
     return {
-        module, replies, sheets, pages, picks, fetches, toasts,
+        module, replies, sheets, pages, picks, fetches, toasts, copies,
         get command() { return command; },
         get messageAction() { return messageAction; },
         get registrations() { return registrations; },
@@ -95,6 +102,7 @@ function fixture(defaults, options = {}) {
         },
         switchChannel(next) { channel = next; },
         unload() { cleanup(); },
+        tick() { sleepers.shift()?.(); },
         execute(fichier) {
             return command.execute("", { options: { fichier }, reply(text) { replies.push(text); return ""; } });
         }
@@ -104,6 +112,122 @@ function fixture(defaults, options = {}) {
 function zipFile(entries = { "notes.txt": strToU8("bonjour") }) {
     return { filename: "local.ZIP", contentType: "application/zip", data: zipSync(entries) };
 }
+
+function nativeButtons(page) {
+    return page.spec.sections.flatMap(section => section.type === "buttons" ? section.buttons : []);
+}
+
+function storedZip(entries = { "notes.txt": strToU8("bonjour") }) {
+    return zipSync(entries, { level: 0 });
+}
+
+test("the revocable local ZIP view reads only the explicitly selected stored UTF-8 entry and wipes the archive before display", async () => {
+    const contents = "Salut **Brise**\nAucun HTML interprété";
+    const bytes = storedZip({
+        "notes/README": strToU8(contents), "images/photo.jpg": new Uint8Array([0xff, 0xd8]),
+        "setup/other.txt": strToU8("Une autre entrée."), "compressed.txt": [strToU8("compressé ".repeat(100)), { level: 6 }],
+        "../unsafe.txt": strToU8("hors de l’archive"), "large.txt": new Uint8Array(24 * 1024 + 1)
+    });
+    const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true });
+    f.open.onPress();
+    await settled();
+    assert.equal(f.pages.length, 1);
+    assert.match(f.pages[0].spec.sections[0].text, /compressed\.txt/u);
+    assert.doesNotMatch(f.pages[0].spec.sections[0].text, /Brise|Une autre entrée/u);
+    const options = nativeButtons(f.pages[0]);
+    assert.deepEqual(options.map(row => row.label), ["images/photo.jpg", "notes/README", "setup/other.txt", "Fermer"]);
+    assert.deepEqual(f.copies, []);
+    assert.ok(bytes.some(Boolean));
+
+    options[1].onPress();
+    assert.ok(bytes.every(value => value === 0));
+    assert.equal(f.pages[0].revoked, true);
+    assert.equal(f.pages[1].spec.title, "notes/README");
+    assert.equal(f.pages[1].spec.sections[0].text, contents);
+    assert.equal(f.pages[1].spec.sections[0].highlight, false);
+    assert.deepEqual(f.copies, []);
+    const copy = nativeButtons(f.pages[1])[0];
+    copy.onPress();
+    assert.deepEqual(f.copies, [contents]);
+    f.switchChannel("323456789012345678");
+    copy.onPress();
+    assert.equal(f.pages[1].revoked, true);
+    assert.deepEqual(f.copies, [contents]);
+});
+
+test("changing pages and closing, disabling, signing out or leaving the view revoke old ZIP rows and wipe bytes", async t => {
+    const exits = {
+        close: f => f.pages[1].spec.onClose(),
+        disable: f => f.set(false),
+        signOut: f => f.switchAccount(null),
+        unload: f => f.unload(),
+        async navigate(f) { f.switchChannel("323456789012345678"); f.tick(); await settled(); },
+        async expire(f) { for (let second = 0; second < 60; second++) { f.tick(); await settled(); } }
+    };
+    for (const [mode, exit] of Object.entries(exits)) await t.test(mode, async () => {
+        const bytes = storedZip(Object.fromEntries(Array.from({ length: 7 }, (_, index) => [`file${index}.txt`, strToU8("texte")])));
+        const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true });
+        f.open.onPress();
+        await settled();
+        const old = nativeButtons(f.pages[0]);
+        old.find(button => button.label === "Page suivante").onPress();
+        assert.deepEqual(nativeButtons(f.pages[1]).map(button => button.label), ["file6.txt", "Page précédente", "Fermer"]);
+        old[0].onPress();
+        assert.equal(f.pages.length, 2);
+        assert.ok(bytes.some(Boolean));
+        await exit(f);
+        assert.ok(bytes.every(value => value === 0));
+        nativeButtons(f.pages[1])[0].onPress();
+        assert.equal(f.pages.length, 2);
+        assert.deepEqual(f.copies, []);
+    });
+});
+
+test("the local ZIP member reader rejects ambiguous headers and bounds before offering any text", async t => {
+    function centralOffset(bytes) { return new DataView(bytes.buffer).getUint32(bytes.length - 6, true); }
+    const cases = {
+        localName(view) { view.setUint8(30, "x".charCodeAt(0)); },
+        localSize(view) { view.setUint32(22, 1, true); },
+        encrypted(view, bytes) { view.setUint16(6, 1, true); view.setUint16(centralOffset(bytes) + 8, 1, true); },
+        descriptor(view, bytes) { view.setUint16(6, 8, true); view.setUint16(centralOffset(bytes) + 8, 8, true); },
+        directory(view, bytes) { view.setUint32(centralOffset(bytes) + 38, 0x10, true); },
+        overlap(view, bytes) {
+            const first = centralOffset(bytes);
+            const second = first + 46 + view.getUint16(first + 28, true);
+            bytes.copyWithin(second + 46, first + 46, second);
+            view.setUint32(second + 42, 0, true);
+        }
+    };
+    for (const [name, change] of Object.entries(cases)) await t.test(name, async () => {
+        const bytes = storedZip(name === "overlap" ? { "one.txt": strToU8("text"), "two.txt": strToU8("text") }
+            : { "one.txt": strToU8("text") });
+        change(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), bytes);
+        const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true });
+        f.open.onPress();
+        await settled();
+        assert.equal(f.pages.length, 1);
+        assert.deepEqual(nativeButtons(f.pages[0]), []);
+        assert.ok(bytes.every(value => value === 0));
+    });
+});
+
+test("a stored member with corrupt bytes or invalid text never opens a text page", async t => {
+    for (const [name, contents] of [["corrupt", strToU8("private text")], ["binary", Uint8Array.of(0, 0x41)], ["invalid UTF-8", Uint8Array.of(0xff)]]) {
+        await t.test(name, async () => {
+            const bytes = storedZip({ "notes.txt": contents });
+            if (name === "corrupt") bytes[30 + "notes.txt".length] ^= 1;
+            const f = fixture({ enabled: true }, { chooseFile: () => bytes, textPreview: true });
+            f.open.onPress();
+            await settled();
+            nativeButtons(f.pages[0])[0].onPress();
+            assert.equal(f.pages.length, 1);
+            assert.equal(f.pages[0].revoked, true);
+            assert.ok(bytes.every(value => value === 0));
+            assert.deepEqual(f.copies, []);
+            assert.equal(f.toasts.length, 1);
+        });
+    }
+});
 
 test("the desktop file-picker command is opt-in and unregisters on disable or unload", () => {
     assert.equal(fixture({ enabled: true }, { platform: "android" }).module, undefined);

@@ -7,6 +7,7 @@
 import { strFromU8 } from "fflate";
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { fileText } from "./copy-file-contents.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment, originalUrl } from "./uncompressed-images.mts";
 
@@ -16,6 +17,9 @@ const maxMessageAttachments = 25;
 const maxEntries = 1_000;
 const maxDisplayLength = 28_000;
 const maxNameBytes = 4_096;
+const maxTextBytes = 24 * 1024;
+const filesPerPage = 6;
+const localPreviewSeconds = 60;
 const endSignature = 0x06054b50;
 const directorySignature = 0x02014b50;
 const localSignature = 0x04034b50;
@@ -24,11 +28,16 @@ const previewTitle = "Contenu de l’archive ZIP";
 const openArchiveLabel = "Ouvrir une archive ZIP";
 
 interface PageHandle { close(): void; revoke?(): void; }
+interface PreviewButton { label: string; onPress(): void; }
 interface PreviewPage {
     title: string;
-    sections: { type: "code"; text: string; monospace: boolean; highlight: boolean; }[];
+    sections: ({ type: "code"; text: string; monospace: boolean; highlight: boolean; }
+        | { type: "text"; text: string; }
+        | { type: "buttons"; buttons: PreviewButton[]; })[];
+    onClose?(): void;
 }
 interface Place { currentUserId?: string | null; channelId?: string | null; }
+interface LocalPlace { account: string; channel: string | null; }
 interface MessageContext extends Place {
     messageId: string;
     message?: { id: string; channel_id: string; flags?: number; attachments?: (Attachment & { size: number; })[]; };
@@ -37,6 +46,7 @@ interface ZipAttachment { id: string; name: string; address: string; size: numbe
 
 interface Host {
     platform?: string;
+    sleep?(milliseconds: number): Promise<void>;
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ readonly status: number; readonly body: Uint8Array; }>;
     settings: {
         define(schema: {
@@ -63,6 +73,8 @@ interface Host {
         choose?(options: { title: string; options: string[]; }): Promise<number>;
         openPage?(options: PreviewPage): PageHandle;
         openRevocablePage?(options: PreviewPage): PageHandle & { revoke(): void; };
+        supportsRevocablePageOnClose?: boolean;
+        copy?(text: string): void;
         showSheet?(options: { title: string; text: string; monospace: boolean; highlight: boolean; options: string[]; }): Promise<number>;
         toast?(text: string): void;
     };
@@ -73,6 +85,15 @@ interface Host {
 interface Entry {
     name: string;
     size: number;
+    nameStart: number;
+    nameLength: number;
+    localOffset: number;
+    localStart: number;
+    compressedSize: number;
+    flags: number;
+    method: number;
+    crc: number;
+    attributes: number;
 }
 
 class ArchiveLimit extends Error { }
@@ -106,11 +127,14 @@ function readDirectory(data: Uint8Array): Entry[] {
     for (let index = 0; index < count; index++) {
         if (offset + 46 > end || view.getUint32(offset, true) !== directorySignature) throw new Error();
         const flags = view.getUint16(offset + 8, true);
+        const method = view.getUint16(offset + 10, true);
+        const crc = view.getUint32(offset + 16, true);
         const compressedSize = view.getUint32(offset + 20, true);
         const originalSize = view.getUint32(offset + 24, true);
         const nameLength = view.getUint16(offset + 28, true);
         const extraLength = view.getUint16(offset + 30, true);
         const commentLength = view.getUint16(offset + 32, true);
+        const attributes = view.getUint32(offset + 38, true);
         const localOffset = view.getUint32(offset + 42, true);
         if (view.getUint16(offset + 34, true) !== 0 || compressedSize === zip64Value || originalSize === zip64Value
             || localOffset === zip64Value || nameLength > maxNameBytes) throw new ArchiveLimit();
@@ -123,11 +147,45 @@ function readDirectory(data: Uint8Array): Entry[] {
 
         const name = strFromU8(data.subarray(nameStart, nameStart + nameLength), (flags & 0x0800) === 0)
             .replaceAll("\\", "/");
-        if (!name.endsWith("/")) entries.push({ name, size: originalSize });
+        entries.push({ name, size: originalSize, nameStart, nameLength, localOffset, localStart, compressedSize, flags, method, crc, attributes });
         offset = nextOffset;
     }
     if (offset !== end) throw new Error();
     return entries.sort((left, right) => left.name.localeCompare(right.name));
+}
+
+function verifiedTextMembers(data: Uint8Array, entries: readonly Entry[]) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const ranges = [...entries].sort((left, right) => left.localOffset - right.localOffset);
+    let previousEnd = 0;
+    for (const entry of ranges) {
+        const { localOffset, localStart, compressedSize, size, flags, method, crc, nameStart, nameLength } = entry;
+        const supportedFlags = method === 8 ? 0x0806 : 0x0800;
+        if (localOffset < previousEnd || (method !== 0 && method !== 8) || (flags & ~supportedFlags)
+            || (method === 0 && compressedSize !== size)
+            || view.getUint16(localOffset + 6, true) !== flags || view.getUint16(localOffset + 8, true) !== method
+            || view.getUint32(localOffset + 14, true) !== crc || view.getUint32(localOffset + 18, true) !== compressedSize
+            || view.getUint32(localOffset + 22, true) !== size || view.getUint16(localOffset + 26, true) !== nameLength
+            || !data.subarray(nameStart, nameStart + nameLength).every((byte, index) => byte === data[localOffset + 30 + index])) return [];
+        previousEnd = localStart + compressedSize;
+    }
+    return entries.filter(({ name, size, method, attributes }) => {
+        const unixType = (attributes >>> 16) & 0xf000;
+        return method === 0 && size > 0 && size <= maxTextBytes
+            && (attributes & 0x10) === 0 && (unixType === 0 || unixType === 0x8000)
+            && !/[:\p{C}\u2028\u2029]/u.test(name) && name.split("/").every(part => part && part !== "." && part !== "..");
+    });
+}
+
+function readStoredText(data: Uint8Array, entry: Entry) {
+    const bytes = data.subarray(entry.localStart, entry.localStart + entry.size);
+    let crc = 0xffffffff;
+    for (const byte of bytes) {
+        crc ^= byte;
+        for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+    if (bytes.length !== entry.size || ((crc ^ 0xffffffff) >>> 0) !== entry.crc) throw new Error();
+    return fileText(bytes);
 }
 
 function displayName(name: string) {
@@ -136,7 +194,8 @@ function displayName(name: string) {
     return characters.length > 200 ? characters.slice(0, 199).join("") + "…" : clean;
 }
 
-function renderDirectory(entries: Entry[]) {
+function renderDirectory(directory: Entry[]) {
+    const entries = directory.filter(entry => !entry.name.endsWith("/"));
     if (!entries.length) return "L’archive ne contient aucun fichier.";
     let text = entries.length === 1 ? "1 fichier" : entries.length + " fichiers";
     for (const [index, entry] of entries.entries()) {
@@ -149,13 +208,18 @@ function renderDirectory(entries: Entry[]) {
     return text;
 }
 
-function archiveText(data: Uint8Array, report: (text: string) => void) {
-    try { return renderDirectory(readDirectory(data)); }
+function archiveDirectory(data: Uint8Array, report: (text: string) => void) {
+    try { return readDirectory(data); }
     catch (error) {
         report(error instanceof ArchiveLimit
             ? "Cet aperçu accepte les ZIP classiques en un seul fichier, avec 1 000 entrées au maximum."
             : "L’archive ZIP est illisible.");
     }
+}
+
+function archiveText(data: Uint8Array, report: (text: string) => void) {
+    const directory = archiveDirectory(data, report);
+    return directory && renderDirectory(directory);
 }
 
 function messageArchives({ channelId, messageId, message }: MessageContext) {
@@ -186,6 +250,9 @@ export function registerZipPreview(host: Host, defaults: { enabled?: boolean; } 
     const open = openRevocable ?? (typeof ui.openPage === "function" ? ui.openPage.bind(ui) : undefined);
     const followsAccount = typeof ui.currentPlace === "function" && typeof host.onAccountSwitch === "function" && typeof ui.toast === "function";
     const chooseFile = followsAccount && open && typeof ui.chooseLocalFile === "function" ? ui.chooseLocalFile.bind(ui) : undefined;
+    const wait = typeof host.sleep === "function" ? host.sleep.bind(host) : undefined;
+    const openLocalText = ui.supportsRevocablePageOnClose === true && wait ? openRevocable : undefined;
+    const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
     const fetchArchive = followsAccount && openRevocable && typeof ui.addMessageAction === "function" && typeof host.fetchBytes === "function"
         ? host.fetchBytes.bind(host) : undefined;
     if (!register && !chooseFile && !fetchArchive) return;
@@ -194,6 +261,8 @@ export function registerZipPreview(host: Host, defaults: { enabled?: boolean; } 
     let revision = 0;
     let pending = false;
     let page: PageHandle | undefined;
+    let localPage = 0;
+    let retainedData: Uint8Array | undefined;
     let unregister: (() => void) | undefined;
 
     function closePage(handle: PageHandle | undefined) {
@@ -205,6 +274,9 @@ export function registerZipPreview(host: Host, defaults: { enabled?: boolean; } 
 
     function invalidatePreview() {
         revision++;
+        const data = retainedData;
+        retainedData = undefined;
+        data?.fill(0);
         const previous = page;
         page = undefined;
         closePage(previous);
@@ -236,11 +308,101 @@ export function registerZipPreview(host: Host, defaults: { enabled?: boolean; } 
         else closePage(result);
     }
 
+    function localPlace(): LocalPlace | undefined {
+        try {
+            const place = ui.currentPlace?.();
+            if (isSnowflake(place?.currentUserId) && (place.channelId == null || isSnowflake(place.channelId))) {
+                return { account: place.currentUserId, channel: place.channelId ?? null };
+            }
+        } catch { }
+    }
+
+    function localCurrent(expected: number, scope: LocalPlace) {
+        const current = localPlace();
+        return revision === expected && canPreview(scope.account) && current?.account === scope.account && current.channel === scope.channel;
+    }
+
+    async function watchLocalPreview(expected: number, scope: LocalPlace) {
+        if (!wait) return;
+        try {
+            for (let seconds = 0; seconds < localPreviewSeconds && localCurrent(expected, scope); seconds++) await wait(1_000);
+        } catch { }
+        if (revision === expected) invalidatePreview();
+    }
+
+    function showStoredText(scope: LocalPlace, entry: Entry, data: Uint8Array) {
+        if (!openLocalText) return;
+        let text: string | undefined;
+        try { text = readStoredText(data, entry); }
+        catch { }
+        finally { invalidatePreview(); }
+        const expected = revision;
+        if (!localCurrent(expected, scope)) return;
+        if (!text) return notify("Ce fichier ne contient pas de texte UTF-8 lisible ou son contenu est endommagé.");
+
+        const dismiss = () => { if (revision === expected) invalidatePreview(); };
+        const buttons: PreviewButton[] = [{ label: "Fermer", onPress: dismiss }];
+        if (copy) buttons.unshift({ label: "Copier le texte", onPress() {
+            if (!localCurrent(expected, scope)) return dismiss();
+            try { copy(text); notify("Contenu copié."); }
+            catch { notify("La copie n’a pas abouti."); }
+        } });
+        try {
+            const result = openLocalText({ title: displayName(entry.name), onClose: dismiss, sections: [
+                { type: "code", text, monospace: true, highlight: false }, { type: "buttons", buttons }
+            ] });
+            if (localCurrent(expected, scope)) {
+                page = result;
+                void watchLocalPreview(expected, scope);
+            } else closePage(result);
+        } catch { if (localCurrent(expected, scope)) notify("Impossible d’afficher le fichier texte."); }
+    }
+
+    function showLocalDirectory(scope: LocalPlace, data: Uint8Array, directory: string, entries: readonly Entry[], expected: number, offset = 0) {
+        if (!openLocalText || !localCurrent(expected, scope) || retainedData !== data) return;
+        const marker = ++localPage;
+        const previous = page;
+        page = undefined;
+        closePage(previous);
+        const samePage = () => localPage === marker && revision === expected && retainedData === data;
+        const current = () => samePage() && localCurrent(expected, scope);
+        const dismiss = () => { if (samePage()) invalidatePreview(); };
+        const buttons: PreviewButton[] = [];
+        if (offset > 0) buttons.push({ label: "Page précédente", onPress() {
+            if (current()) showLocalDirectory(scope, data, directory, entries, expected, offset - filesPerPage);
+            else dismiss();
+        } });
+        if (offset + filesPerPage < entries.length) buttons.push({ label: "Page suivante", onPress() {
+            if (current()) showLocalDirectory(scope, data, directory, entries, expected, offset + filesPerPage);
+            else dismiss();
+        } });
+        buttons.push({ label: "Fermer", onPress: dismiss });
+        try {
+            const result = openLocalText({ title: previewTitle, onClose: dismiss, sections: [
+                { type: "code", text: directory, monospace: true, highlight: false },
+                { type: "text", text: "Ouvre un fichier texte non compressé de 24 Kio maximum." },
+                ...entries.slice(offset, offset + filesPerPage).map(entry => ({
+                    type: "buttons" as const, buttons: [{ label: displayName(entry.name), onPress() {
+                        if (current()) showStoredText(scope, entry, data);
+                        else dismiss();
+                    } }]
+                })),
+                { type: "buttons", buttons }
+            ] });
+            if (current()) page = result;
+            else { closePage(result); dismiss(); }
+        } catch {
+            if (current()) notify("Impossible d’afficher les fichiers texte de cette archive.");
+            dismiss();
+        }
+    }
+
     async function openLocalArchive() {
         if (!chooseFile || !open || !active || pending) return;
         if (!settings.zipPreviewEnabled) return notify("Active l’aperçu ZIP dans les réglages Midnightcord.");
         const account = resolveSunbirdCommandAccount(ui, {});
         if (!canPreview(account)) return notify("Compte Discord actif indisponible.");
+        const scope = openLocalText ? localPlace() : undefined;
         invalidatePreview();
         const expected = revision;
         const current = () => revision === expected && canPreview(account) && resolveSunbirdCommandAccount(ui, {}) === account;
@@ -253,9 +415,20 @@ export function registerZipPreview(host: Host, defaults: { enabled?: boolean; } 
                 if (!(data instanceof Uint8Array) || data.byteLength > maxNativeFileBytes) {
                     return notify("Sélectionne une archive ZIP de 8 Mio maximum.");
                 }
-                text = archiveText(data, notify);
+                const directory = archiveDirectory(data, notify);
+                if (!directory) return;
+                text = renderDirectory(directory);
+                if (scope && scope.account === account && localCurrent(expected, scope)) {
+                    const entries = verifiedTextMembers(data, directory);
+                    if (entries.length) {
+                        retainedData = data;
+                        showLocalDirectory(scope, data, text, entries, expected);
+                        if (retainedData === data) void watchLocalPreview(expected, scope);
+                        return;
+                    }
+                }
             } finally {
-                if (data instanceof Uint8Array) data.fill(0);
+                if (data instanceof Uint8Array && retainedData !== data) data.fill(0);
             }
             showNativePreview(open, text, current);
         } catch {
