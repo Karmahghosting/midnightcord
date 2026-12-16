@@ -208,7 +208,7 @@ mod tests {
         assert!(journal.offer(members::Kind::Left, 100_000_000_000_000_001, ["Alice", ""], at, None));
         let reading = journal.begin().unwrap();
         assert!(journal.finish(reading, members::Witness::Absent));
-        Event::Member(7, SCOPE, journal.page(None, "", 0).rows[0].clone())
+        Event::Member(7, SCOPE, journal.page(None, "", 0).rows[0].entry.clone())
     }
 
     #[test]

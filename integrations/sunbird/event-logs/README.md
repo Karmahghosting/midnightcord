@@ -22,7 +22,7 @@ Active **Autoriser un journal local de mes exclusions temporaires** et ouvre **J
 
 Active **Autoriser un journal local des arrivées et départs** et ouvre **Journal des arrivées et départs** depuis les réglages EventLogs. Confirme le suivi depuis un salon textuel du serveur. Le suivi démarre si Sunbird expose les deux types d’événements Discord et si le compte et le salon sont vérifiés.
 
-Filtre les arrivées ou les départs et retraits, puis cherche un membre par nom ou identifiant. Le journal conserve jusqu’à 48 événements vérifiés en mémoire pendant 30 minutes. Actualise la vue pour afficher les derniers événements. **Arrêter et effacer** met fin au suivi. Quitter le salon ou changer de compte efface également le journal.
+Filtre les arrivées ou les départs et retraits, puis cherche un membre par nom ou identifiant. **Copier l’identifiant d’un membre** te laisse choisir un événement sur la page affichée. Les choix reprennent le nom, le type d’événement et l’heure du journal. Le journal conserve jusqu’à 48 événements vérifiés en mémoire pendant 30 minutes. Actualise la vue pour afficher les derniers événements. **Arrêter et effacer** met fin au suivi. Quitter le salon ou changer de compte efface également le journal.
 
 ## Journal des événements
 

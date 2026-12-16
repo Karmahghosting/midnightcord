@@ -97,10 +97,15 @@ pub(super) fn search(value: String) -> Option<String> {
     (value.len() <= 128 && !value.chars().any(unsafe_character)).then_some(value)
 }
 
+pub(super) struct PageRow<'a> {
+    pub(super) sequence: u64,
+    pub(super) entry: &'a Entry,
+}
+
 pub(super) struct Page<'a> {
     pub(super) index: usize,
     pub(super) count: usize,
-    pub(super) rows: Vec<&'a Entry>,
+    pub(super) rows: Vec<PageRow<'a>>,
 }
 
 impl Journal {
@@ -163,15 +168,20 @@ impl Journal {
     pub(super) fn page(&self, filter: Option<Kind>, query: &str, requested: usize) -> Page<'_> {
         let query = query.trim().to_lowercase();
         let searched_member = id(&query);
-        let entries = self.entries.iter().map(|(_, entry)| entry).filter(|entry| {
+        let entries = self.entries.iter().filter(|(_, entry)| {
             filter.is_none_or(|kind| entry.kind == kind)
                 && (query.is_empty() || searched_member == Some(entry.member) || entry.label.to_lowercase().contains(&query)
                     || entry.kind.label().to_lowercase().contains(&query))
         }).collect::<Vec<_>>();
         let count = entries.len().div_ceil(PAGE_SIZE).max(1);
         let index = requested.min(count - 1);
-        let rows = entries.into_iter().skip(index * PAGE_SIZE).take(PAGE_SIZE).collect();
+        let rows = entries.into_iter().skip(index * PAGE_SIZE).take(PAGE_SIZE)
+            .map(|(sequence, entry)| PageRow { sequence: *sequence, entry }).collect();
         Page { index, count, rows }
+    }
+
+    pub(super) fn member_for_sequence(&self, sequence: u64) -> Option<u64> {
+        self.entries.iter().find(|(id, _)| *id == sequence).map(|(_, entry)| entry.member)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -216,7 +226,7 @@ mod tests {
         assert!(journal.begin().is_none());
         assert!(journal.offer(Kind::Left, MEMBER, ["", "alice"], START + 5, None));
         finish_all(&mut journal);
-        assert_eq!(journal.page(None, "", 0).rows.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+        assert_eq!(journal.page(None, "", 0).rows.iter().map(|row| row.entry.kind).collect::<Vec<_>>(),
             [Kind::Left, Kind::Joined]);
         assert!(journal.current(START + LIFETIME - 1));
         assert!(!journal.current(START + LIFETIME));
@@ -250,15 +260,57 @@ mod tests {
         }
         let results = journal.page(Some(Kind::Left), "PÔLE", 99);
         assert_eq!((results.index, results.count, results.rows.len()), (7, 8, 6));
-        assert_eq!(results.rows.last().unwrap().member, MEMBER + 12);
+        assert_eq!(results.rows.last().unwrap().entry.member, MEMBER + 12);
         let by_id = journal.page(None, &(MEMBER + 12).to_string(), 0);
         assert_eq!(by_id.rows.len(), 1);
-        assert_eq!(by_id.rows[0].label, "Pôle");
+        assert_eq!(by_id.rows[0].entry.label, "Pôle");
         assert_eq!(journal.page(None, "départ ou retrait", 0).rows.len(), 6);
         assert!(journal.page(Some(Kind::Joined), "pôle", 0).rows.is_empty());
         assert_eq!(search(" Élise ".to_owned()).as_deref(), Some(" Élise "));
         assert!(search("a\u{202e}".to_owned()).is_none());
         assert!(search("a".repeat(129)).is_none());
+    }
+
+    #[test]
+    fn member_selection_uses_the_captured_filtered_page_order_even_with_duplicate_labels() {
+        let mut journal = Journal::new(START);
+        for offset in 0..8 {
+            assert!(journal.offer(Kind::Left, MEMBER + offset, ["Camille", ""], START, None));
+            finish_all(&mut journal);
+        }
+        assert!(journal.offer(Kind::Left, MEMBER + 8, ["Alex", ""], START, None));
+        finish_all(&mut journal);
+        let page = journal.page(Some(Kind::Left), "camille", 1);
+        assert_eq!((page.index, page.count, page.rows.len()), (1, 2, 2));
+        assert!(page.rows.iter().all(|row| row.entry.label == "Camille" && row.entry.at == START));
+        let captured: Vec<_> = page.rows.into_iter().map(|row| row.sequence).collect();
+        assert_eq!(journal.member_for_sequence(captured[0]), Some(MEMBER + 1));
+        assert_eq!(journal.member_for_sequence(captured[1]), Some(MEMBER));
+
+        assert!(journal.offer(Kind::Left, MEMBER + 9, ["Camille", ""], START + 1, None));
+        finish_all(&mut journal);
+        let current = journal.page(Some(Kind::Left), "camille", 1);
+        assert_ne!(current.rows[1].sequence, captured[1]);
+        assert_eq!(journal.member_for_sequence(captured[1]), Some(MEMBER));
+    }
+
+    #[test]
+    fn a_repeated_same_time_member_event_does_not_replace_an_evicted_choice() {
+        let mut journal = Journal::new(START);
+        assert!(journal.offer(Kind::Left, MEMBER, ["Camille", ""], START, None));
+        finish_all(&mut journal);
+        let original = journal.page(None, "", 0).rows[0].sequence;
+        for offset in 1..=MAX_ENTRIES as u64 {
+            assert!(journal.offer(Kind::Left, MEMBER + offset, ["Camille", ""], START, None));
+            finish_all(&mut journal);
+        }
+        assert_eq!(journal.member_for_sequence(original), None);
+        assert!(journal.offer(Kind::Left, MEMBER, ["Camille", ""], START, None));
+        finish_all(&mut journal);
+        let replacement = journal.page(None, "", 0).rows[0].sequence;
+        assert_ne!(original, replacement);
+        assert_eq!(journal.member_for_sequence(original), None);
+        assert_eq!(journal.member_for_sequence(replacement), Some(MEMBER));
     }
 
     #[test]
@@ -283,10 +335,10 @@ mod tests {
         let mut journal = Journal::new(START);
         assert!(journal.offer(Kind::Left, MEMBER, ["https://example.com", "+33 000 000 000"], START, None));
         finish_all(&mut journal);
-        assert_eq!(journal.page(None, "", 0).rows[0].label, format!("Membre {MEMBER}"));
+        assert_eq!(journal.page(None, "", 0).rows[0].entry.label, format!("Membre {MEMBER}"));
         assert!(journal.offer(Kind::Left, MEMBER + 1, ["Alice\u{202e}", "Alice"], START, None));
         finish_all(&mut journal);
-        assert_eq!(journal.page(None, "", 0).rows[0].label, "Alice");
+        assert_eq!(journal.page(None, "", 0).rows[0].entry.label, "Alice");
         assert_eq!(timestamp("2026-12-13T04:05:06.129987654+01:00"), timestamp("2026-12-13T03:05:06.129Z"));
         assert!(timestamp("2026-02-29T04:05:06Z").is_none());
         assert_eq!(id("100000000000000001"), Some(MEMBER));

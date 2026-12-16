@@ -3,7 +3,7 @@
 use std::cell::{Cell as LocalCell, RefCell};
 
 use crate::{
-    members::{Journal, Kind, LIFETIME, MIN_ID, Witness, id, search, timestamp},
+    members::{Journal, Kind, LIFETIME, MIN_ID, PageRow, Witness, id, search, timestamp},
     mentions::{Position, Scope},
     plugin::{cached_scope, exports::sunbird::plugin::ui_handler::Event as UiEvent},
     timeline::Event as TimelineEvent,
@@ -17,7 +17,7 @@ use crate::plugin::sunbird::plugin::{
     stores::{Cell, sql},
     ui::{
         Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, Input, InputStyle,
-        Mounted, Node, Space, Stack, Text, TextStyle, UiError, choose, current_place, open_dialog, toast,
+        Mounted, Node, Space, Stack, Text, TextStyle, UiError, choose, copy, current_place, open_dialog, toast,
     },
 };
 
@@ -28,6 +28,7 @@ const END_TAG: u32 = 0x4000_0000;
 const WATCH: u32 = END_TAG - 1;
 const DRAIN: u32 = END_TAG - 2;
 const TITLE: &str = "Journal des arrivées et départs";
+const COPY_TITLE: &str = "Copier l’identifiant d’un membre";
 const PREVIOUS: u32 = 1;
 const NEXT: u32 = 2;
 const REFRESH: u32 = 3;
@@ -36,6 +37,7 @@ const SEARCH: u32 = 5;
 const APPLY_SEARCH: u32 = 6;
 const RESET_SEARCH: u32 = 7;
 const FIRST_FILTER: u32 = 8;
+const COPY_MEMBER: u32 = FIRST_FILTER + FILTERS.len() as u32;
 const TAG_STRIDE: u32 = 16;
 const VERIFY_INTERVAL: u64 = 5_000;
 const FILTERS: [(Option<Kind>, &str); 3] = [
@@ -66,11 +68,19 @@ struct View {
     page: usize,
 }
 
+#[derive(Clone)]
+struct DisplayedMember {
+    sequence: u64,
+    description: String,
+    time: String,
+}
+
 struct Panel {
     ticket: u32,
     tag: u32,
     view: View,
     draft: Option<String>,
+    rows: Vec<DisplayedMember>,
     _mount: Mounted,
 }
 
@@ -79,6 +89,7 @@ thread_local! {
     static NEXT_TAG: LocalCell<u32> = const { LocalCell::new(FIRST_TAG) };
     static CONSENT: LocalCell<Option<u32>> = const { LocalCell::new(None) };
     static VIEW_REQUEST: LocalCell<Option<u32>> = const { LocalCell::new(None) };
+    static COPY_REQUEST: LocalCell<Option<u32>> = const { LocalCell::new(None) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
 }
@@ -115,6 +126,7 @@ fn position() -> Option<Position> {
 pub(super) fn stop() {
     CONSENT.set(None);
     VIEW_REQUEST.set(None);
+    COPY_REQUEST.set(None);
     PANEL.take();
     SESSION.take();
 }
@@ -354,39 +366,43 @@ fn mount(ticket: u32, tag: u32, mut view: View) -> Result<Panel, UiError> {
         filters.insert(&button(tag + FIRST_FILTER + index as u32, label, view.filter == *kind)?, None);
     }
     root.insert(&filters, None);
-    let (index, pages, lines) = SESSION.with_borrow(|slot| {
+    let (index, pages, rows) = SESSION.with_borrow(|slot| {
         let session = slot.as_ref().filter(|session| session.ticket == ticket).ok_or(UiError::Refused)?;
         let page = session.journal.page(view.filter, &view.search, view.page);
-        let lines = page.rows.iter().map(|entry| {
+        let rows = page.rows.into_iter().map(|PageRow { sequence, entry }| {
             let time = current_civil_time(entry.at, 0).map(|time| format!("{time}:{:02} UTC", entry.at / 1000 % 60))
                 .unwrap_or_else(|| "Date indisponible".to_owned());
-            format!("{} · {}\n{time}", entry.kind.label(), entry.label)
+            DisplayedMember { sequence, description: format!("{} · {}", entry.kind.label(), entry.label), time }
         }).collect::<Vec<_>>();
-        Ok((page.index, page.count, lines))
+        Ok((page.index, page.count, rows))
     })?;
     view.page = index;
-    if lines.is_empty() {
+    if rows.is_empty() {
         let message = if view.search.is_empty() { "Aucun événement confirmé pour ce filtre." }
             else { "Aucun événement ne correspond à la recherche." };
         root.insert(&line(tag, message.to_owned(), TextStyle::Muted)?, None);
     }
-    for label in lines { root.insert(&line(tag, label, TextStyle::Body)?, None); }
+    for row in &rows {
+        root.insert(&line(tag, format!("{}\n{}", row.description, row.time), TextStyle::Body)?, None);
+    }
     let controls = row(tag)?;
     controls.insert(&button(tag + REFRESH, "Actualiser", false)?, None);
     if index > 0 { controls.insert(&button(tag + PREVIOUS, "Plus récents", false)?, None); }
     if index + 1 < pages { controls.insert(&button(tag + NEXT, "Plus anciens", false)?, None); }
+    if !rows.is_empty() { controls.insert(&button(tag + COPY_MEMBER, COPY_TITLE, false)?, None); }
     controls.insert(&button(tag + STOP, "Arrêter et effacer", false)?, None);
     root.insert(&controls, None);
     let dialog = open_dialog(&Dialog {
         title: TITLE.to_owned(), subtitle: Some(format!("Suivi en mémoire · Page {} sur {pages}", index + 1)),
         size: DialogSize::Medium,
     }, &root, None)?;
-    Ok(Panel { ticket, tag, draft: Some(view.search.clone()), view, _mount: dialog })
+    Ok(Panel { ticket, tag, draft: Some(view.search.clone()), view, rows, _mount: dialog })
 }
 
 async fn show(ticket: u32, view: View) {
     let Some((_, scope, _)) = current(Some(ticket)) else { return; };
     let Some(tag) = next_tag() else { return; };
+    COPY_REQUEST.set(None);
     VIEW_REQUEST.set(Some(tag));
     let verified = verify_room(scope).await;
     if VIEW_REQUEST.get() != Some(tag) || current(Some(ticket)).is_none() { return; }
@@ -400,6 +416,44 @@ async fn show(ticket: u32, view: View) {
     }
 }
 
+async fn copy_member(ticket: u32, tag: u32) {
+    if COPY_REQUEST.get().is_some() || VIEW_REQUEST.get() != Some(tag) { return; }
+    let Some((_, scope, _)) = current(Some(ticket)) else { return; };
+    let Some(rows) = PANEL.with_borrow(|slot| {
+        slot.as_ref().filter(|panel| panel.tag == tag && panel.ticket == ticket && !panel.rows.is_empty())
+            .map(|panel| panel.rows.clone())
+    }) else { return; };
+    COPY_REQUEST.set(Some(tag));
+    let here = || COPY_REQUEST.get() == Some(tag) && VIEW_REQUEST.get() == Some(tag)
+        && current(Some(ticket)).is_some_and(|(_, active, _)| active == scope)
+        && PANEL.with_borrow(|slot| slot.as_ref().is_some_and(|panel| panel.tag == tag && panel.ticket == ticket));
+    let member = async {
+        if !verify_room(scope).await || !here() { return None; }
+        let retained = SESSION.with_borrow(|slot| {
+            let session = slot.as_ref().filter(|session| session.ticket == ticket)?;
+            Some(rows.iter().enumerate().filter(|(_, row)| session.journal.member_for_sequence(row.sequence).is_some())
+                .collect::<Vec<_>>())
+        })?;
+        if retained.is_empty() { return None; }
+        let mut choices = retained.iter().map(|(index, row)| {
+            choice(&format!("{} · {} · {}", index + 1, row.description, row.time))
+        }).collect::<Vec<_>>();
+        choices.push(choice("Annuler"));
+        let index = choose(Some(COPY_TITLE.to_owned()), None, choices).await? as usize;
+        let (_, selected) = retained.get(index)?;
+        if !here() || !verify_room(scope).await || !here() { return None; }
+        SESSION.with_borrow(|slot| {
+            slot.as_ref().filter(|session| session.ticket == ticket)?
+                .journal.member_for_sequence(selected.sequence)
+        })
+    }.await;
+    if COPY_REQUEST.get() == Some(tag) { COPY_REQUEST.set(None); }
+    if let Some(member) = member {
+        copy(&member.to_string());
+        toast("Identifiant du membre copié.");
+    }
+}
+
 pub(super) async fn ui_event(tag: u32, event: UiEvent) {
     let Some((base, offset, ticket)) = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref()?;
@@ -409,11 +463,13 @@ pub(super) async fn ui_event(tag: u32, event: UiEvent) {
     if current(Some(ticket)).is_none() { return; }
     if offset == 0 && matches!(event, UiEvent::Dismissed) {
         VIEW_REQUEST.set(None);
+        COPY_REQUEST.set(None);
         PANEL.take();
         return;
     }
     if VIEW_REQUEST.get() != Some(base) { return; }
     if offset == STOP && matches!(event, UiEvent::Press) { return stop(); }
+    if offset == COPY_MEMBER && matches!(event, UiEvent::Press) { return copy_member(ticket, base).await; }
     let view = PANEL.with_borrow_mut(|slot| {
         let panel = slot.as_mut().filter(|panel| panel.tag == base)?;
         let mut view = panel.view.clone();
