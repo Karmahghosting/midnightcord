@@ -2402,6 +2402,28 @@ test("the desktop bundle restores the Classic punctuation frequency only through
     }
 });
 
+test("the desktop bundle restores bounded banner duration and count while keeping previews and titles local", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true, nativeWritableNumbers: true, managedMessageAlerts: true
+    });
+    const bundle = settings => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: { ToastNotifications: settings } })) } },
+        reply() {}
+    });
+    await bundle({ timeout: 12, maxNotifications: 4, enabled: true, preview: true, toastNotificationsContextTitle: true });
+    await bundle({ timeout: 15.5, maxNotifications: 5.5 });
+    assert.equal(f.values.toastNotificationsTimeout, 12);
+    assert.equal(f.values.toastNotificationsMax, 4);
+    assert.equal(f.values.toastNotificationsEnabled, false);
+    assert.equal(f.values.toastNotificationsPreview, false);
+    assert.equal(f.values.toastNotificationsContextTitle, false);
+    assert.deepEqual(f.queryCalls, []);
+    assert.deepEqual(f.notifications, []);
+    f.descriptor.toastNotificationsExample.onPress();
+    assert.equal(f.notifications[0].options.durationMs, 12000);
+});
+
 test("the bundled file tools use the named native picker from settings", async () => {
     const picked = [];
     const f = await startFixture("desktop-suite-entry.mjs", {

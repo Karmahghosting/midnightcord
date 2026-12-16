@@ -19,7 +19,7 @@ const first = BigInt("823456789012345678");
 
 function fixture(t, defaults = {}, allowAlert) {
     const db = new DatabaseSync(":memory:");
-    for (const table of ["meta", "channels", "messages", "relationships"]) {
+    for (const table of ["meta", "channels", "messages", "relationships", "guilds", "members"]) {
         db.exec("CREATE TABLE " + table + " (k TEXT PRIMARY KEY, v TEXT)");
     }
     t.after(() => db.close());
@@ -65,7 +65,7 @@ function fixture(t, defaults = {}, allowAlert) {
     }, defaults, allowAlert);
     const set = (key, value) => { settings[key] = value; schema[key].onChange(); };
     return {
-        module, settings, notices, queries, where, flush, set, receive,
+        module, settings, notices, queries, where, flush, set, receive, schema,
         switchTo(id) { onChange(id); where.currentUserId = id; },
         unload() { onUnload(); },
         hold(promise) { readGate = promise; },
@@ -74,6 +74,9 @@ function fixture(t, defaults = {}, allowAlert) {
         channel(id, type, guildId = null, extra = {}) {
             setRow("channels", logCacheKey(guildId ?? "0", id), { id, type, guild_id: guildId, ...extra });
         },
+        server(name, extra = {}) { setRow("guilds", guild.padStart(20, "0"), { properties: { id: guild, name }, ...extra }); },
+        omitGuildCache() { db.exec("DROP TABLE guilds"); },
+        membership(extra = {}) { setRow("members", logCacheKey(guild, me), { user_id: me, guild_id: guild, ...extra }); },
         message(n, channel, guildId = null, extra = {}) {
             const id = String(first + BigInt(n));
             const event = { id, channel_id: channel, guild_id: guildId, author: { id: peer, username: "Synthetic author" }, type: 0 };
@@ -87,10 +90,19 @@ function fixture(t, defaults = {}, allowAlert) {
 
 test("registers native settings, restores supported Classic options, and requires local activation", async t => {
     const { ToastNotifications } = preferencesModule.readSunbirdPreferencesFromObject({
-        plugins: { ToastNotifications: { enabled: true, timeout: 7, maxNotifications: 2, notifyFor: room, groupMessages: false } }
+        plugins: { ToastNotifications: { enabled: true, timeout: 7, maxNotifications: 2, notifyFor: room, groupMessages: false,
+            toastNotificationsContextTitle: true } }
     }, { preserveMissing: true });
     const f = fixture(t, ToastNotifications);
     assert.ok(f.module);
+    assert.equal(f.settings.toastNotificationsContextTitle, false);
+    assert.equal(Object.hasOwn(ToastNotifications, "toastNotificationsContextTitle"), false);
+    for (const [key, min, max, initial] of [
+        ["toastNotificationsTimeout", 1, 15, 7], ["toastNotificationsMax", 1, 5, 2]
+    ]) {
+        const { type, writable, min: lower, max: upper, default: value } = f.schema[key];
+        assert.deepEqual({ type, writable, lower, upper, value }, { type: "number", writable: true, lower: min, upper: max, value: initial });
+    }
     f.channel(dm, 1);
     f.channel(group, 3);
     const draft = f.message(1, dm);
@@ -105,6 +117,115 @@ test("registers native settings, restores supported Classic options, and require
     assert.deepEqual(f.notices.slice(1), [{ title: "Nouveau message privé", body: "Discord", durationMs: 7000, closed: false }]);
     assert.ok(f.queries.every(({ rows }) => rows.every(row => row.body === null && row.author === null)));
     assert.equal(f.settings.toastNotificationsChannels, room);
+});
+
+test("adds only exact in-cache location names to existing banners when both local choices are enabled", async t => {
+    const f = fixture(t, { notifyFor: room });
+    f.set("toastNotificationsEnabled", true);
+    f.channel(room, 0, guild, { name: "discussion" });
+    f.server("Serveur de test");
+    f.membership();
+    f.set("toastNotificationsPreview", true);
+    await f.push(f.message(1, room, guild));
+    assert.equal(f.notices[0].title, "Nouveau message dans un serveur · Synthetic author");
+    assert.equal(Object.hasOwn(f.queries[0].rows[0], "channelName"), false);
+    f.set("toastNotificationsContextTitle", true);
+    await f.push(f.message(2, room, guild));
+    assert.deepEqual(f.notices[1], {
+        title: "Nouveau message dans un serveur · Synthetic author · #discussion · Serveur de test",
+        body: "Synthetic body", durationMs: 5000, closed: false
+    });
+    assert.equal(f.queries.length, 2, "location uses the same notice cache read");
+    assert.deepEqual(f.queries[1].args.slice(-2), [guild.padStart(20, "0"), logCacheKey(guild, me)]);
+
+    f.set("toastNotificationsPreview", false);
+    await f.push(f.message(3, room, guild));
+    assert.deepEqual(f.notices[2], {
+        title: "Nouveau message dans un serveur", body: "Discord", durationMs: 5000, closed: false
+    });
+    assert.equal(f.queries.at(-1).rows[0].author, null);
+    assert.equal(f.queries.at(-1).rows[0].body, null);
+    assert.equal(Object.hasOwn(f.queries.at(-1).rows[0], "channelName"), false);
+
+    f.set("toastNotificationsPreview", true);
+    f.channel(dm, 1, null, { name: "Nom privé" });
+    await f.push(f.message(4, dm));
+    assert.equal(f.notices[3].title, "Nouveau message privé · Synthetic author");
+    assert.equal(Object.hasOwn(f.queries.at(-1).rows[0], "channelName"), false);
+});
+
+test("falls back to the existing title for untrusted channel or server metadata", async t => {
+    const f = fixture(t, { notifyFor: room });
+    f.set("toastNotificationsEnabled", true);
+    f.set("toastNotificationsPreview", true);
+    f.set("toastNotificationsContextTitle", true);
+    const generic = "Nouveau message dans un serveur · Synthetic author";
+    f.server("Serveur de test");
+    f.membership();
+    for (const [index, extra] of [
+        { name: "mcc1-" + "A".repeat(43) }, { name: "privé", redacted: true },
+        { name: "privé", deleted: true }, { name: "privé", guild_id: null }, { name: { hidden: "privé" } }
+    ].entries()) {
+        f.channel(room, 0, guild, extra);
+        await f.push(f.message(index + 1, room, guild));
+        assert.equal(f.notices.at(-1).title, generic);
+    }
+    f.channel(room, 0, guild, { name: "discussion" });
+    f.membership({ user_id: other });
+    await f.push(f.message(6, room, guild));
+    assert.equal(f.notices.at(-1).title, generic + " · #discussion");
+    f.membership();
+    f.server("Ne pas afficher", { id: other });
+    await f.push(f.message(7, room, guild));
+    assert.equal(f.notices.at(-1).title, generic + " · #discussion");
+    f.server("https://example.invalid/private");
+    await f.push(f.message(8, room, guild));
+    assert.equal(f.notices.at(-1).title, generic + " · #discussion");
+
+    f.channel(room, 0, guild, { name: "privé", guild_id: other });
+    await f.push(f.message(9, room, guild));
+    assert.equal(f.notices.length, 8, "a mismatched source keeps the existing eligibility filter");
+});
+
+test("keeps the existing banner if the host cannot read the optional location", async t => {
+    const f = fixture(t, { notifyFor: room });
+    f.set("toastNotificationsEnabled", true);
+    f.set("toastNotificationsPreview", true);
+    f.set("toastNotificationsContextTitle", true);
+    f.channel(room, 0, guild, { name: "discussion" });
+    f.membership();
+    f.omitGuildCache();
+
+    await f.push(f.message(1, room, guild));
+    assert.deepEqual(f.notices, [{
+        title: "Nouveau message dans un serveur · Synthetic author",
+        body: "Synthetic body", durationMs: 5000, closed: false
+    }]);
+    assert.equal(f.queries.length, 1, "the only successful cache query uses the original eligibility checks");
+    assert.equal(Object.hasOwn(f.queries[0].rows[0], "channelName"), false);
+});
+
+test("a deferred title cannot publish after the local preview or foreground account changes", async t => {
+    for (const revoke of [
+        f => f.set("toastNotificationsPreview", false),
+        f => f.set("toastNotificationsContextTitle", false),
+        f => f.switchTo(other)
+    ]) {
+        const f = fixture(t, { notifyFor: room });
+        f.set("toastNotificationsEnabled", true);
+        f.set("toastNotificationsPreview", true);
+        f.set("toastNotificationsContextTitle", true);
+        f.channel(room, 0, guild, { name: "discussion" });
+        f.server("Serveur de test");
+        f.membership();
+        const gate = Promise.withResolvers();
+        f.hold(gate.promise);
+        f.receive(f.message(1, room, guild));
+        revoke(f);
+        gate.resolve();
+        await f.flush();
+        assert.deepEqual(f.notices, []);
+    }
 });
 
 test("uses verified friendships or selected guild channels, filters ignored authors and the active channel", async t => {
