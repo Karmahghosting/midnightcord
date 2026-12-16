@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use crate::{blocked_users::Scope, journal::{Action, Entry, Journal, Room}, timestamp::CivilTime};
+use crate::{blocked_users::Scope, journal::{Action, Entry, Journal, Room}, timestamp::{CivilTime, format_for}};
 
 pub(crate) const EVENTS_PER_PAGE: usize = 3;
 pub(crate) const RECENT: u32 = 0;
@@ -14,28 +14,55 @@ pub(crate) const SOUNDS: u32 = 5;
 pub(crate) const TAG_COUNT: u32 = 6;
 const SECONDS_PER_DAY: i64 = 86_400;
 
-pub(crate) fn wall_time(at_ms: u64, event_offset: Option<i32>, now_ms: u64, now_offset: Option<i32>) -> Option<String> {
-    let supported_offset = |offset: i32| i64::from(offset).abs() < SECONDS_PER_DAY;
-    let shifted = |value: u64, offset: i32| {
-        (value != 0).then(|| (value / 1000) as i64 + i64::from(offset))
-    };
-    let local = event_offset.filter(|&offset| supported_offset(offset)).and_then(|offset| {
-        let seconds = shifted(at_ms, offset)?;
-        Some((seconds, CivilTime::from_local_epoch(seconds)?))
-    });
-    let (seconds, civil, today_offset, zone) = if let Some((seconds, civil)) = local {
-        (seconds, civil, now_offset.filter(|&offset| supported_offset(offset)), "")
-    } else {
-        let seconds = shifted(at_ms, 0)?;
-        (seconds, CivilTime::from_local_epoch(seconds)?, Some(0), " UTC")
-    };
-    let today = today_offset.and_then(|offset| shifted(now_ms, offset))
-        .is_some_and(|now| now.div_euclid(SECONDS_PER_DAY) == seconds.div_euclid(SECONDS_PER_DAY));
-    let time = seconds.rem_euclid(SECONDS_PER_DAY);
-    if today {
-        Some(format!("{:02}:{:02}:{:02}{zone}", time / 3600, time / 60 % 60, time % 60))
-    } else {
-        Some(format!("{civil}:{:02}{zone}", time % 60))
+pub(crate) struct RowTime {
+    pub(crate) time: String,
+    pub(crate) heading: Option<String>,
+}
+
+pub(crate) struct PageCalendar {
+    now_ms: u64,
+    now_offset: Option<i32>,
+    previous_day: Option<(i64, &'static str)>,
+}
+
+impl PageCalendar {
+    pub(crate) fn new(now_ms: u64, now_offset: Option<i32>) -> Self {
+        Self { now_ms, now_offset, previous_day: None }
+    }
+
+    pub(crate) fn row(&mut self, at_ms: u64, event_offset: Option<i32>) -> Option<RowTime> {
+        let supported_offset = |offset: i32| i64::from(offset).abs() < SECONDS_PER_DAY;
+        let shifted = |value: u64, offset: i32| {
+            (value != 0).then(|| (value / 1000) as i64 + i64::from(offset))
+        };
+        let local = event_offset.filter(|&offset| supported_offset(offset)).and_then(|offset| {
+            let seconds = shifted(at_ms, offset)?;
+            Some((seconds, CivilTime::from_local_epoch(seconds)?))
+        });
+        let (seconds, civil, today_offset, zone) = if let Some((seconds, civil)) = local {
+            (seconds, civil, self.now_offset.filter(|&offset| supported_offset(offset)), "")
+        } else {
+            let seconds = shifted(at_ms, 0)?;
+            (seconds, CivilTime::from_local_epoch(seconds)?, Some(0), " UTC")
+        };
+        let day = seconds.div_euclid(SECONDS_PER_DAY);
+        let today = today_offset.and_then(|offset| shifted(self.now_ms, offset))
+            .is_some_and(|now| now.div_euclid(SECONDS_PER_DAY) == day);
+        let time = seconds.rem_euclid(SECONDS_PER_DAY);
+        let time = if today {
+            format!("{:02}:{:02}:{:02}{zone}", time / 3600, time / 60 % 60, time % 60)
+        } else {
+            format!("{civil}:{:02}{zone}", time % 60)
+        };
+        let heading = if self.previous_day.replace((day, zone)) != Some((day, zone)) {
+            format_for("D").map(|format| {
+                let date = civil.preview(format, (at_ms / 1000) as i64, (self.now_ms / 1000) as i64);
+                format!("{date}{zone}")
+            })
+        } else {
+            None
+        };
+        Some(RowTime { time, heading })
     }
 }
 
@@ -141,6 +168,11 @@ mod tests {
 
     const ROOM: Room = Room { channel: 2, guild: Some(3) };
     const SCOPE: Scope = Scope { account: 1, room: ROOM };
+    const AFTER_DST: u64 = 1_774_746_000_000;
+
+    fn wall_time(at_ms: u64, event_offset: Option<i32>, now_ms: u64, now_offset: Option<i32>) -> Option<String> {
+        PageCalendar::new(now_ms, now_offset).row(at_ms, event_offset).map(|row| row.time)
+    }
 
     #[test]
     fn formats_the_event_and_current_day_with_their_own_offsets() {
@@ -156,6 +188,38 @@ mod tests {
         assert_eq!(wall_time(1_000, Some(-3600), 2_000, Some(-3600)).as_deref(), Some("00:00:01 UTC"));
         assert_eq!(wall_time(0, None, 90_000_000, None), None);
         assert_eq!(wall_time(u64::MAX, Some(0), 90_000_000, Some(0)), None);
+    }
+
+    #[test]
+    fn separates_local_midnight_but_keeps_both_offsets_of_the_same_dst_day_together() {
+        let mut page = PageCalendar::new(AFTER_DST + 60_000, Some(7200));
+        let after = page.row(AFTER_DST, Some(7200)).unwrap();
+        assert_eq!(after.heading.as_deref(), Some("29 mars 2026"));
+        assert_eq!(after.time, "03:00:00");
+        let before = page.row(AFTER_DST - 1_000, Some(3600)).unwrap();
+        assert_eq!(before.heading, None);
+        assert_eq!(before.time, "01:59:59");
+        let midnight = page.row(1_774_738_800_000, Some(3600)).unwrap();
+        assert_eq!(midnight.heading, None);
+        assert_eq!(midnight.time, "00:00:00");
+        let previous = page.row(1_774_738_799_000, Some(3600)).unwrap();
+        assert_eq!(previous.heading.as_deref(), Some("28 mars 2026"));
+        assert_eq!(previous.time, "2026-03-28 23:59:59");
+    }
+
+    #[test]
+    fn a_new_page_titles_its_first_date_and_fallback_has_its_own_utc_header() {
+        let mut page = PageCalendar::new(AFTER_DST + 60_000, Some(7200));
+        assert_eq!(page.row(AFTER_DST, Some(7200)).unwrap().heading.as_deref(), Some("29 mars 2026"));
+        let utc = page.row(AFTER_DST - 1_000, None).unwrap();
+        assert_eq!(utc.heading.as_deref(), Some("29 mars 2026 UTC"));
+        assert_eq!(utc.time, "00:59:59 UTC");
+        assert_eq!(page.row(AFTER_DST - 2_000, Some(86_400)).unwrap().heading, None);
+
+        let mut older_page = PageCalendar::new(AFTER_DST + 60_000, Some(7200));
+        let first = older_page.row(AFTER_DST - 3_000, None).unwrap();
+        assert_eq!(first.heading.as_deref(), Some("29 mars 2026 UTC"));
+        assert_eq!(first.time, "00:59:57 UTC");
     }
 
     #[test]

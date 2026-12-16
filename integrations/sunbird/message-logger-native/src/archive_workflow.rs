@@ -337,16 +337,11 @@ pub(super) async fn copy_displayed_value(tag: u32, pin: HistoryPin, action: u32,
             (safe, "Extrait copié dans le presse-papiers.")
         }
         CopyKind::Identifiers => {
-            let Some((message, author)) = crate::excerpt_copy::identifiers(&entry) else { return; };
-            let id = if let Some(author) = author {
-                let answer = choose(Some(kind.title().to_owned()), Some("Choisis l’identifiant à copier.".to_owned()),
-                    vec![choice("Identifiant du message"), choice("Identifiant de l’auteur"), choice("Annuler")]).await;
-                let id = match answer { Some(0) => message, Some(1) => author, _ => return };
-                if !verify().await { return; }
-                id
-            } else {
-                message
-            };
+            let Some(identifiers) = crate::excerpt_copy::identifier_choices(&entry, scope.channel, scope.guild) else { return; };
+            let choices = identifiers.iter().map(|(label, _)| choice(label)).chain([choice("Annuler")]).collect();
+            let answer = choose(Some(kind.title().to_owned()), None, choices).await;
+            let Some((_, id)) = answer.and_then(|index| identifiers.get(index as usize)) else { return; };
+            if !verify().await { return; }
             (id.to_string(), "Identifiant copié dans le presse-papiers.")
         }
     };

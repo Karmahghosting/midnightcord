@@ -25,6 +25,17 @@ pub(crate) fn identifiers(entry: &Entry) -> Option<(u64, Option<u64>)> {
     ))
 }
 
+pub(crate) fn identifier_choices(entry: &Entry, channel: u64, guild: Option<u64>) -> Option<Vec<(&'static str, u64)>> {
+    let (message, author) = identifiers(entry)?;
+    if channel < MIN_SNOWFLAKE || guild.is_some_and(|id| id < MIN_SNOWFLAKE) { return None; }
+    Some([
+        ("Identifiant du message", Some(message)),
+        ("Identifiant de l’auteur", author),
+        ("Identifiant du salon", Some(channel)),
+        ("Identifiant du serveur", guild),
+    ].into_iter().filter_map(|(label, id)| id.map(|id| (label, id))).collect())
+}
+
 fn has_visible_text(mut text: &str) -> bool {
     const MASKS: [&str; 3] = ["[lien masqué]", "[spoiler masqué]", "[texte sensible masqué]"];
     loop {
@@ -222,5 +233,29 @@ mod tests {
         assert_eq!(page.action_at(CopyKind::Identifiers, 1), Some(65));
         assert_eq!(page.action_at(CopyKind::Identifiers, 2), None);
         assert!(page.selection(66).is_none());
+    }
+
+    #[test]
+    fn identifier_choices_use_only_the_verified_row_and_room() {
+        let redacted = entry(Kind::Deleted, None, None);
+        let channel = 300_000_000_000_000_001;
+        let guild = 400_000_000_000_000_001;
+        let server_choices = identifier_choices(&redacted, channel, Some(guild)).unwrap();
+        assert_eq!(server_choices, [
+            ("Identifiant du message", redacted.message),
+            ("Identifiant de l’auteur", redacted.author),
+            ("Identifiant du salon", channel),
+            ("Identifiant du serveur", guild),
+        ]);
+        assert_eq!(server_choices.get(server_choices.len()), None);
+        let private_choices = identifier_choices(&redacted, channel, None).unwrap();
+        assert_eq!(private_choices, server_choices[..3]);
+        assert_eq!(private_choices.get(private_choices.len()), None);
+        let anonymous = Entry { author: 0, ..redacted.clone() };
+        assert_eq!(identifier_choices(&anonymous, channel, None).unwrap(), [server_choices[0], server_choices[2]]);
+        let invalid = Entry { message: 0, ..redacted.clone() };
+        assert!(identifier_choices(&invalid, channel, Some(guild)).is_none());
+        assert!(identifier_choices(&redacted, 0, Some(guild)).is_none());
+        assert!(identifier_choices(&redacted, channel, Some(0)).is_none());
     }
 }
