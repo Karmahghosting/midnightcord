@@ -53,7 +53,8 @@ async function desktop({ manifest = library, standalone = false, narrator = shar
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(classicPreferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: "null",
-            MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(manifest)
+            MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR: JSON.stringify(manifest),
+            MIDNIGHTCORD_SUNBIRD_VC_NARRATOR: JSON.stringify(classicPreferences.VcNarratorCustom)
         }
     });
     const listeners = new Map();
@@ -133,17 +134,26 @@ const items = fixture => fixture.pages.at(-1).sections.flatMap(section => sectio
 const speaks = fixture => fixture.calls.filter(([name]) => name === "midnightcord_narrator_speak_owned")
     .map(([, argument]) => JSON.parse(argument.slice(17)));
 
-test("the pinned desktop narrator is device-local and stays off with enabled Classic preferences", async () => {
+test("the pinned desktop narrator imports four announcement choices and requires local activation", async () => {
     const absent = await desktop({ manifest: null });
     assert.equal(absent.schema.vcNarratorEnabled, undefined);
     absent.unload();
-    assert.ok(!portableSettingFields.some(field => field.key === "vcNarratorEnabled"
-        || field.plugin === "VcNarrator" || field.plugin === "VcNarratorCustom"));
+    const narratorFields = portableSettingFields.filter(field => field.key === "vcNarratorEnabled"
+        || field.plugin === "VcNarrator" || field.plugin === "VcNarratorCustom");
+    assert.deepEqual(narratorFields.map(({ plugin, option, key }) => [plugin, option, key]), [
+        ["VcNarratorCustom", "announceOthersMute", "announceOthersMute"],
+        ["VcNarratorCustom", "announceOthersDeafen", "announceOthersDeafen"],
+        ["VcNarratorCustom", "announceOthersStream", "announceOthersStream"],
+        ["VcNarratorCustom", "announceSelfStream", "announceSelfStream"]
+    ]);
     for (const standalone of [false, true]) {
         const fixture = await desktop({ standalone });
         assert.equal(fixture.schema.vcNarratorEnabled.type, "switch");
         assert.equal(fixture.settings.vcNarratorEnabled, false);
-        assert.equal(fixture.settings.announceOthersMute, false);
+        assert.equal(fixture.settings.announceOthersMute, true);
+        assert.equal(fixture.settings.announceOthersDeafen, true);
+        assert.equal(fixture.settings.announceOthersStream, false);
+        assert.equal(fixture.settings.announceSelfStream, false);
         fixture.ready();
         fixture.voice();
         await setImmediate();
