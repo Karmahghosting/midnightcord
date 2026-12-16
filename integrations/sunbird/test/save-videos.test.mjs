@@ -16,6 +16,7 @@ const messageId = "423456789012345679";
 const firstId = "523456789012345679";
 const secondId = "623456789012345679";
 const otherChannel = "723456789012345679";
+const sourceMessage = "823456789012345679";
 const prefix = `https://cdn.discordapp.com/attachments/${channel}/`;
 const signature = `?ex=ab&is=cd&hm=${"e".repeat(64)}`;
 const mp4 = Uint8Array.of(0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0);
@@ -24,6 +25,15 @@ const first = { id: firstId, filename: "clip.mp4", url: `${prefix}${firstId}/cli
 const second = { id: secondId, filename: "autre.webm", url: `${prefix}${secondId}/autre.webm`, content_type: "video/webm", size: webm.length };
 const chosenMessage = { id: messageId, channel_id: channel, flags: 0, attachments: [first, second], content: "unread private body" };
 const messageKey = `${channel.padStart(20, "0")}:${messageId.padStart(20, "0")}`;
+const forwardedFile = { ...first, url: first.url.replace(channel, otherChannel) };
+const forwardReference = { type: 1, channel_id: otherChannel, message_id: sourceMessage };
+
+function forwardedMessage(attachment = forwardedFile, snapshotFields = {}) {
+    return {
+        ...chosenMessage, attachments: [], message_reference: { ...forwardReference },
+        message_snapshots: [{ message: { flags: 0, attachments: [attachment], ...snapshotFields } }]
+    };
+}
 
 function fixture(t, { enabled = true, nativeSave = true, bounded = true, onChoose, onFetch, saveResult = "saved" } = {}) {
     const db = new DatabaseSync(":memory:");
@@ -85,6 +95,84 @@ test("the user chooses one cached original MP4 or WebM, with exact URL and reque
         assert.match(f.reads[0].plan.join("\n"), /SEARCH messages USING INDEX.*\(k=\?\)/);
         assert.equal(f.reads.length, 2);
         assert.deepEqual(f.toasts, ["Vidéo enregistrée."]);
+    });
+});
+
+test("saves a selected snapshot from the receiving message without reading the source channel", async t => {
+    const f = fixture(t, { onChoose: () => 1, onFetch: () => ({ status: 200, body: mp4.slice() }) });
+    const message = { ...forwardedMessage(), attachments: [second] };
+    const context = { ...f.context, message };
+    f.controls.setCachedMessage(message);
+    assert.equal(f.action.visible(context), true);
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.requests, []);
+    await f.run(context);
+    assert.deepEqual(f.sheets[0].options, ["autre.webm · 1 Kio", "clip.mp4 · 1 Kio · Transférée", "Annuler"]);
+    assert.deepEqual(f.requests, [{ address: forwardedFile.url, limits: { maxBytes: forwardedFile.size } }]);
+    assert.deepEqual(f.writes.map(({ filename, bytes }) => ({ filename, bytes })), [{ filename: forwardedFile.filename, bytes: mp4 }]);
+    assert.ok(f.writes[0].offeredBytes.every(byte => byte === 0));
+    assert.equal(f.reads.length, 2);
+    for (const { args, plan } of f.reads) {
+        assert.deepEqual(args, [account, messageKey, messageId, channel, forwardedFile.id, otherChannel, sourceMessage]);
+        assert.equal(plan.filter(detail => detail.includes("messages")).length, 1);
+        assert.match(plan.join("\n"), /SEARCH messages USING INDEX.*\(k=\?\)/);
+    }
+});
+
+test("ignores an ambiguous, unsupported, or unsigned forwarded attachment", async t => {
+    const f = fixture(t);
+    const ordinary = forwardedMessage();
+    const contextVariants = [
+        { ...ordinary, message_reference: { ...forwardReference, type: 0 } },
+        { ...ordinary, message_reference: { ...forwardReference, channel_id: channel } },
+        { ...ordinary, message_reference: { ...forwardReference, message_id: undefined } },
+        { ...ordinary, message_reference: { ...forwardReference, message_id: messageId } },
+        { ...ordinary, message_snapshots: [...ordinary.message_snapshots, ...ordinary.message_snapshots] },
+        forwardedMessage(forwardedFile, { flags: 64 }),
+        forwardedMessage(forwardedFile, { flags: undefined }),
+        forwardedMessage(forwardedFile, { attachments: [forwardedFile, forwardedFile] }),
+        forwardedMessage({ ...forwardedFile, is_spoiler: true }),
+        forwardedMessage({ ...forwardedFile, url: forwardedFile.url.split("?", 1)[0] }),
+        forwardedMessage({ ...forwardedFile, url: forwardedFile.url + "&width=320" }),
+        forwardedMessage({ ...forwardedFile, url: forwardedFile.url.replace("cdn.discordapp.com", "example.invalid") })
+    ];
+    for (const message of contextVariants) {
+        const context = { ...f.context, message };
+        assert.equal(f.action.visible(context), false);
+        await f.run(context);
+    }
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual(f.reads, []);
+    assert.deepEqual(f.requests, []);
+});
+
+test("rechecks the exact stored reference and snapshot and clears a download cancelled by a cache change", async t => {
+    const original = forwardedMessage();
+    for (const [title, changed] of [
+        ["snapshot removed", { ...original, message_snapshots: [] }],
+        ["source reference changed", { ...original, message_reference: { ...forwardReference, message_id: firstId } }],
+        ["snapshot hidden", forwardedMessage(forwardedFile, { flags: 1 << 15 })],
+        ["snapshot redacted", forwardedMessage(forwardedFile, { redacted: true })],
+        ["snapshot attachment replaced", forwardedMessage({ ...forwardedFile, url: forwardedFile.url.replace("ex=ab", "ex=bc") })]
+    ]) await t.test(title, async sub => {
+        const before = fixture(sub);
+        before.controls.setCachedMessage(changed);
+        await before.run({ ...before.context, message: original });
+        assert.equal(before.reads.length, 1);
+        assert.deepEqual(before.requests, []);
+        assert.deepEqual(before.writes, []);
+
+        const bytes = mp4.slice();
+        const after = fixture(sub, { onFetch(controls) {
+            controls.setCachedMessage(changed);
+            return { status: 200, body: bytes };
+        } });
+        after.controls.setCachedMessage(original);
+        await after.run({ ...after.context, message: original });
+        assert.equal(after.reads.length, 2);
+        assert.equal(after.requests.length, 1);
+        assert.deepEqual(after.writes, []);
+        assert.ok(bytes.every(byte => byte === 0));
     });
 });
 

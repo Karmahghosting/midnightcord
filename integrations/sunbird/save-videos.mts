@@ -5,12 +5,22 @@ import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment, originalU
 
 type VideoType = "mp4" | "webm";
 type VideoAttachment = Attachment & { size: number; };
+type ForwardOrigin = { channelId: string; messageId: string; };
+type Message = {
+    id: string;
+    channel_id: string;
+    flags?: number;
+    attachments?: VideoAttachment[];
+    message_reference?: { type?: number; channel_id?: string; message_id?: string; };
+    message_snapshots?: { message?: { flags?: number; attachments?: VideoAttachment[]; }; }[];
+};
 type MessageContext = { currentUserId: string | null; channelId: string | null; messageId: string;
-    message?: { id: string; channel_id: string; flags?: number; attachments?: VideoAttachment[]; }; };
+    message?: Message; };
 type Place = { currentUserId: string | null; channelId: string | null; };
-type Candidate = { id: string; filename: string; address: string; size: number; format: VideoType; };
+type Candidate = { id: string; filename: string; address: string; size: number; format: VideoType; origin?: ForwardOrigin; };
 type CacheRow = Omit<VideoAttachment, "flags" | "ephemeral" | "is_spoiler" | "is_thumbnail"> & {
-    messageFlags: number | null; flags: number | null; ephemeral: unknown; is_spoiler: unknown; is_thumbnail: unknown;
+    messageFlags: number | null; snapshotFlags: number | null; flags: number | null;
+    ephemeral: unknown; is_spoiler: unknown; is_thumbnail: unknown;
 };
 type DownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
@@ -35,50 +45,79 @@ const title = "Enregistrer une vidéo jointe";
 const maxBytes = 8 * 1024 * 1024;
 const maxAttachments = 25;
 
-// Select metadata for only the exact attachment on the exact message in the active cache.
-const cachedAttachmentSql = `
+// Both paths read the same selected message row in the active account's cache.
+const cachedMessageSql = `
 WITH owner AS (
     SELECT 1 FROM meta WHERE k = 'me' AND CASE WHEN json_valid(CAST(v AS TEXT))
         THEN CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) END = ?1
-), message AS (
+), record AS (
     SELECT CASE WHEN json_valid(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END AS doc
     FROM messages WHERE k = ?2 AND EXISTS (SELECT 1 FROM owner)
-), candidates AS (
-    SELECT doc, CASE WHEN a.type = 'object' THEN a.value END AS attachment
-    FROM message CROSS JOIN json_each(CASE WHEN json_type(doc, '$.attachments') = 'array'
-        AND json_array_length(doc, '$.attachments') <= ${maxAttachments} THEN json_extract(doc, '$.attachments') END) AS a
-    WHERE CAST(json_extract(doc, '$.id') AS TEXT) = ?3 AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?4
-        AND CAST(a.key AS INTEGER) < ${maxAttachments}
+), message AS (
+    SELECT doc FROM record WHERE CAST(json_extract(doc, '$.id') AS TEXT) = ?3
+        AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?4
         AND COALESCE(json_type(doc, '$.flags'), 'integer') = 'integer'
         AND COALESCE(json_type(doc, '$.deleted'), 'null') IN ('null', 'false')
         AND COALESCE(json_type(doc, '$.deleted_at'), 'null') = 'null'
         AND COALESCE(json_type(doc, '$.redacted'), 'null') IN ('null', 'false')
-)
+)`;
+
+const exactAttachmentSql = `
 SELECT CAST(json_extract(attachment, '$.id') AS TEXT) AS id,
     json_extract(attachment, '$.filename') AS filename, json_extract(attachment, '$.url') AS url,
     json_extract(attachment, '$.content_type') AS content_type, json_extract(attachment, '$.size') AS size,
     json_extract(attachment, '$.ephemeral') AS ephemeral, json_extract(attachment, '$.is_spoiler') AS is_spoiler,
     json_extract(attachment, '$.is_thumbnail') AS is_thumbnail, json_extract(attachment, '$.flags') AS flags,
-    json_extract(doc, '$.flags') AS messageFlags
+    json_extract(doc, '$.flags') AS messageFlags, snapshotFlags
 FROM candidates WHERE CAST(json_extract(attachment, '$.id') AS TEXT) = ?5
     AND COALESCE(json_type(attachment, '$.flags'), 'integer') = 'integer'
 LIMIT 2`;
 
-function videoFrom(attachment: VideoAttachment, channelId: string): Candidate | undefined {
+const cachedAttachmentSql = `${cachedMessageSql}, candidates AS (
+    SELECT doc, NULL AS snapshotFlags, CASE WHEN a.type = 'object' THEN a.value END AS attachment
+    FROM message CROSS JOIN json_each(CASE WHEN json_type(doc, '$.attachments') = 'array'
+        AND json_array_length(doc, '$.attachments') <= ${maxAttachments} THEN json_extract(doc, '$.attachments') END) AS a
+    WHERE CAST(a.key AS INTEGER) < ${maxAttachments}
+)
+${exactAttachmentSql}`;
+
+const cachedForwardedAttachmentSql = `${cachedMessageSql}, forwarded AS (
+    SELECT doc, json_extract(doc, '$.message_snapshots[0].message') AS snapshot FROM message
+    WHERE json_type(doc, '$.message_reference.type') = 'integer' AND json_extract(doc, '$.message_reference.type') = 1
+        AND json_extract(doc, '$.message_reference.channel_id') = ?6 AND json_extract(doc, '$.message_reference.message_id') = ?7
+        AND json_type(doc, '$.message_snapshots') = 'array' AND json_array_length(doc, '$.message_snapshots') = 1
+        AND json_type(doc, '$.message_snapshots[0].message') = 'object'
+), candidates AS (
+    SELECT doc, json_extract(snapshot, '$.flags') AS snapshotFlags,
+        CASE WHEN a.type = 'object' THEN a.value END AS attachment
+    FROM forwarded CROSS JOIN json_each(CASE WHEN json_type(snapshot, '$.attachments') = 'array'
+        AND json_array_length(snapshot, '$.attachments') <= ${maxAttachments} THEN json_extract(snapshot, '$.attachments') END) AS a
+    WHERE CAST(a.key AS INTEGER) < ${maxAttachments}
+        AND json_type(snapshot, '$.flags') = 'integer'
+        AND COALESCE(json_type(snapshot, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(json_type(snapshot, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(json_type(snapshot, '$.redacted'), 'null') IN ('null', 'false')
+)
+${exactAttachmentSql}`;
+
+function videoFrom(attachment: VideoAttachment, channelId: string, origin?: ForwardOrigin): Candidate | undefined {
     if (!isVisibleAttachment(attachment) || attachment.filename.length > 120 || attachment.filename !== attachment.filename.trim()
         || /[<>:"|?*\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/u.test(attachment.filename)
         || /^(?:\.|(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])\.)/i.test(attachment.filename)
         || !Number.isSafeInteger(attachment.size) || attachment.size < 1 || attachment.size > maxBytes) return;
     const format = /\.(mp4|webm)(?![\s\S])/i.exec(attachment.filename)?.[1].toLowerCase() as VideoType | undefined;
     if (!format || attachment.content_type !== `video/${format}`) return;
-    const address = originalUrl(attachment.url, channelId, attachment);
-    if (!address || address !== attachment.url) return;
-    return { id: attachment.id, filename: attachment.filename, address, size: attachment.size, format };
+    const address = originalUrl(attachment.url, origin?.channelId ?? channelId, attachment);
+    // originalUrl accepts either a complete Discord signature or an unsigned URL.
+    // A snapshot must carry the signed URL Discord included with the forwarded attachment.
+    if (!address || address !== attachment.url || (origin && !address.includes("?"))) return;
+    return { id: attachment.id, filename: attachment.filename, address, size: attachment.size, format, origin };
 }
 
 function isSameVideo(left: Candidate, right: Candidate) {
     return left.id === right.id && left.address === right.address && left.size === right.size
-        && left.format === right.format && left.filename === right.filename;
+        && left.format === right.format && left.filename === right.filename
+        && left.origin?.channelId === right.origin?.channelId && left.origin?.messageId === right.origin?.messageId;
 }
 
 function matchesVideoHeader(bytes: Uint8Array, format: VideoType) {
@@ -95,15 +134,27 @@ function matchesVideoHeader(bytes: Uint8Array, format: VideoType) {
     return false;
 }
 
-function videos({ messageId, message, channelId }: MessageContext) {
-    if (!isSnowflake(messageId) || !isSnowflake(channelId) || message?.id !== messageId || message.channel_id !== channelId
-        || !hasVisibleMessageFlags(message.flags) || !Array.isArray(message.attachments) || message.attachments.length > maxAttachments) return [];
-    const attachments = message.attachments;
+function attachmentVideos(attachments: VideoAttachment[] | undefined, channelId: string, origin?: ForwardOrigin) {
+    if (!Array.isArray(attachments) || attachments.length > maxAttachments) return [];
     return attachments.flatMap(attachment => {
-        const video = videoFrom(attachment, channelId);
+        const video = videoFrom(attachment, channelId, origin);
         if (video && attachments.filter(other => other?.id === video.id).length === 1) return [video];
         return [];
     });
+}
+
+function videos({ messageId, message, channelId }: MessageContext) {
+    if (!isSnowflake(messageId) || !isSnowflake(channelId) || message?.id !== messageId || message.channel_id !== channelId
+        || !hasVisibleMessageFlags(message.flags)) return [];
+    const direct = attachmentVideos(message.attachments, channelId);
+    const reference = message.message_reference;
+    const snapshots = message.message_snapshots;
+    if (reference?.type !== 1 || !isSnowflake(reference.channel_id) || !isSnowflake(reference.message_id)
+        || reference.message_id === messageId || !Array.isArray(snapshots) || snapshots.length !== 1) return direct;
+    const snapshot = snapshots[0]?.message;
+    if (typeof snapshot?.flags !== "number" || !hasVisibleMessageFlags(snapshot.flags)) return direct;
+    const origin = { channelId: reference.channel_id, messageId: reference.message_id };
+    return [...direct, ...attachmentVideos(snapshot.attachments, channelId, origin)];
 }
 
 export function registerSaveVideos(host: Host, defaults: { enabled?: boolean; } = {}) {
@@ -150,13 +201,17 @@ export function registerSaveVideos(host: Host, defaults: { enabled?: boolean; } 
 
         async function cacheMatches(video: Candidate) {
             if (!valid()) return false;
-            const rows = await read<CacheRow>(cachedAttachmentSql, selected.accountId, key, selected.messageId, selected.channelId, video.id);
+            const args = [selected.accountId, key, selected.messageId, selected.channelId, video.id];
+            const rows = video.origin
+                ? await read<CacheRow>(cachedForwardedAttachmentSql, ...args, video.origin.channelId, video.origin.messageId)
+                : await read<CacheRow>(cachedAttachmentSql, ...args);
             if (!valid() || rows.length !== 1 || !videos(context).some(item => isSameVideo(item, video))) return false;
             const [row] = rows;
-            if (!hasVisibleMessageFlags(row.messageFlags ?? undefined)) return false;
+            if (!hasVisibleMessageFlags(row.messageFlags ?? undefined)
+                || (video.origin && (row.snapshotFlags == null || !hasVisibleMessageFlags(row.snapshotFlags)))) return false;
             const original = videoFrom({ id: row.id, filename: row.filename, url: row.url, size: row.size,
                 content_type: row.content_type, flags: row.flags ?? undefined, ephemeral: Boolean(row.ephemeral),
-                is_spoiler: Boolean(row.is_spoiler), is_thumbnail: Boolean(row.is_thumbnail) }, selected.channelId);
+                is_spoiler: Boolean(row.is_spoiler), is_thumbnail: Boolean(row.is_thumbnail) }, selected.channelId, video.origin);
             return original !== undefined && isSameVideo(original, video);
         }
 
@@ -164,7 +219,7 @@ export function registerSaveVideos(host: Host, defaults: { enabled?: boolean; } 
         try {
             const index = await choose({
                 title,
-                options: [...offered.map(video => `${video.filename} · ${Math.ceil(video.size / 1024)} Kio`), "Annuler"]
+                options: [...offered.map(video => `${video.filename} · ${Math.ceil(video.size / 1024)} Kio${video.origin ? " · Transférée" : ""}`), "Annuler"]
             });
             const video = Number.isSafeInteger(index) ? offered[index] : undefined;
             if (!video || !valid()) return;
@@ -201,5 +256,5 @@ export function registerSaveVideos(host: Host, defaults: { enabled?: boolean; } 
         onPress(context) { void save(context); } });
     host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; pending = undefined; });
     host.onUnload(() => { active = false; pending = undefined; removeAction?.(); });
-    return { title, description: "Enregistre un fichier MP4 ou WebM joint au message choisi, jusqu’à 8 Mio." };
+    return { title, description: "Enregistre une vidéo MP4 ou WebM d’un message ou d’un transfert, jusqu’à 8 Mio." };
 }
