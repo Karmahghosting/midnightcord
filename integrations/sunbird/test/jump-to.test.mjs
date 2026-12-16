@@ -19,6 +19,7 @@ const success = body => ({ status: 200, ok: true, text: () => JSON.stringify(bod
 const one = (options = {}) => ({ id: resultId, channel_id: channel, author: { id: author }, ...options });
 const search = order =>
     `/guilds/${guild}/messages/search?channel_id=${channel}&author_id=${author}&sort_by=timestamp&sort_order=${order}&limit=1`;
+const messagePath = `/channels/${channel}/messages/${resultId}`;
 
 function messageContext() {
     return {
@@ -33,11 +34,15 @@ function fixture(enabled = true, capabilities = {}) {
     const requests = [];
     const pages = [];
     const clipboard = [];
+    const opened = [];
     const toasts = [];
     const messageActions = [];
     const channelActions = [];
     let settings, toggle, switched, unload;
-    let responder = async path => path.includes("/search") ? success({ messages: [[one()]] }) : success([one()]);
+    let responder = async path => {
+        if (path === messagePath) return success(one());
+        return path.includes("/search") ? success({ messages: [[one()]] }) : success([one()]);
+    };
     const host = {
         settings: { define(schema) {
             toggle = schema.jumpToEnabled.onChange;
@@ -52,7 +57,8 @@ function fixture(enabled = true, capabilities = {}) {
             ...(capabilities.scoped && { async getForForeground(...args) {
                 requests.push(args);
                 return responder(args[1]);
-            } })
+            } }),
+            ...(capabilities.canRead && { canReadForForeground: capabilities.canRead })
         },
         ui: {
             currentPlace: () => ({ ...place }),
@@ -69,7 +75,8 @@ function fixture(enabled = true, capabilities = {}) {
                 pages.push(page);
                 return page;
             },
-            openUrl() { assert.fail("JumpTo must not invoke a Discord or browser protocol handler"); },
+            ...(capabilities.close && { supportsRevocablePageOnClose: true }),
+            openUrl: url => opened.push(url),
             copy: text => clipboard.push(text),
             toast: text => toasts.push(text)
         },
@@ -78,7 +85,7 @@ function fixture(enabled = true, capabilities = {}) {
     };
     if (capabilities.omit) delete host.ui[capabilities.omit];
     return {
-        host, place, requests, pages, clipboard, toasts, messageActions, channelActions,
+        host, place, requests, pages, clipboard, opened, toasts, messageActions, channelActions,
         module: registerJumpTo(host, { enabled }),
         get authorMenu() { return messageActions[0]; },
         get directMenu() { return messageActions[1]; },
@@ -92,6 +99,10 @@ function fixture(enabled = true, capabilities = {}) {
 
 function copyButton(page) {
     return page.sections.find(section => section.type === "buttons").buttons[0];
+}
+
+function openButton(page) {
+    return page.sections.find(section => section.type === "buttons").buttons.find(button => button.label === "Ouvrir le message dans Discord");
 }
 
 test("the author menu opts in and uses only the exact first/last documented search after a click", async () => {
@@ -272,4 +283,104 @@ test("native JumpTo uses the scoped account and accepts an omitted guild field o
     await setImmediate();
     assert.deepEqual(f.requests, [[account, "/channels/" + channel], [account, "/channels/" + channel + "/messages?limit=1"]]);
     assert.match(f.pages[0].sections[0].text, /\/channels\/@me\//u);
+});
+
+test("opens only the exact verified result on explicit action for a guild message or a proven DM", async t => {
+    for (const direct of [false, true]) await t.test(direct ? "DM" : "auteur du serveur", async () => {
+        const f = fixture(true, { scoped: true, close: true, canRead: path => path === messagePath });
+        if (direct) {
+            f.place.guildId = null;
+            f.handleRequest(async path => {
+                if (path === "/channels/" + channel) return success({ id: channel, type: 1 });
+                return path === messagePath ? success(one()) : success([one()]);
+            });
+            f.channelMenu.onPress(channelMenu);
+        } else {
+            f.authorMenu.children[0].onPress(messageContext());
+        }
+        await setImmediate();
+        const page = f.pages[0];
+        const destination = `/channels/${direct ? "@me" : guild}/${channel}/${resultId}`;
+        assert.deepEqual(f.opened, []);
+        copyButton(page).onPress();
+        assert.deepEqual(f.clipboard, ["https://discord.com" + destination]);
+        assert.deepEqual(f.opened, []);
+        assert.ok(f.requests.every(args => args[1] !== messagePath));
+        openButton(page).onPress();
+        openButton(page).onPress();
+        assert.deepEqual(f.opened, []);
+        await setImmediate();
+        assert.deepEqual(f.requests.filter(args => args[1] === messagePath), [[account, messagePath]]);
+        assert.deepEqual(f.opened, ["discord://-" + destination]);
+        assert.equal(page.revoked, true);
+    });
+});
+
+test("preserves copy without opening when a verified native read or page action is unavailable", async () => {
+    for (const capabilities of [
+        { scoped: false, close: true },
+        { scoped: true, close: false },
+        { scoped: true, close: true, omit: "openUrl" },
+        { scoped: true, close: true, canRead: () => false }
+    ]) {
+        const f = fixture(true, capabilities);
+        f.authorMenu.children[0].onPress(messageContext());
+        await setImmediate();
+        assert.equal(openButton(f.pages[0]), undefined);
+        copyButton(f.pages[0]).onPress();
+        assert.deepEqual(f.clipboard, [`https://discord.com/channels/${guild}/${channel}/${resultId}`]);
+        assert.deepEqual(f.opened, []);
+        assert.equal(f.requests.length, 1);
+    }
+});
+
+test("rechecks the exact result author, identity, and visibility before opening", async () => {
+    for (const response of [
+        success(one({ id: otherId })),
+        success(one({ channel_id: otherId })),
+        success(one({ guild_id: otherId })),
+        success(one({ author: { id: otherId } })),
+        success(one({ flags: 1 << 6 })),
+        success(one({ deleted_at: "2026-12-16T12:00:00Z" })),
+        { ok: false, status: 404, text() { assert.fail("Do not read a missing message"); } }
+    ]) {
+        const f = fixture(true, { scoped: true, close: true });
+        f.handleRequest(async path => path === messagePath ? response : success({ messages: [[one()]] }));
+        f.authorMenu.children[0].onPress(messageContext());
+        await setImmediate();
+        openButton(f.pages[0]).onPress();
+        await setImmediate();
+        assert.deepEqual(f.requests, [[account, search("asc")], [account, messagePath]]);
+        assert.deepEqual(f.opened, []);
+        assert.equal(f.pages[0].revoked, false);
+        assert.equal(f.toasts.length, 1);
+    }
+});
+
+test("discards a delayed exact result after dismissal, a scope change, or a replacement page", async t => {
+    for (const [label, revoke] of [
+        ["fermeture", f => f.pages[0].onClose()],
+        ["compte", f => f.switchAccount(otherAccount)],
+        ["salon", f => { f.place.channelId = otherId; }],
+        ["serveur", f => { f.place.guildId = otherId; }],
+        ["module", f => { f.enable(false); }],
+        ["nouvelle fiche", f => f.authorMenu.children[1].onPress(messageContext())]
+    ]) await t.test(label, async () => {
+        const f = fixture(true, { scoped: true, close: true });
+        let complete;
+        f.handleRequest(path => path === messagePath
+            ? new Promise(resolve => { complete = resolve; })
+            : Promise.resolve(success({ messages: [[one()]] })));
+        f.authorMenu.children[0].onPress(messageContext());
+        await setImmediate();
+        const oldAction = openButton(f.pages[0]);
+        oldAction.onPress();
+        revoke(f);
+        complete(success(one()));
+        await setImmediate();
+        oldAction.onPress();
+        assert.deepEqual(f.requests.filter(args => args[1] === messagePath), [[account, messagePath]]);
+        assert.deepEqual(f.opened, []);
+        assert.deepEqual(f.toasts, []);
+    });
 });

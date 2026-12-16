@@ -26,13 +26,18 @@ type AuthorScope = Scope & { guild: string; author: string; selectedId: string; 
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
+type ResultPage = { handle?: Page; opening: boolean; };
 type ReadResponse = { readonly ok: boolean; readonly status: number; text(): string; };
 
 interface Host {
     settings: { define(schema: {
         jumpToEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
     }): { readonly jumpToEnabled: boolean; }; };
-    discord?: { get?(path: string): Promise<ReadResponse>; getForForeground?(account: string, path: string): Promise<ReadResponse>; };
+    discord?: {
+        get?(path: string): Promise<ReadResponse>;
+        getForForeground?(account: string, path: string): Promise<ReadResponse>;
+        canReadForForeground?(path: string): boolean;
+    };
     ui: {
         currentPlace?(): Place;
         addMessageAction?(options: {
@@ -47,7 +52,9 @@ interface Host {
             visible(context: MenuContext): boolean;
             onPress(context: MenuContext): void;
         }): (() => void) | void;
-        openRevocablePage?(options: { title: string; sections: Section[]; }): Page;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
+        openUrl?(url: string): void;
         copy?(text: string): void;
         toast?(text: string): void;
     };
@@ -86,10 +93,12 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
     const read = typeof discord.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
     const request = (scope: Scope, path: string) => read ? read(scope.account, path) : get(path);
     const open = ui.openRevocablePage.bind(ui);
+    const canClose = ui.supportsRevocablePageOnClose === true;
+    const openUrl = canClose && typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     const copy = ui.copy.bind(ui);
     let active = true;
     let pending: object | undefined;
-    let page: Page | undefined;
+    let page: ResultPage | undefined;
     let generation = 0;
     const settings = host.settings.define({
         jumpToEnabled: { type: "switch", default: defaults.enabled === true, title: "Liens du premier ou dernier message", onChange: invalidate }
@@ -98,7 +107,7 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
     function closePage() {
         const previous = page;
         page = undefined;
-        try { previous?.revoke(); } catch { }
+        try { previous?.handle?.revoke(); } catch { }
     }
 
     function invalidate() {
@@ -142,23 +151,61 @@ export function registerJumpTo(host: Host, defaults: { enabled?: boolean; } = {}
             && (context.currentUserId === null || context.currentUserId === here.account)) return here;
     }
 
-    function present(scope: Scope, id: string, title: string, current: () => boolean) {
-        if (!current()) return;
-        const url = `https://discord.com/channels/${scope.guild ?? "@me"}/${scope.channel}/${id}`;
-        let panel: Page | undefined;
-        panel = page = open({
-            title,
-            sections: [
-                { type: "text", text: url },
-                { type: "buttons", buttons: [
-                    { label: "Copier le lien Discord", onPress() {
-                        if (!panel || page !== panel) return;
-                        if (!current()) return closePage();
-                        try { copy(url); notify("Lien du message copié."); } catch { notify("Impossible de copier le lien."); }
-                    } }
-                ] }
-            ]
-        });
+    function present(scope: Scope | AuthorScope, id: string, title: string, current: () => boolean) {
+        if (!current() || !isSnowflake(id)) return;
+        const destination = `/channels/${scope.guild ?? "@me"}/${scope.channel}/${id}`;
+        const url = "https://discord.com" + destination;
+        const messagePath = `/channels/${scope.channel}/messages/${id}`;
+        const panel: ResultPage = page = { opening: false };
+
+        function pageCurrent() {
+            if (page !== panel || !panel.handle) return false;
+            if (current()) return true;
+            closePage();
+            return false;
+        }
+
+        function canReadMessage() {
+            try { return !discord?.canReadForForeground || discord.canReadForForeground(messagePath) === true; }
+            catch { return false; }
+        }
+
+        async function openMessage() {
+            if (!pageCurrent() || !read || !openUrl || panel.opening || !canReadMessage()) return;
+            panel.opening = true;
+            try {
+                const response = await read(scope.account, messagePath);
+                if (!pageCurrent()) return;
+                const found = response.status === 200 && response.ok === true ? object(parse(response)) : undefined;
+                if (exactMessage(found, scope) !== id || found?.deleted === true || found?.redacted === true
+                    || found?.deleted_at != null || ("author" in scope && object(found?.author)?.id !== scope.author)) return notify(unavailable);
+                if (!pageCurrent()) return;
+                openUrl("discord://-" + destination);
+                if (page === panel) closePage();
+            } catch {
+                if (pageCurrent()) notify("Impossible d’ouvrir le message dans Discord.");
+            } finally { panel.opening = false; }
+        }
+
+        const buttons: Button[] = [{ label: "Copier le lien Discord", onPress() {
+            if (!pageCurrent()) return;
+            try { copy(url); notify("Lien du message copié."); } catch { notify("Impossible de copier le lien."); }
+        } }];
+        if (read && openUrl && canReadMessage()) {
+            buttons.push({ label: "Ouvrir le message dans Discord", onPress() { void openMessage(); } });
+        }
+        try {
+            const handle = open({
+                title,
+                sections: [{ type: "text", text: url }, { type: "buttons", buttons }],
+                ...(canClose && { onClose() { if (page === panel) page = undefined; } })
+            });
+            if (page === panel) panel.handle = handle;
+            else handle.revoke();
+        } catch (error) {
+            if (page === panel) closePage();
+            throw error;
+        }
     }
 
     async function lookup(selected: Scope | AuthorScope, order: "asc" | "desc", reread: () => Scope | AuthorScope | undefined) {
