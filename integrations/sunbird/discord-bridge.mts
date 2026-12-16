@@ -11,7 +11,7 @@ type Button = { type: "button"; title: string; onPress(): void; };
 type Page = { revoke(): void; };
 type Scope = MessageLogPlace;
 type Pairing = { scope: Scope; page?: Page; submitting?: true; };
-type Grant = { scope: Scope; code: string; library: number; startedAt: number; channelContext: boolean; attempted?: true; };
+type Grant = { identity: symbol; scope: Scope; code: string; library: number; startedAt: number; channelContext: boolean; attempted?: true; };
 
 interface Host {
     platform?: string;
@@ -129,6 +129,15 @@ export function registerDiscordBridge(
         if (previous?.attempted) publish(previous);
     }
 
+    async function expireLease(identity: symbol) {
+        // Sunbird's sleep uses a monotonic timer. Keep only the identity until it resolves.
+        try { await sleep(leaseMs); }
+        catch {
+            if (grant?.identity === identity) toast("Le partage MCP local a été interrompu.");
+        }
+        if (grant?.identity === identity) stop();
+    }
+
     function current(expected: Grant) {
         const elapsed = now() - expected.startedAt;
         return grant === expected && elapsed >= 0 && elapsed < leaseMs && sameLogScope(expected.scope, foreground());
@@ -187,7 +196,9 @@ export function registerDiscordBridge(
             const id = await loaded;
             if (!selectedScope()) return;
             pairing = undefined;
-            const expected = grant = { scope: selected.scope, code: nativeCode, library: id, startedAt: now(), channelContext };
+            const identity = Symbol();
+            const expected = grant = { identity, scope: selected.scope, code: nativeCode, library: id, startedAt: now(), channelContext };
+            void expireLease(identity);
             void share(expected);
         } catch {
             if (selectedScope()) toast("Impossible d’ouvrir le compagnon MCP local.");

@@ -11,14 +11,15 @@ const channel = "223456789012345678";
 const author = "323456789012345678";
 const messageId = "423456789012345678";
 const scope = { accountId: account, channelId: channel, guildId: null };
+const leaseDuration = 5 * 60_000;
 const here = { currentUserId: account, channelId: channel };
 const code = "mcdb1." + "a".repeat(32) + "." + "b".repeat(64);
 const library = { url: "https://port-fixture.invalid/Midnightcord-Discord-Bridge-x64.dll", sha256: "a".repeat(64) };
 const proof = { verified: 1, id: null, authorId: null, content: null };
 const initialMessage = { verified: 0, id: messageId, authorId: author, content: "Bonjour du cache." };
 
-function fixture({ enabled = false, config = library, read, write } = {}) {
-    let place = here, now = 1760000000000, visible = true, onSwitch, onUnload, definitions;
+function fixture({ enabled = false, config = library, read, write, failLeaseTimer = false } = {}) {
+    let place = here, now = 1760000000000, monotonic = 0, visible = true, onSwitch, onUnload, definitions;
     const calls = [], loads = [], reads = [], sheets = [], notices = [], pages = [], sleeps = [];
     const values = { discordBridgeEnabled: enabled };
     const host = {
@@ -55,7 +56,10 @@ function fixture({ enabled = false, config = library, read, write } = {}) {
         },
         onAccountSwitch(fn) { onSwitch = fn; },
         onUnload(fn) { onUnload = fn; },
-        sleep(ms) { return new Promise(resolve => sleeps.push({ ms, resolve })); }
+        sleep(ms) {
+            if (failLeaseTimer && ms === leaseDuration) return Promise.reject(new Error("Fixture sans minuterie"));
+            return new Promise(resolve => sleeps.push({ due: monotonic + ms, resolve }));
+        }
     };
     const registered = registerDiscordBridge(host, config, { enabled }, () => visible, () => now);
     async function submit(value = code) {
@@ -64,14 +68,21 @@ function fixture({ enabled = false, config = library, read, write } = {}) {
     }
     async function choose(value = 0) { sheets.at(-1).select(value); await setImmediate(); }
     return {
-        registered, loads, reads, calls, sheets, notices, pages, sleeps, submit, choose, definitions, host,
+        registered, loads, reads, calls, sheets, notices, pages, submit, choose, definitions, host,
         open() { definitions.discordBridgePair.onPress(); },
         stop() { definitions.discordBridgeStop.onPress(); },
         toggle(value) { values.discordBridgeEnabled = value; definitions.discordBridgeEnabled.onChange(); },
         move(next, signal = false) { place = next; if (signal) onSwitch(next.currentUserId); },
         mask() { visible = false; },
         unload() { onUnload(); },
-        async tick(ms = 1000) { now += ms; sleeps.shift()?.resolve(); await setImmediate(); }
+        rewind(ms) { now -= ms; },
+        async tick(ms = 1000) {
+            now += ms;
+            monotonic += ms;
+            sleeps.sort((first, second) => first.due - second.due);
+            while (sleeps[0]?.due <= monotonic) sleeps.shift().resolve();
+            await setImmediate();
+        }
     };
 }
 
@@ -171,6 +182,63 @@ test("the verified latest messages refresh only while the same scope and time wi
     assert.ok(f.calls.every(frame => frame.channelId === channel));
 });
 
+test("a wall-clock rewind cannot postpone the five-minute consent expiration", async () => {
+    const f = fixture({ enabled: true });
+    f.open();
+    await f.submit();
+    await f.choose();
+    await f.tick(leaseDuration - 1000);
+    const previous = f.calls.at(-1);
+    assert.ok(previous.expiresAt > 0);
+
+    f.rewind(120_000);
+    await f.tick();
+    const revocation = f.calls.at(-1);
+    assert.equal(revocation.version, 1);
+    assert.equal(revocation.expiresAt, 0);
+    assert.deepEqual(revocation.messages, []);
+    assert.ok(revocation.issuedAt > previous.issuedAt);
+    await f.tick(5000);
+    assert.equal(f.calls.filter(frame => frame.expiresAt === 0).length, 1);
+    assert.equal(f.calls.at(-1), revocation);
+});
+
+test("a timer from a replaced consent cannot revoke the newer pairing", async () => {
+    const f = fixture({ enabled: true, read: query => [
+        query.includes("AS channelType") ? { ...proof, channelType: 3, channelName: "Équipe" } : proof,
+        initialMessage
+    ] });
+    f.open();
+    await f.submit();
+    await f.choose();
+    await f.tick(2000);
+
+    f.open();
+    await f.submit(code + ".ctx");
+    await f.choose();
+    await f.tick(leaseDuration - 2000);
+    assert.equal(f.calls.filter(frame => frame.expiresAt === 0).length, 1);
+    assert.equal(f.calls.at(-1).version, 2);
+    assert.ok(f.calls.at(-1).expiresAt > 0);
+
+    f.rewind(10_000);
+    await f.tick(2000);
+    const revocation = f.calls.at(-1);
+    assert.equal(revocation.version, 1);
+    assert.equal(revocation.expiresAt, 0);
+    assert.equal(Object.hasOwn(revocation, "channel"), false);
+    assert.equal(f.calls.filter(frame => frame.expiresAt === 0).length, 2);
+});
+
+test("a missing expiration timer prevents publication", async () => {
+    const f = fixture({ enabled: true, failLeaseTimer: true });
+    f.open();
+    await f.submit();
+    await f.choose();
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.notices, ["Le partage MCP local a été interrompu."]);
+});
+
 test("revokes on privacy masking, expiration, unload and loss of verified cached permissions", async t => {
     for (const reason of ["mask", "expiration", "unload", "cache"]) await t.test(reason, async () => {
         let allowed = true;
@@ -181,7 +249,7 @@ test("revokes on privacy masking, expiration, unload and loss of verified cached
         if (reason === "mask") f.mask();
         if (reason === "unload") f.unload();
         if (reason === "cache") allowed = false;
-        await f.tick(reason === "cache" ? 3000 : reason === "expiration" ? 5 * 60_000 : 1000);
+        await f.tick(reason === "cache" ? 3000 : reason === "expiration" ? leaseDuration : 1000);
         assert.deepEqual(f.calls.map(frame => frame.expiresAt === 0), [false, true]);
         assert.deepEqual(f.calls[1].messages, []);
     });
