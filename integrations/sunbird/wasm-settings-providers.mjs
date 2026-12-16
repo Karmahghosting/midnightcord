@@ -157,6 +157,20 @@ export const wasmSettingsProviders = [
             switchSetting("enabledGlobally", "sunbirdSilentTypingGlobal", "Activer la saisie silencieuse"),
             switchSetting("defaultHidden", "sunbirdSilentTypingDefaultHidden", "Masquer ma saisie par défaut")
         ]
+    },
+    {
+        id: "Midnightcord-StreamingCodecDisabler",
+        package: "midnightcord-streaming-codec-disabler",
+        plugin: "StreamingCodecDisabler",
+        title: "Codecs vidéo",
+        consentLabel: "les exclusions de codecs vidéo",
+        fields: [
+            switchSetting("disableAv1Codec", "sunbirdDisableAv1Codec", "Exclure AV1", false),
+            switchSetting("disableH265Codec", "sunbirdDisableH265Codec", "Exclure H.265 (HEVC)", false),
+            switchSetting("disableH264Codec", "sunbirdDisableH264Codec", "Exclure H.264 (AVC)", false),
+            switchSetting("disableVP8Codec", "sunbirdDisableVP8Codec", "Exclure VP8", false),
+            switchSetting("disableVP9Codec", "sunbirdDisableVP9Codec", "Exclure VP9", false)
+        ]
     }
 ];
 

@@ -93,8 +93,9 @@ export function addSettingsShare(core, coordinator, id) {
 
     const share = {
         suite: wasmSettingsSuite, coordinator,
-        keys: provider.fields.map(({ option, kind, writable, syncable }) => ({
-            key: option, kind, ...(writable && { write: true }), ...(writable && syncable && { sync: true })
+        keys: provider.fields.map(({ option, kind, integerOnly, writable, syncable }) => ({
+            key: option, kind, ...(integerOnly && { "integer-only": true }),
+            ...(writable && { write: true }), ...(writable && syncable && { sync: true })
         }))
     };
     const closing = text.lastIndexOf("}");

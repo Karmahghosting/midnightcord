@@ -63,6 +63,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],
         ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
         ["Midnightcord-SilentTyping", ["enabledGlobally", "defaultHidden"]],
+        ["Midnightcord-StreamingCodecDisabler", ["disableAv1Codec", "disableH265Codec", "disableH264Codec", "disableVP8Codec", "disableVP9Codec"]],
         ["Midnightcord-CallTimer", ["showSeconds", "allCallTimers", "trackSelf"]],
         ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream", "ignoreBlockedUsers"]]
     ]) {
@@ -84,7 +85,7 @@ test("shares only the named module's approved setting declarations", () => {
     const { manifest: reactions } = addSettingsShare(core, stem, "Midnightcord-MoreQuickReactions");
     assert.deepEqual(JSON.parse(reactions)["settings-share"], {
         suite: "org.midnightcord.display", coordinator: stem,
-        keys: [{ key: "reactionCount", kind: { type: "number", min: 1, max: 20 }, write: true, sync: true }]
+        keys: [{ key: "reactionCount", kind: { type: "number", min: 1, max: 20 }, "integer-only": true, write: true, sync: true }]
     });
     assert.throws(() => addSettingsShare(core, stem, "Midnightcord-TimestampPicker"), /inconnu/);
 });
