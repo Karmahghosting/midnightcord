@@ -13,7 +13,9 @@ type Access = { selection: Selection; expiresAt: number; };
 type Button = { label: string; onPress(): void; };
 type Buttons = { type: "buttons"; buttons: Button[]; };
 type Text = { type: "text"; title?: string; text: string; };
+type Review = { id: number; name: string; title: string; text: string; replies: unknown[]; };
 type Page = { revoke(): void; };
+type View = { handle?: Page; };
 
 interface Host {
     settings: { define(schema: { reviewDbEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; }; }):
@@ -23,7 +25,8 @@ interface Host {
     ui: {
         currentPlace?(): Place;
         addProfileTab?(options: { title: string; render(profile: Profile): Buttons[]; }): () => void;
-        openRevocablePage?(options: { title: string; sections: (Text | Buttons)[]; }): Page;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: (Text | Buttons)[]; onClose(): void; }): Page;
         showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
         toast?(message: string): void;
     };
@@ -35,6 +38,7 @@ const title = "ReviewDB";
 const endpoint = "https://manti.vendicated.dev/api/reviewdb/users/";
 const size = 6;
 const maxOffset = 996;
+const maxReplyDepth = 2;
 const maxBytes = 64 * 1024;
 const accessMs = 120_000;
 const errorText = "Impossible de charger les avis ReviewDB.";
@@ -52,17 +56,50 @@ function clean(value: unknown, limit: number, multiline = false) {
     return text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
-function reviewText(raw: unknown): Text | undefined {
+function readReview(raw: unknown): Review | undefined {
     const row = record(raw);
     if (!row || (row.type !== undefined && row.type !== 0) || typeof row.id !== "number"
-        || !Number.isSafeInteger(row.id) || row.id <= 0) return;
+        || !Number.isSafeInteger(row.id) || row.id <= 0 || row.missing === true) return;
     const name = clean(record(row.sender)?.username, 64) ?? "Auteur ReviewDB";
     const text = clean(row.comment, 1_000, true);
     if (!text) return;
     const stars = typeof row.star === "number" && Number.isInteger(row.star) && row.star >= 1 && row.star <= 5 && "★ " + row.star + "/5";
     const date = typeof row.timestamp === "number" && Number.isSafeInteger(row.timestamp)
         && row.timestamp > 0 && row.timestamp < 253_402_300_800 && new Date(row.timestamp * 1000).toISOString().slice(0, 10);
-    return { type: "text", title: [name, stars, date].filter(Boolean).join(" · "), text };
+    const score = typeof row.score === "number" && Number.isSafeInteger(row.score) && "Score " + row.score;
+    return {
+        id: row.id, name, title: [name, stars, date, score].filter(Boolean).join(" · "), text,
+        replies: Array.isArray(row.replies) ? row.replies.slice(0, size) : []
+    };
+}
+
+function reviewSections(rows: unknown[]): Text[] {
+    const roots = new Map<number, Review>();
+    for (const raw of rows) {
+        const review = readReview(raw);
+        if (review && !roots.has(review.id)) roots.set(review.id, review);
+        if (roots.size === size) break;
+    }
+
+    const sections: Text[] = [];
+    const seen = new Set(roots.keys());
+    let remainingReplies = size;
+    function addReplies(parent: Review, depth: number) {
+        for (const raw of parent.replies) {
+            if (!remainingReplies) break;
+            const reply = readReview(raw);
+            if (!reply || seen.has(reply.id)) continue;
+            seen.add(reply.id);
+            remainingReplies--;
+            sections.push({ type: "text", title: "Réponse à " + parent.name + " · " + reply.title, text: reply.text });
+            if (depth < maxReplyDepth) addReplies(reply, depth + 1);
+        }
+    }
+    for (const review of roots.values()) {
+        sections.push({ type: "text", title: review.title, text: review.text });
+        addReplies(review, 1);
+    }
+    return sections;
 }
 
 function readPage(bytes: Uint8Array) {
@@ -74,8 +111,7 @@ function readPage(bytes: Uint8Array) {
     return {
         optedOut: data.hasOptedOut,
         count: data.reviewCount,
-        next: data.hasNextPage,
-        reviews: data.hasOptedOut ? [] : data.reviews.map(reviewText).filter((row): row is Text => row !== undefined).slice(0, size)
+        reviews: data.hasOptedOut ? [] : reviewSections(data.reviews)
     };
 }
 
@@ -86,7 +122,7 @@ function samePlace(before: Place, after: Place | undefined) {
 export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { ui } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.addProfileTab !== "function"
-        || typeof ui.openRevocablePage !== "function" || typeof ui.showSheet !== "function"
+        || ui.supportsRevocablePageOnClose !== true || typeof ui.openRevocablePage !== "function" || typeof ui.showSheet !== "function"
         || typeof host.fetchBytes !== "function" || typeof host.sleep !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
 
@@ -101,7 +137,7 @@ export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = 
     let account: string | undefined;
     let access: Access | undefined;
     let busy: object | undefined;
-    let page: Page | undefined;
+    let page: View | undefined;
     let removeTab: ReturnType<typeof addTab> | undefined;
     const settings = host.settings.define({
         reviewDbEnabled: { type: "switch", title: "Afficher les avis ReviewDB dans les profils", default: defaults.enabled === true, onChange: refresh }
@@ -119,14 +155,18 @@ export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = 
     function closePage() {
         const previous = page;
         page = undefined;
-        try { previous?.revoke(); } catch { }
+        try { previous?.handle?.revoke(); } catch { }
+    }
+
+    function revokeAccess() {
+        access = undefined;
+        busy = undefined;
+        closePage();
     }
 
     function clear() {
         selected = undefined;
-        access = undefined;
-        busy = undefined;
-        closePage();
+        revokeAccess();
     }
 
     function current(selection: Selection) {
@@ -144,11 +184,7 @@ export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = 
         try {
             while (canRead(granted)) await sleep(Math.min(1_000, Math.max(1, granted.expiresAt - Date.now())));
         } catch { }
-        if (access === granted) {
-            access = undefined;
-            busy = undefined;
-            closePage();
-        }
+        if (access === granted) revokeAccess();
     }
 
     function notify(text: string) {
@@ -158,35 +194,44 @@ export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = 
     function draw(granted: Access, offset: number, data: ReturnType<typeof readPage>) {
         if (!canRead(granted)) return;
         closePage();
+        if (!canRead(granted)) return;
         const sections: (Text | Buttons)[] = [];
         if (data.optedOut) sections.push({ type: "text", text: "Ce profil n’accepte pas les avis ReviewDB." });
         else {
-            const count = data.count === 1 ? "1 avis public" : String(data.count) + " avis publics";
-            sections.push({ type: "text", text: count });
+            const count = data.count === 1 ? "1 publication publique" : String(data.count) + " publications publiques";
+            sections.push({ type: "text", text: data.count ? count : "Aucun avis public." });
             sections.push(...data.reviews);
+            if (data.count && !data.reviews.length) sections.push({ type: "text", text: "Aucun avis visible sur cette page." });
         }
 
-        let shown: Page | undefined;
+        const view: View = {};
         const buttons: Button[] = [];
         function turn(next: number) {
-            if (shown === page && canRead(granted)) void load(granted.selection, next, granted);
+            if (view === page && canRead(granted)) void load(granted.selection, next, granted);
         }
         if (offset > 0 && !data.optedOut) buttons.push({ label: "Page précédente", onPress() { turn(offset - size); } });
-        if (data.next && offset + size <= maxOffset && !data.optedOut) {
+        // ServerGo counts matching rows before nesting replies, and its hasNextPage flag assumes a limit of 51.
+        if (data.count > offset + size && offset + size <= maxOffset && !data.optedOut) {
             buttons.push({ label: "Page suivante", onPress() { turn(offset + size); } });
         }
         if (buttons.length) sections.push({ type: "buttons", buttons });
-        shown = open({ title, sections });
-        if (canRead(granted)) page = shown;
-        else shown.revoke();
+        page = view;
+        try {
+            const shown = open({ title, sections, onClose() { if (page === view) revokeAccess(); } });
+            if (page === view && canRead(granted)) view.handle = shown;
+            else shown.revoke();
+        } catch (error) {
+            if (page === view) page = undefined;
+            throw error;
+        }
     }
 
     async function load(selection: Selection, offset: number, existing?: Access) {
         if (busy || !current(selection)) return;
         const ticket = busy = {};
         const ready = () => busy === ticket && current(selection);
+        let granted = existing;
         try {
-            let granted = existing;
             if (!granted) {
                 const choice = await confirm({
                     title,
@@ -208,7 +253,7 @@ export function registerReviewDb(host: Host, defaults: { enabled?: boolean; } = 
                 if (status !== 200) return notify(errorText);
                 draw(granted, offset, readPage(body));
             } finally { if (body instanceof Uint8Array) body.fill(0); }
-        } catch { if (ready()) notify(errorText); }
+        } catch { if (ready() && (!granted || canRead(granted))) notify(errorText); }
         finally { if (busy === ticket) busy = undefined; }
     }
 
