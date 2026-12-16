@@ -3,19 +3,25 @@
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::BTreeMap;
 
+use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use sunbird::plugin::{
     entities::{Message, MessageFlags},
     gateway::{Filter, Payload, Subscription, subscribe},
     host::{current_user, defer, now, sleep},
-    json::Kind as JsonKind,
+    json::{Kind as JsonKind, Value as JsonValue},
     settings::{Choice as SettingChoice, Kind, Select, Spec, Value, define, get},
     stores::{Cell, sql},
-    ui::{Action, Choice, MessageAction, Piece, Rendered, add_message_action, choose, current_place, decorate},
+    types::Place,
+    ui::{
+        Action, Align, Choice, Component, Dialog, DialogSize, MessageAction, Mounted, Node, Piece,
+        Rendered, Space, Stack, Text, TextStyle, UiError, add_message_action, current_place, decorate,
+        open_dialog, toast,
+    },
 };
 use sunbird_sdk::{Decoration, Event};
 
 use crate::{
-    deadline::Deadline,
+    deadline::{CountdownClock, Deadline},
     message_menu_scope::Selection,
     rendered_message_cache::{Cache, Scope, fill},
 };
@@ -25,6 +31,7 @@ const MENU: u32 = 2;
 const READ: u32 = 3;
 const WATCH: u32 = 4;
 const MEMBER_UPDATE: u32 = 5;
+const COUNTDOWN_TICK: u32 = 6;
 const SETTING: &str = "displayStyle";
 const INLINE: &str = "ssalggnikool";
 const MENU_ONLY: &str = "tooltip";
@@ -38,6 +45,21 @@ struct Observation {
     guild: u64,
     author: u64,
     deadline: Option<Deadline>,
+}
+
+#[derive(Clone, Copy)]
+struct Countdown {
+    tag: u32,
+    selection: Selection,
+    author: u64,
+    deadline: Deadline,
+    clock: CountdownClock,
+}
+
+struct CountdownDialog {
+    countdown: Countdown,
+    remaining: Node,
+    _mount: Mounted,
 }
 
 #[derive(Default)]
@@ -55,6 +77,8 @@ thread_local! {
     static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
     static MEMBERS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
     static MENU_REVISION: Counter<u64> = const { Counter::new(0) };
+    static NEXT_COUNTDOWN: Counter<u32> = const { Counter::new(16) };
+    static COUNTDOWN: RefCell<Option<CountdownDialog>> = const { RefCell::new(None) };
 }
 
 fn snowflake(text: &str) -> Option<u64> {
@@ -103,6 +127,7 @@ fn lookup(scope: Scope, id: u64) -> Option<Observation> {
 
 fn invalidate_readers() {
     MENU_REVISION.set(MENU_REVISION.get().wrapping_add(1));
+    COUNTDOWN.take();
     VISIBLE.with_borrow_mut(|visible| visible.reset(None));
     CACHE.with_borrow_mut(|cache| cache.refresh(true));
 }
@@ -172,7 +197,7 @@ fn selected(message: &Message) -> Option<(Selection, u64)> {
     (current_user() == Some(selection.account)).then_some((selection, id))
 }
 
-async fn read_selection(selection: Selection, author: u64) -> Option<Deadline> {
+async fn read_selection(selection: Selection, author: u64) -> Option<Observation> {
     let result = sql(SQL.to_owned(), vec![
         selection.account.to_string(), selection.channel.to_string(),
         selection.guild.map(|guild| guild.to_string()).unwrap_or_default(),
@@ -185,11 +210,98 @@ async fn read_selection(selection: Selection, author: u64) -> Option<Deadline> {
         || selection.guild.is_some_and(|guild| guild != observation.guild) {
         return None;
     }
-    observation.deadline
+    Some(observation)
 }
 
 fn menu_choice(label: &str) -> Choice {
     Choice { label: label.to_owned(), icon: None, danger: false }
+}
+
+fn foreground_matches(selection: Selection) -> bool {
+    if current_user() != Some(selection.account) { return false; }
+    let place = current_place();
+    current_user() == Some(selection.account) && place.channel == Some(selection.channel)
+        && place.guild.is_none_or(|guild| Some(guild) == selection.guild)
+}
+
+fn countdown_current(countdown: Countdown) -> bool {
+    COUNTDOWN.with_borrow(|slot| slot.as_ref().is_some_and(|dialog| dialog.countdown.tag == countdown.tag))
+        && foreground_matches(countdown.selection)
+}
+
+fn close_countdown(tag: u32) {
+    if COUNTDOWN.with_borrow(|slot| slot.as_ref().is_some_and(|dialog| dialog.countdown.tag == tag)) {
+        COUNTDOWN.take();
+    }
+}
+
+fn dialog_text(value: String, style: TextStyle) -> Component {
+    Component::Text(Text { value, style, color: None })
+}
+
+fn mount_countdown(countdown: Countdown) -> Result<CountdownDialog, UiError> {
+    let tag = countdown.tag;
+    let remaining = countdown.deadline.remaining(countdown.clock.seen_at).ok_or(UiError::Refused)?;
+    let root = Node::create(tag, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
+    let remaining = Node::create(tag, &dialog_text(format!("Temps restant · {remaining}"), TextStyle::Heading))?;
+    root.insert(&remaining, None);
+    root.insert(&Node::create(tag, &dialog_text(
+        format!("Fin enregistrée le {}.", countdown.deadline.date()), TextStyle::Body,
+    ))?, None);
+    let mounted = open_dialog(&Dialog { title: TITLE.to_owned(), subtitle: None, size: DialogSize::Small }, &root, None)?;
+    Ok(CountdownDialog { countdown, remaining, _mount: mounted })
+}
+
+async fn watch_countdown(tag: u32) {
+    let Some(mut countdown) = COUNTDOWN.with_borrow(|slot| {
+        slot.as_ref().filter(|dialog| dialog.countdown.tag == tag).map(|dialog| dialog.countdown)
+    }) else { return; };
+    if !countdown_current(countdown) { return close_countdown(tag); }
+    let before_sleep = now();
+    let Some(delay) = countdown.clock.sleep_for(before_sleep) else { return close_countdown(tag); };
+    sleep(delay).await;
+    let at = now();
+    let previous = countdown.deadline.seconds_left(countdown.clock.seen_at);
+    if !countdown_current(countdown) || at < before_sleep || countdown.clock.observe(at, false).is_none() {
+        return close_countdown(tag);
+    }
+    if countdown.clock.needs_proof() {
+        let fresh = read_selection(countdown.selection, countdown.author).await;
+        if !countdown_current(countdown)
+            || !fresh.and_then(|row| row.deadline).is_some_and(|end| end.millis == countdown.deadline.millis)
+            || countdown.clock.observe(now(), true).is_none()
+        {
+            return close_countdown(tag);
+        }
+    }
+    let seconds = countdown.deadline.seconds_left(countdown.clock.seen_at);
+    let updated = COUNTDOWN.with_borrow_mut(|slot| {
+        let Some(dialog) = slot.as_mut().filter(|dialog| dialog.countdown.tag == tag) else { return false; };
+        if seconds != previous {
+            let Some(text) = countdown.deadline.remaining(countdown.clock.seen_at) else { return false; };
+            if dialog.remaining.update(&dialog_text(format!("Temps restant · {text}"), TextStyle::Heading)).is_err() {
+                return false;
+            }
+        }
+        dialog.countdown.clock = countdown.clock;
+        true
+    });
+    if updated { defer(COUNTDOWN_TICK, u64::from(tag)); }
+    else { close_countdown(tag); }
+}
+
+fn updated_member(json: &JsonValue) -> Option<u64> {
+    let parse = |value: JsonValue| {
+        if value.kind() != JsonKind::Text { return None; }
+        snowflake(&value.text()?)
+    };
+    let direct = json.get("user_id").map(&parse);
+    let nested = json.get("user").map(|user| user.get("id").and_then(parse));
+    match (direct, nested) {
+        (Some(id), None) | (None, Some(id)) => id,
+        (Some(left), Some(right)) if left == right => left,
+        _ => None,
+    }
 }
 
 struct MidnightcordShowTimeoutDuration;
@@ -257,35 +369,58 @@ impl Plugin for MidnightcordShowTimeoutDuration {
     async fn message_action(tag: u32, child: Option<u32>, message: &Message) {
         if tag != MENU || child.is_some() { return; }
         let Some((selection, author)) = selected(message) else { return; };
+        COUNTDOWN.take();
         let revision = MENU_REVISION.get().wrapping_add(1);
         MENU_REVISION.set(revision);
         let result = read_selection(selection, author).await;
-        let place = current_place();
-        if MENU_REVISION.get() != revision || current_user() != Some(selection.account)
-            || place.channel != Some(selection.channel)
-            || place.guild.is_some_and(|guild| Some(guild) != selection.guild) {
-            return;
+        let selection = Selection { guild: result.map(|row| row.guild).or(selection.guild), ..selection };
+        if MENU_REVISION.get() != revision || !foreground_matches(selection) { return; }
+        let at = now();
+        let verified = result.and_then(|row| row.deadline).and_then(|deadline| {
+            CountdownClock::new(deadline, at).map(|clock| (deadline, clock))
+        });
+        let Some((deadline, clock)) = verified else {
+            return toast("Aucun timeout actif confirmé dans le cache Discord pour ce message.");
+        };
+        let tag = NEXT_COUNTDOWN.get();
+        let Some(next) = tag.checked_add(1) else { return; };
+        NEXT_COUNTDOWN.set(next);
+        let countdown = Countdown { tag, selection, author, deadline, clock };
+        match mount_countdown(countdown) {
+            Ok(dialog) if MENU_REVISION.get() == revision && foreground_matches(selection) && clock.sleep_for(now()).is_some() => {
+                COUNTDOWN.set(Some(dialog));
+                defer(COUNTDOWN_TICK, u64::from(tag));
+            }
+            Ok(_) => {}
+            Err(_) => toast("Impossible d’afficher la durée du timeout."),
         }
-        let content = result.and_then(|end| Some(format!(
-            "Temps restant · {}\nFin enregistrée le {}.", end.remaining(now())?, end.date()
-        ))).unwrap_or_else(|| "Aucun timeout actif confirmé dans le cache Discord pour ce message.".to_owned());
-        let _ = choose(Some(TITLE.to_owned()), Some(content), vec![menu_choice("Fermer")]).await;
     }
 
     async fn gateway_event(tag: u32, payload: &Payload) {
         if tag != MEMBER_UPDATE || payload.event() != Event::GuildMemberUpdate.name() { return; }
+        let json = payload.json();
+        let Some(guild) = json.get("guild_id").and_then(|value| snowflake(&value.text()?)) else { return; };
+        let Some(value) = json.get("communication_disabled_until") else { return; };
+        let member = updated_member(&json);
+        let deadline = value.text().and_then(|text| Deadline::parse(&text));
+        if COUNTDOWN.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|dialog| {
+                let countdown = dialog.countdown;
+                countdown.selection.guild == Some(guild) && countdown.deadline.revoked_for(countdown.author, member, deadline)
+            })
+        }) {
+            COUNTDOWN.take();
+        }
         let place = current_place();
         let scope = Scope::foreground();
         let visible_guild = || VISIBLE.with_borrow(|visible| {
             (visible.scope == scope).then_some(visible.guild).flatten()
         });
-        let Some(guild) = place.guild.or_else(visible_guild) else { return; };
-        let json = payload.json();
-        if json.get("guild_id").and_then(|value| snowflake(&value.text()?)) != Some(guild)
-            || json.get("communication_disabled_until").is_none() {
-            return;
+        let active_guild = place.guild.or_else(visible_guild);
+        if active_guild.is_none_or(|active| active == guild) {
+            MENU_REVISION.set(MENU_REVISION.get().wrapping_add(1));
         }
-        MENU_REVISION.set(MENU_REVISION.get().wrapping_add(1));
+        if active_guild != Some(guild) { return; }
         VISIBLE.with_borrow_mut(|visible| {
             visible.reset(scope);
             visible.guild = Some(guild);
@@ -301,10 +436,17 @@ impl Plugin for MidnightcordShowTimeoutDuration {
         invalidate_readers();
     }
 
+    async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+        if matches!(event, UiEvent::Dismissed) { close_countdown(tag); }
+    }
+
     async fn deferred(tag: u32, ticket: u64) {
         match tag {
             READ => fill(&CACHE, tag, ticket, SQL, decode).await,
             WATCH => watch_expiry(ticket).await,
+            COUNTDOWN_TICK => {
+                if let Ok(tag) = u32::try_from(ticket) { watch_countdown(tag).await; }
+            }
             _ => {}
         }
     }
