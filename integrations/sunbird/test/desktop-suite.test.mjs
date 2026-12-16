@@ -2168,6 +2168,71 @@ test("the built desktop bundle passes NoReplyMention account rules to the native
     assert.deepEqual(f.queryCalls[0].slice(1, 5), [account, guildId.padStart(20, "0") + ":" + channelId.padStart(20, "0"), channelId, guildId]);
 });
 
+test("the desktop bundle restores only valid NoReplyMention lists and uses them on the next deliberate reply", async () => {
+    const channelId = "223456789012345678", guildId = "323456789012345678";
+    const listedAuthor = "423456789012345678", otherAuthor = "523456789012345678", role = "623456789012345678";
+    const first = "723456789012345678", second = "823456789012345678";
+    const drafts = [], reads = [], network = [];
+    let memberRows = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true,
+        replyDrafts: {
+            async replyDraftForForeground(scope) { reads.push({ ...scope }); return null; },
+            async setReplyDraftForForeground(change) { drafts.push({ ...change }); return true; }
+        },
+        fetch() { network.push("fetch"); },
+        scopedDiscordRead() { network.push("Discord"); },
+        readStore(query, ...args) {
+            assert.match(query, /FROM member/u);
+            assert.deepEqual(args, [account, guildId.padStart(20, "0") + ":" + channelId.padStart(20, "0"),
+                channelId, guildId, guildId.padStart(20, "0") + ":" + otherAuthor.padStart(20, "0"), otherAuthor, JSON.stringify([role])]);
+            return memberRows;
+        }
+    });
+    const restore = options => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId,
+        options: { fichier: { filename: "midnightcord.json", data: new TextEncoder().encode(JSON.stringify({
+            plugins: { NoReplyMention: options }
+        })) } }, reply() {}
+    });
+    const context = (id, author) => ({
+        currentUserId: account, channelId, guildId, messageId: id,
+        message: { id, channel_id: channelId, guild_id: guildId, author: { id: author }, type: 0 }
+    });
+    const menu = f.messageActions.find(entry => entry.label === "Répondre avec mes règles de mention");
+    const listed = context(first, listedAuthor);
+    const byRole = context(second, otherAuthor);
+    assert.equal(f.descriptor.noReplyMentionUserList.writable, true);
+    assert.equal(f.descriptor.noReplyMentionRoleList.writable, true);
+
+    await restore({ userList: listedAuthor, roleList: role });
+    await restore({ userList: "0" + listedAuthor, roleList: "<@&" + role + ">" });
+    assert.equal(f.values.noReplyMentionUserList, listedAuthor);
+    assert.equal(f.values.noReplyMentionRoleList, role);
+    assert.equal(f.values.noReplyMentionEnabled, false);
+    assert.equal(menu.visible(listed), false);
+    assert.deepEqual([network, f.queryCalls, reads, drafts], [[], [], [], []]);
+
+    f.values.noReplyMentionEnabled = true;
+    f.descriptor.noReplyMentionEnabled.onChange(true);
+    const press = async target => {
+        assert.equal(menu.visible(target), true);
+        menu.onPress(target);
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    await press(listed);
+    assert.deepEqual(drafts, [{ accountId: account, channelId, expectedMessageId: null, messageId: first, mention: true }]);
+    assert.deepEqual(f.queryCalls, []);
+    await press(byRole);
+    assert.equal(f.queryCalls.length, 1);
+    assert.equal(drafts.length, 1);
+    memberRows = [{ listed: 1 }];
+    await press(byRole);
+    assert.equal(f.queryCalls.length, 2);
+    assert.deepEqual(drafts[1], { accountId: account, channelId, expectedMessageId: null, messageId: second, mention: true });
+    assert.deepEqual(network, []);
+});
+
 test("the native SaveProfile manager exposes banner export only when the byte reader advertises support", async () => {
     for (const supportsDiscordBannerBytes of [false, true]) {
         const f = await startFixture("desktop-suite-entry.mjs", {
