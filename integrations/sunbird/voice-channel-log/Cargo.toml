@@ -1,7 +1,7 @@
 [package]
 name = "midnightcord-voice-channel-log"
 description = "Midnightcord VoiceChannelLog for Sunbird"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -10,4 +10,4 @@ publish = false
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sunbird-sdk = { git = "https://github.com/Karmahghosting/sunbird.git", rev = "f34c379621baba2186eb70a3256de800828a297a" }
+sunbird-sdk = { git = "https://github.com/Karmahghosting/sunbird.git", rev = "d77bc2011521051d52346c03320ec4d20a549291" }

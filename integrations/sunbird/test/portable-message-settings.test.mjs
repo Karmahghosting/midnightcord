@@ -317,6 +317,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "clientDiagnosticsSlowThreshold") value = Math.max(...slowCallThresholds);
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
+        else if (field.key === "sunbirdVoiceLogVolume") value = 0.9999999999999999;
         else if (field.key === "sunbirdQuickReactionCount") value = 20;
         else if (field.key === "keywordNotifyAmount") value = 200;
         else if (field.key === "toastNotificationsTimeout") value = 15;

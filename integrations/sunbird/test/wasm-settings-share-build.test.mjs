@@ -64,8 +64,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-TypingIndicator", ["includeCurrentChannel"]],
         ["Midnightcord-SilentTyping", ["enabledGlobally", "defaultHidden"]],
         ["Midnightcord-StreamingCodecDisabler", ["disableAv1Codec", "disableH265Codec", "disableH264Codec", "disableVP8Codec", "disableVP9Codec"]],
-        ["Midnightcord-CallTimer", ["showSeconds", "allCallTimers", "trackSelf"]],
-        ["Midnightcord-VoiceChannelLog", ["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream", "ignoreBlockedUsers"]]
+        ["Midnightcord-CallTimer", ["showSeconds", "allCallTimers", "trackSelf"]]
     ]) {
         const { manifest: enriched } = addSettingsShare(core, stem, component);
         assert.deepEqual(JSON.parse(enriched)["settings-share"], {
@@ -73,6 +72,15 @@ test("shares only the named module's approved setting declarations", () => {
             keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true, sync: true }))
         });
     }
+    const { manifest: voice } = addSettingsShare(core, stem, "Midnightcord-VoiceChannelLog");
+    assert.deepEqual(JSON.parse(voice)["settings-share"], {
+        suite: "org.midnightcord.display", coordinator: stem,
+        keys: [
+            ...["logJoinLeave", "logSoundboard", "logMuteDeafen", "logVideo", "logStream", "ignoreBlockedUsers"]
+                .map(key => ({ key, kind: { type: "switch" }, write: true, sync: true })),
+            { key: "soundboardVolume", kind: { type: "number", min: 0, max: 1 }, write: true, sync: true }
+        ]
+    });
     const { manifest: quietHours } = addSettingsShare(core, stem, "Midnightcord-QuietHoursSounds");
     assert.deepEqual(JSON.parse(quietHours)["settings-share"], {
         suite: "org.midnightcord.display", coordinator: stem,

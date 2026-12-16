@@ -70,11 +70,11 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     });
     const click = label => module.buttons.find(button => button.label === label).onPress();
     const read = key => module.readOnlySettings[key].read();
-    click("Inclure les filtres du journal vocal dans mes sauvegardes");
+    click("Inclure les réglages du journal vocal dans mes sauvegardes");
     click("Inclure les réglages de l’état vocal dans mes sauvegardes");
     assert.deepEqual([...calls.keys()], [journalId], "only one native prompt can be pending");
     const journal = calls.get(journalId);
-    journal.settings = { logJoinLeave: false, logMuteDeafen: true, logVideo: true, logStream: false, logSoundboard: false, ignoreBlockedUsers: true };
+    journal.settings = { logJoinLeave: false, logMuteDeafen: true, logVideo: true, logStream: false, logSoundboard: false, ignoreBlockedUsers: true, soundboardVolume: 0.5 };
     assert.equal(read("sunbirdVoiceLogJoinLeave"), undefined);
     assert.equal(journal.reads, 0);
     journal.approval.resolve(true);
@@ -85,6 +85,7 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(read("sunbirdVoiceLogStream"), false);
     assert.equal(read("sunbirdVoiceLogSoundboard"), false);
     assert.equal(read("sunbirdVoiceLogIgnoreBlocked"), true);
+    assert.equal(read("sunbirdVoiceLogVolume"), 0.5);
     assert.equal(read("sunbirdVoiceShowMembers"), undefined);
 
     click("Inclure les réglages de l’état vocal dans mes sauvegardes");
@@ -95,7 +96,7 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(read("sunbirdVoiceShowMembers"), false);
     assert.equal(read("sunbirdVoiceShowMessages"), true);
 
-    click("Retirer les filtres du journal vocal des sauvegardes");
+    click("Retirer les réglages du journal vocal des sauvegardes");
     assert.equal(journal.closed, 1);
     assert.equal(read("sunbirdVoiceLogJoinLeave"), undefined);
     assert.equal(read("sunbirdVoiceShowMessages"), true);
@@ -198,7 +199,7 @@ test("prepares separate voice restores with Boolean values and binds each write 
     let switched;
     const writes = [];
     const snapshots = {
-        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logSoundboard: true, logMuteDeafen: false, logVideo: true, logStream: false, ignoreBlockedUsers: false },
+        "Midnightcord-VoiceChannelLog": { logJoinLeave: true, logSoundboard: true, logMuteDeafen: false, logVideo: true, logStream: false, ignoreBlockedUsers: false, soundboardVolume: 0.5 },
         "Midnightcord-UserVoiceShow": { showInMemberList: true, showInMessages: true }
     };
     const module = registerWasmSettingsBackup({
@@ -216,15 +217,17 @@ test("prepares separate voice restores with Boolean values and binds each write 
         onUnload() {}
     });
     const restore = () => module.prepareWasmRestore({
-        VoiceChannelLog: { logJoinLeave: "false", logMuteDeafen: false, logVideo: false, logStream: true, ignoreBlockedUsers: true, undeclared: true },
+        VoiceChannelLog: { logJoinLeave: "false", logMuteDeafen: false, logVideo: false, logStream: true, ignoreBlockedUsers: true, soundboardVolume: 0.75, undeclared: true },
         UserVoiceShow: { showInMemberList: false }
     });
     assert.deepEqual(restore(), []);
-    module.buttons.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
+    module.buttons.find(button => button.label === "Inclure les réglages du journal vocal dans mes sauvegardes").onPress();
     await setImmediate();
 
-    const [video, stream, blocked] = restore();
-    assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream", "sunbirdVoiceLogIgnoreBlocked"]);
+    const [video, stream, blocked, preview] = restore();
+    assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream", "sunbirdVoiceLogIgnoreBlocked", "sunbirdVoiceLogVolume"]);
+    assert.equal(preview.preview, "Journal vocal · Volume de l’aperçu du soundboard · 0.5 → 0.75");
+    assert.equal(preview.previous, 0.5);
     assert.equal(blocked.preview, "Journal vocal · Ignorer les utilisateurs bloqués · désactivé → activé");
     assert.equal(blocked.previous, false);
     assert.equal(video.preview, "Journal vocal · Caméras · activé → désactivé");

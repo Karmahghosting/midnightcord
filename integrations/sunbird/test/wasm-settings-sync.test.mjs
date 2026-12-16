@@ -18,7 +18,7 @@ test("automatic settings require a current Cloud scope and distinct native appro
         approvals.push(consent);
         return {
             approved: consent.promise,
-            read: () => ({ logVideo: true, logStream: false, foreign: true }),
+            read: () => ({ logVideo: true, logStream: false, soundboardVolume: 0.5, foreign: true }),
             async compareAndSet(key, old, next) { calls.push(["write", key, old, next]); return "applied"; },
             close() { calls.push("close"); }
         };
@@ -40,6 +40,9 @@ test("automatic settings require a current Cloud scope and distinct native appro
     assert.deepEqual(calls, [["request", "Midnightcord-VoiceChannelLog"]]);
     assert.equal(await module.compareAndSet("sunbirdVoiceLogVideo", true, false), "applied");
     assert.deepEqual(calls.at(-1), ["write", "logVideo", true, false]);
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVolume", 0.5, 1.01), "unavailable");
+    assert.equal(await module.compareAndSet("sunbirdVoiceLogVolume", 0.5, 0.65), "applied");
+    assert.deepEqual(calls.at(-1), ["write", "soundboardVolume", 0.5, 0.65]);
 
     owner = "223456789012345678";
     assert.equal(module.anyReady(), false);

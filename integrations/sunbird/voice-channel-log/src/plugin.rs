@@ -16,8 +16,8 @@ use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, Sel
 use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, sound_url, soundboard_event};
 use crate::view::{
-    CLEAR, CLOSE, DIALOG, OLDER, Press, RECENT, SOUND_ACTIONS, SOUNDS, SoundAction, SoundRequest,
-    TAG_COUNT, ViewToken, last_page, page_entries, page_press, sound_choice, sound_rows,
+    CLEAR, CLOSE, DIALOG, OLDER, Press, RECENT, SOUNDS, SoundAction, SoundRequest, TAG_COUNT,
+    ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows,
 };
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
@@ -26,6 +26,7 @@ use sunbird::plugin::{
     json::{Kind, Value},
     settings::{Kind as SettingKind, Spec, SwitchSpec, Value as SettingValue, define, get},
     soundboard_media::{SaveResult, SaveTicket, Sound, new_save_ticket, save_for_foreground},
+    soundboard_preview::{PreviewResult, PreviewTicket, Sound as PreviewSound, new_preview_ticket, preview_for_foreground},
     stores::{Cell, sql},
     types::Place,
     ui::{
@@ -50,6 +51,9 @@ const OPEN_KEY: &str = "openVoiceChannelLog";
 const LOG_TITLE: &str = "Journal vocal";
 const CLEAR_TITLE: &str = "Effacer le journal";
 const SOUND_TITLE: &str = "Sons du soundboard";
+const PREVIEW_VOLUME: &str = "soundboardVolume";
+const DEFAULT_PREVIEW_LEVEL: f64 = 0.5;
+const PREVIEW_LIMIT: u8 = 20;
 
 const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
 const PRIVATE_SQL: &str = include_str!("private_call.sql");
@@ -84,7 +88,7 @@ impl Switch {
 
 const JOIN_LEAVE: Switch = Switch::new("logJoinLeave", "Arrivées et départs observés");
 const SOUNDBOARD: Switch = Switch {
-    description: Some("Journalise les sons reçus dans ton appel. Le lien est disponible pendant l’appel si son salon était affiché."),
+    description: Some("Journalise les sons reçus dans ton appel. Les actions exigent que le salon de l’appel soit affiché."),
     ..Switch::new("logSoundboard", "Sons du soundboard")
 };
 const MUTE_DEAFEN: Switch = Switch::new("logMuteDeafen", "Micro et son coupés (client et serveur)");
@@ -105,6 +109,12 @@ fn define_settings() {
             kind: SettingKind::Button(None),
         },
         JOIN_LEAVE.spec(), SOUNDBOARD.spec(), MUTE_DEAFEN.spec(), VIDEO.spec(), STREAM.spec(), IGNORE_BLOCKED.spec(),
+        Spec {
+            key: PREVIEW_VOLUME.to_owned(),
+            title: "Volume de l’aperçu du soundboard".to_owned(),
+            description: Some("De 0 à 1. La valeur 0 désactive l’aperçu.".to_owned()),
+            kind: SettingKind::Number(DEFAULT_PREVIEW_LEVEL),
+        },
     ]);
 }
 
@@ -215,32 +225,68 @@ struct LogView {
     blocked_ready: bool,
     sound_enabled: bool,
     pending: bool,
-    saving: Option<SavingSound>,
+    sound: Option<ActiveSound>,
     handle: LogHandle,
 }
 
 impl LogView {
-    fn cancel_sound_save(&mut self) {
-        if self.saving.take().is_some() {
+    fn cancel_sound(&mut self) {
+        if self.sound.take().is_some() {
             self.pending = false;
         }
     }
 }
 
-struct SavingSound {
-    sender: u64,
-    ticket: Rc<SaveTicket>,
+#[derive(Clone)]
+enum SoundTicket {
+    Save(Rc<SaveTicket>),
+    Preview { handle: Rc<PreviewTicket>, volume: u8 },
 }
 
-impl Drop for SavingSound {
-    fn drop(&mut self) {
-        self.ticket.cancel();
+impl SoundTicket {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Save(left), Self::Save(right)) => Rc::ptr_eq(left, right),
+            (Self::Preview { handle: left, .. }, Self::Preview { handle: right, .. }) => Rc::ptr_eq(left, right),
+            _ => false,
+        }
     }
+
+    async fn run(&self, sound: Sound) -> SoundResult {
+        match self {
+            Self::Save(ticket) => SoundResult::Save(save_for_foreground(ticket, sound).await),
+            Self::Preview { handle, volume } => {
+                let Sound { account, guild, channel, sound_id } = sound;
+                SoundResult::Preview(preview_for_foreground(handle, PreviewSound {
+                    account, guild, channel, sound_id, volume: *volume,
+                }).await)
+            }
+        }
+    }
+}
+
+struct ActiveSound {
+    sender: u64,
+    ticket: SoundTicket,
+}
+
+impl Drop for ActiveSound {
+    fn drop(&mut self) {
+        match &self.ticket {
+            SoundTicket::Save(ticket) => ticket.cancel(),
+            SoundTicket::Preview { handle, .. } => handle.cancel(),
+        }
+    }
+}
+
+enum SoundResult {
+    Save(SaveResult),
+    Preview(PreviewResult),
 }
 
 enum ViewRequest {
     Clear(ViewToken),
-    Sound(SoundRequest, Vec<Choice>),
+    Sound { request: SoundRequest, preview: bool, choices: Vec<Choice> },
 }
 
 #[derive(Default)]
@@ -259,6 +305,7 @@ struct State {
     relationship_events: bool,
     blocked: BlockedUsers,
     private: Pending,
+    preview_volume: u8,
 }
 
 thread_local! {
@@ -275,6 +322,11 @@ impl State {
                 self.journal.retain_people(|user| Some(user) == account);
             }
         }
+        let level = match get(PREVIEW_VOLUME) {
+            SettingValue::Number(level) if level.is_finite() => level.clamp(0.0, 1.0),
+            _ => DEFAULT_PREVIEW_LEVEL,
+        };
+        self.preview_volume = (level * f64::from(PREVIEW_LIMIT)).round() as u8;
         let soundboard = SOUNDBOARD.load();
         if !soundboard && self.sound_enabled() { self.journal.drop_sound_links(); }
         self.filters = Some(Filters {
@@ -356,12 +408,13 @@ impl State {
         let revision = self.journal.revision();
         let blocked_ready = self.blocked_ready();
         let sound_enabled = self.sound_enabled();
-        let cancel_save = self.view.as_ref().is_some_and(|view| view.saving.as_ref().is_some_and(|save| {
-            !sound_enabled || !blocked_ready || !self.allows_peer(view.scope.account, view.scope.room, save.sender)
+        let cancel_sound = self.view.as_ref().is_some_and(|view| view.sound.as_ref().is_some_and(|sound| {
+            !sound_enabled || !blocked_ready || !self.allows_peer(view.scope.account, view.scope.room, sound.sender)
+                || matches!(sound.ticket, SoundTicket::Preview { volume, .. } if volume != self.preview_volume)
                 || visible_sound_account(view.scope.room) != Some(view.scope.account)
         }));
-        if cancel_save && let Some(view) = &mut self.view {
-            view.cancel_sound_save();
+        if cancel_sound && let Some(view) = &mut self.view {
+            view.cancel_sound();
         }
         if let Some(view) = &mut self.view && (view.revision != revision || view.blocked_ready != blocked_ready || view.sound_enabled != sound_enabled) {
             view.index = view.index.min(last_page(self.journal.entries().count()));
@@ -390,7 +443,7 @@ impl State {
         };
         self.view = Some(LogView {
             first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, sound_enabled,
-            pending: false, saving: None, handle,
+            pending: false, sound: None, handle,
         });
         Ok(())
     }
@@ -402,7 +455,7 @@ impl State {
         match action {
             Some(Press::Close) => self.close_view(),
             Some(Press::Page(index)) if index != view.index => {
-                view.cancel_sound_save();
+                view.cancel_sound();
                 view.index = index;
                 view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready, view.sound_enabled));
             }
@@ -417,20 +470,23 @@ impl State {
                     toast("Affiche le salon de l’appel pour accéder au son.");
                     return None;
                 }
+                let preview = self.preview_volume > 0;
                 let choices: Vec<_> = sound_rows(&self.journal, view.index).flat_map(|(row, _, _)| {
-                    SOUND_ACTIONS.map(|action| {
+                    sound_actions(preview).iter().map(move |action| {
                         let prefix = match action {
                             SoundAction::Copy => "Copier le lien de la ligne",
                             SoundAction::Save => "Enregistrer le son de la ligne",
+                            SoundAction::Preview => "Écouter le son de la ligne",
                         };
                         Choice { label: format!("{prefix} {}", row + 1), icon: None, danger: false }
                     })
                 }).collect();
                 if !choices.is_empty() {
                     view.pending = true;
-                    return Some(ViewRequest::Sound(SoundRequest {
-                        view: token, page: view.index, revision: self.journal.revision(),
-                    }, choices));
+                    return Some(ViewRequest::Sound {
+                        request: SoundRequest { view: token, page: view.index, revision: self.journal.revision() },
+                        preview, choices,
+                    });
                 }
             }
             _ => {}
@@ -450,44 +506,54 @@ impl State {
         }
     }
 
-    fn finish_sound_choice(&mut self, request: SoundRequest, choice: Option<u32>) -> Option<(Rc<SaveTicket>, Sound)> {
+    fn finish_sound_choice(&mut self, request: SoundRequest, preview: bool, choice: Option<u32>) -> Option<(SoundTicket, Sound)> {
         let enabled = self.sound_enabled() && self.blocked_ready();
         let view = self.view.as_mut()?;
         let token = ViewToken { scope: view.scope, first_tag: view.first_tag };
         if !view.pending || request.view != token { return None; }
         view.pending = false;
         let page = view.index;
-        let (choice, action) = sound_choice(choice.filter(|_| enabled)? as usize);
+        let (choice, action) = sound_choice(choice.filter(|_| enabled)? as usize, preview);
         let scope = token.scope;
         let account = visible_sound_account(scope.room)?;
         let (sender, sound) = request.selection(token, Some(account), Some(scope.room), &self.journal, page, choice)?;
         if !self.allows_peer(account, scope.room, sender) || visible_sound_account(scope.room) != Some(account) {
             return None;
         }
-        if action == SoundAction::Copy {
-            copy(&sound_url(sound));
-            return None;
-        }
         let guild = scope.room.guild?;
-        let ticket = match new_save_ticket() {
-            Ok(ticket) => Rc::new(ticket),
-            Err(error) => {
-                report_sound_save(error);
+        let ticket = match action {
+            SoundAction::Copy => {
+                copy(&sound_url(sound));
                 return None;
             }
+            SoundAction::Save => match new_save_ticket() {
+                Ok(ticket) => SoundTicket::Save(Rc::new(ticket)),
+                Err(error) => {
+                    report_sound_result(SoundResult::Save(error));
+                    return None;
+                }
+            },
+            SoundAction::Preview if self.preview_volume > 0 => match new_preview_ticket() {
+                Ok(ticket) => SoundTicket::Preview { handle: Rc::new(ticket), volume: self.preview_volume },
+                Err(error) => {
+                    report_sound_result(SoundResult::Preview(error));
+                    return None;
+                }
+            },
+            SoundAction::Preview => return None,
         };
         let view = self.view.as_mut()?;
         view.pending = true;
-        view.saving = Some(SavingSound { sender, ticket: Rc::clone(&ticket) });
+        view.sound = Some(ActiveSound { sender, ticket: ticket.clone() });
         Some((ticket, Sound { account, guild, channel: scope.room.channel, sound_id: sound.get() }))
     }
 
-    fn finish_sound_save(&mut self, ticket: &Rc<SaveTicket>, result: SaveResult) {
+    fn finish_sound(&mut self, ticket: &SoundTicket, result: SoundResult) {
         let Some(view) = &mut self.view else { return };
-        if !view.saving.as_ref().is_some_and(|save| Rc::ptr_eq(&save.ticket, ticket)) { return; }
-        view.cancel_sound_save();
+        if !view.sound.as_ref().is_some_and(|sound| sound.ticket.same(ticket)) { return; }
+        view.cancel_sound();
         if visible_sound_account(view.scope.room) == Some(view.scope.account) {
-            report_sound_save(result);
+            report_sound_result(result);
         }
     }
 
@@ -500,14 +566,18 @@ impl State {
     }
 }
 
-fn report_sound_save(result: SaveResult) {
+fn report_sound_result(result: SoundResult) {
     match result {
-        SaveResult::Saved => toast("Son enregistré."),
-        SaveResult::Exists => toast("Un fichier porte déjà ce nom."),
-        SaveResult::InvalidLocation => toast("Choisis un autre emplacement."),
-        SaveResult::InvalidAudio => toast("Discord n’a pas fourni un fichier audio lisible."),
-        SaveResult::Unavailable | SaveResult::Failed => toast("Impossible d’enregistrer ce son."),
-        SaveResult::Cancelled | SaveResult::Stale => {}
+        SoundResult::Save(SaveResult::Saved) => toast("Son enregistré."),
+        SoundResult::Save(SaveResult::Exists) => toast("Un fichier porte déjà ce nom."),
+        SoundResult::Save(SaveResult::InvalidLocation) => toast("Choisis un autre emplacement."),
+        SoundResult::Save(SaveResult::InvalidAudio) | SoundResult::Preview(PreviewResult::InvalidAudio) => {
+            toast("Discord n’a pas fourni un fichier audio lisible.");
+        }
+        SoundResult::Save(SaveResult::Unavailable | SaveResult::Failed) => toast("Impossible d’enregistrer ce son."),
+        SoundResult::Preview(PreviewResult::Unavailable | PreviewResult::Failed) => toast("Impossible de lire ce son."),
+        SoundResult::Save(SaveResult::Cancelled | SaveResult::Stale)
+        | SoundResult::Preview(PreviewResult::Played | PreviewResult::Cancelled | PreviewResult::Stale) => {}
     }
 }
 
@@ -909,12 +979,12 @@ struct MidnightcordVoiceChannelLog;
 
 #[sunbird_sdk::plugin(
     platform: "windows-x86_64",
-    grants: [gateway, soundboard_save],
+    grants: [gateway, soundboard_save, soundboard_preview],
     enabled: false,
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
-    min_sunbird: "2026.12.16.1444",
-    version: "0.1.2",
+    min_sunbird: "2026.12.16.1501",
+    version: "0.1.3",
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {
@@ -1112,13 +1182,13 @@ impl Plugin for MidnightcordVoiceChannelLog {
                         ).await == Some(0);
                         update(|state, account| state.finish_clear(account, request, accepted));
                     }
-                    Some(ViewRequest::Sound(request, choices)) => {
+                    Some(ViewRequest::Sound { request, preview, choices }) => {
                         let choice = choose(Some(SOUND_TITLE.to_owned()), None, choices).await;
-                        let mut save = None;
-                        update(|state, _| save = state.finish_sound_choice(request, choice));
-                        if let Some((ticket, sound)) = save {
-                            let result = save_for_foreground(&ticket, sound).await;
-                            update(|state, _| state.finish_sound_save(&ticket, result));
+                        let mut operation = None;
+                        update(|state, _| operation = state.finish_sound_choice(request, preview, choice));
+                        if let Some((ticket, sound)) = operation {
+                            let result = ticket.run(sound).await;
+                            update(|state, _| state.finish_sound(&ticket, result));
                         }
                     }
                     None => {}

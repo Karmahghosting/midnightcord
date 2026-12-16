@@ -95,14 +95,18 @@ export const wasmSettingsProviders = [
         package: "midnightcord-voice-channel-log",
         plugin: "VoiceChannelLog",
         title: "Journal vocal",
-        consentLabel: "les filtres du journal vocal",
+        consentLabel: "les réglages du journal vocal",
         fields: [
             switchSetting("logJoinLeave", "sunbirdVoiceLogJoinLeave", "Arrivées et départs observés"),
             switchSetting("logSoundboard", "sunbirdVoiceLogSoundboard", "Sons du soundboard"),
             switchSetting("logMuteDeafen", "sunbirdVoiceLogMuteDeafen", "Micro et son coupés côté serveur"),
             switchSetting("logVideo", "sunbirdVoiceLogVideo", "Caméras"),
             switchSetting("logStream", "sunbirdVoiceLogStream", "Partages d’écran"),
-            switchSetting("ignoreBlockedUsers", "sunbirdVoiceLogIgnoreBlocked", "Ignorer les utilisateurs bloqués", false)
+            switchSetting("ignoreBlockedUsers", "sunbirdVoiceLogIgnoreBlocked", "Ignorer les utilisateurs bloqués", false),
+            {
+                option: "soundboardVolume", key: "sunbirdVoiceLogVolume", title: "Volume de l’aperçu du soundboard",
+                default: 0.5, kind: { type: "number", min: 0, max: 1 }, writable: true, syncable: true
+            }
         ]
     },
     {

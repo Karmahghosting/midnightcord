@@ -2294,7 +2294,7 @@ test("the built desktop bundle announces the installed package version after an 
 
 test("the desktop bundle restores only the approved and selected voice switch", async () => {
     const id = "Midnightcord-VoiceChannelLog";
-    const snapshot = { logJoinLeave: true, logSoundboard: true, logMuteDeafen: true, logVideo: true, logStream: true, ignoreBlockedUsers: false };
+    const snapshot = { logJoinLeave: true, logSoundboard: true, logMuteDeafen: true, logVideo: true, logStream: true, ignoreBlockedUsers: false, soundboardVolume: 0.5 };
     const writes = [];
     let closed = 0;
     const f = await startFixture("desktop-suite-entry.mjs", {
@@ -2318,7 +2318,7 @@ test("the desktop bundle restores only the approved and selected voice switch", 
     assert.deepEqual(writes, []);
     f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
     const actions = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
-    actions.find(button => button.label === "Inclure les filtres du journal vocal dans mes sauvegardes").onPress();
+    actions.find(button => button.label === "Inclure les réglages du journal vocal dans mes sauvegardes").onPress();
     await new Promise(resolve => setImmediate(resolve));
     await restore();
     assert.deepEqual(writes, [[id, "logSoundboard", true, false]]);
