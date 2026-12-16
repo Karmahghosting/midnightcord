@@ -48,6 +48,7 @@ interface Host {
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         addShortcut?(options: { key: string; ctrl: true; run(): void; }): () => void;
         copy?(text: string): void;
+        openUrl?(url: string): void;
         toast?(text: string): void;
     };
     sleep?(milliseconds: number): Promise<void>;
@@ -134,6 +135,7 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const copy = ui.copy.bind(ui);
+    const openUrl = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     const addShortcut = typeof ui.addShortcut === "function" ? ui.addShortcut.bind(ui) : undefined;
     const cache = stores;
     const read = storage.get.bind(storage);
@@ -275,10 +277,16 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
             }
         }];
         for (const channel of rows) {
-            sections.push({ type: "buttons", buttons: [{
-                label: `Copier le lien · ${channel.label}`,
-                onPress() { if (current()) copyChannelLink(panel, channel); }
-            }] });
+            const actions: Button[] = [];
+            if (openUrl) actions.push({
+                label: `Ouvrir · ${channel.label}`,
+                onPress() { if (current()) selectChannel(panel, channel, openChannel); }
+            });
+            actions.push({
+                label: openUrl ? "Copier le lien" : `Copier le lien · ${channel.label}`,
+                onPress() { if (current()) selectChannel(panel, channel, copyChannelLink); }
+            });
+            sections.push({ type: "buttons", buttons: actions });
         }
         if (!rows.length) sections.push({ type: "text", text: query ? "Aucun salon ne correspond à la recherche." : "Aucun salon fréquent vérifié." });
         try {
@@ -321,7 +329,7 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
         }, panel);
     }
 
-    function copyChannelLink(panel: View, channel: Channel) {
+    function selectChannel(panel: View, channel: Channel, action: (path: string) => void) {
         if (pending) return;
         run(panel.place, async current => {
             const target = await readChannel(cache, panel.place.accountId, channel);
@@ -330,10 +338,19 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
             const ticket = pending;
             removeView();
             if (pending !== ticket || !samePlace(panel.place, foreground())) return;
-            try { copy(`https://discord.com/channels/${target.guildId ?? "@me"}/${target.channelId}`); }
-            catch { return note("Impossible de copier le lien de ce salon."); }
-            note("Lien du salon copié.");
+            action(`/channels/${target.guildId ?? "@me"}/${target.channelId}`);
         }, panel);
+    }
+
+    function openChannel(path: string) {
+        try { openUrl?.(`discord://-${path}`); }
+        catch { note("Impossible d’ouvrir ce salon dans Discord."); }
+    }
+
+    function copyChannelLink(path: string) {
+        try { copy(`https://discord.com${path}`); }
+        catch { return note("Impossible de copier le lien de ce salon."); }
+        note("Lien du salon copié.");
     }
 
     function browse() {
@@ -355,7 +372,8 @@ export function registerFrequentQuickSwitcher(host: Host, defaults: { enabled?: 
     host.onUnload(() => { active = false; observed = undefined; invalidateView(); releaseShortcut(); });
     refresh();
     return {
-        title, description: "Retrouve les salons les plus consultés avec le compte actif et copie leur lien.",
+        title, description: openUrl ? "Retrouve les salons les plus consultés et ouvre-les dans Discord."
+            : "Retrouve les salons les plus consultés avec le compte actif et copie leur lien.",
         get buttons() { return foreground() ? [{ label: openLabel, onPress: browse }] : []; },
         refresh
     };

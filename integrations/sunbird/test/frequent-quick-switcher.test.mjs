@@ -17,7 +17,8 @@ const dm = "723456789012345679";
 const prefix = "midnightcord.frequent-quick-switcher.v1:";
 const flush = () => setImmediate();
 
-function fixture(t, { enabled = true, initial = new Map(), unsupported = false, rejectShortcut = false, initialChannel = null, clipboard = true } = {}) {
+function fixture(t, { enabled = true, initial = new Map(), unsupported = false, rejectShortcut = false,
+    initialChannel = null, clipboard = true, navigation = false } = {}) {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB);"
         + " CREATE TABLE guilds(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE members(k TEXT PRIMARY KEY, v BLOB);");
@@ -81,7 +82,7 @@ function fixture(t, { enabled = true, initial = new Map(), unsupported = false, 
                 keys.push(shortcut);
                 return () => { shortcut.removed = true; };
             },
-            openUrl(url) { opened.push(url); },
+            ...(navigation && { openUrl(url) { opened.push(url); } }),
             ...(clipboard && { copy(url) { copied.push(url); } }),
             toast(message) { notices.push(message); }
         },
@@ -213,6 +214,60 @@ test("filters revoked, hidden and non-observed channels before returning at most
     assert.deepEqual(f.copied, []);
     assert.deepEqual(f.opened, []);
     assert.match(f.notices.at(-1), /plus accessible/);
+});
+
+test("opens only explicitly selected and still verified Discord channels", async t => {
+    const f = fixture(t, { navigation: true, initial: new Map([[prefix + account, [[news, guild, 2], [dm, null, 1]]]]) });
+    f.browse();
+    await flush();
+    assert.deepEqual(buttons(f.pages[0]).map(button => button.label), [
+        "Ouvrir · #Annonces · Atelier", "Copier le lien", "Ouvrir · Sam", "Copier le lien"
+    ]);
+    assert.deepEqual(f.opened, []);
+    buttons(f.pages[0])[0].onPress();
+    await flush();
+    assert.equal(f.pages[0].revoked, true);
+    assert.deepEqual(f.opened, [`discord://-/channels/${guild}/${news}`]);
+    assert.deepEqual(f.copied, []);
+
+    f.browse();
+    await flush();
+    buttons(f.pages[1])[2].onPress();
+    await flush();
+    assert.deepEqual(f.opened, [`discord://-/channels/${guild}/${news}`, `discord://-/channels/@me/${dm}`]);
+
+    f.browse();
+    await flush();
+    deny(news, f);
+    buttons(f.pages[2])[0].onPress();
+    await flush();
+    assert.equal(f.opened.length, 2);
+    assert.match(f.notices.at(-1), /plus accessible/);
+});
+
+test("a shortcut result cannot navigate after the page is revoked or the active account changes", async t => {
+    const f = fixture(t, { navigation: true, initial: new Map([[prefix + account, [[news, guild, 2]]]]) });
+    f.browse();
+    await flush();
+    let unblock;
+    f.onSqlHold(() => new Promise(resolve => { unblock = resolve; }));
+    buttons(f.pages[0])[0].onPress();
+    await flush();
+    f.pages[0].onClose();
+    unblock();
+    await flush();
+    assert.deepEqual(f.opened, []);
+
+    f.onSqlHold();
+    f.browse();
+    await flush();
+    f.beforeRevoke(() => {
+        f.switchTo(other);
+        f.switchTo(account);
+    });
+    buttons(f.pages[1])[0].onPress();
+    await flush();
+    assert.deepEqual(f.opened, []);
 });
 
 test("account cache mismatch and guild permissions cannot create history entries", async t => {
