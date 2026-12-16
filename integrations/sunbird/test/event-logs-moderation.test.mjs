@@ -21,13 +21,14 @@ const snowflakeAt = time => (BigInt(time - discordEpoch) << 22n).toString();
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const privateReason = "RAISON PRIVÉE À NE JAMAIS AFFICHER";
 const actionTypes = [20, 22, 23, 24, 30, 31, 32];
+const exportTitle = "Exporter le journal de modération";
 
 function payload(action, at, patch = {}, users = [{ id: target, username: "Camille" }]) {
     return { audit_log_entries: [{ id: snowflakeAt(at), target_id: target, action_type: action, user_id: owner,
         reason: privateReason, changes: [{ key: "private" }], ...patch }], users };
 }
 
-function fixture(t, { scopedRead = true, revocable = true, permission = "128" } = {}) {
+function fixture(t, { scopedRead = true, revocable = true, permission = "128", save = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     const put = {};
@@ -37,9 +38,10 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
         put[table] = (key, value) => insert.run(key, Buffer.from(JSON.stringify(value)));
     }
     const uiPlace = { currentUserId: account, channelId: channel, guildId: guild };
-    const queries = [], requests = [], pages = [], sheets = [], waits = [], notifications = [], switches = [], unloads = [];
+    const queries = [], requests = [], pages = [], sheets = [], waits = [], notifications = [], switches = [], unloads = [], saves = [];
     let clock = clockStart;
     let choose = async () => 0;
+    let saveFile = async () => "saved";
     const actions = new Map([
         [20, payload(20, clockStart - 3_000)],
         [22, payload(22, clockStart - 1_000)],
@@ -84,6 +86,12 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
                 return { revoke() { page.revoked = true; page.onClose(); } };
             },
             showSheet(spec) { sheets.push(spec); return choose(spec); },
+            ...(save && {
+                async offerFileDownload(file) {
+                    saves.push({ filename: file.filename, text: new TextDecoder().decode(file.data), bytes: file.data });
+                    return saveFile();
+                }
+            }),
             toast(text) { notifications.push(text); }
         }
     };
@@ -107,17 +115,19 @@ function fixture(t, { scopedRead = true, revocable = true, permission = "128" } 
     setGuild();
     setMember();
     return {
-        module, host, settings, pages, sheets, queries, requests, uiPlace, notifications, waits,
+        module, host, settings, pages, sheets, queries, requests, uiPlace, notifications, waits, saves,
         setOwner, setGuild, setMember, setChannel,
         status(action, status) { statuses.set(action, status); },
         replace(action, value) { actions.set(action, value); },
         holdResponse(fn) { beforeResponse = fn; },
         onText(fn) { readResponse = fn; },
         decide(next) { choose = next; },
+        holdSave(next) { saveFile = next; },
         advance(ms) { clock += ms; },
         open() { settings.eventLogsModerationOpen.onPress(); },
         switchTo(id) { uiPlace.currentUserId = id; for (const fn of switches) fn(id); },
         latest() { return pages.at(-1); },
+        hasAction(label) { return pages.at(-1).sections.some(section => section.buttons?.some(button => button.label === label)); },
         action(label) {
             const button = pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === label);
             assert.ok(button, label);
@@ -158,6 +168,93 @@ test("reads only confirmed, narrowly bounded kicks, bans and unbans from the for
     f.setGuild("0");
     assert.equal(await snapshot.verify(), false);
     assert.equal(latest.revoked, true);
+});
+
+test("native TXT export contains only the reviewed moderation summaries in their displayed order", async t => {
+    const f = fixture(t, { save: true });
+    const kicks = Array.from({ length: 5 }, (_, index) =>
+        payload(20, clockStart - 4000 - index).audit_log_entries[0]);
+    f.replace(20, { audit_log_entries: kicks, users: [{ id: target, username: "Camille" }] });
+    f.replace(24, {
+        audit_log_entries: [memberUpdate(8000, [{ key: timeoutKey, new_value: timeoutUntil }])],
+        users: [{ id: target, username: "Camille" }]
+    });
+    f.open();
+    await tick();
+    f.action("Plus anciens");
+    await tick();
+    assert.equal(f.latest().sections.filter(row => row.title).length, 2);
+    f.action(exportTitle);
+    await tick();
+    assert.match(f.sheets.at(-1).text, /toutes les pages du journal/u);
+    assert.equal(f.saves.length, 1);
+    const [{ filename, text, bytes }] = f.saves;
+    assert.equal(filename, "midnightcord_moderation_2026-12-12.txt");
+    const lines = text.trimEnd().split("\r\n");
+    assert.equal(lines.length, 8);
+    assert.equal(lines[0], "2026-12-12T11:59:59.000Z\tBannissement\tCamille");
+    assert.equal(lines.at(-1), "2026-12-12T11:59:52.000Z\tExclusion temporaire appliquée\tCamille · Échéance enregistrée 2026-12-12T12:30:00.000Z");
+    assert.doesNotMatch(text, new RegExp([privateReason, owner, target, guild, account, channel, ...kicks.map(row => row.id)].join("|"), "u"));
+    assert.ok(bytes.every(value => value === 0));
+    assert.equal(f.requests.length, actionTypes.length, "local export does not fetch another audit page");
+    assert.match(f.notifications.at(-1), /Journal de modération exporté/u);
+
+    const unavailable = fixture(t);
+    unavailable.open();
+    await tick();
+    assert.equal(unavailable.hasAction(exportTitle), false);
+    const empty = fixture(t, { save: true });
+    for (const action of actionTypes) empty.replace(action, { audit_log_entries: [], users: [] });
+    empty.open();
+    await tick();
+    assert.equal(empty.hasAction(exportTitle), false);
+});
+
+test("requires a fresh exact account, visible page and moderator rights before opening the native save dialog", async t => {
+    for (const reason of ["cancel", "role lost", "channel hidden", "navigation", "account switched", "page closed", "expired"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { save: true });
+            f.open();
+            await tick();
+            const approval = Promise.withResolvers();
+            f.decide(() => approval.promise);
+            f.action(exportTitle);
+            f.action(exportTitle);
+            await tick();
+            assert.equal(f.sheets.filter(sheet => sheet.title === exportTitle).length, 1);
+            if (reason === "role lost") f.setGuild("0");
+            else if (reason === "channel hidden") f.setChannel({ hidden: true });
+            else if (reason === "navigation") f.uiPlace.channelId = otherChannel;
+            else if (reason === "account switched") { f.switchTo(owner); f.switchTo(account); }
+            else if (reason === "page closed") f.latest().onClose();
+            else if (reason === "expired") f.advance(5 * 60_000);
+            approval.resolve(reason === "cancel" ? 1 : 0);
+            await tick();
+            assert.deepEqual(f.saves, []);
+            assert.equal(f.requests.length, actionTypes.length);
+            if (reason === "role lost" || reason === "channel hidden") assert.equal(f.latest().revoked, true);
+        });
+    }
+});
+
+test("one native save remains in flight and its result is suppressed after scope revocation", async t => {
+    const f = fixture(t, { save: true });
+    const saving = Promise.withResolvers();
+    f.holdSave(() => saving.promise);
+    f.open();
+    await tick();
+    f.action(exportTitle);
+    await tick();
+    f.action(exportTitle);
+    f.action("Actualiser depuis Discord");
+    await tick();
+    assert.equal(f.saves.length, 1);
+    assert.equal(f.requests.length, actionTypes.length);
+    f.setGuild("0");
+    saving.resolve("saved");
+    await tick();
+    assert.doesNotMatch(f.notifications.join("\n"), /exporté/u);
+    assert.equal(f.latest().revoked, true);
 });
 
 test("requires an exact guild cache and current moderator rights before opening any permission sheet", async t => {

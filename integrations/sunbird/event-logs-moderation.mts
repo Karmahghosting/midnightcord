@@ -1,6 +1,7 @@
 /* Midnightcord port of the EventLogs server moderation entries. */
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { makeEventTimelineSnapshot, type EventTimelineSource } from "./event-logs-timeline.mts";
 import { classifyEventLogsTimeout, decodeEventLogsTimeout, eventLogsTimeoutLabels } from "./event-logs-timeouts.mts";
 import {
@@ -16,6 +17,7 @@ type Place = { currentUserId?: string | null; channelId?: string | null; guildId
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
+type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Response = { status: number; ok: boolean; text(): string; };
 interface Host {
     settings: { define(schema: { eventLogsModerationOpen: { type: "button"; title: string; onPress(): void; }; }): unknown; };
@@ -29,11 +31,13 @@ interface Host {
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         toast?(text: string): void;
     };
 }
 
 const title = "Journal de modération du serveur";
+const exportTitle = "Exporter le journal de modération";
 const actions = { 20: "Expulsion", 22: "Bannissement", 23: "Bannissement levé" } as const;
 const memberUpdate = 24;
 const roleActions = { 30: "Rôle créé", 31: "Rôle modifié", 32: "Rôle supprimé" } as const;
@@ -52,6 +56,7 @@ const maxResponse = 128 * 1024;
 const requestLimit = 10;
 const lifetime = 5 * 60_000;
 const pageSize = 6;
+const maxExportBytes = 64 * 1024;
 const moderationBits = (1n << 7n) | (1n << 3n); // VIEW_AUDIT_LOG or ADMINISTRATOR
 const viewChannel = 1n << 10n;
 const scopedPermissionSql = verifiedLogChannel + cachePermissionSources;
@@ -193,6 +198,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
     const place = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
+    const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const cache = stores;
     let active = true;
@@ -200,6 +206,7 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
     let journal: Journal | undefined;
     let view: View | undefined;
     let pending: object | undefined;
+    let exportInFlight = false;
 
     function selected(): MessageLogScope | undefined {
         if (!active) return;
@@ -257,6 +264,41 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         } catch { if (journal === expected) forget(); }
     }
 
+    async function exportSummary(expected: Journal, visible: () => boolean) {
+        if (!offer || exportInFlight || pending || !expected.entries.length || !visible()) return;
+        const verified = async () => visible() && await authorized(expected) && visible();
+        exportInFlight = true;
+        let bytes: Uint8Array | undefined;
+        try {
+            if (!await verified()) return;
+            const choice = await confirm({
+                title: exportTitle,
+                text: "Ce fichier texte reprend les heures, les types, les noms et les échéances affichés sur toutes les pages du journal.",
+                options: ["Continuer vers l’enregistrement", "Annuler"]
+            });
+            if (choice !== 0 || !await verified()) return;
+            const lines = expected.entries.map(entry =>
+                [new Date(entry.at).toISOString(), entry.title, detail(entry)].filter(Boolean).join("\t"));
+            bytes = encodeSunbirdText(lines.join("\r\n") + "\r\n", maxExportBytes);
+            if (!bytes) return ui.toast?.("Impossible de préparer le journal à exporter.");
+            const date = new Date(now()).toISOString().slice(0, 10);
+            if (!visible()) return;
+            const saving = offer({ filename: `midnightcord_moderation_${date}.txt`, data: bytes });
+            // Sunbird copies the text before opening the native save dialog.
+            bytes.fill(0);
+            bytes = undefined;
+            const result = await saving;
+            if (result === "cancelled" || !await verified()) return;
+            if (result === "saved") ui.toast?.("Journal de modération exporté.");
+            else if (result === "exists") ui.toast?.("Ce fichier existe déjà. Choisis un autre nom.");
+            else ui.toast?.("Impossible d’enregistrer le journal avec le sélecteur Sunbird.");
+        } catch { if (visible()) ui.toast?.("Impossible d’exporter le journal de modération."); }
+        finally {
+            bytes?.fill(0);
+            exportInFlight = false;
+        }
+    }
+
     function render(expected: Journal, requestedPage: number) {
         if (!current(expected)) return;
         close();
@@ -272,9 +314,12 @@ export function registerEventLogsModeration(host: Host, now = Date.now) {
         const go = async (target: number) => {
             if (visible() && await authorized(expected) && visible()) render(expected, target);
         };
-        const buttons: Button[] = [{ label: "Actualiser depuis Discord", onPress() { if (visible()) void load(expected.scope, visible); } }];
+        const buttons: Button[] = [{ label: "Actualiser depuis Discord", onPress() {
+            if (visible() && !exportInFlight) void load(expected.scope, visible);
+        } }];
         if (page > 0) buttons.push({ label: "Plus récents", onPress() { void go(page - 1); } });
         if (start + pageSize < expected.entries.length) buttons.push({ label: "Plus anciens", onPress() { void go(page + 1); } });
+        if (offer && expected.entries.length) buttons.push({ label: exportTitle, onPress() { void exportSummary(expected, visible); } });
         sections.push({ type: "buttons", buttons });
         try {
             const shown = open({ title, sections, onClose() { if (view === ticket) view = undefined; } });
