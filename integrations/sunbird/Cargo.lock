@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "midnightcord-voice-channel-log"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "sunbird-sdk 0.8.4",
 ]

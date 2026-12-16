@@ -6,17 +6,17 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
-    fmt::Write,
     hash::{Hash, Hasher},
     rc::Rc,
 };
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+use crate::avatar::AvatarPage;
 use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::private_call::{Observation, Peer, Pending};
 use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, sound_url, soundboard_event};
 use crate::view::{
-    CLEAR, CLOSE, DIALOG, OLDER, Press, RECENT, SOUNDS, SoundAction, SoundRequest, TAG_COUNT,
+    CLEAR, CLOSE, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, SOUNDS, SoundAction, SoundRequest, TAG_COUNT,
     ViewToken, last_page, page_entries, page_press, sound_actions, sound_choice, sound_rows,
 };
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
@@ -30,7 +30,7 @@ use sunbird::plugin::{
     stores::{Cell, sql},
     types::Place,
     ui::{
-        Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize,
+        Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, Image,
         MenuAction, MenuTarget, Mounted, Node, Panel, PanelButton, Space, Stack, Text, TextStyle,
         UiError, UserPanel, add_menu_action, add_user_panel, choose, copy, current_place, mount, open_dialog, toast,
     },
@@ -46,6 +46,7 @@ const GUILD_ROSTER: u32 = 6;
 const PRIVATE_CALL: u32 = 7;
 const READ_BLOCKED: u32 = 1;
 const READ_PRIVATE: u32 = 2;
+const READ_AVATARS: u32 = 3;
 const FIRST_PANEL_TAG: u32 = 10;
 const OPEN_KEY: &str = "openVoiceChannelLog";
 const LOG_TITLE: &str = "Journal vocal";
@@ -126,8 +127,11 @@ enum Surface {
 
 struct LogDialog {
     _mounted: Mounted,
+    root: Node,
     title: Node,
-    text: Node,
+    history: Node,
+    actions: Node,
+    avatars: AvatarPage,
     recent: Node,
     older: Node,
     sounds: Node,
@@ -145,14 +149,15 @@ fn dialog_button(label: &str, style: ButtonStyle, disabled: bool) -> Component {
 }
 
 impl LogDialog {
-    fn open(tag: u32, content: &Panel) -> Result<Self, UiError> {
+    fn open(tag: u32, content: &Panel, journal: &Journal, blocked_ready: bool) -> Result<Self, UiError> {
         let root = Node::create(tag + DIALOG, &Component::Column(Stack {
             gap: Space::Sm, align: Align::Stretch, wrap: false,
         }))?;
         let title = Node::create(tag + DIALOG, &Self::page_label(content))?;
-        let text = Node::create(tag + DIALOG, &dialog_text(content.subtitle.clone(), TextStyle::Body))?;
+        let avatars = AvatarPage::default();
+        let history = Self::history(tag + DIALOG, journal, 0, blocked_ready, &avatars)?;
         root.insert(&title, None);
-        root.insert(&text, None);
+        root.insert(&history, None);
 
         let actions = Node::create(tag + DIALOG, &Component::Row(Stack {
             gap: Space::Sm, align: Align::Center, wrap: true,
@@ -174,7 +179,36 @@ impl LogDialog {
             subtitle: None,
             size: DialogSize::Medium,
         }, &root, None)?;
-        Ok(Self { _mounted: mounted, title, text, recent, older, sounds, clear })
+        Ok(Self { _mounted: mounted, root, title, history, actions, avatars, recent, older, sounds, clear })
+    }
+
+    fn history(tag: u32, journal: &Journal, index: usize, blocked_ready: bool, avatars: &AvatarPage) -> Result<Node, UiError> {
+        let history = Node::create(tag, &Component::Column(Stack {
+            gap: Space::Sm, align: Align::Stretch, wrap: false,
+        }))?;
+        let mut entries = page_entries(journal, index).peekable();
+        let empty = entries.peek().is_none();
+        for entry in entries {
+            let row = Node::create(tag, &Component::Row(Stack {
+                gap: Space::Sm, align: Align::Center, wrap: true,
+            }))?;
+            let picture = avatars.urls.get(&entry.user).and_then(|url| {
+                Node::create(tag, &Component::Image(Image { url: url.clone(), width: 28, height: 28 })).ok()
+            });
+            let marker = match picture {
+                Some(image) => image,
+                None => Node::create(tag, &dialog_text(avatar::initials(entry.name.as_deref()), TextStyle::Label))?,
+            };
+            let label = Node::create(tag, &dialog_text(entry_label(entry, false), TextStyle::Body))?;
+            row.insert(&marker, None);
+            row.insert(&label, None);
+            history.insert(&row, None);
+        }
+        if let Some(notice) = history_notice(blocked_ready, empty) {
+            let status = Node::create(tag, &dialog_text(notice.to_owned(), TextStyle::Muted))?;
+            history.insert(&status, None);
+        }
+        Ok(history)
     }
 
     fn page_label(content: &Panel) -> Component {
@@ -186,9 +220,14 @@ impl LogDialog {
         content.buttons.iter().any(|button| button.tag == tag)
     }
 
-    fn update(&self, tag: u32, content: &Panel) {
+    fn update(&mut self, tag: u32, content: &Panel, journal: &Journal, index: usize, blocked_ready: bool) {
         let _ = self.title.update(&Self::page_label(content));
-        let _ = self.text.update(&dialog_text(content.subtitle.clone(), TextStyle::Body));
+        let history = Self::history(tag + DIALOG, journal, index, blocked_ready, &self.avatars);
+        self.root.remove(&self.history);
+        if let Ok(history) = history {
+            self.root.insert(&history, Some(&self.actions));
+            self.history = history;
+        }
         let _ = self.recent.update(&dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)));
         let _ = self.older.update(&dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)));
         let _ = self.sounds.update(&dialog_button(SOUND_TITLE, ButtonStyle::Secondary, !Self::has_action(content, tag + SOUNDS)));
@@ -208,13 +247,6 @@ impl LogHandle {
             Self::Dialog(_) => Surface::Dialog,
         }
     }
-
-    fn update(&self, tag: u32, content: &Panel) {
-        match self {
-            Self::Panel(panel) => panel.update(Some(content)),
-            Self::Dialog(dialog) => dialog.update(tag, content),
-        }
-    }
 }
 
 struct LogView {
@@ -230,6 +262,14 @@ struct LogView {
 }
 
 impl LogView {
+    fn paint(&mut self, journal: &Journal) {
+        let content = render_log(journal, self.index, self.first_tag, self.blocked_ready, self.sound_enabled);
+        match &mut self.handle {
+            LogHandle::Panel(panel) => panel.update(Some(&content)),
+            LogHandle::Dialog(dialog) => dialog.update(self.first_tag, &content, journal, self.index, self.blocked_ready),
+        }
+    }
+
     fn cancel_sound(&mut self) {
         if self.sound.take().is_some() {
             self.pending = false;
@@ -303,6 +343,7 @@ struct State {
     tried_header: bool,
     view: Option<LogView>,
     next_view_tag: u32,
+    next_avatar_ticket: u64,
     journal: Journal,
     filters: Option<Filters>,
     ignore_blocked: bool,
@@ -420,12 +461,55 @@ impl State {
         if cancel_sound && let Some(view) = &mut self.view {
             view.cancel_sound();
         }
-        if let Some(view) = &mut self.view && (view.revision != revision || view.blocked_ready != blocked_ready || view.sound_enabled != sound_enabled) {
+        if let Some(view) = &mut self.view {
+            let mut paint = view.revision != revision || view.blocked_ready != blocked_ready || view.sound_enabled != sound_enabled;
             view.index = view.index.min(last_page(self.journal.entries().count()));
-            view.handle.update(view.first_tag, &render_log(&self.journal, view.index, view.first_tag, blocked_ready, sound_enabled));
+            if let LogHandle::Dialog(dialog) = &mut view.handle {
+                let users = if blocked_ready && host::foreground_user() == account {
+                    avatar::visible_users(&self.journal, view.index)
+                } else {
+                    BTreeSet::new()
+                };
+                if dialog.avatars.follow(users) {
+                    paint = true;
+                    if !dialog.avatars.users.is_empty()
+                        && let Some(ticket) = self.next_avatar_ticket.checked_add(1)
+                    {
+                        self.next_avatar_ticket = ticket;
+                        dialog.avatars.pending = Some(ticket);
+                        host::defer(READ_AVATARS, ticket);
+                    }
+                }
+            }
             view.revision = revision;
             view.blocked_ready = blocked_ready;
             view.sound_enabled = sound_enabled;
+            if paint { view.paint(&self.journal); }
+        }
+    }
+
+    fn avatar_request(&self, account: Option<u64>, ticket: u64) -> Option<(Scope, BTreeSet<u64>)> {
+        let view = self.view.as_ref()?;
+        let LogHandle::Dialog(dialog) = &view.handle else { return None };
+        let scope = view.scope;
+        if dialog.avatars.pending != Some(ticket) || account != Some(scope.account)
+            || host::foreground_user() != account || self.journal.room(account) != Some(scope.room)
+            || (scope.room.guild.is_none() && !selected(scope.room)) || !self.blocked_ready()
+            || dialog.avatars.users != avatar::visible_users(&self.journal, view.index)
+        {
+            return None;
+        }
+        Some((scope, dialog.avatars.users.clone()))
+    }
+
+    fn finish_avatars(&mut self, account: Option<u64>, ticket: u64, urls: BTreeMap<u64, String>) {
+        if self.avatar_request(account, ticket).is_none() {
+            return;
+        }
+        if let Some(view) = &mut self.view && let LogHandle::Dialog(dialog) = &mut view.handle
+            && dialog.avatars.finish(ticket, urls)
+        {
+            view.paint(&self.journal);
         }
     }
 
@@ -443,7 +527,7 @@ impl State {
         let content = render_log(&self.journal, 0, first_tag, blocked_ready, sound_enabled);
         let handle = match surface {
             Surface::Panel => LogHandle::Panel(add_user_panel(Some(&content))?),
-            Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content)?),
+            Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content, &self.journal, blocked_ready)?),
         };
         self.view = Some(LogView {
             first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, sound_enabled,
@@ -461,7 +545,7 @@ impl State {
             Some(Press::Page(index)) if index != view.index => {
                 view.cancel_sound();
                 view.index = index;
-                view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready, view.sound_enabled));
+                view.paint(&self.journal);
             }
             Some(Press::Clear(request)) if !view.pending && self.journal.entries().next().is_some()
                 && (request.scope.room.guild.is_some() || selected(request.scope.room)) =>
@@ -587,11 +671,11 @@ fn report_sound_result(result: SoundResult) {
     }
 }
 
-fn write_entry(text: &mut String, entry: &Entry) {
+fn entry_label(entry: &Entry, compact: bool) -> String {
     let seconds = entry.elapsed_ms / 1_000;
     let time = if seconds < 60_000 { format!("{:02}:{:02}", seconds / 60, seconds % 60) } else { "999m+".to_owned() };
     let name = match &entry.name {
-        Some(name) => {
+        Some(name) if compact => {
             let mut chars = name.chars();
             let mut short: String = chars.by_ref().take(11).collect();
             if let Some(last) = chars.next() {
@@ -599,6 +683,7 @@ fn write_entry(text: &mut String, entry: &Entry) {
             }
             short
         }
+        Some(name) => name.clone(),
         None => format!("Membre {:04}", entry.user % 10_000),
     };
     let action = match entry.action {
@@ -619,21 +704,23 @@ fn write_entry(text: &mut String, entry: &Entry) {
         Action::Stream(false) => "Partage arrêté",
         Action::Soundboard(_) => "Son du soundboard",
     };
-    if !text.is_empty() { text.push('\n'); }
-    let _ = write!(text, "{time} {name} · {action}");
+    format!("{time} {name} · {action}")
+}
+
+fn history_notice(blocked_ready: bool, empty: bool) -> Option<&'static str> {
+    if !blocked_ready {
+        Some("Liste de blocage en cours de vérification ou indisponible.")
+    } else {
+        empty.then_some("Aucun événement confirmé")
+    }
 }
 
 fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bool, sound_enabled: bool) -> Panel {
     let last = last_page(journal.entries().count());
-    let mut subtitle = String::new();
-    for entry in page_entries(journal, index) {
-        write_entry(&mut subtitle, entry);
-    }
-    if !blocked_ready {
+    let mut subtitle = page_entries(journal, index).map(|entry| entry_label(entry, true)).collect::<Vec<_>>().join("\n");
+    if let Some(notice) = history_notice(blocked_ready, subtitle.is_empty()) {
         if !subtitle.is_empty() { subtitle.push('\n'); }
-        subtitle.push_str("Liste de blocage en cours de vérification ou indisponible.");
-    } else if subtitle.is_empty() {
-        subtitle = "Aucun événement confirmé".to_owned();
+        subtitle.push_str(notice);
     }
     let mut buttons = Vec::new();
     let button = |action, label: &str| PanelButton { tag: first_tag + action, label: label.to_owned(), icon: None, active: false };
@@ -952,6 +1039,27 @@ async fn load_blocked(account: u64) -> Option<BTreeSet<u64>> {
     }))
 }
 
+async fn load_avatars(scope: Scope, users: BTreeSet<u64>) -> BTreeMap<u64, String> {
+    fn hash(cell: &Cell) -> Option<&str> {
+        match cell {
+            Cell::Text(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    let guild = scope.room.guild;
+    let mut args = vec![scope.account.to_string(), guild.map(|id| id.to_string()).unwrap_or_default()];
+    args.extend(users.iter().take(EVENTS_PER_PAGE).map(u64::to_string));
+    args.resize(2 + EVENTS_PER_PAGE, String::new());
+    let Ok(result) = sql(include_str!("avatars.sql").to_owned(), args).await else { return BTreeMap::new() };
+    result.rows.iter().take(EVENTS_PER_PAGE).filter_map(|row| {
+        let [Cell::Text(id), member_avatar, user_avatar] = row.as_slice() else { return None };
+        let user: u64 = id.parse().ok()?;
+        if !users.contains(&user) { return None; }
+        avatar::url(guild, user, hash(member_avatar), hash(user_avatar)).map(|url| (user, url))
+    }).collect()
+}
+
 fn update(change: impl FnOnce(&mut State, Option<u64>)) {
     let account = current_account();
     STATE.with_borrow_mut(|state| {
@@ -990,7 +1098,7 @@ struct MidnightcordVoiceChannelLog;
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
     min_sunbird: "2026.12.16.1509",
-    version: "0.1.4",
+    version: "0.1.5",
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {
@@ -1106,6 +1214,12 @@ impl Plugin for MidnightcordVoiceChannelLog {
     }
 
     async fn deferred(tag: u32, ticket: u64) {
+        if tag == READ_AVATARS {
+            let Some((scope, users)) = STATE.with_borrow(|state| state.avatar_request(current_account(), ticket)) else { return };
+            let avatars = load_avatars(scope, users).await;
+            update(|state, account| state.finish_avatars(account, ticket, avatars));
+            return;
+        }
         if tag == READ_PRIVATE {
             let Some((scope, count)) = STATE.with_borrow(|state| state.private.begin(ticket)) else { return };
             if current_account() != Some(scope.account) || !selected(scope.room) {

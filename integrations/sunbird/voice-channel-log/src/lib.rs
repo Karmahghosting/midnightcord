@@ -4,6 +4,8 @@
  */
 
 #[cfg(any(test, target_arch = "wasm32"))]
+mod avatar;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod blocked_users;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod journal;
