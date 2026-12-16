@@ -12,7 +12,7 @@ La suite JavaScript fournit des filtres, des aperçus et l’export des mentions
 
 Active **Autoriser un journal local de mes relations Discord**, puis sélectionne **Journal de mes relations Discord** dans les réglages de Midnightcord EventLogs. Confirme pour commencer le suivi du compte affiché.
 
-Quand le client fournit les événements des relations à Sunbird, le journal affiche les ajouts et retraits vérifiés d’amis, de demandes et de blocages. Les filtres **Amis**, **Demandes** et **Blocages** sont disponibles dans la même fenêtre. Les 48 dernières entrées restent en mémoire pendant 30 minutes. **Arrêter et effacer** ou un changement de compte ferme la session.
+Quand le client fournit les événements des relations à Sunbird, le journal affiche les ajouts et retraits vérifiés d’amis, de demandes et de blocages. Les filtres **Amis**, **Demandes** et **Blocages** sont disponibles dans la même fenêtre. **Copier l’identifiant** place l’identifiant du contact de la ligne choisie dans le presse-papiers tant que cette entrée est encore dans le journal. Les 48 dernières entrées restent en mémoire pendant 30 minutes. **Arrêter et effacer** ou un changement de compte ferme la session.
 
 ## Exclusions temporaires
 

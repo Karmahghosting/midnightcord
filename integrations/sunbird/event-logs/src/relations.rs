@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::{Rc, Weak};
 
 pub(crate) const MAX_RELATIONS: usize = 1_500;
 pub(crate) const MAX_ENTRIES: usize = 48;
@@ -46,12 +47,17 @@ pub(crate) struct Journal {
     baseline: BTreeMap<u64, Relation>,
     pending: BTreeMap<u64, u64>,
     revision: u64,
-    pub(crate) entries: VecDeque<Entry>,
+    pub(crate) entries: VecDeque<Rc<Entry>>,
 }
 
 impl Journal {
     pub(crate) fn new(baseline: BTreeMap<u64, Relation>) -> Self {
         Self { baseline, pending: BTreeMap::new(), revision: 0, entries: VecDeque::new() }
+    }
+
+    pub(crate) fn displayed_user(&self, displayed: &Weak<Entry>) -> Option<u64> {
+        let entry = displayed.upgrade()?;
+        self.entries.iter().any(|retained| Rc::ptr_eq(retained, &entry)).then_some(entry.user)
     }
 
     pub(crate) fn begin(&mut self, user: u64, change: &Change) -> Option<u64> {
@@ -88,7 +94,7 @@ impl Journal {
             _ => return,
         };
         if let Some(relation) = relation {
-            self.entries.push_front(Entry { user, relation, removed, at });
+            self.entries.push_front(Rc::new(Entry { user, relation, removed, at }));
             self.entries.truncate(MAX_ENTRIES);
         }
     }
@@ -137,5 +143,41 @@ mod tests {
         assert_eq!(journal.entries.len(), 48);
         assert_eq!(journal.entries.front().unwrap().user, 64);
         assert_eq!(journal.entries.back().unwrap().user, 17);
+    }
+
+    #[test]
+    fn copying_uses_the_rendered_row_even_after_another_contact_moves_its_position() {
+        let mut journal = Journal::new(BTreeMap::new());
+        for user in 1..=8 {
+            let token = journal.begin(user, &Change::Added(Kind::Friend)).unwrap();
+            journal.apply(user, token, Change::Added(Kind::Friend), user, Some((1, Some(friend()))));
+        }
+        let selected = Rc::downgrade(&journal.entries[6]);
+        let token = journal.begin(9, &Change::Added(Kind::Friend)).unwrap();
+        journal.apply(9, token, Change::Added(Kind::Friend), 9, Some((1, Some(friend()))));
+        assert_eq!(journal.entries[6].user, 3);
+        assert_eq!(journal.displayed_user(&selected), Some(2));
+    }
+
+    #[test]
+    fn a_replacement_with_identical_data_and_a_dropped_row_cannot_keep_a_copy_action_valid() {
+        let mut journal = Journal::new(BTreeMap::new());
+        let token = journal.begin(17, &Change::Added(Kind::Friend)).unwrap();
+        journal.apply(17, token, Change::Added(Kind::Friend), 100, Some((1, Some(friend()))));
+        let old = Rc::clone(journal.entries.front().unwrap());
+        let displayed = Rc::downgrade(&old);
+        assert_eq!(journal.displayed_user(&displayed), Some(17));
+        let mut replacement = Journal::new(BTreeMap::new());
+        let token = replacement.begin(17, &Change::Added(Kind::Friend)).unwrap();
+        replacement.apply(17, token, Change::Added(Kind::Friend), 100, Some((1, Some(friend()))));
+        assert_eq!(replacement.entries.front(), Some(&old));
+        assert_eq!(replacement.displayed_user(&displayed), None);
+        for user in 100..100 + MAX_ENTRIES as u64 {
+            let token = journal.begin(user, &Change::Added(Kind::Friend)).unwrap();
+            journal.apply(user, token, Change::Added(Kind::Friend), user, Some((1, Some(friend()))));
+        }
+        assert_eq!(journal.displayed_user(&displayed), None);
+        drop(old);
+        assert!(displayed.upgrade().is_none());
     }
 }

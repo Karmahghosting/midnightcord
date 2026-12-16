@@ -2,6 +2,7 @@
 
 use std::cell::{Cell as LocalCell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
 
 use crate::{
     plugin::exports::sunbird::plugin::ui_handler::Event,
@@ -12,9 +13,9 @@ use crate::{
         settings::{Kind as SettingKind, Spec, SwitchSpec, Value, get},
         stores::{Cell, sql},
         ui::{Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, Mounted,
-            Node, Space, Stack, Text, TextStyle, UiError, choose, open_dialog, toast},
+            Node, Space, Stack, Text, TextStyle, UiError, choose, copy, open_dialog, toast},
     },
-    relations::{Change, Journal, Kind, MAX_RELATIONS, Relation},
+    relations::{Change, Entry, Journal, Kind, MAX_RELATIONS, Relation},
     timeline::Event as TimelineEvent,
     timestamp::current_civil_time,
 };
@@ -34,6 +35,9 @@ const REFRESH: u32 = 3;
 const STOP: u32 = 4;
 const FILTER_OFFSET: u32 = 5;
 const FILTER_END: u32 = FILTER_OFFSET + GROUPS.len() as u32 - 1;
+const COPY_OFFSET: u32 = FILTER_END + 1;
+const COPY_END: u32 = COPY_OFFSET + PAGE_SIZE as u32 - 1;
+const PANEL_TAGS: u32 = COPY_END + 1;
 const NONE: &str = "Aucun changement confirmé pour cette sélection.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,9 @@ struct Session {
 struct Panel {
     tag: u32,
     page: usize,
+    ticket: u64,
+    // Keep button targets tied to the rendered rows without retaining evicted entries.
+    rows: Vec<Weak<Entry>>,
     _mount: Mounted,
 }
 
@@ -107,14 +114,16 @@ pub(super) fn timeline(owner: u64, entries: &mut Vec<TimelineEvent>) {
     if verified != owner { return; }
     SESSION.with_borrow(|slot| {
         if let Some(session) = slot.as_ref().filter(|session| session.ticket == ticket) {
-            entries.extend(session.journal.entries.iter().cloned().map(|entry| TimelineEvent::Relationship(ticket, entry)));
+            entries.extend(session.journal.entries.iter().map(|entry| TimelineEvent::Relationship(ticket, entry.as_ref().clone())));
         }
     });
 }
 
-pub(super) fn timeline_current(owner: u64, ticket: u64, entry: &crate::relations::Entry) -> bool {
+pub(super) fn timeline_current(owner: u64, ticket: u64, entry: &Entry) -> bool {
     current(Some(ticket)).is_some_and(|(active, _, _)| active == owner)
-        && SESSION.with_borrow(|slot| slot.as_ref().is_some_and(|session| session.journal.entries.contains(entry)))
+        && SESSION.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|session| session.journal.entries.iter().any(|retained| retained.as_ref() == entry))
+        })
 }
 
 fn current(get_ticket: Option<u64>) -> Option<(u64, u64, u64)> {
@@ -173,16 +182,16 @@ fn button(tag: u32, label: &str, active: bool) -> Result<Node, UiError> {
 
 fn show(page: usize) {
     let Some((_, ticket, _)) = current(None) else { return; };
-    let Some((group, entries)) = SESSION.with_borrow(|slot| {
+    let Some((group, pages, page, entries)) = SESSION.with_borrow(|slot| {
         let session = slot.as_ref()?;
-        let entries = session.journal.entries.iter().filter(|entry| session.group.accepts(entry.relation.kind))
-            .cloned().collect::<Vec<_>>();
-        Some((session.group, entries))
+        let visible = session.journal.entries.iter().filter(|entry| session.group.accepts(entry.relation.kind));
+        let pages = visible.clone().count().div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let entries = visible.skip(page * PAGE_SIZE).take(PAGE_SIZE).cloned().collect::<Vec<_>>();
+        Some((session.group, pages, page, entries))
     }) else { return; };
-    let pages = entries.len().div_ceil(PAGE_SIZE).max(1);
-    let page = page.min(pages - 1);
     let tag = NEXT_TAG.get();
-    let Some(next) = tag.checked_add(16).filter(|next| *next < SIGNAL) else { return; };
+    let Some(next) = tag.checked_add(PANEL_TAGS).filter(|next| *next < SIGNAL) else { return; };
     NEXT_TAG.set(next);
     PANEL.take();
     let mount = (|| {
@@ -195,11 +204,14 @@ fn show(page: usize) {
         if entries.is_empty() {
             root.insert(&line(tag, NONE.to_owned(), TextStyle::Muted)?, None);
         }
-        for entry in entries.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+        for (index, entry) in entries.iter().enumerate() {
             let time = current_civil_time(entry.at, 0).map(|time| format!("{time} UTC")).unwrap_or_default();
             let user = entry.relation.name.clone().unwrap_or_else(|| entry.user.to_string());
             let label = entry.relation.kind.label(entry.removed);
-            root.insert(&line(tag, format!("{label} · {user} · {time}"), TextStyle::Body)?, None);
+            let row = Node::create(tag, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: true }))?;
+            row.insert(&line(tag, format!("{label} · {user} · {time}"), TextStyle::Body)?, None);
+            row.insert(&button(tag + COPY_OFFSET + index as u32, "Copier l’identifiant", false)?, None);
+            root.insert(&row, None);
         }
         let controls = Node::create(tag, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: true }))?;
         if page > 0 { controls.insert(&button(tag + PREVIOUS, "Précédent", false)?, None); }
@@ -213,7 +225,9 @@ fn show(page: usize) {
         }, &root, None)
     })();
     match mount {
-        Ok(dialog) if current(Some(ticket)).is_some() => PANEL.set(Some(Panel { tag, page, _mount: dialog })),
+        Ok(dialog) if current(Some(ticket)).is_some() => PANEL.set(Some(Panel {
+            tag, page, ticket, rows: entries.iter().map(Rc::downgrade).collect(), _mount: dialog,
+        })),
         Ok(_) => {}
         Err(_) => toast("Impossible d’afficher le journal des relations."),
     }
@@ -305,12 +319,13 @@ pub(crate) async fn observe(payload: &Payload) {
 }
 
 pub(crate) fn ui_event(tag: u32, event: Event) {
-    let Some((offset, page)) = PANEL.with_borrow(|slot| {
+    let Some((offset, page, ticket, displayed)) = PANEL.with_borrow(|slot| {
         let panel = slot.as_ref()?;
-        let offset = tag.checked_sub(panel.tag).filter(|offset| *offset < 16)?;
-        Some((offset, panel.page))
+        let offset = tag.checked_sub(panel.tag).filter(|offset| *offset < PANEL_TAGS)?;
+        let displayed = offset.checked_sub(COPY_OFFSET).and_then(|index| panel.rows.get(index as usize)).cloned();
+        Some((offset, panel.page, panel.ticket, displayed))
     }) else { return; };
-    if current(None).is_none() { return; }
+    if current(Some(ticket)).is_none() { return; }
     if offset == 0 && matches!(&event, Event::Dismissed) { PANEL.take(); }
     if !matches!(&event, Event::Press) { return; }
     match offset {
@@ -325,6 +340,12 @@ pub(crate) fn ui_event(tag: u32, event: Event) {
                 });
                 show(0);
             }
+        }
+        COPY_OFFSET..=COPY_END => {
+            let Some(displayed) = displayed else { return; };
+            let Some(user) = SESSION.with_borrow(|slot| slot.as_ref()?.journal.displayed_user(&displayed)) else { return; };
+            copy(&user.to_string());
+            toast("Identifiant copié.");
         }
         _ => {}
     }
