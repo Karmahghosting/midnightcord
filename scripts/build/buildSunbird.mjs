@@ -548,11 +548,15 @@ if (restoreJson) {
     if (wasm) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
         const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
-        const { names, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3), {
+        const { names, companions, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3), {
             localVoiceIntent: values["wasm-voice-intent"] === true
         });
         wasmComponents = names;
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
+        desktopSuite.define.MIDNIGHTCORD_SUNBIRD_COMPANION_MODULES = JSON.stringify(companions.map(({ id }) => id));
+        for (const { id, sha256 } of companions) {
+            desktopSuite.sidecarDeclarations.push("// @companion-settings " + wasmSettingsSuite + " " + id + " " + sha256);
+        }
         for (const { id, sha256, writable, syncable } of settingsSidecars) {
             const peer = wasmSettingsSuite + " " + id + " " + sha256;
             desktopSuite.sidecarDeclarations.push("// @sidecar-read " + peer);

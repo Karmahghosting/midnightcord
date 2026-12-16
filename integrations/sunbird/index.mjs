@@ -104,7 +104,8 @@ const textReplaceExemptChannels = new Set(["1102784112584040479", "1419347113745
 const classicPluginNames = new Map(portableSettingFields.filter(field => field.option === "enabled")
     .map(({ key, plugin }) => [key, plugin]));
 
-export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion, nativeImageViewer) {
+export function startMidnightcord(host, preferences = {}, nativeEntropy = null, enableNativeGifSharing = false, registerDesktopTools, installedVersion,
+    nativeImageViewer, companionModules) {
     if (typeof host?.ui?.addComposerButton !== "function"
         || typeof host.ui.openPage !== "function"
         || typeof host.ui.addMessageAction !== "function"
@@ -596,6 +597,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
         classicNameFor(module) { return classicPluginNames.get(moduleStates.get(module)?.setting); },
         locale,
         toggleFor: moduleToggle,
+        companionModules,
         packedShortcuts: compactMode?.packedShortcuts,
         subscribePackedCount: compactMode?.subscribePackedCount
     });

@@ -293,7 +293,7 @@ struct MidnightcordCustomFolderIcons;
     platform: "desktop",
     grants: [],
     description: "Personnalise les icônes des dossiers de serveurs repliés avec des PNG Discord.",
-    version: "0.1.9",
+    version: "0.1.10",
     author: "Midnightcord, port de CustomFolderIcons par sadan",
     enabled: false,
     min_sunbird: "2026.12.13.2208",

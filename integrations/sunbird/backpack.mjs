@@ -27,6 +27,8 @@ const orders = [
 const cataloguePageSize = 12;
 const maxSearchLength = 96;
 const unsafeSearch = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
+const companionPrefix = "Midnightcord-";
+const companionStatus = { enabled: "enabled", disabled: "disabled", unsupported: "pluginUnsupported", failed: "pluginFailed" };
 
 function searchKey(value) {
     return value.normalize("NFKD").replace(/\p{M}/gu, "").trim().toLowerCase();
@@ -45,6 +47,24 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
     const accountLocation = sunbirdAccountLocation(host);
     const usesForegroundUser = typeof host.discord?.foregroundUser === "function";
     const supportsRevocablePages = typeof host.ui.openRevocablePage === "function";
+    const companionModules = Array.isArray(management?.companionModules) ? management.companionModules : [];
+    const companions = new Set(companionModules.filter(id =>
+        typeof id === "string" && /^Midnightcord-[A-Za-z][A-Za-z0-9-]{0,80}(?![\s\S])/u.test(id)));
+
+    function installedCompanions() {
+        if (!companions.size || typeof host.ui.companionPluginStates !== "function") return [];
+        try {
+            const states = host.ui.companionPluginStates();
+            if (!states || typeof states !== "object") return [];
+            return [...companions].flatMap(id => {
+                if (!Object.hasOwn(states, id)) return [];
+                const status = states[id];
+                if (typeof status !== "string" || !Object.hasOwn(companionStatus, status)) return [];
+                const enabled = status === "enabled" ? true : status === "disabled" ? false : undefined;
+                return [{ module: { title: id.slice(companionPrefix.length) + " · Rust", companion: id }, enabled, status }];
+            });
+        } catch { return []; }
+    }
 
     function updateComposer() {
         try {
@@ -193,6 +213,7 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const query = catalogueSearch && catalogue ? view.query ?? "" : "";
         const search = query ? searchKey(query).split(/\s+/u) : [];
         const entries = modules.map(module => ({ module, enabled: catalogue ? readModuleState?.(module) : undefined }));
+        if (catalogue && fromSettings && revocable) entries.push(...installedCompanions());
         const matches = catalogue ? entries.filter(({ module, enabled }) => {
             if (view.filter !== "all" && enabled !== (view.filter === "enabled")) return false;
             if (!search.length) return true;
@@ -211,10 +232,11 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
         const shown = catalogueSearch && catalogue
             ? matches.slice(currentPage * cataloguePageSize, (currentPage + 1) * cataloguePageSize) : matches;
         const packedButtons = [];
-        const sections = shown.flatMap(({ module, enabled }) => {
-            const { title, description } = module;
+        const sections = shown.flatMap(({ module, enabled, status }) => {
+            const { title, description, companion } = module;
             const sections = [];
-            const state = catalogue && typeof enabled === "boolean" ? label(enabled ? "enabled" : "disabled") : "";
+            const state = status ? label(companionStatus[status])
+                : catalogue && typeof enabled === "boolean" ? label(enabled ? "enabled" : "disabled") : "";
             const detail = [description, state].filter(Boolean).join("\n");
             const buttons = [];
             for (const button of (fromSettings || compactHome && catalogue ? [] : module.buttons ?? [])) {
@@ -228,7 +250,10 @@ export function registerBackpack(host, modules, stealth, readModuleState, manage
                 type: "buttons", title: detail ? undefined : title,
                 buttons
             });
-            const toggle = fromSettings && typeof enabled === "boolean" ? management?.toggleFor?.(module) : undefined;
+            if (companion && status !== "unsupported") sections.push({ type: "buttons", buttons: [{
+                label: label("openPluginSettings"), companionPlugin: companion
+            }] });
+            const toggle = !companion && fromSettings && typeof enabled === "boolean" ? management?.toggleFor?.(module) : undefined;
             if (typeof toggle === "function") sections.push({ type: "buttons", buttons: [{
                 label: label(enabled ? "disable" : "enable") + " " + title,
                 onPress() {

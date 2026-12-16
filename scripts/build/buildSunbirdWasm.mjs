@@ -78,31 +78,49 @@ function validateCoordinator(coordinator) {
     }
 }
 
-export function addSettingsShare(core, coordinator, id) {
-    validateCoordinator(coordinator);
-    const provider = providersByArtifact.get(id + ".wasm");
-    if (!provider) throw new Error("Composant de partage Sunbird inconnu.");
+function enrichManifest(core, declarations) {
     const { start, end, sectionPrefix, data } = oneManifest(core);
     let text, manifest;
     try { text = utf8.decode(data); manifest = JSON.parse(text); } catch { throw manifestError(); }
-    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || Object.hasOwn(manifest, "settings-share")
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)
+        || Object.keys(declarations).some(key => Object.hasOwn(manifest, key))
         || typeof manifest.description !== "string" || typeof manifest.version !== "string" || typeof manifest.author !== "string"
         || !Array.isArray(manifest.platform) || !manifest.platform.length || !manifest.platform.every(variant => typeof variant === "string")) {
         throw manifestError();
     }
+    const closing = text.lastIndexOf("}");
+    const additions = JSON.stringify(declarations).slice(1, -1);
+    const updatedManifest = Buffer.from(text.slice(0, closing) + "," + additions + text.slice(closing));
+    if (updatedManifest.length > maxManifestBytes) throw manifestError();
+    const section = Buffer.concat([Buffer.from([0]), writeU32(sectionPrefix.length + updatedManifest.length), sectionPrefix, updatedManifest]);
+    return { core: Buffer.concat([core.subarray(0, start), section, core.subarray(end)]), manifest: updatedManifest };
+}
 
-    const share = {
+function shareSettings(coordinator, provider) {
+    return {
         suite: wasmSettingsSuite, coordinator,
         keys: provider.fields.map(({ option, kind, integerOnly, writable, syncable }) => ({
             key: option, kind, ...(integerOnly && { "integer-only": true }),
             ...(writable && { write: true }), ...(writable && syncable && { sync: true })
         }))
     };
-    const closing = text.lastIndexOf("}");
-    const updatedManifest = Buffer.from(text.slice(0, closing) + ',"settings-share":' + JSON.stringify(share) + text.slice(closing));
-    if (updatedManifest.length > maxManifestBytes) throw manifestError();
-    const section = Buffer.concat([Buffer.from([0]), writeU32(sectionPrefix.length + updatedManifest.length), sectionPrefix, updatedManifest]);
-    return { core: Buffer.concat([core.subarray(0, start), section, core.subarray(end)]), manifest: updatedManifest };
+}
+
+export function addSettingsShare(core, coordinator, id) {
+    validateCoordinator(coordinator);
+    const provider = providersByArtifact.get(id + ".wasm");
+    if (!provider) throw new Error("Composant de partage Sunbird inconnu.");
+    return enrichManifest(core, { "settings-share": shareSettings(coordinator, provider) });
+}
+
+export function addCompanionSettings(core, coordinator, id) {
+    validateCoordinator(coordinator);
+    validateCoordinator(id);
+    const provider = providersByArtifact.get(id + ".wasm");
+    return enrichManifest(core, {
+        "companion-settings": { suite: wasmSettingsSuite, coordinator },
+        ...(provider && { "settings-share": shareSettings(coordinator, provider) })
+    });
 }
 
 function run(root, command, args, capture = false) {
@@ -168,16 +186,17 @@ export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = f
 
     await mkdir(output, { recursive: true });
     const staging = await mkdtemp(join(output, ".sunbird-wasm-"));
-    const stagedCore = join(staging, "settings-share.core.wasm");
+    const stagedCore = join(staging, "declared-companion.core.wasm");
     const settingsSidecars = [];
+    const companions = [];
     try {
         for (const name of names) {
             const component = join(staging, name);
             let core = compiled.get(name);
             let expected;
             const provider = providersByArtifact.get(name);
-            if (coordinator !== undefined && provider) {
-                const enriched = addSettingsShare(await readFile(core), coordinator, provider.id);
+            if (coordinator !== undefined) {
+                const enriched = addCompanionSettings(await readFile(core), coordinator, name.slice(0, -5));
                 await writeFile(stagedCore, enriched.core);
                 core = stagedCore;
                 expected = enriched.manifest;
@@ -187,8 +206,10 @@ export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = f
             if (expected) {
                 const validated = await readFile(component);
                 if (!oneManifest(validated, true).data.equals(expected)) throw manifestError();
-                settingsSidecars.push({
-                    id: provider.id, sha256: createHash("sha256").update(validated).digest("hex"),
+                const sha256 = createHash("sha256").update(validated).digest("hex");
+                companions.push({ id: name.slice(0, -5), sha256 });
+                if (provider) settingsSidecars.push({
+                    id: provider.id, sha256,
                     writable: provider.fields.some(field => field.writable),
                     syncable: provider.fields.some(field => field.writable && field.syncable)
                 });
@@ -201,5 +222,5 @@ export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = f
         });
         await rmdir(staging);
     }
-    return coordinator === undefined ? names : { names, settingsSidecars };
+    return coordinator === undefined ? names : { names, companions, settingsSidecars };
 }

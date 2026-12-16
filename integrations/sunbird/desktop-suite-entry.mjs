@@ -264,4 +264,6 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
 }
 
 const installedVersion = typeof MIDNIGHTCORD_SUNBIRD_VERSION === "string" ? MIDNIGHTCORD_SUNBIRD_VERSION : undefined;
-startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools, installedVersion, imageViewer);
+const companionModules = typeof MIDNIGHTCORD_SUNBIRD_COMPANION_MODULES !== "undefined" ? MIDNIGHTCORD_SUNBIRD_COMPANION_MODULES : undefined;
+startMidnightcord(phoenix, MIDNIGHTCORD_SUNBIRD_PREFERENCES, MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY, true, registerDesktopTools, installedVersion,
+    imageViewer, companionModules);

@@ -38,6 +38,47 @@ function createHost() {
     return { host, calls, values, controller };
 }
 
+test("native settings list only verified installed Rust modules and use the native settings action", () => {
+    const { host, calls } = createHost();
+    const active = "Midnightcord-CopyEmojiMarkdown";
+    const inactive = "Midnightcord-MessageReminders";
+    const unavailable = "Midnightcord-Signature";
+    const inherited = "Midnightcord-SilentTyping";
+    const states = Object.assign(Object.create({ [inherited]: "enabled" }), {
+        [active]: "enabled", [inactive]: "disabled", [unavailable]: "unsupported", "Midnightcord-Stranger": "enabled"
+    });
+    let catalogue;
+    let snapshots = 0;
+    host.ui.supportsRevocablePageOnClose = true;
+    host.ui.supportsRevocablePageInput = true;
+    host.ui.companionPluginStates = () => { snapshots++; return states; };
+    host.ui.openRevocablePage = spec => {
+        calls.pages.push(spec);
+        return { revoke() {} };
+    };
+    registerBackpack(host, [], undefined, () => undefined, {
+        companionModules: [active, inactive, inactive, unavailable, inherited, "Midnightcord-../Unknown"],
+        connect(open) { catalogue = open; }
+    });
+    const last = () => calls.pages.at(-1).sections;
+    const buttons = () => last().flatMap(section => section.buttons ?? []);
+    calls.composer[0].onPress();
+    assert.equal(snapshots, 0);
+    catalogue();
+    assert.equal(snapshots, 1);
+    assert.deepEqual(last().filter(section => section.type === "text").map(section => section.title), [
+        "CopyEmojiMarkdown · Rust", "MessageReminders · Rust", "Signature · Rust"
+    ]);
+    assert.equal(last().find(section => section.title === "Signature · Rust").text, "Incompatible avec ce client");
+    assert.deepEqual(buttons().filter(button => button.companionPlugin), [
+        { label: "Ouvrir les réglages", companionPlugin: active },
+        { label: "Ouvrir les réglages", companionPlugin: inactive }
+    ]);
+    buttons().find(button => button.label === "Désactivés").onPress();
+    assert.equal(snapshots, 2);
+    assert.deepEqual(buttons().flatMap(button => button.companionPlugin ?? []), [inactive]);
+});
+
 test("the composer button opens a native Backpack page and only runs explicit tool actions", async () => {
     const { host, calls, controller, values } = createHost();
     const converter = registerUnitConverter(host);

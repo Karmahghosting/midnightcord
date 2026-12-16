@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { addSettingsShare } from "../../../scripts/build/buildSunbirdWasm.mjs";
+import { addCompanionSettings, addSettingsShare } from "../../../scripts/build/buildSunbirdWasm.mjs";
 
 const stem = "Midnightcord-DesktopSuite";
 const volume = "Midnightcord-NotificationVolume";
@@ -102,6 +102,19 @@ test("rejects unsafe stems and missing, duplicated, oversized or malformed compi
         Buffer.concat([core, Buffer.from([0, 0x80])]), Buffer.concat([core, Buffer.from([0, 255, 255, 255, 255, 0x20])]),
         Buffer.concat([header, custom("sunbird:manifest", JSON.stringify({ ...JSON.parse(original), "settings-share": null }))])
     ]) assert.throws(() => addSettingsShare(artifact, stem, volume), /Manifeste/);
+});
+
+test("declares permission to open a companion’s native settings without sharing undeclared values", () => {
+    const core = Buffer.concat([header, manifest]);
+    const identity = { suite: "org.midnightcord.display", coordinator: stem };
+    const attached = addCompanionSettings(core, stem, volume);
+    const companion = JSON.parse(attached.manifest);
+    assert.deepEqual(companion["companion-settings"], identity);
+    assert.deepEqual(companion["settings-share"], JSON.parse(addSettingsShare(core, stem, volume).manifest)["settings-share"]);
+    const picker = JSON.parse(addCompanionSettings(core, stem, "Midnightcord-TimestampPicker").manifest);
+    assert.deepEqual(picker, { ...JSON.parse(original), "companion-settings": identity });
+    assert.throws(() => addCompanionSettings(attached.core, stem, volume), /Manifeste/);
+    assert.throws(() => addCompanionSettings(core, stem, "Midnightcord-A/../B"), /invalide/);
 });
 
 test("componentizes and validates a real pinned NotificationVolume core offline", {
