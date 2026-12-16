@@ -579,9 +579,9 @@ dependencies = [
 
 [[package]]
 name = "midnightcord-voice-channel-log"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
- "sunbird-sdk 0.8.1 (git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639)",
+ "sunbird-sdk 0.8.4",
 ]
 
 [[package]]
@@ -749,6 +749,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunbird-sdk"
+version = "0.8.4"
+source = "git+https://github.com/Karmahghosting/sunbird.git?rev=b968f69ec1cc522dac624470658edc84affae939#b968f69ec1cc522dac624470658edc84affae939"
+dependencies = [
+ "sunbird-sdk-macros 0.8.4",
+ "talc",
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
 name = "sunbird-sdk-macros"
 version = "0.8.1"
 source = "git+https://github.com/sunbird-tools/sunbird.git?rev=771cf46b92cd22ccdd1e31ce1d4a046fb4559639#771cf46b92cd22ccdd1e31ce1d4a046fb4559639"
@@ -776,6 +786,18 @@ dependencies = [
 name = "sunbird-sdk-macros"
 version = "0.8.2"
 source = "git+https://github.com/sunbird-tools/sunbird.git?rev=2282a20fdf4fae8c2e643df545e6d4b140d5b497#2282a20fdf4fae8c2e643df545e6d4b140d5b497"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn",
+]
+
+[[package]]
+name = "sunbird-sdk-macros"
+version = "0.8.4"
+source = "git+https://github.com/Karmahghosting/sunbird.git?rev=b968f69ec1cc522dac624470658edc84affae939#b968f69ec1cc522dac624470658edc84affae939"
 dependencies = [
  "proc-macro2",
  "quote",

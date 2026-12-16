@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use crate::{blocked_users::Scope, journal::Room};
+use std::num::NonZeroU64;
+
+use crate::{blocked_users::Scope, journal::{Action, Entry, Journal, Room}};
 
 pub(crate) const EVENTS_PER_PAGE: usize = 3;
 pub(crate) const RECENT: u32 = 0;
@@ -8,18 +10,52 @@ pub(crate) const OLDER: u32 = 1;
 pub(crate) const CLOSE: u32 = 2;
 pub(crate) const DIALOG: u32 = 3;
 pub(crate) const CLEAR: u32 = 4;
-pub(crate) const TAG_COUNT: u32 = 5;
+pub(crate) const COPY_SOUND: u32 = 5;
+pub(crate) const TAG_COUNT: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ClearRequest {
+pub(crate) struct ViewToken {
     pub(crate) scope: Scope,
     pub(crate) first_tag: u32,
 }
 
-impl ClearRequest {
+impl ViewToken {
     pub(crate) fn matches(self, scope: Scope, first_tag: u32, account: Option<u64>, room: Option<Room>) -> bool {
         self.scope == scope && self.first_tag == first_tag && account == Some(scope.account) && room == Some(scope.room)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SoundRequest {
+    pub(crate) view: ViewToken,
+    pub(crate) page: usize,
+    pub(crate) revision: u64,
+}
+
+impl SoundRequest {
+    pub(crate) fn selection(
+        self, view: ViewToken, account: Option<u64>, displayed: Option<Room>,
+        journal: &Journal, page: usize, choice: usize,
+    ) -> Option<(u64, NonZeroU64)> {
+        if !self.view.matches(view.scope, view.first_tag, account, journal.room(account))
+            || displayed != Some(view.scope.room) || view.scope.room.guild.is_none()
+            || self.page != page || self.revision != journal.revision()
+        {
+            return None;
+        }
+        sound_rows(journal, page).nth(choice).map(|(_, entry, id)| (entry.user, id))
+    }
+}
+
+pub(crate) fn page_entries(journal: &Journal, index: usize) -> impl Iterator<Item = &Entry> {
+    journal.entries().rev().skip(index.saturating_mul(EVENTS_PER_PAGE)).take(EVENTS_PER_PAGE)
+}
+
+pub(crate) fn sound_rows(journal: &Journal, index: usize) -> impl Iterator<Item = (usize, &Entry, NonZeroU64)> {
+    page_entries(journal, index).enumerate().filter_map(|(row, entry)| match entry.action {
+        Action::Soundboard(Some(id)) => Some((row, entry, id)),
+        _ => None,
+    })
 }
 
 pub(crate) fn last_page(event_count: usize) -> usize {
@@ -30,7 +66,8 @@ pub(crate) fn last_page(event_count: usize) -> usize {
 pub(crate) enum Press {
     Page(usize),
     Close,
-    Clear(ClearRequest),
+    Clear(ViewToken),
+    CopySound(ViewToken),
 }
 
 pub(crate) fn page_press(
@@ -44,7 +81,8 @@ pub(crate) fn page_press(
         RECENT => Some(Press::Page(index.saturating_sub(1))),
         OLDER => Some(Press::Page(index.saturating_add(1).min(last))),
         CLOSE => Some(Press::Close),
-        CLEAR => Some(Press::Clear(ClearRequest { scope, first_tag })),
+        CLEAR => Some(Press::Clear(ViewToken { scope, first_tag })),
+        COPY_SOUND => Some(Press::CopySound(ViewToken { scope, first_tag })),
         _ => None,
     }
 }
@@ -52,6 +90,7 @@ pub(crate) fn page_press(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{Filters, Location};
 
     const ROOM: Room = Room { channel: 2, guild: Some(3) };
     const SCOPE: Scope = Scope { account: 1, room: ROOM };
@@ -64,7 +103,8 @@ mod tests {
         assert_eq!(press(10 + OLDER, 1), Some(Press::Page(2)));
         assert_eq!(press(10 + OLDER, 2), Some(Press::Page(2)));
         assert_eq!(press(10 + CLOSE, 2), Some(Press::Close));
-        assert_eq!(press(10 + CLEAR, 2), Some(Press::Clear(ClearRequest { scope: SCOPE, first_tag: 10 })));
+        assert_eq!(press(10 + CLEAR, 2), Some(Press::Clear(ViewToken { scope: SCOPE, first_tag: 10 })));
+        assert_eq!(press(10 + COPY_SOUND, 2), Some(Press::CopySound(ViewToken { scope: SCOPE, first_tag: 10 })));
         assert_eq!(press(10 + DIALOG, 2), None);
         assert_eq!(press(10 + TAG_COUNT, 2), None);
         assert_eq!(press(9, 2), None);
@@ -77,7 +117,7 @@ mod tests {
 
     #[test]
     fn clearing_requires_the_same_open_view_and_exact_live_call() {
-        let clear = ClearRequest { scope: SCOPE, first_tag: 10 };
+        let clear = ViewToken { scope: SCOPE, first_tag: 10 };
         assert!(clear.matches(SCOPE, 10, Some(1), Some(ROOM)));
         assert!(!clear.matches(SCOPE, 10 + TAG_COUNT, Some(1), Some(ROOM)));
         assert!(!clear.matches(SCOPE, 10, None, Some(ROOM)));
@@ -94,5 +134,37 @@ mod tests {
         assert_eq!(last_page(3), 0);
         assert_eq!(last_page(4), 1);
         assert_eq!(last_page(48), 15);
+    }
+
+    #[test]
+    fn copying_uses_only_sound_ids_from_the_still_visible_page_and_view() {
+        let mut journal = Journal::default();
+        journal.set_account(Some(1));
+        journal.ready(1, 123);
+        journal.own_state(1, 123, Location::Joined(ROOM), 1_000, false);
+        let filters = Filters { soundboard: true, ..Filters::default() };
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(1), 1_001, filters);
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(42), 1_002, filters);
+        journal.soundboard(1, ROOM, 1, None, 1_003, filters);
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(123), 1_004, filters);
+        let view = ViewToken { scope: SCOPE, first_tag: 10 };
+        let request = SoundRequest { view, page: 0, revision: journal.revision() };
+        assert_eq!(
+            sound_rows(&journal, 0).map(|(row, _, id)| (row, id.get())).collect::<Vec<_>>(),
+            [(0, 123), (2, 42)]
+        );
+        assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 1), Some((1, NonZeroU64::new(42).unwrap())));
+        assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 2), None);
+        assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 1, 0), None);
+        assert_eq!(request.selection(view, Some(2), Some(ROOM), &journal, 0, 0), None);
+        assert_eq!(request.selection(view, None, Some(ROOM), &journal, 0, 0), None);
+        assert_eq!(request.selection(view, Some(1), None, &journal, 0, 0), None);
+        assert_eq!(request.selection(ViewToken { first_tag: 16, ..view }, Some(1), Some(ROOM), &journal, 0, 0), None);
+        journal.drop_sound_links();
+        assert!(sound_rows(&journal, 0).next().is_none());
+        assert_eq!(journal.entries().count(), 4);
+        assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 0), None);
+        journal.clear_entries();
+        assert_eq!(request.selection(view, Some(1), Some(ROOM), &journal, 0, 0), None);
     }
 }

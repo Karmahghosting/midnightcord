@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+use std::num::NonZeroU64;
+
 use crate::journal::Room;
 use crate::room_feed::RoomFeed;
 
@@ -9,20 +11,23 @@ pub(crate) const EFFECT_EVENT: &str = "VOICE_CHANNEL_EFFECT_SEND";
 
 pub(crate) type SoundboardFeed<Lease> = RoomFeed<Lease, FIRST_TAG>;
 
-pub(crate) fn soundboard_sender(
+pub(crate) fn soundboard_event(
     expected: Room,
     guild: Option<u64>,
     channel: Option<u64>,
     user: Option<u64>,
     sound: Option<u64>,
-) -> Option<u64> {
+) -> Option<(u64, NonZeroU64)> {
     if !expected.guild.is_some_and(|guild| guild != 0) || guild != expected.guild
         || expected.channel == 0 || channel != Some(expected.channel)
-        || !sound.is_some_and(|id| id != 0)
     {
         return None;
     }
-    user.filter(|&id| id != 0)
+    Some((user.filter(|&id| id != 0)?, NonZeroU64::new(sound?)?))
+}
+
+pub(crate) fn sound_url(id: NonZeroU64) -> String {
+    format!("https://cdn.discordapp.com/soundboard-sounds/{id}")
 }
 
 #[cfg(test)]
@@ -35,9 +40,9 @@ mod tests {
 
     #[test]
     fn only_a_sound_event_in_the_confirmed_server_room_has_a_sender() {
-        let expected = |guild, channel, user, sound| soundboard_sender(ROOM, guild, channel, user, sound);
-        assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), Some(7)), Some(42));
-        assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), Some(u64::MAX)), Some(42));
+        let expected = |guild, channel, user, sound| soundboard_event(ROOM, guild, channel, user, sound);
+        assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), Some(7)), Some((42, NonZeroU64::new(7).unwrap())));
+        assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), Some(u64::MAX)), Some((42, NonZeroU64::MAX)));
         // Emoji-only events, different guilds or rooms, and incomplete payloads.
         assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), None), None);
         assert_eq!(expected(ROOM.guild, Some(ROOM.channel), Some(42), Some(0)), None);
@@ -45,7 +50,13 @@ mod tests {
         assert_eq!(expected(None, Some(ROOM.channel), Some(42), Some(7)), None);
         assert_eq!(expected(Some(99), Some(ROOM.channel), Some(42), Some(7)), None);
         assert_eq!(expected(ROOM.guild, Some(ANOTHER.channel), Some(42), Some(7)), None);
-        assert_eq!(soundboard_sender(Room { guild: None, ..ROOM }, None, Some(100), Some(42), Some(7)), None);
+        assert_eq!(soundboard_event(Room { guild: None, ..ROOM }, None, Some(100), Some(42), Some(7)), None);
+    }
+
+    #[test]
+    fn uses_the_documented_discord_cdn_for_default_and_custom_sounds() {
+        assert_eq!(sound_url(NonZeroU64::MIN), "https://cdn.discordapp.com/soundboard-sounds/1");
+        assert_eq!(sound_url(NonZeroU64::MAX), "https://cdn.discordapp.com/soundboard-sounds/18446744073709551615");
     }
 
     #[test]

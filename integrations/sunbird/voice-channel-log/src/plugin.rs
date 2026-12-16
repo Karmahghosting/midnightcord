@@ -13,8 +13,11 @@ use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::blocked_users::{BlockedUsers, Scope, decode_rows};
 use crate::journal::{Action, Entry, Filters, Flags, Journal, Location, Room, SelfMuteFlags};
 use crate::private_call::{Observation, Peer, Pending};
-use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, soundboard_sender};
-use crate::view::{CLEAR, CLOSE, ClearRequest, DIALOG, EVENTS_PER_PAGE, OLDER, Press, RECENT, TAG_COUNT, last_page, page_press};
+use crate::soundboard::{EFFECT_EVENT, SoundboardFeed, sound_url, soundboard_event};
+use crate::view::{
+    CLEAR, CLOSE, COPY_SOUND, DIALOG, OLDER, Press, RECENT, SoundRequest, TAG_COUNT, ViewToken,
+    last_page, page_entries, page_press, sound_rows,
+};
 use crate::voice_batch::{BatchValue, GuildRoster, VoiceBatchFeed, read_batch, read_guild_roster};
 use sunbird::plugin::{
     gateway::{Filter, Payload, Subscription, subscribe},
@@ -26,7 +29,7 @@ use sunbird::plugin::{
     ui::{
         Action as MenuHandle, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize,
         MenuAction, MenuTarget, Mounted, Node, Panel, PanelButton, Space, Stack, Text, TextStyle,
-        UiError, UserPanel, add_menu_action, add_user_panel, choose, current_place, mount, open_dialog, toast,
+        UiError, UserPanel, add_menu_action, add_user_panel, choose, copy, current_place, mount, open_dialog, toast,
     },
 };
 use sunbird_sdk::{Event, Slot};
@@ -44,6 +47,7 @@ const FIRST_PANEL_TAG: u32 = 10;
 const OPEN_KEY: &str = "openVoiceChannelLog";
 const LOG_TITLE: &str = "Journal vocal";
 const CLEAR_TITLE: &str = "Effacer le journal";
+const COPY_SOUND_TITLE: &str = "Copier le lien d’un son";
 
 const BLOCKED_SQL: &str = include_str!("blocked_users.sql");
 const PRIVATE_SQL: &str = include_str!("private_call.sql");
@@ -78,7 +82,7 @@ impl Switch {
 
 const JOIN_LEAVE: Switch = Switch::new("logJoinLeave", "Arrivées et départs observés");
 const SOUNDBOARD: Switch = Switch {
-    description: Some("Journalise les sons dans ton appel si Sunbird reçoit ces événements."),
+    description: Some("Journalise les sons reçus dans ton appel. Le lien est disponible pendant l’appel si son salon était affiché."),
     ..Switch::new("logSoundboard", "Sons du soundboard")
 };
 const MUTE_DEAFEN: Switch = Switch::new("logMuteDeafen", "Micro et son coupés (client et serveur)");
@@ -114,6 +118,7 @@ struct LogDialog {
     text: Node,
     recent: Node,
     older: Node,
+    copy_sound: Node,
     clear: Node,
 }
 
@@ -142,10 +147,12 @@ impl LogDialog {
         }))?;
         let recent = Node::create(tag + RECENT, &dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)))?;
         let older = Node::create(tag + OLDER, &dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)))?;
+        let copy_sound = Node::create(tag + COPY_SOUND, &dialog_button(COPY_SOUND_TITLE, ButtonStyle::Secondary, !Self::has_action(content, tag + COPY_SOUND)))?;
         let clear = Node::create(tag + CLEAR, &dialog_button(CLEAR_TITLE, ButtonStyle::Danger, !Self::has_action(content, tag + CLEAR)))?;
         let close = Node::create(tag + CLOSE, &dialog_button("Fermer", ButtonStyle::Secondary, false))?;
         actions.insert(&recent, None);
         actions.insert(&older, None);
+        actions.insert(&copy_sound, None);
         actions.insert(&clear, None);
         actions.insert(&close, None);
         root.insert(&actions, None);
@@ -155,7 +162,7 @@ impl LogDialog {
             subtitle: None,
             size: DialogSize::Medium,
         }, &root, None)?;
-        Ok(Self { _mounted: mounted, title, text, recent, older, clear })
+        Ok(Self { _mounted: mounted, title, text, recent, older, copy_sound, clear })
     }
 
     fn page_label(content: &Panel) -> Component {
@@ -172,6 +179,7 @@ impl LogDialog {
         let _ = self.text.update(&dialog_text(content.subtitle.clone(), TextStyle::Body));
         let _ = self.recent.update(&dialog_button("Récent", ButtonStyle::Secondary, !Self::has_action(content, tag + RECENT)));
         let _ = self.older.update(&dialog_button("Ancien", ButtonStyle::Secondary, !Self::has_action(content, tag + OLDER)));
+        let _ = self.copy_sound.update(&dialog_button(COPY_SOUND_TITLE, ButtonStyle::Secondary, !Self::has_action(content, tag + COPY_SOUND)));
         let _ = self.clear.update(&dialog_button(CLEAR_TITLE, ButtonStyle::Danger, !Self::has_action(content, tag + CLEAR)));
     }
 }
@@ -203,8 +211,14 @@ struct LogView {
     index: usize,
     revision: u64,
     blocked_ready: bool,
-    clear_pending: bool,
+    sound_enabled: bool,
+    pending: bool,
     handle: LogHandle,
+}
+
+enum ViewRequest {
+    Clear(ViewToken),
+    CopySound(SoundRequest, Vec<Choice>),
 }
 
 #[derive(Default)]
@@ -239,14 +253,20 @@ impl State {
                 self.journal.retain_people(|user| Some(user) == account);
             }
         }
+        let soundboard = SOUNDBOARD.load();
+        if !soundboard && self.sound_enabled() { self.journal.drop_sound_links(); }
         self.filters = Some(Filters {
-            join_leave: JOIN_LEAVE.load(), soundboard: SOUNDBOARD.load(), mute_deafen: MUTE_DEAFEN.load(),
+            join_leave: JOIN_LEAVE.load(), soundboard, mute_deafen: MUTE_DEAFEN.load(),
             video: VIDEO.load(), stream: STREAM.load(),
         });
     }
 
     fn blocked_ready(&self) -> bool {
         !self.ignore_blocked || self.blocked.available()
+    }
+
+    fn sound_enabled(&self) -> bool {
+        self.filters.is_some_and(|filters| filters.soundboard)
     }
 
     fn allows_peer(&self, account: u64, room: Room, user: u64) -> bool {
@@ -313,11 +333,13 @@ impl State {
         }
         let revision = self.journal.revision();
         let blocked_ready = self.blocked_ready();
-        if let Some(view) = &mut self.view && (view.revision != revision || view.blocked_ready != blocked_ready) {
+        let sound_enabled = self.sound_enabled();
+        if let Some(view) = &mut self.view && (view.revision != revision || view.blocked_ready != blocked_ready || view.sound_enabled != sound_enabled) {
             view.index = view.index.min(last_page(self.journal.entries().count()));
-            view.handle.update(view.first_tag, &render_log(&self.journal, view.index, view.first_tag, blocked_ready));
+            view.handle.update(view.first_tag, &render_log(&self.journal, view.index, view.first_tag, blocked_ready, sound_enabled));
             view.revision = revision;
             view.blocked_ready = blocked_ready;
+            view.sound_enabled = sound_enabled;
         }
     }
 
@@ -331,18 +353,19 @@ impl State {
         let first_tag = self.next_view_tag.max(FIRST_PANEL_TAG);
         self.next_view_tag = first_tag.checked_add(TAG_COUNT).ok_or(UiError::Failed)?;
         let blocked_ready = self.blocked_ready();
-        let content = render_log(&self.journal, 0, first_tag, blocked_ready);
+        let sound_enabled = self.sound_enabled();
+        let content = render_log(&self.journal, 0, first_tag, blocked_ready, sound_enabled);
         let handle = match surface {
             Surface::Panel => LogHandle::Panel(add_user_panel(Some(&content))?),
             Surface::Dialog => LogHandle::Dialog(LogDialog::open(first_tag, &content)?),
         };
         self.view = Some(LogView {
-            first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, clear_pending: false, handle,
+            first_tag, scope, index: 0, revision: self.journal.revision(), blocked_ready, sound_enabled, pending: false, handle,
         });
         Ok(())
     }
 
-    fn view_press(&mut self, account: Option<u64>, tag: u32) -> Option<ClearRequest> {
+    fn view_press(&mut self, account: Option<u64>, tag: u32) -> Option<ViewRequest> {
         let view = self.view.as_mut()?;
         let action = page_press(view.scope, account, self.journal.room(account), view.first_tag, tag,
             view.index, last_page(self.journal.entries().count()));
@@ -350,28 +373,59 @@ impl State {
             Some(Press::Close) => self.close_view(),
             Some(Press::Page(index)) if index != view.index => {
                 view.index = index;
-                view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready));
+                view.handle.update(view.first_tag, &render_log(&self.journal, index, view.first_tag, view.blocked_ready, view.sound_enabled));
             }
-            Some(Press::Clear(request)) if !view.clear_pending && self.journal.entries().next().is_some()
+            Some(Press::Clear(request)) if !view.pending && self.journal.entries().next().is_some()
                 && (request.scope.room.guild.is_some() || selected(request.scope.room)) =>
             {
-                view.clear_pending = true;
-                return Some(request);
+                view.pending = true;
+                return Some(ViewRequest::Clear(request));
+            }
+            Some(Press::CopySound(token)) if !view.pending && view.blocked_ready && view.sound_enabled => {
+                if visible_sound_account(token.scope.room) != Some(token.scope.account) {
+                    toast("Affiche le salon de l’appel pour copier le lien du son.");
+                    return None;
+                }
+                let choices: Vec<_> = sound_rows(&self.journal, view.index).map(|(row, _, _)| {
+                    Choice { label: format!("Copier le lien de la ligne {}", row + 1), icon: None, danger: false }
+                }).collect();
+                if !choices.is_empty() {
+                    view.pending = true;
+                    return Some(ViewRequest::CopySound(SoundRequest {
+                        view: token, page: view.index, revision: self.journal.revision(),
+                    }, choices));
+                }
             }
             _ => {}
         }
         None
     }
 
-    fn finish_clear(&mut self, account: Option<u64>, request: ClearRequest, accepted: bool) {
+    fn finish_clear(&mut self, account: Option<u64>, request: ViewToken, accepted: bool) {
         let Some(view) = self.view.as_mut() else { return };
-        if !view.clear_pending || !request.matches(view.scope, view.first_tag, account, self.journal.room(account)) {
+        if !view.pending || !request.matches(view.scope, view.first_tag, account, self.journal.room(account)) {
             return;
         }
-        view.clear_pending = false;
+        view.pending = false;
         if accepted && (request.scope.room.guild.is_some() || selected(request.scope.room)) {
             self.private.silence_existing();
             self.journal.clear_entries();
+        }
+    }
+
+    fn finish_sound_copy(&mut self, request: SoundRequest, choice: Option<u32>) {
+        let enabled = self.sound_enabled() && self.blocked_ready();
+        let Some(view) = self.view.as_mut() else { return };
+        let token = ViewToken { scope: view.scope, first_tag: view.first_tag };
+        if !view.pending || request.view != token { return; }
+        view.pending = false;
+        let page = view.index;
+        let Some(choice) = choice.filter(|_| enabled) else { return };
+        let scope = token.scope;
+        let Some(account) = visible_sound_account(scope.room) else { return };
+        let Some((sender, sound)) = request.selection(token, Some(account), Some(scope.room), &self.journal, page, choice as usize) else { return };
+        if self.allows_peer(account, scope.room, sender) && visible_sound_account(scope.room) == Some(account) {
+            copy(&sound_url(sound));
         }
     }
 
@@ -414,16 +468,16 @@ fn write_entry(text: &mut String, entry: &Entry) {
         Action::Video(false) => "Caméra arrêtée",
         Action::Stream(true) => "Partage lancé",
         Action::Stream(false) => "Partage arrêté",
-        Action::Soundboard => "Son du soundboard",
+        Action::Soundboard(_) => "Son du soundboard",
     };
     if !text.is_empty() { text.push('\n'); }
     let _ = write!(text, "{time} {name} · {action}");
 }
 
-fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bool) -> Panel {
+fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bool, sound_enabled: bool) -> Panel {
     let last = last_page(journal.entries().count());
     let mut subtitle = String::new();
-    for entry in journal.entries().rev().skip(index * EVENTS_PER_PAGE).take(EVENTS_PER_PAGE) {
+    for entry in page_entries(journal, index) {
         write_entry(&mut subtitle, entry);
     }
     if !blocked_ready {
@@ -436,6 +490,9 @@ fn render_log(journal: &Journal, index: usize, first_tag: u32, blocked_ready: bo
     let button = |action, label: &str| PanelButton { tag: first_tag + action, label: label.to_owned(), icon: None, active: false };
     if index > 0 { buttons.push(button(RECENT, "Récent")); }
     if index < last { buttons.push(button(OLDER, "Ancien")); }
+    if blocked_ready && sound_enabled && sound_rows(journal, index).next().is_some() {
+        buttons.push(button(COPY_SOUND, "Sons"));
+    }
     if journal.entries().next().is_some() { buttons.push(button(CLEAR, "Effacer")); }
     buttons.push(button(CLOSE, "Fermer"));
     Panel {
@@ -565,6 +622,11 @@ fn observe_peer(
 fn selected(room: Room) -> bool {
     let place = current_place();
     room.matches_displayed(place.channel, place.guild)
+}
+
+fn visible_sound_account(room: Room) -> Option<u64> {
+    let account = host::foreground_user().filter(|&id| id != 0)?;
+    (room.guild.is_some() && selected(room) && host::foreground_user() == Some(account)).then_some(account)
 }
 
 fn observe_private_call(state: &mut State, account: u64, payload: &Payload, now: u64) {
@@ -778,7 +840,8 @@ struct MidnightcordVoiceChannelLog;
     enabled: false,
     description: "Journal des changements observés pendant ton appel vocal",
     author: "Midnightcord, port de VoiceChannelLog par Sqaaakoi, thororen et contributeurs",
-    version: "0.1.0",
+    min_sunbird: "2026.12.15.2026",
+    version: "0.1.1",
 )]
 impl Plugin for MidnightcordVoiceChannelLog {
     async fn init() -> Result<(), String> {
@@ -878,14 +941,15 @@ impl Plugin for MidnightcordVoiceChannelLog {
                     observe_batch(state, account, room, payload, host::now(), filters);
                 } else if state.soundboard.owns(tag, account, room) && payload.event() == EFFECT_EVENT {
                     let effect = payload.json();
-                    if let Some(user) = soundboard_sender(
+                    if let Some((user, sound)) = soundboard_event(
                         room,
                         field_id(&effect, "guild_id"),
                         field_id(&effect, "channel_id"),
                         field_id(&effect, "user_id"),
                         field_id(&effect, "sound_id"),
                     ) && state.allows_peer(account, room, user) {
-                        state.journal.soundboard(account, room, user, host::now(), filters);
+                        let sound = (visible_sound_account(room) == Some(account)).then_some(sound);
+                        state.journal.soundboard(account, room, user, sound, host::now(), filters);
                     }
                 }
             }
@@ -963,16 +1027,23 @@ impl Plugin for MidnightcordVoiceChannelLog {
             UiEvent::Press if tag >= FIRST_PANEL_TAG => {
                 let mut request = None;
                 update(|state, account| request = state.view_press(account, tag));
-                if let Some(request) = request {
-                    let accepted = choose(
-                        Some(CLEAR_TITLE.to_owned()),
-                        Some("Effacer les événements de cet appel ? Le journal continuera à suivre les prochains changements.".to_owned()),
-                        vec![
-                            Choice { label: "Effacer".to_owned(), icon: None, danger: true },
-                            Choice { label: "Annuler".to_owned(), icon: None, danger: false },
-                        ],
-                    ).await == Some(0);
-                    update(|state, account| state.finish_clear(account, request, accepted));
+                match request {
+                    Some(ViewRequest::Clear(request)) => {
+                        let accepted = choose(
+                            Some(CLEAR_TITLE.to_owned()),
+                            Some("Effacer les événements de cet appel ? Le journal continuera à suivre les prochains changements.".to_owned()),
+                            vec![
+                                Choice { label: "Effacer".to_owned(), icon: None, danger: true },
+                                Choice { label: "Annuler".to_owned(), icon: None, danger: false },
+                            ],
+                        ).await == Some(0);
+                        update(|state, account| state.finish_clear(account, request, accepted));
+                    }
+                    Some(ViewRequest::CopySound(request, choices)) => {
+                        let choice = choose(Some(COPY_SOUND_TITLE.to_owned()), None, choices).await;
+                        update(|state, _| state.finish_sound_copy(request, choice));
+                    }
+                    None => {}
                 }
             }
             UiEvent::Dismissed if tag >= FIRST_PANEL_TAG => update(|state, _| state.dismiss(tag)),

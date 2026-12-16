@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 
 const MAX_ENTRIES: usize = 48;
 const MAX_PARTICIPANTS: usize = 256;
@@ -58,7 +59,7 @@ pub(crate) enum Action {
     SelfDeafened(bool),
     Video(bool),
     Stream(bool),
-    Soundboard,
+    Soundboard(Option<NonZeroU64>),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,7 +78,7 @@ impl Filters {
             Action::Muted(_) | Action::Deafened(_) | Action::SelfMuted(_) | Action::SelfDeafened(_) => self.mute_deafen,
             Action::Video(_) => self.video,
             Action::Stream(_) => self.stream,
-            Action::Soundboard => self.soundboard,
+            Action::Soundboard(_) => self.soundboard,
         }
     }
 }
@@ -386,8 +387,9 @@ impl Journal {
         }
     }
 
-    pub(crate) fn soundboard(&mut self, account: u64, room: Room, user: u64, now: u64, filters: Filters) {
-        if self.room(Some(account)) != Some(room) || user == 0 || !filters.logs(Action::Soundboard) {
+    pub(crate) fn soundboard(&mut self, account: u64, room: Room, user: u64, sound: Option<NonZeroU64>, now: u64, filters: Filters) {
+        let action = Action::Soundboard(sound);
+        if room.guild.is_none() || self.room(Some(account)) != Some(room) || user == 0 || !filters.logs(action) {
             return;
         }
         let name = if user == account {
@@ -396,7 +398,7 @@ impl Journal {
             let Some(member) = self.members.get(&user).filter(|member| member.present) else { return };
             member.name.clone()
         };
-        self.append(user, name, Action::Soundboard, now);
+        self.append(user, name, action, now);
     }
 
     fn append(&mut self, user: u64, name: Option<String>, action: Action, now: u64) {
@@ -418,6 +420,19 @@ impl Journal {
     }
 
     pub(crate) fn revision(&self) -> u64 { self.revision }
+
+    pub(crate) fn drop_sound_links(&mut self) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if matches!(entry.action, Action::Soundboard(Some(_))) {
+                entry.action = Action::Soundboard(None);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
 
     pub(crate) fn clear_entries(&mut self) {
         if !self.entries.is_empty() {
@@ -588,12 +603,12 @@ mod tests {
         let mut journal = joined();
         journal.observe(7, Location::Joined(ROOM), Flags::default(), Some("Camille".into()), 1_100, FILTERS);
         journal.observe(8, Location::Joined(ROOM), Flags::default(), Some("Morgan".into()), 1_110, FILTERS);
-        journal.soundboard(1, ROOM, 1, 1_120, FILTERS);
-        journal.soundboard(1, ROOM, 7, 1_130, FILTERS);
-        journal.soundboard(1, ROOM, 8, 1_140, FILTERS);
+        journal.soundboard(1, ROOM, 1, NonZeroU64::new(1), 1_120, FILTERS);
+        journal.soundboard(1, ROOM, 7, NonZeroU64::new(2), 1_130, FILTERS);
+        journal.soundboard(1, ROOM, 8, NonZeroU64::new(3), 1_140, FILTERS);
         let last = journal.revision();
         journal.retain_people(|user| user != 7);
-        journal.soundboard(1, ROOM, 7, 1_150, FILTERS);
+        journal.soundboard(1, ROOM, 7, NonZeroU64::new(2), 1_150, FILTERS);
         assert_ne!(journal.revision(), last);
         assert_eq!(journal.entries().map(|row| row.user).collect::<Vec<_>>(), [1, 8]);
     }
@@ -603,25 +618,26 @@ mod tests {
         let mut journal = joined();
         let start = journal.started;
         journal.observe(7, Location::Joined(ROOM), Flags::default(), Some("Camille".into()), start + 11, FILTERS);
-        journal.soundboard(1, ROOM, 8, start + 12, FILTERS);
-        journal.soundboard(2, ROOM, 7, start + 12, FILTERS);
-        journal.soundboard(1, SECOND, 7, start + 12, FILTERS);
-        journal.soundboard(1, ROOM, 7, start + 12, Filters { soundboard: false, ..FILTERS });
+        let sound = NonZeroU64::new(300);
+        journal.soundboard(1, ROOM, 8, sound, start + 12, FILTERS);
+        journal.soundboard(2, ROOM, 7, sound, start + 12, FILTERS);
+        journal.soundboard(1, SECOND, 7, sound, start + 12, FILTERS);
+        journal.soundboard(1, ROOM, 7, sound, start + 12, Filters { soundboard: false, ..FILTERS });
         assert!(journal.entries().next().is_none());
-        journal.soundboard(1, ROOM, 7, start + 13, FILTERS);
-        journal.soundboard(1, ROOM, 1, start + 14, FILTERS);
+        journal.soundboard(1, ROOM, 7, sound, start + 13, FILTERS);
+        journal.soundboard(1, ROOM, 1, None, start + 14, FILTERS);
         assert_eq!(
             journal.entries().map(|entry| (entry.elapsed_ms, entry.user, entry.name.as_deref(), entry.action)).collect::<Vec<_>>(),
             [
-                (13, 7, Some("Camille"), Action::Soundboard),
-                (14, 1, Some("Toi"), Action::Soundboard),
+                (13, 7, Some("Camille"), Action::Soundboard(sound)),
+                (14, 1, Some("Toi"), Action::Soundboard(None)),
             ]
         );
         journal.observe(7, Location::Left(ROOM.guild), Flags::default(), None, start + 15, FILTERS);
-        journal.soundboard(1, ROOM, 7, start + 16, FILTERS);
+        journal.soundboard(1, ROOM, 7, sound, start + 16, FILTERS);
         assert_eq!(journal.entries().next_back().map(|entry| entry.action), Some(Action::Left));
         journal.set_account(Some(2));
-        journal.soundboard(1, ROOM, 1, start + 17, FILTERS);
+        journal.soundboard(1, ROOM, 1, sound, start + 17, FILTERS);
         assert!(journal.entries().next().is_none());
     }
 
@@ -630,10 +646,11 @@ mod tests {
         let mut journal = joined();
         let first = journal.started + 100;
         for time in 0..MAX_ENTRIES as u64 + 10 {
-            journal.soundboard(1, ROOM, 1, first + time, FILTERS);
+            journal.soundboard(1, ROOM, 1, NonZeroU64::new(10 + time), first + time, FILTERS);
         }
         assert_eq!(journal.entries().count(), MAX_ENTRIES);
-        assert!(journal.entries().all(|entry| entry.action == Action::Soundboard));
+        assert_eq!(journal.entries().next().unwrap().action, Action::Soundboard(NonZeroU64::new(20)));
+        assert_eq!(journal.entries().next_back().unwrap().action, Action::Soundboard(NonZeroU64::new(67)));
         assert_eq!(journal.entries().next_back().unwrap().elapsed_ms - journal.entries().next().unwrap().elapsed_ms, 47);
     }
 
