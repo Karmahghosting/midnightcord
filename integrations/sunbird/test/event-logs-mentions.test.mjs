@@ -16,6 +16,7 @@ const message = "623456789012345678";
 const otherChannel = "723456789012345678";
 const editedAt = "2026-01-02T03:04:05.001+00:00";
 const privateFixture = "Test body must never be shown or copied";
+const openMentionTitle = "Ouvrir cette mention dans Discord";
 const key = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
 const archiveKey = id => `midnightcord.event-logs-mentions.v1:${id}`;
 
@@ -26,7 +27,7 @@ function deferred() {
 }
 
 function fixture(t, { saveFiles = false, deletes = false, edits = false, headerButtons = false, pageOnClose = false, pageInput = false,
-    commandsAvailable = true, archives } = {}) {
+    commandsAvailable = true, navigation = false, archives } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     db.exec(
@@ -41,6 +42,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
     const queries = [];
     const pages = [];
     const copies = [];
+    const opened = [];
     const toasts = [];
     const replies = [];
     const sheets = [];
@@ -104,6 +106,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
                 return { revoke() { shown.revoked = true; } };
             },
             copy(text) { copies.push(text); },
+            ...(navigation && { openUrl(url) { opened.push(url); } }),
             toast(text) { toasts.push(text); },
             ...(headerButtons && {
                 addHeaderButton(spec) {
@@ -142,7 +145,7 @@ function fixture(t, { saveFiles = false, deletes = false, edits = false, headerB
     owner();
     setChannel();
     return {
-        settings, schema, place, queries, pages, copies, toasts, replies, sheets, sleeps, downloads, headers, descriptor, storageReads,
+        settings, schema, place, queries, pages, copies, opened, toasts, replies, sheets, sleeps, downloads, headers, descriptor, storageReads,
         run, flush, owner, setChannel, event, cache,
         cacheMalformed() { put.messages.run(key(channel, message), Buffer.from("{invalid")); },
         removeCached(id = message) { db.prepare("DELETE FROM messages WHERE k=?").run(key(channel, id)); },
@@ -317,6 +320,99 @@ test("logs only a positively matched and explicitly approved direct mention and 
     await f.flush();
     assert.deepEqual(f.copies, ["https://discord.com/channels/" + guild + "/" + channel + "/" + message]);
     assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }]);
+});
+
+async function displayMention(f) {
+    f.set(true);
+    f.run("demarrer");
+    await f.flush();
+    f.cache();
+    f.push();
+    await f.flush();
+    f.run("afficher");
+    return f.last();
+}
+
+test("opens only the exact live mention selected in a revocable native journal page", async t => {
+    const f = fixture(t, { navigation: true, pageOnClose: true });
+    const page = await displayMention(f);
+    const before = f.queries.length;
+    const verified = { args: [account, key(guild, channel), channel, guild, key(channel, message), message, peer],
+        rows: [{ result: "verified" }] };
+    assert.deepEqual(f.opened, []);
+    const read = f.pauseNextRead();
+    f.click(openMentionTitle, page);
+    f.click(openMentionTitle, page);
+    assert.deepEqual(f.opened, []);
+    assert.deepEqual(f.queries.slice(before), [verified]);
+    read.resolve();
+    await f.flush();
+    assert.deepEqual(f.opened, ["discord://-/channels/" + guild + "/" + channel + "/" + message]);
+    assert.deepEqual(f.copies, []);
+    assert.ok(page.revoked);
+    f.click(openMentionTitle, page);
+    await f.flush();
+    assert.equal(f.opened.length, 1);
+    assert.equal(f.queries.length, before + 1);
+});
+
+test("requires both native navigation and close detection to offer opening a mention", async t => {
+    for (const options of [{ navigation: true }, { pageOnClose: true }]) {
+        const f = fixture(t, options);
+        const page = await displayMention(f);
+        const labels = page.sections.flatMap(section => (section.buttons ?? []).map(button => button.label));
+        assert.ok(labels.includes("Copier le lien"));
+        assert.ok(!labels.includes(openMentionTitle));
+        assert.deepEqual(f.opened, []);
+    }
+});
+
+test("refuses opening entries whose exact message is absent, no longer a mention, or attributed to another author", async t => {
+    const changes = [
+        f => f.removeCached(),
+        f => f.cache(f.event(message, { mentions: [] })),
+        f => f.cache(f.event(message, { author: { id: another } }))
+    ];
+    for (const change of changes) {
+        const f = fixture(t, { navigation: true, pageOnClose: true });
+        const page = await displayMention(f);
+        change(f);
+        f.click(openMentionTitle, page);
+        await f.flush();
+        assert.deepEqual(f.opened, []);
+        assert.match(f.toasts.at(-1), /n’est plus disponible/);
+        assert.equal(page.revoked, false);
+    }
+});
+
+test("revokes a verified but pending opening on change of account, channel, view, or mention", async t => {
+    let now = Date.parse("2026-01-02T03:04:05.000Z");
+    t.mock.method(Date, "now", () => now);
+    const changes = [
+        ["account", f => { f.switchTo(another); f.switchTo(account); }],
+        ["channel", f => { f.place.channelId = otherChannel; }],
+        ["closed page", (_f, page) => page.onClose()],
+        ["different filter", (f, page) => f.click("Messages modifiés", page)],
+        ["edit", f => f.pushEdit(f.event(message, { edited_timestamp: editedAt, mentions: [] }))],
+        ["deletion", f => f.pushDelete()],
+        ["expiry", () => { now += 30 * 60_000; }]
+    ];
+    for (const [label, change] of changes) {
+        const f = fixture(t, { navigation: true, pageOnClose: true, deletes: true, edits: true });
+        const page = await displayMention(f);
+        const read = f.pauseNextRead();
+        f.click(openMentionTitle, page);
+        assert.deepEqual(f.queries.at(-1).rows, [{ result: "verified" }], label);
+        change(f, page);
+        read.resolve();
+        await f.flush();
+        assert.deepEqual(f.opened, [], label);
+        if (label === "deletion") {
+            f.click("Actualiser", page);
+            const buttons = f.last().sections.flatMap(section => section.buttons ?? []);
+            assert.ok(buttons.every(button => button.label !== openMentionTitle));
+        }
+    }
 });
 
 test("copies only an explicit author, username or channel field of an exact verified mention", async t => {

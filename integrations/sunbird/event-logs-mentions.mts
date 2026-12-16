@@ -22,7 +22,8 @@ type Filter = "all" | "unread" | "deleted" | MentionKind;
 type MentionSearch = { query: string; id?: string; from?: string; message?: string; after?: number; before?: number; };
 type Entry = { id: string; authorId: string; receivedAt: number; kind: MentionKind; unread: boolean; deletedAt?: number; };
 type Preview = { entry: Entry; expiresAt?: number; };
-type CopyRequest = { entry: Entry; invalidated?: true; };
+type SourceAction = "copyLink" | "copyDetails" | "open";
+type SourceRequest = { entry: Entry; invalidated?: true; };
 type PendingReceipt = { deleted?: true; };
 type SavedChannel = Pick<MessageLogScope, "guildId" | "channelId"> & { entries: Entry[]; };
 type Archive = { value: string | undefined; channels: SavedChannel[]; };
@@ -60,6 +61,7 @@ interface Host {
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         copy?(text: string): void;
+        openUrl?(url: string): void;
         toast?(text: string): void;
     };
     onAccountSwitch?(handler: (accountId: string) => void): void;
@@ -71,6 +73,7 @@ const exportTitle = "Exporter les mentions";
 const clearFilterTitle = "Effacer les mentions du filtre";
 const eraseArchiveTitle = "Effacer les mentions enregistrées de ce salon";
 const copyInformationTitle = "Copier des informations";
+const openMentionTitle = "Ouvrir cette mention dans Discord";
 const copyInformationOptions = [
     { field: "author", label: "Copier l’identifiant de l’auteur" },
     { field: "username", label: "Copier le nom d’utilisateur" },
@@ -201,8 +204,12 @@ function timestampUtc(receivedAt: number) {
     return new Date(receivedAt).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
-function sourceLink({ guildId, channelId }: MessageLogScope, id: string) {
-    return `https://discord.com/channels/${guildId}/${channelId}/${id}`;
+function sourcePath({ guildId, channelId }: MessageLogScope, id: string) {
+    return `/channels/${guildId}/${channelId}/${id}`;
+}
+
+function sourceLink(scope: MessageLogScope, id: string) {
+    return "https://discord.com" + sourcePath(scope, id);
 }
 
 function copyableUsername(value: unknown) {
@@ -278,6 +285,7 @@ export function registerEventLogsMentions(host: Host) {
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const addHeader = typeof ui.addHeaderButton === "function" ? ui.addHeaderButton.bind(ui) : undefined;
     const copy = ui.copy.bind(ui);
+    const openUrl = ui.supportsRevocablePageOnClose === true && typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     const logStore: MessageLogStores = stores;
     const sql = logStore.sql.bind(logStore);
     const sleep = host.sleep.bind(host);
@@ -288,7 +296,7 @@ export function registerEventLogsMentions(host: Host) {
     let session: Session | undefined;
     let consent: object | undefined;
     let page: Page | undefined;
-    let copyInFlight: CopyRequest | undefined;
+    let sourceInFlight: SourceRequest | undefined;
     let preview: Preview | undefined;
     let exportInFlight = false;
     let clearInFlight: object | undefined;
@@ -331,7 +339,7 @@ export function registerEventLogsMentions(host: Host) {
 
     function forgetView() {
         view++;
-        copyInFlight = undefined;
+        sourceInFlight = undefined;
         clearInFlight = undefined;
         preview = undefined;
         page = undefined;
@@ -530,14 +538,14 @@ export function registerEventLogsMentions(host: Host) {
         finally { expected.pending.delete(id); }
     }
 
-    async function copySource(expected: Session, entry: Entry, isVisible: () => boolean, chooseInformation = false) {
+    async function useSource(expected: Session, entry: Entry, isVisible: () => boolean, action: SourceAction) {
         const permitted = () => isVisible() && current(expected) && availableEntry(expected, entry);
-        if (copyInFlight || !permitted()) return;
-        const request: CopyRequest = copyInFlight = { entry };
-        const currentRequest = () => copyInFlight === request && !request.invalidated && permitted();
+        if (sourceInFlight || (action === "open" && !openUrl) || !permitted()) return;
+        const request: SourceRequest = sourceInFlight = { entry };
+        const currentRequest = () => sourceInFlight === request && !request.invalidated && permitted();
         try {
             let field: "link" | (typeof copyInformationOptions)[number]["field"] = "link";
-            if (chooseInformation) {
+            if (action === "copyDetails") {
                 const choice = await confirm({
                     title: copyInformationTitle, text: "Choisis une information de cette mention à copier.",
                     options: [...copyInformationOptions.map(option => option.label), "Annuler"]
@@ -563,11 +571,14 @@ export function registerEventLogsMentions(host: Host) {
                 ui.toast?.("Ce message n’est plus disponible dans le salon actif.");
                 return;
             }
-            if (field === "author") copy(entry.authorId);
+            if (action === "open") {
+                openUrl?.("discord://-" + sourcePath(expected.scope, entry.id));
+                if (currentRequest()) close();
+            } else if (field === "author") copy(entry.authorId);
             else if (field === "channel") copy(expected.scope.channelId);
             else copy(sourceLink(expected.scope, entry.id));
         } catch { }
-        finally { if (copyInFlight === request) copyInFlight = undefined; }
+        finally { if (sourceInFlight === request) sourceInFlight = undefined; }
     }
 
     async function showPreview(expected: Session, entry: Entry, position: number, isVisible: () => boolean) {
@@ -634,7 +645,7 @@ export function registerEventLogsMentions(host: Host) {
     }
 
     function invalidateEntryActions(entry: Entry) {
-        if (copyInFlight?.entry === entry) copyInFlight.invalidated = true;
+        if (sourceInFlight?.entry === entry) sourceInFlight.invalidated = true;
         if (preview?.entry !== entry) return;
         if (preview.expiresAt === undefined) preview = undefined;
         else close();
@@ -786,9 +797,12 @@ export function registerEventLogsMentions(host: Host) {
             });
             if (availableEntry(expected, entry)) sections.push({ type: "buttons", buttons: [
                 { label: "Voir l’aperçu", onPress() { void showPreview(expected, entry, position, isVisible); } },
-                { label: "Copier le lien", onPress() { void copySource(expected, entry, isVisible); } },
+                ...(openUrl ? [{
+                    label: openMentionTitle, onPress() { void useSource(expected, entry, isVisible, "open"); }
+                }] : []),
+                { label: "Copier le lien", onPress() { void useSource(expected, entry, isVisible, "copyLink"); } },
                 ...(ui.supportsRevocablePageOnClose === true ? [{
-                    label: copyInformationTitle, onPress() { void copySource(expected, entry, isVisible, true); }
+                    label: copyInformationTitle, onPress() { void useSource(expected, entry, isVisible, "copyDetails"); }
                 }] : [])
             ] });
         }

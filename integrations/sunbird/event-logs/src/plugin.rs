@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 use crate::member_plugin as members;
-use crate::mentions::{Entry, Kind, PAGE_SIZE, Position, Scope, Session, valid_edit_timestamp};
+use crate::mentions::{Entry, Kind, Position, Scope, Session, SourceAction, SourceRequest, valid_edit_timestamp};
 use crate::relationship_plugin as relationships;
 use crate::timeout_plugin as timeouts;
 use crate::timestamp::current_civil_time;
@@ -13,13 +13,14 @@ use sunbird::plugin::{
     entities::{Message, MessageFlags},
     gateway::{Filter, Payload, Subscription, subscribe},
     host,
+    json::Kind as JsonKind,
     settings::{Kind as SettingKind, Spec, SwitchSpec, Value, define, get},
     stores::{Cell as StoreCell, sql},
     types::Place,
     ui::{
         Action, Align, Button, ButtonStyle, Choice, Component, Dialog, DialogSize, MessageAction,
         Mounted, Node, Space, Stack, Text, TextStyle, UiError, add_message_action, choose, copy,
-        current_place, open_dialog, toast,
+        current_place, open_dialog, open_url, toast,
     },
 };
 use sunbird_sdk::Event;
@@ -34,7 +35,6 @@ const NEXT: u32 = 2;
 const REFRESH: u32 = 3;
 const CLEAR: u32 = 4;
 const CLOSE: u32 = 5;
-const FIRST_ROW: u32 = 8;
 const VIEW_TAGS: u32 = 20;
 const ACTIVE_SQL: &str = concat!(
     "WITH active AS (",
@@ -63,7 +63,7 @@ struct View {
     tag: u32,
     page: usize,
     entries: Vec<Entry>,
-    copying: bool,
+    source: Option<SourceRequest>,
     _dialog: Mounted,
 }
 
@@ -187,10 +187,17 @@ fn show(tag: u32, request_page: usize) {
     let mount = (|| {
         let root = Node::create(base, &Component::Column(Stack { gap: Space::Sm, align: Align::Stretch, wrap: false }))?;
         let header = if entries.is_empty() { "Aucune mention vérifiée pour le moment.".to_owned() }
-            else { format!("Page {} sur {pages} · Sélectionne une mention pour copier son lien.", page + 1) };
+            else { format!("Page {} sur {pages}", page + 1) };
         root.insert(&Node::create(base, &Component::Text(Text { value: header, style: TextStyle::Muted, color: None }))?, None);
         for (index, entry) in entries.iter().copied().enumerate() {
-            root.insert(&row(base + FIRST_ROW + index as u32, &entry_label(entry), ButtonStyle::Secondary, entry.deleted_at.is_some())?, None);
+            root.insert(&Node::create(base, &Component::Text(Text {
+                value: entry_label(entry), style: TextStyle::Muted, color: None,
+            }))?, None);
+            if entry.deleted_at.is_some() { continue; }
+            let actions = Node::create(base, &Component::Row(Stack { gap: Space::Xs, align: Align::Center, wrap: true }))?;
+            actions.insert(&row(base + SourceAction::Copy.offset(index), "Copier le lien", ButtonStyle::Secondary, false)?, None);
+            actions.insert(&row(base + SourceAction::Open.offset(index), "Ouvrir dans Discord", ButtonStyle::Secondary, false)?, None);
+            root.insert(&actions, None);
         }
         if page > 0 { root.insert(&row(base + PREVIOUS, "Page précédente", ButtonStyle::Ghost, false)?, None); }
         if page + 1 < pages { root.insert(&row(base + NEXT, "Page suivante", ButtonStyle::Ghost, false)?, None); }
@@ -204,7 +211,7 @@ fn show(tag: u32, request_page: usize) {
     })();
     match mount {
         Ok(dialog) if scope_for(tag).is_some() => {
-            VIEW.replace(Some(View { session: tag, tag: base, page, entries, copying: false, _dialog: dialog }));
+            VIEW.replace(Some(View { session: tag, tag: base, page, entries, source: None, _dialog: dialog }));
         }
         Ok(_) => {}
         Err(_) => toast("Impossible d’afficher le journal dans ce client."),
@@ -244,7 +251,7 @@ async fn start() {
         return;
     };
     let mut subscriptions = vec![received];
-    for event in [Event::MessageUpdate, Event::MessageDelete] {
+    for event in [Event::MessageUpdate, Event::MessageDelete, Event::MessageDeleteBulk] {
         let channel_filter = Filter { guild: None, ..filter };
         if let Ok(subscription) = subscribe(tag, event.name(), channel_filter) { subscriptions.push(subscription); }
     }
@@ -253,38 +260,71 @@ async fn start() {
     show(tag, 0);
 }
 
-async fn copy_entry(tag: u32, view: u32, entry: Entry) {
-    if entry.deleted_at.is_some() { return; }
-    let Some(scope) = scope_for(tag) else { return; };
+async fn use_source(tag: u32, view: u32, entry: Entry, action: SourceAction) {
+    let Some(scope) = scope_for(tag).filter(|&scope| timeline_current(tag, scope, entry)) else { return; };
+    let Some(request) = SourceRequest::new(entry) else { return; };
     let started = VIEW.with_borrow_mut(|current| {
-        let Some(active) = current.as_mut().filter(|active| active.tag == view && !active.copying) else { return false; };
-        active.copying = true;
+        let Some(active) = current.as_mut().filter(|active| active.tag == view && active.session == tag
+            && active.source.is_none() && active.entries.contains(&entry))
+        else { return false; };
+        active.source = Some(request);
         true
     });
     if !started { return; }
     let witness = read_mention(scope, entry.message, Some(entry.author), None).await;
-    let showing = VIEW.with_borrow_mut(|current| {
-        let Some(active) = current.as_mut().filter(|active| active.tag == view) else { return false; };
-        active.copying = false;
-        true
+    let request = VIEW.with_borrow_mut(|current| {
+        current.as_mut().filter(|active| active.tag == view && active.session == tag)?.source.take()
     });
-    if !showing || scope_for(tag) != Some(scope) { return; }
+    if scope_for(tag) != Some(scope) { return; }
     let saved = ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(entry.message)));
-    if saved.is_none_or(|saved| saved.deleted_at.is_some() || saved.author != entry.author) { return; }
-    if matches!(witness, Witness::Verified(author) if author == entry.author) {
-        copy(&scope.url(entry.message));
-        toast("Lien de la mention copié.");
-    } else {
+    if !request.is_some_and(|request| request.permits(saved)) { return; }
+    if !matches!(witness, Witness::Verified(author) if author == entry.author) {
         toast("Ce message n’est plus vérifiable dans le salon actif.");
+        return;
     }
+    match action {
+        SourceAction::Copy => {
+            copy(&scope.url(entry.message));
+            toast("Lien de la mention copié.");
+        }
+        SourceAction::Open => {
+            if open_url(&scope.discord_url(entry.message)).is_err() {
+                toast("Impossible d’ouvrir cette mention dans Discord.");
+            } else if VIEW.with_borrow(|current| current.as_ref().is_some_and(|active| active.tag == view && active.session == tag)) {
+                VIEW.replace(None);
+            }
+        }
+    }
+}
+
+fn invalidate_source(tag: u32, message: u64, author: Option<u64>) {
+    VIEW.with_borrow_mut(|current| {
+        if let Some(request) = current.as_mut().filter(|view| view.session == tag)
+            .and_then(|view| view.source.as_mut())
+        {
+            request.invalidate(message, author);
+        }
+    });
 }
 
 async fn event(tag: u32, payload: &Payload) {
     let Some(scope) = scope_for(tag) else { return; };
-    let Some(message) = payload.id().filter(|&id| id != 0) else { return; };
     if payload.channel() != Some(scope.channel) || payload.guild().is_some_and(|guild| guild != scope.guild) { return; }
     let name = payload.event();
+    if name == Event::MessageDeleteBulk.name() {
+        let pending = VIEW.with_borrow(|slot| {
+            slot.as_ref().filter(|view| view.session == tag)?.source.as_ref().map(SourceRequest::message)
+        });
+        let Some(message) = pending else { return; };
+        let Some(ids) = payload.json().get("ids").filter(|ids| ids.kind() == JsonKind::Array) else { return; };
+        if ids.items().into_iter().take(100).any(|value| value.text().and_then(|text| id(&text)) == Some(message)) {
+            invalidate_source(tag, message, None);
+        }
+        return;
+    }
+    let Some(message) = payload.id().filter(|&id| id != 0) else { return; };
     if name == Event::MessageDelete.name() {
+        invalidate_source(tag, message, None);
         let existing = ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(message)));
         let Some(existing) = existing.filter(|entry| entry.deleted_at.is_none()) else { return; };
         let at = host::now();
@@ -303,14 +343,15 @@ async fn event(tag: u32, payload: &Payload) {
         }
         return;
     }
+    let author = payload.author().filter(|&author| author != 0);
     let (kind, edited) = if name == Event::MessageUpdate.name() {
+        invalidate_source(tag, message, author);
         let Some(edited) = payload.json().get("edited_timestamp").and_then(|value| value.text())
             .filter(|edited| valid_edit_timestamp(edited)) else { return; };
         (Kind::Edited, Some(edited))
     } else if name == Event::MessageCreate.name() {
         (Kind::New, None)
     } else { return; };
-    let author = payload.author().filter(|&author| author != 0);
     if author == Some(scope.account) { return; }
     let Some(ticket) = ACTIVE.with_borrow_mut(|slot| slot.as_mut()?.session.reserve(message, kind)) else { return; };
     let received_at = host::now();
@@ -445,10 +486,12 @@ impl Plugin for MidnightcordEventLogs {
         let view = VIEW.with_borrow(|slot| {
             let view = slot.as_ref()?;
             let offset = tag.checked_sub(view.tag).filter(|offset| *offset < VIEW_TAGS)?;
-            let entry = offset.checked_sub(FIRST_ROW).and_then(|index| view.entries.get(index as usize)).copied();
-            Some((view.session, view.tag, view.page, offset, entry))
+            let source = SourceAction::from_offset(offset).and_then(|(action, index)| {
+                view.entries.get(index).copied().map(|entry| (action, entry))
+            });
+            Some((view.session, view.tag, view.page, offset, source))
         });
-        let Some((session, view, page, action, entry)) = view else { return; };
+        let Some((session, view, page, action, source)) = view else { return; };
         if scope_for(session).is_none() {
             VIEW.replace(None);
             return;
@@ -466,10 +509,9 @@ impl Plugin for MidnightcordEventLogs {
                 show(session, 0);
             }
             CLOSE => stop(),
-            FIRST_ROW.. if action < FIRST_ROW + PAGE_SIZE as u32 => {
-                if let Some(entry) = entry { copy_entry(session, view, entry).await; }
+            _ => {
+                if let Some((source_action, entry)) = source { use_source(session, view, entry, source_action).await; }
             }
-            _ => {}
         }
     }
 }

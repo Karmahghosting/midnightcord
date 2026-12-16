@@ -7,6 +7,7 @@ const SESSION_MS: u64 = 30 * 60_000;
 const MAX_ENTRIES: usize = 80;
 const MAX_PENDING: usize = 8;
 pub(crate) const PAGE_SIZE: usize = 5;
+const FIRST_SOURCE_ROW: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Position {
@@ -36,8 +37,16 @@ impl Scope {
         position.is_some_and(|position| Self::new(position, self.guild) == Some(self))
     }
 
+    fn path(self, message: u64) -> String {
+        format!("/channels/{}/{}/{message}", self.guild, self.channel)
+    }
+
     pub(crate) fn url(self, message: u64) -> String {
-        format!("https://discord.com/channels/{}/{}/{message}", self.guild, self.channel)
+        "https://discord.com".to_owned() + &self.path(message)
+    }
+
+    pub(crate) fn discord_url(self, message: u64) -> String {
+        "discord://-".to_owned() + &self.path(message)
     }
 }
 
@@ -51,6 +60,48 @@ pub(crate) struct Entry {
     pub(crate) at: u64,
     pub(crate) kind: Kind,
     pub(crate) deleted_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceAction { Copy, Open }
+
+impl SourceAction {
+    pub(crate) fn offset(self, index: usize) -> u32 {
+        FIRST_SOURCE_ROW + index as u32 + if self == Self::Open { PAGE_SIZE as u32 } else { 0 }
+    }
+
+    pub(crate) fn from_offset(offset: u32) -> Option<(Self, usize)> {
+        let row = offset.checked_sub(FIRST_SOURCE_ROW)? as usize;
+        let action = match row / PAGE_SIZE {
+            0 => Self::Copy,
+            1 => Self::Open,
+            _ => return None,
+        };
+        Some((action, row % PAGE_SIZE))
+    }
+}
+
+pub(crate) struct SourceRequest {
+    entry: Entry,
+    invalidated: bool,
+}
+
+impl SourceRequest {
+    pub(crate) fn new(entry: Entry) -> Option<Self> {
+        entry.deleted_at.is_none().then_some(Self { entry, invalidated: false })
+    }
+
+    pub(crate) fn message(&self) -> u64 { self.entry.message }
+
+    pub(crate) fn invalidate(&mut self, message: u64, author: Option<u64>) {
+        if self.entry.message == message && author.is_none_or(|author| author == self.entry.author) {
+            self.invalidated = true;
+        }
+    }
+
+    pub(crate) fn permits(&self, current: Option<Entry>) -> bool {
+        !self.invalidated && current == Some(self.entry)
+    }
 }
 
 pub(crate) struct Session {
@@ -159,6 +210,39 @@ mod tests {
         assert!(!session.current(Some(PLACE), 100 + SESSION_MS));
         assert!(Scope::new(PLACE, 0).is_none());
         assert_eq!(scope.url(4), "https://discord.com/channels/3/2/4");
+        assert_eq!(scope.discord_url(4), "discord://-/channels/3/2/4");
+    }
+
+    #[test]
+    fn separates_five_copy_tags_from_five_open_tags() {
+        for index in 0..PAGE_SIZE {
+            for action in [SourceAction::Copy, SourceAction::Open] {
+                assert_eq!(SourceAction::from_offset(action.offset(index)), Some((action, index)));
+                assert!(action.offset(index) < 20);
+            }
+            assert_ne!(SourceAction::Copy.offset(index), SourceAction::Open.offset(index));
+        }
+        assert_eq!(SourceAction::from_offset(FIRST_SOURCE_ROW - 1), None);
+        assert_eq!(SourceAction::from_offset(SourceAction::Open.offset(PAGE_SIZE)), None);
+    }
+
+    #[test]
+    fn invalidates_an_exact_pending_source_before_an_edit_or_delete_is_visible_in_the_cache() {
+        let entry = Entry { message: 4, author: 5, at: 6, kind: Kind::New, deleted_at: None };
+        let mut request = SourceRequest::new(entry).unwrap();
+        request.invalidate(9, Some(entry.author));
+        request.invalidate(entry.message, Some(9));
+        assert!(request.permits(Some(entry)));
+        assert!(!request.permits(None));
+        assert!(!request.permits(Some(Entry { at: 7, kind: Kind::Edited, ..entry })));
+        let deleted = Entry { deleted_at: Some(7), ..entry };
+        assert!(!request.permits(Some(deleted)));
+        assert!(SourceRequest::new(deleted).is_none());
+        request.invalidate(entry.message, Some(entry.author));
+        assert!(!request.permits(Some(entry)));
+        let mut deletion = SourceRequest::new(entry).unwrap();
+        deletion.invalidate(entry.message, None);
+        assert!(!deletion.permits(Some(entry)));
     }
 
     #[test]
