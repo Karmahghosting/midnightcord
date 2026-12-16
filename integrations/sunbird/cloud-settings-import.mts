@@ -28,7 +28,7 @@ import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
 import { readClassicUrlPatternSetting, readNativeUrlPatterns, urlPatternField } from "./url-highlighter-settings.mjs";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
-import { clockMinutes, clockText, sharedSettingTitles } from "./wasm-settings-providers.mjs";
+import { clockMinutes, clockText, sharedPortableSettingFields, sharedSettingTitles } from "./wasm-settings-providers.mjs";
 import type { PendingWasmSetting, SunbirdWasmAutomaticSettings } from "./wasm-settings-sync.mts";
 
 const { readSunbirdPreferencesFromObject } = (Reflect.get(preferencesModule, "default") as typeof preferencesModule | undefined) ?? preferencesModule;
@@ -136,6 +136,16 @@ function backupValue(field: SettingField, native: unknown): Value | undefined {
         return String(number) === native && isPortableSettingValue(field, number) ? number : undefined;
     }
     return isPortableSettingValue(field, native) ? native : undefined;
+}
+
+function exportWasmRecoverySettings(plan: SunbirdWasmRestore) {
+    const field = sharedPortableSettingFields.find(field => field.key === plan.key);
+    if (!field) return;
+    const previous = backupValue(field, plan.previous);
+    if (previous === undefined) return;
+    const options: Preferences[string] = {};
+    writePortableSetting(options, field, previous);
+    return { plugins: { [field.plugin]: options } };
 }
 
 export function registerCloudSettingsImport(
@@ -843,7 +853,7 @@ export function registerCloudSettingsImport(
         catch { return reply("Le fichier de réglages est illisible."); }
 
         const wasmIsActive = () => hasCloudLocation && active();
-        const wasmPlans = hasSettings && !saveRecovery && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
+        const wasmPlans = hasSettings && wasmIsActive() ? prepareWasmRestore?.(preferences) ?? [] : [];
         const suppliedTags = readClassicTagSettings(exportData);
         if (suppliedTags?.incoming) (preferences[tagField.plugin] ??= {})[tagField.option] = suppliedTags.incoming.serialized;
         const suppliedPatterns = readClassicUrlPatternSetting(exportData);
@@ -902,7 +912,6 @@ export function registerCloudSettingsImport(
             options: [...actions.map(({ label }) => label), "Annuler"]
         })];
         if (!active() || !selected) return;
-        if (selected.wasm) return await runWasmRestore(selected.wasm, wasmIsActive, reply);
         if (selected.theme && theme) {
             const outcome = await theme.choose(host.ui.showSheet.bind(host.ui), active);
             if (!active() || outcome === "cancelled") return;
@@ -919,11 +928,19 @@ export function registerCloudSettingsImport(
         if (!active()) return;
 
         if (saveRecovery) {
+            if (selected.wasm) {
+                const unchanged = selected.wasm.isUnchanged();
+                if (!wasmIsActive()) return;
+                if (!unchanged) return reply("Le réglage du module Rust a changé pendant l’aperçu. Relance la migration.");
+            }
             if (selected.css && !css?.isUnchanged()) return reply("Le QuickCSS a changé pendant l’aperçu. Relance la migration.");
             const quickCss = selected.css ? host.themes?.quickCss?.() : undefined;
             if (selected.css && typeof quickCss !== "string") return reply("Impossible de sauvegarder le QuickCSS actuel.");
+            const recoverySettings = selected.wasm ? exportWasmRecoverySettings(selected.wasm)
+                : selected.settings ? exportLocalSettings(accountId) : { plugins: {} };
+            if (!recoverySettings) return reply("Impossible de sauvegarder le réglage actuel du module Rust.");
             const backup = {
-                settings: selected.settings ? exportLocalSettings(accountId) : { plugins: {} },
+                settings: recoverySettings,
                 ...(selected.settings && exportLocalAbbreviations()),
                 ...(quickCss !== undefined && { quickCss })
             };
@@ -940,6 +957,7 @@ export function registerCloudSettingsImport(
             }
         }
 
+        if (selected.wasm) return await runWasmRestore(selected.wasm, wasmIsActive, reply);
         if (selected.css && css) {
             const outcome = css.apply();
             if (!active()) return;

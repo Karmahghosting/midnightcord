@@ -17,6 +17,7 @@ export interface SunbirdWasmRestore {
     key: string;
     label: string;
     preview: string;
+    readonly previous: Value;
     isUnchanged(): boolean;
     begin(): WasmWrite | null;
 }
@@ -176,6 +177,7 @@ export function registerWasmSettingsBackup(host: Host) {
             key: field.key,
             label,
             preview: label + " · " + showValue(previous) + " → " + showValue(value),
+            previous,
             isUnchanged,
             begin() {
                 if (writing || !isUnchanged()) return null;

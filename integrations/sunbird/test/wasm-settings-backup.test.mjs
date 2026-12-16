@@ -129,6 +129,7 @@ test("restores a supported quick reaction count with numeric preview and its own
     for (const invalid of [0, 2.5, 21, 42, "10"]) assert.deepEqual(module.prepareWasmRestore(incoming(invalid)), []);
     const [plan] = module.prepareWasmRestore(incoming(10));
     assert.equal(plan.preview, "Nombre de réactions rapides · 5 → 10");
+    assert.equal(plan.previous, 5);
     const operation = plan.begin();
     assert.equal(await operation.result, "applied");
     operation.close();
@@ -172,11 +173,13 @@ test("a volume import compares the own approved snapshot and revokes an outstand
 
     const stale = volumePlan(0);
     value = 55;
+    assert.equal(stale.previous, 42);
     assert.equal(stale.isUnchanged(), false);
     assert.equal(stale.begin(), null);
     assert.deepEqual(writes, []);
 
     const plan = volumePlan(0);
+    assert.equal(plan.previous, 55);
     const operation = plan.begin();
     assert.deepEqual(writes[0].args, [id, "notificationVolume", 55, 0]);
     assert.equal(plan.begin(), null);
@@ -223,6 +226,7 @@ test("prepares separate voice restores with Boolean values and binds each write 
     const [video, stream, blocked] = restore();
     assert.deepEqual(restore().map(plan => plan.key), ["sunbirdVoiceLogVideo", "sunbirdVoiceLogStream", "sunbirdVoiceLogIgnoreBlocked"]);
     assert.equal(blocked.preview, "Journal vocal · Ignorer les utilisateurs bloqués · désactivé → activé");
+    assert.equal(blocked.previous, false);
     assert.equal(video.preview, "Journal vocal · Caméras · activé → désactivé");
     const running = video.begin();
     assert.equal(stream.begin(), null);

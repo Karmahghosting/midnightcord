@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { maxVencordExportBytes } from "../cloud-file-quickcss.mts";
 import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { maxPortableSettingsBytes, portableSettingFields, writePortableSetting } from "../portable-settings.mjs";
+import { registerWasmSettingsBackup } from "../wasm-settings-backup.mts";
 
 const account = "123456789012345678";
 const otherAccount = "223456789012345678";
@@ -631,6 +632,7 @@ function volumeRestoreFixture() {
                 key: "sunbirdNotificationVolume",
                 label: "Volume des notifications",
                 preview: `Volume des notifications · 45 % → ${value} %`,
+                previous: 45,
                 isUnchanged: () => unchanged,
                 begin() {
                     calls.push("request native approval");
@@ -643,6 +645,115 @@ function volumeRestoreFixture() {
         }
     };
 }
+
+test("migrates only the chosen native setting after saving its exact portable recovery value", async () => {
+    const nativeValues = { quietHoursEnabled: false, quietStart: 0, quietEnd: 480 };
+    const nativeWrites = [];
+    const wasm = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(id) {
+                assert.equal(id, "Midnightcord-QuietHoursSounds");
+                return { approved: Promise.resolve(true), read: () => ({ ...nativeValues }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                const approval = Promise.withResolvers();
+                nativeWrites.push({ args, approve: () => {
+                    nativeValues[args[1]] = args[3];
+                    approval.resolve("applied");
+                } });
+                return { result: approval.promise, close() {} };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: account }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    });
+    wasm.buttons.find(button => button.label === "Inclure les horaires du mode calme dans mes sauvegardes").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+
+    const input = {
+        QuietHours: { quietHoursEnabled: true, quietStart: "22:30", quietEnd: "07:00" },
+        UnitConverter: { myUnits: "metric" }, Unlisted: { secret: privateFixture }
+    };
+    const saved = Promise.withResolvers();
+    let recovery;
+    let recoveryBytes;
+    const f = fixture({ foregroundAccount: account, quickCss: ".ancien {}", prepareWasmRestore: wasm.prepareWasmRestore,
+        async chooseLocalFiles() {
+            return [
+                { filename: "settings.json", data: Buffer.from(JSON.stringify({ plugins: input })) },
+                { filename: "quickCss.css", data: Buffer.from(".nouveau {}") }
+            ];
+        },
+        offerFileDownload({ filename, data }) {
+            assert.equal(filename, "midnightcord-avant-migration-vencord.json");
+            recoveryBytes = data;
+            recovery = JSON.parse(new TextDecoder().decode(data));
+            return saved.promise;
+        }
+    });
+    const migration = f.migrateVencord();
+    f.sheets[0].resolve(0);
+    await new Promise(resolve => setImmediate(resolve));
+    const preview = f.sheets[1];
+    assert.match(preview.text, /Début · 00:00 → 22:30/u);
+    preview.resolve(preview.options.indexOf("Heures calmes · Début"));
+    await Promise.resolve();
+    assert.deepEqual(recovery, { settings: { plugins: { QuietHours: { quietStart: "00:00" } } } });
+    assert.deepEqual(nativeWrites, []);
+
+    saved.resolve("saved");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(recoveryBytes.length && recoveryBytes.every(byte => byte === 0));
+    assert.deepEqual(nativeWrites[0].args, ["Midnightcord-QuietHoursSounds", "quietStart", 0, 1350]);
+    nativeWrites[0].approve();
+    await migration;
+    assert.deepEqual(nativeValues, { quietHoursEnabled: false, quietStart: 1350, quietEnd: 480 });
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.deepEqual(f.theme.writes, []);
+
+    const restoring = f.run(JSON.stringify(recovery));
+    assert.deepEqual(f.sheets[2].options, ["Heures calmes · Début", "Annuler"]);
+    f.sheets[2].resolve(0);
+    await Promise.resolve();
+    assert.deepEqual(nativeWrites[1].args, ["Midnightcord-QuietHoursSounds", "quietStart", 1350, 0]);
+    nativeWrites[1].approve();
+    await restoring;
+    assert.equal(nativeValues.quietStart, 0);
+});
+
+test("stale plans, account changes and unsaved recovery block the native migration write", async () => {
+    for (const result of ["stale preview", "stale after save", "different account", "cancelled", "exists", "save error"]) {
+        const volume = volumeRestoreFixture();
+        const saved = Promise.withResolvers();
+        let recoveryBytes;
+        const f = fixture({ foregroundAccount: account, prepareWasmRestore: volume.prepare,
+            async chooseLocalFiles() { return [{ filename: "settings.json", data: Buffer.from(volumeBackup) }]; },
+            offerFileDownload({ data }) { recoveryBytes = data; return saved.promise; }
+        });
+        const migration = f.migrateVencord();
+        f.sheets[0].resolve(0);
+        await new Promise(resolve => setImmediate(resolve));
+        if (result === "stale preview") volume.changeLocal();
+        f.sheets[1].resolve(0);
+        await Promise.resolve();
+        if (result === "stale preview") {
+            assert.equal(recoveryBytes, undefined);
+        } else {
+            assert.ok(recoveryBytes.length);
+            if (result === "stale after save") volume.changeLocal();
+            if (result === "different account") f.setForeground(otherAccount);
+            if (result === "save error") saved.reject(new Error(privateFixture));
+            else saved.resolve(result === "cancelled" || result === "exists" ? result : "saved");
+        }
+        await migration;
+        assert.deepEqual(volume.calls, [["preview", 0]]);
+        if (recoveryBytes) assert.ok(recoveryBytes.every(byte => byte === 0));
+        if (result.startsWith("stale")) assert.match(f.toasts.at(-1), /réglage .*changé/u);
+        if (result === "different account" || result === "cancelled") assert.deepEqual(f.toasts, []);
+        assert.doesNotMatch(f.toasts.join("\n"), new RegExp(privateFixture));
+    }
+});
 
 test("volume zero uses its own consent only and leaves other local restore actions untouched", async () => {
     const volume = volumeRestoreFixture();
