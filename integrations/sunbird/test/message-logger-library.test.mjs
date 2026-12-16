@@ -32,7 +32,8 @@ const blockHistory = "65536";
 const blockedView = "1024";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false, clipboard = false, nativeMenus = false } = {}) {
+function fixture(t, { canStore = true, canClose = true, canSearch = true, restore = false, download = false, erase = false, clipboard = false,
+    nativeMenus = false, navigation = false } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let clock = initial;
@@ -44,7 +45,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
         insert[table] = (key, value) => put.run(key, Buffer.from(JSON.stringify(value)));
     }
     const records = new Map(), storageReads = [], pages = [], waits = [], toasts = [], registered = [], readCalls = [];
-    const chooses = [], sheets = [], downloads = [], copied = [], menuActions = [];
+    const chooses = [], sheets = [], downloads = [], copied = [], menuActions = [], destinations = [];
     let barrier, authorBarrier, onAccountSwitch, unload, schema, file, decision;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const storage = {
@@ -95,6 +96,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
                 return "saved";
             } }),
             ...(clipboard && { copy(text) { copied.push(text); } }),
+            ...(navigation && { openUrl(url) { destinations.push(url); } }),
             async showSheet(sheet) {
                 if (sheet.title === "Exporter ce message en JSON") assert.equal(download, true);
                 else if (sheet.title === "Effacer les messages affichés") assert.equal(erase, true);
@@ -155,7 +157,7 @@ function fixture(t, { canStore = true, canClose = true, canSearch = true, restor
     setChannel(next, "projets");
     return {
         module, schema, archive, records, place, storageReads, waits, pages, registered, readCalls, toasts, chooses, sheets, downloads, copied, menuActions,
-        decide(choice) { decision = choice; },
+        destinations, decide(choice) { decision = choice; },
         restoreFile(bytes, choice) {
             file = bytes;
             decision = choice;
@@ -823,6 +825,27 @@ test("paginates grouped messages and versions separately with the saved date sor
 const exportMessageTitle = "Exporter ce message en JSON";
 const eraseDisplayedTitle = "Effacer les messages affichés";
 const copyVersionTitle = "Copier cette version";
+
+test("opens a retained message in its authorized channel and skips imported rows", async t => {
+    const f = fixture(t, { navigation: true });
+    saveVersions(f, next, [
+        version(repeatedMessage, 1_000, "Version archivée", "Version finale"),
+        { ...version(otherMessage, 2_000, "Ancien fichier", "Texte importé"), imported: true }
+    ]);
+    f.open();
+    await tick();
+    const actions = f.page().sections.flatMap(section => section.buttons ?? [])
+        .filter(button => button.label.startsWith("Ouvrir le message"));
+    assert.equal(actions.length, 1);
+    actions[0].onPress();
+    await tick();
+    assert.deepEqual(f.destinations, ["discord://-/channels/" + secondGuild + "/" + secondChannel + "/" + repeatedMessage]);
+
+    f.setGuild(secondGuild, { permissions: blockedView });
+    actions[0].onPress();
+    await tick();
+    assert.equal(f.destinations.length, 1);
+});
 
 test("copies only the selected field from the exact visible saved version", async t => {
     const f = fixture(t, { clipboard: true });

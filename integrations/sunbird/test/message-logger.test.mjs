@@ -30,7 +30,8 @@ const liveEraseButtons = page => page.sections.flatMap(section => section.button
 const liveEraseDisplayed = page => page.sections.flatMap(section => section.buttons ?? [])
     .find(button => button.label === "Effacer les historiques affichés du journal actif");
 
-function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale, commandSupport = true, copy) {
+function fixture(preferences, archiveRecords, supportsInput = true, offerFileDownload, supportsClose = true, chooseLocalFile, readLocale,
+    commandSupport = true, copy, openUrl) {
     const hooks = new Map(), actions = new Map(), menuActions = new Map(), userActions = new Map();
     const pages = [], replies = [], reads = [], notices = [], records = new Map();
     const settings = {}, botPolicies = [], webhookPolicies = [], inlineUpdates = [], accountChecks = [], authorLookups = [];
@@ -118,6 +119,7 @@ function fixture(preferences, archiveRecords, supportsInput = true, offerFileDow
             offerFileDownload,
             chooseLocalFile,
             copy,
+            openUrl,
             currentPlace: () => ({ ...place }),
             addMessageAction(action) { actions.set(action.label, action); return () => actions.delete(action.label); },
             addMessageAccessory(spec) {
@@ -836,6 +838,70 @@ test("denies export after cache loss, physical changes, or revocation before nat
 
 const copyVersionButtons = page => page.sections.flatMap(section => section.buttons ?? [])
     .filter(button => button.label === "Copier cette version");
+
+const originalButtons = page => page.sections.flatMap(section => section.buttons ?? [])
+    .filter(button => /^Ouvrir (le message|le salon) dans Discord$/u.test(button.label));
+
+test("opens only the exact message or channel after the user acts on a verified journal row", async t => {
+    const destinations = [];
+    const f = fixture(undefined, new Map(), true, undefined, true, undefined, undefined, true, undefined, url => destinations.push(url));
+    t.after(f.unload);
+    await f.start();
+    f.makeRecord("Avant");
+    f.emit("create");
+    await f.tick();
+    f.makeRecord("Après", edited);
+    f.emit("edit", { edited_timestamp: edited });
+    await f.tick();
+    f.openInSettings();
+    const [openMessage] = originalButtons(f.pages.at(-1));
+    assert.equal(openMessage.label, "Ouvrir le message dans Discord");
+    assert.deepEqual(destinations, []);
+    openMessage.onPress();
+    await f.tick();
+    const location = "discord://-/channels/" + guild + "/" + channel;
+    assert.deepEqual(destinations, [location + "/" + id]);
+
+    f.makeRecord(undefined);
+    f.emit("delete");
+    await f.tick();
+    f.openInSettings();
+    const [openChannel, editOfDeleted] = originalButtons(f.pages.at(-1));
+    assert.deepEqual([openChannel.label, editOfDeleted.label], Array(2).fill("Ouvrir le salon dans Discord"));
+    editOfDeleted.onPress();
+    await f.tick();
+    assert.deepEqual(destinations, [location + "/" + id, location]);
+});
+
+test("rejects a pending journal navigation after scope or page revocation", async t => {
+    const changes = {
+        closed: (_, page) => page.onClose(),
+        account: f => f.switchTo("923456789012345678"),
+        channel: f => f.navigate("923456789012345678"),
+        permission: f => f.setCacheAvailable(false)
+    };
+    for (const [reason, change] of Object.entries(changes)) await t.test(reason, async subtest => {
+        const destinations = [];
+        const f = fixture(undefined, undefined, true, undefined, true, undefined, undefined, true, undefined, url => destinations.push(url));
+        subtest.after(f.unload);
+        await f.start();
+        f.makeRecord("Avant");
+        f.emit("create");
+        await f.tick();
+        f.makeRecord("Après", edited);
+        f.emit("edit", { edited_timestamp: edited });
+        await f.tick();
+        f.openInSettings();
+        const page = f.pages.at(-1);
+        const check = Promise.withResolvers();
+        f.scopeBarrier(check.promise);
+        originalButtons(page)[0].onPress();
+        change(f, page);
+        check.resolve();
+        await f.tick();
+        assert.deepEqual(destinations, []);
+    });
+});
 
 test("copies the selected filtered version from the live journal and its saved snapshot", async t => {
     const disk = new Map(), copied = [];

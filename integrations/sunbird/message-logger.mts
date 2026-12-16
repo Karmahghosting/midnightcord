@@ -20,7 +20,7 @@ import {
     parseMessageLoggerExclusions, type MessageLoggerExclusionKey
 } from "./message-logger-exclusions.mts";
 import {
-    createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageCopy, type SavedMessageErase, type SavedMessageExport
+    createMessageLoggerLibrary, messageLoggerLibraryTitle, type SavedMessageErase, type SavedMessageExport, type SavedMessageVersion
 } from "./message-logger-library.mts";
 import { readMessageLogLibraryChannel, readMessageLogPrivateOrigin, sameMessageLogAuthorNames,
     verifyMessageLogLibraryChannel, type MessageLogLocation } from "./message-logger-library-cache.mts";
@@ -29,10 +29,11 @@ import {
     isMessageLoggerCacheLimit, isMessageLoggerPageSize, messageLoggerCacheLimits, messageLoggerDefaultCacheLimit, messageLoggerPageSizes
 } from "./message-logger-options.mjs";
 import {
-    filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerInlineHistory,
+    filteredMessageLoggerHistoryPage, isMessageLoggerHistoryKind, messageLoggerDestination, messageLoggerHistoryOptions, messageLoggerHistoryPage,
+    messageLoggerInlineHistory,
     messageLoggerLiveExportText, messageLoggerLiveExportTitle, messageLoggerMaxQueryLength,
     messageLoggerQueryNames, messageLoggerRedactedText, messageLoggerSearchableAuthor, normalizeMessageLoggerQuery,
-    type MessageLogEntry, type MessageLoggerHistoryFilter, type MessageLogSection
+    type MessageLogEntry, type MessageLoggerDestination, type MessageLoggerHistoryFilter, type MessageLogSection
 } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mts";
@@ -156,6 +157,7 @@ interface Host {
         }): InlineAccessory;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
         copy?(text: string): void;
+        openUrl?(url: string): void;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileDownloadResult>;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         toast?(text: string): void;
@@ -235,6 +237,7 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
     const open = ui.openRevocablePage.bind(ui);
     const confirm = ui.showSheet.bind(ui);
     const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
+    const openUrl = typeof ui.openUrl === "function" && ui.supportsRevocablePageOnClose === true ? ui.openUrl.bind(ui) : undefined;
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const choose = typeof ui.chooseLocalFile === "function" && ui.supportsRevocablePageOnClose === true ? ui.chooseLocalFile.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
@@ -373,8 +376,11 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         ...(offer && { exportMessage(request: SavedMessageExport) {
             void exportSavedSnapshot(request);
         } }),
-        ...(copy && { copyVersion(request: SavedMessageCopy) {
-            void copySavedVersion(request);
+        ...(copy && { copyVersion({ snapshot, entry, isDisplayed, authorize }: SavedMessageVersion) {
+            if (snapshot.entries.includes(entry)) void copyLogVersion(entry, snapshot.scope, isDisplayed, authorize);
+        } }),
+        ...(openUrl && { openVersion({ snapshot, entry, isDisplayed, authorize }: SavedMessageVersion, destination: MessageLoggerDestination) {
+            if (snapshot.entries.includes(entry)) void openLogDestination(entry, snapshot.scope, () => destination, isDisplayed, authorize);
         } }),
         dismissHistoryPage() {
             savedView = undefined;
@@ -776,23 +782,31 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
                     search,
                     pageSize: messageLoggerPageSizes.find(size => String(size) === settings.messageLoggerPageSize),
                     eraseFrom: live ? "live" : undefined,
-                    ...(copy && ui.supportsRevocablePageOnClose === true && {
-                        versionAction(entry: MessageLogEntry) {
-                            if (entry.imported) return;
-                            return {
-                                label: messageLoggerLabel(language, "copyVersion"),
-                                onPress() {
-                                    const retained = () => isCurrent() && (live
-                                        ? !inlineScopeCheck && live.events.includes(entry)
-                                        : !!archive?.matchesStored(stored, Date.now()));
-                                    void copyLogVersion(entry, scope, retained, async () => {
-                                        const allowed = live
-                                            ? await verifyMessageLoggerCapture(cache, scope, live.excludedChannels) === "verified"
-                                            : await verifyMessageLogScope(cache, scope, true);
-                                        return allowed && retained() && (!authorizeNames || await authorizeNames());
-                                    });
-                                }
+                    ...((copy || openUrl) && ui.supportsRevocablePageOnClose === true && {
+                        versionActions(entry: MessageLogEntry) {
+                            if (entry.imported) return [];
+                            const retained = () => isCurrent() && (live
+                                ? !inlineScopeCheck && live.events.includes(entry)
+                                : !!archive?.matchesStored(stored, Date.now()));
+                            const authorize = async () => {
+                                const allowed = live
+                                    ? await verifyMessageLoggerCapture(cache, scope, live.excludedChannels) === "verified"
+                                    : await verifyMessageLogScope(cache, scope, true);
+                                return allowed && retained() && (!authorizeNames || await authorizeNames());
                             };
+                            const buttons = [];
+                            if (copy) buttons.push({
+                                label: messageLoggerLabel(language, "copyVersion"),
+                                onPress() { void copyLogVersion(entry, scope, retained, authorize); }
+                            });
+                            if (openUrl) {
+                                const destination = () => messageLoggerDestination(entry, events());
+                                buttons.push({
+                                    label: messageLoggerLabel(language, destination()),
+                                    onPress() { void openLogDestination(entry, scope, destination, retained, authorize); }
+                                });
+                            }
+                            return buttons;
                         }
                     }),
                     ...(live && offer && ui.supportsRevocablePageOnClose === true && {
@@ -1116,12 +1130,6 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
         }
     }
 
-    function copySavedVersion({ snapshot, entry, isDisplayed, authorize }: SavedMessageCopy) {
-        if (archive && snapshot.entries.includes(entry)) {
-            return copyLogVersion(entry, snapshot.scope, isDisplayed, authorize);
-        }
-    }
-
     async function copyLogVersion(
         entry: MessageLogEntry, scope: MessageLogPlace, isDisplayed: () => boolean, authorize: () => Promise<boolean>
     ) {
@@ -1161,6 +1169,25 @@ export function registerMessageLogger(host: Host, preferences: LoggerPreferences
             copy(field.value);
             notice("copiedVersionField");
         } catch { notice("copyVersionFailed"); }
+        finally { if (archiveOperation === ticket) archiveOperation = undefined; }
+    }
+
+    async function openLogDestination(
+        entry: MessageLogEntry, scope: MessageLogPlace, destination: () => MessageLoggerDestination,
+        isDisplayed: () => boolean, authorize: () => Promise<boolean>
+    ) {
+        if (!openUrl || entry.imported || archiveOperation || !isDisplayed()
+            || !isSnowflake(entry.messageId) || !isSnowflake(scope.channelId)
+            || (scope.guildId !== null && !isSnowflake(scope.guildId))) return;
+        const ticket = archiveOperation = {};
+        const current = () => archiveOperation === ticket && isDisplayed();
+        const unavailable = () => { if (current()) ui.toast?.(messageLoggerLabel(journalLanguage(), "openOriginalFailed")); };
+        try {
+            if (!await authorize()) return unavailable();
+            if (!current()) return;
+            const channel = "discord://-/channels/" + (scope.guildId ?? "@me") + "/" + scope.channelId;
+            openUrl(destination() === "openOriginalMessage" ? channel + "/" + entry.messageId : channel);
+        } catch { unavailable(); }
         finally { if (archiveOperation === ticket) archiveOperation = undefined; }
     }
 

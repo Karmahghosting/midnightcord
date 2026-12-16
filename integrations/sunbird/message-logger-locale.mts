@@ -39,6 +39,13 @@ const journal = {
         "Borrar los mensajes mostrados", "Удалить показанные сообщения", "清除显示的消息"],
     messageVersions: ["Versions enregistrées", "Saved versions", "النسخ المحفوظة", "Versiones guardadas", "Сохранённые версии", "已保存的版本"],
     copyVersion: ["Copier cette version", "Copy this version", "نسخ هذه النسخة", "Copiar esta versión", "Копировать эту версию", "复制此版本"],
+    openOriginalMessage: ["Ouvrir le message dans Discord", "Open message in Discord", "فتح الرسالة في Discord",
+        "Abrir el mensaje en Discord", "Открыть сообщение в Discord", "在 Discord 中打开消息"],
+    openOriginalChannel: ["Ouvrir le salon dans Discord", "Open channel in Discord", "فتح القناة في Discord",
+        "Abrir el canal en Discord", "Открыть канал в Discord", "在 Discord 中打开频道"],
+    openOriginalFailed: ["Impossible de vérifier ou d’ouvrir cette destination dans Discord.", "Could not verify or open this destination in Discord.",
+        "تعذّر التحقق من هذه الوجهة أو فتحها في Discord.", "No se pudo verificar o abrir el destino en Discord.",
+        "Не удалось проверить или открыть это место в Discord.", "无法验证此位置或在 Discord 中打开。"],
     copyVersionField: [
         "Choisis ce que tu veux placer dans le presse-papiers.",
         "Choose what to put on the clipboard.",

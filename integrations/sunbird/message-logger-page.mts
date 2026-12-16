@@ -23,6 +23,13 @@ export type MessageLogEntry = {
 };
 
 type Button = { label: string; danger?: boolean; onPress(): void; };
+export type MessageLoggerDestination = "openOriginalMessage" | "openOriginalChannel";
+
+export function messageLoggerDestination(entry: MessageLogEntry, entries: readonly MessageLogEntry[]): MessageLoggerDestination {
+    return entry.kind === "delete" || entries.some(row => row.kind === "delete" && !row.imported && row.messageId === entry.messageId)
+        ? "openOriginalChannel" : "openOriginalMessage";
+}
+
 type MessageLogTextSection = { type: "text"; title?: string; text: string; };
 export type MessageLogSection = MessageLogTextSection | { type: "buttons"; buttons: Button[]; };
 export const messageLoggerHistoryOptions = [
@@ -52,7 +59,7 @@ export type MessageLoggerPageOptions = MessageLoggerDiffOptions & {
     pageSize?: number; eraseFrom?: "live"; scope?: SearchScope; search?: SearchOptions;
     originLabel?: string; originAuthors?: ReadonlyMap<string, MessageLogAuthorName>;
     exportSelection?(entries: readonly MessageLogEntry[]): void;
-    messageAction?(index: number): Button | undefined;
+    messageActions?(index: number): Button[];
 };
 type HistoryPage = { title: string; sections: MessageLogSection[]; };
 
@@ -181,8 +188,8 @@ export function messageLoggerHistoryPage(
         const author = authorId ? options.originAuthors?.get(authorId) : undefined;
         const origin = [options.originLabel, author?.displayName ?? author?.username].filter(Boolean).join(" · ");
         sections.push(...messageSections(entry, options, origin || undefined));
-        const messageAction = options.messageAction?.(start + index);
-        if (messageAction) sections.push({ type: "buttons", buttons: [messageAction] });
+        const messageActions = options.messageActions?.(start + index);
+        if (messageActions?.length) sections.push({ type: "buttons", buttons: messageActions });
         const { messageId } = entry;
         if (eraseMessage && isSnowflake(messageId) && !displayedMessages.has(messageId)) {
             displayedMessages.add(messageId);
@@ -345,7 +352,7 @@ export function filteredMessageLoggerHistoryPage(
     filter: MessageLoggerHistoryFilter,
     page: number,
     navigate: (nextPage: number) => void,
-    options: MessageLoggerPageOptions & { versionAction?(entry: MessageLogEntry): Button | undefined; } = {},
+    options: MessageLoggerPageOptions & { versionActions?(entry: MessageLogEntry): Button[]; } = {},
     eraseMessage?: (messageId: string) => void,
     eraseDisplayed?: (messageIds: readonly string[]) => void
 ): HistoryPage {
@@ -357,8 +364,8 @@ export function filteredMessageLoggerHistoryPage(
     if (!matches.length && (kind !== "all" || filter.query?.trim())) {
         return { title, sections: [{ type: "text", text: messageLoggerLabel(language, "noMatches") }] };
     }
-    const { versionAction, exportSelection } = options;
-    const pageOptions = versionAction ? { ...options, messageAction: (index: number) => versionAction(matches[index]) } : options;
+    const { versionActions, exportSelection } = options;
+    const pageOptions = versionActions ? { ...options, messageActions: (index: number) => versionActions(matches[index]) } : options;
     const result = messageLoggerHistoryPage(matches, page, navigate, pageOptions, eraseMessage, eraseDisplayed);
     if (matches.length && exportSelection) result.sections.push({
         type: "buttons", buttons: [{ label: messageLoggerLiveExportTitle, onPress() { exportSelection(matches); } }]

@@ -6,9 +6,9 @@ import type { createMessageLogArchive, MessageLogEraseTarget, MessageLogSnapshot
 import { sameMessageLogAuthorNames, type MessageLogLocation } from "./message-logger-library-cache.mts";
 import { messageLoggerLabel } from "./message-logger-locale.mts";
 import {
-    filterMessageLoggerEntries, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
+    filterMessageLoggerEntries, messageLoggerDestination, messageLoggerHistoryOptions, messageLoggerHistoryPage, messageLoggerMaxQueryLength,
     messageLoggerQueryUsesAuthorName, messageLoggerSearchableAuthor, normalizeMessageLoggerQuery,
-    type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogEntry, type MessageLogSection
+    type MessageLoggerDestination, type MessageLoggerHistoryFilter, type MessageLoggerPageOptions, type MessageLogEntry, type MessageLogSection
 } from "./message-logger-page.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -29,7 +29,7 @@ type ReviewedSavedCopy = {
     authorize(): Promise<boolean>;
 };
 export type SavedMessageExport = ReviewedSavedCopy & { messageId: string; };
-export type SavedMessageCopy = ReviewedSavedCopy & { entry: MessageLogEntry; };
+export type SavedMessageVersion = ReviewedSavedCopy & { entry: MessageLogEntry; };
 export type SavedMessageErase = {
     accountId: string;
     targets: readonly MessageLogEraseTarget[];
@@ -43,7 +43,8 @@ interface Host {
     ownsCache(accountId: string): Promise<boolean>;
     channelLocation(scope: MessageLogPlace, place: Place, authorIds?: readonly string[]): Promise<MessageLogLocation | undefined>;
     exportMessage?(request: SavedMessageExport): void;
-    copyVersion?(request: SavedMessageCopy): void;
+    copyVersion?(request: SavedMessageVersion): void;
+    openVersion?(request: SavedMessageVersion, destination: MessageLoggerDestination): void;
     eraseDisplayed?(request: SavedMessageErase): void;
     open(options: { title: string; sections: Section[]; onClose(): void; }): Page;
     dismissHistoryPage(): void;
@@ -184,19 +185,19 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
             let canErase = true;
             const rendered = messageLoggerHistoryPage(entries, selection.page, page => change({ page }), {
                 ...options,
-                messageAction(index) {
+                messageActions(index) {
                     const { entry, copy } = listed[index];
                     if (host.eraseDisplayed && canErase && includesAllVersions(copy, entry.messageId, scope)) {
                         let messages = visible.get(copy);
                         if (!messages) visible.set(copy, messages = new Set());
                         messages.add(entry.messageId);
                     } else canErase = false;
-                    if (!selection.grouped) return copyVersionButton(expected, copy, entry, language);
+                    if (!selection.grouped) return versionButtons(expected, copy, entry, language);
                     const count = copy.entries.filter(item => item.messageId === entry.messageId).length;
-                    return {
+                    return [{
                         label: messageLoggerLabel(language, "messageVersions") + " · " + count,
                         onPress() { void inspect(expected, { copy, messageId: entry.messageId, origin: selection, page: 0 }); }
-                    };
+                    }];
                 }
             });
             const sections: Section[] = listed.length ? rendered.sections : [{
@@ -270,20 +271,26 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
         return copies.every(copy => archive.matchesStored(copy.snapshot, time));
     }
 
-    function copyVersionButton(expected: View, copy: Copy, entry: MessageLogEntry, language: NonNullable<MessageLoggerPageOptions["language"]>) {
-        if (!host.copyVersion) return;
+    function versionButtons(expected: View, copy: Copy, entry: MessageLogEntry, language: NonNullable<MessageLoggerPageOptions["language"]>) {
         const revision = expected.selectionRevision;
-        return {
-            label: messageLoggerLabel(language, "copyVersion"),
+        const version = (label: "copyVersion" | MessageLoggerDestination, action: (request: SavedMessageVersion) => void) => ({
+            label: messageLoggerLabel(language, label),
             onPress() {
                 const isDisplayed = () => current(expected) && expected.selectionRevision === revision && pending === undefined;
                 if (!isDisplayed()) return;
-                host.copyVersion?.({
+                action({
                     snapshot: copy.snapshot, entry, isDisplayed,
                     authorize: () => verifyCopies(expected.place, [copy], isDisplayed)
                 });
             }
-        };
+        });
+        const buttons = [];
+        if (host.copyVersion) buttons.push(version("copyVersion", request => host.copyVersion?.(request)));
+        if (host.openVersion && !entry.imported) {
+            const destination = messageLoggerDestination(entry, copy.snapshot.entries);
+            buttons.push(version(destination, request => host.openVersion?.(request, destination)));
+        }
+        return buttons;
     }
 
     async function inspect(previous: View, versions: Versions) {
@@ -311,7 +318,7 @@ export function createMessageLoggerLibrary(host: Host, now = Date.now) {
                     void inspect(expected, { ...versions, page });
                 }, {
                     ...options,
-                    messageAction: index => copyVersionButton(expected, copy, entries[index], language)
+                    messageActions: index => versionButtons(expected, copy, entries[index], language)
                 });
                 return [...details.sections, {
                     type: "buttons", buttons: [
