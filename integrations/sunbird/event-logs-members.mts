@@ -55,6 +55,7 @@ interface Host {
         supportsRevocablePageInput?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        copy?(text: string): void;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<SaveResult>;
         toast?(text: string): void;
     };
@@ -68,6 +69,7 @@ const pageSize = 6;
 const maxPending = 8;
 const maxQueryLength = 128;
 const maxExportBytes = 32 * 1024;
+const copyTitle = "Copier l’identifiant d’un membre";
 const exportTitle = "Exporter les arrivées et départs";
 const labels = { all: "Tous", joined: "Arrivées", left: "Départs et retraits" } as const;
 const eventLabels = { joined: "Arrivée confirmée", left: "Départ ou retrait" } as const;
@@ -111,6 +113,7 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
     const getPlace = ui.currentPlace.bind(ui);
     const open = ui.openRevocablePage.bind(ui);
     const ask = ui.showSheet.bind(ui);
+    const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
     const offer = typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     const sleep = host.sleep.bind(host);
     const cache = stores;
@@ -124,6 +127,7 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
     let consent: object | undefined;
     let archiveRequest: object | undefined;
     let view: { expected: OpenJournal; page?: Page; filtering?: boolean; } | undefined;
+    let copyInFlight = false;
     let exportInFlight = false;
     try {
         host.hook(gateway.guildMemberAdd, { after(payload, ok) { observe("joined", payload, ok); } });
@@ -280,6 +284,36 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         }
     }
 
+    async function copyMember(expected: OpenJournal, visible: readonly Member[], stillShown: () => boolean) {
+        if (!copy || copyInFlight || !stillShown()) return;
+        const authorized = async () => {
+            if (!stillShown()) return false;
+            const allowed = await verifyArchiveScope(expected.scope);
+            if (!stillShown()) return false;
+            if (!allowed && expected.kind === "saved") forget(expected);
+            return allowed;
+        };
+        copyInFlight = true;
+        try {
+            if (!await authorized()) return;
+            const entries = visible.filter(entry => expected.entries.includes(entry));
+            if (!entries.length) return;
+            const choice = await ask({
+                title: copyTitle,
+                text: "Choisis une arrivée ou un départ affiché dans cette page.",
+                options: [...entries.map(({ label, kind, at }) => `${label} · ${eventLabels[kind]} · ${new Date(at).toISOString()}`), "Annuler"]
+            });
+            if (!Number.isInteger(choice) || choice < 0 || choice >= entries.length) return;
+            const entry = entries[choice];
+            const currentEntry = () => stillShown() && expected.entries.includes(entry);
+            if (!currentEntry() || !await authorized() || !currentEntry()) return;
+            copy(entry.id);
+            ui.toast?.("Identifiant du membre copié.");
+        } catch {
+            if (stillShown()) ui.toast?.("Impossible de copier l’identifiant du membre.");
+        } finally { copyInFlight = false; }
+    }
+
     function show(expected: OpenJournal, requestedPage = 0, query = "") {
         if (!current(expected)) return;
         close();
@@ -292,7 +326,8 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const page = Math.min(requestedPage, last);
         const start = page * pageSize;
-        const sections: Section[] = entries.slice(start, start + pageSize).map(entry => ({
+        const visible = entries.slice(start, start + pageSize);
+        const sections: Section[] = visible.map(entry => ({
             type: "text",
             title: eventLabels[entry.kind],
             text: entry.label + "\n" + new Date(entry.at).toISOString()
@@ -341,6 +376,9 @@ export function registerEventLogsMembers(host: Host, now = Date.now) {
         if (page > 0) actions.push({ label: "Plus récents", onPress() { go(page - 1); } });
         if (page < last) actions.push({ label: "Plus anciens", onPress() { go(page + 1); } });
         if (query) actions.push({ label: "Effacer la recherche", onPress() { redraw(0, ""); } });
+        if (copy && visible.length) actions.push({
+            label: copyTitle, onPress() { if (!ticket.filtering) void copyMember(expected, visible, stillShown); }
+        });
         if (offer && entries.length) actions.push({
             label: exportTitle, onPress() { if (!ticket.filtering) void exportEntries(expected, entries, stillShown); }
         });

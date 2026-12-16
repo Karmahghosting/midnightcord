@@ -17,11 +17,12 @@ const owner = "623456789012345678";
 const role = "723456789012345678";
 const initial = Date.parse("2026-12-12T10:00:00Z");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const copyTitle = "Copier l’identifiant d’un membre";
 const exportTitle = "Exporter les arrivées et départs";
 const savedTitle = "Historique enregistré des arrivées et départs";
 const deleteTitle = "Effacer l’historique des arrivées et départs de ce serveur";
 
-function fixture(t, { input = true, save = true, history, accountId = account, guildId = guild, channelId = channel } = {}) {
+function fixture(t, { input = true, save = true, copy = false, history, accountId = account, guildId = guild, channelId = channel } = {}) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     const inserts = {};
@@ -38,13 +39,13 @@ function fixture(t, { input = true, save = true, history, accountId = account, g
         id: guildId, owner_id: owner, roles: [{ id: guildId, permissions: "0" }, { id: role, permissions }]
     });
     setChannel();
-    if (history) {
+    if (history || copy) {
         setGuildRole();
         inserts.members(logCacheKey(guildId, accountId), { user_id: accountId, guild_id: guildId, roles: [role] });
     }
     const currentPlace = { currentUserId: accountId, channelId, guildId };
     const gateway = { guildMemberAdd: {}, guildMemberRemove: {} };
-    const observers = new Map(), pages = [], waits = [], prompts = [], reads = [], saves = [], toasts = [], writes = [];
+    const observers = new Map(), pages = [], waits = [], prompts = [], reads = [], saves = [], toasts = [], writes = [], copied = [];
     const settings = { eventLogsMembersEnabled: false, eventLogsMembersRemember: false };
     let schema, changeAccount, unload, pauseChoice, nextChoice = 0, pauseRead, clock = initial;
     const host = {
@@ -89,6 +90,7 @@ function fixture(t, { input = true, save = true, history, accountId = account, g
                 pauseChoice = undefined;
                 return gate ?? Promise.resolve(nextChoice);
             },
+            ...(copy && { copy(text) { copied.push(text); } }),
             ...(save && {
                 async offerFileDownload(file) {
                     saves.push({ filename: file.filename, text: new TextDecoder().decode(file.data) });
@@ -102,7 +104,7 @@ function fixture(t, { input = true, save = true, history, accountId = account, g
     t.after(() => unload());
     const when = () => new Date(clock).toISOString();
     return {
-        module, currentPlace, pages, prompts, reads, waits, saves, toasts, writes, tick, when, setChannel, setGuildRole,
+        module, currentPlace, pages, prompts, reads, waits, saves, toasts, writes, copied, tick, when, setChannel, setGuildRole,
         open() { schema.eventLogsMembersOpen.onPress(); },
         openSaved() { schema.eventLogsMembersOpenSaved.onPress(); },
         deleteSaved() { schema.eventLogsMembersDeleteSaved.onPress(); },
@@ -165,6 +167,7 @@ test("EventLogs collects current-server joins and departures only after native s
     await tick();
     f.click("Actualiser");
     assert.deepEqual(f.entries().map(row => row.title), ["Arrivée confirmée"]);
+    assert.equal(f.hasButton(copyTitle), false);
     assert.match(f.entries()[0].text, /^Membre de test/);
     assert.deepEqual(f.reads.at(-1).args, [account, logCacheKey(guild, channel), channel, guild, logCacheKey(guild, member), member]);
     f.notify("joined");
@@ -539,6 +542,122 @@ function historyDocument(guilds, accountId = account) {
 function savedGuild(guildId = guild, at = initial) {
     return { guildId, entries: [{ kind: "left", id: member, at }] };
 }
+
+test("the member ID selector copies only one choice from the visible page and current search", async t => {
+    const f = fixture(t, { copy: true });
+    const id = index => String(900000000000000000n + BigInt(index));
+    f.enable();
+    f.open();
+    await tick();
+    assert.equal(f.hasButton(copyTitle), false);
+    for (let index = 1; index <= 8; index++) {
+        f.advance(1000);
+        f.notify("left", { user: { id: id(index), username: "personne-" + index } });
+        await tick();
+    }
+    f.click("Actualiser");
+    f.choose(2);
+    f.click(copyTitle);
+    await tick();
+    assert.equal(f.prompts.at(-1).title, copyTitle);
+    assert.equal(f.prompts.at(-1).options.length, 7);
+    assert.deepEqual(f.prompts.at(-1).options.slice(0, -1).map(label => label.split(" · ")[0]),
+        ["personne-8", "personne-7", "personne-6", "personne-5", "personne-4", "personne-3"]);
+    assert.deepEqual(f.copied, [id(6)]);
+
+    f.click("Plus anciens");
+    f.choose(1);
+    f.click(copyTitle);
+    await tick();
+    assert.deepEqual(f.copied, [id(6), id(1)]);
+    f.searchInput().onSubmit("personne-2");
+    f.click(copyTitle);
+    await tick();
+    assert.equal(f.prompts.at(-1).options.length, 2);
+    assert.deepEqual(f.copied, [id(6), id(1)]);
+    f.choose(0);
+    f.click(copyTitle);
+    await tick();
+    assert.deepEqual(f.copied, [id(6), id(1), id(2)]);
+});
+
+test("a saved member ID can only be copied from the exact archive while channel access is valid", async t => {
+    const key = memberHistoryKey(account), original = historyDocument([savedGuild()]);
+    const history = new Map([[key, original]]);
+    const f = fixture(t, { history, copy: true });
+    f.openSaved();
+    await tick();
+    f.click(copyTitle);
+    await tick();
+    assert.deepEqual(f.copied, [member]);
+    assert.equal(history.get(key), original);
+
+    const gate = Promise.withResolvers();
+    f.deferChoice(gate.promise);
+    f.click(copyTitle);
+    await tick();
+    f.setChannel({ permission_overwrites: [{ id: role, type: 0, allow: "0", deny: "1024" }] });
+    gate.resolve(0);
+    await tick();
+    assert.deepEqual(f.copied, [member]);
+    assert.equal(f.pages.at(-1).revoked, true);
+    assert.equal(history.get(key), original);
+
+    f.setChannel();
+    f.openSaved();
+    await tick();
+    const replacement = Promise.withResolvers();
+    f.deferChoice(replacement.promise);
+    f.click(copyTitle);
+    await tick();
+    history.set(key, historyDocument([savedGuild(guild, initial + 1_000)]));
+    replacement.resolve(0);
+    await tick();
+    assert.deepEqual(f.copied, [member]);
+    assert.deepEqual(f.writes, []);
+});
+
+test("pending member ID choices expire with the live page, scope or rights", async t => {
+    for (const reason of ["closed", "searched", "account", "channel", "role", "read pending", "stale row"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest, { copy: true });
+            f.enable();
+            f.open();
+            await tick();
+            f.notify("left");
+            await tick();
+            f.click("Actualiser");
+            const choice = Promise.withResolvers();
+            f.deferChoice(choice.promise);
+            f.click(copyTitle);
+            f.click(copyTitle);
+            await tick();
+            assert.equal(f.prompts.filter(prompt => prompt.title === copyTitle).length, 1);
+            if (reason === "closed") f.pages.at(-1).onClose();
+            else if (reason === "searched") f.searchInput().onSubmit("autre");
+            else if (reason === "account") f.changeAccount(different);
+            else if (reason === "channel") f.currentPlace.channelId = different;
+            else if (reason === "role") f.setGuildRole("0");
+            else if (reason === "read pending") {
+                const read = Promise.withResolvers();
+                f.deferRead(read.promise);
+                choice.resolve(0);
+                await tick();
+                f.changeAccount(different);
+                read.resolve();
+            } else {
+                for (let index = 1; index <= 48; index++) {
+                    f.advance(1000);
+                    f.notify("left", { user: { id: String(900000000000000000n + BigInt(index)) } });
+                    await tick();
+                }
+            }
+            choice.resolve(0);
+            await tick();
+            assert.deepEqual(f.copied, []);
+        });
+    }
+});
 
 test("saved history is scoped to the selected cache owner, server and page", async t => {
     const key = memberHistoryKey(account);
