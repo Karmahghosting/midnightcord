@@ -6,7 +6,7 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import { registerExpressionPreview } from "../expression-preview.mts";
-import { validExpressionFile } from "../expression-preview-media.mts";
+import { validExpressionFile, validGuildEmojiImage } from "../expression-preview-media.mts";
 
 const account = "123456789012345678";
 const other = "223456789012345678";
@@ -91,7 +91,9 @@ function fixture({ previewUrl = true } = {}) {
     };
 }
 
-function nativeMediaFixture(t, { reader, showImage = true, canClose = true, downloadResult = "saved", persistedGuild = guild } = {}) {
+function nativeMediaFixture(t, {
+    reader, showImage = true, canClose = true, downloadResult = "saved", persistedGuild = guild, configure,
+} = {}) {
     const f = fixture();
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE channels(k TEXT PRIMARY KEY, v BLOB); CREATE TABLE messages(k TEXT PRIMARY KEY, v BLOB)");
@@ -125,8 +127,63 @@ function nativeMediaFixture(t, { reader, showImage = true, canClose = true, down
         return downloadResult;
     };
     f.host.ui.toast = text => notices.push(text);
+    configure?.(f.host);
     registerExpressionPreview(f.host, { enabled: true });
     return { ...f, get action() { return f.action; }, room, owner, write, reads, fetched, saved, notices };
+}
+
+const cloneLabel = "Cloner dans ce serveur";
+const createLabel = "Ajouter l’émoji";
+const createPermission = (1n << 43n).toString();
+const editPermission = (1n << 30n).toString();
+const role = "783456789012345678";
+
+function cloneFixture(t, { format = "png", available = true, reader, create, onRead, ...media } = {}) {
+    const member = { user: { id: account }, roles: [role], guild_id: guild };
+    const server = { id: guild, name: "Salon de test", owner_id: other, roles: [
+        { id: guild, permissions: "0" },
+        { id: role, permissions: createPermission }
+    ] };
+    const requests = [];
+    const writes = [];
+    const body = sample(format);
+    const f = nativeMediaFixture(t, {
+        ...media,
+        reader: reader ?? (() => ({ status: 200, body })),
+        configure(host) {
+            host.ui.supportsRevocablePageInput = true;
+            host.discord = {
+                async getForForeground(requestAccount, path) {
+                    requests.push({ account: requestAccount, path });
+                    assert.equal(requestAccount, account);
+                    assert.ok(path === `/users/@me/guilds/${guild}/member` || path === `/guilds/${guild}`);
+                    onRead?.(path, requests.length);
+                    const value = path.endsWith("/member") ? member : server;
+                    return { status: 200, text: () => JSON.stringify(value) };
+                },
+                ...(available && { async createGuildEmojiForForeground(requestAccount, requestGuild, requestChannel, name, image) {
+                    writes.push({ account: requestAccount, guild: requestGuild, channel: requestChannel, name,
+                        image: { format: image.format, bytes: Uint8Array.from(image.bytes) } });
+                    return create?.() ?? { status: "created", emoji: { id: hidden, name, animated: format === "gif" } };
+                } })
+            };
+        }
+    });
+    const content = format === "gif" ? "<a:visible:" + emoji + ">" : "<:visible:" + emoji + ">";
+    return {
+        ...f, member, server, requests, writes, body, content,
+        open() {
+            const selected = context({ content });
+            f.write(selected.message);
+            f.action.onPress(selected);
+            f.click(cloneLabel);
+        },
+        name(value, page = f.last()) {
+            const section = page.sections.find(row => row.type === "input");
+            assert.ok(section);
+            section.onSubmit(value);
+        }
+    };
 }
 
 test("requires native settings context and explicit selected-message and preview clicks", () => {
@@ -423,4 +480,186 @@ test("rejects truncated or mismatched media before showing the native save dialo
     await setImmediate();
     assert.deepEqual(f.saved, []);
     assert.match(f.notices.at(-1), /format est inattendu/);
+});
+
+test("clones one scoped emoji with validated editable name only after the guild confirmation", async t => {
+    for (const format of ["png", "gif"]) {
+        const f = cloneFixture(t, { format });
+        f.open();
+        await setImmediate();
+        const entry = f.last();
+        assert.match(entry.sections[0].text, new RegExp(`Salon de test\\nIdentifiant ${guild}`));
+        assert.deepEqual(f.fetched, []);
+        assert.deepEqual(f.writes, []);
+        f.name("nom invalide!");
+        assert.equal(f.last(), entry);
+        f.name("Nouveau_32");
+        const confirmation = f.last();
+        assert.equal(confirmation.sections[1].title, ":Nouveau_32:");
+        assert.equal(entry.revoked, true);
+        assert.deepEqual(f.fetched, []);
+        f.click(createLabel, confirmation);
+        f.click(createLabel, confirmation);
+        await setImmediate();
+
+        assert.deepEqual(f.requests, [
+            { account, path: `/users/@me/guilds/${guild}/member` },
+            { account, path: `/guilds/${guild}` },
+            { account, path: `/users/@me/guilds/${guild}/member` },
+            { account, path: `/guilds/${guild}` }
+        ]);
+        assert.deepEqual(f.fetched, [{
+            url: `https://cdn.discordapp.com/emojis/${emoji}.${format}?size=128`,
+            options: { maxBytes: 256 * 1024 }
+        }]);
+        assert.deepEqual(f.writes, [{ account, guild, channel, name: "Nouveau_32", image: { format, bytes: sample(format) } }]);
+        assert.ok(f.body.every(byte => byte === 0));
+        assert.equal(f.notices.at(-1), "Émoji ajouté au serveur.");
+        assert.equal(confirmation.revoked, true);
+        f.click(createLabel, confirmation);
+        assert.equal(f.writes.length, 1);
+    }
+});
+
+test("keeps cloning out of private conversations and sticker pages and requires the optional SDK", t => {
+    const disabled = cloneFixture(t, { available: false });
+    disabled.action.onPress(context());
+    assert.ok(!disabled.labels(disabled.last()).includes(cloneLabel));
+
+    const dm = cloneFixture(t, { persistedGuild: null });
+    dm.action.onPress(context({ guild_id: null }));
+    assert.ok(!dm.labels(dm.last()).includes(cloneLabel));
+
+    const stickerOnly = cloneFixture(t);
+    stickerOnly.action.onPress(context({ content: "", sticker_items: [{ id: gifSticker, name: "Sticker", format_type: 4 }] }));
+    assert.ok(!stickerOnly.labels(stickerOnly.last()).includes(cloneLabel));
+    assert.deepEqual(stickerOnly.requests, []);
+});
+
+test("requires exact current membership and Create Expressions, Administrator or ownership", async t => {
+    for (const mutate of [
+        f => { f.server.roles[1].permissions = editPermission; },
+        f => { f.server.roles.push(f.server.roles[0]); },
+        f => { f.member.roles = [emoji2]; },
+        f => { f.member.user.id = other; },
+        f => { f.member.guild_id = other; },
+        f => { f.member.pending = true; },
+        f => { f.server.id = other; }
+    ]) {
+        const f = cloneFixture(t);
+        mutate(f);
+        f.open();
+        await setImmediate();
+        assert.ok(!f.last().sections.some(row => row.type === "input"));
+        assert.deepEqual(f.fetched, []);
+        assert.deepEqual(f.writes, []);
+        assert.match(f.notices.at(-1), /droit de créer/);
+    }
+    for (const authority of [
+        f => { f.server.roles[1].permissions = "8"; },
+        f => { f.member.roles = []; f.server.owner_id = account; }
+    ]) {
+        const f = cloneFixture(t);
+        authority(f);
+        f.open();
+        await setImmediate();
+        assert.ok(f.last().sections.some(row => row.type === "input"));
+    }
+});
+
+test("rechecks the destination authority and source immediately before writing", async t => {
+    for (const change of [
+        f => { f.server.roles[1].permissions = editPermission; },
+        f => { f.server.name = "Autre destination"; },
+        f => { f.write(context({ content: "||" + f.content + "||" }).message); }
+    ]) {
+        let current;
+        const f = cloneFixture(t, { onRead(_path, readCount) { if (readCount === 4) change(current); } });
+        current = f;
+        f.open();
+        await setImmediate();
+        f.name("valide");
+        f.click(createLabel);
+        await setImmediate();
+        assert.equal(f.fetched.length, 1);
+        assert.deepEqual(f.writes, []);
+        assert.ok(f.body.every(byte => byte === 0));
+    }
+});
+
+test("drops pending media and confirmation when changing account, channel or closing, or when the selection expires", async t => {
+    for (const invalidate of [
+        f => { f.switchTo(other); f.switchTo(account); },
+        f => { f.place.channelId = other; },
+        f => { f.last().onClose(); },
+        f => { f.change("messageDelete", { channel_id: channel, id: message }); }
+    ]) {
+        const response = Promise.withResolvers();
+        const f = cloneFixture(t, { reader: () => response.promise });
+        f.open();
+        await setImmediate();
+        f.name("valide");
+        f.click(createLabel);
+        await setImmediate();
+        assert.equal(f.fetched.length, 1);
+        invalidate(f);
+        response.resolve({ status: 200, body: f.body });
+        await setImmediate();
+        assert.deepEqual(f.writes, []);
+        assert.ok(f.body.every(byte => byte === 0));
+    }
+
+    const now = t.mock.method(Date, "now", () => 10_000);
+    const expired = cloneFixture(t);
+    expired.open();
+    await setImmediate();
+    expired.name("valide");
+    const confirmation = expired.last();
+    now.mock.mockImplementation(() => 40_000);
+    expired.click(createLabel, confirmation);
+    await setImmediate();
+    assert.equal(confirmation.revoked, true);
+    assert.deepEqual(expired.fetched, []);
+    assert.deepEqual(expired.writes, []);
+});
+
+test("refuses an incompatible, incomplete or oversized clone asset and reports unconfirmed writes without retry", async t => {
+    const tooWide = sample("png");
+    new DataView(tooWide.buffer).setUint32(16, 129);
+    const noPixels = new Uint8Array([...sample("png").slice(0, 33), ...sample("png").slice(-12)]);
+    const withTrailing = new Uint8Array([...sample("png"), ...sample("png").slice(-12)]);
+    for (const bytes of [sample("webp"), sample("apng"), tooWide, noPixels, withTrailing, new Uint8Array(256 * 1024 + 1)]) {
+        assert.equal(validGuildEmojiImage(bytes, "png"), false);
+    }
+    const singleFrame = Uint8Array.from(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+    assert.equal(validExpressionFile(singleFrame, "gif", 256 * 1024), true);
+    assert.equal(validGuildEmojiImage(singleFrame, "gif"), false);
+    assert.equal(validGuildEmojiImage(sample("gif").slice(0, -1), "gif"), false);
+    const invalid = cloneFixture(t, { reader: () => ({ status: 200, body: tooWide }) });
+    invalid.open();
+    await setImmediate();
+    invalid.name("valide");
+    invalid.click(createLabel);
+    await setImmediate();
+    assert.deepEqual(invalid.writes, []);
+    assert.ok(tooWide.every(byte => byte === 0));
+
+    const unknown = cloneFixture(t, { create: () => ({ status: "unconfirmed" }) });
+    unknown.open();
+    await setImmediate();
+    unknown.name("valide");
+    const confirmation = unknown.last();
+    unknown.click(createLabel, confirmation);
+    await setImmediate();
+    unknown.click(createLabel, confirmation);
+    assert.equal(unknown.writes.length, 1);
+    assert.match(unknown.notices.at(-1), /vérifie les émojis/i);
+
+    const refusal = cloneFixture(t, { create: () => ({ status: "refused", reason: "toString" }) });
+    refusal.open();
+    await setImmediate();
+    refusal.name("valide");
+    refusal.click(createLabel);
+    await setImmediate();
+    assert.equal(refusal.notices.at(-1), "Discord a refusé la création de cet émoji.");
 });

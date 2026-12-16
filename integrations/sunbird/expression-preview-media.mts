@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
+import { type GuildEmojiFormat } from "./expression-preview-clone.mts";
 import { isGif } from "./save-profile-media.mts";
 
 const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
@@ -110,6 +111,29 @@ export function validExpressionFile(bytes: Uint8Array, format: ExpressionMedia, 
         return info.mime === `image/${format}` && dimensions(info.width, info.height)
             && (format !== "png" || (tag(bytes, bytes.length - 8) === "IEND" && view.getUint32(bytes.length - 12) === 0));
     } catch { return false; }
+}
+
+export const guildEmojiFileLimit = 256 * 1024;
+const guildEmojiEdge = 128;
+
+export function validGuildEmojiImage(bytes: Uint8Array, format: GuildEmojiFormat) {
+    if (!bytes.length || bytes.length > guildEmojiFileLimit) return false;
+    if (format === "gif") return isGif(bytes, guildEmojiEdge, 2);
+    try {
+        const info = inspectBytes(bytes);
+        if (info.mime !== "image/png" || info.width > guildEmojiEdge || info.height > guildEmojiEdge) return false;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        let imageData = false;
+        for (let offset = 8; offset + 12 <= bytes.length;) {
+            const length = view.getUint32(offset);
+            if (length > bytes.length - offset - 12) return false;
+            const type = tag(bytes, offset + 4);
+            offset += length + 12;
+            if (type === "IDAT" && length > 0) imageData = true;
+            if (type === "IEND") return imageData && length === 0 && offset === bytes.length;
+        }
+    } catch { }
+    return false;
 }
 
 export function expressionFilename(kind: "emoji" | "sticker", name: string, id: string, format: ExpressionMedia) {

@@ -2,7 +2,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import { readCachedExpressionMessage } from "./expression-preview-cache.mts";
-import { expressionFilename, type ExpressionMedia, validExpressionFile } from "./expression-preview-media.mts";
+import {
+    type GuildEmojiAuthority, type GuildEmojiDiscord, type GuildEmojiFormat, type GuildEmojiScope,
+    readGuildEmojiAuthority, validEmojiName,
+} from "./expression-preview-clone.mts";
+import { expressionFilename, guildEmojiFileLimit, type ExpressionMedia, validExpressionFile, validGuildEmojiImage } from "./expression-preview-media.mts";
 import { type MessageLogStores, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
@@ -17,15 +21,18 @@ type Message = {
 type Context = { messageId: string; channelId: string | null; currentUserId: string | null; message?: Message; };
 type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; media: ExpressionMedia; url: string; markdown?: string; };
 type Selection = { messageId: string; place: Place; items: readonly Expression[]; expiresAt: number; };
+type CloneScope = GuildEmojiScope & { channelId: string; };
 type MessageChange = { id?: unknown; ids?: unknown; channel_id?: unknown; };
-type Button = { label: string; onPress(): void; };
+type Button = { label: string; primary?: true; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; }
-    | { type: "image"; url: string; width: number; height: number; };
+    | { type: "image"; url: string; width: number; height: number; }
+    | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
 type FileResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
     stores?: MessageLogStores;
+    discord?: GuildEmojiDiscord;
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     settings: { define(schema: {
         expressionPreviewEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
@@ -34,6 +41,7 @@ interface Host {
         currentPlace?(): Place;
         addMessageAction?(options: { label: string; visible(ctx: Context): boolean; onPress(ctx: Context): void; }): (() => void) | void;
         supportsRevocablePageOnClose?: true;
+        supportsRevocablePageInput?: true;
         supportsPageImages?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose?(): void; }): Page;
         offerFileDownload?(file: { filename: string; data: Uint8Array; }): Promise<FileResult>;
@@ -55,13 +63,24 @@ const pageSize = 5;
 const lifetimeMs = 30_000;
 const emojiFileLimit = 256 * 1024;
 const stickerFileLimit = 512 * 1024;
+const cloneTitle = "Cloner un émoji";
+const cloneUnavailable = "Impossible de vérifier le droit de créer des expressions dans ce serveur.";
+const cloneUnconfirmed = "Discord n’a pas confirmé la création. Vérifie les émojis du serveur avant de réessayer.";
+const cloneRefusals = {
+    invalid: "Discord refuse le nom ou l’image de cet émoji.",
+    permission: "Discord refuse la création d’expressions avec tes droits actuels.",
+    "rate-limited": "Discord limite la création d’émojis. Réessaie plus tard.",
+    unavailable: "Discord a refusé la création de cet émoji.",
+    stale: "Le compte ou le salon actif a changé.",
+    busy: "Une autre création d’émoji est en cours.",
+};
 
 function record(value: unknown): Record<string, unknown> | undefined {
     if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
 function emoji(id: unknown, name: unknown, animated: unknown): Expression | undefined {
-    if (!isSnowflake(id) || typeof name !== "string" || !/^[A-Za-z0-9_]{2,32}(?![\s\S])/.test(name)
+    if (!isSnowflake(id) || !validEmojiName(name)
         || (animated !== undefined && typeof animated !== "boolean")) return;
     return {
         id, name, kind: "emoji", format: animated ? "WebP animé" : "WebP",
@@ -137,6 +156,12 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     const canPreviewImage = cache !== undefined && ui.supportsPageImages === true;
     const fetch = cache && typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
     const save = fetch && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
+    const clone = fetch && ui.supportsRevocablePageInput === true && typeof host.discord?.getForForeground === "function"
+        && typeof host.discord.createGuildEmojiForForeground === "function" ? {
+            fetch,
+            read: host.discord.getForForeground.bind(host.discord),
+            create: host.discord.createGuildEmojiForForeground.bind(host.discord)
+        } : undefined;
     const sleep = host.sleep.bind(host);
     let account: string | null | undefined;
     let active = true;
@@ -144,6 +169,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     let shown: Page | undefined;
     let view: object | undefined;
     let mediaPending = false;
+    let clonePending = false;
     const settings = host.settings.define({
         expressionPreviewEnabled: { type: "switch", title: "Afficher les expressions dans le menu des messages", default: defaults.enabled === true, onChange: invalidate }
     });
@@ -202,27 +228,26 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
     }
 
-    async function useMedia(selection: Selection, ticket: object, page: number, picked: Expression, action: "preview" | "save") {
+    async function matchesLatest(selection: Selection, picked: Expression, currentView: () => boolean) {
         const { currentUserId: accountId, channelId, guildId = null } = selection.place;
-        if (!cache || !accountId || !channelId || mediaPending) return;
-        const currentView = () => ticket === view && valid(selection);
-        if (!currentView()) return;
+        if (!currentView() || !cache || !accountId || !channelId) return false;
+        const raw = await readCachedExpressionMessage(cache, { accountId, channelId, guildId }, selection.messageId);
+        if (!currentView()) return false;
+        const message = record(raw);
+        if (!message) return false;
+        const decoded = getSelection({ messageId: selection.messageId, channelId, currentUserId: accountId, message });
+        return decoded?.items.some(item => item.id === picked.id && item.media === picked.media && item.kind === picked.kind
+            && item.name === picked.name && item.url === picked.url) === true;
+    }
 
-        async function matchesLatest() {
-            if (!currentView() || !cache || !accountId || !channelId) return false;
-            const raw = await readCachedExpressionMessage(cache, { accountId, channelId, guildId }, selection.messageId);
-            if (!currentView()) return false;
-            const message = record(raw);
-            if (!message) return false;
-            const decoded = getSelection({ messageId: selection.messageId, channelId, currentUserId: accountId, message });
-            return decoded?.items.some(item => item.id === picked.id && item.media === picked.media && item.kind === picked.kind
-                && item.name === picked.name && item.url === picked.url) === true;
-        }
+    async function useMedia(selection: Selection, ticket: object, page: number, picked: Expression, action: "preview" | "save") {
+        const currentView = () => ticket === view && valid(selection);
+        if (mediaPending || !currentView()) return;
 
         mediaPending = true;
         let bytes: Uint8Array | undefined;
         try {
-            if (!await matchesLatest()) {
+            if (!await matchesLatest(selection, picked, currentView)) {
                 if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
                 return;
             }
@@ -241,7 +266,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
                 notice("Le fichier de cette expression est indisponible ou son format est inattendu.");
                 return;
             }
-            if (!await matchesLatest()) {
+            if (!await matchesLatest(selection, picked, currentView)) {
                 if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
                 return;
             }
@@ -259,52 +284,173 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         }
     }
 
-    function display(selection: Selection, page: number, picked?: Expression, showImage = false) {
-        if (!valid(selection)) return;
+    function present(selection: Selection, heading: string, build: (ticket: object) => Section[]) {
+        if (!valid(selection)) return false;
         closePage();
         const ticket = view = {};
-        const sections: Section[] = [];
-        function button(label: string, press: () => void): Button {
-            return { label, onPress() {
-                if (ticket !== view || !valid(selection)) return;
-                try { press(); } catch { notice("Action indisponible pour cette expression."); }
-            } };
-        }
-        const label = (item: Expression) => item.kind === "emoji" ? `:${item.name}:` : item.name;
-        if (picked) {
-            sections.push({ type: "text", title: label(picked), text: `${picked.kind === "emoji" ? "Émoji" : "Sticker"} · ${picked.format}\nIdentifiant ${picked.id}` });
-            if (showImage) sections.push({ type: "image", url: assetUrl(picked), width: 144, height: 144 });
-            const actions = [button("Copier le lien", () => copy(picked.url))];
-            const markdown = picked.markdown;
-            if (markdown) actions.push(button("Copier le code Markdown", () => copy(markdown)));
-            if (canPreviewImage && !showImage) actions.push(button("Afficher l’aperçu ici", () => { void useMedia(selection, ticket, page, picked, "preview"); }));
-            if (save) actions.push(button("Enregistrer le fichier", () => { void useMedia(selection, ticket, page, picked, "save"); }));
-            if (openUrl) actions.push(button("Aperçu dans le navigateur", () => openUrl(picked.url)));
-            if (selection.items.length > 1) actions.push(button("Autres expressions", () => display(selection, page)));
-            sections.push({ type: "buttons", buttons: actions });
-        } else {
-            const last = Math.ceil(selection.items.length / pageSize) - 1;
-            const start = page * pageSize;
-            const items = selection.items.slice(start, start + pageSize);
-            if (last > 0) sections.push({ type: "text", text: `Page ${page + 1} sur ${last + 1}` });
-            for (const item of items) {
-                sections.push({ type: "buttons", buttons: [button(`${label(item)} · ${item.format}`, () => display(selection, page, item))] });
-            }
-            const navigation: Button[] = [];
-            if (page > 0) navigation.push(button("Page précédente", () => display(selection, page - 1)));
-            if (page < last) navigation.push(button("Page suivante", () => display(selection, page + 1)));
-            if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
-        }
-
         try {
-            const opened = open({ title, sections, ...(canTrackClose && { onClose() { if (view === ticket) invalidate(); } }) });
-            if (ticket === view && valid(selection)) shown = opened;
-            else opened.revoke();
-        } catch {
-            if (showImage && valid(selection)) {
-                display(selection, page, picked);
-                notice("L’aperçu natif de cette expression est indisponible.");
+            const opened = open({ title: heading, sections: build(ticket),
+                ...(canTrackClose && { onClose() { if (view === ticket) invalidate(); } }) });
+            if (ticket === view && valid(selection)) {
+                shown = opened;
+                return true;
             }
+            opened.revoke();
+        } catch { }
+        return false;
+    }
+
+    function viewButton(selection: Selection, ticket: object, label: string, press: () => void, primary?: true): Button {
+        return { label, ...(primary && { primary }), onPress() {
+            if (ticket !== view || !valid(selection)) return;
+            try { press(); } catch { notice("Action indisponible pour cette expression."); }
+        } };
+    }
+
+    async function beginClone(selection: Selection, ticket: object, page: number, picked: Expression) {
+        const { currentUserId: accountId, guildId, channelId } = selection.place;
+        const currentView = () => ticket === view && valid(selection);
+        if (!clone || clonePending || picked.kind !== "emoji" || !accountId || !guildId || !channelId || !currentView()) return;
+        const scope = { accountId, guildId, channelId };
+        clonePending = true;
+        try {
+            if (!await matchesLatest(selection, picked, currentView)) {
+                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                return;
+            }
+            const authority = await readGuildEmojiAuthority(clone.read, scope, currentView);
+            if (!currentView()) return;
+            if (!authority) return notice(cloneUnavailable);
+            showClone(selection, page, picked, scope, authority, picked.name);
+        } catch {
+            if (currentView()) notice(cloneUnavailable);
+        } finally {
+            clonePending = false;
+        }
+    }
+
+    function showClone(selection: Selection, page: number, picked: Expression, scope: CloneScope, authority: GuildEmojiAuthority,
+        name: string, confirmedName = false) {
+        const opened = present(selection, confirmedName ? "Confirmer la création de l’émoji" : cloneTitle, ticket => {
+            const button = (label: string, press: () => void, primary?: true) => viewButton(selection, ticket, label, press, primary);
+            const destination: Section = {
+                type: "text", title: "Serveur de destination", text: `${authority.guildName}\nIdentifiant ${scope.guildId}`
+            };
+            const back = button("Retour à l’émoji", () => display(selection, page, picked));
+            if (confirmedName) return [
+                destination,
+                { type: "text", title: `:${name}:`, text: "Cet émoji sera ajouté aux expressions du serveur." },
+                { type: "buttons", buttons: [
+                    button("Ajouter l’émoji", () => { void createClone(selection, ticket, picked, scope, authority, name); }, true),
+                    button("Modifier le nom", () => showClone(selection, page, picked, scope, authority, name)),
+                    back
+                ] }
+            ];
+            return [
+                destination,
+                { type: "input", label: "Nom de l’émoji", initial: name, maxLength: 32, onSubmit(text) {
+                    if (ticket !== view || !valid(selection)) return;
+                    if (!validEmojiName(text)) return notice("Utilise 2 à 32 lettres sans accent, chiffres ou tirets bas.");
+                    showClone(selection, page, picked, scope, authority, text, true);
+                } },
+                { type: "buttons", buttons: [back] }
+            ];
+        });
+        if (!opened && valid(selection)) {
+            display(selection, page, picked);
+            notice("La confirmation native de cet émoji est indisponible.");
+        }
+    }
+
+    async function createClone(selection: Selection, ticket: object, picked: Expression, scope: CloneScope,
+        authority: GuildEmojiAuthority, name: string) {
+        const currentView = () => ticket === view && valid(selection);
+        if (!clone || clonePending || picked.kind !== "emoji" || !validEmojiName(name) || !currentView()) return;
+        clonePending = true;
+        let bytes: Uint8Array | undefined;
+        let dispatched = false;
+        try {
+            if (!await matchesLatest(selection, picked, currentView)) {
+                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                return;
+            }
+            if (!currentView()) return;
+            const format: GuildEmojiFormat = picked.media === "animated-webp" ? "gif" : "png";
+            const response = await clone.fetch(`https://cdn.discordapp.com/emojis/${picked.id}.${format}?size=128`, { maxBytes: guildEmojiFileLimit });
+            if (response.body instanceof Uint8Array) bytes = response.body;
+            if (!currentView()) return;
+            if (response.status !== 200 || !bytes || !validGuildEmojiImage(bytes, format)) {
+                return notice("L’image Discord de cet émoji est indisponible ou dépasse les limites de création.");
+            }
+            const latest = await readGuildEmojiAuthority(clone.read, scope, currentView);
+            if (!currentView()) return;
+            if (!latest || latest.guildName !== authority.guildName || latest.proof !== authority.proof) {
+                invalidate();
+                return notice("Le serveur ou tes droits ont changé. Rouvre le message pour vérifier la destination.");
+            }
+            if (!await matchesLatest(selection, picked, currentView)) {
+                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                return;
+            }
+            if (!currentView()) return;
+            dispatched = true;
+            const result = await clone.create(scope.accountId, scope.guildId, scope.channelId, name, { format, bytes });
+            if (!currentView()) return;
+            invalidate();
+            if (result?.status === "created" && isSnowflake(result.emoji?.id) && result.emoji.id !== picked.id
+                && result.emoji.name === name && result.emoji.animated === (format === "gif")) notice("Émoji ajouté au serveur.");
+            else if (result?.status === "refused") {
+                notice(Object.hasOwn(cloneRefusals, result.reason) ? cloneRefusals[result.reason] : cloneRefusals.unavailable);
+            }
+            else notice(cloneUnconfirmed);
+        } catch {
+            if (currentView()) {
+                if (dispatched) invalidate();
+                notice(dispatched ? cloneUnconfirmed : "Impossible de préparer cet émoji.");
+            }
+        } finally {
+            bytes?.fill(0);
+            clonePending = false;
+        }
+    }
+
+    function display(selection: Selection, page: number, picked?: Expression, showImage = false) {
+        const opened = present(selection, title, ticket => {
+            const sections: Section[] = [];
+            const button = (label: string, press: () => void) => viewButton(selection, ticket, label, press);
+            const label = (item: Expression) => item.kind === "emoji" ? `:${item.name}:` : item.name;
+            if (picked) {
+                sections.push({ type: "text", title: label(picked), text: `${picked.kind === "emoji" ? "Émoji" : "Sticker"} · ${picked.format}\nIdentifiant ${picked.id}` });
+                if (showImage) sections.push({ type: "image", url: assetUrl(picked), width: 144, height: 144 });
+                const actions = [button("Copier le lien", () => copy(picked.url))];
+                const markdown = picked.markdown;
+                if (markdown) actions.push(button("Copier le code Markdown", () => copy(markdown)));
+                if (canPreviewImage && !showImage) actions.push(button("Afficher l’aperçu ici", () => { void useMedia(selection, ticket, page, picked, "preview"); }));
+                if (save) actions.push(button("Enregistrer le fichier", () => { void useMedia(selection, ticket, page, picked, "save"); }));
+                if (clone && selection.place.guildId && picked.kind === "emoji") {
+                    actions.push(button("Cloner dans ce serveur", () => { void beginClone(selection, ticket, page, picked); }));
+                }
+                if (openUrl) actions.push(button("Aperçu dans le navigateur", () => openUrl(picked.url)));
+                if (selection.items.length > 1) actions.push(button("Autres expressions", () => display(selection, page)));
+                sections.push({ type: "buttons", buttons: actions });
+            } else {
+                const last = Math.ceil(selection.items.length / pageSize) - 1;
+                const start = page * pageSize;
+                const items = selection.items.slice(start, start + pageSize);
+                if (last > 0) sections.push({ type: "text", text: `Page ${page + 1} sur ${last + 1}` });
+                for (const item of items) {
+                    sections.push({ type: "buttons", buttons: [button(`${label(item)} · ${item.format}`, () => display(selection, page, item))] });
+                }
+                const navigation: Button[] = [];
+                if (page > 0) navigation.push(button("Page précédente", () => display(selection, page - 1)));
+                if (page < last) navigation.push(button("Page suivante", () => display(selection, page + 1)));
+                if (navigation.length) sections.push({ type: "buttons", buttons: navigation });
+            }
+            return sections;
+        });
+        if (!opened && showImage && valid(selection)) {
+            display(selection, page, picked);
+            notice("L’aperçu natif de cette expression est indisponible.");
         }
     }
 

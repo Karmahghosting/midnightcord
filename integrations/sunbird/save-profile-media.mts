@@ -39,7 +39,7 @@ export function profileImages(account: string, profile: ProfileFields, supportsB
     return images;
 }
 
-export function isGif(bytes: Uint8Array, maxEdge: number) {
+export function isGif(bytes: Uint8Array, maxEdge: number, minimumFrames = 1) {
     if (bytes.byteLength < 14 || !["GIF87a", "GIF89a"].includes(String.fromCharCode(...bytes.subarray(0, 6)))) return false;
     const value = (at: number) => bytes[at] | bytes[at + 1] << 8;
     const table = (flags: number) => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;
@@ -48,7 +48,7 @@ export function isGif(bytes: Uint8Array, maxEdge: number) {
     if (!width || !height || width > maxEdge || height > maxEdge) return false;
     let offset = 13 + table(bytes[10]);
     let remainingBlocks = maxGifSubBlocks;
-    let hasImage = false;
+    let frames = 0;
 
     function skipSubBlocks() {
         while (offset < bytes.byteLength && remainingBlocks-- > 0) {
@@ -61,7 +61,7 @@ export function isGif(bytes: Uint8Array, maxEdge: number) {
 
     while (offset < bytes.byteLength && remainingBlocks-- > 0) {
         const tag = bytes[offset++];
-        if (tag === 0x3b) return hasImage && offset === bytes.byteLength;
+        if (tag === 0x3b) return frames >= minimumFrames && offset === bytes.byteLength;
         if (tag === 0x21) {
             if (![0xf9, 0xfe, 0xff, 0x01].includes(bytes[offset++]) || !skipSubBlocks()) return false;
             continue;
@@ -73,7 +73,7 @@ export function isGif(bytes: Uint8Array, maxEdge: number) {
         offset += 9 + table(bytes[offset + 8]);
         const lzwSize = bytes[offset++];
         if (lzwSize < 2 || lzwSize > 8 || !bytes[offset] || !skipSubBlocks()) return false;
-        hasImage = true;
+        frames++;
     }
     return false;
 }
