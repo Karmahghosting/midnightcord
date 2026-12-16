@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 
+import preferencesModule from "../preferences.ts";
 import { registerWasmSettingsBackup } from "../wasm-settings-backup.mts";
 
 test("a rejected approval from a previous account cannot close the active account's consent", async () => {
@@ -137,6 +138,76 @@ test("restores a supported quick reaction count with numeric preview and its own
     assert.deepEqual(writes, [["Midnightcord-MoreQuickReactions", "reactionCount", 5, 10]]);
 });
 
+
+test("restores only supported native double-click choices with explicit read and write consent", async () => {
+    const id = "Midnightcord-MessageClickActions";
+    let account = "123456789012345678";
+    let onSwitch, reads = 0, closed = 0;
+    const approval = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const writes = [];
+    const snapshot = { doubleClickAction: "EDIT", doubleClickOthersAction: "REPLY", doubleClickModifier: "NONE" };
+    const host = {
+        settings: {
+            requestSidecarRead(peer) {
+                assert.equal(peer, id);
+                reads++;
+                return { approved: approval.promise, read: () => snapshot, close() {} };
+            },
+            requestSidecarWrite(...args) {
+                writes.push(args);
+                return { result: pending.promise, close() { closed++; pending.resolve("denied"); } };
+            },
+            requestSidecarSync() { assert.fail("Click actions do not participate in automatic restore"); }
+        },
+        ui: { currentPlace: () => ({ currentUserId: account }) },
+        onAccountSwitch(handler) { onSwitch = handler; },
+        onUnload() {}
+    };
+    const include = "Inclure les actions de double-clic dans mes sauvegardes";
+    const legacy = registerWasmSettingsBackup(host);
+    const backup = registerWasmSettingsBackup(host, true);
+    const readOwn = backup.readOnlySettings.sunbirdDoubleClickOwnAction.read;
+    assert.equal(legacy.buttons.some(button => button.label === include), false);
+    assert.equal(legacy.readOnlySettings.sunbirdDoubleClickOwnAction, undefined);
+    const source = {
+        doubleClickAction: "COPY_LINK", doubleClickOthersAction: "NONE", doubleClickModifier: "SHIFT",
+        singleClickAction: "DELETE", tripleClickAction: "COPY_CONTENT", enabled: true
+    };
+    const preferences = preferencesModule.readSunbirdPreferencesFromObject({ plugins: { MessageClickActions: source } }, { preserveMissing: true });
+    assert.deepEqual(preferences.MessageClickActions, {
+        doubleClickAction: "COPY_LINK", doubleClickOthersAction: "NONE", doubleClickModifier: "SHIFT"
+    });
+    const plans = () => backup.prepareWasmRestore(preferences);
+    assert.deepEqual(plans(), []);
+    backup.buttons.find(button => button.label === include).onPress();
+    assert.equal(reads, 1);
+    assert.equal(readOwn(), undefined);
+    approval.resolve(true);
+    await setImmediate();
+    assert.equal(readOwn(), "EDIT");
+
+    const [own, other, modifier] = plans();
+    assert.match(own.preview, /Modifier → Copier le lien du message/u);
+    assert.match(other.preview, /Répondre → Aucune action/u);
+    assert.match(modifier.preview, /Aucune → Maj/u);
+    assert.deepEqual(backup.prepareWasmRestore({ MessageClickActions: {
+        doubleClickAction: "DELETE", doubleClickOthersAction: "EDIT", doubleClickModifier: "ALT"
+    } }), []);
+    assert.equal(backup.automaticWasmSettings.canReceive("sunbirdDoubleClickOwnAction"), false);
+    snapshot.doubleClickAction = "COPY_ID";
+    assert.equal(own.begin(), null);
+    assert.deepEqual(writes, []);
+
+    const operation = plans()[0].begin();
+    assert.deepEqual(writes, [[id, "doubleClickAction", "COPY_ID", "COPY_LINK"]]);
+    account = "223456789012345678";
+    onSwitch();
+    assert.equal(await operation.result, "denied");
+    operation.close();
+    assert.equal(closed, 1);
+    assert.equal(readOwn(), undefined);
+});
 
 test("a volume import compares the own approved snapshot and revokes an outstanding write on account switch", async () => {
     const id = "Midnightcord-NotificationVolume";

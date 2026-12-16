@@ -2,8 +2,8 @@
 
 export const wasmSettingsSuite = "org.midnightcord.display";
 
-/** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number } | { type: "local-time" }} SettingKind */
-/** @typedef {{ option: string; key: string; title: string; default: number | boolean; kind: SettingKind; integerOnly?: true; unit?: string; writable?: true; syncable?: true }} Setting */
+/** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number } | { type: "local-time" } | { type: "choice"; values: string[] }} SettingKind */
+/** @typedef {{ option: string; key: string; title: string; default: number | boolean | string; kind: SettingKind; integerOnly?: true; unit?: string; labels?: Record<string, string>; writable?: true; syncable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
@@ -23,6 +23,17 @@ const notificationVolumeProvider = {
         default: 100, kind: { type: "number", min: 0, max: 100 }, unit: " %", writable: true, syncable: true
     }]
 };
+
+const messageClickActionLabels = {
+    EDIT: "Modifier",
+    REPLY: "Répondre",
+    COPY_LINK: "Copier le lien du message",
+    COPY_ID: "Copier l’identifiant du message",
+    COPY_CONTENT: "Copier le texte",
+    COPY_USER_ID: "Copier l’identifiant de l’auteur",
+    NONE: "Aucune action"
+};
+const messageClickActions = Object.keys(messageClickActionLabels);
 
 /** @type {Provider[]} */
 export const wasmSettingsProviders = [
@@ -178,8 +189,37 @@ export const wasmSettingsProviders = [
             switchSetting("disableVP8Codec", "sunbirdDisableVP8Codec", "Exclure VP8", false),
             switchSetting("disableVP9Codec", "sunbirdDisableVP9Codec", "Exclure VP9", false)
         ]
+    },
+    {
+        id: "Midnightcord-MessageClickActions",
+        package: "midnightcord-message-click-actions",
+        plugin: "MessageClickActions",
+        title: "Double-clic sur les messages",
+        consentLabel: "les actions de double-clic",
+        fields: [
+            {
+                option: "doubleClickAction", key: "sunbirdDoubleClickOwnAction", title: "Double-clic sur tes messages",
+                default: "EDIT", kind: { type: "choice", values: messageClickActions }, labels: messageClickActionLabels, writable: true
+            },
+            {
+                option: "doubleClickOthersAction", key: "sunbirdDoubleClickOthersAction", title: "Double-clic sur les messages des autres",
+                default: "REPLY", kind: { type: "choice", values: messageClickActions.filter(value => value !== "EDIT") },
+                labels: messageClickActionLabels, writable: true
+            },
+            {
+                option: "doubleClickModifier", key: "sunbirdDoubleClickModifier", title: "Touche à maintenir",
+                default: "NONE", kind: { type: "choice", values: ["NONE", "CTRL", "SHIFT"] },
+                labels: { NONE: "Aucune", CTRL: "Ctrl / Cmd", SHIFT: "Maj" }, writable: true
+            }
+        ]
     }
 ];
+
+/** @param {boolean} shareChoices */
+export function selectWasmSettingsProviders(shareChoices) {
+    return shareChoices ? wasmSettingsProviders
+        : wasmSettingsProviders.filter(provider => provider.fields.every(field => field.kind.type !== "choice"));
+}
 
 /** @param {unknown} value */
 export function clockMinutes(value) {
@@ -198,10 +238,11 @@ export function clockText(value) {
     return String(Math.floor(value / 60)).padStart(2, "0") + ":" + String(value % 60).padStart(2, "0");
 }
 
-/** @param {Setting} field @param {unknown} value @returns {value is boolean | number} */
+/** @param {Setting} field @param {unknown} value @returns {value is boolean | number | string} */
 export function isSharedSettingValue({ kind, integerOnly }, value) {
     if (kind.type === "switch") return typeof value === "boolean";
     if (kind.type === "local-time") return isMinuteOfDay(value);
+    if (kind.type === "choice") return typeof value === "string" && kind.values.includes(value);
     return typeof value === "number" && Number.isFinite(value)
         && (!integerOnly || Number.isInteger(value)) && value >= kind.min && value <= kind.max;
 }
@@ -212,6 +253,7 @@ export const sharedPortableSettingFields = wasmSettingsProviders.flatMap(({ plug
     fields.map(field => {
         const { option, key, kind } = field;
         if (kind.type === "switch") return { plugin, option, key };
+        if (kind.type === "choice") return { plugin, option, key, choices: kind.values };
         if (kind.type === "local-time") return {
             plugin, option, key, nativeClockMinutes: /** @type {const} */ (true),
             validateText: (/** @type {unknown} */ value) => clockMinutes(value) !== undefined

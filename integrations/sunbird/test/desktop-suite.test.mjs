@@ -16,7 +16,7 @@ const account = "123456789012345678";
 
 async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
-    requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
+    requestSidecarRead, requestSidecarWrite, shareWasmChoices = false, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
     nativeBridge, nativeNarrator, nativePageInput, nativeWritableNumbers = false, visibleVoiceRows = false, commandsAvailable = true,
     onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, canPatchForForeground, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
@@ -45,6 +45,7 @@ async function startFixture(entry, {
                 ? JSON.stringify({ url: "https://port-fixture.invalid/Midnightcord-Native-Vc-Narrator-x64.dll", sha256: "f".repeat(64) }) : "null",
             MIDNIGHTCORD_SUNBIRD_VC_NARRATOR: JSON.stringify(initialPreferences.VcNarratorCustom ?? {}),
             MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS: requestSidecarRead ? "true" : "false",
+            MIDNIGHTCORD_SUNBIRD_SHARE_CHOICE_SETTINGS: String(shareWasmChoices),
             MIDNIGHTCORD_SUNBIRD_VERSION: JSON.stringify(installedVersion) ?? "undefined"
         }
     });
@@ -2853,6 +2854,48 @@ test("the native quiet-hours sidecar round-trips Classic clock strings after use
         reply() {}
     });
     assert.deepEqual(writes, [[id, "quietStart", 1320, 1295]]);
+});
+
+test("the choice bundle restores the double-click setting through a per-choice native confirmation", async () => {
+    const id = "Midnightcord-MessageClickActions";
+    const choices = { doubleClickAction: "EDIT", doubleClickOthersAction: "REPLY", doubleClickModifier: "NONE" };
+    const writes = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        shareWasmChoices: true,
+        requestSidecarRead(peer) {
+            assert.equal(peer, id);
+            return { approved: Promise.resolve(true), read: () => ({ ...choices }), close() {} };
+        },
+        requestSidecarWrite(...args) {
+            writes.push(args);
+            const [, key, previous, next] = args;
+            assert.equal(choices[key], previous);
+            choices[key] = next;
+            return { result: Promise.resolve("applied"), close() {} };
+        }
+    });
+    const buttons = () => {
+        f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+        return f.pages.at(-1).sections.flatMap(section => section.buttons ?? []);
+    };
+    buttons().find(button => button.label === "Copier mes réglages").onPress();
+    assert.equal(f.copies.at(-1).plugins.MessageClickActions, undefined);
+    buttons().find(button => button.label === "Inclure les actions de double-clic dans mes sauvegardes").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+    buttons().find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.MessageClickActions, choices);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account,
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({
+            plugins: { MessageClickActions: {
+                doubleClickAction: "COPY_ID", doubleClickOthersAction: "DELETE", doubleClickModifier: "ALT", enabled: true
+            } }
+        })) } },
+        reply() {}
+    });
+    assert.deepEqual(writes, [[id, "doubleClickAction", "EDIT", "COPY_ID"]]);
+    assert.deepEqual(choices, { doubleClickAction: "COPY_ID", doubleClickOthersAction: "REPLY", doubleClickModifier: "NONE" });
+    assert.equal(f.sheets.some(sheet => sheet.text?.includes("Modifier → Copier l’identifiant du message")), true);
 });
 
 test("BlurNSFW shares only its Classic opt-in switches after native consent", async () => {

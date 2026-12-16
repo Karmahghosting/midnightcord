@@ -125,6 +125,23 @@ test("declares permission to open a companion’s native settings without sharin
     assert.throws(() => addCompanionSettings(core, stem, "Midnightcord-A/../B"), /invalide/);
 });
 
+test("legacy artifacts keep double-click settings private and the choice build declares only manual choices", () => {
+    const core = Buffer.concat([header, manifest]);
+    const id = "Midnightcord-MessageClickActions";
+    const baseline = JSON.parse(addCompanionSettings(core, stem, id).manifest);
+    assert.deepEqual(baseline["companion-settings"], { suite: "org.midnightcord.display", coordinator: stem });
+    assert.equal(Object.hasOwn(baseline, "settings-share"), false);
+    const candidate = JSON.parse(addCompanionSettings(core, stem, id, true).manifest);
+    assert.deepEqual(candidate["settings-share"], {
+        suite: "org.midnightcord.display", coordinator: stem,
+        keys: [
+            { key: "doubleClickAction", kind: { type: "choice", values: ["EDIT", "REPLY", "COPY_LINK", "COPY_ID", "COPY_CONTENT", "COPY_USER_ID", "NONE"] }, write: true },
+            { key: "doubleClickOthersAction", kind: { type: "choice", values: ["REPLY", "COPY_LINK", "COPY_ID", "COPY_CONTENT", "COPY_USER_ID", "NONE"] }, write: true },
+            { key: "doubleClickModifier", kind: { type: "choice", values: ["NONE", "CTRL", "SHIFT"] }, write: true }
+        ]
+    });
+});
+
 test("componentizes and validates a real pinned NotificationVolume core offline", {
     skip: !process.env.MIDNIGHTCORD_NOTIFICATION_CORE || !process.env.MIDNIGHTCORD_WASM_TOOLS
 }, async t => {

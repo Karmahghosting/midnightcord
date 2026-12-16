@@ -8,9 +8,11 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { wasmSettingsProviders, wasmSettingsSuite } from "../../integrations/sunbird/wasm-settings-providers.mjs";
+import { selectWasmSettingsProviders, wasmSettingsSuite } from "../../integrations/sunbird/wasm-settings-providers.mjs";
 
-const providersByArtifact = new Map(wasmSettingsProviders.map(provider => [provider.id + ".wasm", provider]));
+const providerMap = shareChoices => new Map(selectWasmSettingsProviders(shareChoices).map(provider => [provider.id + ".wasm", provider]));
+const baseProvidersByArtifact = providerMap(false);
+const allProvidersByArtifact = providerMap(true);
 const manifestName = Buffer.from("sunbird:manifest");
 const coreHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 const componentHeader = Buffer.from([0, 0x61, 0x73, 0x6d, 0x0d, 0, 1, 0]);
@@ -108,14 +110,15 @@ function shareSettings(coordinator, provider) {
 
 export function addSettingsShare(core, coordinator, id) {
     validateCoordinator(coordinator);
-    const provider = providersByArtifact.get(id + ".wasm");
+    const provider = allProvidersByArtifact.get(id + ".wasm");
     if (!provider) throw new Error("Composant de partage Sunbird inconnu.");
     return enrichManifest(core, { "settings-share": shareSettings(coordinator, provider) });
 }
 
-export function addCompanionSettings(core, coordinator, id) {
+export function addCompanionSettings(core, coordinator, id, shareChoices = false) {
     validateCoordinator(coordinator);
     validateCoordinator(id);
+    const providersByArtifact = shareChoices ? allProvidersByArtifact : baseProvidersByArtifact;
     const provider = providersByArtifact.get(id + ".wasm");
     return enrichManifest(core, {
         "companion-settings": { suite: wasmSettingsSuite, coordinator },
@@ -143,8 +146,9 @@ function artifactName(crate) {
     return "Midnightcord-" + title + ".wasm";
 }
 
-export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = false } = {}) {
+export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = false, shareChoices = false } = {}) {
     if (coordinator !== undefined) validateCoordinator(coordinator);
+    const providersByArtifact = shareChoices ? allProvidersByArtifact : baseProvidersByArtifact;
     const manifest = resolve(root, "integrations/sunbird/Cargo.toml");
     const manifestArg = ["--manifest-path", manifest, "--locked"];
     const output = resolve(root, "dist/sunbird");
@@ -196,7 +200,7 @@ export async function buildSunbirdWasm(root, coordinator, { localVoiceIntent = f
             let expected;
             const provider = providersByArtifact.get(name);
             if (coordinator !== undefined) {
-                const enriched = addCompanionSettings(await readFile(core), coordinator, name.slice(0, -5));
+                const enriched = addCompanionSettings(await readFile(core), coordinator, name.slice(0, -5), shareChoices);
                 await writeFile(stagedCore, enriched.core);
                 core = stagedCore;
                 expected = enriched.manifest;

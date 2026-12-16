@@ -2,11 +2,11 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
-import { clockMinutes, clockText, isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import { clockMinutes, clockText, isSharedSettingValue, selectWasmSettingsProviders } from "./wasm-settings-providers.mjs";
 import { createWasmSettingsSync, type SunbirdWasmWriteStatus, type SyncConsent } from "./wasm-settings-sync.mts";
 
-type Provider = typeof wasmSettingsProviders[number];
-type Value = boolean | number;
+type Provider = ReturnType<typeof selectWasmSettingsProviders>[number];
+type Value = boolean | number | string;
 type Field = Provider["fields"][number];
 
 interface WasmWrite {
@@ -84,7 +84,8 @@ interface Host {
     onUnload?(handler: () => void): void;
 }
 
-export function registerWasmSettingsBackup(host: Host) {
+export function registerWasmSettingsBackup(host: Host, shareChoices = false) {
+    const providers = selectWasmSettingsProviders(shareChoices);
     const request = host.settings.requestSidecarRead?.bind(host.settings);
     const requestWrite = host.settings.requestSidecarWrite?.bind(host.settings);
     const requestSync = host.settings.requestSidecarSync?.bind(host.settings);
@@ -170,8 +171,12 @@ export function registerWasmSettingsBackup(host: Host) {
     function planRestore(provider: Provider, field: Field, access: Access, previous: Value, value: Value): SunbirdWasmRestore | undefined {
         if (!requestWrite || previous === value) return;
         const label = provider.fields.length === 1 ? field.title : provider.title + " · " + field.title;
-        const showValue = (setting: Value) => field.kind.type === "local-time" ? clockText(setting)
-            : typeof setting === "number" ? String(setting) + (field.unit ?? "") : setting ? "activé" : "désactivé";
+        const showValue = (setting: Value) => {
+            if (field.kind.type === "local-time") return clockText(setting);
+            if (typeof setting === "string") return field.labels?.[setting] ?? setting;
+            if (typeof setting === "number") return String(setting) + (field.unit ?? "");
+            return setting ? "activé" : "désactivé";
+        };
         const isUnchanged = () => grants.get(provider.id) === access && read(provider)?.[field.option] === previous;
         return {
             key: field.key,
@@ -196,7 +201,7 @@ export function registerWasmSettingsBackup(host: Host) {
 
     const prepareWasmRestore: PrepareSunbirdWasmRestore = preferences => {
         const plans = [];
-        for (const provider of wasmSettingsProviders) {
+        for (const provider of providers) {
             if (!Object.hasOwn(preferences, provider.plugin)) continue;
             const requested = preferences[provider.plugin];
             if (!requested || typeof requested !== "object") continue;
@@ -222,7 +227,7 @@ export function registerWasmSettingsBackup(host: Host) {
         description: "Autorise les modules à inclure leurs réglages dans les exports locaux et les modes Cloud qui envoient les modifications.",
         prepareWasmRestore: requestWrite && prepareWasmRestore,
         automaticWasmSettings: automatic,
-        readOnlySettings: Object.fromEntries(wasmSettingsProviders.flatMap(provider =>
+        readOnlySettings: Object.fromEntries(providers.flatMap(provider =>
             provider.fields.map(field => [field.key, {
                 title: field.title,
                 default: field.default,
@@ -231,7 +236,7 @@ export function registerWasmSettingsBackup(host: Host) {
         )),
         get buttons() {
             if (!foreground()) return [];
-            const controls = wasmSettingsProviders.map(provider => {
+            const controls = providers.map(provider => {
                 if (grants.get(provider.id)?.approved && read(provider)) {
                     return { label: "Retirer " + provider.consentLabel + " des sauvegardes", onPress: () => revoke(provider.id) };
                 }

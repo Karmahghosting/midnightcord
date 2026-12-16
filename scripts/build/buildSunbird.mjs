@@ -49,6 +49,7 @@ const { values } = parseArgs({ options: {
     "desktop-suite": { type: "boolean" },
     "wasm": { type: "boolean" },
     "wasm-voice-intent": { type: "boolean" },
+    "wasm-choice-settings": { type: "boolean" },
     "restore-json": { type: "boolean" },
     help: { type: "boolean" }
 } });
@@ -76,6 +77,7 @@ if (values.help) {
     console.log("Utilise --native-local-libraries pour empaqueter les DLL Windows déjà compilées avec les plugins dans une archive de développement locale.");
     console.log("Ajoute --wasm pour compiler et valider aussi les composants Rust. Cargo, wasm32-unknown-unknown et wasm-tools sont requis.");
     console.log("Utilise --wasm-voice-intent pour lier CallTimer et VoiceStats à la sélection native du salon dans les SDK compatibles.");
+    console.log("Utilise --wasm-choice-settings avec un SDK compatible pour partager les choix du module Rust de double-clic.");
     process.exit(0);
 }
 
@@ -89,7 +91,8 @@ const cloudLoopback = values["cloud-loopback"];
 const cloudLoopbackWrite = values["cloud-loopback-write"];
 const quickCssFile = values["cloud-quickcss"];
 const localNative = values["native-local-libraries"] === true;
-const wasm = values.wasm || values["wasm-voice-intent"] || localNative;
+const shareChoices = values["wasm-choice-settings"] === true;
+const wasm = values.wasm || values["wasm-voice-intent"] || shareChoices || localNative;
 if (localNative && Object.keys(values).some(option => option.startsWith("native-") && option.endsWith("-library-url"))) {
     throw new Error("Choisis le paquet natif local ou les adresses des bibliothèques hébergées.");
 }
@@ -552,10 +555,11 @@ if (restoreJson) {
         const { buildSunbirdWasm } = await import("./buildSunbirdWasm.mjs");
         const { wasmSettingsSuite } = await import("../../integrations/sunbird/wasm-settings-providers.mjs");
         const { names, companions, settingsSidecars } = await buildSunbirdWasm(root, desktopSuite.name.slice(0, -3), {
-            localVoiceIntent: values["wasm-voice-intent"] === true
+            localVoiceIntent: values["wasm-voice-intent"] === true, shareChoices
         });
         wasmComponents = names;
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS = "true";
+        desktopSuite.define.MIDNIGHTCORD_SUNBIRD_SHARE_CHOICE_SETTINGS = JSON.stringify(shareChoices);
         desktopSuite.define.MIDNIGHTCORD_SUNBIRD_COMPANION_MODULES = JSON.stringify(companions.map(({ id }) => id));
         for (const { id, sha256 } of companions) {
             desktopSuite.sidecarDeclarations.push("// @companion-settings " + wasmSettingsSuite + " " + id + " " + sha256);

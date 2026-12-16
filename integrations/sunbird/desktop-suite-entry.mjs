@@ -270,7 +270,8 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerWhoReacted(host, preferences.WhoReacted), "whoReactedEnabled"],
         [registerWordBomb(host, preferences.WordBomb), "wordBombEnabled"],
         [typeof MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS !== "undefined" && MIDNIGHTCORD_SUNBIRD_SHARE_SETTINGS
-            ? registerWasmSettingsBackup(host) : undefined]
+            ? registerWasmSettingsBackup(host, typeof MIDNIGHTCORD_SUNBIRD_SHARE_CHOICE_SETTINGS !== "undefined"
+                && MIDNIGHTCORD_SUNBIRD_SHARE_CHOICE_SETTINGS) : undefined]
     ];
 }
 
