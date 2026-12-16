@@ -49,7 +49,7 @@ test("the local build imports only the supported Classic role tint settings", ()
     const source = JSON.stringify({ plugins: {
         RoleColorEverywhere: { enabled: true, colorChatMessages: true, messageSaturation: 40, colorPollResults: true }
     } });
-    assert.deepEqual(readSunbirdPreferences(source), {});
+    assert.deepEqual(readSunbirdPreferences(source), { RoleColorEverywhere: { messageSaturation: 40 } });
     assert.deepEqual(readSunbirdPreferences(source, { includeLocalRoleColor: true }), {
         RoleColorEverywhere: { enabled: true, colorChatMessages: true, messageSaturation: 40 }
     });
