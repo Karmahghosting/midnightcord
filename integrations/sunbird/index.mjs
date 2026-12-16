@@ -98,7 +98,7 @@ const programmaticallyWritableText = new Set([
     "customTimestampsLastWeekFormat", "customTimestampsSameElseFormat",
     "showMeYourNameIncludedNames", "showMeYourNameNameSeparator", "quoterWatermark", "messageFetchTimerIconColor",
     "polishWordingBlockedWords", "toneIndicatorsPrefix", "writeUpperCaseBlockedWords",
-    "anonymiseFileNamesConsistent", "anonymiseFileNamesDateFormat"
+    "anonymiseFileNamesConsistent", "anonymiseFileNamesDateFormat", "autoZipperExtensions"
 ]);
 const programmaticallyWritableSwitches = new Set(["messageLoggerSortNewest"]);
 

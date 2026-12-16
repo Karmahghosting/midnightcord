@@ -1737,6 +1737,57 @@ test("the desktop bundle restores and exports the optional modules through one C
     assert.deepEqual(f.queryCalls, []);
 });
 
+test("the desktop bundle restores only the approved AutoZipper filter without opening files or creating an archive", async () => {
+    const activity = [], approvals = [], replies = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true,
+        async fetch() { activity.push("fetch"); },
+        async fetchBytes() { activity.push("fetchBytes"); },
+        async chooseLocalFile() { activity.push("chooseLocalFile"); return null; },
+        async chooseLocalFiles() { activity.push("chooseLocalFiles"); return null; },
+        async saveLocalFile() { activity.push("saveLocalFile"); return "cancelled"; },
+        showNativeSheet() {
+            const approval = Promise.withResolvers();
+            approvals.push(approval.resolve);
+            return approval.promise;
+        }
+    });
+    const restore = extensions => f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: { AutoZipper: { extensions } } })) } },
+        reply(message) { replies.push(message); }
+    });
+    const defaultExtensions = ".psd,.blend,.exe,.dmg,.app,.apk,.iso";
+    assert.equal(f.descriptor.autoZipperExtensions.writable, true);
+    assert.equal(f.values.autoZipperEnabled, false);
+    assert.equal(f.values.autoZipperExtensions, defaultExtensions);
+
+    const proposedExtensions = " ZST, .pdf ";
+    const cancelled = restore(proposedExtensions);
+    assert.equal(approvals.length, 1);
+    assert.match(f.sheets.at(-1).text, /Extensions à inclure lorsqu’un filtre est demandé/u);
+    assert.equal(f.values.autoZipperExtensions, defaultExtensions);
+    approvals[0](1);
+    await cancelled;
+    assert.equal(f.values.autoZipperExtensions, defaultExtensions);
+
+    const approved = restore(proposedExtensions);
+    assert.equal(approvals.length, 2);
+    assert.equal(f.values.autoZipperExtensions, defaultExtensions);
+    approvals[1](0);
+    await approved;
+    assert.equal(f.values.autoZipperExtensions, proposedExtensions);
+
+    await restore(".zst,../private");
+    await restore("x".repeat(513));
+    assert.equal(approvals.length, 2);
+    assert.equal(replies.at(-1), "Aucun réglage à modifier.");
+    assert.equal(f.values.autoZipperExtensions, proposedExtensions);
+    assert.equal(f.values.autoZipperEnabled, false);
+    assert.deepEqual(activity, []);
+    assert.deepEqual(f.queryCalls, []);
+});
+
 test("AI and message translation restore their portable settings without connecting", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         fetchLoopback() { assert.fail("Importing AI settings must never connect to the companion"); }
