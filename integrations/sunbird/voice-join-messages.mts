@@ -5,7 +5,7 @@
  */
 
 import { logCacheDocument, logCacheKey, logScopeArgs, type MessageLogPlace, type MessageLogStores, sameLogScope,
-    verifiedPrivateLogChannel, verifiedVoiceLogChannel } from "./message-log-cache-scope.mts";
+    verifiedPrivateLogChannel, verifiedVoiceOrStageLogChannel } from "./message-log-cache-scope.mts";
 import { type CachedChannelPermissions, cachePermissionChannel, cachePermissionSources, cachedChannelPermissionFields,
     effectiveCachedPermissions } from "./message-logger-library-cache.mts";
 import { isSnowflake, maxVoiceJoinListLength, parseVoiceJoinFriends } from "./portable-settings.mjs";
@@ -96,7 +96,7 @@ function cachedName(path: string, alias: string) {
         "')) <= 128 THEN JSON_EXTRACT(doc, '$." + path + "') END AS " + alias;
 }
 
-const roomSql = verifiedVoiceLogChannel + cachePermissionSources + ", verified_friend AS (" + dmInRoomSql + ")\n"
+const roomSql = verifiedVoiceOrStageLogChannel + cachePermissionSources + ", verified_friend AS (" + dmInRoomSql + ")\n"
     + ", member_names AS (SELECT value AS id, " + logCacheDocument + " AS doc"
     + " FROM JSON_EACH(?11) JOIN members ON members.k = ?5 || ':' || SUBSTR('00000000000000000000' || value, -20)"
     + " WHERE JSON_EACH.type = 'text' AND EXISTS (SELECT 1 FROM verified_friend))"
@@ -109,7 +109,8 @@ const roomSql = verifiedVoiceLogChannel + cachePermissionSources + ", verified_f
     + " AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'"
     + " AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')"
     + " AND COALESCE(JSON_TYPE(doc, '$.unavailable'), 'null') IN ('null', 'false'))"
-    + "SELECT " + cachedChannelPermissionFields + ", CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text'"
+    + "SELECT " + cachedChannelPermissionFields + ", JSON_EXTRACT(channel.doc, '$.type') AS roomType, "
+    + "CASE WHEN JSON_TYPE(channel.doc, '$.name') = 'text'"
     + " THEN SUBSTR(JSON_EXTRACT(channel.doc, '$.name'), 1, 100) END AS roomName, "
     + " (SELECT globalName FROM verified_friend) AS globalName, (SELECT username FROM verified_friend) AS username, "
     + " (SELECT JSON_GROUP_ARRAY(JSON_OBJECT('id', id, 'nick', nick, 'globalName', globalName, 'username', username))"
@@ -300,13 +301,13 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
         const requestedNames = settings.voiceJoinMessagesShowMembers && roster ? [...roster].slice(0, maxNames) : [];
         try {
             const result = await sql<CachedChannelPermissions & {
-                roomName: unknown; globalName: unknown; username: unknown; participantNames: unknown;
+                roomType: unknown; roomName: unknown; globalName: unknown; username: unknown; participantNames: unknown;
             }>(roomSql, ...args, scope.guildId.padStart(20, "0"), logCacheKey(scope.guildId, scope.accountId), ...dm.slice(1),
                 joined.user, JSON.stringify(requestedNames));
             if (!stillJoining() || result.length !== 1 || !allowed(joined.user)) return;
             const [room] = result;
             const permission = effectiveCachedPermissions(scope, room);
-            if (permission === undefined || !(permission & viewChannel)) return;
+            if (permission === undefined || !(permission & viewChannel) || (room.roomType !== 2 && room.roomType !== 13)) return;
             const roomName = safeProfileName(room.roomName);
             const friendName = safeProfileName(room.globalName) || safeProfileName(room.username) || "Ton ami";
             const latest = roster && participantsInRoom(state, joined);
@@ -314,7 +315,8 @@ export function registerVoiceJoinMessages(host: Host, defaults: Defaults = {}, n
                 && [...latest].every(id => roster.has(id));
             const details = unchanged ? participantSummary(roster.size, participantLabels(room.participantNames, requestedNames),
                 settings.voiceJoinMessagesShowMemberCount) : "";
-            toast((roomName ? friendName + " a rejoint « " + roomName + " »." : friendName + " a rejoint un salon vocal.") + details);
+            const destination = roomName ? "« " + roomName + " »" : room.roomType === 13 ? "une scène" : "un salon vocal";
+            toast(friendName + " a rejoint " + destination + "." + details);
         } catch { }
         finally { if (state.pending === ticket) state.pending = undefined; }
     }

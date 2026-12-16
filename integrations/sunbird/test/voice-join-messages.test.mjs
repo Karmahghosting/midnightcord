@@ -115,6 +115,27 @@ test("VoiceJoinMessages only announces a verified visible friend joining a voice
     assert.deepEqual(f.toasts, ["Mina a rejoint « Salon vocal ».", "Mina a rejoint « Deuxième vocal ». Personne d’autre dans ce salon."]);
 });
 
+test("announces a friend joining a visible Stage but withholds other or unreadable room types", async t => {
+    const f = fixture(t);
+    f.room({ type: 13, name: null });
+    await f.start();
+    await f.update(friend, channel);
+    assert.deepEqual(f.toasts, ["Mina a rejoint une scène. Personne d’autre dans ce salon."]);
+    await f.update(friend, null);
+    f.room({ type: 13, hidden: true });
+    await f.update(friend, channel);
+    await f.update(friend, null);
+    f.room({ type: 13, permission_overwrites: [{ id: account, type: 1, allow: "0", deny: view }] });
+    await f.update(friend, channel);
+    await f.update(friend, null);
+    f.room({ type: 13, guild_id: "200000000000000002" });
+    await f.update(friend, channel);
+    await f.update(friend, null);
+    f.room({ type: 15 });
+    await f.update(friend, channel);
+    assert.deepEqual(f.toasts, ["Mina a rejoint une scène. Personne d’autre dans ce salon."]);
+});
+
 test("supports the Classic same-room option and correct self ordering in a gateway batch", async t => {
     const f = fixture(t);
     await f.start();

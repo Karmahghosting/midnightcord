@@ -34,9 +34,15 @@ export const verifiedLogChannel = exactLogChannel + `
         AND JSON_EXTRACT(channel.doc, '$.type') = 0
 )`;
 
-export const verifiedVoiceLogChannel = exactLogChannel + `
-        AND (JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(channel.doc, '$.guild_id') AS TEXT) = ?4)
+const verifiedGuildVoiceScope = exactLogChannel + `
+        AND (JSON_EXTRACT(channel.doc, '$.guild_id') IS NULL OR CAST(JSON_EXTRACT(channel.doc, '$.guild_id') AS TEXT) = ?4)`;
+
+export const verifiedVoiceLogChannel = verifiedGuildVoiceScope + `
         AND JSON_EXTRACT(channel.doc, '$.type') = 2
+)`;
+
+export const verifiedVoiceOrStageLogChannel = verifiedGuildVoiceScope + `
+        AND JSON_EXTRACT(channel.doc, '$.type') IN (2, 13)
 )`;
 
 export const verifiedPrivateLogChannel = exactLogChannel + `
