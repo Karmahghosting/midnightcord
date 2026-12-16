@@ -34,6 +34,13 @@ pub(super) enum Event {
 }
 
 impl Event {
+    pub(super) fn mention_source(&self) -> Option<(u32, Scope, mentions::Entry)> {
+        match self {
+            Self::Mention(ticket, scope, entry) if entry.deleted_at.is_none() => Some((*ticket, *scope, *entry)),
+            _ => None,
+        }
+    }
+
     pub(super) fn category(&self) -> Category {
         match self {
             Self::Mention(..) => Category::Mentions,
@@ -135,6 +142,31 @@ mod tests {
 
     const SCOPE: Scope = Scope { account: 1, channel: 2, guild: 3 };
     const MIDNIGHT: u64 = 1_798_761_600_000;
+
+    #[test]
+    fn only_a_live_mention_on_the_selected_page_has_an_exact_source() {
+        let rows: Vec<_> = (0..PAGE_SIZE as u64 + 2).map(|row| match row {
+            1 => relationship(MIDNIGHT + row),
+            _ => Event::Mention(2, SCOPE, mentions::Entry {
+                message: 100 + row, author: 7, at: MIDNIGHT + row, kind: mentions::Kind::New,
+                deleted_at: (row == 2).then_some(MIDNIGHT + row),
+            }),
+        }).collect();
+        let (_, _, first) = page(&rows, 0);
+        assert_eq!(first[0].mention_source().map(|(ticket, scope, entry)| (ticket, scope, entry.message)), Some((2, SCOPE, 100)));
+        assert!(first[1].mention_source().is_none());
+        assert!(first[2].mention_source().is_none());
+        assert!(first.get(PAGE_SIZE).is_none());
+
+        let (_, _, next) = page(&rows, 1);
+        let (_, scope, selected) = next[0].mention_source().unwrap();
+        assert_eq!(scope.discord_url(selected.message), "discord://-/channels/3/2/106");
+        let mut pending = mentions::SourceRequest::new(selected).unwrap();
+        assert!(!pending.permits(first[0].mention_source().map(|(_, _, entry)| entry)));
+        assert!(pending.permits(Some(selected)));
+        pending.invalidate(selected.message, None);
+        assert!(!pending.permits(Some(selected)));
+    }
 
     fn mention(at: u64, deleted_at: Option<u64>) -> Event {
         Event::Mention(2, SCOPE, mentions::Entry {

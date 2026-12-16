@@ -153,8 +153,18 @@ pub(super) fn timeline_current(tag: u32, scope: Scope, entry: Entry) -> bool {
 }
 
 pub(super) async fn timeline_visible(scope: Scope, entry: Entry) -> bool {
-    entry.deleted_at.is_some() || matches!(read_mention(scope, entry.message, Some(entry.author), None).await,
+    entry.deleted_at.is_some() || source_visible(scope, entry).await
+}
+
+pub(super) async fn source_visible(scope: Scope, entry: Entry) -> bool {
+    matches!(read_mention(scope, entry.message, Some(entry.author), None).await,
         Witness::Verified(author) if author == entry.author)
+}
+
+pub(super) fn permits_source(tag: u32, scope: Scope, request: &SourceRequest) -> bool {
+    scope_for(tag) == Some(scope) && ACTIVE.with_borrow(|slot| {
+        request.permits(slot.as_ref().and_then(|active| active.session.find(request.message())))
+    })
 }
 
 fn row(tag: u32, text: &str, style: ButtonStyle, disabled: bool) -> Result<Node, UiError> {
@@ -271,14 +281,12 @@ async fn use_source(tag: u32, view: u32, entry: Entry, action: SourceAction) {
         true
     });
     if !started { return; }
-    let witness = read_mention(scope, entry.message, Some(entry.author), None).await;
+    let visible = source_visible(scope, entry).await;
     let request = VIEW.with_borrow_mut(|current| {
         current.as_mut().filter(|active| active.tag == view && active.session == tag)?.source.take()
     });
-    if scope_for(tag) != Some(scope) { return; }
-    let saved = ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|active| active.session.find(entry.message)));
-    if !request.is_some_and(|request| request.permits(saved)) { return; }
-    if !matches!(witness, Witness::Verified(author) if author == entry.author) {
+    if !request.is_some_and(|request| permits_source(tag, scope, &request)) { return; }
+    if !visible {
         toast("Ce message n’est plus vérifiable dans le salon actif.");
         return;
     }
@@ -305,6 +313,7 @@ fn invalidate_source(tag: u32, message: u64, author: Option<u64>) {
             request.invalidate(message, author);
         }
     });
+    timeline::invalidate_source(tag, message, author);
 }
 
 async fn event(tag: u32, payload: &Payload) {
@@ -312,13 +321,18 @@ async fn event(tag: u32, payload: &Payload) {
     if payload.channel() != Some(scope.channel) || payload.guild().is_some_and(|guild| guild != scope.guild) { return; }
     let name = payload.event();
     if name == Event::MessageDeleteBulk.name() {
-        let pending = VIEW.with_borrow(|slot| {
-            slot.as_ref().filter(|view| view.session == tag)?.source.as_ref().map(SourceRequest::message)
-        });
-        let Some(message) = pending else { return; };
+        let pending = [
+            VIEW.with_borrow(|slot| {
+                slot.as_ref().filter(|view| view.session == tag)?.source.as_ref().map(SourceRequest::message)
+            }),
+            timeline::pending_source_message(tag),
+        ];
+        if pending == [None, None] { return; }
         let Some(ids) = payload.json().get("ids").filter(|ids| ids.kind() == JsonKind::Array) else { return; };
-        if ids.items().into_iter().take(100).any(|value| value.text().and_then(|text| id(&text)) == Some(message)) {
-            invalidate_source(tag, message, None);
+        for value in ids.items().into_iter().take(100) {
+            if let Some(message) = value.text().and_then(|text| id(&text)) && pending.contains(&Some(message)) {
+                invalidate_source(tag, message, None);
+            }
         }
         return;
     }
