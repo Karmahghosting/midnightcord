@@ -142,6 +142,22 @@ test("legacy artifacts keep double-click settings private and the choice build d
     });
 });
 
+test("the choice build shares only display preferences for the server list indicators", () => {
+    const core = Buffer.concat([header, manifest]);
+    const id = "Midnightcord-ServerListIndicators";
+    const baseline = JSON.parse(addCompanionSettings(core, stem, id).manifest);
+    assert.deepEqual(baseline["companion-settings"], { suite: "org.midnightcord.display", coordinator: stem });
+    assert.equal(Object.hasOwn(baseline, "settings-share"), false);
+    const candidate = JSON.parse(addCompanionSettings(core, stem, id, true).manifest);
+    assert.deepEqual(candidate["settings-share"], {
+        suite: "org.midnightcord.display", coordinator: stem,
+        keys: [
+            { key: "mode", kind: { type: "choice", values: ["servers", "friends", "both"] }, write: true },
+            { key: "useCompact", kind: { type: "switch" }, write: true }
+        ]
+    });
+});
+
 test("componentizes and validates a real pinned NotificationVolume core offline", {
     skip: !process.env.MIDNIGHTCORD_NOTIFICATION_CORE || !process.env.MIDNIGHTCORD_WASM_TOOLS
 }, async t => {

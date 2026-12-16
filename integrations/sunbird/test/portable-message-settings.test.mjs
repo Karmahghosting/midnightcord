@@ -369,6 +369,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "toastNotificationsTimeout") value = 15;
         else if (field.key === "toastNotificationsMax") value = 5;
         else if (field.key === "stateChangeCooldownMs") value = 10_000;
+        else if (field.key === "sunbirdServerListIndicatorsMode") value = 3;
         else if (field.key === "musicControlsLyricsDelay") value = -2500;
         else if (field.key === "polishWordingFixPunctuationFrequency") value = 0.0000012345678901234567;
         else if (field.key === "imageZoomFactor") value = 49.99999999999999;

@@ -12,7 +12,7 @@ import { readSunbirdCloudJsonQuickCss, readSunbirdCloudSettingsSnapshot } from "
 import type { SunbirdPreferences } from "./preferences.ts";
 import { fetchEquicordThemeCss, type ThemeCatalogueHost } from "./theme-library-catalogue.mts";
 import { type PrepareSunbirdWasmRestore, runWasmRestore, type SunbirdWasmRestore } from "./wasm-settings-backup.mts";
-import { clockMinutes, isSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import { toSharedSettingValue, wasmSettingsProviders } from "./wasm-settings-providers.mjs";
 
 type Cloud = Pick<ReturnType<typeof createSunbirdCloudJsonClient>, "getManifest" | "getSettings" | "getQuickCss">;
 type Crypto = Pick<ReturnType<typeof createSunbirdCloudCrypto>, "decrypt">;
@@ -142,8 +142,7 @@ function writableWasmPreferences(preferences: SunbirdPreferences) {
         const source = preferences[plugin];
         for (const field of fields) {
             const value = source[field.option];
-            const comparable = field.kind.type === "local-time" ? clockMinutes(value) : value;
-            if (field.writable && value !== undefined && isSharedSettingValue(field, comparable)) {
+            if (field.writable && value !== undefined && toSharedSettingValue(field, value) !== undefined) {
                 (selected[plugin] ??= {})[field.option] = value;
             }
         }

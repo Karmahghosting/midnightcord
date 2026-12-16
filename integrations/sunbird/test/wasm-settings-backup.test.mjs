@@ -209,6 +209,79 @@ test("restores only supported native double-click choices with explicit read and
     assert.equal(readOwn(), undefined);
 });
 
+test("server list indicators project all Classic modes and write only the exact native choices", async () => {
+    const id = "Midnightcord-ServerListIndicators";
+    const nativeValues = { mode: "friends", useCompact: false, showServerListIndicators: true };
+    const requests = [];
+    const approvals = [];
+    const host = {
+        settings: {
+            requestSidecarRead(peer) {
+                assert.equal(peer, id);
+                requests.push(peer);
+                const result = Promise.withResolvers();
+                approvals.push(result.resolve);
+                return { approved: result.promise, read: () => ({ ...nativeValues }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                const [, key, previous, next] = args;
+                assert.equal(nativeValues[key], previous, "the native CAS compares the real setting");
+                requests.push(args);
+                nativeValues[key] = next;
+                return { result: Promise.resolve("applied"), close() {} };
+            },
+            requestSidecarSync() { assert.fail("Display preferences require manual native consent"); }
+        },
+        ui: { currentPlace: () => ({ currentUserId: "123456789012345678" }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    };
+    const before = registerWasmSettingsBackup(host);
+    const after = registerWasmSettingsBackup(host, true);
+    const include = "Inclure les réglages des compteurs de la liste des serveurs dans mes sauvegardes";
+    const mode = after.readOnlySettings.sunbirdServerListIndicatorsMode;
+    const compact = after.readOnlySettings.sunbirdServerListIndicatorsCompact;
+    const prepare = preferences => after.prepareWasmRestore({ ServerListIndicators: preferences });
+    assert.equal(before.buttons.some(button => button.label === include), false);
+    assert.equal(before.readOnlySettings.sunbirdServerListIndicatorsCompact, undefined);
+    assert.equal(mode.default, 2);
+    assert.equal(compact.default, false);
+    assert.deepEqual(prepare({ mode: 3 }), []);
+    after.buttons.find(button => button.label === include).onPress();
+    assert.equal(mode.read(), undefined);
+    approvals[0](true);
+    await setImmediate();
+    assert.equal(mode.read(), 2);
+    assert.equal(compact.read(), false);
+    assert.equal(after.automaticWasmSettings.canReceive("sunbirdServerListIndicatorsMode"), false);
+    assert.equal(after.automaticWasmSettings.canReceive("sunbirdServerListIndicatorsCompact"), false);
+    for (const invalid of ["3", "both", 0, 4, 2.5, true, null]) assert.deepEqual(prepare({ mode: invalid }), []);
+    assert.deepEqual(prepare({ enabled: false, showServerListIndicators: false, useCompact: "true" }), []);
+
+    const stale = prepare({ mode: 1 })[0];
+    assert.match(stale.preview, /Amis en ligne → Serveurs/u);
+    assert.equal(stale.previous, 2);
+    nativeValues.mode = "both";
+    assert.equal(stale.begin(), null);
+    assert.deepEqual(requests, [id]);
+    for (const [incoming, expected, token] of [[1, "both", "servers"], [2, "servers", "friends"], [3, "friends", "both"]]) {
+        const [plan] = prepare({ mode: incoming });
+        const operation = plan.begin();
+        assert.equal(await operation.result, "applied");
+        operation.close();
+        assert.deepEqual(requests.at(-1), [id, "mode", expected, token]);
+        assert.equal(mode.read(), incoming);
+    }
+    const [plan] = prepare({ useCompact: true });
+    assert.equal(plan.previous, false);
+    const operation = plan.begin();
+    assert.equal(await operation.result, "applied");
+    operation.close();
+    assert.deepEqual(requests.at(-1), [id, "useCompact", false, true]);
+    assert.equal(compact.read(), true);
+    assert.equal(nativeValues.showServerListIndicators, true);
+});
+
 test("a volume import compares the own approved snapshot and revokes an outstanding write on account switch", async () => {
     const id = "Midnightcord-NotificationVolume";
     let foreground = "123456789012345678";

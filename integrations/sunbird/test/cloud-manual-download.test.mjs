@@ -511,6 +511,31 @@ test("restores only the reviewed WASM volume and waits for the separate native d
     assert.deepEqual(f.toasts, ["Le réglage du module Rust a été enregistré."]);
 });
 
+test("the manual Cloud filter carries Classic server counter settings to the selected native prompt", async () => {
+    const f = fixture({ answers: [1, 0] });
+    const data = JSON.stringify({ settings: { plugins: {
+        ServerListIndicators: { enabled: true, mode: 3, useCompact: false, showServerListIndicators: true }
+    } } });
+    f.options.cloud.getSettings = async expected => ({ entry: expected, data: "", ciphertext: Buffer.from(data) });
+    f.options.prepareWasmRestore = preferences => {
+        assert.deepEqual(preferences, { ServerListIndicators: { mode: 3, useCompact: false } });
+        return [{
+            key: "sunbirdServerListIndicatorsMode",
+            label: "Compteurs affichés",
+            preview: "Compteurs affichés · Amis en ligne → Amis en ligne et serveurs",
+            previous: 2,
+            isUnchanged: () => true,
+            begin() {
+                f.calls.push("open manual counter choice");
+                return { result: Promise.resolve("applied"), close() {} };
+            }
+        }];
+    };
+    await f.run();
+    assert.match(f.sheets[1].text, /Amis en ligne → Amis en ligne et serveurs/u);
+    assert.ok(f.calls.includes("open manual counter choice"));
+});
+
 test("a stale Cloud review cannot open write consent, and stopping dismisses a pending volume operation", async () => {
     const stale = fixture({ revisions: [[settings], [entry("settings", 5)]], answers: [1, 0] });
     stale.options.prepareWasmRestore = () => [{

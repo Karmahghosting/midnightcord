@@ -3,7 +3,7 @@
 export const wasmSettingsSuite = "org.midnightcord.display";
 
 /** @typedef {{ type: "switch" } | { type: "number"; min: number; max: number } | { type: "local-time" } | { type: "choice"; values: string[] }} SettingKind */
-/** @typedef {{ option: string; key: string; title: string; default: number | boolean | string; kind: SettingKind; integerOnly?: true; unit?: string; labels?: Record<string, string>; writable?: true; syncable?: true }} Setting */
+/** @typedef {{ option: string; key: string; title: string; default: number | boolean | string; kind: SettingKind; integerOnly?: true; unit?: string; labels?: Record<string, string>; numericChoices?: { portable: number; native: string }[]; writable?: true; syncable?: true }} Setting */
 /** @typedef {{ id: string; package: string; plugin: string; title: string; consentLabel: string; fields: Setting[] }} Provider */
 
 /** @param {string} option @param {string} key @param {string} title @returns {Setting} */
@@ -34,6 +34,11 @@ const messageClickActionLabels = {
     NONE: "Aucune action"
 };
 const messageClickActions = Object.keys(messageClickActionLabels);
+const serverListIndicatorModes = [
+    { portable: 1, native: "servers" },
+    { portable: 2, native: "friends" },
+    { portable: 3, native: "both" }
+];
 
 /** @type {Provider[]} */
 export const wasmSettingsProviders = [
@@ -212,6 +217,25 @@ export const wasmSettingsProviders = [
                 labels: { NONE: "Aucune", CTRL: "Ctrl / Cmd", SHIFT: "Maj" }, writable: true
             }
         ]
+    },
+    {
+        id: "Midnightcord-ServerListIndicators",
+        package: "midnightcord-server-list-indicators",
+        plugin: "ServerListIndicators",
+        title: "Compteurs de la liste des serveurs",
+        consentLabel: "les réglages des compteurs de la liste des serveurs",
+        fields: [
+            {
+                option: "mode", key: "sunbirdServerListIndicatorsMode", title: "Compteurs affichés",
+                default: "friends", kind: { type: "choice", values: serverListIndicatorModes.map(({ native }) => native) },
+                numericChoices: serverListIndicatorModes,
+                labels: { servers: "Serveurs", friends: "Amis en ligne", both: "Amis en ligne et serveurs" }, writable: true
+            },
+            {
+                option: "useCompact", key: "sunbirdServerListIndicatorsCompact", title: "Affichage compact",
+                default: false, kind: { type: "switch" }, writable: true
+            }
+        ]
     }
 ];
 
@@ -247,13 +271,27 @@ export function isSharedSettingValue({ kind, integerOnly }, value) {
         && (!integerOnly || Number.isInteger(value)) && value >= kind.min && value <= kind.max;
 }
 
+/** @param {Setting} field @param {unknown} portable */
+export function toSharedSettingValue(field, portable) {
+    const native = field.numericChoices ? field.numericChoices.find(choice => choice.portable === portable)?.native
+        : field.kind.type === "local-time" ? clockMinutes(portable) : portable;
+    return isSharedSettingValue(field, native) ? native : undefined;
+}
+
+/** @param {Setting} field @param {number | boolean | string} native */
+export function projectSharedSettingValue(field, native) {
+    return field.numericChoices ? field.numericChoices.find(choice => choice.native === native)?.portable : native;
+}
+
 export const sharedSettingTitles = new Map(wasmSettingsProviders.flatMap(({ fields }) => fields.map(({ key, title }) => [key, title])));
 
 export const sharedPortableSettingFields = wasmSettingsProviders.flatMap(({ plugin, fields }) =>
     fields.map(field => {
         const { option, key, kind } = field;
         if (kind.type === "switch") return { plugin, option, key };
-        if (kind.type === "choice") return { plugin, option, key, choices: kind.values };
+        if (kind.type === "choice") return field.numericChoices
+            ? { plugin, option, key, validateNumber: (/** @type {number} */ value) => toSharedSettingValue(field, value) !== undefined }
+            : { plugin, option, key, choices: kind.values };
         if (kind.type === "local-time") return {
             plugin, option, key, nativeClockMinutes: /** @type {const} */ (true),
             validateText: (/** @type {unknown} */ value) => clockMinutes(value) !== undefined

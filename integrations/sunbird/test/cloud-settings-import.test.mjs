@@ -926,6 +926,73 @@ test("migrates only the chosen native setting after saving its exact portable re
     assert.equal(nativeValues.quietStart, 0);
 });
 
+test("Vencord recovery saves the Classic numeric server counter mode and restores its exact native token", async () => {
+    const id = "Midnightcord-ServerListIndicators";
+    const nativeValues = { mode: "friends", useCompact: false, showServerListIndicators: true };
+    const writes = [];
+    const wasm = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(peer) {
+                assert.equal(peer, id);
+                return { approved: Promise.resolve(true), read: () => ({ ...nativeValues }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                const approval = Promise.withResolvers();
+                writes.push({ args, approve() {
+                    nativeValues[args[1]] = args[3];
+                    approval.resolve("applied");
+                } });
+                return { result: approval.promise, close() {} };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: account }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    }, true);
+    wasm.buttons.find(button => button.label === "Inclure les réglages des compteurs de la liste des serveurs dans mes sauvegardes").onPress();
+    await new Promise(resolve => setImmediate(resolve));
+
+    const save = Promise.withResolvers();
+    let recovery;
+    const f = fixture({
+        foregroundAccount: account,
+        prepareWasmRestore: wasm.prepareWasmRestore,
+        async chooseLocalFiles() {
+            return [{ filename: "settings.json", data: Buffer.from(JSON.stringify({
+                plugins: { ServerListIndicators: { enabled: false, mode: 3, useCompact: true } }
+            })) }];
+        },
+        offerFileDownload({ filename, data }) {
+            assert.equal(filename, "midnightcord-avant-migration-vencord.json");
+            recovery = JSON.parse(new TextDecoder().decode(data));
+            return save.promise;
+        }
+    });
+    const migration = f.migrateVencord();
+    f.sheets[0].resolve(0);
+    await new Promise(resolve => setImmediate(resolve));
+    const label = "Compteurs de la liste des serveurs · Compteurs affichés";
+    assert.match(f.sheets[1].text, /Amis en ligne → Amis en ligne et serveurs/u);
+    f.sheets[1].resolve(f.sheets[1].options.indexOf(label));
+    await Promise.resolve();
+    assert.deepEqual(recovery, { settings: { plugins: { ServerListIndicators: { mode: 2 } } } });
+    assert.deepEqual(writes, []);
+    save.resolve("saved");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(writes[0].args, [id, "mode", "friends", "both"]);
+    writes[0].approve();
+    await migration;
+
+    const restoring = f.run(JSON.stringify(recovery));
+    assert.deepEqual(f.sheets[2].options, [label, "Annuler"]);
+    f.sheets[2].resolve(0);
+    await Promise.resolve();
+    assert.deepEqual(writes[1].args, [id, "mode", "both", "friends"]);
+    writes[1].approve();
+    await restoring;
+    assert.deepEqual(nativeValues, { mode: "friends", useCompact: false, showServerListIndicators: true });
+});
+
 test("stale plans, account changes and unsaved recovery block the native migration write", async () => {
     for (const result of ["stale preview", "stale after save", "different account", "cancelled", "exists", "save error"]) {
         const volume = volumeRestoreFixture();

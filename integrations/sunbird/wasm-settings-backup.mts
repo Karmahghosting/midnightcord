@@ -2,7 +2,8 @@
 
 import { isSnowflake } from "./portable-settings.mjs";
 import type { SunbirdPreferences } from "./preferences.ts";
-import { clockMinutes, clockText, isSharedSettingValue, selectWasmSettingsProviders } from "./wasm-settings-providers.mjs";
+import { clockText, isSharedSettingValue, projectSharedSettingValue, selectWasmSettingsProviders,
+    toSharedSettingValue } from "./wasm-settings-providers.mjs";
 import { createWasmSettingsSync, type SunbirdWasmWriteStatus, type SyncConsent } from "./wasm-settings-sync.mts";
 
 type Provider = ReturnType<typeof selectWasmSettingsProviders>[number];
@@ -170,6 +171,8 @@ export function registerWasmSettingsBackup(host: Host, shareChoices = false) {
 
     function planRestore(provider: Provider, field: Field, access: Access, previous: Value, value: Value): SunbirdWasmRestore | undefined {
         if (!requestWrite || previous === value) return;
+        const recoveryValue = projectSharedSettingValue(field, previous);
+        if (recoveryValue === undefined) return;
         const label = provider.fields.length === 1 ? field.title : provider.title + " · " + field.title;
         const showValue = (setting: Value) => {
             if (field.kind.type === "local-time") return clockText(setting);
@@ -182,7 +185,7 @@ export function registerWasmSettingsBackup(host: Host, shareChoices = false) {
             key: field.key,
             label,
             preview: label + " · " + showValue(previous) + " → " + showValue(value),
-            previous,
+            previous: recoveryValue,
             isUnchanged,
             begin() {
                 if (writing || !isUnchanged()) return null;
@@ -210,9 +213,8 @@ export function registerWasmSettingsBackup(host: Host, shareChoices = false) {
             if (!access || !current) continue;
             for (const field of provider.fields) {
                 if (!field.writable || !Object.hasOwn(requested, field.option)) continue;
-                const stored = requested[field.option];
-                const next = field.kind.type === "local-time" ? clockMinutes(stored) : stored;
-                if (!isSharedSettingValue(field, next)) continue;
+                const next = toSharedSettingValue(field, requested[field.option]);
+                if (next === undefined) continue;
                 const plan = planRestore(provider, field, access, current[field.option], next);
                 if (plan) plans.push(plan);
             }
@@ -230,8 +232,11 @@ export function registerWasmSettingsBackup(host: Host, shareChoices = false) {
         readOnlySettings: Object.fromEntries(providers.flatMap(provider =>
             provider.fields.map(field => [field.key, {
                 title: field.title,
-                default: field.default,
-                read: () => read(provider)?.[field.option] ?? automatic?.read(field.key)
+                default: projectSharedSettingValue(field, field.default),
+                read: () => {
+                    const value = read(provider)?.[field.option] ?? automatic?.read(field.key);
+                    return value === undefined ? undefined : projectSharedSettingValue(field, value);
+                }
             }])
         )),
         get buttons() {
