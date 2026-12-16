@@ -13,7 +13,8 @@ type Settings = {
     readonly quietHoursAlertsVipUsers: string;
     readonly quietHoursAlertsDigest: boolean;
 };
-type Spec = { title: string; onChange?(): void; } & ({ type: "switch"; default: boolean; } | { type: "text"; default: string; });
+type Spec = { title: string; } & ({ type: "switch"; default: boolean; onChange?(value: boolean): void; }
+    | { type: "text"; default: string; onChange?(value: string): void; });
 export type AllowMessageAlert = (accountId: string, authorId: string, messageId: string) => boolean;
 
 interface Host {
@@ -28,7 +29,7 @@ const title = "Heures calmes";
 const checkInterval = 15_000;
 const deduplicationWindow = 256;
 
-export function registerQuietHoursAlerts(host: Host, clock = () => new Date()) {
+export function registerQuietHoursAlerts(host: Host, clock = () => new Date(), preferences: { quietDigest?: boolean; } = {}) {
     const { ui } = host;
     if (typeof ui.currentPlace !== "function" || typeof ui.toast !== "function" || typeof host.sleep !== "function"
         || typeof host.onAccountSwitch !== "function" || typeof host.onUnload !== "function") return;
@@ -49,7 +50,10 @@ export function registerQuietHoursAlerts(host: Host, clock = () => new Date()) {
         quietHoursAlertsStart: { type: "text", title: "Début des heures calmes (HH:MM)", default: "22:00", onChange: update },
         quietHoursAlertsEnd: { type: "text", title: "Fin des heures calmes (HH:MM)", default: "08:00", onChange: update },
         quietHoursAlertsVipUsers: { type: "text", title: "Contacts prioritaires pendant les heures calmes (identifiants Discord)", default: "" },
-        quietHoursAlertsDigest: { type: "switch", title: "Afficher le nombre de messages filtrés à la fin", default: true, onChange: update }
+        quietHoursAlertsDigest: {
+            type: "switch", title: "Afficher le nombre de messages filtrés à la fin", default: preferences.quietDigest !== false,
+            onChange(value) { if (!value) clear(); }
+        }
     });
 
     function foreground() {

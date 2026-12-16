@@ -166,6 +166,26 @@ test("merges sparse Cloud changes with legacy aliases and unsupported options pr
     assert.equal(mergeSunbirdPreferences(remote, patch), 0);
 });
 
+test("keeps image address and quiet digest choices independent of device-specific options", () => {
+    const remote = {
+        ImageFilename: { showFullUrl: false, otherOption: 4 },
+        QuietHours: { quietDigest: true, quietHoursEnabled: true, quietVipUsers: "fixture-local-users", quietStart: "22:30" }
+    };
+    const patch = readSunbirdPreferencesFromObject({ plugins: {
+        ImageFilename: { showFullUrl: true, otherOption: 9 },
+        QuietHours: { quietDigest: false, quietVipUsers: "fixture-ignored-users", quietStart: "27:00" }
+    } }, { preserveMissing: true });
+    assert.deepEqual(patch, { ImageFilename: { showFullUrl: true }, QuietHours: { quietDigest: false } });
+    assert.equal(mergeSunbirdPreferences(remote, patch), 2);
+    assert.deepEqual(remote, {
+        ImageFilename: { showFullUrl: true, otherOption: 4 },
+        QuietHours: { quietDigest: false, quietHoursEnabled: true, quietVipUsers: "fixture-local-users", quietStart: "22:30" }
+    });
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: {
+        ImageFilename: { showFullUrl: "true" }, QuietHours: { quietDigest: 1 }
+    } }, { preserveMissing: true }), {});
+});
+
 test("the Classic narrator snapshot transfers only the four supported booleans and keeps sparse changes", () => {
     const snapshot = { settings: { plugins: {
         VcNarrator: { enabled: true, announceSelfStream: true },

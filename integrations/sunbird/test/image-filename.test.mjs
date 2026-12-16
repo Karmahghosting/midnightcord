@@ -11,7 +11,8 @@ const context = {
     message: {
         id: "123456789012345680",
         attachments: [
-            { filename: "paysage.png", content_type: "image/png", url: "https://cdn.discordapp.com/attachments/345/567/paysage.png?hm=fixture-signed" },
+            { filename: "paysage.png", content_type: "image/png",
+                url: "https://cdn.discordapp.com/attachments/345/567/paysage.png?ex=66b6c000&is=66b57000&hm=" + "a".repeat(64) + "#private-fragment" },
             { filename: "notes.txt", content_type: "text/plain", url: "https://example.com/notes.txt" },
             { filename: "corrupt\u0000.png", content_type: "image/png" },
         ],
@@ -22,7 +23,7 @@ const context = {
     }
 };
 
-function fixture({ enabled, delay } = {}) {
+function fixture({ enabled, showFullUrl, delay } = {}) {
     let action;
     let switchAccount;
     const values = {};
@@ -39,7 +40,7 @@ function fixture({ enabled, delay } = {}) {
             copy(text) { copied.push(text); }
         },
         onAccountSwitch(handler) { switchAccount = handler; }
-    }, { enabled });
+    }, { enabled, showFullUrl });
     return { action, values, sheets, copied, switchAccount };
 }
 
@@ -54,13 +55,30 @@ test("displays cached image names and public GIF pages only after opt-in", async
     assert.deepEqual(f.copied, [f.sheets[0].text]);
 });
 
-test("uses image addresses without queries and discards a pending copy on account change", async () => {
+test("restores the Classic address preference without enabling the module or exposing signed URL parameters", async () => {
+    const f = fixture({ showFullUrl: true });
+    assert.equal(f.values.imageFilenameEnabled, false);
+    assert.equal(f.values.imageFilenameShowAddress, true);
+    assert.equal(f.action.visible(context), false);
+    await f.action.onPress(context);
+    assert.deepEqual(f.sheets, []);
+    f.values.imageFilenameEnabled = true;
+    await f.action.onPress(context);
+    const text = [
+        "https://cdn.discordapp.com/attachments/345/567/paysage.png",
+        "https://tenor.com/view/exemple-1",
+        "https://example.com/static/photo.webp"
+    ].join("\n");
+    assert.equal(f.sheets[0].text, text);
+    assert.deepEqual(f.copied, [text]);
+});
+
+test("discards a pending address copy on account change", async () => {
     let close;
-    const f = fixture({ enabled: true, delay: new Promise(resolve => { close = resolve; }) });
-    f.values.imageFilenameShowAddress = true;
+    const f = fixture({ enabled: true, showFullUrl: true, delay: new Promise(resolve => { close = resolve; }) });
     const pending = f.action.onPress(context);
     assert.match(f.sheets[0].text, /cdn.discordapp.com\/attachments\/345\/567\/paysage.png\n/);
-    assert.doesNotMatch(f.sheets[0].text, /fixture|notes\.txt/);
+    assert.doesNotMatch(f.sheets[0].text, /66b6c000|66b57000|private-fragment|fixture|notes\.txt/);
     f.switchAccount("123456789012345681");
     close(0);
     await pending;

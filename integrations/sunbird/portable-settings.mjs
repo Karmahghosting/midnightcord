@@ -333,6 +333,8 @@ export const portableSettingFields = [
     { plugin: "ImageZoom", option: "zoom", key: "imageZoomFactor", validateNumber: value => value >= 1 && value <= 50 },
     { plugin: "ImageZoom", option: "size", key: "imageZoomDiameter", validateNumber: value => value >= 50 && value <= 1000 },
     { plugin: "ImageZoom", option: "zoomSpeed", key: "imageZoomSpeed", validateNumber: value => value >= 0.1 && value <= 5 },
+    { plugin: "ImageFilename", option: "showFullUrl", key: "imageFilenameShowAddress" },
+    { plugin: "QuietHours", option: "quietDigest", key: "quietHoursAlertsDigest" },
     { plugin: "ViewIcons", option: "format", key: "viewIconsFormat", choices: portableChoices.ViewIcons.format },
     { plugin: "ViewIcons", option: "imgSize", key: "viewIconsImgSize", choices: portableChoices.ViewIcons.imgSize },
     { plugin: "RealtimeTimestamps", option: "format", key: "realtimeTimestampsFormat", choices: portableChoices.RealtimeTimestamps.format },

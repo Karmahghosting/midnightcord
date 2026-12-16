@@ -498,6 +498,32 @@ test("the desktop bundle restores SmartPingFilters and filters verified mentions
     assert.equal(f.notifications[0]?.options.title, "Nouvelle mention Discord");
 });
 
+test("the desktop suite restores image address and quiet digest choices without turning on alerts", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        strictSettingsAccessors: true, nativePageInput: true, cacheUi: true, storage: new Map(),
+        initialPreferences: { ImageFilename: { showFullUrl: true }, QuietHours: { quietDigest: false } }
+    });
+    assert.equal(f.values.imageFilenameShowAddress, true);
+    assert.equal(f.values.quietHoursAlertsDigest, false);
+    assert.equal(f.values.quietHoursAlertsEnabled, false);
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: "223456789012345678",
+        options: { fichier: { data: new TextEncoder().encode(JSON.stringify({ plugins: {
+            ImageFilename: { showFullUrl: false }, QuietHours: { quietDigest: true, quietVipUsers: "fixture-ignore" }
+        } })) } },
+        reply() {}
+    });
+    assert.equal(f.values.imageFilenameShowAddress, false);
+    assert.equal(f.values.quietHoursAlertsDigest, true);
+    assert.equal(f.values.quietHoursAlertsVipUsers, "");
+    assert.equal(f.values.quietHoursAlertsEnabled, false);
+    const toolbox = openCompactBackpackTools(f);
+    toolbox.sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.equal(f.copies.at(-1).plugins.ImageFilename.showFullUrl, false);
+    assert.deepEqual(f.copies.at(-1).plugins.QuietHours, { quietDigest: true });
+    assert.deepEqual(f.notifications, []);
+});
+
 test("the built desktop bundle mounts the timestamp picker next to the compose controls at startup", async () => {
     const channelId = "223456789012345678";
     const contributions = [];
@@ -2602,11 +2628,11 @@ test("the native quiet-hours sidecar round-trips Classic clock strings after use
     const click = (list, label) => list.find(button => button.label === label).onPress();
     const before = buttons();
     click(before, "Copier mes réglages");
-    assert.equal(f.copies.at(-1).plugins.QuietHours, undefined);
+    assert.deepEqual(f.copies.at(-1).plugins.QuietHours, { quietDigest: true });
     click(before, "Inclure les horaires du mode calme dans mes sauvegardes");
     await new Promise(resolve => setImmediate(resolve));
     click(buttons(), "Copier mes réglages");
-    assert.deepEqual(f.copies.at(-1).plugins.QuietHours, { quietHoursEnabled: true, quietStart: "22:00", quietEnd: "08:00" });
+    assert.deepEqual(f.copies.at(-1).plugins.QuietHours, { quietDigest: true, quietHoursEnabled: true, quietStart: "22:00", quietEnd: "08:00" });
     await f.commands.get("midnightcord-restaurer").execute("", {
         currentUserId: account,
         options: { fichier: { data: new TextEncoder().encode(JSON.stringify({

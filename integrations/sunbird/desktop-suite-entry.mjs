@@ -139,7 +139,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const musicControls = registerMusicControls(host, mediaLibrary, preferences.MusicControls, installedVersion, island);
     if (musicControls) island?.onPlaybackPresentationChange(musicControls.refreshPresentation);
     const privacyShield = registerPrivacyShield(host, preferences.PrivacyShield, island);
-    const quietHours = registerQuietHoursAlerts(host);
+    const quietHours = registerQuietHoursAlerts(host, undefined, { quietDigest: preferences.QuietHours?.quietDigest });
     const smartPing = registerSmartPingFilters(host, preferences.SmartPingFilters);
     const messageNotificationsHost = privacyShield ? { ...host, ui: privacyShield.ui } : host;
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications,

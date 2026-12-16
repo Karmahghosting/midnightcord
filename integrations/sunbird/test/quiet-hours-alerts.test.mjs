@@ -12,7 +12,7 @@ const vip = "100000000000000004";
 const first = "100000000000000005";
 const second = "100000000000000006";
 
-function fixture() {
+function fixture(quietDigest) {
     let activeAccount = owner;
     let now = new Date(2026, 11, 12, 23);
     let onSwitch;
@@ -38,10 +38,10 @@ function fixture() {
         onAccountSwitch(listener) { onSwitch = listener; },
         onUnload(listener) { onUnload = listener; }
     };
-    const { allowAlert } = registerQuietHoursAlerts(host, () => now);
+    const { allowAlert } = registerQuietHoursAlerts(host, () => now, { quietDigest });
     return {
-        host, scheduled, toasts, allowAlert,
-        set(key, value) { settings[key] = value; fields[key].onChange?.(); },
+        host, scheduled, toasts, allowAlert, settings,
+        set(key, value) { settings[key] = value; fields[key].onChange?.(value); },
         move(account) { activeAccount = account; },
         switchTo(account) { activeAccount = account; onSwitch(account); },
         at(hour, minute = 0) { now = new Date(2026, 11, 13, hour, minute); },
@@ -49,6 +49,29 @@ function fixture() {
         async tick() { scheduled.shift()?.(); await Promise.resolve(); }
     };
 }
+
+test("restores the Classic digest choice without enabling quiet hours, scheduling a summary, or emitting one", async () => {
+    const f = fixture(false);
+    assert.equal(f.settings.quietHoursAlertsDigest, false);
+    assert.equal(f.settings.quietHoursAlertsEnabled, false);
+    assert.equal(f.allowAlert(owner, sender, first), true);
+    assert.deepEqual(f.scheduled, []);
+    assert.deepEqual(f.toasts, []);
+
+    f.set("quietHoursAlertsEnabled", true);
+    assert.equal(f.allowAlert(owner, sender, first), false);
+    assert.deepEqual(f.scheduled, []);
+    f.set("quietHoursAlertsDigest", true);
+    assert.deepEqual(f.toasts, []);
+    assert.deepEqual(f.scheduled, []);
+
+    assert.equal(f.allowAlert(owner, sender, second), false);
+    f.at(8);
+    f.set("quietHoursAlertsDigest", true);
+    assert.deepEqual(f.toasts, []);
+    await f.tick();
+    assert.deepEqual(f.toasts, ["Heures calmes · alertes masquées pour 1 message."]);
+});
 
 test("quiet hours cover the local overnight interval, with VIPs and one count per message", async () => {
     const f = fixture();

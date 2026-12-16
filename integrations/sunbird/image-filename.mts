@@ -73,12 +73,14 @@ function details(message: NonNullable<MessageContext["message"]>, showAddress: b
     return [...items];
 }
 
-export function registerImageFilename(host: Host, defaults: { enabled?: boolean; } = {}) {
+export function registerImageFilename(host: Host, defaults: { enabled?: boolean; showFullUrl?: boolean; } = {}) {
     const settings = host.settings.define({
         imageFilenameEnabled: {
             type: "switch", title: "Afficher le nom des images dans le menu des messages", default: defaults.enabled === true
         },
-        imageFilenameShowAddress: { type: "switch", title: "Afficher l’adresse des images sans leurs paramètres", default: false }
+        imageFilenameShowAddress: {
+            type: "switch", title: "Afficher l’adresse des images sans leurs paramètres", default: defaults.showFullUrl === true
+        }
     });
     let generation = 0;
     let active = true;
