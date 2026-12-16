@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import * as imagePolicy from "../../src/midnightcordplugins/imageOptimizer/helpers.ts";
-import { type GuildEmojiFormat } from "./expression-preview-clone.mts";
+import { type GuildEmojiFormat, type GuildStickerFormat } from "./expression-preview-clone.mts";
 import { isGif } from "./save-profile-media.mts";
 
 const { inspectBytes } = (Reflect.get(imagePolicy, "default") as typeof imagePolicy | undefined) ?? imagePolicy;
@@ -9,6 +9,8 @@ const maxEdge = 1024;
 const maxChunks = 4096;
 const maxFrames = 512;
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
+const guildStickerEdge = 320;
+const stickerAnimationSeconds = 5;
 
 export type ExpressionMedia = "webp" | "animated-webp" | "png" | "apng" | "gif";
 
@@ -20,15 +22,16 @@ function tag(bytes: Uint8Array, offset: number) {
     return String.fromCharCode(...bytes.subarray(offset, offset + 4));
 }
 
-function apng(bytes: Uint8Array, view: DataView) {
+function apng(bytes: Uint8Array, view: DataView, guildSticker = false) {
     if (bytes.length < 65 || !pngSignature.every((byte, index) => byte === bytes[index])
         || view.getUint32(8) !== 13 || tag(bytes, 12) !== "IHDR") return false;
     const width = view.getUint32(16);
     const height = view.getUint32(20);
-    if (!dimensions(width, height)) return false;
+    if (!dimensions(width, height) || (guildSticker && (width !== guildStickerEdge || height !== guildStickerEdge))) return false;
     let declaredFrames = 0;
     let frames = 0;
     let sequence = 0;
+    let seconds = 0;
     let data = false;
     for (let offset = 33, chunks = 0; offset + 12 <= bytes.length && chunks < maxChunks; chunks++) {
         const size = view.getUint32(offset);
@@ -46,6 +49,10 @@ function apng(bytes: Uint8Array, view: DataView) {
             const frameHeight = view.getUint32(start + 8);
             if (!dimensions(frameWidth, frameHeight) || view.getUint32(start + 12) + frameWidth > width
                 || view.getUint32(start + 16) + frameHeight > height || ++frames > declaredFrames) return false;
+            if (guildSticker) {
+                seconds += view.getUint16(start + 20) / (view.getUint16(start + 22) || 100);
+                if (seconds > stickerAnimationSeconds + 1e-10) return false;
+            }
         } else if (type === "fdAT") {
             if (!frames || size <= 4 || view.getUint32(start) !== sequence++) return false;
         } else if (type === "IDAT") {
@@ -114,14 +121,13 @@ export function validExpressionFile(bytes: Uint8Array, format: ExpressionMedia, 
 }
 
 export const guildEmojiFileLimit = 256 * 1024;
+export const guildStickerFileLimit = 512 * 1024;
 const guildEmojiEdge = 128;
 
-export function validGuildEmojiImage(bytes: Uint8Array, format: GuildEmojiFormat) {
-    if (!bytes.length || bytes.length > guildEmojiFileLimit) return false;
-    if (format === "gif") return isGif(bytes, guildEmojiEdge, 2);
+function staticPng(bytes: Uint8Array, fits: (width: number, height: number) => boolean) {
     try {
         const info = inspectBytes(bytes);
-        if (info.mime !== "image/png" || info.width > guildEmojiEdge || info.height > guildEmojiEdge) return false;
+        if (info.mime !== "image/png" || !fits(info.width, info.height)) return false;
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         let imageData = false;
         for (let offset = 8; offset + 12 <= bytes.length;) {
@@ -134,6 +140,52 @@ export function validGuildEmojiImage(bytes: Uint8Array, format: GuildEmojiFormat
         }
     } catch { }
     return false;
+}
+
+export function validGuildEmojiImage(bytes: Uint8Array, format: GuildEmojiFormat) {
+    if (!bytes.length || bytes.length > guildEmojiFileLimit) return false;
+    if (format === "gif") return isGif(bytes, guildEmojiEdge, 2);
+    return staticPng(bytes, (width, height) => width <= guildEmojiEdge && height <= guildEmojiEdge);
+}
+
+function stickerGif(bytes: Uint8Array, view: DataView) {
+    if (!isGif(bytes, guildStickerEdge) || view.getUint16(6, true) !== guildStickerEdge
+        || view.getUint16(8, true) !== guildStickerEdge) return false;
+
+    // The GIF parser has already checked each image, color table, and sub-block boundary.
+    const colorTable = (flags: number) => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;
+    let offset = 13 + colorTable(bytes[10]);
+    let centiseconds = 0;
+    let delay: number | undefined;
+    while (offset < bytes.length) {
+        const block = bytes[offset++];
+        if (block === 0x3b) return delay === undefined && centiseconds <= stickerAnimationSeconds * 100;
+        if (block === 0x21) {
+            const extension = bytes[offset++];
+            if (extension === 0xf9) {
+                if (delay !== undefined || bytes[offset] !== 4 || bytes[offset + 5] !== 0) return false;
+                delay = view.getUint16(offset + 2, true);
+            } else if (extension === 0x01) {
+                centiseconds += delay ?? 0;
+                delay = undefined;
+            }
+        } else {
+            centiseconds += delay ?? 0;
+            delay = undefined;
+            offset += 10 + colorTable(bytes[offset + 8]);
+        }
+        if (centiseconds > stickerAnimationSeconds * 100) return false;
+        for (let size = bytes[offset++]; size; size = bytes[offset++]) offset += size;
+    }
+    return false;
+}
+
+export function validGuildStickerImage(bytes: Uint8Array, format: GuildStickerFormat) {
+    if (!bytes.length || bytes.length > guildStickerFileLimit) return false;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (format === "gif") return stickerGif(bytes, view);
+    if (format === "apng") return apng(bytes, view, true);
+    return staticPng(bytes, (width, height) => width === guildStickerEdge && height === guildStickerEdge);
 }
 
 export function expressionFilename(kind: "emoji" | "sticker", name: string, id: string, format: ExpressionMedia) {

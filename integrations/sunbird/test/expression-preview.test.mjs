@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { crc32, deflateSync } from "node:zlib";
 
 import { registerExpressionPreview } from "../expression-preview.mts";
-import { validExpressionFile, validGuildEmojiImage } from "../expression-preview-media.mts";
+import { validExpressionFile, validGuildEmojiImage, validGuildStickerImage } from "../expression-preview-media.mts";
 
 const account = "123456789012345678";
 const other = "223456789012345678";
@@ -28,6 +29,54 @@ const rasterSamples = {
 };
 const sample = format => Uint8Array.from(Buffer.from(rasterSamples[format], "base64"));
 const cacheKey = (left, right) => left.padStart(20, "0") + ":" + right.padStart(20, "0");
+
+function stickerRaster(format, secondDelay = 2_500) {
+    if (format === "gif") {
+        const bytes = Buffer.from(sample("gif"));
+        bytes.writeUInt16LE(320, 6);
+        bytes.writeUInt16LE(320, 8);
+        const gce = Buffer.from([0x21, 0xf9, 4]);
+        const firstFrame = bytes.indexOf(gce);
+        const secondFrame = bytes.indexOf(gce, firstFrame + gce.length);
+        bytes.writeUInt16LE(250, firstFrame + 4);
+        bytes.writeUInt16LE(secondDelay / 10, secondFrame + 4);
+        return Uint8Array.from(bytes);
+    }
+
+    function chunk(type, payload = Buffer.alloc(0)) {
+        const data = Buffer.concat([Buffer.from(type), payload]);
+        const header = Buffer.alloc(4);
+        const checksum = Buffer.alloc(4);
+        header.writeUInt32BE(payload.length);
+        checksum.writeUInt32BE(crc32(data));
+        return Buffer.concat([header, data, checksum]);
+    }
+
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(320);
+    header.writeUInt32BE(320, 4);
+    header[8] = 8;
+    header[9] = 6;
+    const chunks = [Buffer.from(sample("png").slice(0, 8)), chunk("IHDR", header)];
+    const rows = deflateSync(Buffer.alloc(320 * (1 + 320 * 4)));
+    if (format === "apng") {
+        const animation = Buffer.alloc(8);
+        animation.writeUInt32BE(2);
+        chunks.push(chunk("acTL", animation));
+        const frame = Buffer.alloc(26);
+        frame.writeUInt32BE(320, 4);
+        frame.writeUInt32BE(320, 8);
+        frame.writeUInt16BE(2_500, 20);
+        frame.writeUInt16BE(1_000, 22);
+        chunks.push(chunk("fcTL", frame), chunk("IDAT", rows));
+        frame.writeUInt32BE(1);
+        frame.writeUInt16BE(secondDelay, 20);
+        chunks.push(chunk("fcTL", frame), chunk("fdAT", Buffer.concat([Buffer.from([0, 0, 0, 2]), rows])));
+    } else {
+        chunks.push(chunk("IDAT", rows));
+    }
+    return Uint8Array.from(Buffer.concat([...chunks, chunk("IEND")]));
+}
 
 function context(fields = {}, scope = {}) {
     return {
@@ -182,6 +231,58 @@ function cloneFixture(t, { format = "png", available = true, reader, create, onR
             const section = page.sections.find(row => row.type === "input");
             assert.ok(section);
             section.onSubmit(value);
+        }
+    };
+}
+
+function stickerCloneFixture(t, { format = "png", reader, onRead, create, ...media } = {}) {
+    const id = format === "gif" ? gifSticker : apngSticker;
+    const item = { id, name: "Sticker visible", format_type: { png: 1, apng: 2, gif: 4 }[format] };
+    const fields = { content: "", sticker_items: [item] };
+    const sticker = { ...item, type: 2, available: true, description: "Une description", tags: "wave",
+        user: { username: "Identité non affichée" } };
+    const member = { user: { id: account }, roles: [role], guild_id: guild };
+    const server = { id: guild, name: "Serveur cible", owner_id: other, roles: [
+        { id: guild, permissions: "0" },
+        { id: role, permissions: createPermission }
+    ] };
+    const requests = [];
+    const writes = [];
+    const body = stickerRaster(format);
+    const f = nativeMediaFixture(t, {
+        ...media,
+        reader: reader ?? (() => ({ status: 200, body })),
+        configure(host) {
+            host.ui.supportsRevocablePageInput = true;
+            host.discord = {
+                async getForForeground(requestAccount, path) {
+                    requests.push(path);
+                    assert.equal(requestAccount, account);
+                    assert.ok([`/users/@me/guilds/${guild}/member`, `/guilds/${guild}`, `/stickers/${id}`].includes(path));
+                    onRead?.(path, requests.length);
+                    const value = path.endsWith("/member") ? member : path.startsWith("/stickers/") ? sticker : server;
+                    return { status: 200, text: () => JSON.stringify(value) };
+                },
+                async createGuildStickerForForeground(requestAccount, requestGuild, requestChannel, request) {
+                    writes.push({ account: requestAccount, guild: requestGuild, channel: requestChannel,
+                        ...request, bytes: Uint8Array.from(request.bytes) });
+                    return create?.() ?? { status: "created", sticker: { id: hidden, name: request.name, format } };
+                }
+            };
+        }
+    });
+    const selected = context({ ...fields, ...(media.persistedGuild === null && { guild_id: null }) });
+    return {
+        ...f, id, fields, body, selected, sticker, member, server, requests, writes,
+        open() {
+            f.write(selected.message);
+            f.action.onPress(selected);
+            f.click(cloneLabel);
+        },
+        editName(name) {
+            const input = f.last().sections.find(row => row.type === "input");
+            assert.ok(input);
+            input.onSubmit(name);
         }
     };
 }
@@ -662,4 +763,125 @@ test("refuses an incompatible, incomplete or oversized clone asset and reports u
     refusal.click(createLabel);
     await setImmediate();
     assert.equal(refusal.notices.at(-1), "Discord a refusé la création de cet émoji.");
+});
+
+test("clones PNG, APNG and GIF stickers in one scoped call with the original deadline and confirmed metadata", async t => {
+    let now = 10_000;
+    t.mock.method(Date, "now", () => now);
+    for (const format of ["png", "apng", "gif"]) {
+        const f = stickerCloneFixture(t, { format });
+        if (format === "png") f.sticker.description = null;
+        const began = now;
+        f.open();
+        await setImmediate();
+        assert.equal(f.last().sections[1].initial, f.sticker.name);
+        assert.deepEqual(f.fetched, []);
+        f.editName("Z");
+        assert.equal(f.last().sections[1].type, "input");
+        f.editName(" Sticker cloné ");
+        const confirmation = f.last();
+        const description = f.sticker.description ?? "";
+        assert.equal(confirmation.sections[0].text, `Serveur cible\nIdentifiant ${guild}`);
+        assert.deepEqual(confirmation.sections.slice(1, 4), [
+            { type: "text", title: "Nom du sticker", text: "Sticker cloné" },
+            { type: "text", title: "Description", text: description || "Aucune" },
+            { type: "text", title: "Tags", text: "wave" }
+        ]);
+        assert.doesNotMatch(JSON.stringify(confirmation), /Identité non affichée/);
+        assert.deepEqual(f.writes, []);
+        now = began + 4_000;
+        f.click("Ajouter le sticker");
+        f.click("Ajouter le sticker");
+        await setImmediate();
+        assert.deepEqual(f.requests, [
+            `/users/@me/guilds/${guild}/member`, `/guilds/${guild}`, `/stickers/${f.id}`,
+            `/stickers/${f.id}`, `/users/@me/guilds/${guild}/member`, `/guilds/${guild}`
+        ]);
+        assert.deepEqual(f.fetched, [{
+            url: format === "gif" ? `https://media.discordapp.net/stickers/${f.id}.gif` : `https://cdn.discordapp.com/stickers/${f.id}.png`,
+            options: { maxBytes: 512 * 1024 }
+        }]);
+        assert.deepEqual(f.writes, [{
+            account, guild, channel, name: "Sticker cloné", description, tags: "wave", format,
+            bytes: stickerRaster(format), remainingMs: 26_000
+        }]);
+        assert.ok(f.body.every(byte => byte === 0));
+        assert.equal(confirmation.revoked, true);
+        assert.equal(f.notices.at(-1), "Sticker ajouté au serveur.");
+        f.click("Ajouter le sticker", confirmation);
+        assert.equal(f.writes.length, 1);
+    }
+});
+
+test("requires a real visible sticker format in the selected guild and exact relevant metadata", async t => {
+    const dm = stickerCloneFixture(t, { persistedGuild: null });
+    dm.action.onPress(dm.selected);
+    assert.ok(!dm.labels(dm.last()).includes(cloneLabel));
+
+    const lottie = stickerCloneFixture(t);
+    assert.equal(lottie.action.visible(context({
+        content: "", sticker_items: [{ id: hidden, name: "Sticker Lottie", format_type: 3 }]
+    })), false);
+    for (const fields of [
+        { id: hidden }, { format_type: 4 }, { name: "Autre sticker" }, { available: false },
+        { description: undefined }, { description: "x" }, { tags: undefined }, { tags: " " }, { tags: "x".repeat(201) }
+    ]) {
+        const f = stickerCloneFixture(t);
+        Object.assign(f.sticker, fields);
+        f.open();
+        await setImmediate();
+        assert.ok(!f.last().sections.some(row => row.type === "input"));
+        assert.deepEqual(f.fetched, []);
+        assert.deepEqual(f.writes, []);
+        assert.match(f.notices.at(-1), /métadonnées/);
+    }
+});
+
+test("refreshes sticker metadata, permissions, source and remaining time after the download", async t => {
+    let now = 10_000;
+    t.mock.method(Date, "now", () => now);
+    for (const change of [
+        f => { f.sticker.tags = "changé"; },
+        f => { f.server.roles[1].permissions = editPermission; },
+        f => { f.write({ ...f.selected.message, sticker_items: [] }); },
+        f => { f.place.guildId = other; },
+        () => { now += 30_000; }
+    ]) {
+        const response = Promise.withResolvers();
+        const f = stickerCloneFixture(t, { reader: () => response.promise });
+        f.open();
+        await setImmediate();
+        f.editName("Copie valide");
+        f.click("Ajouter le sticker");
+        await setImmediate();
+        assert.equal(f.fetched.length, 1);
+        change(f);
+        response.resolve({ status: 200, body: f.body });
+        await setImmediate();
+        assert.deepEqual(f.writes, []);
+        assert.ok(f.body.every(byte => byte === 0));
+    }
+});
+
+test("requires a 320×320 sticker with an animation cycle of at most five seconds", async t => {
+    for (const format of ["png", "apng", "gif"]) {
+        assert.equal(validGuildStickerImage(stickerRaster(format), format), true, format);
+        assert.equal(validGuildStickerImage(stickerRaster(format).slice(0, -1), format), false, format);
+        assert.equal(validGuildStickerImage(sample(format), format), false, format);
+    }
+    assert.equal(validGuildStickerImage(stickerRaster("png"), "apng"), false);
+    assert.equal(validGuildStickerImage(stickerRaster("apng"), "png"), false);
+    assert.equal(validGuildStickerImage(stickerRaster("apng", 2_501), "apng"), false);
+    assert.equal(validGuildStickerImage(stickerRaster("gif", 2_510), "gif"), false);
+    assert.equal(validGuildStickerImage(new Uint8Array(512 * 1024 + 1), "png"), false);
+
+    const tooLong = stickerRaster("gif", 2_510);
+    const f = stickerCloneFixture(t, { format: "gif", reader: () => ({ status: 200, body: tooLong }) });
+    f.open();
+    await setImmediate();
+    f.editName("Copie valide");
+    f.click("Ajouter le sticker");
+    await setImmediate();
+    assert.deepEqual(f.writes, []);
+    assert.ok(tooLong.every(byte => byte === 0));
 });

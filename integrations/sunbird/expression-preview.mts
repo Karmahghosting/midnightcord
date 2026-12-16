@@ -3,10 +3,13 @@
 
 import { readCachedExpressionMessage } from "./expression-preview-cache.mts";
 import {
-    type GuildEmojiAuthority, type GuildEmojiDiscord, type GuildEmojiFormat, type GuildEmojiScope,
-    readGuildEmojiAuthority, validEmojiName,
+    type GuildEmojiFormat, type GuildExpressionAuthority, type GuildExpressionDiscord, type GuildExpressionScope,
+    type StickerMetadata, readGuildExpressionAuthority, readStickerMetadata, validEmojiName, validStickerName,
 } from "./expression-preview-clone.mts";
-import { expressionFilename, guildEmojiFileLimit, type ExpressionMedia, validExpressionFile, validGuildEmojiImage } from "./expression-preview-media.mts";
+import {
+    expressionFilename, guildEmojiFileLimit, guildStickerFileLimit, type ExpressionMedia, validExpressionFile,
+    validGuildEmojiImage, validGuildStickerImage,
+} from "./expression-preview-media.mts";
 import { type MessageLogStores, nonVisibleLogMessageFlags } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { hasVisibleMessageFlags } from "./uncompressed-images.mts";
@@ -19,9 +22,13 @@ type Message = {
     deleted?: unknown; deleted_at?: unknown; redacted?: unknown; ephemeral?: unknown;
 };
 type Context = { messageId: string; channelId: string | null; currentUserId: string | null; message?: Message; };
-type Expression = { id: string; name: string; kind: "emoji" | "sticker"; format: string; media: ExpressionMedia; url: string; markdown?: string; };
+type Expression = {
+    id: string; name: string; kind: "emoji" | "sticker"; format: string; media: ExpressionMedia; url: string; markdown?: string;
+    stickerSource?: Pick<StickerMetadata, "name" | "format">;
+};
 type Selection = { messageId: string; place: Place; items: readonly Expression[]; expiresAt: number; };
-type CloneScope = GuildEmojiScope & { channelId: string; };
+type CloneScope = GuildExpressionScope & { channelId: string; };
+type ClonePlan = { picked: Expression; scope: CloneScope; authority: GuildExpressionAuthority; sticker?: StickerMetadata; };
 type MessageChange = { id?: unknown; ids?: unknown; channel_id?: unknown; };
 type Button = { label: string; primary?: true; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; }
@@ -32,7 +39,7 @@ type FileResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unava
 
 interface Host {
     stores?: MessageLogStores;
-    discord?: GuildEmojiDiscord;
+    discord?: GuildExpressionDiscord;
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     settings: { define(schema: {
         expressionPreviewEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
@@ -62,17 +69,13 @@ const maximumContent = 8_000;
 const pageSize = 5;
 const lifetimeMs = 30_000;
 const emojiFileLimit = 256 * 1024;
-const stickerFileLimit = 512 * 1024;
-const cloneTitle = "Cloner un émoji";
 const cloneUnavailable = "Impossible de vérifier le droit de créer des expressions dans ce serveur.";
-const cloneUnconfirmed = "Discord n’a pas confirmé la création. Vérifie les émojis du serveur avant de réessayer.";
 const cloneRefusals = {
-    invalid: "Discord refuse le nom ou l’image de cet émoji.",
+    invalid: "Discord refuse le nom, les métadonnées ou le fichier.",
     permission: "Discord refuse la création d’expressions avec tes droits actuels.",
-    "rate-limited": "Discord limite la création d’émojis. Réessaie plus tard.",
-    unavailable: "Discord a refusé la création de cet émoji.",
+    "rate-limited": "Discord limite la création d’expressions. Réessaie plus tard.",
     stale: "Le compte ou le salon actif a changé.",
-    busy: "Une autre création d’émoji est en cours.",
+    busy: "Une autre création d’expression est en cours.",
 };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -97,9 +100,10 @@ function sticker(value: unknown): Expression | undefined {
     if (type !== 1 && type !== 2 && type !== 4) return;
     const label = typeof name === "string" && name.length <= 60
         && /^[\p{L}\p{M}\p{N} _'-]+(?![\s\S])/u.test(name.trim()) ? name.trim() : "Sticker";
+    const format = type === 4 ? "gif" : type === 2 ? "apng" : "png";
     return {
-        id, name: label, kind: "sticker", format: type === 4 ? "GIF" : type === 2 ? "APNG" : "PNG",
-        media: type === 4 ? "gif" : type === 2 ? "apng" : "png",
+        id, name: label, kind: "sticker", format: format.toUpperCase(), media: format,
+        ...(validStickerName(name) && { stickerSource: { name, format } }),
         url: type === 4 ? `https://media.discordapp.net/stickers/${id}.gif` : `https://cdn.discordapp.com/stickers/${id}.png`
     };
 }
@@ -156,11 +160,12 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
     const canPreviewImage = cache !== undefined && ui.supportsPageImages === true;
     const fetch = cache && typeof host.fetchBytes === "function" ? host.fetchBytes.bind(host) : undefined;
     const save = fetch && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
-    const clone = fetch && ui.supportsRevocablePageInput === true && typeof host.discord?.getForForeground === "function"
-        && typeof host.discord.createGuildEmojiForForeground === "function" ? {
+    const { discord } = host;
+    const clone = fetch && ui.supportsRevocablePageInput === true && typeof discord?.getForForeground === "function" ? {
             fetch,
-            read: host.discord.getForForeground.bind(host.discord),
-            create: host.discord.createGuildEmojiForForeground.bind(host.discord)
+            read: discord.getForForeground.bind(discord),
+            createEmoji: typeof discord.createGuildEmojiForForeground === "function" ? discord.createGuildEmojiForForeground.bind(discord) : undefined,
+            createSticker: typeof discord.createGuildStickerForForeground === "function" ? discord.createGuildStickerForForeground.bind(discord) : undefined
         } : undefined;
     const sleep = host.sleep.bind(host);
     let account: string | null | undefined;
@@ -237,7 +242,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         if (!message) return false;
         const decoded = getSelection({ messageId: selection.messageId, channelId, currentUserId: accountId, message });
         return decoded?.items.some(item => item.id === picked.id && item.media === picked.media && item.kind === picked.kind
-            && item.name === picked.name && item.url === picked.url) === true;
+            && item.name === picked.name && item.url === picked.url && item.stickerSource?.name === picked.stickerSource?.name) === true;
     }
 
     async function useMedia(selection: Selection, ticket: object, page: number, picked: Expression, action: "preview" | "save") {
@@ -258,7 +263,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
             }
             if (!fetch || !save) return;
 
-            const maxBytes = picked.kind === "emoji" ? emojiFileLimit : stickerFileLimit;
+            const maxBytes = picked.kind === "emoji" ? emojiFileLimit : guildStickerFileLimit;
             const response = await fetch(assetUrl(picked), { maxBytes });
             if (response.body instanceof Uint8Array) bytes = response.body;
             if (!currentView()) return;
@@ -307,106 +312,151 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
         } };
     }
 
+    function canClone(picked: Expression) {
+        return picked.kind === "emoji" ? clone?.createEmoji !== undefined : !!(clone?.createSticker && picked.stickerSource);
+    }
+
     async function beginClone(selection: Selection, ticket: object, page: number, picked: Expression) {
         const { currentUserId: accountId, guildId, channelId } = selection.place;
         const currentView = () => ticket === view && valid(selection);
-        if (!clone || clonePending || picked.kind !== "emoji" || !accountId || !guildId || !channelId || !currentView()) return;
+        if (!clone || clonePending || !canClone(picked) || !accountId || !guildId || !channelId || !currentView()) return;
         const scope = { accountId, guildId, channelId };
         clonePending = true;
         try {
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
                 return;
             }
-            const authority = await readGuildEmojiAuthority(clone.read, scope, currentView);
+            const authority = await readGuildExpressionAuthority(clone.read, scope, currentView);
             if (!currentView()) return;
             if (!authority) return notice(cloneUnavailable);
-            showClone(selection, page, picked, scope, authority, picked.name);
+            if (picked.stickerSource) {
+                const sticker = await readStickerMetadata(clone.read, accountId, { id: picked.id, ...picked.stickerSource }, currentView);
+                if (!currentView()) return;
+                if (!sticker) return notice("Les métadonnées de ce sticker ne sont pas disponibles.");
+                showClone(selection, page, { picked, scope, authority, sticker }, sticker.name);
+            } else {
+                showClone(selection, page, { picked, scope, authority }, picked.name);
+            }
         } catch {
-            if (currentView()) notice(cloneUnavailable);
+            if (currentView()) notice("Impossible de préparer le clonage de cette expression.");
         } finally {
             clonePending = false;
         }
     }
 
-    function showClone(selection: Selection, page: number, picked: Expression, scope: CloneScope, authority: GuildEmojiAuthority,
-        name: string, confirmedName = false) {
-        const opened = present(selection, confirmedName ? "Confirmer la création de l’émoji" : cloneTitle, ticket => {
+    function showClone(selection: Selection, page: number, plan: ClonePlan, name: string, confirmedName = false) {
+        const { picked, scope, authority, sticker } = plan;
+        const heading = sticker ? "Cloner un sticker" : "Cloner un émoji";
+        const opened = present(selection, confirmedName ? "Confirmer le clonage" : heading, ticket => {
             const button = (label: string, press: () => void, primary?: true) => viewButton(selection, ticket, label, press, primary);
             const destination: Section = {
                 type: "text", title: "Serveur de destination", text: `${authority.guildName}\nIdentifiant ${scope.guildId}`
             };
-            const back = button("Retour à l’émoji", () => display(selection, page, picked));
-            if (confirmedName) return [
-                destination,
-                { type: "text", title: `:${name}:`, text: "Cet émoji sera ajouté aux expressions du serveur." },
-                { type: "buttons", buttons: [
-                    button("Ajouter l’émoji", () => { void createClone(selection, ticket, picked, scope, authority, name); }, true),
-                    button("Modifier le nom", () => showClone(selection, page, picked, scope, authority, name)),
-                    back
-                ] }
-            ];
+            const back = button(sticker ? "Retour au sticker" : "Retour à l’émoji", () => display(selection, page, picked));
+            if (confirmedName) {
+                const summary: Section[] = sticker ? [
+                    { type: "text", title: "Nom du sticker", text: name },
+                    { type: "text", title: "Description", text: sticker.description || "Aucune" },
+                    { type: "text", title: "Tags", text: sticker.tags }
+                ] : [{ type: "text", title: `:${name}:`, text: "Cet émoji sera ajouté aux expressions du serveur." }];
+                return [
+                    destination, ...summary,
+                    { type: "buttons", buttons: [
+                        button(sticker ? "Ajouter le sticker" : "Ajouter l’émoji", () => { void createClone(selection, ticket, plan, name); }, true),
+                        button("Modifier le nom", () => showClone(selection, page, plan, name)),
+                        back
+                    ] }
+                ];
+            }
             return [
                 destination,
-                { type: "input", label: "Nom de l’émoji", initial: name, maxLength: 32, onSubmit(text) {
+                { type: "input", label: sticker ? "Nom du sticker" : "Nom de l’émoji", initial: name, maxLength: sticker ? 30 : 32, onSubmit(text) {
                     if (ticket !== view || !valid(selection)) return;
-                    if (!validEmojiName(text)) return notice("Utilise 2 à 32 lettres sans accent, chiffres ou tirets bas.");
-                    showClone(selection, page, picked, scope, authority, text, true);
+                    if (sticker ? !validStickerName(text) : !validEmojiName(text)) {
+                        return notice(sticker ? "Le nom du sticker doit contenir entre 2 et 30 caractères."
+                            : "Utilise 2 à 32 lettres sans accent, chiffres ou tirets bas.");
+                    }
+                    showClone(selection, page, plan, sticker ? text.trim() : text, true);
                 } },
                 { type: "buttons", buttons: [back] }
             ];
         });
         if (!opened && valid(selection)) {
             display(selection, page, picked);
-            notice("La confirmation native de cet émoji est indisponible.");
+            notice("La confirmation native du clonage est indisponible.");
         }
     }
 
-    async function createClone(selection: Selection, ticket: object, picked: Expression, scope: CloneScope,
-        authority: GuildEmojiAuthority, name: string) {
+    async function createClone(selection: Selection, ticket: object, plan: ClonePlan, name: string) {
+        const { picked, scope, authority, sticker } = plan;
         const currentView = () => ticket === view && valid(selection);
-        if (!clone || clonePending || picked.kind !== "emoji" || !validEmojiName(name) || !currentView()) return;
+        if (!clone || clonePending || !canClone(picked) || !currentView()
+            || (sticker ? !validStickerName(name) : !validEmojiName(name))) return;
         clonePending = true;
         let bytes: Uint8Array | undefined;
         let dispatched = false;
+        const unconfirmed = () => notice(sticker
+            ? "Discord n’a pas confirmé la création. Vérifie les stickers du serveur avant de réessayer."
+            : "Discord n’a pas confirmé la création. Vérifie les émojis du serveur avant de réessayer.");
         try {
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
                 return;
             }
             if (!currentView()) return;
-            const format: GuildEmojiFormat = picked.media === "animated-webp" ? "gif" : "png";
-            const response = await clone.fetch(`https://cdn.discordapp.com/emojis/${picked.id}.${format}?size=128`, { maxBytes: guildEmojiFileLimit });
+            const emojiFormat: GuildEmojiFormat = picked.media === "animated-webp" ? "gif" : "png";
+            const url = sticker ? picked.url : `https://cdn.discordapp.com/emojis/${picked.id}.${emojiFormat}?size=128`;
+            const response = await clone.fetch(url, { maxBytes: sticker ? guildStickerFileLimit : guildEmojiFileLimit });
             if (response.body instanceof Uint8Array) bytes = response.body;
             if (!currentView()) return;
-            if (response.status !== 200 || !bytes || !validGuildEmojiImage(bytes, format)) {
-                return notice("L’image Discord de cet émoji est indisponible ou dépasse les limites de création.");
+            if (response.status !== 200 || !bytes || !(sticker ? validGuildStickerImage(bytes, sticker.format) : validGuildEmojiImage(bytes, emojiFormat))) {
+                return notice("Le fichier Discord de cette expression est indisponible ou dépasse les limites de création.");
             }
-            const latest = await readGuildEmojiAuthority(clone.read, scope, currentView);
+            if (sticker && picked.stickerSource) {
+                const refreshed = await readStickerMetadata(clone.read, scope.accountId, { id: picked.id, ...picked.stickerSource }, currentView);
+                if (!currentView()) return;
+                if (!refreshed || refreshed.name !== sticker.name || refreshed.description !== sticker.description || refreshed.tags !== sticker.tags) {
+                    invalidate();
+                    return notice("Les métadonnées du sticker ont changé. Rouvre le message pour les vérifier.");
+                }
+            }
+            const latest = await readGuildExpressionAuthority(clone.read, scope, currentView);
             if (!currentView()) return;
             if (!latest || latest.guildName !== authority.guildName || latest.proof !== authority.proof) {
                 invalidate();
                 return notice("Le serveur ou tes droits ont changé. Rouvre le message pour vérifier la destination.");
             }
             if (!await matchesLatest(selection, picked, currentView)) {
-                if (currentView()) notice("Cet émoji n’est plus disponible dans le message affiché.");
+                if (currentView()) notice("Cette expression n’est plus disponible dans le message affiché.");
                 return;
             }
             if (!currentView()) return;
+            const remainingMs = Math.floor(Math.min(lifetimeMs, selection.expiresAt - Date.now()));
+            if (remainingMs <= 0) return;
             dispatched = true;
-            const result = await clone.create(scope.accountId, scope.guildId, scope.channelId, name, { format, bytes });
+            const result = await (sticker
+                ? clone.createSticker?.(scope.accountId, scope.guildId, scope.channelId, { ...sticker, name, bytes, remainingMs })
+                : clone.createEmoji?.(scope.accountId, scope.guildId, scope.channelId, name, { format: emojiFormat, bytes }));
             if (!currentView()) return;
             invalidate();
-            if (result?.status === "created" && isSnowflake(result.emoji?.id) && result.emoji.id !== picked.id
-                && result.emoji.name === name && result.emoji.animated === (format === "gif")) notice("Émoji ajouté au serveur.");
-            else if (result?.status === "refused") {
-                notice(Object.hasOwn(cloneRefusals, result.reason) ? cloneRefusals[result.reason] : cloneRefusals.unavailable);
+            if (result?.status === "refused") {
+                return notice(Object.hasOwn(cloneRefusals, result.reason) ? cloneRefusals[result.reason as keyof typeof cloneRefusals]
+                    : sticker ? "Discord a refusé la création de ce sticker." : "Discord a refusé la création de cet émoji.");
             }
-            else notice(cloneUnconfirmed);
+            if (result?.status === "created") {
+                if (sticker && "sticker" in result && isSnowflake(result.sticker?.id) && result.sticker.id !== picked.id
+                    && result.sticker.name === name && result.sticker.format === sticker.format) return notice("Sticker ajouté au serveur.");
+                if (!sticker && "emoji" in result && isSnowflake(result.emoji?.id) && result.emoji.id !== picked.id
+                    && result.emoji.name === name && result.emoji.animated === (emojiFormat === "gif")) return notice("Émoji ajouté au serveur.");
+            }
+            unconfirmed();
         } catch {
             if (currentView()) {
-                if (dispatched) invalidate();
-                notice(dispatched ? cloneUnconfirmed : "Impossible de préparer cet émoji.");
+                if (dispatched) {
+                    invalidate();
+                    unconfirmed();
+                } else notice("Impossible de préparer cette expression.");
             }
         } finally {
             bytes?.fill(0);
@@ -427,7 +477,7 @@ export function registerExpressionPreview(host: Host, defaults: { enabled?: bool
                 if (markdown) actions.push(button("Copier le code Markdown", () => copy(markdown)));
                 if (canPreviewImage && !showImage) actions.push(button("Afficher l’aperçu ici", () => { void useMedia(selection, ticket, page, picked, "preview"); }));
                 if (save) actions.push(button("Enregistrer le fichier", () => { void useMedia(selection, ticket, page, picked, "save"); }));
-                if (clone && selection.place.guildId && picked.kind === "emoji") {
+                if (selection.place.guildId && canClone(picked)) {
                     actions.push(button("Cloner dans ce serveur", () => { void beginClone(selection, ticket, page, picked); }));
                 }
                 if (openUrl) actions.push(button("Aperçu dans le navigateur", () => openUrl(picked.url)));
