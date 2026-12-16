@@ -20,7 +20,8 @@ type Defaults = {
     nearestNeighbour?: boolean; zoom?: number; size?: number; zoomSpeed?: number;
 };
 type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
-type Numeric = { type: "number"; title: string; default: number; onChange(): void; };
+type Bounds = { min: number; max: number; };
+type Numeric = { type: "number"; title: string; default: number; writable: true; onChange(): void; } & Bounds;
 type Definitions = {
     imageZoomEnabled: Switch; imageZoomSaveValues: Switch; imageZoomInvertScroll: Switch;
     imageZoomSquare: Switch; imageZoomNearestNeighbour: Switch; imageZoomFactor: Numeric;
@@ -54,17 +55,20 @@ interface Host {
 
 const label = "Ouvrir avec la loupe ImageZoom";
 const limits = { maxBytes: 4 * 1024 * 1024, maxDimension: 8192, gifs: true } as const;
+const zoomBounds = { min: 1, max: 50 };
+const diameterBounds = { min: 50, max: 1000 };
+const speedBounds = { min: 0.1, max: 5 };
 const invalidSource = "Cette image du message n’est plus disponible.";
 const unavailable = "Impossible d’ouvrir cette image dans la loupe.";
 
-function inRange(value: unknown, min: number, max: number): value is number {
+function inRange(value: unknown, { min, max }: Bounds): value is number {
     return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
 }
 
 function readLens(value: unknown): Lens | undefined {
     if (!value || typeof value !== "object") return;
     const { zoom, diameter } = value as Partial<Lens>;
-    if (inRange(zoom, 1, 50) && inRange(diameter, 50, 1000)) return { zoom, diameter };
+    if (inRange(zoom, zoomBounds) && inRange(diameter, diameterBounds)) return { zoom, diameter };
 }
 
 function reply(value: string | undefined): Record<string, unknown> | undefined {
@@ -115,9 +119,18 @@ export function registerImageZoom(host: Host, library: NativeLibrary | null | un
         imageZoomInvertScroll: { type: "switch", title: "Inverser le sens de la molette", default: defaults.invertScroll !== false, onChange: invalidate },
         imageZoomSquare: { type: "switch", title: "Utiliser une loupe carrée", default: defaults.square === true, onChange: invalidate },
         imageZoomNearestNeighbour: { type: "switch", title: "Agrandir sans lisser les pixels", default: defaults.nearestNeighbour === true, onChange: invalidate },
-        imageZoomFactor: { type: "number", title: "Grossissement initial (1 à 50×)", default: inRange(defaults.zoom, 1, 50) ? defaults.zoom : 2, onChange: invalidate },
-        imageZoomDiameter: { type: "number", title: "Diamètre initial (50 à 1 000 px)", default: inRange(defaults.size, 50, 1000) ? defaults.size : 100, onChange: invalidate },
-        imageZoomSpeed: { type: "number", title: "Vitesse de la molette (0,1 à 5)", default: inRange(defaults.zoomSpeed, 0.1, 5) ? defaults.zoomSpeed : 0.5, onChange: invalidate }
+        imageZoomFactor: {
+            type: "number", title: "Grossissement initial (1 à 50×)", default: inRange(defaults.zoom, zoomBounds) ? defaults.zoom : 2,
+            writable: true, ...zoomBounds, onChange: invalidate
+        },
+        imageZoomDiameter: {
+            type: "number", title: "Diamètre initial (50 à 1 000 px)", default: inRange(defaults.size, diameterBounds) ? defaults.size : 100,
+            writable: true, ...diameterBounds, onChange: invalidate
+        },
+        imageZoomSpeed: {
+            type: "number", title: "Vitesse de la molette (0,1 à 5)", default: inRange(defaults.zoomSpeed, speedBounds) ? defaults.zoomSpeed : 0.5,
+            writable: true, ...speedBounds, onChange: invalidate
+        }
     });
 
     function notify(text: string) { try { ui.toast?.(text); } catch { } }
@@ -236,7 +249,7 @@ export function registerImageZoom(host: Host, library: NativeLibrary | null | un
             }
             const base = readLens({ zoom: settings.imageZoomFactor, diameter: settings.imageZoomDiameter }) ?? { zoom: 2, diameter: 100 };
             const lens = remembered(scope, base);
-            const speed = inRange(settings.imageZoomSpeed, 0.1, 5) ? settings.imageZoomSpeed : 0.5;
+            const speed = inRange(settings.imageZoomSpeed, speedBounds) ? settings.imageZoomSpeed : 0.5;
             const remember = settings.imageZoomSaveValues === true;
             const flags = Number(settings.imageZoomInvertScroll === true) | (Number(remember) << 1)
                 | (Number(settings.imageZoomSquare === true) << 2) | (Number(settings.imageZoomNearestNeighbour === true) << 3);

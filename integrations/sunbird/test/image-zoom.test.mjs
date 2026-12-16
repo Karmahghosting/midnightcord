@@ -191,21 +191,47 @@ test("does not display an image when foreground changes during authorization or 
     assert.deepEqual(f.calls.at(-1), [47, "midnightcord_image_close", "19"]);
 });
 
-test("retains the native lens on normal close for the same account and honors Classic numeric settings", async () => {
-    const f = fixture({ defaults: { zoom: 4, size: 200, zoomSpeed: 1, square: true, invertScroll: false, nearestNeighbour: true } });
+test("declares only the three bounded number settings writable and applies decimal updates on the next viewer open", async () => {
+    const f = fixture({ defaults: { zoom: NaN, size: 1001, zoomSpeed: Infinity } });
+    const descriptors = Object.entries(f.schema).filter(([, definition]) => definition.writable === true)
+        .map(([key, { type, min, max, default: initial }]) => ({ key, type, min, max, initial }));
+    assert.deepEqual(descriptors, [
+        { key: "imageZoomFactor", type: "number", min: 1, max: 50, initial: 2 },
+        { key: "imageZoomDiameter", type: "number", min: 50, max: 1000, initial: 100 },
+        { key: "imageZoomSpeed", type: "number", min: 0.1, max: 5, initial: 0.5 }
+    ]);
+
     f.chooseImage();
     await setImmediate();
-    assert.equal(f.calls[0][2], "IZ1 4 200 1 14\n" + image);
+    assert.deepEqual(f.calls, [[47, "midnightcord_image_open", "IZ1 2 100 0.5 3\n" + image]]);
+    for (const [key, value] of Object.entries({ imageZoomFactor: 2.75, imageZoomDiameter: 165.5, imageZoomSpeed: 0.125 })) {
+        f.values[key] = value;
+        f.schema[key].onChange();
+    }
+    assert.deepEqual(f.calls.at(-1), [47, "midnightcord_image_close", "19"]);
+    assert.equal(f.calls.length, 2, "changing a setting does not open an image");
+    f.control.body = Uint8Array.from(Buffer.from(image, "base64"));
+    f.chooseImage();
+    await setImmediate();
+    assert.deepEqual(f.calls.at(-1), [47, "midnightcord_image_open", "IZ1 2.75 165.5 0.125 3\n" + image]);
+    f.unload();
+});
+
+test("retains the native lens on normal close for the same account and honors Classic decimal settings", async () => {
+    const f = fixture({ defaults: { zoom: 4.25, size: 200.5, zoomSpeed: 1.75, square: true, invertScroll: false, nearestNeighbour: true } });
+    f.chooseImage();
+    await setImmediate();
+    assert.equal(f.calls[0][2], "IZ1 4.25 200.5 1.75 14\n" + image);
     f.control.poll = () => ({ status: "closed", zoom: 8, diameter: 300 });
     f.poll();
     await setImmediate();
     assert.deepEqual(f.storage.get("midnightcord.image-zoom.v1:" + actor), {
-        base: { zoom: 4, diameter: 200 }, last: { zoom: 8, diameter: 300 }
+        base: { zoom: 4.25, diameter: 200.5 }, last: { zoom: 8, diameter: 300 }
     });
     f.control.body = Uint8Array.from(Buffer.from(image, "base64"));
     f.chooseImage();
     await setImmediate();
-    assert.equal(f.calls.at(-1)[2], "IZ1 8 300 1 14\n" + image);
+    assert.equal(f.calls.at(-1)[2], "IZ1 8 300 1.75 14\n" + image);
     f.unload();
     f.control.poll = () => ({ status: "closed", zoom: 25, diameter: 600 });
     f.poll();

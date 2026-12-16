@@ -54,7 +54,7 @@ interface Host {
         anonymiseFileNamesMethod: { type: "select"; title: string; options: typeof methodOptions; default: MethodOrdinal; };
         anonymiseFileNamesConsistent: Text;
         anonymiseFileNamesDateFormat: Text;
-        anonymiseFileNamesRandomisedLength: { type: "number"; title: string; default: number; };
+        anonymiseFileNamesRandomisedLength: { type: "number"; title: string; default: number; min: 1; max: 32; writable: true; };
         anonymiseFileNamesOpen?: { type: "button"; title: string; onPress(): void; };
     }): Settings; };
     commands?: { register(command: {
@@ -137,7 +137,10 @@ export function registerAnonymiseFileNames(host: Host, defaults: Defaults = {}) 
         anonymiseFileNamesMethod: {
             type: "select", title: "Nom de la copie", options: methodOptions, default: isMethodOrdinal(defaultOrdinal) ? defaultOrdinal : "0"
         },
-        anonymiseFileNamesRandomisedLength: { type: "number", title: "Longueur du nom aléatoire (1 à 32)", default: isFilenameRandomLength(defaults.randomisedLength) ? defaults.randomisedLength : defaultRandomLength },
+        anonymiseFileNamesRandomisedLength: {
+            type: "number", title: "Longueur du nom aléatoire (1 à 32)", min: 1, max: 32, writable: true,
+            default: isFilenameRandomLength(defaults.randomisedLength) ? defaults.randomisedLength : defaultRandomLength
+        },
         anonymiseFileNamesConsistent: { type: "text", title: "Nom fixe", default: isSafeFilenameStem(defaults.consistent) ? defaults.consistent : defaultStem },
         anonymiseFileNamesDateFormat: {
             type: "text", title: "Format du nom par date", description: "Variables disponibles YYYY, MM, DD, HH, mm, ss et SSS.",

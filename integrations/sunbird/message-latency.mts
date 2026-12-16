@@ -9,7 +9,7 @@ type Remover = (() => void) & { update?(messageId?: string): void; };
 type SettingSpec = {
     title: string;
     onChange(): void;
-} & ({ type: "switch"; default: boolean; } | { type: "number"; default: number; });
+} & ({ type: "switch"; default: boolean; } | { type: "number"; default: number; writable: true; min: number; max: number; });
 interface Message {
     id?: string;
     nonce?: string | number | null;
@@ -58,7 +58,10 @@ export function registerMessageLatency(host: Host, defaults: Preferences = {}) {
     const redraw = () => { accessory?.update?.(); };
     const settings = host.settings.define({
         messageLatencyEnabled: { type: "switch", title: "Afficher le délai des messages", default: defaults.enabled === true, onChange: redraw },
-        messageLatencyThreshold: { type: "number", title: "Seuil du délai en secondes", default: latencyThreshold(defaults.latency), onChange: redraw },
+        messageLatencyThreshold: {
+            type: "number", title: "Seuil du délai en secondes", default: latencyThreshold(defaults.latency),
+            writable: true, min: 0, max: Number.MAX_VALUE, onChange: redraw
+        },
         messageLatencyShowMillis: { type: "switch", title: "Afficher les millisecondes", default: defaults.showMillis === true, onChange: redraw },
         messageLatencyIgnoreSelf: { type: "switch", title: "Masquer le délai de mes messages", default: defaults.ignoreSelf === true, onChange: redraw },
         messageLatencyDetectLegacy: { type: "switch", title: "Identifier les anciens clients Android", default: defaults.detectDiscordKotlin !== false, onChange: redraw }

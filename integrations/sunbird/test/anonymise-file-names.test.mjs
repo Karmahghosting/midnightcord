@@ -29,7 +29,24 @@ function fixture(save = async () => "saved", defaults = {}, { pick, withCommands
         settings: {
             define(next) {
                 schema = next;
-                for (const [key, spec] of Object.entries(next)) settings[key] = spec.default;
+                for (const [key, spec] of Object.entries(next)) {
+                    if (spec.type !== "number") {
+                        settings[key] = spec.default;
+                        continue;
+                    }
+                    let value = spec.default;
+                    Object.defineProperty(settings, key, {
+                        enumerable: true,
+                        get: () => value,
+                        ...(spec.writable === true && {
+                            set(next) {
+                                if (typeof next !== "number" || !Number.isFinite(next) || next < spec.min || next > spec.max)
+                                    throw new TypeError("Invalid bounded numeric setting");
+                                value = next;
+                            }
+                        })
+                    });
+                }
                 return settings;
             }
         },
@@ -104,6 +121,43 @@ test("saves only the explicitly selected local bytes under the anonymous name", 
     assert.deepEqual(f.dialogs, [{ filename: "SPOILER_pièce jointe.tar.gz", data }]);
     assert.deepEqual(data, Uint8Array.of(7, 9, 0, 120));
     assert.doesNotMatch(JSON.stringify(f.replies), /dossier-personnel|matte/u);
+});
+
+test("restores a bounded random name length and uses it only on the next explicit file choice", async () => {
+    let selections = 0;
+    const f = fixture(undefined, { enabled: true, randomisedLength: 1.5 }, {
+        withCommands: false,
+        pick() {
+            selections++;
+            return [{ filename: original, data: Uint8Array.of(9) }];
+        }
+    });
+    const key = "anonymiseFileNamesRandomisedLength";
+    const spec = f.schema[key];
+    assert.deepEqual({ type: spec.type, writable: spec.writable, min: spec.min, max: spec.max, default: spec.default },
+        { type: "number", writable: true, min: 1, max: 32, default: 7 });
+    assert.equal(spec.onChange, undefined);
+    assert.deepEqual(Object.keys(f.schema).filter(name => f.schema[name].writable === true), [key]);
+    assert.equal(typeof Object.getOwnPropertyDescriptor(f.settings, key).set, "function");
+
+    Reflect.set(f.settings, key, 32);
+    assert.throws(() => Reflect.set(f.settings, key, 33), TypeError);
+    assert.equal(f.settings[key], 32);
+    assert.equal(selections, 0);
+    assert.deepEqual(f.dialogs, []);
+
+    const choose = f.schema.anonymiseFileNamesOpen.onPress;
+    choose();
+    await setImmediate();
+    assert.equal(selections, 1);
+    assert.match(f.dialogs[0].filename, /^[0123456789bdfhjkmnpqrstvwxz]{32}\.tar\.gz$/u);
+
+    Reflect.set(f.settings, key, 1.5);
+    choose();
+    await setImmediate();
+    assert.equal(selections, 2);
+    assert.equal(f.dialogs.length, 1);
+    assert.match(f.notices.at(-1), /format du nom anonyme/u);
 });
 
 test("handles unsupported input and an existing destination without trying another save", async () => {

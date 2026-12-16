@@ -49,7 +49,7 @@ interface Native extends NativeLibraryLoader {
     call(library: number, name: string, argument: string): string | undefined;
 }
 type Switch = { type: "switch"; default: boolean; title: string; onChange?(): void; };
-type NumericalSetting = { type: "number"; default: number; title: string; onChange?(): void; };
+type NumericalSetting = { type: "number"; default: number; title: string; writable: true; min: number; max: number; };
 type Position = "above" | "below";
 type PositionSetting = { type: "select"; default: Position; title: string; options: { value: Position; label: string; }[]; onChange?(): void; };
 type Settings = {
@@ -258,7 +258,8 @@ export function registerMusicControls(host: Host, library: NativeLibrary | null 
             musicControlsLyricsErrors: { type: "switch", default: defaults.showFailedToasts !== false, title: "Afficher les erreurs de recherche de paroles" },
             musicControlsLyricsDelay: {
                 type: "number", default: isMusicLyricDelay(defaults.lyricDelay) ? defaults.lyricDelay : 0,
-                title: "Décalage des paroles en ms, de -2500 à 2500 par pas de 250"
+                title: "Décalage des paroles en ms, de -2500 à 2500 par pas de 250",
+                writable: true, min: -2500, max: 2500
             },
             musicControlsLyricsPosition: {
                 type: "select", default: defaults.lyricsPosition === "above" ? "above" : "below", title: "Position des paroles",

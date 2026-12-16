@@ -40,9 +40,13 @@ function fixture(preferences = {}, { writableNumbers = true } = {}) {
                 for (const [key, spec] of Object.entries(schema)) {
                     definitions[key] = spec;
                     values[key] = spec.default;
+                    const number = spec.type === "number";
                     Object.defineProperty(settings, key, {
                         get: () => values[key],
-                        set: spec.type !== "number" || writableNumbers ? value => { values[key] = value; } : undefined
+                        ...((!number || (writableNumbers && spec.writable === true)) && { set(value) {
+                            if (number) assert.ok(Number.isFinite(value) && value >= spec.min && value <= spec.max);
+                            values[key] = value;
+                        } })
                     });
                 }
                 return settings;
@@ -77,7 +81,7 @@ function fixture(preferences = {}, { writableNumbers = true } = {}) {
     const regex = textReplace && registerTextReplaceRegex(host, preferences.TextReplace, textReplace.enabled);
     const cloud = registerCloudSettingsImport(host, definitions, settings);
     return {
-        previews,
+        definitions, previews,
         settings,
         replace: content => regex?.transform(textReplace.transform(content)),
         latency: (currentUserId, sample = message) => latency.render({ message: sample, currentUserId }),
@@ -156,6 +160,26 @@ test("live restore changes the exact mapped options after confirmation and prese
         ...selected, MessageLatency: { ...selected.MessageLatency, latency: 3.5 },
         PolishWording: { ...selected.PolishWording, expandContractions: false }
     });
+});
+
+test("the native MessageLatency threshold keeps the full finite Classic range and its decimal boundary", async () => {
+    const tool = fixture({ MessageLatency: { enabled: true, showMillis: true } });
+    const def = tool.definitions.messageLatencyThreshold;
+    assert.deepEqual([def.type, def.default, def.writable, def.min, def.max], ["number", 2, true, 0, Number.MAX_VALUE]);
+    assert.match(tool.latency(anotherAccount), /2\.45 s$/);
+
+    for (const [value, visible] of [[2.45, true], [2.45025, false], [Number.MAX_VALUE, false]]) {
+        const pending = tool.restore({ MessageLatency: { latency: value } });
+        tool.previews.at(-1).confirm(0);
+        await pending;
+        assert.equal(tool.copy().MessageLatency.latency, value);
+        assert.equal(Boolean(tool.latency(anotherAccount)), visible);
+        assert.equal(tool.settings.messageLatencyShowMillis, true);
+    }
+
+    await tool.restore({ MessageLatency: { latency: -0.01 } });
+    assert.equal(tool.previews.length, 3);
+    assert.equal(tool.settings.messageLatencyThreshold, Number.MAX_VALUE);
 });
 
 test("exports the native latency threshold when the host only provides a getter", async () => {

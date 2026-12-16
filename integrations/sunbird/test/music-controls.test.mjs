@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
+import { registerCloudSettingsImport } from "../cloud-settings-import.mts";
 import { registerMusicControls } from "../music-controls.mts";
 
 const account = "123456789012345678";
@@ -100,7 +101,7 @@ function fixture(defaults, {
     if (omit) delete host.ui[omit];
     const module = registerMusicControls(host, providedLibrary, defaults, undefined, presentation);
     return {
-        module, calls, settings,
+        module, calls, schema, settings,
         setRevision(value) { revision = value; },
         setSeek(value) { seek = value; },
         set(key, state) { settings[key] = state; schema[key].onChange?.(); },
@@ -222,6 +223,75 @@ test("an opted-in player renders the synchronized lyric in the native panel and 
     assert.equal(f.calls.lyricPages[0].revoked, true);
     button.onPress();
     assert.equal(f.calls.lyrics.length, 1);
+});
+
+test("restores only the Classic lyric delay steps and keeps the selected track and cached lyrics", async t => {
+    t.mock.method(Date, "now", () => 1_800_000_000_000);
+    const key = "musicControlsLyricsDelay";
+    const f = fixture({ enabled: true, showSpotifyControls: true, showSpotifyLyrics: true, lyricDelay: -2500, lyricsPosition: "above" }, { lyrics: true });
+    t.after(() => f.unload());
+    const spec = f.schema[key];
+    assert.deepEqual([spec.type, spec.default, spec.writable, spec.min, spec.max], ["number", -2500, true, -2500, 2500]);
+    assert.equal(fixture({ lyricDelay: 249 }, { lyrics: true }).settings[key], 0);
+    assert.equal(fixture({ lyricDelay: 250 }).schema[key], undefined);
+    let local = f.settings[key];
+    const writes = [], commands = new Map(), confirmations = [], copies = [];
+    Object.defineProperty(f.settings, key, {
+        get: () => local,
+        set(value) {
+            assert.ok(Number.isFinite(value) && value >= spec.min && value <= spec.max);
+            writes.push(value);
+            local = value;
+        }
+    });
+    const cloud = registerCloudSettingsImport({
+        commands: { register(command) { commands.set(command.name, command); } },
+        ui: {
+            copy(text) { copies.push(JSON.parse(text)); },
+            showSheet(sheet) {
+                const pending = Promise.withResolvers();
+                confirmations.push({ sheet, approve: pending.resolve });
+                return pending.promise;
+            }
+        },
+        onAccountSwitch() {},
+        onUnload() {}
+    }, f.schema, f.settings);
+    const restore = lyricDelay => commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, options: { fichier: { data: Buffer.from(JSON.stringify({ plugins: { MusicControls: { lyricDelay } } })) } },
+        reply() {}
+    });
+
+    f.module.buttons[0].onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    assert.deepEqual(f.calls.lyrics, []);
+    panel.options.buttons.find(button => button.label === "Paroles").onPress();
+    await setImmediate();
+    assert.equal(panel.options.subtitle, "Artiste · Album");
+    const transportCount = f.calls.requests.length;
+    const lyricPage = f.calls.lyricPages[0];
+
+    for (const invalid of [-2501, 2501, -1750.5, 125, "-1750", Infinity, NaN]) await restore(invalid);
+    assert.equal(confirmations.length, 0);
+    assert.deepEqual(writes, []);
+    assert.equal(local, -2500);
+
+    const pending = restore(-1750);
+    assert.equal(confirmations.length, 1);
+    assert.match(confirmations[0].sheet.text, /-2500 → -1750/u);
+    assert.equal(local, -2500);
+    confirmations[0].approve(0);
+    await pending;
+    assert.deepEqual(writes, [-1750]);
+    f.module.refreshPresentation();
+    assert.equal(panel.options.subtitle, "Parole synchronisée\nArtiste · Album");
+    assert.equal(f.settings.musicControlsLyricsPosition, "above");
+    assert.equal(f.calls.requests.length, transportCount);
+    assert.equal(f.calls.lyrics.length, 1);
+    assert.equal(lyricPage.revoked, false);
+    cloud.buttons[0].onPress();
+    assert.equal(copies.at(-1).plugins.MusicControls.lyricDelay, -1750);
 });
 
 test("requires a native panel and an HTTPS pinned media library", () => {
