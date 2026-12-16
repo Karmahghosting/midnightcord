@@ -14,7 +14,7 @@ type Row = { owner: unknown; count: unknown; id: unknown; type: unknown; name: u
 type Button = { label: string; onPress(): void; };
 type Section = { type: "text"; title?: string; text: string; } | { type: "buttons"; buttons: Button[]; };
 type Page = { revoke(): void; };
-type JournalEntry = Relationship & { id: string; at: number; removed: boolean; unread: boolean; };
+type JournalEntry = Relationship & { id: string; at: number; removed: boolean; unread: boolean; restored?: true; };
 type Filter = "all" | "friends" | "requests" | "blocks";
 type Journal = {
     account: string;
@@ -41,6 +41,7 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; };
         showSheet?(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
+        copy?(text: string): void;
         supportsRevocablePageOnClose?: true;
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         toast?(text: string): void;
@@ -51,6 +52,7 @@ interface Host {
 
 const title = "Journal de mes relations Discord";
 const clearFilterTitle = "Effacer les événements du filtre affiché";
+const copyTitle = "Copier l’identifiant d’un contact";
 const lifetime = 30 * 60_000;
 const maxRelationships = 1_500;
 const maxPending = 24;
@@ -126,7 +128,7 @@ function readSavedEntries(raw: unknown, account: string, now: number): JournalEn
         if (!entry || !isSnowflake(entry.id) || entry.id === account || !isRelationshipType(entry.type)
             || typeof entry.removed !== "boolean" || !Number.isSafeInteger(entry.at) || entry.at <= 0 || entry.at > now) return;
         entries.push({ id: entry.id, type: entry.type, removed: entry.removed, at: entry.at,
-            name: safeProfileName(entry.name) ?? undefined, unread: false });
+            name: safeProfileName(entry.name) ?? undefined, unread: false, restored: true });
     }
     return entries;
 }
@@ -146,6 +148,7 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
 
     const getPlace = ui.currentPlace.bind(ui);
     const showSheet = ui.showSheet.bind(ui);
+    const copy = typeof ui.copy === "function" ? ui.copy.bind(ui) : undefined;
     const open = ui.openRevocablePage.bind(ui);
     const sql = stores.sql.bind(stores);
     const wait = host.sleep.bind(host);
@@ -343,6 +346,38 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         finally { if (dialog === ticket) dialog = undefined; }
     }
 
+    async function copyContact(expected: Journal, displayed: readonly JournalEntry[], visible: () => boolean) {
+        if (!copy || dialog || !visible()) return;
+        const ticket = dialog = {};
+        const allowed = () => dialog === ticket && visible();
+        const retained = (entry: JournalEntry) => expected.entries.includes(entry) && !expected.dismissed.has(entry);
+        const archiveMatches = () => {
+            const value = expected.saved?.value;
+            try { return value !== undefined && storage?.get(savedKey(expected.account)) === value; }
+            catch { return false; }
+        };
+        try {
+            if (!await ownsCache(expected.account) || !allowed()) return;
+            const archived = displayed.some(entry => entry.restored) && archiveMatches();
+            const choices = displayed.filter(entry => retained(entry) && (!entry.restored || archived));
+            if (!choices.length || !allowed()) return;
+            const index = await showSheet({
+                title: copyTitle,
+                text: "Choisis un événement affiché sur cette page.",
+                options: [...choices.map(entry => [
+                    entry.name ?? entry.id, lifecycleLabels[entry.type][entry.removed ? "removed" : "added"], new Date(entry.at).toISOString()
+                ].join(" · ")), "Annuler"]
+            });
+            const entry = Number.isInteger(index) && index >= 0 ? choices[index] : undefined;
+            if (!entry || !allowed() || !retained(entry) || !await ownsCache(expected.account)) return;
+            if (entry.restored && !archiveMatches()) return;
+            if (!allowed() || !retained(entry)) return;
+            copy(entry.id);
+            ui.toast?.("Identifiant du contact copié.");
+        } catch { if (allowed()) ui.toast?.("Impossible de copier l’identifiant du contact."); }
+        finally { if (dialog === ticket) dialog = undefined; }
+    }
+
     function display(expected: Journal, requestedPage = 0) {
         if (!current(expected)) return;
         close();
@@ -355,7 +390,8 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
         const last = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
         const position = Math.min(requestedPage, last);
         const offset = position * pageSize;
-        const sections: Section[] = entries.slice(offset, offset + pageSize).map(entry => ({
+        const displayed = entries.slice(offset, offset + pageSize);
+        const sections: Section[] = displayed.map(entry => ({
             type: "text", title: lifecycleLabels[entry.type][entry.removed ? "removed" : "added"],
             text: (entry.name ?? entry.id) + " · " + new Date(entry.at).toISOString().replace("T", " ").slice(0, 19) + " UTC"
         }));
@@ -367,6 +403,7 @@ export function registerEventLogsRelationships(host: Host, now = Date.now) {
             display(expected, target);
         };
         const actions: Button[] = [{ label: "Actualiser", onPress() { void goto(0); } }];
+        if (copy && displayed.length) actions.push({ label: copyTitle, onPress() { void copyContact(expected, displayed, visible); } });
         if (position > 0) actions.push({ label: "Plus récents", onPress() { void goto(position - 1); } });
         if (position < last) actions.push({ label: "Plus anciens", onPress() { void goto(position + 1); } });
         if (expected.filter !== "all" && entries.length) {

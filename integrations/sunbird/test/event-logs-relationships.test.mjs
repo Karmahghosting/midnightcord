@@ -15,6 +15,7 @@ const delayCache = 125;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const readSettings = /eventLogsRelationships/;
 const clearFilterTitle = "Effacer les événements du filtre affiché";
+const copyTitle = "Copier l’identifiant d’un contact";
 const archiveKey = "midnightcord.event-logs-relationships.v1:" + owner;
 
 function fixture(t, options = {}) {
@@ -31,7 +32,7 @@ function fixture(t, options = {}) {
         id, type, user: { id, global_name: field }
     })));
     const erase = (id, rowKey = key(id)) => del.run(rowKey);
-    const states = {}, hooks = new Map(), pages = [], confirmations = [], sleeps = [], issues = [], queries = [];
+    const states = {}, hooks = new Map(), pages = [], confirmations = [], sleeps = [], issues = [], queries = [], copies = [];
     let account = owner;
     let clock = Date.parse("2026-12-12T12:00:00Z");
     let installed, onSwitch, onUnload;
@@ -53,6 +54,7 @@ function fixture(t, options = {}) {
         } },
         ui: {
             ...(options.revocable !== false && { supportsRevocablePageOnClose: true }),
+            ...(options.copy !== false && { copy(text) { copies.push(text); } }),
             currentPlace() { return { currentUserId: account }; },
             openRevocablePage(spec) {
                 const page = { ...spec, revoked: false };
@@ -81,7 +83,7 @@ function fixture(t, options = {}) {
     };
     const plugin = registerEventLogsRelationships(host, () => clock);
     return {
-        plugin, confirmations, pages, hooks, sleeps, issues, queries, change, erase, setCacheOwner,
+        plugin, confirmations, pages, hooks, sleeps, issues, queries, copies, change, erase, setCacheOwner,
         get schema() { return installed; },
         current() { return pages.at(-1); },
         show() { installed?.eventLogsRelationshipsOpen.onPress(); },
@@ -317,6 +319,143 @@ test("an unanswered relationship dismissal cannot outlive its approval, page, or
             else assert.deepEqual((await f.plugin.timeline(owner)).rows.map(row => row.title), ["Demande d’ami reçue"]);
         });
     }
+});
+
+test("the relationship copy selector offers at most the six rows on the current filtered page", async t => {
+    const f = fixture(t);
+    f.enable();
+    f.show();
+    await tick();
+    f.change(blocked, 2, "Sacha");
+    f.fire("add", { id: blocked, type: 2 });
+    await tick();
+    for (let index = 0; index < 8; index++) {
+        f.advance(1000);
+        const id = String(900000000000000000n + BigInt(index));
+        f.change(id, 3, "Contact-" + index);
+        f.fire("add", { id, type: 3 });
+        await tick();
+    }
+    act(f.current(), "Demandes d’ami");
+    await tick();
+    assert.deepEqual(f.copies, []);
+    f.decide(async () => 1);
+    act(f.current(), copyTitle);
+    await tick();
+    const sheet = f.confirmations.at(-1);
+    assert.equal(sheet.title, copyTitle);
+    assert.deepEqual(sheet.options.slice(0, -1).map(label => label.split(" · ")[0]),
+        ["Contact-7", "Contact-6", "Contact-5", "Contact-4", "Contact-3", "Contact-2"]);
+    assert.equal(sheet.options.at(-1), "Annuler");
+    assert.deepEqual(f.copies, ["900000000000000006"]);
+
+    act(f.current(), "Plus anciens");
+    await tick();
+    act(f.current(), copyTitle);
+    await tick();
+    assert.deepEqual(f.confirmations.at(-1).options.slice(0, -1).map(label => label.split(" · ")[0]), ["Contact-1", "Contact-0"]);
+    assert.deepEqual(f.copies, ["900000000000000006", "900000000000000000"]);
+
+    const oldHost = fixture(t, { copy: false });
+    oldHost.enable();
+    oldHost.show();
+    await tick();
+    oldHost.change(firstContact, 1, "Mina");
+    oldHost.fire("add", { id: firstContact, type: 1 });
+    await tick();
+    act(oldHost.current(), "Actualiser");
+    await tick();
+    assert.equal(statuses(oldHost.current()).length, 1);
+    assert.equal(hasAction(oldHost.current(), copyTitle), false);
+});
+
+test("the relationship clipboard choice expires with its page, account, cache, journal or row", async t => {
+    for (const reason of ["cancel", "closed", "filter changed", "account switched", "cache owner changed", "expired", "entry evicted"]) {
+        await t.test(reason, async subtest => {
+            const f = fixture(subtest);
+            f.enable();
+            f.show();
+            await tick();
+            f.change(firstContact, 3, "Mina");
+            f.fire("add", { id: firstContact, type: 3 });
+            await tick();
+            act(f.current(), "Demandes d’ami");
+            await tick();
+            const choice = Promise.withResolvers();
+            f.decide(() => choice.promise);
+            const opening = f.current();
+            act(opening, copyTitle);
+            act(opening, copyTitle);
+            await tick();
+            assert.equal(f.confirmations.filter(sheet => sheet.title === copyTitle).length, 1);
+            if (reason === "closed") opening.onClose();
+            else if (reason === "filter changed") {
+                act(opening, "Toutes");
+                await tick();
+            } else if (reason === "account switched") { f.switch(secondOwner); f.switch(owner); }
+            else if (reason === "cache owner changed") f.setCacheOwner(secondOwner);
+            else if (reason === "expired") f.advance(30 * 60_000);
+            else if (reason === "entry evicted") {
+                for (let index = 0; index < 48; index++) {
+                    f.advance(1);
+                    const id = String(900000000000000000n + BigInt(index));
+                    f.change(id, 3, "Contact-" + index);
+                    f.fire("add", { id, type: 3 });
+                    await tick();
+                }
+            }
+            choice.resolve(reason === "cancel" ? 1 : 0);
+            await tick();
+            assert.deepEqual(f.copies, []);
+        });
+    }
+});
+
+test("only the exact opted-in archive can supply a restored contact ID", async t => {
+    const saved = new Map(), live = fixture(t, { saved });
+    live.enable();
+    live.keep();
+    live.show();
+    await tick();
+    live.change(firstContact, 1, "Mina");
+    live.fire("add", { id: firstContact, type: 1 });
+    await tick();
+    const original = saved.get(archiveKey);
+    assert.equal(JSON.parse(original).entries[0].restored, undefined);
+    live.unload();
+
+    const restored = fixture(t, { saved });
+    restored.enable();
+    restored.keep();
+    restored.show();
+    await tick();
+    act(restored.current(), copyTitle);
+    await tick();
+    assert.deepEqual(restored.copies, [firstContact]);
+    assert.equal(saved.get(archiveKey), original);
+
+    const choice = Promise.withResolvers();
+    restored.decide(() => choice.promise);
+    act(restored.current(), copyTitle);
+    await tick();
+    const replacement = JSON.stringify({ version: 1, account: owner, entries: [] });
+    saved.set(archiveKey, replacement);
+    choice.resolve(0);
+    await tick();
+    assert.deepEqual(restored.copies, [firstContact]);
+    assert.equal(saved.get(archiveKey), replacement);
+
+    restored.change(secondContact, 3, "Léon");
+    restored.fire("add", { id: secondContact, type: 3 });
+    await tick();
+    act(restored.current(), "Actualiser");
+    await tick();
+    restored.decide(async () => 0);
+    act(restored.current(), copyTitle);
+    await tick();
+    assert.deepEqual(restored.confirmations.at(-1).options.map(label => label.split(" · ")[0]), ["Léon", "Annuler"]);
+    assert.deepEqual(restored.copies, [firstContact, secondContact]);
+    assert.equal(saved.get(archiveKey), replacement);
 });
 
 test("EventLogs offers the native relationship journal only with required SDK capabilities", t => {
