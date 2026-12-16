@@ -10,10 +10,17 @@ type Visual = { icon: string; label: string; tint: number | null; };
 type Button = (() => void) & { update(patch: Visual): void; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Destination = { accountId: string; channelId: string; guildId: string | null; };
+type NativeTicket = { library: number; ticket: string; };
+type PageHandle = { revoke(): void; };
+type Page = { handle?: PageHandle; };
+type PageSection =
+    | { type: "text"; text: string; }
+    | { type: "buttons"; buttons: { label: string; onPress(): void; }[]; };
 type Session = {
     destination?: Destination;
-    native?: { library: number; ticket: string; };
-    stage: "pending" | "listening" | "finishing" | "preview";
+    native?: NativeTicket;
+    page?: Page;
+    stage: "pending" | "starting" | "listening" | "finishing" | "preview";
 };
 
 const languages = {
@@ -43,6 +50,8 @@ interface Host {
     ui: {
         currentPlace?(): Place;
         showSheet?(options: { title: string; text: string; options: string[]; }): Promise<number>;
+        supportsRevocablePageOnClose?: true;
+        openRevocablePage?(options: { title: string; sections: PageSection[]; onClose(): void; }): PageHandle;
         addComposerButton?(options: { icon: string; label: string; backpackId: string; backpackLabel: string; onPress(): void; }): Button;
         insertComposerForForeground?(draft: { accountId: string; channelId: string; text: string; }): Promise<boolean>;
         copy?(text: string): void;
@@ -56,11 +65,16 @@ interface Host {
 const icon = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Zm-5 9H5a7 7 0 0 0 6 6.93V21H8v2h8v-2h-3v-3.07A7 7 0 0 0 19 11h-2a5 5 0 0 1-10 0Z"/></svg>';
 const title = "Dictée vocale";
 const startSymbol = "midnightcord_dictation_start";
+const longStartSymbol = "midnightcord_dictation_start_v2";
 const pollSymbol = "midnightcord_dictation_poll";
 const finishSymbol = "midnightcord_dictation_finish";
 const cancelSymbol = "midnightcord_dictation_cancel";
 const maxTranscript = 1800;
-const maxPolls = 60;
+const pollInterval = 200;
+const shortPolls = 60;
+const longPolls = 165;
+const pageCheckInterval = 1_000;
+const pageChecks = 10 * 60_000 / pageCheckInterval;
 
 function language(value: unknown): Language {
     if (typeof value !== "string") return "auto";
@@ -94,6 +108,8 @@ export function registerVoiceDictation(host: Host, library: NativeLibrary | null
     const copy = ui.copy.bind(ui);
     const sleep = host.sleep.bind(host);
     const call = native.call.bind(native);
+    const openPage = ui.supportsRevocablePageOnClose === true && typeof ui.openRevocablePage === "function"
+        ? ui.openRevocablePage.bind(ui) : undefined;
     const insert = typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
     let active = true;
     let loaded: Promise<number> | undefined;
@@ -131,17 +147,59 @@ export function registerVoiceDictation(host: Host, library: NativeLibrary | null
 
     function updateButton() {
         const stage = session?.stage;
-        const label = stage === "listening" ? "Terminer la dictée" : stage === "finishing" ? "Dictée en cours de traitement" : title;
+        const label = stage === "listening" ? "Terminer la dictée"
+            : stage === "finishing" ? "Dictée en cours de traitement"
+            : stage === "starting" ? "Préparation de la dictée" : title;
         try { mounted?.update({ icon, label, tint: stage === "listening" ? 0xfff23f42 : null }); } catch { }
     }
 
+    function cancelTicket({ library, ticket }: NativeTicket) {
+        try { call(library, cancelSymbol, ticket); } catch { }
+    }
+
+    function closePage(expected: Session) {
+        const page = expected.page;
+        expected.page = undefined;
+        try { page?.handle?.revoke(); } catch { }
+    }
+
     function cancel() {
-        const current = session?.native;
+        const previous = session;
         session = undefined;
-        if (current) {
-            try { call(current.library, cancelSymbol, current.ticket); } catch { }
+        if (previous) {
+            if (previous.native) cancelTicket(previous.native);
+            previous.native = undefined;
+            closePage(previous);
         }
         updateButton();
+    }
+
+    async function watchPage(expected: Session, page: Page) {
+        const current = () => session === expected && expected.page === page;
+        for (let check = 0; check < pageChecks && current(); check++) {
+            if (!present(expected)) break;
+            // The native-ticket loop checks this same scope throughout capture and finishing.
+            if (expected.stage === "listening" || expected.stage === "finishing") return;
+            await sleep(pageCheckInterval);
+        }
+        if (current()) cancel();
+    }
+
+    function mountPage(expected: Session, pageTitle: string, sections: (here: () => boolean) => PageSection[]) {
+        if (!openPage || !expected.destination || !present(expected)) return false;
+        closePage(expected);
+        const page: Page = {};
+        expected.page = page;
+        const here = () => expected.page === page && present(expected);
+        const handle = openPage({
+            title: pageTitle, sections: sections(here),
+            onClose() { if (expected.page === page && session === expected) cancel(); }
+        });
+        if (typeof handle?.revoke !== "function") throw new Error("Page de dictée non révocable.");
+        if (!here()) { handle.revoke(); return false; }
+        page.handle = handle;
+        void watchPage(expected, page).catch(() => { if (expected.page === page && session === expected) cancel(); });
+        return true;
     }
 
     function openLibrary() {
@@ -161,39 +219,70 @@ export function registerVoiceDictation(host: Host, library: NativeLibrary | null
         updateButton();
         const target = expected.destination;
         const canInsert = Boolean(insert && target);
-        const options = canInsert ? ["Insérer dans le brouillon", "Copier", "Fermer"] : ["Copier", "Fermer"];
-        const choice = await show({ title: "Texte de la dictée", text, options });
-        if (!present(expected)) return;
-        if (choice === (canInsert ? 1 : 0)) { copy(text); return; }
-        if (choice === 0 && insert && target) {
+        const previewTitle = "Texte de la dictée";
+        const insertText = async () => {
+            if (!insert || !target || !present(expected)) return;
             const inserted = await insert({ accountId: target.accountId, channelId: target.channelId, text: text + " " });
             if (!inserted && present(expected)) notice("Le texte n’a pas pu être inséré dans ce brouillon.");
+        };
+        if (expected.page) {
+            let inserting = false;
+            return mountPage(expected, previewTitle, here => [
+                { type: "text", text },
+                { type: "buttons", buttons: [
+                    ...(canInsert ? [{ label: "Insérer dans le brouillon", onPress() {
+                        if (!here() || inserting) return;
+                        inserting = true;
+                        void insertText().catch(() => {
+                            if (here()) notice("Le texte n’a pas pu être inséré dans ce brouillon.");
+                        }).finally(() => { if (session === expected) cancel(); });
+                    } }] : []),
+                    { label: "Copier", onPress() {
+                        if (!here() || inserting) return;
+                        try { copy(text); }
+                        catch { notice("Impossible de copier le texte de la dictée."); }
+                        finally { if (session === expected) cancel(); }
+                    } },
+                    { label: "Fermer", onPress() { if (here()) cancel(); } }
+                ] }
+            ]);
         }
+        const options = canInsert ? ["Insérer dans le brouillon", "Copier", "Fermer"] : ["Copier", "Fermer"];
+        const choice = await show({ title: previewTitle, text, options });
+        if (!present(expected)) return false;
+        if (choice === (canInsert ? 1 : 0)) copy(text);
+        else if (choice === 0) await insertText();
+        return false;
     }
 
-    async function dictate(expected: Session) {
+    async function capture(expected: Session, extended: boolean) {
+        if (!present(expected) || expected.stage !== "pending" || ((expected.page || extended) && !expected.page?.handle)) return;
+        expected.stage = "starting";
+        updateButton();
+        let previewMounted = false;
         try {
-            const choice = await show({
-                title,
-                text: "Le moteur de reconnaissance Windows écoute le microphone par défaut jusqu’à dix secondes. Relis le texte transcrit avant de le copier ou de l’insérer dans Discord.",
-                options: ["Dicter jusqu’à dix secondes", "Annuler"]
-            });
-            if (choice !== 0 || !present(expected)) return;
             const libraryId = await openLibrary();
             if (!present(expected)) return;
-            const ticket = call(libraryId, startSymbol, language(settings.voiceDictationLanguage));
+            const ticket = call(libraryId, extended ? longStartSymbol : startSymbol, language(settings.voiceDictationLanguage));
+            if (!present(expected)) {
+                if (isTicket(ticket)) cancelTicket({ library: libraryId, ticket });
+                return;
+            }
             if (!isTicket(ticket)) {
-                notice(ticket === "busy" ? "La dictée précédente se termine." : "Impossible de démarrer la dictée.");
+                notice(ticket === "busy" ? "La dictée précédente se termine."
+                    : extended ? "La dictée de trente secondes est indisponible." : "Impossible de démarrer la dictée.");
                 return;
             }
             expected.native = { library: libraryId, ticket };
             expected.stage = "listening";
             updateButton();
-            for (let poll = 0; poll < maxPolls && present(expected); poll++) {
+            const polls = extended ? longPolls : shortPolls;
+            for (let poll = 0; poll < polls && present(expected); poll++) {
                 const raw = call(libraryId, pollSymbol, ticket);
+                if (!present(expected)) return;
                 if (typeof raw === "string" && raw.startsWith("text:")) {
                     const text = spokenText(raw.slice(5));
-                    if (text) await presentText(expected, text);
+                    if (text) previewMounted = await presentText(expected, text);
                     return;
                 }
                 if (raw !== "starting" && raw !== "playing" && raw !== "stopping") {
@@ -202,29 +291,73 @@ export function registerVoiceDictation(host: Host, library: NativeLibrary | null
                     notice(message);
                     return;
                 }
-                await sleep(200);
+                await sleep(pollInterval);
             }
         } catch {
             if (present(expected)) notice("La dictée vocale est indisponible.");
         } finally {
-            if (session === expected) cancel();
+            if (session === expected && !previewMounted) cancel();
         }
+    }
+
+    async function confirmShortDictation(expected: Session) {
+        try {
+            const choice = await show({
+                title,
+                text: "Le moteur de reconnaissance Windows écoute le microphone par défaut jusqu’à dix secondes. Relis le texte transcrit avant de le copier ou de l’insérer dans Discord.",
+                options: ["Dicter jusqu’à dix secondes", "Annuler"]
+            });
+            if (choice === 0) await capture(expected, false);
+        } catch {
+            if (present(expected)) notice("La dictée vocale est indisponible.");
+        } finally {
+            if (session === expected && expected.stage === "pending") cancel();
+        }
+    }
+
+    function finish(expected: Session) {
+        if (!present(expected) || expected.stage !== "listening" || !expected.native) return;
+        const { library, ticket } = expected.native;
+        let status: string | undefined;
+        try {
+            status = call(library, finishSymbol, ticket);
+        } catch { }
+        if (!present(expected)) return;
+        if (status !== "finishing") return cancel();
+        expected.stage = "finishing";
+        updateButton();
     }
 
     function toggle() {
         if (!active || settings.voiceDictationEnabled !== true) return;
         if (session) {
             if (!present(session)) return cancel();
-            if (session.stage !== "listening" || !session.native) return;
-            const { library, ticket } = session.native;
-            try { call(library, finishSymbol, ticket); } catch { return cancel(); }
-            session.stage = "finishing";
-            updateButton();
-            return;
+            return finish(session);
         }
         const expected: Session = { destination: destination(), stage: "pending" };
         session = expected;
-        void dictate(expected);
+        if (!openPage || !expected.destination) {
+            void confirmShortDictation(expected);
+            return;
+        }
+        try {
+            const opened = mountPage(expected, title, here => [
+                {
+                    type: "text",
+                    text: "Choisis une durée pour activer le microphone par défaut et dicter avec la reconnaissance Windows. Termine la dictée pour relire le texte avant de le copier ou de l’insérer dans ton brouillon."
+                },
+                { type: "buttons", buttons: [
+                    { label: "Dicter jusqu’à dix secondes", onPress() { if (here()) void capture(expected, false); } },
+                    { label: "Dicter jusqu’à trente secondes", onPress() { if (here()) void capture(expected, true); } },
+                    { label: "Terminer et relire", onPress() { if (here()) finish(expected); } },
+                    { label: "Annuler", onPress() { if (here()) cancel(); } }
+                ] }
+            ]);
+            if (!opened && session === expected) cancel();
+        } catch {
+            if (present(expected)) notice("Impossible d’afficher les commandes de dictée.");
+            if (session === expected) cancel();
+        }
     }
 
     function refresh() {

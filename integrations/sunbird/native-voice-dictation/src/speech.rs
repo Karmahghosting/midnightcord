@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use crate::{dictation::{Transcript, desktop_locale}, lifecycle::Lease};
+use crate::dictation::{Capture, Transcript, desktop_locale};
 use std::{ffi::c_void, ptr, thread, time::{Duration, Instant}};
 use windows::{
     Win32::{
@@ -88,15 +88,16 @@ struct Recognizer {
 }
 
 impl Recognizer {
-    fn open(locale: Option<u16>, lease: &Lease) -> Result<Option<Self>, Failure> {
+    fn open(locale: Option<u16>, capture: &Capture) -> Result<Option<Self>, Failure> {
         let token = installed_recognizer(locale)?;
-        if !lease.can_start(Instant::now()) { return Ok(None); }
+        if !capture.can_start(Instant::now()) { return Ok(None); }
         let recognizer: ISpRecognizer = checked(unsafe { CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_INPROC_SERVER) })?;
         checked(unsafe { recognizer.SetRecoState(SPRST_INACTIVE) })?;
         checked(unsafe { recognizer.SetRecognizer(&token) })?;
-        if !lease.can_start(Instant::now()) { return Ok(None); }
+        if !capture.can_start(Instant::now()) { return Ok(None); }
         // A newly created multimedia input uses the Windows default wave-in device.
         let input: IUnknown = checked(unsafe { CoCreateInstance(&SpMMAudioIn, None, CLSCTX_INPROC_SERVER) })?;
+        if !capture.can_start(Instant::now()) { return Ok(None); }
         checked(unsafe { recognizer.SetInput(&input, true) })?;
         let context = checked(unsafe { recognizer.CreateRecoContext() })?;
         checked(unsafe { context.SetAudioOptions(SPAO_NONE, ptr::null(), ptr::null()) })?;
@@ -144,19 +145,20 @@ impl Drop for Recognizer {
     }
 }
 
-pub(crate) fn transcribe(locale: Option<u16>, lease: &Lease) -> Result<Option<String>, Failure> {
-    if !lease.can_start(Instant::now()) { return Ok(None); }
+pub(crate) fn transcribe(locale: Option<u16>, capture: &Capture) -> Result<Option<String>, Failure> {
+    if !capture.can_start(Instant::now()) { return Ok(None); }
     let _apartment = Apartment::enter()?;
-    let Some(speech) = Recognizer::open(locale, lease)? else { return Ok(None); };
-    if !lease.can_start(Instant::now()) { return Ok(None); }
+    let Some(speech) = Recognizer::open(locale, capture)? else { return Ok(None); };
+    if !capture.can_start(Instant::now()) { return Ok(None); }
     checked(unsafe { speech.grammar.SetDictationState(SPRS_ACTIVE) })?;
-    if !lease.started(Instant::now()) || !lease.can_play(Instant::now()) { return Ok(None); }
+    if !capture.started(Instant::now()) || !capture.can_play(Instant::now()) { return Ok(None); }
     checked(unsafe { speech.recognizer.SetRecoState(SPRST_ACTIVE) })?;
     let mut transcript = Transcript::default();
-    while lease.can_play(Instant::now()) {
+    while capture.can_play(Instant::now()) {
         speech.collect(&mut transcript)?;
         thread::sleep(Duration::from_millis(32));
     }
+    if !capture.allows_result(Instant::now()) { return Ok(None); }
     checked(unsafe { speech.grammar.SetDictationState(SPRS_INACTIVE) })?;
     speech.collect(&mut transcript)?;
     Ok(transcript.finish())

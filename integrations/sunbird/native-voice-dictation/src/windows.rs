@@ -1,51 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-use crate::{dictation::language, lifecycle::{Lease, parse_id}, speech::transcribe};
+use crate::{dictation::{Capture, Mode, language}, lifecycle::parse_id, speech::transcribe};
 use std::{
     ffi::c_void,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Reply = unsafe extern "C" fn(slot: *mut c_void, data: *const u8, size: usize);
 
-struct Job {
-    lease: Lease,
-    discard: AtomicBool,
-    result: Mutex<Option<String>>,
-}
-
-impl Job {
-    fn new(id: u64) -> Self {
-        Self { lease: Lease::new(id, Instant::now()), discard: AtomicBool::new(false), result: Mutex::new(None) }
-    }
-
-    fn finish(&self, output: String) {
-        if let Ok(mut result) = self.result.lock() && !self.discard.load(Ordering::Acquire) {
-            *result = Some(output);
-        }
-        self.lease.finish();
-    }
-
-    fn cancel(&self) {
-        self.discard.store(true, Ordering::Release);
-        self.lease.stop();
-        if let Ok(mut result) = self.result.lock() { result.take(); }
-    }
-
-    fn poll(&self) -> String {
-        let Ok(mut result) = self.result.lock() else { return "unavailable".to_owned(); };
-        if self.discard.load(Ordering::Acquire) { return "cancelled".to_owned(); }
-        if let Some(message) = result.take() {
-            return message;
-        }
-        self.lease.phase().text().to_owned()
-    }
-}
-
 struct Session {
-    job: Arc<Job>,
+    job: Arc<Capture>,
     worker: JoinHandle<()>,
 }
 
@@ -57,21 +23,25 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { enabled: false, sequence: 0, session: None });
 
-fn start(locale: Option<u16>) -> String {
+fn start(locale: Option<u16>, mode: Mode) -> String {
     let Ok(mut state) = STATE.lock() else { return "unavailable".to_owned(); };
     if !state.enabled { return "unavailable".to_owned(); }
     if state.session.as_ref().is_some_and(|session| !session.worker.is_finished()) { return "busy".to_owned(); }
     let Some(id) = state.sequence.checked_add(1) else { return "unavailable".to_owned(); };
     state.sequence = id;
-    let job = Arc::new(Job::new(id));
+    let job = Arc::new(Capture::new(id, mode, Instant::now()));
     let task = Arc::clone(&job);
     let worker = thread::Builder::new().name("midnightcord-voice-dictation".to_owned()).spawn(move || {
-        let output = match transcribe(locale, &task.lease) {
+        let output = match transcribe(locale, &task) {
             Ok(Some(text)) => format!("text:{text}"),
             Ok(None) => "no-speech".to_owned(),
             Err(error) => error.code().to_owned(),
         };
-        task.finish(output);
+        task.finish(output, Instant::now());
+        // SAPI has already been released. Only the single bounded text result can still be pending.
+        while task.keep_result(Instant::now()) {
+            thread::sleep(Duration::from_millis(32));
+        }
     });
     let Ok(worker) = worker else { return "unavailable".to_owned(); };
     state.session = Some(Session { job, worker });
@@ -83,14 +53,14 @@ enum Action { Poll, Finish, Cancel }
 
 fn session_action(id: u64, action: Action) -> String {
     let Ok(state) = STATE.lock() else { return "unavailable".to_owned(); };
-    let Some(session) = state.session.as_ref().filter(|session| session.job.lease.id == id) else {
+    let Some(session) = state.session.as_ref().filter(|session| session.job.id == id) else {
         return "missing".to_owned();
     };
     match action {
-        Action::Poll => session.job.poll(),
+        Action::Poll => session.job.poll(Instant::now),
         Action::Finish => {
-            session.job.lease.stop();
-            "finishing".to_owned()
+            let status = if session.job.stop(Instant::now()) { "finishing" } else { "cancelled" };
+            status.to_owned()
         }
         Action::Cancel => {
             session.job.cancel();
@@ -133,9 +103,18 @@ pub extern "C" fn sunbird_native_unload() {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn midnightcord_dictation_start(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void) {
+    unsafe { start_command(data, size, callback, slot, Mode::Short); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn midnightcord_dictation_start_v2(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void) {
+    unsafe { start_command(data, size, callback, slot, Mode::Long); }
+}
+
+unsafe fn start_command(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void, mode: Mode) {
     if callback.is_none() { return; }
     let Some(locale) = (unsafe { input(data, size, language) }).flatten() else { return reply(callback, slot, "invalid"); };
-    reply(callback, slot, &start(locale));
+    reply(callback, slot, &start(locale, mode));
 }
 
 unsafe fn command(data: *const u8, size: usize, callback: Option<Reply>, slot: *mut c_void, action: Action) {
@@ -165,14 +144,15 @@ mod tests {
 
     #[test]
     fn final_text_is_returned_once_and_cancel_discards_it() {
-        let job = Job::new(1);
-        assert_eq!(job.lease.phase().text(), "starting");
-        job.finish("text:Bonjour".to_owned());
-        assert_eq!(job.poll(), "text:Bonjour");
-        assert_eq!(job.poll(), "stopped");
-        let other = Job::new(2);
+        let at = Instant::now();
+        let job = Capture::new(1, Mode::Short, at);
+        assert_eq!(job.poll(|| at), "starting");
+        job.finish("text:Bonjour".to_owned(), at);
+        assert_eq!(job.poll(|| at), "text:Bonjour");
+        assert_eq!(job.poll(|| at), "stopped");
+        let other = Capture::new(2, Mode::Short, at);
         other.cancel();
-        other.finish("text:ne doit pas être retourné".to_owned());
-        assert_eq!(other.poll(), "cancelled");
+        other.finish("text:ne doit pas être retourné".to_owned(), at);
+        assert_eq!(other.poll(|| at), "cancelled");
     }
 }

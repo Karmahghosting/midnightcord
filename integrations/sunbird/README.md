@@ -301,7 +301,7 @@ Avec un SDK qui fournit les requêtes HTTPS bornées avec identification du clie
     .\integrations\sunbird\native-mic-loopback\build.ps1 -OutputDirectory .\dist\sunbird\native
     corepack pnpm buildSunbird --native-mic-loopback-library-url "https://ton-hebergement.example/Midnightcord-Mic-Loopback-x64.dll"
 
-**VoiceDictation** ajoute **Dictée vocale** dans les réglages natifs et près du composeur compatible. Après confirmation, un moteur Microsoft installé sur le PC transcrit jusqu’à dix secondes de dictée à partir du microphone Windows par défaut. Choisis une langue installée ou garde celle par défaut. La fenêtre affiche le texte avant la copie ou l’insertion dans le brouillon du salon d’origine. L’insertion demande le SDK qui expose le brouillon du compte actif. La dictée en continu de Classic reste à porter.
+**VoiceDictation** ajoute **Dictée vocale** dans les réglages natifs et près du composeur compatible. Choisis une langue de reconnaissance Windows installée ou garde celle par défaut. Avec les fenêtres révocables du SDK, choisis une session de dix ou trente secondes avant d’activer le microphone par défaut. **Terminer et relire** ouvre le texte transcrit localement. **Annuler**, fermer la fenêtre ou changer de compte ou de salon arrête la session. Tu peux ensuite copier le texte ou l’insérer dans le brouillon du salon d’origine.
 
     .\integrations\sunbird\native-voice-dictation\build.ps1 -OutputDirectory .\dist\sunbird\native
     corepack pnpm buildSunbird --native-voice-dictation-library-url "https://ton-hebergement.example/Midnightcord-Voice-Dictation-x64.dll"
