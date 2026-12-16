@@ -146,6 +146,88 @@ function historyResponse(page, status = 200) {
     return { ok: status === 200, status, text() { return JSON.stringify(page); } };
 }
 
+test("opt-in reply context uses only older rows from the exact exported private conversation", async t => {
+    const f = fixture(t);
+    const first = f.controls.insertMessage(1, "Exemple <script>\n" + "x".repeat(200), { author: { global_name: "Alice <b>" } });
+    const masked = f.controls.insertMessage(2, "||spoiler-never-export||");
+    const deleted = f.controls.insertMessage(3, "deleted-never-export", { deleted: true });
+    const foreign = f.controls.insertMessage(4, "foreign-never-export", {}, otherChannel);
+    const reference = { type: 0, message_id: first, channel_id: channel };
+    const ordinary = f.controls.insertMessage(5, "Réponse explicite", {
+        type: 19, message_reference: { ...reference, guild_id: null }, referenced_message: { content: "nested-never-export" }
+    });
+    const omitted = f.controls.insertMessage(6, "Champ salon absent", { type: 19, message_reference: { message_id: first } });
+    const replyToMasked = f.controls.insertMessage(7, "Réponse au texte masqué", {
+        type: 19, message_reference: { ...reference, message_id: masked }
+    });
+    const unknown = remoteMessage(900).id;
+    const future = remoteMessage(30).id;
+    const unlinked = [
+        { type: 0, message_reference: reference },
+        { type: 19, message_reference: { ...reference, type: 1 } },
+        { type: 19, message_reference: { ...reference, type: null } },
+        { type: 19, message_reference: { ...reference, type: "0" } },
+        { type: 19, message_reference: { ...reference, message_id: foreign, channel_id: otherChannel } },
+        { type: 19, message_reference: { ...reference, channel_id: null } },
+        { type: 19, message_reference: { ...reference, guild_id: guild } },
+        { type: 19, message_reference: { ...reference, message_id: deleted } },
+        { type: 19, message_reference: { ...reference, message_id: unknown } },
+        { type: 19, message_reference: { ...reference, message_id: future } },
+        { type: 19, referenced_message: { id: first, content: "nested-never-export" } }
+    ].map((details, index) => f.controls.insertMessage(8 + index, `Autre message ${index}`, details));
+    const self = f.controls.insertMessage(21, "Autoréférence", { type: 19, message_reference: { ...reference, message_id: remoteMessage(21).id } });
+    f.controls.insertMessage(30, "Message ultérieur");
+
+    assert.equal(f.schema.exportDmReplyContext.default, false);
+    await f.run({ options: { format: "json" } });
+    assert.doesNotMatch(f.saved[0].copied.toString(), /referencedMessage|replyId/u);
+    f.toggle("exportDmReplyContext", true);
+    for (const format of ["json", "txt", "md", "html", "csv"]) {
+        await f.run({ options: { format } });
+        const output = f.saved.at(-1).copied.toString();
+        assert.match(f.opened.at(-1).text, /réponses aux messages présents dans cet export/u);
+        assert.doesNotMatch(f.opened.at(-1).text, /Alice|script|Réponse explicite/u);
+        assert.doesNotMatch(output, /replyId|never-export/u);
+        if (format === "json") {
+            const rows = new Map(JSON.parse(output).messages.map(row => [row.id, row]));
+            const reply = rows.get(ordinary).referencedMessage;
+            assert.deepEqual(reply, { id: first, authorName: "Alice <b>", content: "Exemple <script> " + "x".repeat(142) + "…" });
+            assert.deepEqual(rows.get(omitted).referencedMessage, reply);
+            assert.deepEqual(rows.get(replyToMasked).referencedMessage,
+                { id: masked, authorName: "Élodie", content: "[message contenant un spoiler masqué]" });
+            for (const id of [...unlinked, self]) assert.equal(rows.get(id).referencedMessage, undefined);
+        } else if (format === "csv") {
+            assert.ok(output.startsWith("ID,Timestamp,AuthorName,Content,ReplyTo\r\n"));
+            assert.ok(output.split("\r\n").find(line => line.startsWith(`"${ordinary}"`)).endsWith(`,"${first}"`));
+            assert.ok(output.split("\r\n").find(line => line.startsWith(`"${self}"`)).endsWith(',""'));
+        } else if (format === "html") {
+            assert.match(output, /Réponse à Alice &lt;b&gt; · Exemple &lt;script&gt;/u);
+            assert.doesNotMatch(output, /<script>/u);
+        } else {
+            assert.match(output, /Réponse à Alice <b> · Exemple <script>/u);
+        }
+        assert.ok(f.saved.at(-1).handed.every(byte => byte === 0));
+    }
+    assert.equal(f.queries.length, 12, "each export only reads its confirmation snapshot and its recheck");
+    assert.deepEqual(f.historyReads, []);
+});
+
+test("an edited cached reply relationship invalidates the previously confirmed export", async t => {
+    let otherParent;
+    const f = fixture(t, { choose(controls) {
+        controls.insertMessage(3, "Same reply", { type: 19, message_reference: { message_id: otherParent } });
+        return 0;
+    } });
+    const parent = f.controls.insertMessage(1, "Même auteur, même texte");
+    otherParent = f.controls.insertMessage(2, "Même auteur, même texte");
+    f.controls.insertMessage(3, "Same reply", { type: 19, message_reference: { message_id: parent } });
+    f.toggle("exportDmReplyContext", true);
+    await f.run({ options: { format: "json" } });
+    assert.equal(f.queries.length, 2);
+    assert.deepEqual(f.saved, []);
+    assert.match(f.replies.at(-1), /contenu en cache a changé/u);
+});
+
 test("the native history export reads older pages with the exact owning account and saves each confirmed tranche", async t => {
     const messages = Array.from({ length: 503 }, (_, index) => remoteMessage(503 - index));
     messages[2].content = "||this spoiler stays private||";
@@ -184,6 +266,34 @@ test("the native history export reads older pages with the exact owning account 
         "Lire cet historique", "Continuer vers l’enregistrement", "Charger la tranche précédente", "Continuer vers l’enregistrement"
     ]);
     assert.ok(f.saved.every(file => file.handed.every(byte => byte === 0)));
+});
+
+test("history resolves reply context across existing verified pages within one tranche and never between exports", async t => {
+    const messages = Array.from({ length: 501 }, (_, index) => remoteMessage(501 - index));
+    messages[0] = remoteMessage(501, { type: 19, message_reference: { message_id: remoteMessage(400).id, type: 0 },
+        referenced_message: { content: "nested-never-export" } });
+    messages[1] = remoteMessage(500, { type: 19, message_reference: { message_id: remoteMessage(1).id, channel_id: channel } });
+    messages[2] = remoteMessage(499, { type: 19, message_reference: { message_id: remoteMessage(400).id, channel_id: otherChannel } });
+    const f = fixture(t, {
+        native: true, withCommands: false, pickFormat: () => 1,
+        getHistory(path) {
+            const before = new URL("https://fixture.invalid" + path).searchParams.get("before");
+            return historyResponse(messages.filter(message => !before || message.id < before).slice(0, 100));
+        }
+    });
+    f.toggle("exportDmReplyContext", true);
+    f.schema.exportDmHistoryOpen.onPress();
+    await setImmediate();
+    assert.equal(f.historyReads.length, 6, "reply context does not trigger an extra request");
+    assert.equal(f.saved.length, 2);
+    const files = f.saved.map(file => JSON.parse(file.copied.toString()));
+    assert.deepEqual(files[0].messages.at(-1).referencedMessage, {
+        id: remoteMessage(400).id, authorName: "test", content: "Cloud fixture 400"
+    });
+    assert.equal(files[0].messages.at(-2).referencedMessage, undefined);
+    assert.equal(files[0].messages.at(-3).referencedMessage, undefined);
+    assert.equal(files[1].messages.length, 1);
+    assert.doesNotMatch(f.saved[0].copied.toString(), /nested-never-export|replyId/u);
 });
 
 test("history needs a verified private channel and explicit consent before any Discord request", async t => {

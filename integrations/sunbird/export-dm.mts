@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, formatSunbirdExportDmMetadata, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
+import { formatSunbirdExportDmAttachments, formatSunbirdExportDmExtra, formatSunbirdExportDmMetadata, formatSunbirdExportDmReply, isSunbirdExportDmExtraFormat, sunbirdExportDmExtraChoices,
     type SunbirdExportDmAttachment, type SunbirdExportDmExtraFormat, type SunbirdExportDmReaction, type SunbirdExportDmRow } from "./export-dm-formats.mts";
 import { logCacheDocument, logScopeArgs, nonVisibleLogMessageFlags, verifiedPrivateLogChannel, verifyMessageLogScope } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
@@ -11,12 +11,13 @@ type Place = { channelId?: string | null; guildId?: string | null; currentUserId
 type Selection = { channel: string; account: string; };
 type CacheRow = {
     id?: unknown; channel?: unknown; author?: unknown; content?: unknown; attachments?: unknown;
-    reactions?: unknown; editedAt?: unknown; pinned?: unknown;
+    reactions?: unknown; editedAt?: unknown; pinned?: unknown; replyId?: unknown;
 };
+type ExportCandidate = SunbirdExportDmRow & { replyId?: string; };
 type DiscordMessage = Record<string, unknown> & { id: string; channel_id: string; };
 type DiscordResponse = { ok: boolean; status: number; text(): string; };
 type ExportSource = "local-cache" | "discord-history";
-type ExtraFields = { attachments: boolean; reactions: boolean; messageDetails: boolean; };
+type ExtraFields = { attachments: boolean; reactions: boolean; messageDetails: boolean; replies: boolean; };
 type Format = "txt" | "json" | SunbirdExportDmExtraFormat;
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 type Context = { currentUserId: string | null; channelId: string | null; options?: { format?: unknown; }; reply(text: string): void; };
@@ -29,12 +30,13 @@ interface Host {
         exportDmAttachmentInfo: Switch;
         exportDmReactions: Switch;
         exportDmMessageDetails: Switch;
+        exportDmReplyContext: Switch;
         exportDmOpen?: { type: "button"; title: string; onPress(): void; };
         exportDmHistoryOpen?: { type: "button"; title: string; onPress(): void; };
         exportDmHeaderButton?: Switch;
     }): {
         readonly exportDmEnabled: boolean; readonly exportDmAttachmentInfo: boolean; readonly exportDmHeaderButton?: boolean;
-        readonly exportDmReactions: boolean; readonly exportDmMessageDetails: boolean;
+        readonly exportDmReactions: boolean; readonly exportDmMessageDetails: boolean; readonly exportDmReplyContext: boolean;
     }; };
     stores?: { sql<T>(query: string, ...args: string[]): Promise<T[]>; };
     discord?: { getForForeground?(account: string, path: string): Promise<DiscordResponse>; };
@@ -68,7 +70,8 @@ const attachmentLimit = 10;
 const filenameLimit = 120;
 const reactionLimit = 32;
 const reactionNameLimit = 64;
-const detailsFlags = { attachments: 1, reactions: 2, messageDetails: 4 };
+const detailsFlags = { attachments: 1, reactions: 2, messageDetails: 4, replies: 8 };
+const replyExcerptLimit = 160;
 const byteLimit = 2 * 1024 * 1024;
 const historyByteLimit = 8 * 1024 * 1024;
 const discordEpochMs = 1_420_070_400_000;
@@ -124,7 +127,17 @@ SELECT LTRIM(SUBSTR(k, 22), '0') AS id,
     CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.messageDetails}) <> 0 AND json_type(doc, '$.edited_timestamp') = 'text'
         AND LENGTH(CAST(json_extract(doc, '$.edited_timestamp') AS BLOB)) BETWEEN 20 AND 32 THEN json_extract(doc, '$.edited_timestamp') END AS editedAt,
     CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.messageDetails}) <> 0 AND json_type(doc, '$.pinned') IN ('true', 'false')
-        THEN json_extract(doc, '$.pinned') END AS pinned
+        THEN json_extract(doc, '$.pinned') END AS pinned,
+    CASE WHEN (CAST(?6 AS INTEGER) & ${detailsFlags.replies}) <> 0 AND json_extract(doc, '$.type') = 19
+        AND json_type(doc, '$.message_reference') = 'object'
+        AND (json_type(doc, '$.message_reference.type') IS NULL OR (json_type(doc, '$.message_reference.type') = 'integer'
+            AND json_extract(doc, '$.message_reference.type') = 0))
+        AND (json_type(doc, '$.message_reference.channel_id') IS NULL OR (json_type(doc, '$.message_reference.channel_id') = 'text'
+            AND json_extract(doc, '$.message_reference.channel_id') = ?3))
+        AND COALESCE(json_type(doc, '$.message_reference.guild_id'), 'null') = 'null'
+        AND json_type(doc, '$.message_reference.message_id') = 'text'
+        AND LENGTH(CAST(json_extract(doc, '$.message_reference.message_id') AS BLOB)) BETWEEN 17 AND 20
+        THEN json_extract(doc, '$.message_reference.message_id') END AS replyId
 FROM recent
 WHERE CAST(json_extract(doc, '$.id') AS TEXT) = LTRIM(SUBSTR(k, 22), '0')
     AND CAST(json_extract(doc, '$.channel_id') AS TEXT) = ?3
@@ -239,6 +252,14 @@ function projectedList(value: unknown, limit: number, project: (row: Record<stri
     }));
 }
 
+function remoteReplyId(message: DiscordMessage) {
+    if (message.type !== 19) return;
+    const reference = object(message.message_reference);
+    if (reference && (reference.type === undefined || reference.type === 0)
+        && (reference.channel_id === undefined || reference.channel_id === message.channel_id)
+        && reference.guild_id == null && isSnowflake(reference.message_id)) return reference.message_id;
+}
+
 function remoteCacheRow(message: DiscordMessage, fields: ExtraFields): CacheRow | undefined {
     const { flags, pinned, content } = message;
     if (message.guild_id != null || (message.channel_type != null && message.channel_type !== 1 && message.channel_type !== 3)
@@ -268,12 +289,13 @@ function remoteCacheRow(message: DiscordMessage, fields: ExtraFields): CacheRow 
     return {
         id: message.id, channel: message.channel_id, author: author?.global_name ?? author?.username,
         content, attachments, reactions, editedAt: fields.messageDetails ? message.edited_timestamp : undefined,
-        pinned: fields.messageDetails && typeof pinned === "boolean" ? Number(pinned) : undefined
+        pinned: fields.messageDetails && typeof pinned === "boolean" ? Number(pinned) : undefined,
+        replyId: fields.replies ? remoteReplyId(message) : undefined
     };
 }
 
-function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): SunbirdExportDmRow[] {
-    const messages = new Map<string, SunbirdExportDmRow>();
+function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): ExportCandidate[] {
+    const messages = new Map<string, ExportCandidate>();
     for (const row of rows.slice(0, rowLimit)) {
         if (!isSnowflake(row?.id) || row.channel !== channel || typeof row.content !== "string" || row.content.length > contentLimit * 2
             || messages.has(row.id)) continue;
@@ -285,15 +307,27 @@ function exportRows(rows: CacheRow[], channel: string, fields: ExtraFields): Sun
         const reactions = fields.reactions && visible ? readReactions(row.reactions) : [];
         const editedAt = fields.messageDetails && visible ? editedTimestamp(row.editedAt, date) : undefined;
         const pinned = fields.messageDetails && visible && (row.pinned === 0 || row.pinned === 1) ? row.pinned === 1 : undefined;
+        const replyId = fields.replies && visible && isSnowflake(row.replyId) && compareSnowflakes(row.replyId, row.id) < 0 ? row.replyId : undefined;
         const author = typeof row.author === "string" && row.author.length <= 160
             ? safeText(row.author).replace(/\s+/gu, " ") : "";
         messages.set(row.id, {
             id: row.id, timestamp: date.toISOString(), author: author || "Auteur Discord", content,
             ...(attachments.length && { attachments }), ...(reactions.length && { reactions }),
-            ...(editedAt !== undefined && { editedAt }), ...(pinned !== undefined && { pinned })
+            ...(editedAt !== undefined && { editedAt }), ...(pinned !== undefined && { pinned }), ...(replyId && { replyId })
         });
     }
     return [...messages.values()].sort((left, right) => compareSnowflakes(left.id, right.id));
+}
+
+function resolveExportReplies(rows: readonly ExportCandidate[]): SunbirdExportDmRow[] {
+    const byId = new Map(rows.map(row => [row.id, row]));
+    return rows.map(({ replyId, ...row }) => {
+        const parent = replyId ? byId.get(replyId) : undefined;
+        if (!parent) return row;
+        const characters = Array.from(parent.content.replace(/\s+/gu, " "));
+        const content = characters.length > replyExcerptLimit ? characters.slice(0, replyExcerptLimit - 1).join("") + "…" : characters.join("");
+        return { ...row, referencedMessage: { id: parent.id, authorName: parent.author, content } };
+    });
 }
 
 function encodeUtf8(text: string, limit: number) {
@@ -315,8 +349,9 @@ function formatExport(messages: SunbirdExportDmRow[], format: Format, channelId:
     const heading = "Export de messages privés " + (source === "local-cache" ? "en cache" : "depuis Discord");
     if (format !== "txt") return formatSunbirdExportDmExtra(messages, format, timestamp, heading);
     return [`${heading} · ${timestamp}`, ...messages.map(row => {
-        const { timestamp, author, content, attachments } = row;
-        const body = [content, formatSunbirdExportDmAttachments(attachments), formatSunbirdExportDmMetadata(row)].filter(Boolean).join("\n");
+        const { timestamp, author, content, attachments, referencedMessage } = row;
+        const body = [formatSunbirdExportDmReply(referencedMessage), content, formatSunbirdExportDmAttachments(attachments),
+            formatSunbirdExportDmMetadata(row)].filter(Boolean).join("\n");
         return `[${timestamp}] ${author}\n  ${body.replaceAll("\n", "\n  ")}`;
     })].join("\n\n") + "\n";
 }
@@ -355,6 +390,10 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
         },
         exportDmMessageDetails: {
             type: "switch", title: "Inclure les dates de modification et l’état d’épinglage dans les exports DM", default: defaults.includeMessageDetails === true,
+            onChange() { revision++; }
+        },
+        exportDmReplyContext: {
+            type: "switch", title: "Inclure le contexte des réponses dans les exports DM", default: false,
             onChange() { revision++; }
         },
         ...(nativeChoose && { exportDmOpen: { type: "button", title: "Choisir un format d’export DM", onPress: openNative } }),
@@ -416,10 +455,11 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
         const fields = {
             attachments: settings.exportDmAttachmentInfo === true,
             reactions: settings.exportDmReactions === true,
-            messageDetails: settings.exportDmMessageDetails === true
+            messageDetails: settings.exportDmMessageDetails === true,
+            replies: settings.exportDmReplyContext === true
         };
         const flag = String((fields.attachments ? detailsFlags.attachments : 0) | (fields.reactions ? detailsFlags.reactions : 0)
-            | (fields.messageDetails ? detailsFlags.messageDetails : 0));
+            | (fields.messageDetails ? detailsFlags.messageDetails : 0) | (fields.replies ? detailsFlags.replies : 0));
         const current = () => {
             const next = foreground();
             return expected === revision && settings.exportDmEnabled && next?.account === selected.account && next.channel === selected.channel;
@@ -430,7 +470,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
             if (!args) return;
             const raw = await read<CacheRow>(cachedDmSql, ...args, selected.channel.padStart(20, "0"), flag);
             if (!current()) return;
-            return exportRows(raw, selected.channel, fields);
+            return resolveExportReplies(exportRows(raw, selected.channel, fields));
         };
         async function save(messages: SunbirdExportDmRow[], format: Format, source: ExportSource, before?: string) {
             const timestamp = new Date(now()).toISOString();
@@ -471,7 +511,7 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
                 });
                 if (pick !== 0 || !current()) return;
                 const start = before;
-                const messages: SunbirdExportDmRow[] = [];
+                const candidates: ExportCandidate[] = [];
                 for (let loaded = 0; loaded < historyBatch; loaded += rowLimit) {
                     if (!await canRead()) return;
                     const path = `/channels/${selected.channel}/messages?limit=${rowLimit}` + (before ? `&before=${before}` : "");
@@ -481,17 +521,18 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
                     if (!response.ok || response.status !== 200) return report("Impossible de lire l’historique de ce DM dans Discord.");
                     const page = decodeDiscordPage(response.text(), selected.channel, before);
                     const rows = page.flatMap(message => remoteCacheRow(message, fields) ?? []);
-                    messages.push(...exportRows(rows, selected.channel, fields));
+                    candidates.push(...exportRows(rows, selected.channel, fields));
                     before = page.at(-1)?.id ?? before;
                     finished = page.length < rowLimit;
                     if (finished) break;
                 }
                 if (!await canRead()) return;
-                if (!messages.length) {
+                if (!candidates.length) {
                     report(finished ? "Aucun autre message exportable dans ce DM." : "Cette tranche ne contient aucun message exportable.");
                     continue;
                 }
-                messages.sort((left, right) => compareSnowflakes(left.id, right.id));
+                candidates.sort((left, right) => compareSnowflakes(left.id, right.id));
+                const messages = resolveExportReplies(candidates);
                 const count = messages.length;
                 const ready = await confirm({
                     title: historyTitle,
@@ -524,13 +565,15 @@ export function registerExportDm(host: Host, defaults: { enabled?: boolean; incl
                 ? "\nLes totaux de réactions en cache sont inclus." : "";
             const detailsSummary = messages.some(row => row.editedAt !== undefined || row.pinned !== undefined)
                 ? "\nLes dates de modification et l’épinglage connus sont inclus." : "";
+            const replySummary = messages.some(row => row.referencedMessage)
+                ? "\nLes réponses aux messages présents dans cet export sont incluses." : "";
             const type = mediaSummary ? "" : " texte";
             const summary = messages.length === 1 ? `1 message${type} du DM ouvert sera exporté` : `${messages.length} messages${type} du DM ouvert seront exportés`;
             const pick = await confirm({
                 title,
                 text: `${summary} en ${format.toUpperCase()}.\n`
                     + "L’export couvre le cache récent et masque les messages contenant des spoilers ou des données sensibles détectées."
-                    + mediaSummary + reactionSummary + detailsSummary,
+                    + mediaSummary + reactionSummary + detailsSummary + replySummary,
                 options: ["Continuer vers l’enregistrement", "Annuler"]
             });
             if (pick !== 0 || !current()) return;

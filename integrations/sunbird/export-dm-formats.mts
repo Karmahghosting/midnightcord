@@ -4,9 +4,10 @@ export type SunbirdExportDmExtraFormat = "csv" | "md" | "html";
 
 export type SunbirdExportDmAttachment = { filename: string; size: number; };
 export type SunbirdExportDmReaction = { emoji: string; count: number; };
+export type SunbirdExportDmReply = { id: string; authorName: string; content: string; };
 export type SunbirdExportDmRow = {
     id: string; timestamp: string; author: string; content: string; attachments?: readonly SunbirdExportDmAttachment[];
-    reactions?: readonly SunbirdExportDmReaction[]; editedAt?: string; pinned?: boolean;
+    reactions?: readonly SunbirdExportDmReaction[]; editedAt?: string; pinned?: boolean; referencedMessage?: SunbirdExportDmReply;
 };
 
 export const sunbirdExportDmExtraChoices = [
@@ -36,6 +37,11 @@ export function formatSunbirdExportDmAttachments(attachments: readonly SunbirdEx
     return attachments?.map(({ filename, size }) => `Pièce jointe · ${filename} (${size} octets)`).join("\n") ?? "";
 }
 
+export function formatSunbirdExportDmReply(reply: SunbirdExportDmReply | undefined) {
+    if (!reply) return "";
+    return `Réponse à ${reply.authorName}` + (reply.content ? ` · ${reply.content}` : "");
+}
+
 function reactionCounts(reactions: readonly SunbirdExportDmReaction[] | undefined) {
     return reactions?.map(({ emoji, count }) => `${emoji} × ${count}`).join(" · ") ?? "";
 }
@@ -53,18 +59,21 @@ function formatCsv(messages: readonly SunbirdExportDmRow[]) {
     const includeReactions = messages.some(row => row.reactions?.length);
     const includeEdited = messages.some(row => row.editedAt);
     const includePinned = messages.some(row => row.pinned !== undefined);
+    const includeReplies = messages.some(row => row.referencedMessage);
     const headings = ["ID", "Timestamp", "AuthorName", "Content"];
     if (includeAttachments) headings.push("Attachments");
     if (includeEdited) headings.push("EditedAt");
     if (includePinned) headings.push("Pinned");
     if (includeReactions) headings.push("Reactions");
+    if (includeReplies) headings.push("ReplyTo");
     const rows = [headings.join(",")];
-    for (const { id, timestamp, author, content, attachments, editedAt, pinned, reactions } of messages) {
+    for (const { id, timestamp, author, content, attachments, editedAt, pinned, reactions, referencedMessage } of messages) {
         const cells = [id, timestamp, author, content];
         if (includeAttachments) cells.push(formatSunbirdExportDmAttachments(attachments));
         if (includeEdited) cells.push(editedAt ?? "");
         if (includePinned) cells.push(pinned === undefined ? "" : pinned ? "yes" : "no");
         if (includeReactions) cells.push(reactionCounts(reactions));
+        if (includeReplies) cells.push(referencedMessage?.id ?? "");
         rows.push(cells.map(csvCell).join(","));
     }
     return rows.join("\r\n") + "\r\n";
@@ -89,11 +98,13 @@ function countText(count: number) {
 function formatMarkdown(messages: readonly SunbirdExportDmRow[], exportedAt: string, title: string) {
     const lines = [`# ${title}`, "", `Exporté le ${inlineCode(exportedAt)} · ${countText(messages.length)}`, ""];
     for (const row of messages) {
-        const { author, timestamp, content, attachments } = row;
+        const { author, timestamp, content, attachments, referencedMessage } = row;
         const body = [content.replace(/\r\n?/gu, "\n"), formatSunbirdExportDmAttachments(attachments), formatSunbirdExportDmMetadata(row)]
             .filter(Boolean).join("\n\n");
         const fence = backticks(body, 3);
-        lines.push(`## ${inlineCode(author)} · ${inlineCode(timestamp)}`, "", fence, body, fence, "");
+        lines.push(`## ${inlineCode(author)} · ${inlineCode(timestamp)}`, "");
+        if (referencedMessage) lines.push(`> ${inlineCode(formatSunbirdExportDmReply(referencedMessage))}`, "");
+        lines.push(fence, body, fence, "");
     }
     return lines.join("\n");
 }
@@ -105,10 +116,12 @@ function time(value: string) {
 
 function formatHtml(messages: readonly SunbirdExportDmRow[], exportedAt: string, title: string) {
     const entries = messages.map(row => {
-        const { author, timestamp, content, attachments } = row;
+        const { author, timestamp, content, attachments, referencedMessage } = row;
+        const reply = formatSunbirdExportDmReply(referencedMessage);
         const media = formatSunbirdExportDmAttachments(attachments);
         const metadata = formatSunbirdExportDmMetadata(row);
         return `<li><article><h2>${htmlText(author)}</h2><p class="date">${time(timestamp)}</p>`
+            + (reply ? `<p class="message">${htmlText(reply)}</p>` : "")
             + (content ? `<p class="message">${htmlText(content)}</p>` : "")
             + (media ? `<p class="message">${htmlText(media)}</p>` : "")
             + (metadata ? `<p class="message">${htmlText(metadata)}</p>` : "")
