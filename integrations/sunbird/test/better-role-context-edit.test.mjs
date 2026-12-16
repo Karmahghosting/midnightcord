@@ -24,7 +24,7 @@ const colors = (value, secondary = null, tertiary = null) => ({ primary_color: v
 const role = (id, name, overrides = {}) => ({ id, name, position: 1, permissions: "0", managed: false, colors: colors(0x334455), ...overrides });
 const response = (value, status = 200) => ({ ok: status === 200, status, text: () => JSON.stringify(value) });
 
-function fixture({ input = true, canWrite = true } = {}) {
+function fixture({ input = true, canWrite = true, canPatch } = {}) {
     const place = { currentUserId: account, guildId, channelId };
     const catalog = [
         role(guildId, "@everyone", { position: 0 }),
@@ -48,6 +48,7 @@ function fixture({ input = true, canWrite = true } = {}) {
                 if (path === memberPath) return response(state.member);
                 return response({}, 404);
             },
+            ...(canPatch && { canPatchForForeground: canPatch }),
             patchForForeground: canWrite ? async (id, path, body) => {
                 writes.push([id, path, structuredClone(body)]);
                 if (hooks.write) return hooks.write(id, path, body);
@@ -102,6 +103,17 @@ function fixture({ input = true, canWrite = true } = {}) {
         }
     };
 }
+
+test("a host limited to global profile writes still shows role colors without editing controls", async () => {
+    const f = fixture({ canPatch: path => path === "/users/@me" });
+    await f.open();
+    assert.ok(!f.labels().includes("Modifier un rôle"));
+    await f.press("Guide");
+    assert.ok(f.labels().includes("Copier #334455"));
+    assert.ok(!f.labels().includes("Modifier ce rôle"));
+    assert.deepEqual(f.queries, [[account, rolesPath]]);
+    assert.deepEqual(f.writes, []);
+});
 
 test("previews an exact current name and writes only the confirmed role name once", async () => {
     const f = fixture();

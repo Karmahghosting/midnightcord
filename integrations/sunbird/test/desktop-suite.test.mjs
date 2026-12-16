@@ -18,7 +18,7 @@ async function startFixture(entry, {
     native = false, fetch, fetchBytes, fetchLoopback, chooseLocalFile, chooseLocalFiles, saveLocalFile, storage, installedVersion,
     requestSidecarRead, requestSidecarWrite, spotify, themes, nativeMedia, nativeMic, nativeDictation, supportsFetchBytesUserAgent, supportsDiscordBannerBytes,
     nativeBridge, nativePageInput, visibleVoiceRows = false, commandsAvailable = true,
-    onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
+    onSend, cacheUi, readStore, scopedDiscordRead, scopedDiscordPatch, canPatchForForeground, replyDrafts, voiceUpdates = false, nativeShortcuts = false,
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
@@ -149,6 +149,7 @@ async function startFixture(entry, {
                 return scopedDiscordRead(...args);
             },
             ...(scopedDiscordPatch && { patchForForeground: scopedDiscordPatch }),
+            ...(canPatchForForeground && { canPatchForForeground }),
             ...(cacheUi && { reactingUsers: nativeReactionUsers ?? (async () => {
                 assert.fail("The fixture must not read reactions without a choice");
             }) }),
@@ -1219,6 +1220,62 @@ test("Cloud and Teams GIF remain usable through native settings without local co
     const form = f.privatePages.at(-1);
     assert.notEqual(form, teams);
     assert.ok(form.sections.some(section => section.type === "input"));
+});
+
+test("profile tools are available through the desktop catalogue and respect its native switches", async () => {
+    const guildId = "323456789012345678";
+    const channelId = "223456789012345678";
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        nativePageInput: true,
+        foregroundUser: () => account,
+        storage: new Map(),
+        initialPreferences: { ProfileSets: { enabled: true }, FastPFP: { enabled: false } },
+        canPatchForForeground: path => path === "/users/@me",
+        chooseLocalFile() { assert.fail("A revoked profile view cannot open a file"); },
+        fetchBytes() { assert.fail("A settings change cannot fetch an attachment"); },
+        scopedDiscordRead() { assert.fail("A settings change cannot read Discord"); },
+        scopedDiscordPatch() { assert.fail("A settings change cannot update Discord"); }
+    });
+    const catalog = () => f.privatePages.at(-1);
+    function search(text) { catalog().sections.find(section => section.type === "input").onSubmit(text); }
+    function button(label) {
+        const found = catalog().sections.flatMap(section => section.buttons ?? []).find(row => row.label === label);
+        assert.ok(found, label);
+        return found;
+    }
+    f.descriptor.midnightcordPlugins.onPress();
+    search("ProfileSets");
+    button("Désactiver ProfileSets").onPress();
+    assert.equal(f.values.profileSetsEnabled, false);
+    const count = f.privatePages.length;
+    f.descriptor.profileSetsOpen.onPress();
+    assert.equal(f.privatePages.length, count);
+    button("Activer ProfileSets").onPress();
+    f.descriptor.profileSetsOpen.onPress();
+    assert.equal(catalog().title, "Profils d’images enregistrés");
+    const staleImport = button("Importer des profils Classic");
+    f.values.profileSetsEnabled = false;
+    f.descriptor.profileSetsEnabled.onChange(false);
+    staleImport.onPress();
+
+    const messageId = "423456789012345678";
+    const context = { currentUserId: account, channelId, guildId, messageId, message: {
+        id: messageId, channel_id: channelId, guild_id: guildId,
+        attachments: [{ id: "523456789012345678", filename: "image.png", content_type: "image/png",
+            size: 64, width: 1, height: 1, url: "https://cdn.discordapp.com/attachments/" + channelId
+                + "/523456789012345678/image.png?ex=60a6de55&is=60a6dd55&hm=" + "d".repeat(64) }]
+    } };
+    const fast = f.messageActions.find(row => row.label === "Utiliser une image sur mon profil");
+    assert.ok(fast);
+    assert.equal(fast.visible(context), false);
+    f.descriptor.midnightcordPlugins.onPress();
+    search("FastPFP");
+    button("Activer FastPFP").onPress();
+    assert.equal(f.values.fastPfpEnabled, true);
+    assert.equal(fast.visible(context), true);
+    button("Désactiver FastPFP").onPress();
+    assert.equal(fast.visible(context), false);
 });
 
 test("FriendCodes registers the native settings and loads only the current account’s friend codes on request", async () => {

@@ -9,6 +9,7 @@ import {
     maxProfileSetsFileBytes, maxProfileSetsNameLength, maxProfileSetsPresets, normalizeProfileSetsName,
     profileSetsNameKey, readClassicProfileSets, validateProfileSetsImage
 } from "./profile-sets-import.mts";
+import { allowsForegroundPatch } from "./command-account.mts";
 import type { ProfileSetsHost, ProfileSetsPage, ProfileSetsResponse } from "./profile-sets.mts";
 
 type Field = "nick" | "bio" | "avatar" | "banner";
@@ -107,12 +108,12 @@ function samePreset(left: Preset | undefined, right: Preset) {
 
 export function serverProfileSets(host: ProfileSetsHost, account: () => string | undefined, closeGlobalPage: () => boolean) {
     const { discord, storage, ui } = host;
-    if (typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
+    if (typeof discord?.getForForeground !== "function"
         || typeof storage?.get !== "function" || typeof storage.set !== "function" || typeof ui.currentPlace !== "function"
         || ui.supportsRevocablePageOnClose !== true || typeof ui.openRevocablePage !== "function"
         || typeof ui.chooseLocalFile !== "function" || typeof ui.showSheet !== "function") return;
     const get = discord.getForForeground.bind(discord);
-    const patch = discord.patchForForeground.bind(discord);
+    const patch = discord.patchForForeground?.bind(discord);
     const storageGet = storage.get.bind(storage);
     const save = storage.set.bind(storage);
     const confirm = ui.showSheet.bind(ui);
@@ -170,6 +171,8 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
         return get(scope.account, "/users/@me/guilds/" + scope.guild + "/member").then(result => readMember(result, scope));
     }
 
+    function memberPath(scope: Scope) { return "/guilds/" + scope.guild + "/members/@me"; }
+
     function render(scope: Scope, records: Preset[], item?: Preset, capture = false) {
         close();
         if (!matches(scope)) return;
@@ -187,10 +190,11 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
             sections.push(...available.map(field => ({
                 type: "text" as const, title: labels[field], text: field === "nick" || field === "bio" ? item[field]! : "Image du fichier Classic."
             })));
+            const writable = patch !== undefined && allowsForegroundPatch(discord, memberPath(scope));
             sections.push({ type: "buttons", buttons: [
-                ...(available.length > 1 && patchBody(item, available)
+                ...(writable && available.length > 1 && patchBody(item, available)
                     ? [button("Appliquer tous les champs", () => apply(selected, item, available))] : []),
-                ...available.map(field => button("Appliquer · " + labels[field], () => apply(selected, item, [field]))),
+                ...(writable ? available.map(field => button("Appliquer · " + labels[field], () => apply(selected, item, [field]))) : []),
                 button("Retirer ce profil", () => remove(selected, item), true),
                 button("Retour", () => render(scope, records))
             ] });
@@ -301,8 +305,11 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
     }
 
     function apply(selected: View, item: Preset, requested: Field[]) {
+        if (!patch) return;
         run(selected, async current => {
             const { scope } = selected;
+            const path = memberPath(scope);
+            if (!allowsForegroundPatch(discord, path)) return;
             const stored = find(scope, item);
             const body = stored && patchBody(stored, requested);
             if (!body) return notice("Le profil a changé ou les images doivent être appliquées séparément.");
@@ -317,10 +324,10 @@ export function serverProfileSets(host: ProfileSetsHost, account: () => string |
             if (!current()) return;
             if (!latest || requested.some((field, position) => memberValue(latest, field) !== expected[position])
                 || !find(scope, item)) return notice("Le profil a changé depuis l’aperçu. Rouvre-le avant de l’appliquer.");
-            if (!current()) return;
+            if (!current() || !allowsForegroundPatch(discord, path)) return;
             writing = true;
             let response: ProfileSetsResponse;
-            try { response = await patch(scope.account, "/guilds/" + scope.guild + "/members/@me", body); }
+            try { response = await patch(scope.account, path, body); }
             finally { writing = false; }
             if (!current()) return;
             if (response.status === 429) return notice("Discord limite les changements de profil. Réessaie dans un moment.");

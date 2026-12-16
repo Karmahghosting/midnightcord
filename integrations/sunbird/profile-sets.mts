@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { sunbirdAccountLocation } from "./command-account.mts";
+import { allowsForegroundPatch, sunbirdAccountLocation } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { parseProfileSetsArchive } from "./profile-sets-archive.mts";
 import { serverProfileSets } from "./profile-sets-server.mts";
@@ -28,14 +28,20 @@ type Confirmation = { title: string; text: string; options: string[]; };
 type SaveResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 type SettingsButton = { type: "button"; title: string; onPress(): void; };
+type SettingsSwitch = { type: "switch"; title: string; default: boolean; onChange(): void; };
 
 export interface ProfileSetsHost {
     discord?: {
         foregroundUser?(): string | null;
         getForForeground?(account: string, path: string): Promise<ProfileSetsResponse>;
+        canPatchForForeground?(path: string): boolean;
         patchForForeground?(account: string, path: string, body: Partial<Record<ImageField | "nick" | "bio", string>>): Promise<ProfileSetsResponse>;
     };
-    settings: { define(schema: { profileSetsOpen: SettingsButton; profileSetsServerOpen?: SettingsButton; }): unknown; };
+    settings: { define(schema: {
+        profileSetsEnabled?: SettingsSwitch;
+        profileSetsOpen: SettingsButton;
+        profileSetsServerOpen?: SettingsButton;
+    }): { readonly profileSetsEnabled?: boolean; } | void; };
     storage?: { get(key: string): unknown; set(key: string, value: unknown): void; };
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
     supportsDiscordBannerBytes?: true;
@@ -94,7 +100,7 @@ function mergePresets(existing: ProfileSet[], incoming: ProfileSet[]) {
     return validateProfileSets([...presets.values()]);
 }
 
-export function registerProfileSets(host: ProfileSetsHost) {
+export function registerProfileSets(host: ProfileSetsHost, defaults?: { enabled?: boolean; }) {
     const { discord, storage, ui } = host;
     const accountLocation = sunbirdAccountLocation(host);
     if (typeof storage?.get !== "function" || typeof storage.set !== "function"
@@ -102,7 +108,8 @@ export function registerProfileSets(host: ProfileSetsHost) {
         || typeof ui.openRevocablePage !== "function" || typeof ui.chooseLocalFile !== "function"
         || typeof ui.showSheet !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const get = typeof discord?.getForForeground === "function" ? discord.getForForeground.bind(discord) : undefined;
-    const patch = typeof discord?.patchForForeground === "function" ? discord.patchForForeground.bind(discord) : undefined;
+    const patch = typeof discord?.patchForForeground === "function" && allowsForegroundPatch(discord, path)
+        ? discord.patchForForeground.bind(discord) : undefined;
     const canApply = get !== undefined && patch !== undefined;
     const read = storage.get.bind(storage);
     const save = storage.set.bind(storage);
@@ -123,8 +130,10 @@ export function registerProfileSets(host: ProfileSetsHost) {
     let applying = false;
     let fileDialogOpen = false;
 
+    function enabled() { return defaults === undefined || settings?.profileSetsEnabled === true; }
+
     function account() {
-        if (!active) return;
+        if (!active || !enabled()) return;
         try {
             const id = place()?.currentUserId;
             if (isSnowflake(id) && (expectedAccount === undefined || id === expectedAccount)) return id;
@@ -427,7 +436,7 @@ export function registerProfileSets(host: ProfileSetsHost) {
     }
 
     function applyImages(selected: View, preset: ProfileSet, fields: readonly ImageField[]) {
-        if (!get || !patch) return;
+        if (!get || !patch || !allowsForegroundPatch(discord, path)) return;
         const values = fields.map(field => [field, preset[field]] as const);
         const both = fields.length === 2;
         const invalid = both ? "Les images enregistrées ne peuvent pas être appliquées." : "L’image enregistrée ne peut pas être appliquée.";
@@ -465,6 +474,7 @@ export function registerProfileSets(host: ProfileSetsHost) {
                     if (!stored || values.some(([field, value]) => stored[field] !== value)) {
                         return report("Le profil enregistré a changé. Ouvre-le à nouveau avant de l’appliquer.");
                     }
+                    if (!allowsForegroundPatch(discord, path) || !isCurrent()) return report(invalid);
                     const requested = fields.filter(field => Object.hasOwn(request, field));
                     const response = await patch(owner, path, request);
                     if (!isCurrent()) return;
@@ -491,21 +501,34 @@ export function registerProfileSets(host: ProfileSetsHost) {
         clear();
         return true;
     });
-    host.settings.define({
-        profileSetsOpen: { type: "button", title: "Gérer mes profils d’images", onPress() {
-            if (pending || applying) return;
-            server?.close();
-            const owner = account();
-            if (!owner) return notice("Compte Discord actif indisponible.");
-            try {
-                const presets = readPresets(owner);
-                if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
-                render(owner, presets);
-            } catch { notice("Impossible de relire les profils d’images de ce compte."); }
-        } },
+    function reset() { clear(); server?.close(); }
+
+    function openProfiles() {
+        if (pending || applying || !enabled()) return;
+        server?.close();
+        const owner = account();
+        if (!owner) return notice("Compte Discord actif indisponible.");
+        try {
+            const presets = readPresets(owner);
+            if (!presets) return notice("Impossible de relire les profils d’images de ce compte.");
+            render(owner, presets);
+        } catch { notice("Impossible de relire les profils d’images de ce compte."); }
+    }
+
+    const profileControl = { type: "button" as const, title: "Gérer mes profils d’images", onPress: openProfiles };
+    const settings = host.settings.define({
+        ...(defaults && { profileSetsEnabled: {
+            type: "switch", title: "Activer les profils d’images", default: defaults.enabled === true, onChange: reset
+        } }),
+        profileSetsOpen: profileControl,
         ...(server && { profileSetsServerOpen: server.control })
     });
-    host.onAccountSwitch(owner => { expectedAccount = owner; clear(); server?.close(); });
-    host.onUnload(() => { active = false; clear(); server?.close(); });
-    return { title };
+    host.onAccountSwitch(owner => { expectedAccount = owner; reset(); });
+    host.onUnload(() => { active = false; reset(); });
+    return {
+        title: "ProfileSets", description: "Gère tes profils d’images enregistrés pour le compte actif.",
+        buttons: [profileControl, ...(server ? [server.control] : [])].map(control => ({
+            label: control.title, onPress() { if (enabled()) control.onPress(); }
+        }))
+    };
 }

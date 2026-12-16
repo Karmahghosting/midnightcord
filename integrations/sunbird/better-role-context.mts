@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { allowsForegroundPatch } from "./command-account.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { safeProfileName } from "./save-profile-fields.mts";
 
@@ -27,6 +28,7 @@ type Management = { guildName: string; authority: string; roles: EditableRole[];
 interface Host {
     discord?: {
         getForForeground?(account: string, path: string): Promise<ReadResponse>;
+        canPatchForForeground?(path: string): boolean;
         patchForForeground?(account: string, path: string, body: RoleChange): Promise<ReadResponse>;
     };
     settings: { define(schema: {
@@ -256,6 +258,17 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
         }
     }
 
+    function rolePath(scope: Scope, roleId: string) { return `/guilds/${scope.guild}/roles/${roleId}`; }
+
+    function canEdit(scope: Scope, roleId: string) {
+        return patch !== undefined && allowsForegroundPatch(discord, rolePath(scope, roleId));
+    }
+
+    function canEditRoles(scope: Scope, roles: Role[]) {
+        return patch !== undefined
+            && (typeof discord?.canPatchForForeground !== "function" || roles.some(role => canEdit(scope, role.id)));
+    }
+
     function list(scope: Scope, roles: Role[], index = 0) {
         present(scope, valid => {
             const roleButtons = roles.slice(index, index + pageSize).map(role => ({
@@ -263,7 +276,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                 onPress() { if (valid()) detail(scope, roles, index, role); }
             }));
             const navigation: Button[] = [];
-            if (patch) navigation.push({ label: "Modifier un rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid); } });
+            if (canEditRoles(scope, roles)) navigation.push({ label: "Modifier un rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid); } });
             if (index > 0) navigation.push({ label: "Rôles précédents", onPress() { if (valid()) list(scope, roles, index - pageSize); } });
             if (index + pageSize < roles.length) {
                 navigation.push({ label: "Rôles suivants", onPress() { if (valid()) list(scope, roles, index + pageSize); } });
@@ -285,13 +298,13 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
     }
 
     async function beginEdit(scope: Scope, gallery: Role[], galleryPage: number, valid: () => boolean, roleId?: string) {
-        if (editing || !valid()) return;
+        if (editing || !valid() || (roleId === undefined ? !canEditRoles(scope, gallery) : !canEdit(scope, roleId))) return;
         editing = true;
         try {
             const verified = await readManagement(scope, valid);
             if (!valid()) return;
             if (!verified) return notice(permissionMissing);
-            const proof = verified;
+            const proof = { ...verified, roles: verified.roles.filter(role => canEdit(scope, role.id)) };
             if (!proof.roles.length) return notice("Aucun rôle modifiable sous ton rôle le plus élevé.");
             const back = () => list(scope, gallery, galleryPage);
             function show(index = 0) {
@@ -363,7 +376,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
     }
 
     async function apply(scope: Scope, before: Management, role: EditableRole, change: RoleChange, valid: () => boolean, gallery: () => void) {
-        if (!patch || editing || !valid()) return;
+        if (!patch || editing || !valid() || !canEdit(scope, role.id)) return;
         editing = true;
         let dispatched = false;
         try {
@@ -374,8 +387,9 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                 gallery();
                 return notice("Le rôle ou tes droits ont changé. Ouvre à nouveau la modification pour vérifier les valeurs.");
             }
+            if (!canEdit(scope, role.id) || !valid()) return;
             dispatched = true;
-            const response = await patch(scope.account, `/guilds/${scope.guild}/roles/${role.id}`, change);
+            const response = await patch(scope.account, rolePath(scope, role.id), change);
             if (!valid()) return;
             if (response.status === 403) return notice("Discord refuse la modification de ce rôle avec tes droits actuels.");
             if (response.status === 429) return notice("Discord limite les modifications de rôles. Réessaie plus tard.");
@@ -410,7 +424,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                     sections.push({ type: "image", title: "Icône du rôle", url, width: 128, height: 128 });
                 } else buttons.push({ label: "Voir l’icône", onPress() { if (valid()) detail(scope, roles, index, role, true); } });
             }
-            if (patch) buttons.push({ label: "Modifier ce rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid, role.id); } });
+            if (canEdit(scope, role.id)) buttons.push({ label: "Modifier ce rôle", onPress() { if (valid()) void beginEdit(scope, roles, index, valid, role.id); } });
             buttons.push({ label: "Retour aux rôles", onPress() { if (valid()) list(scope, roles, index); } });
             sections.push({ type: "buttons", buttons });
             return sections;
@@ -428,7 +442,7 @@ export function registerBetterRoleContext(host: Host, defaults: { enabled?: bool
                 return;
             }
             const roles = rolesFrom(response.text(), scope.guild, showIcons);
-            if (!roles || (!roles.length && !patch)) {
+            if (!roles || (!roles.length && !canEditRoles(scope, roles))) {
                 notice(roles ? "Aucune couleur ou icône de rôle disponible pour ce serveur." : unavailable);
                 invalidate();
                 return;

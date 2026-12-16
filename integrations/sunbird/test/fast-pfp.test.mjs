@@ -43,7 +43,7 @@ function later() {
     return { promise, resolve };
 }
 
-function fixture({ enabled = true, capabilities = {} } = {}) {
+function fixture({ enabled = true, capabilities = {}, canPatch } = {}) {
     const values = { fastPfpEnabled: enabled };
     const requests = [], downloads = [], writes = [], views = [], notices = [];
     const controls = {
@@ -57,6 +57,7 @@ function fixture({ enabled = true, capabilities = {} } = {}) {
     const host = {
         discord: {
             getForForeground(owner, path) { requests.push([owner, path]); return Promise.resolve(controls.read()); },
+            ...(canPatch && { canPatchForForeground: canPatch }),
             patchForForeground(owner, path, body) { writes.push([owner, path, body]); return Promise.resolve(controls.write()); }
         },
         fetchBytes(url, options) { downloads.push([url, options]); return Promise.resolve(controls.download()); },
@@ -85,6 +86,23 @@ function fixture({ enabled = true, capabilities = {} } = {}) {
         unload() { unload(); }
     };
 }
+
+test("blocks unsupported profile writes and revokes an open confirmation when the SDK route is disabled", async () => {
+    const unsupported = fixture({ canPatch: () => false });
+    assert.equal(unsupported.action, undefined);
+
+    let allowed = true;
+    const f = fixture({ canPatch: route => allowed && route === "/users/@me" });
+    const confirm = later();
+    f.controls.choose = () => confirm.promise;
+    f.press();
+    assert.equal(f.views.length, 1);
+    allowed = false;
+    confirm.resolve(0);
+    await setImmediate();
+    assert.deepEqual(f.requests, []);
+    assert.deepEqual(f.writes, []);
+});
 
 test("publishes a single validated PNG on the exact active profile after native confirmation", async () => {
     const f = fixture();

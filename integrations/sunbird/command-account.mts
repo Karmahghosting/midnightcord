@@ -24,6 +24,13 @@ export function sunbirdAccountLocation({ discord, ui }: Host): Ui {
     };
 }
 
+export function allowsForegroundPatch(discord: { canPatchForForeground?(path: string): boolean; } | undefined, path: string) {
+    if (!discord) return false;
+    try {
+        return typeof discord.canPatchForForeground !== "function" || discord.canPatchForForeground(path) === true;
+    } catch { return false; }
+}
+
 /** Desktop command contexts can omit the account even with a signed-in window. */
 export function resolveSunbirdCommandAccount(ui: Ui, context: Context): string | null {
     if (typeof ui.currentPlace !== "function") return isSnowflake(context.currentUserId) ? context.currentUserId : null;

@@ -6,6 +6,8 @@
 
 import { base64 } from "@scure/base";
 
+import { allowsForegroundPatch } from "./command-account.mts";
+
 import {
     type DiscordImageCandidate as Candidate, type DiscordImageReply as Response,
     matchesDiscordImage, parseDiscordImageReply as parse, readDiscordAttachedImages, sameDiscordImage as sameImage
@@ -23,6 +25,7 @@ type Selection = { scope: Scope; images: Candidate[]; };
 interface Host {
     discord?: {
         getForForeground?(account: string, path: string): Promise<Response>;
+        canPatchForForeground?(path: string): boolean;
         patchForForeground?(account: string, path: string, body: { avatar?: string; banner?: string; }): Promise<Response>;
     };
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ status: number; body: Uint8Array; }>;
@@ -60,10 +63,10 @@ function sameScope(left: Scope, right: Scope | undefined) {
     return left.account === right?.account && left.channel === right.channel && left.guild === right.guild && left.message === right.message;
 }
 
-export function registerFastPfp(host: Host) {
+export function registerFastPfp(host: Host, defaults: { enabled?: boolean; } = {}) {
     const { discord, ui } = host;
     if (typeof discord?.getForForeground !== "function" || typeof discord.patchForForeground !== "function"
-        || typeof host.fetchBytes !== "function" || typeof ui.currentPlace !== "function"
+        || !allowsForegroundPatch(discord, profilePath) || typeof host.fetchBytes !== "function" || typeof ui.currentPlace !== "function"
         || typeof ui.addMessageAction !== "function" || typeof ui.choose !== "function" || typeof ui.toast !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const get = discord.getForForeground.bind(discord);
@@ -78,13 +81,13 @@ export function registerFastPfp(host: Host) {
     let pending: Scope | undefined;
     let updating: Scope | undefined;
     const settings = host.settings.define({
-        fastPfpEnabled: { type: "switch", default: false, title: "Utiliser une image de message comme avatar ou bannière", onChange: invalidate }
+        fastPfpEnabled: { type: "switch", default: defaults.enabled === true, title: "Utiliser une image de message comme avatar ou bannière", onChange: invalidate }
     });
 
     function invalidate() { offered = undefined; pending = undefined; }
 
     function foreground(message: string): Scope | undefined {
-        if (!loaded || settings.fastPfpEnabled !== true || !isSnowflake(message)) return;
+        if (!loaded || settings.fastPfpEnabled !== true || !allowsForegroundPatch(discord, profilePath) || !isSnowflake(message)) return;
         try {
             const { currentUserId: account, channelId: channel, guildId: guild } = getPlace();
             if (isSnowflake(account) && isSnowflake(channel) && (guild == null || isSnowflake(guild))
@@ -170,4 +173,5 @@ export function registerFastPfp(host: Host) {
     });
     host.onAccountSwitch(account => { trackedAccount = account; invalidate(); });
     host.onUnload(() => { loaded = false; invalidate(); try { removeAction(); } catch { } });
+    return { title: "FastPFP", description: label };
 }

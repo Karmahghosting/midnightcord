@@ -64,6 +64,7 @@ function fixture(options = {}) {
                 gets.push([account, route]);
                 return read(account, route);
             },
+            ...(options.canPatch && { canPatchForForeground: options.canPatch }),
             async patchForForeground(account, route, body) {
                 patches.push([account, route, body]);
                 return update(account, body, route);
@@ -195,6 +196,28 @@ test("imports and exports the Classic server format then applies the exact selec
         nick: "Pseudo de nuit", bio: "Bio de nuit\nDeuxième ligne", avatar: png
     }]]);
     assert.match(f.notices.at(-1), /mis à jour/u);
+});
+
+test("an SDK limited to global profile images keeps server presets local", async () => {
+    const f = fixture({
+        canPatch: route => route === "/users/@me",
+        canExport: true,
+        storage: new Map([[prefix + A, [image]], [guildKey(), [{ name: "Local", nick: "Pseudo" }]]])
+    });
+    f.openServer(guildId);
+    await f.press("Exporter les profils de ce serveur");
+    assert.equal(f.exports.length, 1);
+    await f.press("Local");
+    const actions = f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).map(button => button.label);
+    assert.deepEqual(actions, ["Retirer ce profil", "Retour"]);
+    assert.deepEqual(f.gets, []);
+    assert.deepEqual(f.patches, []);
+    f.open();
+    await f.press("Jour");
+    await f.press("Appliquer l’avatar");
+    assert.deepEqual(f.patches, []);
+    await f.answer(0);
+    assert.deepEqual(f.patches, [[A, "/users/@me", { avatar: png }]]);
 });
 
 test("stale server profiles and a changed account or guild prevent applying an already confirmed preset", async t => {

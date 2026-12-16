@@ -33,6 +33,7 @@ import { registerEventLogsTimeline } from "./event-logs-timeline.mts";
 import { registerExportDm } from "./export-dm.mts";
 import { registerExpressionPreview } from "./expression-preview.mts";
 import { registerFavoriteGifSearch } from "./favorite-gif-search.mts";
+import { registerFastPfp } from "./fast-pfp.mts";
 import { registerFastPing } from "./fast-ping.mts";
 import { registerFindReply } from "./find-reply.mts";
 import { registerFixFileExtensions } from "./fix-file-extensions.mts";
@@ -67,6 +68,7 @@ import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPinDms } from "./pin-dms.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
+import { registerProfileSets } from "./profile-sets.mts";
 import { registerPrivacyShield } from "./privacy-shield.mts";
 import { registerNoReplyMention } from "./no-reply-mention.mts";
 import { registerOpenInApp } from "./open-in-app.mts";
@@ -188,6 +190,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host, preferences.ExpressionCloner), "expressionPreviewEnabled"],
         [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
+        [registerFastPfp(host, preferences.FastPFP), "fastPfpEnabled"],
         [registerFastPing(host, preferences.FastPing), "fastPingEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
         [registerFixFileExtensions(host, preferences.FixFileExtensions), "fixFileExtensionsEnabled"],
@@ -224,6 +227,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [privacyShield?.module, "privacyShieldEnabled"],
+        [registerProfileSets(host, preferences.ProfileSets ?? {}), "profileSetsEnabled"],
         [registerQuickMention(host, preferences.QuickMention), "quickMentionEnabled"],
         [registerQuickReply(host, preferences.QuickReply, noReplyMention?.defaultMention), "quickReplyEnabled"],
         [quietHours?.module, "quietHoursAlertsEnabled"],
