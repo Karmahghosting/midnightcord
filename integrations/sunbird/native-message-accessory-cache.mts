@@ -3,7 +3,7 @@
 import { logCacheDocument, logCacheKey, messageLogCacheRetryMs, nonVisibleLogMessageFlags, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
-type Projection = "header" | "reply" | "body" | "media" | "translation";
+type Projection = "header" | "reply" | "body" | "linkEmbeds" | "media" | "translation";
 type Scope = { accountId: string; channelId: string; guildId: string | null; };
 type Place = { currentUserId?: unknown; channelId?: unknown; guildId?: unknown; };
 type Context = { messageId: string; channelId?: string | null; currentUserId?: string | null; guildId?: string | null; message?: unknown; };
@@ -69,6 +69,11 @@ const mediaEmbeds = "SELECT JSON_GROUP_ARRAY(JSON_OBJECT('type', " + boundedText
     ", 'thumbnail', " + mediaField("thumbnail") + ", 'video', " + mediaField("video") + ")) " +
     "FROM (SELECT value AS item FROM JSON_EACH(source.doc, '$.embeds') WHERE type = 'object' LIMIT 10)";
 
+const embedLink = boundedText("item", "url", 1024);
+const embedLinks = "SELECT JSON_GROUP_ARRAY(" + embedLink + ") " +
+    "FROM (SELECT value AS item FROM JSON_EACH(source.doc, '$.embeds') WHERE type = 'object' LIMIT 10) " +
+    "WHERE TRIM(" + boundedText("item", "title", 1024) + ", CHAR(9, 10, 11, 12, 13, 32, 160)) <> '' AND " + embedLink + " IS NOT NULL";
+
 const headerFields = [
     "'timestamp', " + boundedText("source.doc", "timestamp", 64),
     "'edited_timestamp', " + boundedText("source.doc", "edited_timestamp", 64),
@@ -116,10 +121,13 @@ const parent = "CASE WHEN COALESCE(JSON_EXTRACT(source.doc, '$.type'), -1) <> 19
     " WHEN EXISTS (SELECT 1 FROM messages WHERE k = " + parentKey + ") THEN " + cachedParent +
     " ELSE " + inlineParent + " END";
 
+const bodyFields = ["'content', " + boundedText("source.doc", "content", 32_000)];
 const fields = {
     header: headerFields,
     reply: [...headerFields, "'referenced_message', JSON(" + parent + ")"],
-    body: ["'content', " + boundedText("source.doc", "content", 32_000)],
+    body: bodyFields,
+    linkEmbeds: [...bodyFields, "'embed_links', CASE WHEN JSON_TYPE(source.doc, '$.embeds') = 'array'" +
+        " AND (COALESCE(JSON_EXTRACT(source.doc, '$.flags'), 0) & 4) = 0 THEN JSON((" + embedLinks + ")) END"],
     translation: [
         "'content', " + boundedText("source.doc", "content", 16_000),
         "'author', JSON_OBJECT('id', " + boundedText("source.doc", "author.id", 20) +

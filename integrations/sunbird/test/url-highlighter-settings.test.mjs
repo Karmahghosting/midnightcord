@@ -28,7 +28,7 @@ test("canonically compares URL rules without changing order, duplicate rows or C
 test("portable preferences round-trip settings, preserve Classic array type and skip equivalent writes", () => {
     const backup = { plugins: { UrlHighlighter: { enabled: true, boldUrls: true, patterns: [first, second], highlightEmbeds: true } } };
     const portable = readSunbirdPreferencesFromObject(backup, { preserveMissing: true });
-    assert.deepEqual(portable, { UrlHighlighter: { enabled: true, boldUrls: true, patterns: JSON.stringify(canonical) } });
+    assert.deepEqual(portable, { UrlHighlighter: { enabled: true, boldUrls: true, highlightEmbeds: true, patterns: JSON.stringify(canonical) } });
     assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: portable }), portable);
     assert.ok(includesSunbirdPreferences(portable, { UrlHighlighter: { patterns: JSON.stringify([first, second], null, 4) } }));
     assert.equal(mergeSunbirdPreferences(backup.plugins, portable), 0);
@@ -41,6 +41,9 @@ test("portable preferences round-trip settings, preserve Classic array type and 
     assert.deepEqual(destination.UrlHighlighter.patterns, canonical);
     assert.equal(mergeSunbirdPreferences(destination, { UrlHighlighter: { patterns: "[]" } }), 1);
     assert.deepEqual(destination.UrlHighlighter.patterns, []);
+    assert.equal(mergeSunbirdPreferences(destination, { UrlHighlighter: { highlightEmbeds: false } }), 1);
+    assert.equal(destination.UrlHighlighter.highlightEmbeds, false);
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: { UrlHighlighter: { highlightEmbeds: "true" } } }), {});
 });
 
 test("invalid records are ignored when reading and cannot replace incompatible Classic backup data", () => {

@@ -63,8 +63,9 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
         ready: "ready", messageCreate: "messageCreate", messageUpdate: "messageUpdate",
         messageDelete: "messageDelete", messageDeleteBulk: "messageDeleteBulk"
     };
-    let schema, pauseRead, send;
+    let schema, settings, pauseRead, send;
     let queryCount = 0, redraws = 0;
+    let lastQuery, lastPayloads;
     const diagnostics = [];
     const listeners = new Map();
     const noop = () => () => {};
@@ -73,7 +74,8 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
         settings: { define(spec) {
             assert.equal(schema, undefined, "the native bundle registers one Settings page");
             schema = spec;
-            return Object.fromEntries(Object.entries(spec).map(([field, setting]) => [field, initialSettings[field] ?? setting.default]));
+            settings = Object.fromEntries(Object.entries(spec).map(([field, setting]) => [field, initialSettings[field] ?? setting.default]));
+            return settings;
         } },
         commands: { register: noop },
         ...(diagnose && { messages: { onSend(handler) { send = handler; return noop(); } } }),
@@ -90,9 +92,11 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
         sleep(milliseconds) { return milliseconds <= 200 ? Promise.resolve() : new Promise(() => {}); },
         stores: { async sql(query, ...values) {
             queryCount++;
+            lastQuery = query;
             const statement = db.prepare(query);
             const named = Object.fromEntries(values.map((value, i) => ["?" + (i + 1), String(value)]));
             const rows = /\?[1-9]\d*/.test(query) ? statement.all(named) : statement.all(...values.map(String));
+            lastPayloads = rows.map(row => row.payload);
             if (pauseRead) {
                 const hold = pauseRead;
                 hold.entered();
@@ -140,8 +144,11 @@ function start(t, initialSettings, { direct = false, approveJournal = false, rea
     return {
         schema, place, diagnostics,
         sendText(text) { return send(text, place) ?? text; },
+        set(key, value) { settings[key] = value; schema[key].onChange?.(value); },
         get queryCount() { return queryCount; },
         get redraws() { return redraws; },
+        get lastQuery() { return lastQuery; },
+        get lastPayloads() { return lastPayloads; },
         emit(signal, event) { for (const listener of listeners.get(signal) ?? []) listener(event, true); },
         setCacheOwner(value) { put("meta", "me", { id: value }); },
         assignModeratorRole() {
@@ -321,6 +328,50 @@ test("the media projection omits malformed nested values and preserves visible I
         "GIF · chien qui joue · fleur qui tourne",
         asset
     ].sort());
+});
+
+test("UrlHighlighter opts in to scoped titled embed links in the real desktop accessory projection", { timeout: 5_000 }, async t => {
+    const f = start(t, {
+        urlHighlighterEnabled: true,
+        urlHighlighterPatterns: JSON.stringify([{ pattern: "*.example.com/*", color: "#eb7396" }])
+    }, { direct: true });
+    const body = "https://body.example.com/read";
+    const link = "https://linked.example.com/read?key=synthetic";
+    const titledEmbed = { title: "A private-looking synthetic label" + "é".repeat(150), url: link };
+    f.message(messageId, body, {
+        embeds: [null, "invalid JSON", { title: "   \t", url: "https://blank.example.com/doc" },
+            { title: "Malformed", url: ["https://nested.example.com/doc"] },
+            { title: "Media only", thumbnail: { url: "https://thumbnail.example.com/doc" } },
+            { title: "Credentials", url: "https://user:pass@credentials.example.com/doc" },
+            { title: "Duplicate body link", url: body }, titledEmbed],
+        attachments: [{ filename: "SPOILER_thing.png", url: "https://attachment.example.com/read", is_spoiler: true }]
+    });
+    f.message(hiddenMessage, "", { embeds: [titledEmbed], flags: 1 << 2 });
+    f.message(foreignMessage, "", { room: otherChannel, embeds: [titledEmbed] });
+    f.message(forgedMessage, "", { embeds: [{ ...titledEmbed, url: "https://new.example.com/read" }] });
+
+    const label = host => ({ text: `Lien correspondant · ${host}.example.com`, color: 0xffeb7396 });
+    assert.equal(f.schema.urlHighlighterEmbeds.default, false);
+    assert.equal(f.queryCount, 0);
+    assert.deepEqual(await f.draw(messageId, "content"), [label("body")]);
+    assert.doesNotMatch(f.lastQuery, /embed_links/u);
+    f.set("urlHighlighterEmbeds", true);
+    assert.equal(f.queryCount, 1, "restoring the switch changes the renderer without immediately reading messages");
+    assert.deepEqual(await f.draw(messageId, "content"), [label("body"), label("linked")]);
+    assert.equal(f.queryCount, 2, "all three accessory positions share the bounded embed query");
+    assert.match(f.lastQuery, /embed_links/u);
+    assert.doesNotMatch(f.lastPayloads[0], /synthetic label|blank\.example|nested\.example|thumbnail\.example|attachment\.example/u);
+    assert.deepEqual(await f.draw(hiddenMessage, "content"), []);
+    assert.deepEqual(await f.draw(foreignMessage, "content"), []);
+
+    const read = f.pause();
+    const pending = f.draw(forgedMessage, "content");
+    assert.equal(await Promise.race([read.enteredRead.then(() => "reading"), pending.then(() => "returned")]), "reading");
+    f.set("urlHighlighterEmbeds", false);
+    read.release();
+    assert.deepEqual(await pending, []);
+    assert.deepEqual(await f.draw(forgedMessage, "content"), []);
+    assert.doesNotMatch(f.lastQuery, /embed_links/u);
 });
 
 test("disabled native accessory modules do not request SQLite rows", async t => {

@@ -320,6 +320,7 @@ export const portableSettingFields = [
     { plugin: "DynamicIslande", option: "showScreenShareIsland", key: "dynamicIslandeShare" },
     { plugin: "DynamicIslande", option: "morphNotifications", key: "dynamicIslandeNotifications" },
     { plugin: "UrlHighlighter", option: "boldUrls", key: "urlHighlighterBold" },
+    { plugin: "UrlHighlighter", option: "highlightEmbeds", key: "urlHighlighterEmbeds" },
     urlPatternField,
     { plugin: "OpenInApp", option: "spotify", key: "openInAppSpotify" },
     { plugin: "OpenInApp", option: "steam", key: "openInAppSteam" },

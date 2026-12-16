@@ -15,22 +15,28 @@ type Rule = { segments: (string | RegExp)[]; color: number; };
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Context = Place & {
     messageId: string;
-    message?: { id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; flags?: unknown; content?: unknown; };
+    message?: { id?: unknown; channel_id?: unknown; guild_id?: unknown; type?: unknown; flags?: unknown; content?: unknown; embed_links?: unknown; };
 };
 
 interface Host {
     settings: { define(schema: {
         urlHighlighterEnabled: Setting;
         urlHighlighterBold: Setting;
+        urlHighlighterEmbeds?: Setting;
         urlHighlighterPatterns: { type: "text"; title: string; description: string; default: string; multiline: true; onChange(): void; };
     }): {
         readonly urlHighlighterEnabled: boolean;
         readonly urlHighlighterBold: boolean;
+        readonly urlHighlighterEmbeds?: boolean;
         readonly urlHighlighterPatterns: string;
     }; };
     ui: {
         currentPlace?(): Place;
-        addMessageAccessory?(options: { placement: "content"; render(context: Context): Preview | undefined; }): () => void;
+        addMessageAccessory?(options: {
+            placement: "content";
+            shouldHydrate?(): boolean;
+            render(context: Context): Preview | undefined;
+        }): () => void;
     };
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -41,6 +47,8 @@ const maxMessageLength = 4_000;
 const maxCandidates = 12;
 const maxLinkLength = 1_024;
 const maxPreviews = 3;
+const maxEmbedLinks = 10;
+const suppressEmbeds = 1 << 2;
 const forbiddenCharacters = /[\p{Cc}\p{Cf}\p{Surrogate}]/u;
 const linkTokens = /\\[^\r\n]|\|\||https?:\/\/[^\s<>`"'|\\]+/gi;
 const authority = /^https?:\/\/([a-z\d-]+(?:\.[a-z\d-]+)+)(?::(\d{1,5}))?(?=[/?#]|$)/i;
@@ -100,12 +108,30 @@ function maskedLinkRanges(source: string) {
     return ranges;
 }
 
-function visibleMatches(source: string, rules: readonly Rule[], bold: boolean) {
+function visibleMatches(source: string, embedLinks: readonly unknown[], rules: readonly Rule[], bold: boolean) {
     const previews: Preview[] = [];
     const seen = new Set<string>();
     const masked = maskedLinkRanges(source);
     let candidates = 0;
     let hidden = false;
+
+    function addLink(text: string) {
+        if (text.length > maxLinkLength || forbiddenCharacters.test(text)) return;
+        const url = text.toLowerCase();
+        const parsed = authority.exec(url);
+        if (!parsed) return;
+        const [, hostname, port] = parsed;
+        if (hostname.length > 253 || (port && (Number(port) < 1 || Number(port) > 65_535))
+            || hostname.split(".").some(label => label.length > 63 || label.startsWith("-") || label.endsWith("-"))) return;
+        const first = rules.find(rule => matches(url, rule));
+        if (!first) return;
+        const key = `${first.color}:${hostname}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const label = "Lien correspondant · " + hostname;
+        previews.push(bold ? { text: `**${label}**`, color: first.color, markup: true } : { text: label, color: first.color });
+    }
+
     transformOutsideCode(source, (prose, offset) => {
         for (const token of prose.matchAll(linkTokens)) {
             const [text] = token;
@@ -115,43 +141,41 @@ function visibleMatches(source: string, rules: readonly Rule[], bold: boolean) {
             if (hidden || text.startsWith("\\")) continue;
             if (previews.length >= maxPreviews || candidates++ >= maxCandidates) break;
             const preceding = prose.slice(0, token.index);
-            if ((preceding && !/[\s([{]$/u.test(preceding)) || hiddenDestination.test(preceding) || text.length > maxLinkLength
-                || forbiddenCharacters.test(text)) continue;
-            const url = text.replace(/[),.\];!:}]+$/u, "").toLowerCase();
-            const parsed = authority.exec(url);
-            if (!parsed) continue;
-            const [, hostname, port] = parsed;
-            if (hostname.length > 253 || (port && (Number(port) < 1 || Number(port) > 65_535))
-                || hostname.split(".").some(label => label.length > 63 || label.startsWith("-") || label.endsWith("-"))) continue;
-            const first = rules.find(rule => matches(url, rule));
-            if (!first) continue;
-            const key = `${first.color}:${hostname}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            const label = "Lien correspondant · " + hostname;
-            previews.push(bold ? { text: `**${label}**`, color: first.color, markup: true } : { text: label, color: first.color });
+            if ((preceding && !/[\s([{]$/u.test(preceding)) || hiddenDestination.test(preceding) || text.length > maxLinkLength) continue;
+            addLink(text.replace(/[),.\];!:}]+$/u, ""));
         }
         return prose;
     });
+    for (const url of embedLinks) {
+        if (previews.length >= maxPreviews || candidates++ >= maxCandidates) break;
+        if (typeof url === "string" && !/[\s<>`"'|\\]/u.test(url)) addLink(url);
+    }
     return previews;
 }
 
-export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean; boldUrls?: boolean; patterns?: unknown; } = {}) {
+export function registerUrlHighlighter(host: Host,
+    defaults: { enabled?: boolean; boldUrls?: boolean; highlightEmbeds?: boolean; patterns?: unknown; } = {}, embedUi?: Host["ui"]) {
     const { ui } = host;
     if (typeof ui.addMessageAccessory !== "function" || typeof ui.currentPlace !== "function"
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const attach = ui.addMessageAccessory.bind(ui);
+    const attachEmbeds = embedUi?.addMessageAccessory?.bind(embedUi);
     const currentPlace = ui.currentPlace.bind(ui);
     let active = true;
     let account: string | null | undefined;
     let removers: (() => void)[] = [];
     let rules: Rule[] = [];
     let content: string | undefined;
+    let embedLinks: unknown[] = [];
     let previews: Preview[] = [];
+    let registration: object;
 
     const settings = host.settings.define({
         urlHighlighterEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: refresh },
         urlHighlighterBold: { type: "switch", title: "Afficher les liens correspondant en gras", default: defaults.boldUrls === true, onChange: refresh },
+        ...(attachEmbeds && { urlHighlighterEmbeds: {
+            type: "switch", title: "Surligner aussi les liens des aperçus", default: defaults.highlightEmbeds === true, onChange: refresh
+        } }),
         urlHighlighterPatterns: {
             type: "text", title: "Motifs de liens et couleurs", multiline: true,
             description: 'Jusqu’à 24 motifs, avec * ou ?. Exemple [{"pattern":"*.example.com","color":"#eb7396"}].',
@@ -159,7 +183,7 @@ export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean
         }
     });
 
-    function render(context: Context, index: number) {
+    function render(context: Context, index: number, includeEmbeds: boolean) {
         if (!active || settings.urlHighlighterEnabled !== true || !rules.length || !isSnowflake(context.messageId)) return;
         let place: Place;
         try { place = currentPlace(); } catch { return; }
@@ -171,13 +195,18 @@ export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean
             || (context.channelId != null && context.channelId !== channelId) || (context.guildId != null && context.guildId !== guildId)
             || message?.id !== context.messageId || message.channel_id !== channelId || (message.guild_id != null && message.guild_id !== guildId)
             || (message.type !== undefined && message.type !== 0 && message.type !== 19) || typeof message.content !== "string"
-            || !message.content || message.content.length > maxMessageLength || !/https?:\/\//i.test(message.content)) return;
+            || message.content.length > maxMessageLength) return;
         const { flags } = message;
         if (flags != null && (typeof flags !== "number" || !Number.isInteger(flags) || flags < 0 || flags > 0xffffffff
             || (flags & nonVisibleLogMessageFlags))) return;
-        if (content !== message.content) {
+        const embedsHidden = typeof flags === "number" && (flags & suppressEmbeds);
+        const links = includeEmbeds && !embedsHidden && Array.isArray(message.embed_links)
+            ? message.embed_links.slice(0, maxEmbedLinks) : [];
+        if (!links.length && !/https?:\/\//i.test(message.content)) return;
+        if (content !== message.content || links.length !== embedLinks.length || links.some((link, index) => link !== embedLinks[index])) {
             content = message.content;
-            previews = visibleMatches(content, rules, settings.urlHighlighterBold === true);
+            embedLinks = links;
+            previews = visibleMatches(content, links, rules, settings.urlHighlighterBold === true);
         }
         return previews[index];
     }
@@ -189,16 +218,22 @@ export function registerUrlHighlighter(host: Host, defaults: { enabled?: boolean
     }
 
     function refresh() {
+        const current = registration = {};
         removeAll();
         content = undefined;
+        embedLinks = [];
         previews = [];
         rules = active && settings.urlHighlighterEnabled === true ? parsePatterns(settings.urlHighlighterPatterns) : [];
         if (!rules.length) return;
+        const embedMount = settings.urlHighlighterEmbeds === true ? attachEmbeds : undefined;
+        const mount = embedMount ?? attach;
+        const currentRegistration = () => registration === current;
         try {
             for (let index = 0; index < maxPreviews; index++) {
-                removers.push(attach({ placement: "content", render: context => render(context, index) }));
+                removers.push(mount({ placement: "content", shouldHydrate: currentRegistration,
+                    render: context => currentRegistration() ? render(context, index, Boolean(embedMount)) : undefined }));
             }
-        } catch { removeAll(); }
+        } catch { registration = {}; removeAll(); }
     }
 
     host.onAccountSwitch(id => { account = isSnowflake(id) ? id : null; refresh(); });

@@ -63,7 +63,7 @@ test("direct Cloud URL pattern reads and writes compare canonically and preserve
     const { client, entry, session } = await fixture("settings", JSON.stringify(original), key);
     t.after(session.close);
     assert.deepEqual((await readSunbirdCloudSettingsSnapshot(client, session, entry)).preferences, {
-        UrlHighlighter: { enabled: true, patterns: JSON.stringify([{ pattern: "first.example.invalid/*", color: "#eb7396" }]) }
+        UrlHighlighter: { enabled: true, highlightEmbeds: true, patterns: JSON.stringify([{ pattern: "first.example.invalid/*", color: "#eb7396" }]) }
     });
 
     let updated;
