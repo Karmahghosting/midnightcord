@@ -315,6 +315,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "permissionsViewerSortOrder" || field.key === "pinDmsPinOrder") value = 1;
         else if (field.key === "recentDmSwitcherHistoryLimit") value = 50;
         else if (field.key === "clientDiagnosticsSlowThreshold") value = Math.max(...slowCallThresholds);
+        else if (field.key === "roleColorEverywhereIntensity") value = 100;
         else if (field.nativeNumericSelect) value = Math.max(...encryptedMessageIterations);
         else if (field.key === "sunbirdNotificationVolume") value = 100;
         else if (field.key === "sunbirdVoiceLogVolume") value = 0.9999999999999999;
@@ -335,6 +336,18 @@ test("the full current portable schema fits the bounded companion envelope", () 
     const revision = '"9007199254740991-' + "A".repeat(43) + '"';
     const envelope = JSON.stringify({ schema: 1, write: true, revision, plugins });
     assert.ok(Buffer.byteLength(envelope) <= maxPortableSettingsBytes, `companion envelope is ${Buffer.byteLength(envelope)} bytes`);
+});
+
+test("restores and exports the Classic role message intensity independently of activation", () => {
+    const original = { RoleColorEverywhere: { enabled: true, colorChatMessages: false, reactorsList: true, messageSaturation: 40 } };
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: original }), { RoleColorEverywhere: { messageSaturation: 40 } });
+    assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: original }, { includeLocalRoleColor: true }),
+        { RoleColorEverywhere: { enabled: true, colorChatMessages: false, messageSaturation: 40 } });
+    for (const invalid of [-10, 45, 110, "50"]) {
+        assert.deepEqual(readSunbirdPreferencesFromObject({ plugins: { RoleColorEverywhere: { messageSaturation: invalid } } }), {});
+    }
+    assert.equal(mergeSunbirdPreferences(original, { RoleColorEverywhere: { messageSaturation: 0 } }), 1);
+    assert.deepEqual(original.RoleColorEverywhere, { enabled: true, colorChatMessages: false, reactorsList: true, messageSaturation: 0 });
 });
 
 test("saves the compatible reaction count and general typing options without rewriting other Classic settings", () => {

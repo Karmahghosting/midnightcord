@@ -5,7 +5,7 @@
  */
 
 import { logCacheDocument, logCacheKey, logScopeArgs, type MessageLogScope, type MessageLogStores, nonVisibleLogMessageFlags, sameLogScope } from "./message-log-cache-scope.mts";
-import { isSnowflake } from "./portable-settings.mjs";
+import { isSnowflake, roleMessageColorIntensities } from "./portable-settings.mjs";
 import { verifiedReplyChannel } from "./quick-reply-cache.mts";
 
 type Context = {
@@ -38,7 +38,7 @@ interface Host {
 
 const title = "Texte des messages aux couleurs des rôles";
 const defaultIntensity = "30";
-const intensities = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map(value => ({ value: String(value), label: `${value} %` }));
+const intensities = roleMessageColorIntensities.map(value => ({ value: String(value), label: `${value} %` }));
 const maxRoles = 512;
 const maxPendingReads = 128;
 const guildDocument = `CASE WHEN LENGTH(CAST(v AS BLOB)) <= 1048576 AND JSON_VALID(CAST(v AS TEXT)) THEN CAST(v AS TEXT) END`;

@@ -15,6 +15,7 @@ import { sharedPortableSettingFields } from "./wasm-settings-providers.mjs";
 
 // The authenticated loopback companion and its client use the same bound for the full settings envelope.
 export const maxPortableSettingsBytes = 48 * 1024;
+export const roleMessageColorIntensities = Object.freeze([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
 
 /** @param {string} text */
 export function isWithinPortableSettingsLimit(text) {
@@ -352,6 +353,8 @@ export const portableSettingFields = [
         choices: portableChoices.ReplaceGoogleSearch.replacementEngine },
     { plugin: "Abbreviation", option: "caseSensitive", key: "abbreviationCaseSensitive" },
     { plugin: "MessageColors", option: "enableShortHexCodes", key: "messageColorsEnableShortHexCodes" },
+    { plugin: "RoleColorEverywhere", option: "messageSaturation", key: "roleColorEverywhereIntensity",
+        validateNumber: value => roleMessageColorIntensities.includes(value), nativeNumericSelect: true },
     { plugin: "ShowMeYourName", option: "discriminators", key: "showMeYourNameDiscriminators" },
     { plugin: "ShowMeYourName", option: "removeDuplicates", key: "showMeYourNameRemoveDuplicates" },
     { plugin: "ShowMeYourName", option: "includedNames", key: "showMeYourNameIncludedNames", validateText: isAuthorNameTemplate },

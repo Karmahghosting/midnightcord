@@ -86,12 +86,10 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
 
     const roleColor = settings.plugins.RoleColorEverywhere;
     if (includeLocalRoleColor && isObject(roleColor)) {
-        const { enabled, colorChatMessages, messageSaturation } = roleColor;
-        const validIntensity = typeof messageSaturation === "number" && messageSaturation >= 0
-            && messageSaturation <= 100 && messageSaturation % 10 === 0;
+        const { enabled, colorChatMessages } = roleColor;
         preferences.RoleColorEverywhere = {
-            enabled: enabled === true, colorChatMessages: colorChatMessages === true,
-            ...(validIntensity && { messageSaturation })
+            ...preferences.RoleColorEverywhere,
+            enabled: enabled === true, colorChatMessages: colorChatMessages === true
         };
     }
 
