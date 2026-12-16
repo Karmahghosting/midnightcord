@@ -353,7 +353,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     addModule(zipPreview, "zipPreviewEnabled");
     const copyFileContents = registerCopyFileContents(pluginHost, preferences.CopyFileContents);
     addModule(copyFileContents, "copyFileContentsEnabled");
-    const voiceDownload = registerVoiceDownload(pluginHost, preferences.VoiceDownload);
+    const voiceDownload = registerVoiceDownload({ ...pluginHost, stores: host.stores }, preferences.VoiceDownload);
     addModule(voiceDownload, "voiceDownloadEnabled");
     const richMagnetLinks = registerRichMagnetLinks(withMessage(pluginHost, "richMagnetLinksEnabled", "body"), preferences.RichMagnetLinks);
     addModule(richMagnetLinks, "richMagnetLinksEnabled");

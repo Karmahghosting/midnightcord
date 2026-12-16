@@ -5,6 +5,7 @@
  */
 
 import { resolveSunbirdCommandAccount } from "./command-account.mts";
+import { logCacheDocument, logCacheKey, type MessageLogStores } from "./message-log-cache-scope.mts";
 import { type Attachment, hasVisibleMessageFlags, isVisibleAttachment } from "./uncompressed-images.mts";
 
 interface Place { currentUserId: string | null; channelId?: string | null; }
@@ -13,10 +14,15 @@ interface MessageContext extends Place {
     message?: { id: string; channel_id: string; flags?: number; attachments?: VoiceAttachment[]; };
 }
 interface VoiceAttachment extends Attachment { size?: number; }
+type CacheRow = Pick<VoiceAttachment, "id" | "filename" | "size" | "url"> & {
+    messageFlags: number; content_type: string | null; flags: number | null;
+    ephemeral: number | null; is_spoiler: number | null; is_thumbnail: number | null;
+};
 type DownloadResult = "saved" | "cancelled" | "exists" | "invalid-location" | "unavailable" | "failed";
 
 interface Host {
     fetchBytes?(url: string, options: { maxBytes: number; }): Promise<{ readonly status: number; readonly body: Uint8Array; }>;
+    stores?: MessageLogStores;
     settings: {
         define(schema: {
             voiceDownloadEnabled: { type: "switch"; title: string; default: boolean; onChange(): void; };
@@ -45,6 +51,39 @@ const saveLabel = "Enregistrer le message vocal";
 const cdnAttachment = /^https:\/\/cdn\.discordapp\.com\/attachments\/([1-9]\d{16,19})\/([1-9]\d{16,19})\/([A-Za-z0-9_.-]{1,128})(?:\?([A-Za-z0-9&=]+))?(?![\s\S])/;
 const audioFilename = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:ogg|opus|webm|weba|mp3|m4a|wav)(?![\s\S])/i;
 const audioType = /^audio\/[a-z0-9+.-]+(?:\s*;|$)/i;
+
+const currentVoiceAttachment = `
+WITH owner AS (
+    SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
+), message AS (
+    SELECT ${logCacheDocument} AS doc FROM messages WHERE k = ?2 AND EXISTS (
+        SELECT 1 FROM owner WHERE JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = ?1
+    )
+), clip AS (
+    SELECT JSON_EXTRACT(doc, '$.attachments[0]') AS file, JSON_EXTRACT(doc, '$.flags') AS messageFlags
+    FROM message WHERE JSON_TYPE(doc, '$.id') = 'text' AND JSON_EXTRACT(doc, '$.id') = ?3
+        AND JSON_TYPE(doc, '$.channel_id') = 'text' AND JSON_EXTRACT(doc, '$.channel_id') = ?4
+        AND JSON_TYPE(doc, '$.flags') = 'integer'
+        AND COALESCE(JSON_TYPE(doc, '$.deleted'), 'null') IN ('null', 'false')
+        AND COALESCE(JSON_TYPE(doc, '$.deleted_at'), 'null') = 'null'
+        AND COALESCE(JSON_TYPE(doc, '$.redacted'), 'null') IN ('null', 'false')
+        AND JSON_TYPE(doc, '$.attachments') = 'array' AND JSON_ARRAY_LENGTH(doc, '$.attachments') = 1
+        AND JSON_TYPE(doc, '$.attachments[0]') = 'object'
+)
+SELECT JSON_EXTRACT(file, '$.id') AS id, JSON_EXTRACT(file, '$.filename') AS filename,
+    JSON_EXTRACT(file, '$.url') AS url, JSON_EXTRACT(file, '$.size') AS size,
+    JSON_EXTRACT(file, '$.content_type') AS content_type, JSON_EXTRACT(file, '$.flags') AS flags,
+    JSON_EXTRACT(file, '$.ephemeral') AS ephemeral, JSON_EXTRACT(file, '$.is_spoiler') AS is_spoiler,
+    JSON_EXTRACT(file, '$.is_thumbnail') AS is_thumbnail, messageFlags
+FROM clip WHERE JSON_TYPE(file, '$.id') = 'text' AND JSON_EXTRACT(file, '$.id') = ?5
+    AND JSON_TYPE(file, '$.filename') = 'text' AND JSON_TYPE(file, '$.url') = 'text'
+    AND JSON_TYPE(file, '$.size') = 'integer'
+    AND COALESCE(JSON_TYPE(file, '$.content_type'), 'null') IN ('null', 'text')
+    AND COALESCE(JSON_TYPE(file, '$.flags'), 'integer') = 'integer'
+    AND COALESCE(JSON_TYPE(file, '$.ephemeral'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(file, '$.is_spoiler'), 'null') IN ('null', 'false')
+    AND COALESCE(JSON_TYPE(file, '$.is_thumbnail'), 'null') IN ('null', 'false')
+LIMIT 2`;
 
 function isSnowflake(value: unknown): value is string {
     return typeof value === "string" && /^[1-9]\d{16,19}(?![\s\S])/.test(value)
@@ -94,7 +133,8 @@ export function registerVoiceDownload(host: Host, preferences: { enabled?: boole
     if (typeof ui.addMessageAction !== "function" || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
     const openUrl = typeof ui.openUrl === "function" ? ui.openUrl.bind(ui) : undefined;
     const fetch = typeof host.fetchBytes === "function" && typeof ui.currentPlace === "function" ? host.fetchBytes.bind(host) : undefined;
-    const offer = fetch && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
+    const read = typeof host.stores?.sql === "function" ? host.stores.sql.bind(host.stores) : undefined;
+    const offer = fetch && read && typeof ui.offerFileDownload === "function" ? ui.offerFileDownload.bind(ui) : undefined;
     if (!openUrl && !offer) return;
     let active = true;
     let currentUserId: string | undefined;
@@ -126,25 +166,46 @@ export function registerVoiceDownload(host: Host, preferences: { enabled?: boole
     function notify(message: string) { try { ui.toast?.(message); } catch { } }
 
     async function save(context: MessageContext) {
-        if (!offer || !fetch || pending) return;
+        if (!offer || !fetch || !read || pending) return;
         const selected = savable(context);
         if (!selected) return;
         const { messageId, currentUserId: account, channelId } = context;
+        if (!isSnowflake(account) || !isSnowflake(channelId)) return;
         const ticket = pending = {};
+        const sameFile = (candidate: ReturnType<typeof savable>) => candidate?.id === selected.id && candidate.url === selected.url
+            && candidate.size === selected.size && candidate.filename === selected.filename;
         const valid = () => {
             if (pending !== ticket || context.messageId !== messageId || context.currentUserId !== account || context.channelId !== channelId) return false;
-            const candidate = savable(context);
-            return candidate?.id === selected.id && candidate.url === selected.url
-                && candidate.size === selected.size && candidate.filename === selected.filename;
+            return sameFile(savable(context));
+        };
+        const cacheMatches = async () => {
+            if (!valid()) return false;
+            const rows = await read<CacheRow>(currentVoiceAttachment, account, logCacheKey(channelId, messageId), messageId, channelId, selected.id);
+            if (!valid() || rows.length !== 1) return false;
+            const { messageFlags, content_type, flags, ephemeral, is_spoiler, is_thumbnail, ...file } = rows[0];
+            const attachment = { ...file, content_type: content_type ?? undefined, flags: flags ?? undefined,
+                ephemeral: Boolean(ephemeral), is_spoiler: Boolean(is_spoiler), is_thumbnail: Boolean(is_thumbnail) };
+            const message = { id: messageId, channel_id: channelId, flags: messageFlags, attachments: [attachment] };
+            return sameFile(savable({ currentUserId: account, channelId, messageId, message }));
         };
         let bytes: Uint8Array | undefined;
         try {
+            if (!await cacheMatches()) {
+                if (valid()) notify("Ce message vocal a changé ou n’est plus disponible dans le cache actif.");
+                return;
+            }
+            if (!valid()) return;
             const { status, body } = await fetch(selected.url, { maxBytes: selected.size });
             if (body instanceof Uint8Array) bytes = body;
             if (!valid()) return;
             if (status !== 200 || !bytes || bytes.byteLength !== selected.size || !isOggVoice(bytes)) {
                 return notify("Impossible de lire le fichier audio complet dans son format attendu.");
             }
+            if (!await cacheMatches()) {
+                if (valid()) notify("Ce message vocal a changé ou n’est plus disponible dans le cache actif.");
+                return;
+            }
+            if (!valid()) return;
             const result = await offer({ filename: selected.filename, data: bytes });
             if (!valid() || result === "cancelled") return;
             if (result === "saved") notify("Message vocal enregistré.");

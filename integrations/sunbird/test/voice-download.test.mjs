@@ -4,8 +4,10 @@
  */
 
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { logCacheKey } from "../message-log-cache-scope.mts";
 import { registerVoiceDownload } from "../voice-download.mts";
 
 const messageId = "1290070000000000001";
@@ -32,11 +34,16 @@ function context(attachment = {}, message = {}) {
     };
 }
 
-function fixture({ enabled, failed = false, native } = {}) {
+function fixture({ enabled, failed = false, native, t } = {}) {
     const settings = { voiceDownloadEnabled: false };
     const place = { currentUserId: accountId, channelId };
     const opened = [];
     const toasts = [];
+    const cache = native && native.cache !== false ? new DatabaseSync(":memory:") : undefined;
+    if (cache) {
+        cache.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB); CREATE TABLE messages (k TEXT PRIMARY KEY, v BLOB)");
+        t.after(() => cache.close());
+    }
     let action;
     let save;
     let changed;
@@ -45,6 +52,11 @@ function fixture({ enabled, failed = false, native } = {}) {
     let removalCount = 0;
     const module = registerVoiceDownload({
         fetchBytes: native?.fetchBytes,
+        ...(cache && { stores: {
+            async sql(query, ...args) {
+                return cache.prepare(query).all(Object.fromEntries(args.map((value, index) => [String(index + 1), value])));
+            }
+        } }),
         settings: {
             define(schema) {
                 assert.equal(schema.voiceDownloadEnabled.type, "switch");
@@ -72,6 +84,12 @@ function fixture({ enabled, failed = false, native } = {}) {
     return {
         module, settings, action, save, place, accountSwitch, unload, opened, toasts,
         setEnabled(value) { settings.voiceDownloadEnabled = value; changed(); },
+        store(row, owner = accountId) {
+            cache.prepare("INSERT OR REPLACE INTO meta VALUES ('me', ?)").run(Buffer.from(JSON.stringify({ id: owner })));
+            cache.prepare("INSERT OR REPLACE INTO messages VALUES (?, ?)").run(
+                logCacheKey(row.channelId, row.messageId), Buffer.from(JSON.stringify(row.message))
+            );
+        },
         get removalCount() { return removalCount; }
     };
 }
@@ -147,13 +165,13 @@ function oggPage() {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-test("downloads the exact voice attachment with the native picker and erases the bytes after it settles", async () => {
+test("downloads the exact voice attachment with the native picker and erases the bytes after it settles", async t => {
     const data = oggPage();
     const expected = data.slice();
     const downloads = [];
     const requests = [];
     const tool = fixture({
-        enabled: true,
+        enabled: true, t,
         native: {
             async fetchBytes(address, options) {
                 requests.push({ address, options });
@@ -167,6 +185,7 @@ test("downloads the exact voice attachment with the native picker and erases the
         }
     });
     const row = context({ size: data.length });
+    tool.store(row);
     assert.equal(tool.save.visible(row), true);
     assert.deepEqual(requests, []);
     tool.save.onPress(row);
@@ -181,9 +200,9 @@ test("downloads the exact voice attachment with the native picker and erases the
     assert.equal(tool.removalCount, 2);
 });
 
-test("displays no native save for restricted or unbounded attachments and keeps other formats in the browser path", () => {
+test("displays no native save for restricted or unbounded attachments and keeps other formats in the browser path", t => {
     const tool = fixture({
-        enabled: true,
+        enabled: true, t,
         native: {
             fetchBytes() { assert.fail("unexpected request"); },
             offerFileDownload() { assert.fail("unexpected save"); }
@@ -208,21 +227,23 @@ test("displays no native save for restricted or unbounded attachments and keeps 
 });
 
 test("never offers a stale or malformed voice download and clears returned bytes", async t => {
-    for (const change of ["account", "channel", "setting", "attachment", "unload", "status", "page", "size"]) {
-        await t.test(change, async () => {
+    for (const change of ["account", "channel", "setting", "attachment", "deleted-in-cache", "unload", "status", "page", "size"]) {
+        await t.test(change, async subtest => {
             const response = Promise.withResolvers();
             const data = oggPage();
             const row = context({ size: data.length });
             let fetched = 0;
             let offered = false;
             const tool = fixture({
-                enabled: true,
+                enabled: true, t: subtest,
                 native: {
                     fetchBytes() { fetched++; return response.promise; },
                     offerFileDownload() { offered = true; return Promise.resolve("saved"); }
                 }
             });
+            tool.store(row);
             tool.save.onPress(row);
+            await flush();
             assert.equal(fetched, 1);
             if (change === "account") {
                 tool.accountSwitch(nextAccountId);
@@ -230,6 +251,7 @@ test("never offers a stale or malformed voice download and clears returned bytes
             } else if (change === "channel") tool.place.channelId = nextAccountId;
             else if (change === "setting") { tool.setEnabled(false); tool.setEnabled(true); }
             else if (change === "attachment") row.message.attachments[0].url = cdnUrl;
+            else if (change === "deleted-in-cache") tool.store(context({ size: data.length }, { deleted: true }));
             else if (change === "unload") tool.unload();
             else if (change === "page") data[27] = 255;
             const body = change === "size" ? data.subarray(0, -1) : data;
@@ -237,17 +259,17 @@ test("never offers a stale or malformed voice download and clears returned bytes
             await flush();
             assert.equal(offered, false);
             assert.ok(body.every(byte => byte === 0));
-            assert.equal(tool.toasts.length, ["status", "page", "size"].includes(change) ? 1 : 0);
+            assert.equal(tool.toasts.length, ["deleted-in-cache", "status", "page", "size"].includes(change) ? 1 : 0);
         });
     }
 });
 
-test("discards a save result if the account changes while the system picker is open", async () => {
+test("discards a save result if the account changes while the system picker is open", async t => {
     const data = oggPage();
     const completion = Promise.withResolvers();
     let picked = false;
     const tool = fixture({
-        enabled: true,
+        enabled: true, t,
         native: {
             async fetchBytes() { return { status: 200, body: data }; },
             offerFileDownload(file) {
@@ -257,7 +279,9 @@ test("discards a save result if the account changes while the system picker is o
             }
         }
     });
-    tool.save.onPress(context({ size: data.length }));
+    const row = context({ size: data.length });
+    tool.store(row);
+    tool.save.onPress(row);
     await flush();
     assert.equal(picked, true);
     tool.accountSwitch(nextAccountId);
@@ -267,4 +291,39 @@ test("discards a save result if the account changes while the system picker is o
     assert.ok(data.every(byte => byte === 0));
     assert.deepEqual(tool.toasts, []);
     assert.deepEqual(tool.opened, []);
+});
+
+test("requires the same account and unchanged cache metadata before fetching", async t => {
+    const tool = fixture({
+        enabled: true, t,
+        native: {
+            fetchBytes() { assert.fail("unexpected fetch"); },
+            offerFileDownload() { assert.fail("unexpected save"); }
+        }
+    });
+    const size = oggPage().length;
+    const row = context({ size });
+    tool.save.onPress(row);
+    await flush();
+    assert.match(tool.toasts.at(-1), /cache actif/u);
+    tool.store(row, nextAccountId);
+    tool.save.onPress(row);
+    await flush();
+    assert.match(tool.toasts.at(-1), /cache actif/u);
+    tool.store(context({ size, url: cdnUrl }));
+    tool.save.onPress(row);
+    await flush();
+    assert.equal(tool.toasts.length, 3);
+    assert.match(tool.toasts.at(-1), /cache actif/u);
+});
+
+test("retains explicit browser opening on a host without cache verification", () => {
+    const tool = fixture({
+        enabled: true,
+        native: { cache: false, fetchBytes() { assert.fail("unexpected fetch"); }, offerFileDownload() { assert.fail("unexpected save"); } }
+    });
+    const row = context();
+    assert.equal(tool.save, undefined);
+    tool.action.onPress(row);
+    assert.deepEqual(tool.opened, [row.message.attachments[0].url]);
 });
