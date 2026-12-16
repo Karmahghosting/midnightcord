@@ -10,12 +10,16 @@ import { registerWasmSettingsBackup } from "../wasm-settings-backup.mts";
 
 const account = "123456789012345678";
 const otherAccount = "223456789012345678";
+const channel = "323456789012345678";
+const otherChannel = "423456789012345678";
+const keywordRulesDataKey = "KeywordNotify_keywordEntries";
 const privateFixture = "fixture-sensitive-content";
 
 function fixture({
     writableSwitches = [], writableTimestamp = false, writableThreshold = false, writableWasmVolume = false,
     failingKey, quickCss, installedThemes, activeTheme, foregroundAccount, prepareWasmRestore, chooseLocalFile,
-    chooseLocalFiles, offerFileDownload, installLocalCssForForeground, urlPatterns
+    chooseLocalFiles, offerFileDownload, installLocalCssForForeground, urlPatterns, keywordRules,
+    readonlyKeywordRules = false
 } = {}) {
     const values = {
         unitConverterEnabled: true, unitConverterUnits: "imperial", secretGuardEnabled: false,
@@ -44,6 +48,7 @@ function fixture({
     let switchAccount;
     let unload;
     let foreground = foregroundAccount;
+    let activeChannel = channel;
     const definitions = {};
     if (writableWasmVolume) {
         values.sunbirdNotificationVolume = 45;
@@ -53,11 +58,18 @@ function fixture({
         values.urlHighlighterPatterns = urlPatterns;
         titles.urlHighlighterPatterns = "Motifs de liens";
     }
+    if (keywordRules !== undefined) {
+        values.keywordNotifyRules = keywordRules;
+        values.keywordNotifyIgnoreBots = true;
+        titles.keywordNotifyRules = "Règles de mots-clés";
+        titles.keywordNotifyIgnoreBots = "Ignorer les bots par défaut";
+    }
     for (const [key, title] of Object.entries(titles)) {
         definitions[key] = { title, onChange: value => callbacks.push({ key, value, values: { ...values } }) };
         const writable = key === "messageLatencyThreshold" ? writableThreshold
             : key === "customTimestampsCozyFormat" ? writableTimestamp
             : key === "sunbirdNotificationVolume" ? writableWasmVolume
+            : key === "keywordNotifyRules" ? !readonlyKeywordRules
             : typeof values[key] === "string" || writableSwitches.includes(key);
         Object.defineProperty(settings, key, {
             enumerable: true,
@@ -65,7 +77,7 @@ function fixture({
             ...(writable && {
                 set(value) {
                     values[key] = value;
-                    if (key === failingKey && value === true) throw new Error(privateFixture);
+                    if (key === failingKey && (value === true || typeof value === "string")) throw new Error(privateFixture);
                 }
             })
         });
@@ -92,7 +104,7 @@ function fixture({
             })
         },
         ui: {
-            ...(foregroundAccount !== undefined && { currentPlace: () => ({ currentUserId: foreground }) }),
+            ...(foregroundAccount !== undefined && { currentPlace: () => ({ currentUserId: foreground, channelId: activeChannel }) }),
             chooseLocalFile,
             chooseLocalFiles,
             offerFileDownload,
@@ -107,8 +119,9 @@ function fixture({
         reply(message) { replies.push(message); return "fixture-reply"; }
     });
     return {
-        command: activeCommand, values, callbacks, sheets, replies, run, switchAccount, unload, copied, theme, toasts,
+        command: activeCommand, values, settings, callbacks, sheets, replies, run, switchAccount, unload, copied, theme, toasts,
         setForeground(userId) { foreground = userId; },
+        setChannel(channelId) { activeChannel = channelId; },
         importExport: module.importExport,
         migrateVencord: module.migrateVencord,
         exportSettings: module.buttons.find(button => button.label === "Copier mes réglages").onPress,
@@ -138,6 +151,197 @@ test("local URL pattern restore previews only counts and exports a Classic array
     assert.equal(f.sheets.length, 1, "Classic files must use a pattern array rather than the companion's wire string");
     assert.match(f.replies.at(-1), /Motifs de liens UrlHighlighter · liste invalide/u);
     assert.doesNotMatch(f.replies.at(-1), /nouvelle-adresse|private-sample/i);
+});
+
+const originalKeyword = { regex: "ancienne-nouvelle", ignoreCase: true, whitelist: [], blacklist: [], listPriority: "BlackList" };
+const originalKeywordRules = JSON.stringify([originalKeyword]);
+const classicKeyword = {
+    regex: "arrivage-private-sample",
+    ignoreCase: true,
+    ignoreBots: false,
+    listType: "Whitelist",
+    listIds: [otherAccount, otherAccount],
+    blacklist: [otherChannel],
+    listPriority: "Whitelist"
+};
+const classicKeywordFile = rules => JSON.stringify({
+    dataStore: [[keywordRulesDataKey, rules], ["KeywordNotify_log", [privateFixture]]]
+});
+
+test("the Classic KeywordNotify data store is restored only from a confirmed local file", async () => {
+    const data = Buffer.from(classicKeywordFile([classicKeyword, { regex: "réception" }]));
+    const f = fixture({ foregroundAccount: account, keywordRules: originalKeywordRules, chooseLocalFile: async () => data });
+    const pending = f.importExport();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(f.sheets[0].text, /KeywordNotify · 1 → 2 règle\(s\).*appareil/u);
+    assert.doesNotMatch(f.sheets[0].text, /ancienne-nouvelle|arrivage-private-sample|fixture-sensitive-content/u);
+    assert.equal(f.values.keywordNotifyRules, originalKeywordRules);
+    f.sheets[0].resolve(0);
+    await pending;
+    assert.deepEqual(JSON.parse(f.values.keywordNotifyRules), [
+        { regex: classicKeyword.regex, ignoreCase: true, ignoreBots: false, whitelist: [otherAccount],
+            blacklist: [otherChannel], listPriority: "Whitelist" },
+        { regex: "réception", ignoreCase: false, whitelist: [], blacklist: [], listPriority: "BlackList" }
+    ]);
+    assert.equal(f.values.keywordNotifyIgnoreBots, true);
+    assert.deepEqual(f.callbacks.map(({ key }) => key), ["keywordNotifyRules"]);
+    assert.ok(data.every(byte => byte === 0));
+    assert.ok(!portableSettingFields.some(field => field.key === "keywordNotifyRules"));
+    f.exportSettings();
+    assert.doesNotMatch(JSON.stringify(f.copied), /arrivage-private-sample|KeywordNotify_keywordEntries|KeywordNotify_log/u);
+
+    await f.run(classicKeywordFile([classicKeyword, { regex: "réception" }]));
+    assert.equal(f.sheets.length, 1, "an equivalent backup does not request another overwrite");
+    const clear = f.run(classicKeywordFile([]));
+    assert.match(f.sheets[1].text, /2 → 0 règle\(s\)/u);
+    f.sheets[1].resolve(0);
+    await clear;
+    assert.equal(f.values.keywordNotifyRules, "[]");
+});
+
+test("keyword import rejects a whole rule list if any rule, its encoding or its data-store row is invalid", async () => {
+    const multiByteRules = Array.from({ length: 24 }, () => ({
+        regex: "é".repeat(160),
+        whitelist: Array.from({ length: 16 }, (_, index) => String(800000000000000000n + BigInt(index)))
+    }));
+    assert.ok(JSON.stringify(multiByteRules).length < 16_384);
+    assert.ok(Buffer.byteLength(JSON.stringify(multiByteRules), "utf8") > 16_384);
+    const f = fixture({ foregroundAccount: account, keywordRules: originalKeywordRules });
+    for (const invalid of [
+        classicKeywordFile([classicKeyword, { regex: "(?<=secret)mot" }]),
+        classicKeywordFile([{ ...classicKeyword, ignoreBots: "non" }]),
+        classicKeywordFile([{ ...classicKeyword, listType: "invalide" }]),
+        classicKeywordFile([{ ...classicKeyword, listIds: [7] }]),
+        classicKeywordFile([{ ...classicKeyword, payload: privateFixture }]),
+        classicKeywordFile(Array.from({ length: 25 }, () => classicKeyword)),
+        classicKeywordFile(multiByteRules),
+        JSON.stringify({ dataStore: [[keywordRulesDataKey, []], [keywordRulesDataKey, [classicKeyword]]] })
+    ]) {
+        await f.run(invalid);
+        assert.match(f.replies.at(-1), /KeywordNotify · sauvegarde invalide/u);
+        assert.doesNotMatch(f.replies.at(-1), /arrivage-private-sample|fixture-sensitive-content/u);
+    }
+    assert.equal(f.values.keywordNotifyRules, originalKeywordRules);
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual(f.callbacks, []);
+
+    for (const options of [{ foregroundAccount: account, readonlyKeywordRules: true }, {}]) {
+        const host = fixture({ keywordRules: originalKeywordRules, ...options });
+        await host.run(classicKeywordFile([classicKeyword]));
+        assert.match(host.replies.at(-1), /KeywordNotify · liste locale indisponible/u);
+        assert.equal(host.values.keywordNotifyRules, originalKeywordRules);
+        assert.deepEqual(host.sheets, []);
+    }
+});
+
+test("the keyword rule replacement is revoked by cancellation, stale settings, navigation or account changes", async () => {
+    for (const scenario of ["cancel", "edited", "channel", "foreground", "switch", "unload", "write failed"]) {
+        const f = fixture({
+            foregroundAccount: account, keywordRules: originalKeywordRules,
+            ...(scenario === "write failed" && { failingKey: "keywordNotifyRules" })
+        });
+        const pending = f.run(classicKeywordFile([classicKeyword]));
+        assert.equal(f.sheets.length, 1);
+        const changed = JSON.stringify([{ regex: "modifiée dans les réglages" }]);
+        if (scenario === "edited") f.values.keywordNotifyRules = changed;
+        if (scenario === "channel") f.setChannel(otherChannel);
+        if (scenario === "foreground") f.setForeground(otherAccount);
+        if (scenario === "switch") f.switchAccount(otherAccount);
+        if (scenario === "unload") f.unload();
+        f.sheets[0].resolve(scenario === "cancel" ? 1 : 0);
+        await pending;
+        assert.equal(f.values.keywordNotifyRules, scenario === "edited" ? changed : originalKeywordRules);
+        assert.deepEqual(f.callbacks, []);
+        assert.doesNotMatch(JSON.stringify(f.replies), /arrivage-private-sample|fixture-sensitive-content/u);
+    }
+});
+
+test("the native keyword import remains bound to the conversation that opened the file picker", async () => {
+    const data = Buffer.from(classicKeywordFile([classicKeyword]));
+    const picker = Promise.withResolvers();
+    const f = fixture({ foregroundAccount: account, keywordRules: originalKeywordRules, chooseLocalFile: () => picker.promise });
+    const pending = f.importExport();
+    f.setChannel(otherChannel);
+    picker.resolve(data);
+    await pending;
+    assert.ok(data.every(byte => byte === 0));
+    assert.deepEqual(f.sheets, []);
+    assert.deepEqual(f.callbacks, []);
+    assert.equal(f.values.keywordNotifyRules, originalKeywordRules);
+});
+
+test("Vencord migration keeps the selected KeywordNotify list and makes the old rules recoverable in the local file", async () => {
+    const files = [
+        { filename: "settings.json", data: Buffer.from(JSON.stringify({
+            settings: { plugins: { UnitConverter: { myUnits: "metric" } } },
+            dataStore: [[keywordRulesDataKey, [classicKeyword]], ["KeywordNotify_log", [privateFixture]]]
+        })) },
+        { filename: "quickCss.css", data: Buffer.from("body { color: red }") }
+    ];
+    const writes = [];
+    const save = Promise.withResolvers();
+    const f = fixture({
+        foregroundAccount: account, keywordRules: originalKeywordRules, quickCss: "",
+        async chooseLocalFiles(options) {
+            assert.deepEqual(options, { maxFiles: 2, maxBytes: maxVencordExportBytes });
+            return files;
+        },
+        async offerFileDownload(file) {
+            writes.push({ filename: file.filename, backup: JSON.parse(new TextDecoder().decode(file.data)) });
+            return save.promise;
+        }
+    });
+    const migration = f.migrateVencord();
+    f.sheets[0].resolve(0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(f.sheets[1].text, /KeywordNotify · 1 → 1 règle\(s\)/u);
+    f.sheets[1].resolve(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(writes[0].filename, "midnightcord-avant-migration-vencord.json");
+    assert.deepEqual(writes[0].backup.dataStore, [[keywordRulesDataKey, [originalKeyword]]]);
+    assert.doesNotMatch(JSON.stringify(writes[0].backup), /arrivage-private-sample|fixture-sensitive-content/u);
+    assert.equal(f.values.keywordNotifyRules, originalKeywordRules);
+    assert.equal(f.values.unitConverterUnits, "imperial");
+    assert.ok(files.every(({ data }) => data.every(byte => byte === 0)));
+    save.resolve("saved");
+    await migration;
+    assert.equal(f.values.unitConverterUnits, "metric");
+    assert.match(f.values.keywordNotifyRules, /arrivage-private-sample/u);
+    assert.equal(f.theme.css, "body { color: red }");
+
+    const recovery = f.run(JSON.stringify(writes[0].backup));
+    f.sheets[2].resolve(1);
+    await recovery;
+    assert.equal(f.values.keywordNotifyRules, originalKeywordRules);
+    assert.equal(f.theme.css, "");
+});
+
+test("migration never applies KeywordNotify after a failed recovery or a change during the native save dialog", async () => {
+    for (const scenario of ["failed recovery", "cancelled recovery", "changed rules", "changed channel", "changed account"]) {
+        const save = Promise.withResolvers();
+        const f = fixture({
+            foregroundAccount: account, keywordRules: originalKeywordRules,
+            async chooseLocalFiles() {
+                return [{ filename: "settings.json", data: Buffer.from(JSON.stringify({
+                    settings: { plugins: {} }, dataStore: [[keywordRulesDataKey, [classicKeyword]]]
+                })) }];
+            },
+            offerFileDownload: () => save.promise
+        });
+        const pending = f.migrateVencord();
+        f.sheets[0].resolve(0);
+        await new Promise(resolve => setImmediate(resolve));
+        f.sheets[1].resolve(0);
+        await new Promise(resolve => setImmediate(resolve));
+        const edited = JSON.stringify([{ regex: "modifiée dans les réglages" }]);
+        if (scenario === "changed rules") f.values.keywordNotifyRules = edited;
+        if (scenario === "changed channel") f.setChannel(otherChannel);
+        if (scenario === "changed account") f.switchAccount(otherAccount);
+        save.resolve(scenario === "failed recovery" ? "failed" : scenario === "cancelled recovery" ? "cancelled" : "saved");
+        await pending;
+        assert.deepEqual(f.callbacks, []);
+        assert.equal(f.values.keywordNotifyRules, scenario === "changed rules" ? edited : originalKeywordRules);
+    }
 });
 
 test("the local attachment command requires an account and restores only present writable settings after confirmation", async () => {

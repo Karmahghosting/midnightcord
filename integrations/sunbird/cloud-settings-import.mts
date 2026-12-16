@@ -21,8 +21,11 @@ import { createSunbirdRememberedCloud } from "./cloud-remembered.mjs";
 import type { SunbirdUploadItem, SunbirdUploadProgress } from "./cloud-upload-progress.mjs";
 import { resolveSunbirdCommandAccount, sunbirdAccountLocation } from "./command-account.mts";
 import { classicTagList, readClassicTagSettings, readNativeTagSettings, tagField, type SunbirdTagSettingsStore } from "./custom-command-tags.mts";
+import {
+    keywordRulesDataStoreKey, keywordRulesSettingKey, readClassicKeywordRulesBackup, readNativeKeywordRulesBackup
+} from "./keyword-notify-rules.mts";
 import { emptyPinDmsCategories, pinDmsCloudField, readCloudPinDmsSetting, type SunbirdPinDmsCloudStore } from "./pin-dms-archive.mts";
-import { isPortableSettingValue, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
+import { isPortableSettingValue, isSnowflake, portableSettingFields, readPortableSetting, writePortableSetting } from "./portable-settings.mjs";
 import * as preferencesModule from "./preferences.ts";
 import { readNativeTextReplaceRules, readTextReplaceFileSettings, textRuleFields } from "./text-replace-rule-settings.mts";
 import type { SunbirdPreferenceValue as Value } from "./preferences.ts";
@@ -36,6 +39,7 @@ const title = "Restauration Cloud";
 const abbreviationKey = "abbreviationEntries";
 const abbreviationCaseKey = "abbreviationCaseSensitive";
 const abbreviationLabel = "Liste des abréviations";
+const keywordRulesLabel = "Règles de mots-clés KeywordNotify";
 const pinDmsLocalConflict = "Certaines épingles Cloud se trouvent déjà dans « Sans catégorie » ou dépassent la limite locale. Déplace ou retire les épingles locales puis utilise « Télécharger du Cloud ».";
 type Preferences = ReturnType<typeof readSunbirdPreferencesFromObject>;
 const directSettingFields = [...portableSettingFields, ...textRuleFields, tagField, pinDmsCloudField];
@@ -52,6 +56,7 @@ type SettingChange = {
     key: string; value: Value; previous: Value; definition: SettingDefinition;
     preview?: string; comparable?: Value; local?: LocalChange;
 };
+type RestoreLocation = { active(): boolean; keywordScope(): boolean; };
 interface CommandContext {
     currentUserId: string | null;
     channelId?: string | null;
@@ -816,15 +821,26 @@ export function registerCloudSettingsImport(
         if (pending) { reply("Une restauration est déjà en cours."); return; }
         if (pendingExport) { reply("Un enregistrement local est déjà en cours."); return; }
         if (sync?.isActive() || direct?.isActive()) { reply("Arrête la synchronisation Cloud avant de restaurer un fichier."); return; }
+        function verifiedChannel() {
+            try {
+                const place = cloudLocation.currentPlace?.();
+                if (isSnowflake(accountId) && place?.currentUserId === accountId
+                    && (place.channelId == null || isSnowflake(place.channelId))) return place.channelId ?? null;
+            } catch { }
+        }
+        const channelId = verifiedChannel();
         const ticket = pending = {};
+        const active = () => pending === ticket && isActiveAccount(accountId)
+            && resolveSunbirdCommandAccount(cloudLocation, { currentUserId: accountId }) === accountId;
         return {
-            active: () => pending === ticket && isActiveAccount(accountId)
-                && resolveSunbirdCommandAccount(cloudLocation, { currentUserId: accountId }) === accountId,
+            active,
+            keywordScope: () => channelId !== undefined && active() && verifiedChannel() === channelId && pending === ticket,
             finish() { if (pending === ticket) pending = undefined; }
         };
     }
 
-    async function restoreExport(data: unknown, accountId: string | null, active: () => boolean, reply: (message: string) => void, owned = false) {
+    async function restoreExport(data: unknown, accountId: string | null, location: RestoreLocation, reply: (message: string) => void, owned = false) {
+        const { active } = location;
         let exportData: unknown;
         try {
             if (!active()) return;
@@ -839,16 +855,17 @@ export function registerCloudSettingsImport(
         } finally {
             if (owned && data instanceof Uint8Array) data.fill(0);
         }
-        return restoreSettings(exportData, accountId, active, reply);
+        return restoreSettings(exportData, accountId, location, reply);
     }
 
-    async function restoreSettings(exportData: unknown, accountId: string | null, active: () => boolean,
+    async function restoreSettings(exportData: unknown, accountId: string | null, { active, keywordScope }: RestoreLocation,
         reply: (message: string) => void, saveRecovery?: SaveLocalFile) {
         if (!active()) return;
         const quickCssOnly = isQuickCssOnlyExport(exportData);
         let preferences: Preferences;
         const suppliedAbbreviations = readClassicAbbreviationBackup(exportData);
-        const hasSettings = !quickCssOnly && !suppliedAbbreviations?.dataOnly;
+        const suppliedKeywordRules = readClassicKeywordRulesBackup(exportData);
+        const hasSettings = !quickCssOnly && !suppliedAbbreviations?.dataOnly && !suppliedKeywordRules?.dataOnly;
         try { preferences = hasSettings ? readSunbirdPreferencesFromObject(exportData, { preserveMissing: true }) : {}; }
         catch { return reply("Le fichier de réglages est illisible."); }
 
@@ -878,6 +895,32 @@ export function registerCloudSettingsImport(
                 changes.push({
                     key: abbreviationKey, value: incoming.serialized, previous, definition,
                     preview: `${abbreviationLabel} · ${before.entries.length} → ${incoming.entries.length} abréviation(s). La liste du fichier remplacera la liste locale.`
+                });
+            }
+        }
+        let previousKeywordRules: ReturnType<typeof readNativeKeywordRulesBackup>;
+        if (suppliedKeywordRules) {
+            const { incoming } = suppliedKeywordRules;
+            const definition = definitions[keywordRulesSettingKey];
+            const setter = Object.getOwnPropertyDescriptor(settings, keywordRulesSettingKey)?.set;
+            const current = () => !!setter && keywordScope() && definitions[keywordRulesSettingKey] === definition
+                && Object.getOwnPropertyDescriptor(settings, keywordRulesSettingKey)?.set === setter;
+            const read = () => current() ? settings[keywordRulesSettingKey] : undefined;
+            const previous = read();
+            const before = readNativeKeywordRulesBackup(previous);
+            if (!incoming) {
+                unavailable.push(keywordRulesLabel + " · sauvegarde invalide ou trop volumineuse");
+            } else if (!before || typeof previous !== "string" || !definition || !setter) {
+                unavailable.push(keywordRulesLabel + " · liste locale indisponible ou invalide");
+            } else if (before.serialized !== incoming.serialized) {
+                previousKeywordRules = before;
+                changes.push({
+                    key: keywordRulesSettingKey, value: incoming.serialized, previous, definition,
+                    local: { read, write(expected, next) {
+                        if (read() !== expected || !current()) throw new Error();
+                        setter.call(settings, next);
+                    } },
+                    preview: `${keywordRulesLabel} · ${before.entries.length} → ${incoming.entries.length} règle(s). La liste locale de cet appareil sera remplacée.`
                 });
             }
         }
@@ -939,9 +982,13 @@ export function registerCloudSettingsImport(
             const recoverySettings = selected.wasm ? exportWasmRecoverySettings(selected.wasm)
                 : selected.settings ? exportLocalSettings(accountId) : { plugins: {} };
             if (!recoverySettings) return reply("Impossible de sauvegarder le réglage actuel du module Rust.");
+            const dataStore = selected.settings ? [
+                ...(exportLocalAbbreviations().dataStore ?? []),
+                ...(previousKeywordRules ? [[keywordRulesDataStoreKey, previousKeywordRules.entries]] : [])
+            ] : [];
             const backup = {
                 settings: recoverySettings,
-                ...(selected.settings && exportLocalAbbreviations()),
+                ...(dataStore.length && { dataStore }),
                 ...(quickCss !== undefined && { quickCss })
             };
             const bytes = encodeSunbirdText(JSON.stringify(backup, null, 2), maxVencordExportBytes);
@@ -1000,7 +1047,7 @@ export function registerCloudSettingsImport(
                 if (restore.active()) reply("Impossible d’ouvrir l’export JSON.");
                 return;
             }
-            if (data !== null) await restoreExport(data, accountId, restore.active, reply, true);
+            if (data !== null) await restoreExport(data, accountId, restore, reply, true);
         } catch {
             if (restore.active()) reply("Impossible de terminer la restauration Cloud.");
         } finally {
@@ -1100,7 +1147,7 @@ export function registerCloudSettingsImport(
             } finally {
                 for (const file of files) if (file?.data instanceof Uint8Array) file.data.fill(0);
             }
-            await restoreSettings(source, accountId, restore.active, reply, saveLocalFile);
+            await restoreSettings(source, accountId, restore, reply, saveLocalFile);
         } catch {
             if (restore.active()) reply("Impossible de terminer la migration Vencord.");
         } finally { restore.finish(); }
@@ -1121,7 +1168,7 @@ export function registerCloudSettingsImport(
             try {
                 const file = context.options?.fichier;
                 const data = file && typeof file === "object" && "data" in file ? file.data : undefined;
-                await restoreExport(data, accountId, restore.active, reply);
+                await restoreExport(data, accountId, restore, reply);
             } catch {
                 if (restore.active()) reply("Impossible de terminer la restauration Cloud.");
             } finally {

@@ -5,6 +5,7 @@
 
 import { RE2JS } from "re2js";
 
+import { encodeSunbirdText } from "./cloud-crypto.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 import { inspectSecretText } from "./secret-guard-detector.mjs";
 
@@ -24,8 +25,12 @@ export const maxRules = 24;
 export const maxPatternLength = 160;
 export const maxRuleListLength = 16_384;
 export const maxListIds = 32;
+export const keywordRulesDataStoreKey = "KeywordNotify_keywordEntries";
+export const keywordRulesSettingKey = "keywordNotifyRules";
 const maxMatchText = 4_096;
 const controls = /[\p{Cc}\p{Bidi_Control}\uD800-\uDFFF\u2028\u2029]/gu;
+const unsafePattern = /[\p{Cc}\p{Bidi_Control}\p{Surrogate}\u2028\u2029]/u;
+const ruleFields = new Set(["regex", "ignoreCase", "ignoreBots", "whitelist", "blacklist", "listPriority", "listIds", "listType"]);
 
 export function readKeywordIdList(value: unknown) {
     if (value === undefined) return new Set<string>();
@@ -69,6 +74,65 @@ export function parseKeywordRules(source: unknown, ignoreBots: boolean) {
         return rule ? [rule] : [];
     });
     return { rules, rejected: entries.length - rules.length };
+}
+
+function backupKeywordRules(rows: unknown) {
+    if (!Array.isArray(rows) || rows.length > maxRules) return;
+    const entries = [];
+    for (const raw of rows) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Object.keys(raw).every(key => ruleFields.has(key))) return;
+        const { regex, ignoreCase, ignoreBots, listPriority, listType } = raw;
+        if (typeof regex !== "string" || regex.length > maxPatternLength || unsafePattern.test(regex)
+            || (ignoreCase !== undefined && typeof ignoreCase !== "boolean")
+            || (ignoreBots !== undefined && typeof ignoreBots !== "boolean")
+            || (listPriority !== undefined && listPriority !== "Whitelist" && listPriority !== "BlackList")
+            || (listType !== undefined && listType !== "Whitelist" && listType !== "BlackList")
+            || (listType === undefined) !== (raw.listIds === undefined)) return;
+        for (const ids of [raw.whitelist, raw.blacklist, raw.listIds]) {
+            if (ids !== undefined && (!Array.isArray(ids) || ids.length > maxListIds
+                || !ids.every(id => typeof id === "string" && id.length <= 22 && isSnowflake(id.trim())))) return;
+        }
+        const rule = readKeywordRule({
+            regex, ignoreCase, ignoreBots, listPriority,
+            whitelist: listType === "Whitelist" ? raw.listIds : raw.whitelist,
+            blacklist: listType === "BlackList" ? raw.listIds : raw.blacklist
+        }, true);
+        if (!rule) return;
+        entries.push({
+            regex: rule.regex, ignoreCase: rule.ignoreCase,
+            ...(rule.ignoreBotsOverride !== undefined && { ignoreBots: rule.ignoreBotsOverride }),
+            whitelist: [...rule.whitelist], blacklist: [...rule.blacklist],
+            listPriority: rule.preferWhitelist ? "Whitelist" : "BlackList"
+        });
+    }
+    const serialized = JSON.stringify(entries);
+    const bytes = encodeSunbirdText(serialized, maxRuleListLength);
+    if (!bytes) return;
+    bytes.fill(0);
+    return { entries, serialized };
+}
+
+export function readClassicKeywordRulesBackup(data: unknown) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "dataStore")) return;
+    const { dataStore } = data as { dataStore: unknown; };
+    if (!Array.isArray(dataStore) || dataStore.length > 10_000) return;
+    const matching = dataStore.filter(row => Array.isArray(row) && row[0] === keywordRulesDataStoreKey);
+    if (!matching.length) return;
+    const [row] = matching;
+    return {
+        dataOnly: Object.keys(data).length === 1,
+        incoming: matching.length === 1 && row.length === 2 ? backupKeywordRules(row[1]) : undefined
+    };
+}
+
+export function readNativeKeywordRulesBackup(value: unknown) {
+    if (typeof value !== "string") return;
+    try {
+        const bytes = encodeSunbirdText(value, maxRuleListLength);
+        if (!bytes) return;
+        bytes.fill(0);
+        return backupKeywordRules(readKeywordRuleRows(value));
+    } catch { }
 }
 
 export function readableKeywordText(value: unknown, maxLength = maxMatchText) {

@@ -63,7 +63,11 @@ export function readVencordInstallationFiles(files: readonly VencordSettingsFile
     const { settings } = parseBackupObject(source);
     if (!stylesheet) return source;
     if (Object.hasOwn(source, "quickCss")) throw new Error("Deux feuilles QuickCSS ont été sélectionnées.");
-    return { settings, quickCss: normalizeCss(decodeSunbirdCloudText(stylesheet)) };
+    return {
+        settings,
+        quickCss: normalizeCss(decodeSunbirdCloudText(stylesheet)),
+        ...(Object.hasOwn(source, "dataStore") && { dataStore: source.dataStore })
+    };
 }
 
 type ApplyOutcome = "applied" | "stale" | "failed";
