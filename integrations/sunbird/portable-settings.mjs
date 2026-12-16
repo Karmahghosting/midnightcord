@@ -128,6 +128,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     Signature: "signatureEnabled",
     SongLink: "songLinkEnabled",
     OpenInApp: "openInAppEnabled",
+    StartupTimings: "startupTimingsEnabled",
     Streaks: "streaksEnabled",
     PinIcon: "pinIconEnabled",
     CustomCommands: "customCommandsEnabled",

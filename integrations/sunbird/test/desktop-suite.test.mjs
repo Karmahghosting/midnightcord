@@ -22,7 +22,7 @@ async function startFixture(entry, {
     guildUpdates = false, relationshipUpdates = false, openSpotifyResource, openSteamStoreApp, openTelegramUsername,
     supportsFileDownloads = true, profileSections = false, logEvents = false, managedMessageAlerts = false,
     redefineSettings = false, strictSettingsAccessors = false, initialSettings = {}, initialPreferences = {}, waitFor, readPlace, foregroundUser,
-    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers
+    currentPlaceAvailable = true, nativeChoice, userPanel, openExternalUrl, setWindowCaptionBrand, nativeNewGuildNotifications, nativeReactionUsers, startupTimings
 } = {}) {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
@@ -76,6 +76,7 @@ async function startFixture(entry, {
         platform: "windows",
         ...(fetch && { fetch }),
         ...(fetchBytes && { fetchBytes }),
+        ...(startupTimings && { startupTimings }),
         ...(fetchLoopback && { fetchLoopback }),
         ...(supportsFetchBytesUserAgent && { supportsFetchBytesUserAgent }),
         ...(supportsDiscordBannerBytes && { supportsDiscordBannerBytes: true }),
@@ -1660,6 +1661,28 @@ test("the native settings open the owned BetterSessions view after restoring its
     assert.deepEqual(f.copies.at(-1).plugins.BetterSessions, options);
     assert.deepEqual(f.copies.at(-1).plugins.FriendsSince, { enabled: true });
     assert.deepEqual(f.copies.at(-1).plugins.ShowConnections, { enabled: true });
+});
+
+test("StartupTimings reads the SDK from the native settings without registering commands", async () => {
+    let reads = 0;
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        cacheUi: true,
+        commandsAvailable: false,
+        startupTimings() {
+            reads++;
+            return { engineMs: 2, pluginsPreparedMs: 4, javascriptMs: 9, wasmMs: 16, totalMs: 32, wasmAvailable: true };
+        }
+    });
+    f.descriptor.startupTimingsOpen.onPress();
+    assert.equal(reads, 0);
+    f.values.startupTimingsEnabled = true;
+    f.descriptor.startupTimingsEnabled.onChange(true);
+    f.descriptor.startupTimingsOpen.onPress();
+    assert.equal(reads, 1);
+    const page = f.privatePages.at(-1);
+    assert.equal(page.title, "Temps de démarrage de Sunbird");
+    assert.equal(page.sections.at(-1).text, "16 ms · depuis le démarrage 32 ms");
+    assert.equal(f.commands.size, 0);
 });
 
 test("CommandPalette opens real native actions from the shortcut and Backpack after enabling it in settings", async () => {

@@ -87,6 +87,7 @@ import { registerServerSearch } from "./server-search.mts";
 import { registerShowConnections } from "./show-connections.mts";
 import { registerSmartPingFilters } from "./smart-ping-filters.mts";
 import { registerSongLink } from "./song-link.mts";
+import { registerStartupTimings } from "./startup-timings.mts";
 import { registerStreaks } from "./streaks.mts";
 import { registerStreamProof } from "./stream-proof.mts";
 import { registerTimezones } from "./timezones.mts";
@@ -113,6 +114,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const host = {
         ...pluginHost,
         native: phoenix.native,
+        startupTimings: typeof phoenix.startupTimings === "function" ? phoenix.startupTimings.bind(phoenix) : undefined,
         fetchLoopback: typeof phoenix.fetchLoopback === "function" ? phoenix.fetchLoopback.bind(phoenix) : undefined,
         supportsFetchBytesUserAgent: phoenix.supportsFetchBytesUserAgent === true,
         discord: phoenix.discord,
@@ -240,6 +242,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerShowConnections(host, preferences.ShowConnections), "showConnectionsEnabled"],
         [smartPing?.module, "smartPingFiltersEnabled"],
         [registerSongLink(host, preferences.SongLink), "songLinkEnabled"],
+        [registerStartupTimings(host, preferences.StartupTimings), "startupTimingsEnabled"],
         [registerStreaks(host, preferences.Streaks), "streaksEnabled"],
         [registerStreamProof(host, streamProofLibrary)],
         [registerTimezones(withMessage(host, "timezonesEnabled", "header"), moment.tz, preferences.Timezones), "timezonesEnabled"],
