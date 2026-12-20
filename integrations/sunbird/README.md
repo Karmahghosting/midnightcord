@@ -438,7 +438,7 @@ Le fichier produit est *dist/sunbird/Midnightcord.js*. Importe-le depuis les ré
 
 Sunbird v0.8.2 fournit le salon sélectionné aux composants WASM via `current-place`. Le SDK candidat rend le compte actif et le salon vérifié accessibles aux modules JavaScript via `phoenix.ui.currentPlace()`. Sur Windows x64, les lectures Discord autorisées peuvent vérifier la même session avant et après la requête. La v0.8.2 publie aussi un correctif des panneaux natifs pour Discord 2.0.101321. Le fonctionnement de la suite complète sur cette version reste à vérifier. [Interface WASM publique](https://github.com/sunbird-tools/sunbird/blob/v0.8.2/wit/ui.wit) · [SDK candidat](https://github.com/Karmahghosting/sunbird/commit/08091e331937ef26b30a774f764d76c82330e847) · [Correctif des panneaux](https://github.com/sunbird-tools/sunbird/commit/6381f364505a82744ef4e6b1c8efc47675997642)
 
-Pour réunir ChannelBadges, FindReply, MemberCount, MessageNotifier, PermissionsViewer et PreviewMessage dans Backpack avec leurs réglages Cloud, importe le fichier *dist/sunbird/Midnightcord-DesktopSuite.js*. C’est la variante de bureau sous Windows, avec les autorisations Sunbird **gateway** et **discord-read**. Active les modules dans ses réglages et utilise cette variante seule pour éviter d’afficher les mêmes actions deux fois.
+Pour réunir ChannelBadges, FindReply, MemberCount, MessageNotifier, PermissionsViewer et PreviewMessage dans Backpack avec leurs réglages Cloud, importe le fichier *dist/sunbird/Midnightcord-DesktopSuite.js*. La suite de bureau demande les autorisations Sunbird `http`, `messages`, `discord-read`, `discord-write` et `gateway`. La variante avec DLL demande aussi `native`. Active les modules dans ses réglages et utilise cette variante seule pour éviter d’afficher les mêmes actions deux fois.
 
 Si tu as déjà associé le Cloud dans *Midnightcord-CloudBidirectional.js*, compile avec **--desktop-suite** en plus de **--native-cloud-library-url**. Le nouveau fichier garde le nom **Midnightcord-CloudBidirectional.js** pour réutiliser l’identité et les réglages de cette installation. Donne l’accès **gateway** dans les réglages Sunbird pour activer les outils qui lisent le cache.
 
@@ -802,6 +802,21 @@ Après une interruption, les autres GIF reprennent sur la même page dès qu’u
 Après une reconnexion Cloud, Teams GIF vérifie que tu fais toujours partie de chaque team avant de reprendre l’ajout aux favoris. Si le service est temporairement indisponible ou limite les requêtes, cette vérification est relancée automatiquement pendant la même session, tant que ton choix et ton compte restent actifs.
 
 Une association Cloud déjà enregistrée repart automatiquement après une panne brève lors de son renouvellement. Tu peux garder Teams GIF fermé pendant ces tentatives. Si tu as laissé sa page d’association ouverte, la liste des teams s’affiche une fois l’accès rétabli. La publication automatique reprend aussi après une indisponibilité temporaire de la liste des teams ou d’une team enregistrée. Midnightcord revérifie l’adhésion et la version de chaque partage avant la reprise.
+
+### Vérifier la synchro Windows hors de Discord
+
+Après la compilation avec `--native-local-libraries`, exécute ce test en PowerShell avec Python et l’empreinte SHA-256 de la DLL Cloud que tu viens de compiler.
+
+```powershell
+$env:MIDNIGHTCORD_TEST_CLOUD_DLL_SHA256 = (Get-FileHash ./dist/sunbird/native/Midnightcord-CloudEntropy-x64.dll).Hash.ToLowerInvariant()
+try {
+    node --import tsx --test integrations/sunbird/test/cloud-desktop-bundle.test.mjs
+} finally {
+    Remove-Item Env:MIDNIGHTCORD_TEST_CLOUD_DLL_SHA256
+}
+```
+
+Le test charge DesktopSuite dans un hôte simulé. La DLL Windows protège une clé aléatoire avec DPAPI. Le serveur Cloud du projet écoute uniquement sur l’adresse locale et utilise un répertoire temporaire. Deux relances vérifient la fusion de modifications distinctes et l’absence d’envoi en double. Sans la variable d’environnement, le test compile la suite en mémoire et simule la DLL.
 
 ## Portage intégral
 
