@@ -1,0 +1,122 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { registerWhosWatching } from "../whos-watching.mts";
+
+const me = "123456789012345678";
+const who = "223456789012345678";
+const channel = "323456789012345678";
+const guild = "423456789012345678";
+const stream_key = ["guild", guild, channel, me].join(":");
+const data = { stream_key, viewer_ids: [me, who, who] };
+
+function fixture(t, override) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT); CREATE TABLE users(k TEXT PRIMARY KEY, v TEXT);");
+    db.prepare("INSERT INTO meta VALUES('me',?)").run(JSON.stringify({ id: me }));
+    db.prepare("INSERT INTO users VALUES(?,?)").run(who.padStart(20, "0"), JSON.stringify({ id: who, global_name: "Mina" }));
+    const hooks = {}, buttons = [], pages = [], toasts = [], reads = [];
+    let switchAccount, unload, schema, foreground = me;
+    const values = {};
+    const host = {
+        discord: { foregroundUser: () => foreground },
+        ui: {
+            currentPlace: () => ({ currentUserId: me }),
+            supportsRevocablePageOnClose: true,
+            addHeaderButton(b) { buttons.push(b); return () => buttons.splice(buttons.indexOf(b), 1); },
+            openRevocablePage(page) { pages.push(page); return { revoke() { page.closed = true; page.onClose(); } }; },
+            toast(text) { toasts.push(text); }
+        },
+        settings: { define(spec) {
+            schema = spec;
+            for (const [k,v] of Object.entries(spec)) values[k] = v.default;
+            return values;
+        } },
+        stores: { async sql(query, ...args) {
+            reads.push(args);
+            if (override) return override();
+            return db.prepare(query).all(...args);
+        } },
+        gateway: { streamCreate: "create", streamUpdate: "update", streamDelete: "end", ready: "ready" },
+        hook(key, { after }) { hooks[key] = after; },
+        onAccountSwitch(fn) { switchAccount = fn; },
+        onUnload(fn) { unload = fn; }
+    };
+    const plugin = registerWhosWatching(host, { enabled: true });
+    plugin.refresh();
+    return {
+        hooks, buttons, pages, reads, toasts, switchAccount, unload, db,
+        foreground(value) { foreground = value; },
+        change(key, value) { values[key] = value; schema[key].onChange(); },
+        show() { schema.whosWatchingOpen.onPress(); },
+        tick: () => new Promise(resolve => setImmediate(resolve))
+    };
+}
+
+test("Shows only viewers on my own stream, looks up their local names on demand and clears on delete", async t => {
+    const f = fixture(t);
+    f.hooks.create(data, true);
+    assert.equal(f.buttons.length, 1);
+    assert.match(f.buttons[0].label, /\(1\)/);
+    assert.deepEqual(f.reads, []);
+    f.buttons[0].onPress({ currentUserId: me });
+    await f.tick();
+    assert.equal(f.pages[0].sections[0].text, "Mina · " + who);
+    assert.deepEqual(f.reads, [[who.padStart(20, "0"), me]]);
+    f.hooks.update(data, true);
+    assert.equal(f.reads.length, 1);
+    f.hooks.update({ stream_key, viewer_ids: [] }, true);
+    await f.tick();
+    assert.equal(f.pages[0].closed, true);
+    assert.match(f.pages[1].sections[0].text, /Personne/);
+    f.hooks.end({ stream_key }, true);
+    assert.equal(f.pages[1].closed, true);
+    assert.equal(f.buttons.length, 0);
+});
+
+test("Does not infer an audience from other streams, stale sessions or malformed viewer lists", t => {
+    const f = fixture(t);
+    f.hooks.create(data, false);
+    for (const key of ["guild:1:2:" + me, "call:" + channel + ":" + who, stream_key + ":foo", ""]) {
+        f.hooks.update({ ...data, stream_key: key }, true);
+    }
+    for (const viewer_ids of [[1], ["invalid"], Array(101).fill(who), undefined]) {
+        f.hooks.update({ ...data, viewer_ids }, true);
+    }
+    assert.equal(f.buttons.length, 0);
+    f.hooks.create({ ...data, stream_key: "call:" + channel + ":" + me }, true);
+    const old = f.buttons[0];
+    f.hooks.ready({}, true);
+    old.onPress();
+    assert.equal(f.buttons.length, 0);
+    assert.equal(f.reads.length, 0);
+});
+
+test("Disabling, switching or ending a stream invalidates pending reads", async t => {
+    for (const stop of [f => f.change("whosWatchingEnabled", false), f => f.switchAccount(who),
+        f => f.foreground(who), f => f.unload(), f => f.hooks.end({ stream_key }, true)]) {
+        let resume;
+        const f = fixture(t, () => new Promise(resolve => { resume = resolve; }));
+        f.hooks.create(data, true);
+        f.show();
+        stop(f);
+        resume([{ id: who, name: "other" }]);
+        await f.tick();
+        assert.equal(f.pages.length, 0);
+    }
+});
+
+test("Can use settings without the header and never shows names from the wrong account database", async t => {
+    const f = fixture(t);
+    f.change("whosWatchingShowPanel", false);
+    f.hooks.create(data, true);
+    assert.equal(f.buttons.length, 0);
+    f.db.prepare("UPDATE meta SET v = ?").run(JSON.stringify({ id: who }));
+    f.show();
+    await f.tick();
+    assert.equal(f.pages[0].sections[0].text, who);
+    f.unload();
+    assert.equal(f.pages[0].closed, true);
+});

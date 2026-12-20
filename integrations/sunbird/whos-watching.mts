@@ -1,0 +1,174 @@
+/*
+ * Midnightcord port of WhosWatching by Fres and thororen.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import { isSnowflake } from "./portable-settings.mjs";
+import { logCacheDocument, type MessageLogStores } from "./message-log-cache-scope.mts";
+
+type Stream = { stream_key?: string; viewer_ids?: unknown; };
+type Snapshot = { owner: string; key: string; viewers: string[]; };
+type Switch = { type: "switch"; title: string; default: boolean; onChange(): void; };
+type Panel = { revoke(): void; };
+type Ticket = { page?: Panel; };
+interface Host {
+    gateway?: { ready?: unknown; streamCreate?: unknown; streamUpdate?: unknown; streamDelete?: unknown; };
+    hook?(signal: unknown, handler: { after(payload: Stream, ok: boolean): void; }): void;
+    onAccountSwitch?(handler: (account: string | null) => void): void;
+    onUnload?(cleanup: () => void): void;
+    discord?: { foregroundUser?(): string | null; };
+    stores?: MessageLogStores;
+    settings: { define(schema: {
+        whosWatchingEnabled: Switch;
+        whosWatchingShowPanel: Switch;
+        whosWatchingOpen: { type: "button"; title: string; onPress(): void; };
+    }): { readonly whosWatchingEnabled: boolean; readonly whosWatchingShowPanel: boolean; }; };
+    ui: {
+        currentPlace?(): { currentUserId?: string | null; };
+        supportsRevocablePageOnClose?: true;
+        addHeaderButton?(options: { label: string; icon: string; onPress(ctx?: { currentUserId?: string | null; }): void; }): () => void;
+        openRevocablePage?(options: {
+            title: string; sections: { type: "text"; text: string; }[]; onClose(): void;
+        }): Panel;
+        toast?(text: string): void;
+    };
+}
+
+const title = "Qui regarde mon stream ?";
+const icon = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+const maximum = 100;
+
+function owned(key: unknown, account: string): key is string {
+    if (typeof key !== "string" || key.length > 70) return false;
+    const parts = key.split(":");
+    return parts.at(-1) === account && parts.slice(1).every(isSnowflake)
+        && ((parts.length === 4 && parts[0] === "guild") || (parts.length === 3 && parts[0] === "call"));
+}
+
+// Only look up IDs Discord just reported as viewers of the foreground user's own stream.
+async function names(stores: MessageLogStores, current: Snapshot) {
+    const result = new Map<string, string>();
+    if (!current.viewers.length) return result;
+    const keys = current.viewers.map(id => id.padStart(20, "0"));
+    const rows = await stores.sql<{ id: string; name: unknown; }>(`WITH owner AS (
+        SELECT ${logCacheDocument} AS doc FROM meta WHERE k = 'me'
+    ), viewers AS (
+        SELECT k, ${logCacheDocument} AS doc FROM users WHERE k IN (${keys.map(() => "?").join(",")})
+    )
+    SELECT JSON_EXTRACT(doc, '$.id') AS id,
+        COALESCE(JSON_EXTRACT(doc,'$.global_name'), JSON_EXTRACT(doc,'$.username')) AS name
+    FROM viewers WHERE (SELECT JSON_EXTRACT(doc, '$.id') FROM owner) = ?
+        AND JSON_TYPE(doc, '$.id') = 'text'
+        AND k = SUBSTR('00000000000000000000' || JSON_EXTRACT(doc, '$.id'), -20)
+        AND COALESCE(JSON_TYPE(doc,'$.deleted'),'null') IN ('false','null')
+        AND COALESCE(JSON_TYPE(doc,'$.redacted'),'null') IN ('false','null')`, ...keys, current.owner);
+    for (const { id, name } of rows) {
+        if (typeof name !== "string" || !current.viewers.includes(id) || name.length > 100) continue;
+        const clean = name.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, " ").trim();
+        if (clean) result.set(id, clean);
+    }
+    return result;
+}
+
+export function registerWhosWatching(host: Host, defaults: { enabled?: boolean; showPanel?: boolean; } = {}) {
+    const { gateway, ui, stores } = host;
+    if (gateway?.streamCreate == null || gateway.streamUpdate == null || gateway.streamDelete == null
+        || !host.hook || !host.onAccountSwitch || !host.onUnload || !host.discord?.foregroundUser
+        || !ui.currentPlace || !ui.openRevocablePage || !ui.supportsRevocablePageOnClose) return;
+    const open = ui.openRevocablePage.bind(ui);
+    let active = true;
+    let selected: string | null | undefined;
+    let snapshot: Snapshot | undefined;
+    let handle: (() => void) | undefined;
+    let ticket: Ticket | undefined;
+    const settings = host.settings.define({
+        whosWatchingEnabled: { type: "switch", title: "Activer WhosWatching", default: defaults.enabled === true, onChange: refresh },
+        whosWatchingShowPanel: { type: "switch", title: "Afficher le nombre de spectateurs dans l’en-tête", default: defaults.showPanel !== false, onChange: refresh },
+        whosWatchingOpen: { type: "button", title, onPress: () => { void show(); } }
+    });
+
+    function owner() {
+        if (!active || !settings.whosWatchingEnabled) return;
+        try {
+            const id = host.discord?.foregroundUser?.();
+            if (isSnowflake(id) && ui.currentPlace?.().currentUserId === id && (selected === undefined || selected === id)) return id;
+        } catch { }
+    }
+    function close() {
+        const old = ticket;
+        ticket = undefined;
+        try { old?.page?.revoke(); } catch { }
+    }
+    function render() {
+        const remove = handle;
+        handle = undefined;
+        try { remove?.(); } catch { }
+        const current = snapshot;
+        if (!current || owner() !== current.owner || !settings.whosWatchingShowPanel) return;
+        try {
+            const button = ui.addHeaderButton?.({
+                icon, label: title + " (" + current.viewers.length + ")",
+                onPress(context) {
+                    if (button && handle === button && (context?.currentUserId == null || context.currentUserId === current.owner))
+                        void show();
+                }
+            });
+            handle = button;
+        } catch { }
+    }
+    function reset() {
+        snapshot = undefined;
+        close();
+        render();
+    }
+    function refresh() {
+        if (!active || !settings.whosWatchingEnabled) reset();
+        else render();
+    }
+    async function show() {
+        if (!active) return;
+        const current = snapshot;
+        if (!current || current.owner !== owner()) return ui.toast?.("Aucune liste de spectateurs reçue pour ton stream.");
+        close();
+        const view: Ticket = ticket = {};
+        const valid = () => ticket === view && snapshot === current && current.owner === owner();
+        const labels = stores?.sql ? await names(stores, current).catch(() => undefined) : undefined;
+        if (!valid()) return;
+        const lines = current.viewers.map(id => labels?.has(id) ? labels.get(id) + " · " + id : id);
+        try {
+            const page = open({
+                title: title + " (" + lines.length + ")",
+                sections: [{ type: "text", text: lines.join("\n") || "Personne ne regarde ton stream pour le moment." }],
+                onClose() { if (ticket === view) ticket = undefined; }
+            });
+            if (valid()) view.page = page;
+            else page.revoke();
+        } catch {
+            if (valid()) { close(); ui.toast?.("Impossible d’afficher les spectateurs."); }
+        }
+    }
+
+    function receive(event: Stream, ok: boolean) {
+        const account = owner();
+        if (!ok || !account || !owned(event?.stream_key, account)) return;
+        const ids = event.viewer_ids;
+        if (!Array.isArray(ids) || ids.length > maximum || !ids.every(isSnowflake)) return reset();
+        const viewers = Array.from(new Set<string>(ids)).filter(id => id !== account).sort();
+        if (snapshot?.key === event.stream_key && viewers.join(",") === snapshot.viewers.join(",")) return;
+        const reopen = ticket !== undefined && snapshot?.key === event.stream_key;
+        close();
+        snapshot = { owner: account, key: event.stream_key, viewers };
+        render();
+        if (reopen) void show();
+    }
+    host.hook(gateway.streamCreate, { after: receive });
+    host.hook(gateway.streamUpdate, { after: receive });
+    host.hook(gateway.streamDelete, { after(event, ok) {
+        if (ok && snapshot && event?.stream_key === snapshot.key) reset();
+    } });
+    if (gateway.ready != null) host.hook(gateway.ready, { after(_, ok) { if (ok) reset(); } });
+    host.onAccountSwitch(id => { selected = id; reset(); });
+    host.onUnload(() => { active = false; reset(); });
+    return { title: "WhosWatching", description: "Consulte les spectateurs signalés par Discord pour ton propre stream.",
+        buttons: [{ label: title, onPress: () => { void show(); } }], refresh };
+}

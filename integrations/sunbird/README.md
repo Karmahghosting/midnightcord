@@ -560,6 +560,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **BetterBanReasons** enregistre jusqu’à 32 motifs sur l’appareil pour chaque compte. Dans les réglages, ajoute, modifie ou retire un motif. Le menu d’un membre en serveur permet de le copier pour le coller dans le formulaire Discord. Les motifs restent hors du Cloud et sont conservés sans chiffrement supplémentaire. Le module n’effectue aucune action de modération.
 
+**WhosWatching** affiche le nombre de spectateurs dans l’en-tête du salon pendant ton stream. Ouvre la liste depuis ce bouton ou les réglages. Les noms sont recherchés uniquement dans le cache du compte actif à l’ouverture du panneau. Sans nom disponible, seul l’identifiant est affiché. Le module nécessite les événements de création, de mise à jour et de fin de stream de Sunbird, avec la liste des spectateurs. Leur présence dans ta version de Discord reste à confirmer.
+
 **UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
 
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
