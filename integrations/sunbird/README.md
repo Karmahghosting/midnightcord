@@ -692,6 +692,8 @@ Si l’espace Cloud est vide pour les réglages, **Historique Cloud** peut crée
 
 ### Envoyer et recevoir les réglages directement sous Windows x64
 
+Avec un profil Cloud actif enregistré, le client vérifie que Discord est connecté pendant le démarrage, puis une fois par minute si le compte tarde à apparaître. Après une interruption, la session précédente est fermée et Teams GIF retrouve son accès uniquement si le même compte et la même association sont toujours disponibles. Une mise en pause ou une dissociation interrompt cette reprise.
+
 Dans les builds Sunbird qui exposent `discord.foregroundUser()`, **Cloud Midnightcord** peut s’ouvrir depuis les réglages sans salon sélectionné. La synchronisation attend que le client confirme le compte au premier plan. Si le compte change pendant le choix d’un fichier, rouvre les réglages depuis le compte voulu. L’association d’une clé existante depuis cette page nécessite le sélecteur de fichiers natif de Sunbird.
 
 La variante **Midnightcord-CloudBidirectional.js** utilise une bibliothèque native pour tirer les nonces du chiffrement et protéger la clé si tu choisis de la garder sur ce PC. Depuis Developer PowerShell pour Visual Studio configuré en x64, compile la DLL, rends-la disponible à une adresse HTTPS de publication et construis la variante avec cette adresse.

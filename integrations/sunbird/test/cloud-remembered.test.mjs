@@ -533,6 +533,122 @@ function nativeRecovery(t, waitForNonceSource = async () => {}, sharedStorage, i
     };
 }
 
+test("startup ignores paused and invalid associations without treating them as a first install", () => {
+    const profile = { mode: "write", protectedKey: blob };
+    const storage = memory([[profileKey(owner), { ...profile, paused: true }], [profileKey(other), {}]]);
+    const manager = createSunbirdRememberedCloud(storage, {}, async () => null);
+    assert.equal(manager.anyConfigured(), true);
+    assert.equal(manager.anyConfigured({ activeOnly: true }), false);
+    storage.set(profileKey(owner), profile);
+    assert.equal(manager.anyConfigured({ activeOnly: true }), true);
+});
+
+function controlledRecovery(t) {
+    const timers = [];
+    const f = nativeRecovery(t, undefined, undefined, {
+        sleep(ms) { return new Promise(resolve => timers.push({ ms, resolve })); }
+    });
+    f.allowUnlock();
+    return {
+        ...f, timers,
+        async advance(ms) {
+            const timer = timers.shift();
+            assert.equal(timer?.ms, ms);
+            timer.resolve();
+            await pause();
+        }
+    };
+}
+
+test("the first foreground account can appear after the startup window without a switch event", async t => {
+    const f = controlledRecovery(t);
+    f.setAccount(undefined);
+    const startup = f.direct.resumeOnStartup();
+    await pause();
+    for (const delay of [1_000, 3_000, 10_000, 20_000, 30_000, 60_000]) await f.advance(delay);
+    assert.deepEqual(f.accesses, []);
+    assert.deepEqual(f.requests, []);
+    f.setAccount(owner);
+    await f.advance(60_000);
+    await startup;
+    assert.deepEqual(f.accesses, [{ accountId: owner, currentMode: "write", protectedKey: blob }]);
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, itemPath]);
+    assert.equal(f.direct.gifTeamsCloudAccess.get(owner)?.persistent, true);
+    assert.deepEqual(f.prompts, []);
+    assert.deepEqual(f.timers.map(timer => timer.ms), [60_000]);
+});
+
+test("a slow startup check cannot outlive an unload, a pause or the next account switch", async t => {
+    for (const change of ["unload", "pause", "switch"]) await t.test(change, async t => {
+        const f = controlledRecovery(t);
+        f.setAccount(undefined);
+        const startup = f.direct.resumeOnStartup();
+        await pause();
+        for (const delay of [1_000, 3_000, 10_000, 20_000, 30_000]) await f.advance(delay);
+        if (change === "pause") f.storage.set(profileKey(owner), { ...f.stored, paused: true });
+        else f.direct.stop();
+        if (change === "switch") {
+            f.setAccount(other);
+            await f.direct.resumeOnStartup(other);
+        }
+        if (change !== "pause") f.setAccount(owner);
+        await f.advance(60_000);
+        await startup;
+        assert.deepEqual(f.accesses, []);
+        assert.deepEqual(f.requests, []);
+        assert.deepEqual(f.timers, []);
+    });
+});
+
+test("a missing foreground account closes the old Cloud session and restores only its owner", async t => {
+    for (const trigger of ["poll", "status"]) await t.test(trigger, async t => {
+        const f = controlledRecovery(t);
+        const events = [];
+        t.after(f.direct.gifTeamsCloudAccess.onSession(id => events.push(["open", id])));
+        t.after(f.direct.gifTeamsCloudAccess.onSessionEnd(id => events.push(["close", id])));
+        await f.direct.resumeOnStartup();
+        await pause();
+        const original = f.direct.gifTeamsCloudAccess.get(owner);
+        f.setAccount(undefined);
+        if (trigger === "status") assert.equal(f.direct.isActive(), false);
+        await f.advance(60_000);
+        assert.equal(original.authorization(), null);
+        assert.deepEqual(events, [["open", owner], ["close", owner]]);
+        f.storage.set(profileKey(other), { mode: "receive", protectedKey: "ff" });
+        f.setAccount(other);
+        await f.advance(1_000);
+        assert.equal(f.accesses.length, 1);
+        assert.equal(f.requests.length, 2);
+        f.setAccount(owner);
+        await f.advance(3_000);
+        assert.deepEqual(events, [["open", owner], ["close", owner], ["open", owner]]);
+        assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, itemPath, manifestPath, itemPath]);
+        assert.equal(original.authorization(), null);
+        assert.equal(f.direct.gifTeamsCloudAccess.get(owner)?.persistent, true);
+        assert.deepEqual(f.timers.map(timer => timer.ms), [60_000]);
+    });
+});
+
+test("recovery after a foreground interruption respects stop, pause, unlink and profile replacement", async t => {
+    for (const change of ["stop", "pause", "unlink", "replace"]) await t.test(change, async t => {
+        const f = controlledRecovery(t);
+        await f.direct.resumeOnStartup();
+        await pause();
+        f.setAccount(undefined);
+        await f.advance(60_000);
+        if (change === "stop") f.direct.stop();
+        if (change === "pause") f.storage.set(profileKey(owner), { ...f.stored, paused: true });
+        if (change === "unlink") f.storage.delete(profileKey(owner));
+        if (change === "replace") f.storage.set(profileKey(owner), { ...f.stored, protectedKey: "ff" });
+        f.setAccount(owner);
+        await f.advance(1_000);
+        assert.equal(f.direct.isActive(), false);
+        assert.equal(f.accesses.length, 1);
+        assert.equal(f.requests.length, 2);
+        assert.deepEqual(f.timers, []);
+    });
+});
+
 test("a saved Cloud profile waits for both native account views after the switch callback", async t => {
     let cached = other;
     let foreground = other;

@@ -209,8 +209,15 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     function isActive() {
-        if (session && !isCurrent(session)) stop();
+        if (session && !isCurrent(session)) closeUnavailableSession(session);
         return Boolean(session || pairing);
+    }
+
+    function closeUnavailableSession(current: Session) {
+        stop();
+        // A temporary loss of the foreground account does not produce a switch
+        // event. Close the old credentials before waiting for this same binding.
+        if (current.rememberedProfile) void resumeOnStartup(current.accountId, current.rememberedProfile);
     }
 
     function stop() {
@@ -495,24 +502,31 @@ export function registerSunbirdCloudDirect<Baseline>(
         }
     }
 
-    async function resumeOnStartup(expectedAccount?: string) {
+    async function resumeOnStartup(expectedAccount?: string, expectedProfile?: SunbirdCloudProfile) {
         if (!remembered || isActive()) return;
         if (expectedAccount !== undefined && !isCloudAccountId(expectedAccount)) return;
         const ticket = {};
         startup = ticket;
         try {
-            if (expectedAccount === undefined ? !remembered.anyConfigured() : !remembered.read(expectedAccount)) return;
             let target: { accountId: string; profile: SunbirdCloudProfile; } | undefined;
-            for (const delay of [0, ...startupRetryMs]) {
+            if (expectedAccount) {
+                const profile = expectedProfile ?? remembered.read(expectedAccount);
+                if (!profile || profile.paused) return;
+                target = { accountId: expectedAccount, profile };
+            }
+            // The SDK never announces the first signed-in account as a switch.
+            // After the quick startup checks, wait at the normal polling rate.
+            for (let attempt = 0; ; attempt++) {
+                const delay = attempt === 0 ? 0 : startupRetryMs[attempt - 1] ?? pollMs;
                 if (delay) await host.sleep(delay);
                 if (startup !== ticket || isActive()) return;
-                if (target && !sameResumeProfile(target.profile, remembered.read(target.accountId))) return;
+                if (target ? !sameResumeProfile(target.profile, remembered.read(target.accountId))
+                    : !remembered.anyConfigured({ activeOnly: true })) return;
                 if (setup) continue;
                 let accountId: string | undefined;
                 try { accountId = await remembered.currentAccount(); } catch { }
                 if (startup !== ticket || isActive()) return;
-                const expected = target?.accountId ?? expectedAccount;
-                if (accountId && (expected === undefined || accountId === expected) && canUseAccount(accountId)) {
+                if (accountId && (!target || accountId === target.accountId) && canUseAccount(accountId)) {
                     if (!target) {
                         const profile = remembered.read(accountId);
                         if (!profile || profile.paused) return;
@@ -869,6 +883,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             catch { break; }
         }
         if (session === current) {
+            if (current.rememberedProfile && !isCurrent(current)) return closeUnavailableSession(current);
             stop();
             status("Synchronisation Cloud directe arrêtée.");
         }

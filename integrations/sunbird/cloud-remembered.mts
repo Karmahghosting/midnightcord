@@ -108,8 +108,15 @@ export function createSunbirdRememberedCloud(
     };
 
     return {
-        anyConfigured() {
-            return keys().some(key => key.startsWith(profilePrefix) && isCloudAccountId(key.slice(profilePrefix.length)));
+        anyConfigured({ activeOnly = false }: { activeOnly?: boolean; } = {}) {
+            return keys().some(key => {
+                if (!key.startsWith(profilePrefix)) return false;
+                const accountId = key.slice(profilePrefix.length);
+                if (!isCloudAccountId(accountId)) return false;
+                if (!activeOnly) return true;
+                const profile = read(accountId);
+                return Boolean(profile && !profile.paused);
+            });
         },
         currentAccount,
         read,
