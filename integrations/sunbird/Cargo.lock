@@ -525,6 +525,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-sticker-blocker"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-streaming-codec-disabler"
 version = "0.1.0"
 dependencies = [

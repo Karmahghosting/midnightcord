@@ -55,6 +55,7 @@ members = [
     "signature",
     "silent-message-prefix",
     "silent-typing",
+    "sticker-blocker",
     "streaming-codec-disabler",
     "timestamp-picker",
     "tone-indicators",
