@@ -32,7 +32,8 @@ function fixture(defaults, options = {}) {
     let foregroundAccount = userId;
     let command, schema, switchAccount, unload;
     let read = async () => rows;
-    const calls = { favorites: 0, scopedReads: [], me: 0, replies: [], toast: [], pages: [], copies: [], opened: [] };
+    let write = async () => true;
+    const calls = { favorites: 0, scopedReads: [], me: 0, replies: [], toast: [], pages: [], panels: [], copies: [], opened: [], drafts: [] };
     const settings = {};
     const host = {
         settings: { define(spec) {
@@ -61,6 +62,7 @@ function fixture(defaults, options = {}) {
         ui: {
             ...(options.input && { supportsRevocablePageInput: true }),
             ...(options.images && { supportsPageImages: true, supportsRevocablePageOnClose: true }),
+            ...(options.close && { supportsRevocablePageOnClose: true }),
             currentPlace: () => ({ currentUserId: activeAccount, channelId: activeChannel }),
             openRevocablePage(data) {
                 const page = { ...data, revoked: false, revoke() { this.revoked = true; data.onClose?.(); } };
@@ -68,6 +70,28 @@ function fixture(defaults, options = {}) {
                 options.onOpen?.(() => { activeAccount = otherUser; switchAccount(otherUser); });
                 return page;
             },
+            ...(options.floating && {
+                showFloatingPanel(data) {
+                    const panel = {
+                        ...data, closed: false,
+                        update(content) {
+                            if (this.closed || options.closedFloating) return false;
+                            Object.assign(this, content);
+                            return true;
+                        },
+                        close() { this.closed = true; return true; },
+                        dismiss() { this.close(); data.onClose(); }
+                    };
+                    calls.panels.push(panel);
+                    return panel;
+                }
+            }),
+            ...(options.insert && {
+                insertComposerForForeground(draft) {
+                    calls.drafts.push(draft);
+                    return write(draft);
+                }
+            }),
             openUrl(url) { calls.opened.push(url); },
             copy(url) { calls.copies.push(url); },
             toast(text) { calls.toast.push(text); }
@@ -92,6 +116,7 @@ function fixture(defaults, options = {}) {
         },
         set(key, value) { settings[key] = value; schema[key].onChange(); },
         read(fn) { read = fn; },
+        write(fn) { write = fn; },
         account(id) { activeAccount = id; },
         cache(id) { cachedAccount = id; },
         foreground(id) { foregroundAccount = id; },
@@ -140,6 +165,134 @@ function action(page, label) {
     assert.ok(target, `Missing ${label}`);
     return target;
 }
+
+const scopedDraftHost = { input: true, close: true, foreground: true, scopedReader: true, insert: true, floating: true };
+
+test("the opt-in Midnightcord panel keeps its exact search page after one verified draft insert", async () => {
+    const f = fixture({ enabled: true }, scopedDraftHost);
+    const favorites = Array.from({ length: 10 }, (_, index) => row(`https://tenor.com/view/cat-${index}.gif`));
+    f.read(async () => favorites);
+    assert.equal(f.settings.favoriteGifSearchKeepOpen, false);
+    f.set("favoriteGifSearchKeepOpen", true);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    assert.equal(f.calls.pages.length, 0);
+    assert.equal(f.calls.panels.length, 1);
+    const panel = f.calls.panels[0];
+    const field = panel.sections.find(section => section.type === "field");
+    field.onInput("cat");
+    action(panel, "Rechercher").onPress();
+    action(panel, "Suivante").onPress();
+    const currentSections = panel.sections;
+    assert.match(currentSections.find(section => section.type === "text").text, /page 2\/2/);
+    assert.equal(currentSections.find(section => section.type === "field").value, "cat");
+    assert.deepEqual(f.calls.drafts, []);
+    const proof = Promise.withResolvers();
+    f.read(() => proof.promise);
+    const insert = action(panel, "Ajouter au brouillon");
+    insert.onPress();
+    insert.onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.drafts, []);
+    proof.resolve(favorites);
+    await setImmediate();
+    assert.deepEqual(f.calls.drafts, [{ accountId: userId, channelId, text: favorites[6].url + " " }]);
+    assert.deepEqual(f.calls.scopedReads, [userId, userId]);
+    assert.equal(panel.closed, false);
+    assert.equal(panel.sections, currentSections);
+    assert.match(f.calls.toast.at(-1), /ajouté au brouillon/);
+    assert.deepEqual(f.calls.copies, []);
+    assert.deepEqual(f.calls.opened, []);
+});
+
+test("explicit insertion from the default modal closes it before reaching the scoped native draft", async () => {
+    const f = fixture({ enabled: true }, scopedDraftHost);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    buttons(f.calls.pages[0])[0].onPress();
+    const detail = f.calls.pages.at(-1);
+    f.write(async () => { assert.equal(detail.revoked, true); return true; });
+    const insert = action(detail, "Ajouter au brouillon");
+    insert.onPress();
+    insert.onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.drafts, [{ accountId: userId, channelId, text: publicUrl + " " }]);
+    assert.equal(f.calls.panels.length, 0);
+    assert.equal(detail.revoked, true);
+    assert.equal(f.calls.pages.length, 2);
+});
+
+test("floating draft actions are revoked by close, view replacement, settings, and account or channel changes", async t => {
+    for (const change of ["close", "new view", "setting", "account", "channel", "unload"]) {
+        await t.test(change, async () => {
+            const f = fixture({ enabled: true, keepOpen: true }, scopedDraftHost);
+            f.schema.favoriteGifSearchOpen.onPress();
+            await setImmediate();
+            const panel = f.calls.panels[0];
+            const pending = Promise.withResolvers();
+            f.read(() => pending.promise);
+            const insert = action(panel, "Ajouter au brouillon");
+            insert.onPress();
+            await setImmediate();
+            if (change === "close") panel.dismiss();
+            if (change === "new view") action(panel, "Rechercher").onPress();
+            if (change === "setting") f.set("favoriteGifSearchKeepOpen", false);
+            if (change === "account") f.switch(otherUser);
+            if (change === "channel") f.channel("423456789012345678");
+            if (change === "unload") f.unload();
+            pending.resolve(rows);
+            await setImmediate();
+            insert.onPress();
+            assert.deepEqual(f.calls.drafts, []);
+            if (change !== "new view") assert.equal(panel.closed, true);
+        });
+    }
+});
+
+test("a missing favorite and unsupported surfaces never use a fallback to write to the draft", async () => {
+    const unsupported = fixture({ enabled: true, keepOpen: true }, { input: true, close: true, insert: true, floating: true });
+    assert.equal(unsupported.schema.favoriteGifSearchKeepOpen, undefined);
+    unsupported.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    buttons(unsupported.calls.pages[0])[0].onPress();
+    assert.ok(!buttons(unsupported.calls.pages.at(-1)).some(button => button.label === "Ajouter au brouillon"));
+
+    const closed = fixture({ enabled: true, keepOpen: true }, { ...scopedDraftHost, closedFloating: true });
+    closed.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    assert.equal(closed.calls.panels[0].closed, true);
+    assert.equal(closed.calls.pages.length, 0);
+    assert.match(closed.calls.toast.at(-1), /Impossible d’ouvrir la liste flottante/);
+
+    const f = fixture({ enabled: true, keepOpen: true }, scopedDraftHost);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    f.read(async () => []);
+    action(panel, "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.drafts, []);
+    assert.equal(panel.closed, false);
+    assert.match(f.calls.toast.at(-1), /plus dans tes favoris/);
+});
+
+test("closing the active floating list suppresses late native draft feedback and cannot reopen it", async () => {
+    const f = fixture({ enabled: true, keepOpen: true }, scopedDraftHost);
+    f.schema.favoriteGifSearchOpen.onPress();
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    const result = Promise.withResolvers();
+    f.write(() => result.promise);
+    action(panel, "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.equal(f.calls.drafts.length, 1);
+    panel.dismiss();
+    result.resolve(true);
+    await setImmediate();
+    assert.equal(panel.closed, true);
+    assert.equal(f.calls.panels.length, 1);
+    assert.deepEqual(f.calls.toast, []);
+});
 
 test("native search is opt-in and uses the original URL, path, and host/path filters", async () => {
     const f = fixture();

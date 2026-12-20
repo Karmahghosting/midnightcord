@@ -26,20 +26,27 @@ type Context = {
     reply(text: string): void;
 };
 type Button = { label: string; onPress(): void; };
-type Section = SunbirdGifPreview | { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+type DisplaySection = SunbirdGifPreview | { type: "text"; text: string; } | { type: "buttons"; buttons: Button[]; }
+    | { type: "field"; title: string; value?: string; onInput(text: string): void; };
+type Section = DisplaySection
     | { type: "input"; label: string; initial: string; maxLength: number; onSubmit(text: string): void; };
 type Page = { revoke(): void; };
+type PanelContent = { title: string; sections: DisplaySection[]; };
+type FloatingPanel = { update(content: PanelContent): boolean; close(): boolean; };
+type DraftPlace = { accountId: string; channelId: string; };
 
 interface Host {
     settings: { define(schema: {
         favoriteGifSearchEnabled: Switch;
         favoriteGifSearchOption: Select;
         favoriteGifSearchPreviewResults?: Switch;
+        favoriteGifSearchKeepOpen?: Switch;
         favoriteGifSearchOpen: SettingsButton;
     }): {
         readonly favoriteGifSearchEnabled: boolean;
         readonly favoriteGifSearchOption: unknown;
         readonly favoriteGifSearchPreviewResults?: boolean;
+        readonly favoriteGifSearchKeepOpen?: boolean;
     }; };
     commands?: { register(command: {
         name: string;
@@ -54,6 +61,8 @@ interface Host {
         supportsPageImages?: true;
         currentPlace?(): { currentUserId: string | null; channelId?: string | null; };
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
+        showFloatingPanel?(options: PanelContent & { onClose(): void; }): FloatingPanel;
+        insertComposerForForeground?(draft: DraftPlace & { text: string; }): Promise<boolean>;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(text: string): void;
@@ -125,13 +134,17 @@ function rowLabel(gif: GifInput) {
     return caption && caption !== host ? caption + " · " + host : host;
 }
 
-export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; } = {}) {
+export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; keepOpen?: boolean; } = {}) {
     const { commands, ui } = host;
     const nativeReader = sunbirdNativeGifReader(host.discord);
     const accountLocation = sunbirdAccountLocation(host);
     const registerCommand = typeof commands?.register === "function" ? commands.register.bind(commands) : undefined;
     const hasSearchInput = ui.supportsRevocablePageInput === true;
     const hasPreviews = ui.supportsPageImages === true && ui.supportsRevocablePageOnClose === true;
+    const insert = ui.supportsRevocablePageOnClose === true && typeof ui.currentPlace === "function"
+        && typeof host.discord?.foregroundUser === "function" && typeof host.discord.favoriteGifsForAccount === "function"
+        && typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
+    const openFloating = insert && typeof ui.showFloatingPanel === "function" ? ui.showFloatingPanel.bind(ui) : undefined;
     if (!nativeReader || typeof accountLocation.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || (!hasSearchInput && !registerCommand)
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -142,6 +155,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
     let expectedAccount: string | null | undefined;
     let page: Page | undefined;
     let reading: object | undefined;
+    let writing: object | undefined;
     let generation = 0;
     const settings = host.settings.define({
         favoriteGifSearchEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: invalidate },
@@ -156,6 +170,12 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         ...(hasPreviews && {
             favoriteGifSearchPreviewResults: {
                 type: "switch", title: "Afficher les aperçus dans les résultats GIF", default: true, onChange: invalidate
+            }
+        }),
+        ...(openFloating && {
+            favoriteGifSearchKeepOpen: {
+                type: "switch", title: "Garder la liste Midnightcord ouverte après insertion", default: defaults.keepOpen === true,
+                onChange: invalidate
             }
         }),
         favoriteGifSearchOpen: { type: "button", title: browseLabel, onPress: browse }
@@ -181,6 +201,12 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         } catch { }
     }
 
+    function draftPlace(accountId: string): DraftPlace | undefined {
+        if (!insert || foreground() !== accountId) return;
+        const place = accountLocation.currentPlace?.();
+        if (place?.currentUserId === accountId && isSnowflake(place.channelId)) return { accountId, channelId: place.channelId };
+    }
+
     function notice(text: string) { try { ui.toast?.(text); } catch { } }
 
     function browse() {
@@ -191,36 +217,102 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         void search(id, "", notice);
     }
 
-    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean) {
+    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean, draft?: DraftPlace) {
         let term = query;
+        let floatingQuery: string | undefined = query;
         let gifs = find(favorites, term, filter);
+        let floating: { handle: FloatingPanel; panel: Page; } | undefined;
+        let frame: object | undefined;
+        const floatingMode = draft && settings.favoriteGifSearchKeepOpen === true ? openFloating : undefined;
         const thumbnails = hasPreviews && settings.favoriteGifSearchPreviewResults === true;
         const perPage = thumbnails ? thumbnailPageSize : pageSize;
-        // Every callback also checks that its page still owns the active view.
+        const sameDraft = () => draft !== undefined && draftPlace(draft.accountId)?.channelId === draft.channelId;
+        const currentView = () => valid() && (!floatingMode || sameDraft());
         type Guard = <T>(run: (value: T) => void) => (value: T) => void;
-        function show(heading: string, build: (button: (label: string, run: () => void) => Button, guard: Guard) => Section[]) {
-            if (!valid()) return;
-            closePage();
+        type Action = (label: string, run: (visible: () => boolean) => void) => Button;
+
+        async function addToDraft(gif: GifInput, visible: () => boolean) {
+            if (!insert || !draft || writing || !visible() || !sameDraft()) return;
+            const ticket = writing = {};
+            let closedForDraft = false;
+            const current = () => writing === ticket && valid() && sameDraft() && (closedForDraft ? page === undefined : visible());
+            try {
+                const latest = await readSunbirdNativeGifRows(reader, draft.accountId, current, maxSunbirdNativeFavoriteRows);
+                if (!current()) return;
+                if (!latest?.gifs.some(item => item.url === gif.url)) return notice("Ce GIF n’est plus dans tes favoris Discord.");
+                if (!floatingMode) {
+                    closedForDraft = true;
+                    closePage();
+                }
+                if (!current()) return;
+                const inserted = await insert({ ...draft, text: gif.url + " " });
+                if (current()) notice(inserted === true ? "GIF ajouté au brouillon." : "Impossible d’ajouter ce GIF au brouillon.");
+            } catch {
+                if (current()) notice("Impossible d’ajouter ce GIF au brouillon.");
+            } finally {
+                if (writing === ticket) writing = undefined;
+                if (floating && page === floating.panel && !currentView()) closePage();
+            }
+        }
+
+        function show(heading: string, build: (button: Action, guard: Guard) => Section[]) {
+            if (!currentView()) return;
+            const revision = frame = {};
             let panel: Page | undefined;
+            const visible = () => panel !== undefined && page === panel && frame === revision && currentView();
             const guard: Guard = run => value => {
-                if (!panel || page !== panel) return;
-                if (!valid()) return closePage();
+                if (!panel || page !== panel || frame !== revision) return;
+                if (!currentView()) return closePage();
                 try { run(value); } catch { notice("Impossible de réaliser cette action."); }
             };
-            const button = (label: string, run: () => void) => {
-                const press = guard(run);
+            const button: Action = (label, run) => {
+                const press = guard(() => run(visible));
                 return { label, onPress() { press(undefined); } };
             };
             try {
+                if (floatingMode) {
+                    if (!floating) {
+                        closePage();
+                        let dismissed = false;
+                        const handle = floatingMode({ title: heading, sections: [], onClose() {
+                            dismissed = true;
+                            if (page === floating?.panel) page = undefined;
+                        } });
+                        if (dismissed || !currentView()) { handle.close(); return; }
+                        floating = { handle, panel: { revoke() { handle.close(); } } };
+                        page = floating.panel;
+                    }
+                    panel = floating.panel;
+                    const updated = floating.handle.update({
+                        title: heading, sections: build(button, guard).filter(section => section.type !== "input")
+                    });
+                    const stillCurrent = currentView();
+                    if (page === panel && (!updated || !stillCurrent)) closePage();
+                    if (!updated && stillCurrent) notice("Impossible d’ouvrir la liste flottante de GIF.");
+                    return;
+                }
+                closePage();
                 let dismissed = false;
                 const opened = open({ title: heading, sections: build(button, guard), onClose() {
                     dismissed = true;
                     if (page === panel) page = undefined;
                 } });
-                if (dismissed || !valid()) opened.revoke();
+                if (dismissed || !currentView()) opened.revoke();
                 else panel = page = opened;
             }
-            catch { if (valid()) notice("Impossible d’afficher les résultats GIF."); }
+            catch {
+                if (floating && page === floating.panel) closePage();
+                if (valid()) notice("Impossible d’afficher les résultats GIF.");
+            }
+        }
+
+        function updateQuery(value: string | undefined) {
+            const next = value === undefined ? undefined : searchQuery(value);
+            if (next === undefined) return notice("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
+            term = next;
+            floatingQuery = next;
+            gifs = find(favorites, term, filter);
+            results(0);
         }
 
         function results(offset: number) {
@@ -231,20 +323,20 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
                         ? `${gifs.length} GIF · page ${offset / perPage + 1}/${totalPages} · ${modeLabels[filter]}`
                         : "Aucun GIF ne correspond à cette recherche." }
                 ];
-                if (hasSearchInput) sections.unshift({
+                if (floatingMode) sections.unshift({
+                    type: "field", title: "Rechercher dans les favoris…", value: floatingQuery,
+                    onInput: guard(value => { floatingQuery = value.length <= maxQuery ? value : undefined; })
+                }, { type: "buttons", buttons: [button("Rechercher", () => updateQuery(floatingQuery))] });
+                else if (hasSearchInput) sections.unshift({
                     type: "input", label: "Rechercher dans les favoris…", initial: term, maxLength: maxQuery,
-                    onSubmit: guard(value => {
-                        const next = searchQuery(value);
-                        if (next === undefined) return notice("Saisis une recherche sur une ligne, avec 120 caractères au maximum.");
-                        term = next;
-                        gifs = find(favorites, term, filter);
-                        results(0);
-                    })
+                    onSubmit: guard(updateQuery)
                 });
                 for (const gif of gifs.slice(offset, offset + perPage)) {
                     const image = thumbnails ? sunbirdGifPreview(gif, 144, 96) : undefined;
                     if (image) sections.push(image);
-                    sections.push({ type: "buttons", buttons: [button(rowLabel(gif), () => preview(gif, offset))] });
+                    const actions = [button(rowLabel(gif), () => preview(gif, offset))];
+                    if (floatingMode && sameDraft()) actions.push(button("Ajouter au brouillon", visible => { void addToDraft(gif, visible); }));
+                    sections.push({ type: "buttons", buttons: actions });
                 }
                 const navigation: Button[] = [];
                 if (offset > 0) navigation.push(button("Précédente", () => results(offset - perPage)));
@@ -258,6 +350,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
             show(rowLabel(gif), button => {
                 const dimensions = gif.width && gif.height ? `\n${gif.width} × ${gif.height}` : "";
                 const buttons = [button("Copier le lien", () => { copy(gif.url); notice("Lien du GIF copié."); })];
+                if (sameDraft()) buttons.unshift(button("Ajouter au brouillon", visible => { void addToDraft(gif, visible); }));
                 if (gif.src && typeof ui.openUrl === "function") {
                     buttons.push(button("Ouvrir l’aperçu public", () => ui.openUrl?.(gif.src)));
                 }
@@ -280,11 +373,12 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         const ticket = reading = {};
         const revision = generation;
         const filter = mode(settings.favoriteGifSearchOption);
+        const draft = draftPlace(id);
         const valid = () => revision === generation && foreground() === id && mode(settings.favoriteGifSearchOption) === filter;
         try {
             const rows = await readSunbirdNativeGifRows(reader, id, valid, maxSunbirdNativeFavoriteRows);
             if (!valid()) return;
-            if (rows) resultPages(rows.gifs, filter, query, valid);
+            if (rows) resultPages(rows.gifs, filter, query, valid, draft);
             else report("Impossible de vérifier les GIF favoris de ce compte.");
         } catch {
             if (valid()) report("Impossible de lire les GIF favoris Discord.");
