@@ -4,6 +4,7 @@ members = [
     "always-super",
     "better-folders",
     "better-gif-alt-text",
+    "block-keywords",
     "blur-nsfw",
     "call-timer",
     "clear-urls",

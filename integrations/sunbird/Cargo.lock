@@ -147,6 +147,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-block-keywords"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-blur-nsfw"
 version = "0.1.0"
 dependencies = [
