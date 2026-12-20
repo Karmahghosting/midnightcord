@@ -369,6 +369,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-irc-colors"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-member-count"
 version = "0.1.0"
 dependencies = [

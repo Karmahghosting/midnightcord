@@ -34,6 +34,7 @@ members = [
     "icon-viewer",
     "ignore-activities",
     "ignore-calls",
+    "irc-colors",
     "member-count",
     "message-click-actions",
     "message-latency",

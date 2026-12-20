@@ -94,6 +94,22 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-IrcColors",
+        package: "midnightcord-irc-colors",
+        plugin: "IrcColors",
+        title: "Couleurs IRC",
+        consentLabel: "les préférences de couleurs IRC",
+        fields: [
+            switchSetting("applyColorOnlyToUsersWithoutColor", "sunbirdIrcPreserveRoles", "Conserver les couleurs des rôles"),
+            switchSetting("applyColorOnlyInDms", "sunbirdIrcPrivateOnly", "Limiter les couleurs aux messages privés", false),
+            switchSetting("memberListColors", "sunbirdIrcMembers", "Pastilles dans la liste des membres"),
+            {
+                option: "lightness", key: "sunbirdIrcLightness", title: "Luminosité des couleurs IRC",
+                default: 70, kind: { type: "number", min: 0, max: 100 }, unit: " %", writable: true, syncable: true
+            }
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",

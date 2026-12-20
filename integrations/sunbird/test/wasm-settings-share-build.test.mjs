@@ -75,6 +75,15 @@ test("shares only the named module's approved setting declarations", () => {
             keys: keys.map(key => ({ key, kind: { type: "switch" }, write: true, sync: true }))
         });
     }
+    const { manifest: colors } = addSettingsShare(core, stem, "Midnightcord-IrcColors");
+    assert.deepEqual(JSON.parse(colors)["settings-share"], {
+        suite: "org.midnightcord.display", coordinator: stem,
+        keys: [
+            ...["applyColorOnlyToUsersWithoutColor", "applyColorOnlyInDms", "memberListColors"]
+                .map(key => ({ key, kind: { type: "switch" }, write: true, sync: true })),
+            { key: "lightness", kind: { type: "number", min: 0, max: 100 }, write: true, sync: true }
+        ]
+    });
     const { manifest: voice } = addSettingsShare(core, stem, "Midnightcord-VoiceChannelLog");
     assert.deepEqual(JSON.parse(voice)["settings-share"], {
         suite: "org.midnightcord.display", coordinator: stem,
