@@ -69,6 +69,7 @@ import { registerPermissionsViewer } from "./permissions-viewer.mts";
 import { registerPetPet } from "./petpet.mts";
 import { registerPingNotifications } from "./ping-notifications.mts";
 import { registerPinDms } from "./pin-dms.mts";
+import { registerPlatformIndicators } from "./platform-indicators.mts";
 import { registerPreviewMessage } from "./preview-message.mts";
 import { registerProfileSets } from "./profile-sets.mts";
 import { registerPrivacyShield } from "./privacy-shield.mts";
@@ -231,6 +232,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [pingNotifications, "pingNotificationsEnabled"],
         [pingNotifications?.reply, "replyPingControlEnabled"],
         [registerPinDms(host, preferences.PinDMs), "pinDmsEnabled"],
+        [registerPlatformIndicators(host, preferences.PlatformIndicators), "platformIndicatorsEnabled"],
         [registerPreviewMessage(host, preferences.PreviewMessage), "previewMessageEnabled"],
         [privacyShield?.module, "privacyShieldEnabled"],
         [registerProfileSets(host, preferences.ProfileSets ?? {}), "profileSetsEnabled"],

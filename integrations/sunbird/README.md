@@ -35,6 +35,7 @@ Sur Discord pour Windows, la suite complète les accessoires avec les champs né
 
 - **CopyUserMention**, **CopyUserURLs** et **ShowID** ajoutent des actions au menu utilisateur. Sur bureau avec le SDK compatible, **Afficher l’identifiant du profil** ouvre une fiche native avec un bouton de copie. Sur les hôtes qui dessinent les sections de profil, ShowID affiche aussi l’identifiant dans l’onglet principal.
   **Midnightcord-CopyUserUrls.wasm** ajoute **Copier le lien du profil** au menu utilisateur natif. Le lien Discord est copié dans un format qui évite l’aperçu à l’envoi. **Midnightcord-CopyUserMention.wasm** ajoute **Copier la mention** au même menu et copie la mention Discord `<@ID>`.
+- **PlatformIndicators** affiche les appareils signalés par Discord à côté des auteurs et dans la liste des membres, avec un résumé sur le profil. Les réglages permettent de choisir chaque emplacement, la couleur du mobile et la visibilité des bots. Les indicateurs apparaissent au fil des mises à jour de présence du serveur actif ou des amis. Aucun historique de présence n’est enregistré.
 - **ForceOwnerCrown** identifie le propriétaire du serveur par une couronne sur ses messages, à partir du cache local du compte actif. Son emplacement dépend du rendu natif de l’hôte.
   Active **Midnightcord-ForceOwnerCrown.wasm** dans Sunbird pour afficher la couronne et son libellé sous les messages du propriétaire du serveur actif.
 
