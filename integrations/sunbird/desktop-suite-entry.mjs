@@ -101,6 +101,7 @@ import { registerToastNotifications } from "./toast-notifications.mts";
 import { registerOwnUnsuppressEmbeds } from "./unsuppress-embeds.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
+import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
 import { registerVcNarrator } from "./vc-narrator.mts";
@@ -263,6 +264,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai && registerTranslateMessage(host, ai.getTranslationCompanion, preferences.Translate), "translateMessageEnabled"],
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
             { ...preferences.Translate, filters: preferences.MessageTranslate }), "translateReceivedEnabled"],
+        [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,
             withMessage(host, "urlHighlighterEnabled", "linkEmbeds").ui), "urlHighlighterEnabled"],

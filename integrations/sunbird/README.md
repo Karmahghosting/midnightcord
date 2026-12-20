@@ -536,6 +536,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règl
 
 Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Dans les réglages du composant, **Gérer les alias d’émojis** permet d’ajouter, de consulter et de retirer ceux de ton compte. Les commandes `/midnightcord-emoji-alias ajouter`, `lister` et `retirer` restent disponibles. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
 
+**UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
+
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
 
 Le composant optionnel *dist/sunbird/Midnightcord-RepeatMessages.wasm* ajoute **Répéter dans le brouillon** au menu d’un message texte visible dans le salon actif. Tu peux relire le brouillon avant de l’envoyer.
