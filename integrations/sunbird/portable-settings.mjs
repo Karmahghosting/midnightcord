@@ -91,6 +91,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     ExpressionCloner: "expressionPreviewEnabled",
     QuickMention: "quickMentionEnabled",
     SpotifyShareCommands: "spotifyShareCommandsEnabled",
+    ShowSongName: "showSongNameEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",

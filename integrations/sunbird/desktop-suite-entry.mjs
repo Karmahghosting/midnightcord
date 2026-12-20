@@ -102,6 +102,7 @@ import { registerOwnUnsuppressEmbeds } from "./unsuppress-embeds.mts";
 import { registerTranslateMessage } from "./translate-message.mts";
 import { registerTranslateReceived } from "./translate-received.mts";
 import { registerSpotifyShareCommands } from "./spotify-share-commands.mts";
+import { registerShowSongName } from "./show-song-name.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -268,6 +269,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [ai && registerTranslateReceived(withMessage(host, "translateReceivedEnabled", "translation"), ai.getTranslationCompanion,
             { ...preferences.Translate, filters: preferences.MessageTranslate }), "translateReceivedEnabled"],
         [registerSpotifyShareCommands(host, preferences.SpotifyShareCommands), "spotifyShareCommandsEnabled"],
+        [registerShowSongName(host, preferences.ShowSongName), "showSongNameEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,

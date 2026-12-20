@@ -550,6 +550,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **SpotifyShareCommands** ajoute *Partager mon écoute Spotify* au composeur et à Backpack. Choisis le morceau, l’album ou le premier artiste pour insérer son lien dans le brouillon. Discord doit signaler une écoute en cours sur ton compte avec un horodatage et les identifiants correspondants. Seuls les choix disponibles apparaissent. L’écoute reste en mémoire et l’envoi reste manuel.
 
+**ShowSongName** affiche le titre Spotify à côté du nom des membres et dans leur profil dès que Discord envoie une présence. La ligne native avec l’artiste reste intacte. Les titres expirent localement et sont effacés au changement de compte.
+
 **UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
 
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
