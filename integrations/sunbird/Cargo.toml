@@ -37,6 +37,7 @@ members = [
     "message-logger-native",
     "message-reminders",
     "more-quick-reactions",
+    "no-blocked-messages",
     "no-f1",
     "no-pending-count",
     "no-profile-themes",

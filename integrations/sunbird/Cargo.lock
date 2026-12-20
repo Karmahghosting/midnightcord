@@ -395,6 +395,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-no-blocked-messages"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-no-f1"
 version = "0.1.0"
 dependencies = [

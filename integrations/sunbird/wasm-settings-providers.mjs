@@ -67,6 +67,19 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-NoBlockedMessages",
+        package: "midnightcord-no-blocked-messages",
+        plugin: "NoBlockedMessages",
+        title: "Messages bloqués",
+        consentLabel: "les options de masquage des messages bloqués",
+        fields: [
+            switchSetting("alsoHideIgnoredUsers", "sunbirdAlsoHideIgnoredUsers", "Masquer aussi les utilisateurs ignorés"),
+            switchSetting("allowAutoModMessages", "sunbirdAllowAutoModMessages", "Conserver les messages AutoMod"),
+            switchSetting("hideBlockedUserReplies", "sunbirdHideBlockedUserReplies", "Masquer les réponses aux utilisateurs filtrés", false),
+            switchSetting("defaultHideUsers", "sunbirdDefaultHideUsers", "Masquer les utilisateurs filtrés par défaut")
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",
