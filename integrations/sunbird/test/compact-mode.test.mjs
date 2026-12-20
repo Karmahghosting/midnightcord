@@ -366,6 +366,38 @@ test("the native Backpack starts with the packed buttons in packing order, with 
     assert.deepEqual(launched, [["reverse", current.channelId], ["signature", current.channelId]]);
 });
 
+test("an open Backpack refreshes a packed action when its label or icon changes elsewhere", async () => {
+    const storage = new Map([[storageKey(current.currentUserId), ["Signature"]]]);
+    const env = fixture("expanded", { storage });
+    const compact = registerCompactMode(env.host);
+    let presses = 0;
+    const initialIcon = "res://ic_mana_plus";
+    const nextIcon = "res://ic_mana_arrow_left";
+    const action = compact.ui.addComposerButton({
+        backpackId: "Signature", icon: initialIcon, label: "Activer la signature",
+        onPress() { presses++; }
+    });
+    registerBackpack(env.host, [compact.module]);
+    compact.refresh();
+
+    const [old] = env.showBackpack(minimalContext);
+    action.update({ label: "Mettre la signature en pause" });
+    action.update({ icon: nextIcon });
+    await old.onPress();
+    assert.equal(presses, 0);
+    const [fresh] = env.currentPageButtons();
+    assert.equal(fresh.label, "Mettre la signature en pause");
+    assert.equal(fresh.icon, nextIcon);
+    await fresh.onPress();
+    assert.equal(presses, 1);
+
+    action();
+    await setImmediate();
+    assert.ok(env.currentPageButtons().every(button => button.label !== fresh.label));
+    await fresh.onPress();
+    assert.equal(presses, 1);
+});
+
 test("malformed or failed local storage does not hide a button", () => {
     const malformed = new Map([[storageKey(current.currentUserId), ["Signature", "Signature"]]]);
     const invalid = fixture("expanded", { storage: malformed });

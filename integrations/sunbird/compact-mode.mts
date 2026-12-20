@@ -108,6 +108,7 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
     let context: UiContext | undefined;
     let refreshPage: (() => void) | undefined;
     let pageGeneration = 0;
+    let queuedRefresh: number | undefined;
     let pending: object | undefined;
     const settings = host.settings.define({
         compactModeLayout: {
@@ -164,6 +165,17 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
     function notice(message: string) { try { rawUi.toast?.(message); } catch { } }
     function release(page: Page | undefined) { try { page?.revoke(); } catch { } }
 
+    function refreshPackedButtons() {
+        const before = context;
+        const generation = pageGeneration;
+        if (!before || !refreshPage || queuedRefresh === generation || !activeContext(before, generation)) return;
+        queuedRefresh = generation;
+        void Promise.resolve().then(() => {
+            if (queuedRefresh === generation) queuedRefresh = undefined;
+            if (activeContext(before, generation)) refreshPage?.();
+        }).catch(() => undefined);
+    }
+
     function mount(entry: Entry) {
         if (entry.mounted) return;
         // A callback queued on an older native button must stop when that button is removed.
@@ -216,20 +228,26 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
                 }
             }
             notifyCount();
+            if (isPacked(entry)) refreshPackedButtons();
         }
 
         return Object.assign(() => {
-            entries.delete(entry);
+            if (!entries.delete(entry)) return;
             try { unmount(entry); }
-            finally { notifyCount(); }
+            finally {
+                notifyCount();
+                if (isPacked(entry)) refreshPackedButtons();
+            }
         }, {
             update(patch: ButtonPatch) {
                 if (!entries.has(entry)) return;
+                const { label, icon } = entry.options;
                 if (patch.icon !== undefined) entry.options.icon = patch.icon;
                 if (patch.label !== undefined) entry.options.label = patch.label;
                 if (patch.tint === null) delete entry.options.tint;
                 else if (patch.tint !== undefined) entry.options.tint = patch.tint;
                 entry.mounted?.remove?.update?.(patch);
+                if (isPacked(entry) && (label !== entry.options.label || icon !== entry.options.icon)) refreshPackedButtons();
             }
         });
     }
@@ -409,12 +427,9 @@ export function registerCompactMode<UI extends NativeUi>(host: Host<UI>) {
                         buttons.push({
                             label, packed: true, ...(typeof icon === "string" && icon.startsWith("res://") && { icon }),
                             async onPress() {
-                                if (activeContext(pageContext, generation) && entries.has(entry) && isPacked(entry) && !entry.mounted) {
-                                    try { await entry.options.onPress(pageContext); } catch { }
-                                    if (activeContext(pageContext, generation) && entries.has(entry) && label !== entry.options.label) {
-                                        refreshPage?.();
-                                    }
-                                }
+                                if (!activeContext(pageContext, generation) || !entries.has(entry) || !isPacked(entry) || entry.mounted
+                                    || entry.options.label !== label || entry.options.icon !== icon) return;
+                                try { await entry.options.onPress(pageContext); } catch { }
                             }
                         });
                     }
