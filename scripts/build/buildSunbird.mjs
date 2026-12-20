@@ -18,6 +18,7 @@ import preferencesModule from "../../integrations/sunbird/preferences.ts";
 import cloudCrypto from "../../src/api/SettingsSync/cloudCrypto.ts";
 import migrationEngine from "../../src/midnightcordplugins/vencordMigration/engine.ts";
 import { readSunbirdClassicTranslations } from "./sunbirdLocale.mjs";
+import { checkNarratorExports } from "./sunbirdNarrator.mjs";
 
 const { readSunbirdPreferences } = preferencesModule;
 const { MAX_JSON_BYTES } = migrationEngine;
@@ -453,6 +454,7 @@ if (restoreJson) {
             || (image.readUInt16LE(pe + 22) & 0x2000) === 0 || image.readUInt16LE(pe + 24) !== 0x20b) {
             throw new Error(filename + " doit être une bibliothèque Windows x64.");
         }
+        if (filename === vcNarratorFile) checkNarratorExports(image, pe);
         const sha256 = createHash("sha256").update(image).digest("hex");
         if (url) return { url: url.href, sha256 };
         cachedLibraries.set(`native/${sha256}.dll`, image);
