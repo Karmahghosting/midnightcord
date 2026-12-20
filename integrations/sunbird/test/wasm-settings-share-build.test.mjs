@@ -58,6 +58,7 @@ test("shares only the named module's approved setting declarations", () => {
     const core = Buffer.concat([header, manifest]);
     for (const [component, keys] of [
         ["Midnightcord-PlainFolderIcon", ["enabled"]],
+        ["Midnightcord-AlwaysSuper", ["superReactByDefault"]],
         ["Midnightcord-BetterFolders", ["sidebar", "closeAllFolders", "closeAllHomeButton", "closeOthers", "closeServerFolder", "forceOpen"]],
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],
         ["Midnightcord-UserVoiceShow", ["showInMemberList", "showInMessages"]],

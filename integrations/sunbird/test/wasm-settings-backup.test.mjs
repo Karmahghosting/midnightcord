@@ -106,6 +106,37 @@ test("separates provider permissions and rejects an invalid or revoked voice set
     assert.equal(voice.closed, 1);
 });
 
+test("SuperReactionTweaks shares only the Nitro preference with explicit approval", async () => {
+    const writes = [];
+    const module = registerWasmSettingsBackup({
+        settings: {
+            requestSidecarRead(id) {
+                assert.equal(id, "Midnightcord-AlwaysSuper");
+                return { approved: Promise.resolve(true), read: () => ({ superReactByDefault: false }), close() {} };
+            },
+            requestSidecarWrite(...args) {
+                writes.push(args);
+                return { result: Promise.resolve("applied"), close() {} };
+            }
+        },
+        ui: { currentPlace: () => ({ currentUserId: "123456789012345678" }) },
+        onAccountSwitch() {},
+        onUnload() {}
+    });
+    const incoming = { SuperReactionTweaks: { enabled: true, superReactByDefault: true, superReactionPlayingLimit: 80 } };
+    assert.deepEqual(module.prepareWasmRestore(incoming), []);
+    module.buttons.find(button => button.label === "Inclure les super-réactions par défaut dans mes sauvegardes").onPress();
+    await setImmediate();
+    assert.equal(module.readOnlySettings.sunbirdSuperReactByDefault.read(), false);
+    assert.deepEqual(module.prepareWasmRestore({ SuperReactionTweaks: { superReactByDefault: 1 } }), []);
+    const plans = module.prepareWasmRestore(incoming);
+    assert.equal(plans.length, 1);
+    const operation = plans[0].begin();
+    assert.equal(await operation.result, "applied");
+    operation.close();
+    assert.deepEqual(writes, [["Midnightcord-AlwaysSuper", "superReactByDefault", false, true]]);
+});
+
 test("restores a supported quick reaction count with numeric preview and its own native consent", async () => {
     const writes = [];
     const module = registerWasmSettingsBackup({

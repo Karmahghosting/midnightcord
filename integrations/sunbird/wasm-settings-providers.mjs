@@ -160,6 +160,14 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-AlwaysSuper",
+        package: "midnightcord-always-super",
+        plugin: "SuperReactionTweaks",
+        title: "Super-réactions",
+        consentLabel: "les super-réactions par défaut",
+        fields: [switchSetting("superReactByDefault", "sunbirdSuperReactByDefault", "Utiliser les super-réactions par défaut")]
+    },
+    {
         id: "Midnightcord-MoreQuickReactions",
         package: "midnightcord-more-quick-reactions",
         plugin: "MoreQuickReactions",

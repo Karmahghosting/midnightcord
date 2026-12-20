@@ -534,6 +534,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-SilentTyping.wasm* masque ton 
 
 Le composant optionnel *dist/sunbird/Midnightcord-GifPaste.wasm* insère le lien d’un GIF dans le brouillon pour le modifier avant de l’envoyer.
 
+Pour **SuperReactionTweaks**, active *Midnightcord-AlwaysSuper.wasm* dans les réglages Sunbird. L’option **Utiliser les super-réactions par défaut** s’applique aux ajouts de réactions, raccourcis compris, sur un compte Nitro reconnu. Le client Discord décide de la disponibilité de la réaction. Le module libère le réglage quand le compte change ou perd son abonnement. Seule cette préférence peut être synchronisée avec ton accord. La limite des animations simultanées reste gérée par Discord.
+
 Le composant optionnel *dist/sunbird/Midnightcord-MoreQuickReactions.wasm* règle de 1 à 20 le nombre d’émojis de réaction rapide dans la barre au survol des messages. Un nombre entier dans cette plage peut être sauvegardé, restauré et synchronisé avec Classic après autorisation dans **Réglages des modules Rust**.
 
 Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les alias Unicode de **FavEmojiFirst** dans l’autocomplétion du composeur. Dans les réglages du composant, **Gérer les alias d’émojis** permet d’ajouter, de consulter et de retirer ceux de ton compte. Les commandes `/midnightcord-emoji-alias ajouter`, `lister` et `retirer` restent disponibles. Tape `:` suivi du nom pour choisir un émoji à insérer dans le brouillon. [Compilation et utilisation](./emoji-aliases/README.md)
