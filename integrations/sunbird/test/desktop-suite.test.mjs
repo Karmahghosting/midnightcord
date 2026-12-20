@@ -279,6 +279,26 @@ test("first-install Cloud waits for a verified native foreground account before 
     assert.deepEqual(f.sheets.slice(0, 2).map(sheet => sheet.title), ["Activer Midnightcord Cloud ?", "Configurer le Cloud"]);
 });
 
+test("the desktop bundle restores only the active account's last channel without commands", async () => {
+    const saved = { channelId: "423456789012345678", guildId: null };
+    const key = "midnightcord.keep-current-channel.v1:" + account;
+    const storage = new Map([[key, saved]]);
+    const opened = [];
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        commandsAvailable: false, storage,
+        initialPreferences: { KeepCurrentChannel: { enabled: true } },
+        readStore(query, owner, cacheKey, id) {
+            return owner === account && id === saved.channelId && query.includes("AS verified") ? [{ verified: 1 }] : [];
+        },
+        openExternalUrl(url) { opened.push(url); }
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.descriptor.keepCurrentChannelEnabled.type, "switch");
+    assert.equal(f.values.keepCurrentChannelEnabled, true);
+    assert.deepEqual(opened, ["discord://-/channels/@me/" + saved.channelId]);
+    assert.deepEqual(storage.get(key), saved);
+});
+
 test("the desktop bundle starts overdue reminders from the persisted native setting", async () => {
     const overdue = Date.now() - 60_000;
     const key = "MessageReminders:v1:" + account;
@@ -1703,6 +1723,26 @@ test("native settings import QuickCSS for the pinned account on a host without c
     assert.deepEqual(attempts, [{ css: ".imported {}", expected: ".existing {}", expectedAccount: account }]);
     assert.equal(activeCss, ".imported {}");
     assert.ok(data.every(byte => byte === 0));
+});
+
+test("Cloud restores KeepCurrentChannel without exporting the local channel history", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        storage: new Map(), readPlace: () => ({ currentUserId: account })
+    });
+    assert.equal(f.values.keepCurrentChannelEnabled, false);
+    const data = new TextEncoder().encode(JSON.stringify({
+        plugins: { KeepCurrentChannel: { enabled: true, channelId: "423456789012345678" } }
+    }));
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: null,
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() { return "local"; }
+    });
+    assert.equal(f.values.keepCurrentChannelEnabled, true);
+    f.composer.find(button => button.label === "Backpack").onPress({ currentUserId: account });
+    f.pages.at(-1).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.KeepCurrentChannel, { enabled: true });
+    assert.deepEqual(f.queryCalls, []);
 });
 
 test("the desktop bundle restores and exports the optional modules through one Cloud registry", async () => {

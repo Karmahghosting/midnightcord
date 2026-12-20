@@ -67,6 +67,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     DiscordBridge: "discordBridgeEnabled",
     FindReply: "findReplyEnabled",
     JumpTo: "jumpToEnabled",
+    KeepCurrentChannel: "keepCurrentChannelEnabled",
     LastActive: "lastActiveEnabled",
     LastSeen: "lastSeenEnabled",
     FastPFP: "fastPfpEnabled",

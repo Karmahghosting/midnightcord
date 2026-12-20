@@ -49,6 +49,7 @@ import { startMidnightcord } from "./index.mjs";
 import { registerIRememberYou } from "./i-remember-you.mts";
 import { registerImageZoom } from "./image-zoom.mts";
 import { registerJumpTo } from "./jump-to.mts";
+import { registerKeepCurrentChannel } from "./keep-current-channel.mts";
 import { registerKeywordNotify } from "./keyword-notify.mts";
 import { registerLastActive } from "./last-active.mts";
 import { registerLastSeen } from "./last-seen.mts";
@@ -207,6 +208,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerIRememberYou(host, preferences.IRememberYou), "iRememberYouEnabled"],
         [registerImageZoom(host, imageViewer, preferences.ImageZoom), "imageZoomEnabled"],
         [registerJumpTo(host, preferences.JumpTo), "jumpToEnabled"],
+        [registerKeepCurrentChannel(host, preferences.KeepCurrentChannel), "keepCurrentChannelEnabled"],
         [registerKeywordNotify(messageNotificationsHost, preferences.KeywordNotify, quietHours?.allowAlert, smartPing?.suppressAlert), "keywordNotifyEnabled"],
         [registerToastNotifications(messageNotificationsHost, preferences.ToastNotifications,
             quietHours?.allowAlert, smartPing?.suppressAlert, privacyShield?.mayShowMessagePreviews), "toastNotificationsEnabled"],
