@@ -8,6 +8,7 @@ members = [
     "blur-nsfw",
     "call-timer",
     "clear-urls",
+    "client-side-block",
     "copy-emoji-markdown",
     "copy-sticker-links",
     "copy-user-mention",
