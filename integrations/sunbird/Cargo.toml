@@ -28,6 +28,7 @@ members = [
     "friendship-ranks",
     "gif-paste",
     "google-that",
+    "hide-media",
     "home-typing",
     "icon-viewer",
     "ignore-activities",
