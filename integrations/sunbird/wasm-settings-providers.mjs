@@ -80,6 +80,20 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-IgnoreActivities",
+        package: "midnightcord-ignore-activities",
+        plugin: "IgnoreActivities",
+        title: "Activités masquées",
+        consentLabel: "les cinq catégories d’activités à masquer",
+        fields: [
+            switchSetting("ignorePlaying", "sunbirdIgnorePlaying", "Masquer les jeux", false),
+            switchSetting("ignoreStreaming", "sunbirdIgnoreStreaming", "Masquer les diffusions", false),
+            switchSetting("ignoreListening", "sunbirdIgnoreListening", "Masquer les écoutes", false),
+            switchSetting("ignoreWatching", "sunbirdIgnoreWatching", "Masquer les vidéos", false),
+            switchSetting("ignoreCompeting", "sunbirdIgnoreCompeting", "Masquer les compétitions", false)
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",

@@ -30,6 +30,7 @@ members = [
     "google-that",
     "home-typing",
     "icon-viewer",
+    "ignore-activities",
     "ignore-calls",
     "member-count",
     "message-click-actions",
