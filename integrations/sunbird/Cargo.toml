@@ -29,6 +29,7 @@ members = [
     "gif-paste",
     "google-that",
     "hide-media",
+    "hide-messages",
     "home-typing",
     "icon-viewer",
     "ignore-activities",

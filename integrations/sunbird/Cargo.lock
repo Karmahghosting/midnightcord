@@ -330,6 +330,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-hide-messages"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-home-typing"
 version = "0.1.0"
 dependencies = [
