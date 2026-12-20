@@ -59,6 +59,7 @@ members = [
     "server-list-indicators",
     "show-timeout-duration",
     "signature",
+    "silence-users",
     "silent-message-prefix",
     "silent-typing",
     "sticker-blocker",

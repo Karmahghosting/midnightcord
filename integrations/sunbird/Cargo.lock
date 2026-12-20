@@ -556,6 +556,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-silence-users"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-silent-message-prefix"
 version = "0.1.0"
 dependencies = [
