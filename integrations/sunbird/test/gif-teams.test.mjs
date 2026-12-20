@@ -2574,6 +2574,11 @@ function receivedFavoriteFixture({ writer = true, readFavorites } = {}) {
         if (url === `${base}/${teamId}/gifs?offset=0&limit=12&member=${sender.id}`) {
             return response({ items: [received], total: 1, offset: 0, nextOffset: null });
         }
+        if (url === `${base}/${teamId}/gifs?offset=0&limit=12`) {
+            const own = { ...gif, memberId, displayName, title: "Mon partage" };
+            const other = { ...received, url: "https://tenor.com/view/seconde-1234567", title: "Seconde" };
+            return response({ items: [own, received, other], total: 3, offset: 0, nextOffset: null });
+        }
         if (url === `${base}/${teamId}/gifs?offset=0&limit=1&member=${sender.id}`) {
             assert.equal(init.method, "GET");
             return response({ items: state.reviewed ? [state.reviewed] : [], total: state.reviewed ? 1 : 0, offset: 0, nextOffset: null });
@@ -2637,6 +2642,32 @@ test("a read-only SDK compares a received collection against exact native favori
     assert.equal(f.calls.length, before);
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.copied, []);
+});
+
+test("the full team view only compares other members and can isolate missing native favorites locally", async () => {
+    let rows = [gif];
+    const f = receivedFavoriteFixture({ writer: false, readFavorites: async () => rows });
+    await f.run("midnightcord-teams-cloud", {});
+    await f.flush();
+    await f.press(name);
+    await f.press("Tous les GIF · 2");
+    const before = f.calls.length;
+    await f.press("Comparer à mes favoris Discord");
+    assert.ok(f.button("Mon partage · Léon"), "the account's own entry is not a received GIF even if the URL matches");
+    assert.ok(f.button("Lune · Roxas · ★ Favori Discord"));
+    assert.ok(f.pages.at(-1).spec.sections.some(section => section.text?.endsWith("1/2")));
+    await f.press("Voir les GIF reçus hors de mes favoris");
+    const visible = () => f.pages.at(-1).spec.sections.flatMap(section => section.buttons ?? []).map(button => button.label);
+    assert.ok(visible().includes("Seconde · Roxas"));
+    assert.ok(!visible().some(label => /Lune|Mon partage/u.test(label)));
+    rows = [];
+    await f.press("Actualiser mes favoris Discord");
+    assert.ok(f.button("Lune · Roxas"));
+    assert.ok(!visible().some(label => label.includes("Mon partage")));
+    await f.press("Réafficher tous les GIF");
+    assert.ok(f.button("Mon partage · Léon"));
+    assert.equal(f.calls.length, before);
+    assert.deepEqual(f.writes, []);
 });
 
 test("a delayed favorites comparison cannot repopulate another account or a dismissed list", async t => {
