@@ -110,6 +110,16 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-CharacterCounter",
+        package: "midnightcord-character-counter",
+        plugin: "CharacterCounter",
+        title: "Compteur de caractères",
+        consentLabel: "les couleurs du compteur de caractères",
+        fields: [
+            switchSetting("colorEffects", "sunbirdCounterColorEffects", "Colorer le compteur à l’approche de la limite", true)
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",

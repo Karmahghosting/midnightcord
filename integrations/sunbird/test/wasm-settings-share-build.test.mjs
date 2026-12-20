@@ -60,6 +60,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-PlainFolderIcon", ["enabled"]],
         ["Midnightcord-AlwaysSuper", ["superReactByDefault"]],
         ["Midnightcord-IgnoreActivities", ["ignorePlaying", "ignoreStreaming", "ignoreListening", "ignoreWatching", "ignoreCompeting"]],
+        ["Midnightcord-CharacterCounter", ["colorEffects"]],
         ["Midnightcord-NoBlockedMessages", ["alsoHideIgnoredUsers", "allowAutoModMessages", "hideBlockedUserReplies", "defaultHideUsers"]],
         ["Midnightcord-BetterFolders", ["sidebar", "closeAllFolders", "closeAllHomeButton", "closeOthers", "closeServerFolder", "forceOpen"]],
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],

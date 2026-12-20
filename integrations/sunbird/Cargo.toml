@@ -7,6 +7,7 @@ members = [
     "block-keywords",
     "blur-nsfw",
     "call-timer",
+    "character-counter",
     "clear-urls",
     "client-side-block",
     "content-warning",

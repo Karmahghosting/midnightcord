@@ -170,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-character-counter"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-clear-urls"
 version = "0.1.0"
 dependencies = [
