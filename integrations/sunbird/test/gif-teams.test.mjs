@@ -49,7 +49,7 @@ function response(data, status = 200) {
 
 function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
     discord, gifFavorites, enableNativeGifSharing, nativeCommands = false, revocablePages = false, afterNativeOpen, chooseLocalFile, offerFileDownload,
-    nativePageInput = false, nativePageImages = false, nativePageClose = false, installCommands = true, insertComposer
+    nativePageInput = false, nativePageImages = false, nativePageClose = false, installCommands = true, insertComposer, stores, openUrl
 } = {}) {
     const calls = [];
     const pages = [];
@@ -77,6 +77,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
 
     const module = registerGifTeams({
         sleep,
+        stores,
         discord,
         gifFavorites,
         storage,
@@ -85,6 +86,7 @@ function fixture(override, showSheet, sleep, choose, cloudAccess, storage, {
         ...(installCommands && { commands: { register(registered) { commands.set(registered.name, registered); } } }),
         ui: {
             ...(nativeCommands && { currentPlace: () => ({ ...place }) }),
+            openUrl,
             showSheet,
             choose,
             chooseLocalFile,
@@ -2600,7 +2602,7 @@ test("revoking a native collection view while the save review is open prevents f
     assert.deepEqual(f.toasts, []);
 });
 
-function receivedFavoriteFixture({ writer = true, readFavorites } = {}) {
+function receivedFavoriteFixture({ writer = true, readFavorites, stores, openUrl } = {}) {
     const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
     const received = { ...gif, memberId: sender.id, displayName: sender.displayName, title: "Lune" };
     const calls = [];
@@ -2640,6 +2642,7 @@ function receivedFavoriteFixture({ writer = true, readFavorites } = {}) {
         onSession() { return () => {}; }
     }, { get: key => ledger.get(key), set(key, value) { ledger.set(key, structuredClone(value)); } }, {
         nativeCommands: true, revocablePages: true, nativePageClose: true, nativePageImages: true, enableNativeGifSharing: true,
+        stores, openUrl,
         ...(readFavorites && { discord: { foregroundUser: () => state.foreground, favoriteGifsForAccount: readFavorites } }),
         ...(writer && { gifFavorites: {
             async addForForeground(owner, item) {
@@ -2660,6 +2663,46 @@ function receivedFavoriteFixture({ writer = true, readFavorites } = {}) {
         }
     };
 }
+
+test("a received preview can navigate to a matching Discord message only on click, never claims an import", async t => {
+    const reads = [], opened = [];
+    const id = "550000000000000000";
+    const f = receivedFavoriteFixture({
+        writer: false, readFavorites: async () => [],
+        openUrl: url => opened.push(url),
+        stores: { async sql(query, ...args) { reads.push(args.at(-1)); return [{ message: id }]; } }
+    });
+    t.after(f.unload);
+    f.place.guildId = null;
+    await f.preview();
+    assert.deepEqual(reads, []);
+    const button = f.button("Retrouver ce GIF dans le salon");
+    await button.onPress();
+    await f.flush();
+    assert.deepEqual(reads, [gifUrl, gifUrl]);
+    assert.deepEqual(opened, ["discord://-/channels/@me/" + channel + "/" + id]);
+    assert.match(f.toasts.at(-1), /étoile Discord/);
+    await button.onPress();
+    await f.flush();
+    assert.equal(opened.length, 1);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.ledger.size, 0);
+});
+
+test("a missing shared GIF leaves the preview open without navigation or changes to Discord", async t => {
+    const f = receivedFavoriteFixture({
+        writer: false, readFavorites: async () => [], openUrl: assert.fail,
+        stores: { async sql() { return [{ message: null }]; } }
+    });
+    t.after(f.unload);
+    f.place.guildId = null;
+    await f.preview();
+    await f.press("Retrouver ce GIF dans le salon");
+    assert.match(f.toasts.at(-1), /100 derniers messages/);
+    assert.ok(f.pages.at(-1).open);
+    assert.deepEqual(f.writes, []);
+});
+
 
 test("a read-only SDK compares a received collection against exact native favorites without sending them", async () => {
     const reads = [];

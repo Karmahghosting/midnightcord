@@ -26,6 +26,8 @@ import {
 } from "./gif-teams-native-import.mjs";
 import { confirmedNativeGifSelection, createNativeGifSelection } from "./gif-teams-native-selection.mts";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
+import { createGifOriginalMessage } from "./gif-teams-original-message.mts";
+import type { MessageLogStores } from "./message-log-cache-scope.mts";
 import { exportSunbirdReceivedGifLinks, SunbirdReceivedGifExportError, type SunbirdReceivedGifSave } from "./gif-teams-received-export.mts";
 import { isSnowflake } from "./portable-settings.mjs";
 
@@ -58,6 +60,7 @@ interface Host {
     }>;
     sleep?(milliseconds: number): Promise<void>;
     discord?: SunbirdGifReadHost;
+    stores?: MessageLogStores;
     gifFavorites?: SunbirdGifFavoritesHost;
     storage?: Partial<SunbirdGifTeamsConsentStorage>;
     commands?: {
@@ -74,7 +77,8 @@ interface Host {
     onAccountSwitch(listener: (userId: string) => void): void;
     onUnload(cleanup: () => void): void;
     ui: SunbirdGifMenu & {
-        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; };
+        currentPlace?(): { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
+        openUrl?(url: string): void;
         insertComposerForForeground?(options: DraftPlace & { text: string; }): Promise<boolean>;
         chooseLocalFile?(options: { maxBytes: number; }): Promise<Uint8Array | null>;
         offerFileDownload?: SunbirdReceivedGifSave;
@@ -2187,7 +2191,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         }
     }
 
-    function showGifPreview(gif: GifPage["items"][number], image: SunbirdGifPreview | undefined, back: () => void, draft?: DraftPlace, favorite?: ReceivedGifSlot) {
+    function showGifPreview(gif: GifPage["items"][number], image: SunbirdGifPreview | undefined, back: () => void, draft?: DraftPlace, favorite?: ReceivedGifSlot, findMessage = false) {
         const linked = session;
         const accountId = linked?.accountId;
         if (!accountId || currentAccount() !== accountId || displayedView !== view) return;
@@ -2196,12 +2200,29 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const expectedView = ++view;
         const current = () => active && getCredential() === token && session === linked && currentAccount() === accountId;
         const gifUrl = draft && normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url;
+        const stillDisplayed = () => current() && view === expectedView && displayedView === expectedView;
+        const original = findMessage && createGifOriginalMessage(host, accountId, gif, stillDisplayed);
         const insert = draft?.accountId === accountId && gifUrl && foregroundDraft(accountId)?.channelId === draft.channelId
             ? () => { void insertSharedGif(draft, gifUrl, expectedView, current); }
             : undefined;
         const buttons: Button[] = [
             ...(insert ? [{ label: "Ajouter au brouillon", onPress: insert }] : []),
             ...(favorite ? [{ label: "Ajouter aux favoris Discord", onPress() { void addReceivedFavorite(gif, favorite, expectedView); } }] : []),
+            ...(original ? [{
+                label: "Retrouver ce GIF dans le salon",
+                async onPress() {
+                    const outcome = await original();
+                    if (!stillDisplayed()) return;
+                    if (outcome === "opened") {
+                        closePage();
+                        toast("Sur le GIF du message, clique sur l’étoile Discord si elle est disponible.");
+                    } else if (outcome === "missing") {
+                        toast("Ce GIF n’apparaît pas dans les 100 derniers messages en cache de ce salon.");
+                    } else if (outcome === "unavailable") {
+                        toast("Impossible de vérifier l’accès à l’historique de ce salon.");
+                    }
+                }
+            }] : []),
             { label: "Copier le lien", onPress() { void chooseGifLink(gif, current); } },
             { label: "Revenir aux GIF", onPress: back }
         ];
@@ -2369,6 +2390,8 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     const matched = nativeMatches?.has(gif.url) && fromOthers(gif);
                     const favorite = !matched && canAddFavorite && viewerId && gif.memberId !== viewerId && normalizeSunbirdGifRows([gif]).gifs[0]?.src
                         ? { teamId, viewerId, offset: result.offset + index, memberId } : undefined;
+                    const findMessage = !favorite && !matched && canShowTools && fromOthers(gif)
+                        && typeof host.stores?.sql === "function" && typeof host.ui.openUrl === "function" && usesForegroundUser;
                     const quickUrl = quickInsert && draft ? normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url : undefined;
                     const label = `${gif.title || `GIF ${offset + index + 1}`} · ${gif.displayName}${matched ? " · ★ Favori Discord" : ""}`;
                     const button: Button = {
@@ -2376,7 +2399,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                         onPress() {
                             if (!current()) return;
                             if (quickUrl && draft) void insertSharedGif(draft, quickUrl, expectedView, writeBound);
-                            else if (image || draft || favorite) showGifPreview(gif, image, reopen, draft, favorite);
+                            else if (image || draft || favorite || findMessage) showGifPreview(gif, image, reopen, draft, favorite, findMessage);
                             else void chooseGifLink(gif, current);
                         }
                     };
