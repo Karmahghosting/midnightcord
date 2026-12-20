@@ -104,6 +104,7 @@ import { registerTranslateReceived } from "./translate-received.mts";
 import { registerSpotifyShareCommands } from "./spotify-share-commands.mts";
 import { registerShowSongName } from "./show-song-name.mts";
 import { registerCopyStatusUrls } from "./copy-status-urls.mts";
+import { registerBetterBanReasons } from "./better-ban-reasons.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -272,6 +273,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerSpotifyShareCommands(host, preferences.SpotifyShareCommands), "spotifyShareCommandsEnabled"],
         [registerShowSongName(host, preferences.ShowSongName), "showSongNameEnabled"],
         [registerCopyStatusUrls(host, preferences.CopyStatusUrls), "copyStatusUrlsEnabled"],
+        [registerBetterBanReasons(host, preferences.BetterBanReasons), "betterBanReasonsEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,
