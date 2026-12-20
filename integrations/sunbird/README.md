@@ -6,6 +6,8 @@ Avec le SDK Windows lié ci-dessous et un paquet compilé avec **--wasm**, le ca
 
 Avec le SDK Windows qui fournit `ui.supportsComposerPanelAnchor`, un clic sur le chevron de Backpack ouvre les raccourcis au-dessus de ce bouton. Les raccourcis se mettent à jour sur place après un rangement. Un autre clic sur le chevron ou un clic hors du panneau le referme. Le bouton de rangement ouvre la gestion des raccourcis.
 
+Le [suivi du portage](PORTAGE.md) détaille les plugins restant à intégrer, les fonctions partielles et les vérifications à faire dans Discord.
+
 ## Modules en test
 
 - **GlobalBadges** ajoute **Voir les badges communautaires** au menu utilisateur quand le module est activé dans les réglages Midnightcord. Choisis parmi les 16 fournisseurs et règle la position de leur nom dans les libellés. Les préférences équivalentes de Classic sont importables. La consultation télécharge l’annuaire Equicord à la demande sans transmettre l’identifiant sélectionné. L’affichage des badges sur la fiche Discord reste à porter. [Annuaire Equicord](https://badges.equicord.org/)
