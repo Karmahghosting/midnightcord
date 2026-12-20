@@ -45,8 +45,9 @@ const actionSettings = [
     ["moreCommandsOpen", "morse des compte a rebours outils"]
 ] as const;
 
-export function commandPaletteActions(settings: Record<string, SettingsButton | undefined>): Action[] {
+export function commandPaletteActions(settings: Record<string, SettingsButton | undefined>, showPlugins = true): Action[] {
     return actionSettings.flatMap(([key, keywords]) => {
+        if (key === "midnightcordPlugins" && !showPlugins) return [];
         const button = settings[key];
         if (button?.type !== "button" || typeof button.title !== "string" || typeof button.onPress !== "function") return [];
         const { title: label, onPress: run } = button;

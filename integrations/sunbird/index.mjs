@@ -17,6 +17,7 @@ import { registerCloudSettingsImport } from "./cloud-settings-import.mts";
 import { sunbirdAccountLocation } from "./command-account.mts";
 import { registerCommandPaletteCalculator } from "./command-palette-calculator.mts";
 import { commandPaletteActions, registerCommandPalette } from "./command-palette.mts";
+import { registerToolbox } from "./toolbox.mts";
 import { registerCompactMode } from "./compact-mode.mts";
 import { registerCopyEmojiMarkdown } from "./copy-emoji-markdown.mts";
 import { registerCopyFileContents } from "./copy-file-contents.mts";
@@ -321,10 +322,14 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     for (const module of registerMessageInspection(pluginHost, preferences, () => storedSettings?.viewRawVariantEnabled === true)) addModule(module);
     addModule(compactMode?.module, "compactModeLayout", "compact");
     addModule(hideChatButtons?.module, "hideChatButtonsEnabled");
+    const toolbox = registerToolbox(pluginHost, preferences.VencordToolbox ?? preferences.EquicordToolbox,
+        showPlugins => commandPaletteActions(definitions, showPlugins), () => !stealthMode?.isHidden());
+    addModule(toolbox, "toolboxEnabled");
     if (stealthMode) {
         addModule(stealthMode.module, "stealthModeVisibility", "hidden");
         stealthMode.onVisibilityChange(hidden => {
             commandPalette?.refresh();
+            toolbox?.refresh();
             if (hidden) compactMode?.invalidateContext();
         });
     }
@@ -545,6 +550,7 @@ export function startMidnightcord(host, preferences = {}, nativeEntropy = null, 
     compactMode?.refresh();
     hideChatButtons?.refresh();
     stealthMode?.refresh();
+    toolbox?.refresh();
     outgoingText?.refresh();
     timestamps?.refresh?.();
     signature?.refresh();

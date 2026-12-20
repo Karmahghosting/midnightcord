@@ -52,8 +52,9 @@ function selectSunbirdPreferences(settings: ReturnType<typeof parseBackup>["sett
 
     for (const field of portableSettingFields) {
         const { plugin } = field;
-        if (!Object.hasOwn(settings.plugins, plugin)) continue;
-        const value = readPortableSetting(settings.plugins[plugin], field);
+        const source = plugin === "VencordToolbox" && !Object.hasOwn(settings.plugins, plugin) ? "EquicordToolbox" : plugin;
+        if (!Object.hasOwn(settings.plugins, source)) continue;
+        const value = readPortableSetting(settings.plugins[source], field);
         if (isPortableSettingValue(field, value)) writePortableSetting(preferences[plugin] ??= {}, field, value);
     }
 
