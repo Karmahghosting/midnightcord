@@ -2557,12 +2557,12 @@ test("revoking a native collection view while the save review is open prevents f
     assert.deepEqual(f.toasts, []);
 });
 
-function receivedFavoriteFixture({ writer = true } = {}) {
+function receivedFavoriteFixture({ writer = true, readFavorites } = {}) {
     const sender = { ...member, id: "R".repeat(24), role: "member", displayName: "Roxas", gifCount: 1 };
     const received = { ...gif, memberId: sender.id, displayName: sender.displayName, title: "Lune" };
     const calls = [];
     const ledger = new Map();
-    const state = { access: true, member: true, reviewed: received, confirm: () => 0, writeResult: "added" };
+    const state = { access: true, member: true, reviewed: received, confirm: () => 0, writeResult: "added", foreground: account };
     const expiresAt = new Date(Date.now() + 120_000).toISOString();
     const f = fixture((url, init) => {
         if (url === base + "/native-session") return response({ code, expiresAt });
@@ -2592,6 +2592,7 @@ function receivedFavoriteFixture({ writer = true } = {}) {
         onSession() { return () => {}; }
     }, { get: key => ledger.get(key), set(key, value) { ledger.set(key, structuredClone(value)); } }, {
         nativeCommands: true, revocablePages: true, nativePageClose: true, nativePageImages: true, enableNativeGifSharing: true,
+        ...(readFavorites && { discord: { foregroundUser: () => state.foreground, favoriteGifsForAccount: readFavorites } }),
         ...(writer && { gifFavorites: {
             async addForForeground(owner, item) {
                 calls.push([owner, item]);
@@ -2601,16 +2602,59 @@ function receivedFavoriteFixture({ writer = true } = {}) {
     });
     return {
         ...f, writes: calls, state, sender, received, ledger,
-        async preview() {
+        async preview(listOnly = false) {
             await f.run("midnightcord-teams-cloud", {});
             await f.flush();
             await f.press(name);
             await f.press("GIF reçus");
             await f.press("Roxas · 1");
-            await f.press("Lune · Roxas");
+            if (!listOnly) await f.press("Lune · Roxas");
         }
     };
 }
+
+test("a read-only SDK compares a received collection against exact native favorites without sending them", async () => {
+    const reads = [];
+    let rows = [gif, { ...gif, url: gif.url + "-elsewhere" }];
+    const f = receivedFavoriteFixture({ writer: false, readFavorites: async id => { reads.push(id); return rows; } });
+    const receipts = "midnightcord.gifTeams.nativeImports.v1." + account;
+    const digest = url => createHash("sha256").update(url, "ascii").digest("base64url");
+    const pending = [gif, rows[1]].map(row => [digest(row.url), "reserved"]);
+    f.ledger.set(receipts, { version: 1, entries: pending });
+    await f.preview(true);
+    assert.deepEqual(reads, []);
+    const before = f.calls.length;
+    await f.press("Comparer à mes favoris Discord");
+    assert.deepEqual(reads, [account]);
+    assert.ok(f.button("Lune · Roxas · ★ Favori Discord"));
+    assert.deepEqual(f.ledger.get(receipts).entries, [[digest(gif.url), "added"], pending[1]]);
+    assert.ok(f.pages.at(-1).spec.sections.some(section => section.text?.endsWith("1/1")));
+    rows = rows.slice(1);
+    await f.press("Actualiser mes favoris Discord");
+    assert.ok(f.button("Lune · Roxas"));
+    assert.ok(f.pages.at(-1).spec.sections.some(section => section.text?.endsWith("0/1")));
+    assert.deepEqual(reads, [account, account]);
+    assert.equal(f.calls.length, before);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.copied, []);
+});
+
+test("a delayed favorites comparison cannot repopulate another account or a dismissed list", async t => {
+    for (const reason of ["closed", "changed", "revoked"]) await t.test(reason, async () => {
+        const pending = Promise.withResolvers();
+        const f = receivedFavoriteFixture({ writer: false, readFavorites: () => pending.promise });
+        await f.preview(true);
+        const before = f.pages.length;
+        await f.press("Comparer à mes favoris Discord");
+        if (reason === "closed") f.pages.at(-1).dismiss();
+        if (reason === "changed") f.state.foreground = "223456789012345678";
+        if (reason === "revoked") f.state.access = false;
+        pending.resolve([gif]);
+        await f.flush();
+        assert.equal(f.pages.length, before);
+        assert.deepEqual(f.writes, []);
+    });
+});
 
 test("adds exactly one rechecked received GIF to the native favorites with a foreground writer and no automatic imports", async t => {
     const f = receivedFavoriteFixture();
