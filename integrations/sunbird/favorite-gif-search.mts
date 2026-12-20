@@ -34,15 +34,21 @@ type Page = { revoke(): void; };
 type PanelContent = { title: string; sections: DisplaySection[]; };
 type FloatingPanel = { update(content: PanelContent): boolean; close(): boolean; };
 type DraftPlace = { accountId: string; channelId: string; };
+type ComposerPlace = { currentUserId?: string | null; channelId?: string | null; };
+type PickerButton = { remove?: () => void; };
 
 interface Host {
     settings: { define(schema: {
+        betterGifPickerEnabled?: Switch;
+        betterGifPickerKeepOpen?: Switch;
         favoriteGifSearchEnabled: Switch;
         favoriteGifSearchOption: Select;
         favoriteGifSearchPreviewResults?: Switch;
         favoriteGifSearchKeepOpen?: Switch;
         favoriteGifSearchOpen: SettingsButton;
     }): {
+        readonly betterGifPickerEnabled?: boolean;
+        readonly betterGifPickerKeepOpen?: boolean;
         readonly favoriteGifSearchEnabled: boolean;
         readonly favoriteGifSearchOption: unknown;
         readonly favoriteGifSearchPreviewResults?: boolean;
@@ -63,6 +69,9 @@ interface Host {
         openRevocablePage?(options: { title: string; sections: Section[]; onClose(): void; }): Page;
         showFloatingPanel?(options: PanelContent & { onClose(): void; }): FloatingPanel;
         insertComposerForForeground?(draft: DraftPlace & { text: string; }): Promise<boolean>;
+        addComposerButton?(options: {
+            label: string; icon: string; backpackId: string; backpackLabel: string; onPress(context?: ComposerPlace): void;
+        }): () => void;
         copy?(text: string): void;
         openUrl?(url: string): void;
         toast?(text: string): void;
@@ -76,6 +85,8 @@ const thumbnailPageSize = 4;
 const maxQuery = 120;
 const title = "Rechercher dans les GIF favoris";
 const browseLabel = "Parcourir mes GIF favoris";
+const pickerLabel = "Mes GIF favoris";
+const pickerIcon = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="4"/><path d="m12 6 1.8 3.8 4.2.6-3 3 .7 4.2-3.7-2-3.7 2 .7-4.2-3-3 4.2-.6Z"/></svg>';
 const modeLabels: Record<SearchOption, string> = {
     url: "URL entière",
     path: "Chemin",
@@ -134,7 +145,8 @@ function rowLabel(gif: GifInput) {
     return caption && caption !== host ? caption + " · " + host : host;
 }
 
-export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; keepOpen?: boolean; } = {}) {
+export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: boolean; searchOption?: SearchOption; keepOpen?: boolean; } = {},
+    pickerDefaults: { enabled?: boolean; keepOpen?: boolean; } = {}) {
     const { commands, ui } = host;
     const nativeReader = sunbirdNativeGifReader(host.discord);
     const accountLocation = sunbirdAccountLocation(host);
@@ -145,6 +157,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         && typeof host.discord?.foregroundUser === "function" && typeof host.discord.favoriteGifsForAccount === "function"
         && typeof ui.insertComposerForForeground === "function" ? ui.insertComposerForForeground.bind(ui) : undefined;
     const openFloating = insert && typeof ui.showFloatingPanel === "function" ? ui.showFloatingPanel.bind(ui) : undefined;
+    const addPicker = insert && hasSearchInput && typeof ui.addComposerButton === "function" ? ui.addComposerButton.bind(ui) : undefined;
     if (!nativeReader || typeof accountLocation.currentPlace !== "function"
         || typeof ui.openRevocablePage !== "function" || typeof ui.copy !== "function" || (!hasSearchInput && !registerCommand)
         || typeof host.onUnload !== "function" || typeof host.onAccountSwitch !== "function") return;
@@ -157,7 +170,20 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
     let reading: object | undefined;
     let writing: object | undefined;
     let generation = 0;
+    let mounted: PickerButton | undefined;
     const settings = host.settings.define({
+        ...(addPicker && {
+            betterGifPickerEnabled: {
+                type: "switch", title: "Ouvrir les GIF favoris depuis la barre de saisie", default: pickerDefaults.enabled === true,
+                onChange: refreshPicker
+            },
+            ...(openFloating && {
+                betterGifPickerKeepOpen: {
+                    type: "switch", title: "Garder le sélecteur de favoris ouvert après insertion", default: pickerDefaults.keepOpen === true,
+                    onChange: invalidate
+                }
+            })
+        }),
         favoriteGifSearchEnabled: { type: "switch", title, default: defaults.enabled === true, onChange: invalidate },
         favoriteGifSearchOption: {
             type: "select", title: "Rechercher dans", default: mode(defaults.searchOption), onChange: invalidate,
@@ -194,7 +220,7 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
     }
 
     function foreground() {
-        if (!active || settings.favoriteGifSearchEnabled !== true) return;
+        if (!active || (settings.favoriteGifSearchEnabled !== true && settings.betterGifPickerEnabled !== true)) return;
         try {
             const id = accountLocation.currentPlace?.().currentUserId;
             if (isSnowflake(id) && (expectedAccount === undefined || expectedAccount === id)) return id;
@@ -217,13 +243,13 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         void search(id, "", notice);
     }
 
-    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean, draft?: DraftPlace) {
+    function resultPages(favorites: readonly GifInput[], filter: SearchOption, query: string, valid: () => boolean, keepOpen: boolean, draft?: DraftPlace) {
         let term = query;
         let floatingQuery: string | undefined = query;
         let gifs = find(favorites, term, filter);
         let floating: { handle: FloatingPanel; panel: Page; } | undefined;
         let frame: object | undefined;
-        const floatingMode = draft && settings.favoriteGifSearchKeepOpen === true ? openFloating : undefined;
+        const floatingMode = draft && keepOpen ? openFloating : undefined;
         const thumbnails = hasPreviews && settings.favoriteGifSearchPreviewResults === true;
         const perPage = thumbnails ? thumbnailPageSize : pageSize;
         const sameDraft = () => draft !== undefined && draftPlace(draft.accountId)?.channelId === draft.channelId;
@@ -367,24 +393,52 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         results(0);
     }
 
-    async function search(id: string, query: string, report: (text: string) => void) {
+    async function search(id: string, query: string, report: (text: string) => void, pickerDraft?: DraftPlace) {
         if (foreground() !== id || reading) return;
         invalidate();
         const ticket = reading = {};
         const revision = generation;
         const filter = mode(settings.favoriteGifSearchOption);
-        const draft = draftPlace(id);
-        const valid = () => revision === generation && foreground() === id && mode(settings.favoriteGifSearchOption) === filter;
+        const draft = pickerDraft ?? draftPlace(id);
+        const keepOpen = pickerDraft ? settings.betterGifPickerKeepOpen : settings.favoriteGifSearchKeepOpen;
+        const valid = () => revision === generation && foreground() === id && mode(settings.favoriteGifSearchOption) === filter
+            && (pickerDraft ? settings.betterGifPickerEnabled === true && draftPlace(id)?.channelId === pickerDraft.channelId
+                : settings.favoriteGifSearchEnabled === true);
         try {
             const rows = await readSunbirdNativeGifRows(reader, id, valid, maxSunbirdNativeFavoriteRows);
             if (!valid()) return;
-            if (rows) resultPages(rows.gifs, filter, query, valid, draft);
+            if (rows) resultPages(rows.gifs, filter, query, valid, keepOpen === true, draft);
             else report("Impossible de vérifier les GIF favoris de ce compte.");
         } catch {
             if (valid()) report("Impossible de lire les GIF favoris Discord.");
         } finally {
             if (reading === ticket) reading = undefined;
         }
+    }
+
+    function refreshPicker() {
+        if (!addPicker) return;
+        if (!active || settings.betterGifPickerEnabled !== true) {
+            const previous = mounted;
+            mounted = undefined;
+            if (previous) invalidate();
+            try { previous?.remove?.(); } catch { }
+            return;
+        }
+        if (mounted) return;
+        const button: PickerButton = {};
+        mounted = button;
+        try {
+            button.remove = addPicker({
+                label: pickerLabel, icon: pickerIcon, backpackId: "BetterGifPicker", backpackLabel: pickerLabel,
+                onPress(context = {}) {
+                    if (!active || mounted !== button || settings.betterGifPickerEnabled !== true || writing) return;
+                    const id = resolveSunbirdCommandAccount(accountLocation, context);
+                    const draft = id && draftPlace(id);
+                    if (draft) void search(draft.accountId, "", notice, draft);
+                }
+            });
+        } catch { mounted = undefined; }
     }
 
     const removeCommand = registerCommand?.({
@@ -405,10 +459,15 @@ export function registerFavoriteGifSearch(host: Host, defaults: { enabled?: bool
         expectedAccount = isSnowflake(id) ? id : null;
         invalidate();
     });
-    host.onUnload(() => { active = false; invalidate(); removeCommand?.(); });
+    host.onUnload(() => { active = false; invalidate(); refreshPicker(); removeCommand?.(); });
+    refreshPicker();
 
     return {
         title: "FavoriteGifSearch",
+        picker: addPicker && {
+            title: "BetterGifPicker", description: "Accède directement aux favoris depuis la barre de saisie ou Backpack.",
+            refresh: refreshPicker
+        },
         description: "Cherche par URL, chemin ou hôte parmi les favoris Discord disponibles.",
         get buttons(): Button[] {
             if (!active || settings.favoriteGifSearchEnabled !== true) return [];

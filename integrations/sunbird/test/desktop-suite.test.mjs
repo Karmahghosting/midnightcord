@@ -1725,6 +1725,31 @@ test("native settings import QuickCSS for the pinned account on a host without c
     assert.ok(data.every(byte => byte === 0));
 });
 
+test("BetterGifPicker restores from Cloud without reading favorites or changing the draft", async () => {
+    const f = await startFixture("desktop-suite-entry.mjs", {
+        storage: new Map(), nativePageInput: true, cacheUi: true,
+        readPlace: () => ({ currentUserId: account, channelId: "423456789012345678" }), foregroundUser: () => account,
+        requestTimingHooks: { favoriteGifsForAccount() { assert.fail("Unexpected favorites access"); } },
+        replyDrafts: {
+            insertComposerForForeground() { assert.fail("Unexpected draft change"); },
+            showFloatingPanel() { assert.fail("Unexpected panel"); }
+        }
+    });
+    assert.equal(f.values.betterGifPickerEnabled, false);
+    const plugin = { enabled: true, keepOpen: true };
+    const data = new TextEncoder().encode(JSON.stringify({ plugins: { BetterGifPicker: plugin } }));
+    await f.commands.get("midnightcord-restaurer").execute("", {
+        currentUserId: account, channelId: null,
+        options: { fichier: { filename: "midnightcord.json", data } },
+        reply() { return "local"; }
+    });
+    assert.equal(f.values.betterGifPickerEnabled, true);
+    assert.equal(f.values.betterGifPickerKeepOpen, true);
+    assert.equal(f.values.favoriteGifSearchEnabled, false);
+    openCompactBackpackTools(f).sections.flatMap(section => section.buttons ?? []).find(button => button.label === "Copier mes réglages").onPress();
+    assert.deepEqual(f.copies.at(-1).plugins.BetterGifPicker, plugin);
+});
+
 test("Cloud restores KeepCurrentChannel without exporting the local channel history", async () => {
     const f = await startFixture("desktop-suite-entry.mjs", {
         storage: new Map(), readPlace: () => ({ currentUserId: account })

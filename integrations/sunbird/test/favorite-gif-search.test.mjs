@@ -60,6 +60,12 @@ function fixture(defaults, options = {}) {
             })
         },
         ui: {
+            ...(options.composer && {
+                addComposerButton(button) {
+                    (calls.composer ??= []).push(button);
+                    return () => { button.removed = true; };
+                }
+            }),
             ...(options.input && { supportsRevocablePageInput: true }),
             ...(options.images && { supportsPageImages: true, supportsRevocablePageOnClose: true }),
             ...(options.close && { supportsRevocablePageOnClose: true }),
@@ -102,7 +108,7 @@ function fixture(defaults, options = {}) {
     if (options.omit === "favoriteGifs") delete host.discord.favoriteGifs;
     if (options.omit === "revoke") delete host.ui.openRevocablePage;
     if (options.omit === "commands") delete host.commands;
-    const module = registerFavoriteGifSearch(host, defaults);
+    const module = registerFavoriteGifSearch(host, defaults, options.picker);
     return {
         calls, settings, module,
         get schema() { return schema; },
@@ -167,6 +173,58 @@ function action(page, label) {
 }
 
 const scopedDraftHost = { input: true, close: true, foreground: true, scopedReader: true, insert: true, floating: true };
+
+test("BetterGifPicker opens the active account's favorites independently of FavoriteGifSearch and keeps the draft panel open", async () => {
+    const f = fixture({}, { ...scopedDraftHost, composer: true, picker: { enabled: true, keepOpen: true } });
+    assert.equal(f.module.picker.title, "BetterGifPicker");
+    assert.equal(f.settings.favoriteGifSearchEnabled, false);
+    assert.deepEqual(f.module.buttons, []);
+    f.module.picker.refresh();
+    assert.equal(f.calls.composer.length, 1);
+    const button = f.calls.composer[0];
+    assert.equal(button.backpackId, "BetterGifPicker");
+    assert.match(button.icon, /^<svg/);
+    button.onPress({ currentUserId: otherUser });
+    button.onPress({ currentUserId: userId, channelId: otherUser });
+    assert.deepEqual(f.calls.scopedReads, []);
+    button.onPress({ currentUserId: userId, channelId });
+    await setImmediate();
+    const panel = f.calls.panels[0];
+    action(panel, "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.deepEqual(f.calls.scopedReads, [userId, userId]);
+    assert.equal(f.calls.drafts[0].text.trim(), publicUrl);
+    assert.equal(panel.closed, false);
+    f.set("betterGifPickerEnabled", false);
+    assert.equal(panel.closed, true);
+    assert.equal(button.removed, true);
+    f.set("betterGifPickerEnabled", true);
+    button.onPress();
+    assert.equal(f.calls.scopedReads.length, 2);
+    f.unload();
+    assert.equal(f.calls.composer[1].removed, true);
+});
+
+test("BetterGifPicker only offers a scoped composer, closes by default and drops results after navigation", async () => {
+    assert.equal(fixture({}, { ...scopedDraftHost, composer: true, insert: false }).schema.betterGifPickerEnabled, undefined);
+    const f = fixture({}, { ...scopedDraftHost, composer: true });
+    assert.equal(f.calls.composer, undefined);
+    f.set("betterGifPickerEnabled", true);
+    const button = f.calls.composer[0];
+    button.onPress();
+    f.channel(otherUser);
+    await setImmediate();
+    assert.equal(f.calls.pages.length, 0);
+    f.channel(channelId);
+    button.onPress();
+    await setImmediate();
+    buttons(f.calls.pages[0])[0].onPress();
+    action(f.calls.pages[1], "Ajouter au brouillon").onPress();
+    await setImmediate();
+    assert.equal(f.calls.pages[1].revoked, true);
+    assert.equal(f.calls.drafts.length, 1);
+    assert.equal(f.calls.panels.length, 0);
+});
 
 test("the opt-in Midnightcord panel keeps its exact search page after one verified draft insert", async () => {
     const f = fixture({ enabled: true }, scopedDraftHost);

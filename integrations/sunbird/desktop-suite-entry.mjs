@@ -150,12 +150,14 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
     const pingNotifications = registerPingNotifications(messageNotificationsHost, preferences.PingNotifications,
         preferences.ReplyPingControl, quietHours?.allowAlert, smartPing?.suppressAlert);
     const noReplyMention = registerNoReplyMention(host, preferences.NoReplyMention);
+    const favorites = registerFavoriteGifSearch(host, preferences.FavoriteGifSearch, preferences.BetterGifPicker);
     const desktopTools = [
         [registerAnonymiseFileNames(host, preferences.AnonymiseFileNames), "anonymiseFileNamesEnabled"],
         [registerAntiNickname(host, preferences.AntiNickname), "antiNicknameEnabled"],
         [ai && registerAutoCorrect(host, ai.getCorrectionCompanion, preferences.AutoCorrect), "autoCorrectEnabled"],
         [registerAutoZipper(host, preferences.AutoZipper), "autoZipperEnabled"],
         [registerBetterBlockedUsers(host, preferences.BetterBlockedUsers), "betterBlockedUsersEnabled"],
+        [favorites?.picker, "betterGifPickerEnabled"],
         [registerBetterInvites(host, preferences.BetterInvites), "betterInvitesEnabled"],
         [registerBetterRoleContext(host, preferences.BetterRoleContext), "betterRoleContextEnabled"],
         [registerBetterRoleDot(host, preferences.BetterRoleDot), "betterRoleDotEnabled"],
@@ -194,7 +196,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerEventLogsTimeline(host, eventSources)],
         [registerExportDm(host, preferences.ExportDM), "exportDmEnabled"],
         [registerExpressionPreview(host, preferences.ExpressionCloner), "expressionPreviewEnabled"],
-        [registerFavoriteGifSearch(host, preferences.FavoriteGifSearch), "favoriteGifSearchEnabled"],
+        [favorites, "favoriteGifSearchEnabled"],
         [registerFastPfp(host, preferences.FastPFP), "fastPfpEnabled"],
         [registerFastPing(host, preferences.FastPing), "fastPingEnabled"],
         [registerFindReply(host, preferences.FindReply), "findReplyEnabled"],
