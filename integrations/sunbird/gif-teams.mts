@@ -132,7 +132,7 @@ interface GifBrowseOptions {
     quickInsert?: boolean;
 }
 
-type GifCollectionDestination = "clipboard" | "file";
+type GifCollectionDestination = "clipboard" | "file" | "folder";
 
 interface ReceivedGifSlot {
     teamId: string;
@@ -1897,19 +1897,19 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const showSheet = host.ui.showSheet?.bind(host.ui);
         if (!active || !linked || !credential || !showSheet || !selectedView || selectedView !== view || teamAction) return;
         const save = destination === "file" && typeof host.ui.offerFileDownload === "function" ? host.ui.offerFileDownload.bind(host.ui) : undefined;
-        if (destination === "file" && (!save || !accountId || currentAccount() !== accountId || !host.ui.supportsRevocablePageOnClose
+        if (destination === "file" && !save) return;
+        if (destination !== "clipboard" && (!accountId || currentAccount() !== accountId || !host.ui.supportsRevocablePageOnClose
             || typeof host.ui.openRevocablePage !== "function")) return;
         const ticket = {};
         teamAction = ticket;
-        const isCurrent = () => active && session === linked && getCredential() === credential && selectedView === view
-            && selectedView === displayedView && teamAction === ticket
-            && (!accountId || !hasAccountLocation || currentAccount() === accountId);
+        const isCurrent = () => active && canReadTeamsView(linked) && getCredential() === credential && selectedView === view
+            && selectedView === displayedView && teamAction === ticket;
         try {
-            const result = await exportSunbirdReceivedGifLinks({
-                client, teamId, viewerId, memberId, isCurrent,
-                ui: { showSheet, ...(destination === "file" && save ? { save } : { copy: host.ui.copy.bind(host.ui) }) }
-            });
+            const output = save ? { save } : destination === "folder"
+                ? { copyFolder: host.ui.copy.bind(host.ui) } : { copy: host.ui.copy.bind(host.ui) };
+            const result = await exportSunbirdReceivedGifLinks({ client, teamId, viewerId, memberId, isCurrent, ui: { showSheet, ...output } });
             if (result && isCurrent()) {
+                if (destination === "folder") return toast("JSON copié. Colle-le dans « Mes dossiers GIF » → « Importer des dossiers GIF ».");
                 const action = destination === "file" ? "enregistré" : "copié";
                 toast(result.count === 1 ? `Lien GIF ${action}.` : `${result.count} liens GIF ${action}s.`);
             }
@@ -2297,6 +2297,9 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 navigation.push({ label: "Copier les liens de cette collection", onPress: () => exportCollection("clipboard") });
                 if (canShowTools && typeof host.ui.offerFileDownload === "function") navigation.push({
                     label: "Enregistrer les liens de cette collection", onPress: () => exportCollection("file")
+                });
+                if (canShowTools) navigation.push({
+                    label: "Copier pour Mes dossiers GIF", onPress: () => exportCollection("folder")
                 });
             }
             if (choose && team) {

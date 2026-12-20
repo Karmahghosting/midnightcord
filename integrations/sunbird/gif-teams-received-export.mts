@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 import type { GifPage, TeamDetail } from "../../src/midnightcordplugins/gifTeams/types.js";
-import { maxSunbirdGifShareItems, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
+import { classicGifCollectionPrefix, maxSunbirdGifFolderExportBytes, maxSunbirdGifShareItems, normalizeSunbirdGifRows } from "./gif-folder-import.mjs";
 import { getReceivedGifMembers } from "./gif-teams-received.mjs";
 
 export type SunbirdReceivedGifSave = (file: { filename: string; data: Uint8Array; }) => Promise<
@@ -19,7 +19,7 @@ interface ReceivedGifExport {
     isCurrent(): boolean;
     ui: {
         showSheet(sheet: { title: string; text: string; options: string[]; }): Promise<number>;
-    } & ({ copy(text: string): void; } | { save: SunbirdReceivedGifSave; });
+    } & ({ copy(text: string): void; } | { copyFolder(json: string): void; } | { save: SunbirdReceivedGifSave; });
 }
 
 const pageSize = 100;
@@ -72,14 +72,27 @@ export async function exportSunbirdReceivedGifLinks({
 
     const { gifs } = normalizeSunbirdGifRows(items);
     if (!gifs.length) throw new SunbirdReceivedGifExportError("Cette collection ne contient aucun lien partageable.");
-    const links = gifs.map(gif => gif.url).join("\n");
-    if (links.length > maxImportBytes) throw new SunbirdReceivedGifExportError("Cette collection dépasse la limite de 256 Kio du format d’import.");
+    // Both formats are ASCII. Never include a member name, account ID or Teams metadata in the clipboard.
+    const folder = "copyFolder" in ui;
+    const content = folder
+        ? JSON.stringify({ collections: [{ type: "Category", name: classicGifCollectionPrefix + "Teams GIF", gifs }] })
+        : gifs.map(gif => gif.url).join("\n");
+    if (folder && content.length > maxSunbirdGifFolderExportBytes) throw new SunbirdReceivedGifExportError("Ce dossier dépasse la limite d’import de 1 Mio.");
+    if (!folder && content.length > maxImportBytes) throw new SunbirdReceivedGifExportError("Cette collection dépasse la limite de 256 Kio du format d’import.");
     const skipped = items.length - gifs.length;
     const saveToFile = "save" in ui;
-    const choice = await ui.showSheet({
+    const ignored = skipped ? `\n${skipped} liens en double ou indisponibles seront ignorés.` : "";
+    const choice = await ui.showSheet(folder ? {
+        title: "Copier pour Mes dossiers GIF",
+        text: `La collection complète${initial.name ? " de « " + initial.name + " »" : ""} sera copiée au format GifCollections (${gifs.length} GIF).`
+            + ignored
+            + "\n\nDans le sélecteur GIF, ouvre « Mes dossiers GIF » puis « Importer des dossiers GIF ». Colle le JSON et vérifie le résumé avant de confirmer."
+            + "\nLes GIF sans aperçu compatible resteront des liens vers tes favoris. Le dossier reste local. Tes favoris Discord restent inchangés.",
+        options: ["Copier le JSON", "Annuler"]
+    } : {
         title: "Exporter les GIF reçus",
         text: `${gifs.length} liens publics${initial.name ? " de « " + initial.name + " »" : ""} seront ${saveToFile ? "enregistrés" : "copiés"} au format texte SaveFavoriteGIFs.`
-            + (skipped ? `\n${skipped} liens en double ou indisponibles seront ignorés.` : ""),
+            + ignored,
         options: [saveToFile ? "Choisir où enregistrer" : "Copier les liens", "Annuler"]
     });
     if (choice !== 0 || !isCurrent()) return;
@@ -90,13 +103,14 @@ export async function exportSunbirdReceivedGifLinks({
         || latest.name !== initial.name) throw new SunbirdReceivedGifExportError(changed);
 
     if (saveToFile) {
-        const data = Uint8Array.from(links, character => character.charCodeAt(0));
+        const data = Uint8Array.from(content, character => character.charCodeAt(0));
         try {
             const result = await ui.save({ filename: "teams-gif.txt", data });
             if (!isCurrent() || result === "cancelled") return;
             if (result === "exists") throw new SunbirdReceivedGifExportError("Ce fichier existe déjà. Choisis un autre nom.");
             if (result !== "saved") throw new SunbirdReceivedGifExportError("Impossible d’enregistrer les liens de cette collection.");
         } finally { data.fill(0); }
-    } else ui.copy(links);
+    } else if (folder) ui.copyFolder(content);
+    else ui.copy(content);
     return { count: gifs.length, skipped };
 }

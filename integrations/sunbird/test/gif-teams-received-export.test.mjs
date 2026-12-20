@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { readSunbirdGifFolderExport } from "../gif-folder-import.mts";
 import { createSunbirdGifTeamsClient, readSunbirdGifSelection } from "../gif-teams-client.mts";
 import { exportSunbirdReceivedGifLinks } from "../gif-teams-received-export.mts";
 
@@ -59,7 +60,8 @@ function fixture(gifs) {
     const run = overrides => exportSunbirdReceivedGifLinks({
         client, teamId, viewerId, memberId, isCurrent: () => state.active, ui, ...overrides
     });
-    return { state, calls, reviews, copies, run, save: save => run({ ui: { showSheet: ui.showSheet, save } }) };
+    const folder = () => run({ ui: { showSheet: ui.showSheet, copyFolder: ui.copy } });
+    return { state, calls, reviews, copies, run, folder, save: save => run({ ui: { showSheet: ui.showSheet, save } }) };
 }
 
 test("copies one confirmed member’s bounded pages in the existing SaveFavoriteGIFs import format", async () => {
@@ -84,6 +86,37 @@ test("copies one confirmed member’s bounded pages in the existing SaveFavorite
     assert.ok(!result.reviews[0].text.includes("https://"));
     assert.deepEqual(result.copies, [publicRows.map(gif => gif.url).join("\n")]);
     assert.deepEqual(readSunbirdGifSelection({ data: Buffer.from(result.copies[0], "utf8") }), publicRows.map(gif => gif.url));
+});
+
+test("a local folder retains only public GIF fields across pages and round-trips through GifCollections", async () => {
+    const rows = Array.from({ length: 101 }, (_, index) => row(index, { src: `https://media.tenor.com/Abcd1234/lune-${index}.gif` }));
+    const signed = "https://cdn.discordapp.com/attachments/123/456/private.gif?ex=0&is=1&hm=hidden-fixture";
+    const result = fixture([...rows, row(101, { url: rows[0].url }), row(102, { url: signed }), row(103, { src: signed })]);
+    result.state.review = () => {
+        assert.deepEqual(result.copies, []);
+        return 0;
+    };
+    assert.deepEqual(await result.folder(), { count: 102, skipped: 2 });
+    assert.equal(result.calls.length, 4);
+    assert.equal(result.calls.at(-1), "/" + teamId);
+    assert.deepEqual(result.reviews[0].options, ["Copier le JSON", "Annuler"]);
+    assert.match(result.reviews[0].text, /Équipe ☀.*102 GIF/u);
+    assert.match(result.reviews[0].text, /dossier reste local.*favoris Discord restent inchangés/u);
+    const [json] = result.copies;
+    const gifs = [...rows, row(103, { src: "" })].map(({ url, src, width, height, format }) => ({ url, src, width, height, format }));
+    assert.deepEqual(JSON.parse(json), { collections: [{ type: "Category", name: "gc:Teams GIF", gifs }] });
+    assert.deepEqual(readSunbirdGifFolderExport(Buffer.from(json)).selectFolder(0).gifs, gifs);
+});
+
+test("the local folder refuses oversized JSON and rechecks publisher consent after confirmation", async () => {
+    const large = fixture(Array.from({ length: 1000 }, (_, i) => row(i, { src: `https://media.tenor.com/${"a".repeat(1100)}/test.gif` })));
+    await assert.rejects(large.folder(), /1 Mio/);
+    assert.deepEqual(large.reviews, []);
+    assert.deepEqual(large.copies, []);
+    const revoked = fixture([row(0)]);
+    revoked.state.review = () => { revoked.state.member.mode = "off"; return 0; };
+    await assert.rejects(revoked.folder(), /collection a changé/);
+    assert.deepEqual(revoked.copies, []);
 });
 
 test("cancel and stale views suppress clipboard data", async () => {

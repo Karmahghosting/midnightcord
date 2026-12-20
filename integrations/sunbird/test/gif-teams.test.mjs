@@ -1729,6 +1729,7 @@ test("the received member page copies a confirmed SaveFavoriteGIFs collection", 
     await f.press(name);
     await f.press("GIF reçus");
     await f.press("Roxas · 1");
+    assert.ok(!f.pages.at(-1).spec.sections.some(section => section.buttons?.some(button => button.label === "Copier pour Mes dossiers GIF")));
     await f.press("Copier les liens de cette collection");
     assert.deepEqual(f.copied, []);
     accepted.resolve(0);
@@ -2538,6 +2539,48 @@ test("the received member can save a confirmed collection using the native file 
     await withoutSave.press("Roxas · 1");
     assert.ok(withoutSave.labels().includes("Copier les liens de cette collection"));
     assert.ok(!withoutSave.labels().includes("Enregistrer les liens de cette collection"));
+});
+
+test("the received member can copy a local GIF folder without file access or Discord writes", async t => {
+    const confirmed = Promise.withResolvers();
+    const reviews = [];
+    const f = receivedSearchFixture(undefined, sheet => { reviews.push(sheet); return confirmed.promise; });
+    t.after(f.unload);
+    await f.team();
+    await f.press("GIF reçus");
+    await f.press("Roxas · 1");
+    const before = f.calls.length;
+    await f.press("Copier pour Mes dossiers GIF");
+    await f.press("Copier pour Mes dossiers GIF");
+    assert.equal(reviews.length, 1);
+    assert.match(reviews[0].text, /Importer des dossiers GIF/);
+    assert.deepEqual(f.copied, []);
+    confirmed.resolve(0);
+    await f.flush();
+    assert.ok(f.calls.slice(before).every(({ init }) => init.method === "GET"));
+    assert.equal(f.copied.length, 1);
+    assert.equal(JSON.parse(f.copied[0]).collections[0].gifs[0].url, "https://tenor.com/view/moon-rising");
+    assert.match(f.toasts.at(-1), /JSON copié.*Mes dossiers GIF.*Importer des dossiers GIF/u);
+});
+
+test("cancellation, closing the page or switching account cancels a pending local folder copy", async t => {
+    for (const reason of ["cancel", "dismiss", "switch"]) {
+        const confirmed = Promise.withResolvers();
+        const f = receivedSearchFixture(undefined, () => confirmed.promise);
+        t.after(f.unload);
+        await f.team();
+        await f.press("GIF reçus");
+        await f.press("Roxas · 1");
+        await f.press("Copier pour Mes dossiers GIF");
+        const requests = f.calls.length;
+        if (reason === "dismiss") f.pages.at(-1).dismiss();
+        if (reason === "switch") f.place.currentUserId = "999999999999999999";
+        confirmed.resolve(reason === "cancel" ? 1 : 0);
+        await f.flush();
+        assert.equal(f.calls.length, requests, reason);
+        assert.deepEqual(f.copied, [], reason);
+        assert.deepEqual(f.toasts, [], reason);
+    }
 });
 
 test("revoking a native collection view while the save review is open prevents file dispatch", async t => {
