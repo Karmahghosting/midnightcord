@@ -9,6 +9,7 @@ members = [
     "call-timer",
     "clear-urls",
     "client-side-block",
+    "content-warning",
     "copy-emoji-markdown",
     "copy-sticker-links",
     "copy-user-mention",

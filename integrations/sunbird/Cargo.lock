@@ -184,6 +184,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-content-warning"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-copy-emoji-markdown"
 version = "0.1.0"
 dependencies = [
