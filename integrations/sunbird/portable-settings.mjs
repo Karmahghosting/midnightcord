@@ -90,6 +90,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     CopyEmojiMarkdown: "copyEmojiMarkdownEnabled",
     ExpressionCloner: "expressionPreviewEnabled",
     QuickMention: "quickMentionEnabled",
+    SpotifyShareCommands: "spotifyShareCommandsEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",
