@@ -2083,6 +2083,14 @@ test("remembered bidirectional settings resume both directions and preserve conf
     assert.deepEqual(local, { ...remote, enabled: true });
     closeResume();
 
+    // Neither side of the previous merge should be replayed after a reload.
+    applied.length = 0;
+    const closeUnchanged = await startClient();
+    assert.deepEqual(applied, []);
+    assert.deepEqual(writes, [{ match: remoteOnly.etag, status: 200 }]);
+    assert.equal(await assertRemote(remote), afterMerge);
+    closeUnchanged();
+
     local.engine = "Bing";
     const conflicting = await put({ ...remote, engine: "Yahoo" }, afterMerge);
     applied.length = 0;
@@ -2109,7 +2117,7 @@ test("remembered bidirectional settings resume both directions and preserve conf
     const latest = await put(remote, oldRemote.etag);
     const beforeLegacyResume = { ...local };
     await startClient();
-    assert.equal(unlocks, 4);
+    assert.equal(unlocks, 5);
     assert.deepEqual(local, beforeLegacyResume);
     assert.deepEqual(applied, []);
     assert.equal(writes.length, 1);

@@ -577,8 +577,9 @@ export function registerSunbirdCloudDirect<Baseline>(
         const checkpoint = current.settingsCheckpoint;
         const pinCheckpoint = pinReceiveEnabled && snapshot.preferences.PinDMs?.[pinDmsCloudField.option] !== undefined
             ? current.pinDmsCheckpoint : undefined;
-        const ownerCheck = checkpoint ?? pinCheckpoint;
-        if (ownerCheck && !current.uploadOnly && (!await ownerCheck.checkOwner() || !ownsRememberedProfile(current))) {
+        // A receive-only profile may have no checkpoint. It still needs the same
+        // owner and consent after the download, before invoking local setters.
+        if (current.rememberedProfile && !current.uploadOnly && (!await checkRememberedOwner(current) || !ownsRememberedProfile(current))) {
             throw new SunbirdCloudJsonError("credential_changed");
         }
         const reseeded = checkpoint?.progress.begin(entry.etag);
@@ -781,8 +782,10 @@ export function registerSunbirdCloudDirect<Baseline>(
     }
 
     async function receive(current: Session) {
+        const active = () => current.rememberedProfile ? ownsRememberedProfile(current) : isCurrent(current);
+        if (!active()) return;
         const { entries } = await current.cloud.getManifest();
-        if (!isCurrent(current)) return;
+        if (!active()) return;
 
         let success = true;
         const settingsEntry = entries.find(entry => entry.key === "settings");
@@ -803,7 +806,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
         }
 
-        if (isCurrent(current) && current.themeFollow) {
+        if (active() && current.themeFollow) {
             try { await applyAutomaticTheme(current, settingsEntry); }
             catch (error) {
                 if (isUnauthorized(error)) throw error;
@@ -811,9 +814,7 @@ export function registerSunbirdCloudDirect<Baseline>(
             }
         }
 
-        if (isCurrent(current) && current.css) {
-            const active = () => isCurrent(current)
-                && (!(current.cssCheckpoint || (!current.settings && current.rememberedProfile)) || ownsRememberedProfile(current));
+        if (current.css && active()) {
             try { await current.css(current.cloud, current.crypto, cssEntry, current.nonceSource, active, undefined, current.cssCheckpoint); }
             catch (error) {
                 if (isUnauthorized(error)) throw error;
@@ -830,6 +831,11 @@ export function registerSunbirdCloudDirect<Baseline>(
             let result: AutomaticCheck | undefined;
             try {
                 result = await receive(current);
+                if (isCurrent(current) && current.rememberedProfile && !ownsRememberedProfile(current)) {
+                    stop();
+                    status("L’association Cloud a changé. La synchronisation est arrêtée.");
+                    return;
+                }
             } catch (error) {
                 if (!isCurrent(current)) return;
                 if (isUnauthorized(error)) {

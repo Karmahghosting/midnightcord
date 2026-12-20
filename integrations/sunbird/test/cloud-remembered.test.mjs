@@ -228,7 +228,7 @@ test("pausing a protected profile preserves its latest checkpoints and prevents 
 });
 
 function fixture(storage, firstAccount = owner, loadGate, {
-    signedMode = "receive", themes, remote = entry, includeQuickCss = false, strictForeground = false, cachedAccount
+    signedMode = "receive", themes, remote = entry, includeQuickCss = false, strictForeground = false, cachedAccount, waitForSettings
 } = {}) {
     const commands = new Map();
     const requests = [];
@@ -298,6 +298,7 @@ function fixture(storage, firstAccount = owner, loadGate, {
                 schema: 1, entries: [remote, ...(includeQuickCss ? [{ ...remote, key: "quickCss" }] : [])]
             } : { ...payload, entry: remote };
             assert.ok([manifestPath, itemPath].includes(route.pathname));
+            if (route.pathname === itemPath) await waitForSettings?.();
             return { status: 200, ok: true, text: () => JSON.stringify(response) };
         },
         sleep() { return new Promise(() => {}); },
@@ -1150,6 +1151,85 @@ test("native Cloud settings report an interrupted automatic check and retry imme
     assert.doesNotMatch(JSON.stringify([f.prompts, f.toasts]), /mcc1-|Bearer /);
 });
 
+test("a resumed receive discards in-flight settings when its protected association changes", async t => {
+    const profile = { mode: "receive", protectedKey: blob };
+    for (const [change, next] of [
+        ["pause", { ...profile, paused: true }], ["unlink", undefined], ["replacement", { ...profile, protectedKey: "ff" }]
+    ]) await t.test(change, async t => {
+        const storage = memory([[profileKey(owner), profile]]);
+        const pending = Promise.withResolvers();
+        const f = fixture(storage, owner, undefined, { strictForeground: true, waitForSettings: () => pending.promise });
+        t.after(f.unload);
+        await pause();
+        assert.deepEqual(f.requests, [manifestPath, itemPath]);
+        assert.equal(f.settings.unitConverterUnits, "imperial");
+        if (next) storage.set(profileKey(owner), next);
+        else storage.delete(profileKey(owner));
+        pending.resolve();
+        await pause();
+        assert.equal(f.settings.unitConverterUnits, "imperial");
+        assert.deepEqual(storage.get(profileKey(owner)), next);
+        assert.equal(f.gifTeamsAccess.get(owner), undefined);
+        assert.deepEqual(f.requests, [manifestPath, itemPath]);
+    });
+});
+
+test("the combined receive mode discards QuickCSS if the profile is paused during download", async t => {
+    const profile = { mode: "css", protectedKey: blob };
+    const storage = memory([[profileKey(owner), profile]]);
+    const cssPath = "/v1/cloud/data/quickCss";
+    const bytes = await cloudCrypto.encryptCloudPayload(cloudKey, "body { color: red; }");
+    const checksum = await cloudCrypto.checksumBytes(bytes);
+    const css = { ...entry, key: "quickCss", size: bytes.length, checksum, etag: '"1-' + checksum + '"' };
+    const writes = [];
+    const pending = Promise.withResolvers();
+    const f = nativeRecovery(t, undefined, storage, {
+        themes: {
+            supported: () => true,
+            quickCss: () => "body { color: blue; }",
+            setQuickCss(value) { writes.push(value); return true; }
+        },
+        async respond(path, response) {
+            if (path === cssPath) await pending.promise;
+            const body = path === manifestPath ? { schema: 1, entries: [css] } : { entry: css, data: Buffer.from(bytes).toString("base64url") };
+            return { ...response, text: () => JSON.stringify(body) };
+        }
+    });
+    f.allowUnlock();
+    await f.direct.resumeOnStartup();
+    await pause();
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, cssPath]);
+    storage.set(profileKey(owner), { ...profile, paused: true });
+    pending.resolve();
+    await pause();
+    assert.deepEqual(writes, []);
+    assert.equal(f.direct.isActive(), false);
+    assert.deepEqual(storage.get(profileKey(owner)), { ...profile, paused: true });
+});
+
+test("a paused bidirectional profile stops before the next automatic manifest request", async t => {
+    const wake = Promise.withResolvers();
+    const delays = [];
+    const f = nativeRecovery(t, undefined, undefined, {
+        sleep(ms) {
+            delays.push(ms);
+            return delays.length === 1 ? wake.promise : new Promise(() => {});
+        }
+    });
+    f.allowUnlock();
+    await f.direct.resumeOnStartup();
+    await pause();
+    assert.deepEqual(delays, [60_000]);
+    const paused = { ...f.stored, paused: true };
+    f.storage.set(profileKey(owner), paused);
+    wake.resolve();
+    await pause();
+    assert.deepEqual(f.requests.map(({ path }) => path), [manifestPath, itemPath]);
+    assert.deepEqual(delays, [60_000]);
+    assert.equal(f.direct.isActive(), false);
+    assert.deepEqual(f.storage.get(profileKey(owner)), paused);
+});
+
 test("an immediate native Cloud check reuses the active poll and reports only for the same foreground account", async t => {
     for (const change of ["same account", "switch during request", "switch before selection", "replacement profile"]) {
         await t.test(change, async t => {
@@ -1181,7 +1261,8 @@ test("an immediate native Cloud check reuses the active poll and reports only fo
             if (change === "same account") assert.equal(f.toasts.at(-1), "Vérification Cloud terminée.");
             else assert.doesNotMatch(f.toasts.join("\n"), /Vérification Cloud terminée/);
             assert.deepEqual(f.requests.map(({ path }) => path),
-                change.startsWith("switch") ? [manifestPath] : [manifestPath, itemPath]);
+                change === "same account" ? [manifestPath, itemPath] : [manifestPath]);
+            if (change === "replacement profile") assert.equal(f.direct.isActive(), false);
             assert.deepEqual(f.storage.get(profileKey(owner)), change === "replacement profile" ? replacement : f.stored);
             assert.equal(f.storage.get(profileKey(other)), undefined);
         });
