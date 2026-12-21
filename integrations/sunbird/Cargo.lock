@@ -264,6 +264,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-double-emoji"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+ "unicode-properties",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "midnightcord-emoji-aliases"
 version = "0.1.0"
 dependencies = [

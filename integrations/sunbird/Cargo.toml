@@ -67,6 +67,7 @@ members = [
     "spotify-activity-toggle",
     "better-activities",
     "rpc-editor",
+    "double-emoji",
     "sticker-blocker",
     "streaming-codec-disabler",
     "timestamp-picker",

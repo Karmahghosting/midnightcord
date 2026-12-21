@@ -1,0 +1,17 @@
+[package]
+name = "midnightcord-double-emoji"
+description = "Midnightcord DoubleEmoji for Sunbird"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
+unicode-segmentation = "1.13.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sunbird-sdk = { git = "https://github.com/Karmahghosting/sunbird.git", rev = "b1e040ffc2a6f100bb7d7a3d2fabfb60a156d5bc" }
