@@ -31,17 +31,19 @@ export class DiscordApiServer {
     private token = "";
     private port = 0;
     private writes = false;
+    private mcpWrites = false;
     private requests: number[] = [];
     private listening = false;
     private cancelStart?: () => void;
 
     constructor(private options: { requestTimeoutMs?: number; pollTimeoutMs?: number; maxPending?: number; rateLimit?: number; heartbeatMs?: number; } = {}) { }
 
-    async start(port: number, token: string, allowWrites: boolean): Promise<number> {
+    async start(port: number, token: string, allowWrites: boolean, allowMcpWrites = false): Promise<number> {
         this.stop();
         if (!Number.isInteger(port) || port < 0 || port > 65535 || !/^[a-f\d]{64}$/.test(token)) throw new Error("invalid-bridge-config");
         this.token = token;
         this.writes = allowWrites === true;
+        this.mcpWrites = allowMcpWrites === true;
         const { epoch } = this;
         const server = createServer((request, response) => { void this.handle(request, response).catch(() => this.json(response, 500, { error: "bridge-internal-error" })); });
         this.server = server;
@@ -80,11 +82,13 @@ export class DiscordApiServer {
     }
 
     status() {
-        return { running: this.listening, port: this.port, allowWrites: this.writes, pendingRequests: this.queue.length, activeResponses: this.pending.size, sseClients: this.events.size };
+        return { running: this.listening, port: this.port, allowWrites: this.writes, allowMcpWrites: this.mcpWrites, pendingRequests: this.queue.length, activeResponses: this.pending.size, sseClients: this.events.size };
     }
 
     stop() {
         this.epoch++;
+        this.writes = false;
+        this.mcpWrites = false;
         this.cancelStart?.();
         this.cancelStart = undefined;
         this.listening = false;
@@ -176,12 +180,14 @@ export class DiscordApiServer {
         return true;
     }
 
-    private execute(input: RequestInput, response: ServerResponse, epoch: number): Promise<BridgeResponse> {
+    private execute(input: RequestInput, response: ServerResponse, epoch: number, mcp = false): Promise<BridgeResponse> {
         if (!this.listening || epoch !== this.epoch || response.destroyed) return Promise.resolve({ status: 503, body: { error: "bridge-request-cancelled" } });
-        if (!METHODS.has(input.method) || !/^\/api\/[a-zA-Z0-9_\-/]+$/.test(input.path)) return Promise.resolve({ status: 400, body: { error: "invalid-api-route" } });
-        if (input.method !== "GET" && !this.writes) return Promise.resolve({ status: 403, body: { error: "bridge-writes-disabled" } });
+        const reaction = mcp && (input.method === "PUT" || input.method === "DELETE") && /^\/api\/channels\/\d{17,20}\/messages\/\d{17,20}\/reactions\/@me$/.test(input.path);
+        if (!METHODS.has(input.method) || (!reaction && !/^\/api\/[a-zA-Z0-9_\-/]+$/.test(input.path))) return Promise.resolve({ status: 400, body: { error: "invalid-api-route" } });
+        const canWrite = (mcp && this.mcpWrites) || (this.writes && input.method === "POST");
+        if (input.method !== "GET" && !canWrite) return Promise.resolve({ status: 403, body: { error: "bridge-writes-disabled" } });
         if (this.pending.size >= (this.options.maxPending ?? 32)) return Promise.resolve({ status: 429, body: { error: "bridge-queue-full" } });
-        const request: BridgeRequest = { id: randomUUID(), method: input.method, path: input.path, body: input.body ?? {}, query: input.query ?? {}, expiresAt: Date.now() + (this.options.requestTimeoutMs ?? 20_000) };
+        const request: BridgeRequest = { id: randomUUID(), method: input.method, path: input.path, body: input.body ?? {}, query: input.query ?? {}, expiresAt: Date.now() + (this.options.requestTimeoutMs ?? 20_000), ...(mcp && { mcp: true }) };
         return new Promise(resolve => {
             const closed = () => this.complete(request.id, { status: 499, body: { error: "bridge-client-disconnected" } });
             const timer = setTimeout(() => this.complete(request.id, { status: 504, body: { error: "bridge-request-expired" } }), this.options.requestTimeoutMs ?? 20_000);
@@ -260,7 +266,7 @@ export class DiscordApiServer {
         }
         if (!this.listening || epoch !== this.epoch || response.destroyed) return;
         if (url.pathname === "/mcp") {
-            const result = await handleMcp(body, input => this.execute(input, response, epoch), this.writes);
+            const result = await handleMcp(body, input => this.execute(input, response, epoch, true), this.writes, this.mcpWrites);
             if (result === null) { if (!response.destroyed) { response.writeHead(202, { "Cache-Control": "no-store" }); response.end(); } }
             else this.json(response, 200, result);
             return;

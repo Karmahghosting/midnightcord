@@ -17,11 +17,14 @@ Au premier démarrage, aucun serveur et aucun salon ne sont autorisés. Les para
 | `allowedGuildIds` | Liste vide | Autorise les salons accessibles des serveurs choisis. |
 | `allowedChannelIds` | Liste vide | Autorise des salons précis, notamment les messages privés. |
 | `allowAllGuilds` | Désactivé | Autorise tous les serveurs accessibles au compte ; les messages privés restent soumis à leur propre liste. |
-| `allowWrites` | Désactivé | Autorise l'envoi de texte dans le périmètre choisi. |
+| `allowWrites` | Désactivé | Autorise les envois et les réponses via REST et MCP. |
+| **Activer l’écriture MCP** (`allowMcpWrites`) | Désactivé | Autorise les envois, les réponses, la modification de tes messages et la gestion de tes réactions via MCP. |
 
 Pour n'exposer qu'un salon d'un serveur, ajoute son identifiant à `allowedChannelIds` sans autoriser tout le serveur. Un salon de messages privés (MP) doit toujours être autorisé explicitement par son identifiant. Chaque liste de périmètre accepte au maximum 200 identifiants. Les permissions choisies s'appliquent à l'API, aux outils MCP et aux événements.
 
-La lecture est suffisante pour résumer un salon, retrouver un message ou consulter l'activité. Active les écritures seulement si tu veux également permettre à ton client ou script d'envoyer des messages **en ton nom**. Garde les confirmations d'outils de ton client IA activées. Les outils n'autorisent pas la suppression de messages, la modération ou l'accès arbitraire au compte.
+Pour écrire depuis ton IA, clique sur **Activer l’écriture MCP** dans le panneau DiscordBridge. Laisse `allowWrites` désactivé si tu veux que les routes REST `/api/*` restent en lecture seule. La clé du pont donne aussi accès à `/mcp`, y compris aux outils d’écriture autorisés. Ne la communique qu’à des clients de confiance et garde les confirmations d’outils activées.
+
+Pour revenir en lecture seule, désactive les deux options. Si tu conserves `allowWrites`, MCP pourra toujours envoyer des messages et répondre. Une mise à jour ne donne aucun droit supplémentaire aux anciennes configurations. Aucun outil ne permet la suppression de messages ni la modération.
 
 ## Connecter Claude Desktop ou un autre client MCP
 
@@ -62,7 +65,12 @@ Un client compatible HTTP peut aussi utiliser `POST http://127.0.0.1:<port>/mcp`
 | `read_message` | Lire un message précis. |
 | `search_messages` | Rechercher du texte dans un salon autorisé. |
 | `list_dms` | Lister les salons privés explicitement autorisés. |
-| `send_message` | Envoyer un texte, éventuellement en réponse à un message. Visible uniquement lorsque les écritures sont activées. |
+| `send_message` | Envoyer un texte avec `channel_id` et `content`. Ajoute `reply: { "message_id": "…" }` pour répondre. Disponible avec l’une ou l’autre autorisation d’écriture. |
+| `edit_message` | Modifier ton propre texte avec `channel_id`, `message_id` et `content`. Les fichiers sont conservés. |
+| `add_reaction` | Réagir avec `channel_id`, `message_id` et `emoji`, par exemple `👍` ou `nom:123456789012345678`. |
+| `remove_reaction` | Retirer uniquement ta réaction avec les mêmes arguments. |
+
+Les trois derniers outils exigent **Activer l’écriture MCP**. Les envois et modifications désactivent les notifications de mention, y compris pour l’auteur du message cité.
 
 Les identifiants sont des chaînes de 17 à 20 chiffres. La lecture utilise 25 messages par défaut, avec un maximum de 50 par requête. Les recherches acceptent 1 à 200 caractères et l'envoi de texte 1 à 2 000 caractères. Les arguments supplémentaires et les routes arbitraires sont refusés.
 
@@ -83,7 +91,7 @@ Toutes les routes exigent la même clé Bearer. Le service écoute uniquement su
 | GET | `/api/channels/:channelId/messages/:messageId` | Un message. |
 | GET | `/api/channels/:channelId/search` | Recherche ; paramètres `content` et `limit`. |
 | GET | `/api/dms` | Salons privés autorisés. |
-| POST | `/api/channels/:channelId/messages` | Envoi d'un texte si les écritures sont activées. |
+| POST | `/api/channels/:channelId/messages` | Envoi d’un texte si `allowWrites` est activé. |
 | GET | `/api/events` | Flux SSE d'événements dans le périmètre autorisé. |
 | POST | `/mcp` | Messages JSON-RPC MCP. |
 
@@ -105,7 +113,7 @@ La clé est renouvelée au démarrage du pont ; le bouton **Renouveler la clé**
 
 - **Connexion impossible** : garde Discord ouvert et connecté, vérifie que DiscordBridge est démarré, puis recopie la configuration MCP si le répertoire de données a changé.
 - **Liste vide ou accès refusé** : ajoute les identifiants nécessaires au périmètre. Autoriser un serveur ne donne pas accès aux messages privés.
-- **`send_message` absent** : les écritures sont désactivées. Après modification, reconnecte le client MCP pour actualiser sa liste d'outils.
+- **Outils d’écriture absents**. Vérifie le mode affiché dans DiscordBridge. Dès la v1.32.6, le connecteur stdio avertit le client d’un changement de liste. Reconnecte le client si tu utilisais déjà le connecteur avant cette mise à jour ou si la liste reste inchangée. En HTTP direct, récupère la nouvelle clé après un changement de permission et relance `tools/list`.
 - **Ancienne clé refusée** : récupère la nouvelle clé pour ton script HTTP. Le connecteur stdio fourni la relit automatiquement.
 - **Délai dépassé** : la requête peut avoir échoué avant ou après son traitement. Vérifie le salon avant de répéter un envoi.
 

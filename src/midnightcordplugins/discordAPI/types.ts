@@ -5,6 +5,8 @@
  */
 
 export interface BridgeRequest {
+    /** Set by the native MCP dispatcher, never copied from HTTP input. */
+    mcp?: boolean;
     id: string;
     method: string;
     path: string;
@@ -24,4 +26,5 @@ export interface BridgePolicy {
     allowedGuildIds: string[];
     allowedChannelIds: string[];
     allowWrites: boolean;
+    allowMcpWrites?: boolean;
 }

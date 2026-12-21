@@ -1,11 +1,13 @@
 /* Full bridge wiring with mocked Discord stores/REST, real IPC handlers and loopback HTTP. SPDX-License-Identifier: GPL-3.0-or-later */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -16,7 +18,7 @@ import { build } from "esbuild";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
 const ids = { me: "111111111111111111", other: "111111111111111112", guild: "211111111111111111", foreign: "211111111111111112", channel: "311111111111111111", otherChannel: "311111111111111112", dm: "311111111111111113", message: "411111111111111111" };
-const bits = { VIEW_CHANNEL: 1n, READ_MESSAGE_HISTORY: 2n, SEND_MESSAGES: 4n, SEND_MESSAGES_IN_THREADS: 8n };
+const bits = { VIEW_CHANNEL: 1n, READ_MESSAGE_HISTORY: 2n, SEND_MESSAGES: 4n, SEND_MESSAGES_IN_THREADS: 8n, ADD_REACTIONS: 16n };
 const message = (changes = {}) => ({ id: ids.message, channel_id: ids.channel, content: "Hello from a mock", author: { id: ids.other, username: "Friend", token: "never-export-this", email: "private@example.test" }, timestamp: "2026-10-24T00:00:00Z", ...changes });
 async function until(predicate) {
     for (let attempt = 0; attempt < 300; attempt++) { if (await predicate()) return; await delay(5); }
@@ -50,7 +52,7 @@ async function fixture(t, settings = {}) {
     const guilds = { [ids.guild]: { id: ids.guild, name: "Approved" }, [ids.foreign]: { id: ids.foreign, name: "Private project" } };
     const channels = { [ids.channel]: { id: ids.channel, guild_id: ids.guild, name: "general", type: 0 }, [ids.otherChannel]: { id: ids.otherChannel, guild_id: ids.foreign, name: "secret", type: 0 }, [ids.dm]: { id: ids.dm, type: 1 } };
     const common = {
-        React: { createElement: () => null }, useEffect: () => {}, useState: () => {},
+        React: { createElement: (type, props, ...children) => ({ type, props, children }) }, useEffect: () => {}, useState: initial => [initial, () => {}],
         UserStore: { getCurrentUser: () => state.account ? { id: state.account, username: "Owner" } : undefined },
         SelectedChannelStore: { getChannelId: () => ids.channel }, SelectedGuildStore: { getGuildId: () => ids.guild },
         GuildStore: { getGuilds: () => guilds, getGuild: id => guilds[id] },
@@ -61,8 +63,15 @@ async function fixture(t, settings = {}) {
             get: async options => {
                 state.calls.push({ method: "GET", ...options });
                 if (state.hold) await state.hold;
-                return { body: options.url.endsWith("/messages") ? [message(), message({ id: "411111111111111112", channel_id: ids.otherChannel })] : message() };
+                const author = state.ownMessage ? { id: state.account, username: "Owner" } : message().author;
+                return { body: options.url.endsWith("/messages") ? [message(), message({ id: "411111111111111112", channel_id: ids.otherChannel })] : message({ author }) };
             },
+            patch: async options => {
+                state.calls.push({ method: "PATCH", ...options });
+                return { body: message({ content: options.body.content, author: { id: state.account, username: "Owner" } }) };
+            },
+            put: async options => { state.calls.push({ method: "PUT", ...options }); return { status: 204 }; },
+            del: async options => { state.calls.push({ method: "DELETE", ...options }); return { status: 204 }; },
             post: async options => { state.calls.push({ method: "POST", ...options }); state.posted.push(options); return { body: message({ content: options.body.content, author: { id: state.account, username: "Owner" } }) }; }
         }
     };
@@ -141,6 +150,103 @@ test("renderer to native HTTP and MCP wiring enforces channel scope and sanitize
     assert.equal(f.state.maxPolls, 1);
     assert.equal((await call(f, `/api/channels/${ids.channel}/messages`, "POST", { content: "must not send" })).status, 403);
     assert.equal(f.state.posted.length, 0);
+});
+
+test("MCP writes reach the renderer without expanding plain HTTP access", async t => {
+    const f = await fixture(t, { allowMcpWrites: true });
+    const target = { channel_id: ids.channel, message_id: ids.message };
+    const invoke = async (name, args) => {
+        const { body } = await call(f, "/mcp", "POST", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+        assert.ok(body.result, JSON.stringify(body.error));
+        return JSON.parse(body.result.content[0].text);
+    };
+    assert.equal((await call(f, "/api/status")).body.readOnly, true);
+    assert.equal((await invoke("get_status", {})).data.readOnly, false);
+    const path = "/api/channels/" + ids.channel + "/messages";
+    assert.equal((await call(f, path + "?mcp=true", "POST", { content: "no", mcp: true })).status, 403);
+    assert.equal((await invoke("send_message", { channel_id: ids.otherChannel, content: "no" })).status, 403);
+    assert.equal((await invoke("send_message", { channel_id: ids.channel, content: "reply", reply: { message_id: ids.message } })).status, 200);
+    assert.equal(f.state.posted[0].body.message_reference.message_id, ids.message);
+    assert.equal((await invoke("edit_message", { ...target, content: "not mine" })).status, 403);
+    f.state.ownMessage = true;
+    assert.equal((await invoke("edit_message", { ...target, content: "updated" })).data.message.content, "updated");
+    assert.equal((await invoke("add_reaction", { ...target, emoji: "👍" })).data.added, true);
+    assert.equal((await invoke("remove_reaction", { ...target, emoji: "👍" })).data.added, false);
+    assert.deepEqual(f.state.calls.map(c => c.method).filter(method => method !== "GET"), ["POST", "PATCH", "PUT", "DELETE"]);
+    assert.ok(f.state.calls.at(-1).url.endsWith("/reactions/%F0%9F%91%8D/@me"));
+});
+
+test("revoking MCP write access during a lookup cancels the edit and prevents replay", async t => {
+    const f = await fixture(t, { allowMcpWrites: true });
+    f.state.ownMessage = true;
+    const request = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "edit_message", arguments: { channel_id: ids.channel, message_id: ids.message, content: "cancelled" } } };
+    let release;
+    f.state.hold = new Promise(resolve => { release = resolve; });
+    const pending = call(f, "/mcp", "POST", request).catch(error => error);
+    await until(() => f.state.calls.length === 1);
+    f.plugin.settings.store.allowMcpWrites = false;
+    release();
+    await pending;
+    await until(() => {
+        const status = f.native.getStatus(f.event);
+        return status.running && !status.preparing && !status.allowMcpWrites;
+    });
+    assert.equal((await call(f, "/mcp", "POST", request)).body.error.code, -32602);
+    assert.deepEqual(f.state.calls.map(c => c.method), ["GET"]);
+});
+
+function clickPanelButton(plugin, text) {
+    function find(node) {
+        if (node?.props?.onClick && node.children.includes(text)) return node.props;
+        return node?.children?.map(find).find(Boolean);
+    }
+    const button = find(plugin.settingsAboutComponent());
+    assert.ok(button && !button.disabled, "Missing or disabled " + text);
+    button.onClick();
+}
+
+test("generated stdio client follows permission changes and key rotation without restarting", { timeout: 12000 }, async t => {
+    const f = await fixture(t);
+    const { args } = f.connection().mcpConfig.mcpServers.midnightcord;
+    const child = spawn(process.execPath, args, { windowsHide: true });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    t.after(() => { child.stdin.end(); child.kill(); });
+    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+    async function read() {
+        const { done, value } = await lines.next();
+        assert.equal(done, false, "adapter closed unexpectedly");
+        return JSON.parse(value);
+    }
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+    assert.equal((await read()).result.capabilities.tools.listChanged, true);
+    send({ method: "notifications/initialized" });
+    send({ id: 2, method: "tools/list" });
+    assert.equal((await read()).result.tools.length, 8);
+    clickPanelButton(f.plugin, "Activer l’écriture MCP");
+    assert.equal((await read()).method, "notifications/tools/list_changed");
+    send({ id: 3, method: "tools/list" });
+    assert.equal((await read()).result.tools.length, 12);
+    await f.native.rotateKey(f.event);
+    send({ id: 4, method: "tools/call", params: { name: "send_message", arguments: { channel_id: ids.channel, content: "local test" } } });
+    assert.equal((await read()).result.isError, false);
+    assert.equal(f.state.posted.length, 1);
+    clickPanelButton(f.plugin, "Repasser en lecture seule");
+    assert.equal((await read()).method, "notifications/tools/list_changed");
+    send({ id: 5, method: "tools/list" });
+    assert.equal((await read()).result.tools.length, 8);
+});
+
+test("the panel can return MCP to an existing send-only grant", async t => {
+    const f = await fixture(t, { allowWrites: true, allowMcpWrites: true });
+    const oldKey = f.connection().apiKey;
+    clickPanelButton(f.plugin, "Limiter MCP à l’envoi");
+    await until(() => {
+        const status = f.native.getStatus(f.event);
+        return status.running && !status.preparing && f.connection().apiKey !== oldKey;
+    });
+    const { body } = await call(f, "/mcp", "POST", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    assert.deepEqual(body.result.tools.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name), ["send_message"]);
+    assert.equal((await call(f, "/api/status")).body.readOnly, false);
 });
 
 test("SSE passes only authorized channel events and reacts to permission revocation", async t => {

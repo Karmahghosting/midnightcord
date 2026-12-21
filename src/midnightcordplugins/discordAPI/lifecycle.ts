@@ -7,7 +7,7 @@
 import type { BridgePolicy, BridgeReply, BridgeRequest } from "./types";
 
 interface Transport {
-    startServer(config: { port: number; accountId: string; allowWrites: boolean; }): Promise<unknown>;
+    startServer(config: { port: number; accountId: string; allowWrites: boolean; allowMcpWrites?: boolean; }): Promise<unknown>;
     stopServer(): Promise<unknown>;
     nextRequest(): Promise<BridgeRequest | null>;
     isRequestActive(id: string): Promise<boolean>;
@@ -73,7 +73,7 @@ export class BridgeLifecycle {
                 if (epoch !== this.generation || !this.enabled || this.paused || !this.account) return;
                 const { port, policy } = this.deps.config();
                 if (policy.accountId !== this.account || this.deps.account() !== this.account) return;
-                await api.startServer({ port, accountId: this.account, allowWrites: policy.allowWrites });
+                await api.startServer({ port, accountId: this.account, allowWrites: policy.allowWrites, allowMcpWrites: policy.allowMcpWrites === true });
                 if (epoch !== this.generation || this.deps.account() !== this.account) {
                     await api.stopServer();
                     return;

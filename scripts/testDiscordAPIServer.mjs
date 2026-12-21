@@ -270,6 +270,7 @@ test("native IPC only exposes guarded functions and creates credentials on expli
     }
     assert.throws(() => f.native.getStatus({ ...f.event, senderFrame: { url: "https://discord.com/" } }), /unauthorized-origin/);
     await assert.rejects(f.native.startServer(f.event, { port: 0, accountId: "12345678901234567", allowWrites: false }), /invalid-config/);
+    await assert.rejects(f.native.startServer(f.event, { port: f.port, accountId: "12345678901234567", allowWrites: false, allowMcpWrites: "true" }), /invalid-config/);
     const started = await f.native.startServer(f.event, { port: f.port, accountId: "12345678901234567", allowWrites: false });
     assert.equal(started.running, true);
     const connection = f.native.getConnection(f.event);

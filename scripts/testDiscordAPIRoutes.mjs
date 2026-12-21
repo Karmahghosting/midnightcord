@@ -17,7 +17,7 @@ const ids = {
     dm: "311111111111111114", privateDm: "311111111111111115", noHistory: "311111111111111116", thread: "311111111111111117",
     message: "411111111111111111", second: "411111111111111112", third: "411111111111111113"
 };
-const bits = { VIEW_CHANNEL: 1n, READ_MESSAGE_HISTORY: 2n, SEND_MESSAGES: 4n, SEND_MESSAGES_IN_THREADS: 8n };
+const bits = { VIEW_CHANNEL: 1n, READ_MESSAGE_HISTORY: 2n, SEND_MESSAGES: 4n, SEND_MESSAGES_IN_THREADS: 8n, ADD_REACTIONS: 16n };
 const { code } = transformSync(readFileSync(new URL("../src/midnightcordplugins/discordAPI/api.ts", import.meta.url), "utf8"), { loader: "ts", format: "cjs" });
 const plain = value => JSON.parse(JSON.stringify(value));
 const message = (extra = {}) => ({ id: ids.message, channel_id: ids.visible, author: { id: ids.other, username: "Alice", email: "private", token: "secret" }, content: "Hello", timestamp: "2026-10-24T10:00:00Z", ...extra });
@@ -53,6 +53,19 @@ function fixture(overrides = {}) {
                 state.calls.push({ method: "POST", ...options });
                 if (state.post) return state.post(options);
                 return { body: message({ content: options.body.content, author: { id: ids.me, username: "Owner" } }) };
+            },
+            patch: async options => {
+                state.calls.push({ method: "PATCH", ...options });
+                if (state.patch) return state.patch(options);
+                return { body: message({ content: options.body.content, author: { id: ids.me }, attachments: [{ url: "private" }] }) };
+            },
+            put: async options => {
+                state.calls.push({ method: "PUT", ...options });
+                return state.react ? state.react(options) : { status: 204 };
+            },
+            del: async options => {
+                state.calls.push({ method: "DELETE", ...options });
+                return state.react ? state.react(options) : { status: 204 };
             }
         }
     };
@@ -265,6 +278,155 @@ test("writes default to disabled and only explicitly enabled writes send message
     f.policy.allowWrites = true;
     assert.equal((await f.run(`/api/channels/${ids.visible}/messages`, input)).status, 200);
     assert.deepEqual(plain(f.state.calls[0].body.allowed_mentions), { parse: [], replied_user: false });
+});
+
+const target = `/api/channels/${ids.visible}/messages/${ids.message}`;
+const reaction = `${target}/reactions/@me`;
+const editRequest = { mcp: true, method: "PATCH", body: { content: "@everyone <@111111111111111112>" } };
+const addRequest = { mcp: true, method: "PUT", body: { emoji: "👍" } };
+const removeRequest = { ...addRequest, method: "DELETE" };
+const mutations = [[target, editRequest], [reaction, addRequest], [reaction, removeRequest]];
+
+test("MCP send and status use the transport grant without enabling HTTP writes", async () => {
+    const f = fixture();
+    const path = `/api/channels/${ids.visible}/messages`;
+    const send = { method: "POST", body: { content: "ok" } };
+    assert.equal((await f.run("/api/status", { mcp: true })).body.readOnly, true);
+    f.policy.allowMcpWrites = true;
+    assert.equal((await f.run("/api/status")).body.readOnly, true);
+    assert.equal((await f.run("/api/status", { mcp: true })).body.readOnly, false);
+    assert.equal((await f.run(path, send)).status, 403);
+    assert.equal((await f.run(path, { ...send, mcp: true })).status, 200);
+    assert.deepEqual(plain(f.state.calls[0].body.allowed_mentions), { parse: [], replied_user: false });
+    f.policy.allowMcpWrites = false;
+    f.policy.allowWrites = true;
+    assert.equal((await f.run("/api/status")).body.readOnly, false);
+    assert.equal((await f.run(path, { ...send, mcp: true })).status, 200);
+});
+
+test("only explicit MCP write access permits edits and reactions, never message deletion", async () => {
+    const f = fixture();
+    f.policy.allowWrites = true;
+    for (const [path, req] of mutations) {
+        for (const [mcp, enabled] of [[true, false], [true, "true"], [undefined, true], ["true", true], [false, true]]) {
+            f.policy.allowMcpWrites = enabled;
+            assert.equal((await f.run(path, { ...req, mcp })).status, 403);
+        }
+    }
+    for (const [path, req] of [[target, removeRequest], [target, addRequest], [reaction, editRequest], [reaction, {}]]) {
+        assert.equal((await f.run(path, req)).status, 405);
+    }
+    assert.equal((await f.run(reaction.replace("@me", ids.other), removeRequest)).status, 404);
+    assert.equal(f.state.calls.length, 0);
+});
+
+test("MCP edits only the authenticated user's text and leaves files in place without pings", async () => {
+    const f = fixture({ get: async () => ({ body: message({ type: 19, author: { id: ids.me }, attachments: [{ url: "private" }] }) }) });
+    f.policy.allowMcpWrites = true;
+    const result = await f.run(target, editRequest);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.message.attachment_count, 1);
+    assert.equal(result.body.message.content, editRequest.body.content);
+    assert.equal(JSON.stringify(result).includes("private"), false);
+    const url = target.slice(4);
+    assert.deepEqual(plain(f.state.calls), [
+        { method: "GET", url },
+        { method: "PATCH", url, body: { content: editRequest.body.content, allowed_mentions: { parse: [], replied_user: false } } }
+    ]);
+    for (const extra of [{}, { author: null }, { author: { id: ids.me }, webhook_id: ids.other }, { author: { id: ids.me }, type: 7 }]) {
+        f.state.get = async () => ({ body: message(extra) });
+        assert.equal((await f.run(target, editRequest)).status, 403);
+    }
+    assert.equal(f.state.calls.filter(call => call.method === "PATCH").length, 1);
+});
+
+test("MCP rejects malformed text, emoji, paths and unexpected options before contacting Discord", async () => {
+    const f = fixture();
+    f.policy.allowMcpWrites = true;
+    for (const body of [{ content: " " }, { content: "x".repeat(2001) }, { content: "ok", attachments: [] }, { content: "ok", allowed_mentions: {} }, { content: "ok", reply: {} }]) {
+        assert.equal((await f.run(target, { ...editRequest, body })).status, 400);
+    }
+    for (const emoji of [null, 1, "", "🚀🚀", "a", "👍/../", "%2F", "#", "x:1", "éé:" + ids.other, "a".repeat(33) + ":" + ids.other, "👍".repeat(33), "\uD800"]) {
+        assert.equal((await f.run(reaction, { ...addRequest, body: { emoji } })).status, 400);
+    }
+    assert.equal((await f.run(reaction, { ...removeRequest, body: { emoji: "😇", user_id: ids.other } })).status, 400);
+    assert.equal((await f.run(reaction.replace(ids.message, "%2E%2E"), addRequest)).status, 400);
+    assert.equal((await f.run(reaction, { ...addRequest, query: { emoji: "🚀" } })).status, 400);
+    assert.equal(f.state.calls.length, 0);
+});
+
+test("MCP targets only @me with a single encoded Unicode or custom reaction", async () => {
+    const f = fixture();
+    f.policy.allowMcpWrites = true;
+    for (const emoji of ["👩🏽‍💻", "🇫🇷", "#️⃣", "*️⃣", "❤️", "👍", `wave_1:${ids.second}`]) {
+        for (const req of [addRequest, removeRequest]) {
+            const result = await f.run(reaction, { ...req, body: { emoji } });
+            assert.equal(result.status, 200);
+            assert.deepEqual(plain(result.body), { channel_id: ids.visible, message_id: ids.message, emoji, added: req.method === "PUT" });
+            const url = target.slice(4);
+            assert.deepEqual(plain(f.state.calls.splice(0)), [
+                { method: "GET", url },
+                { method: req.method, url: `${url}/reactions/${encodeURIComponent(emoji).replace("*", "%2A")}/@me` }
+            ]);
+        }
+    }
+});
+
+test("MCP validates history, access and channel-specific edit or reaction permissions", async () => {
+    const f = fixture();
+    f.policy.allowMcpWrites = true;
+    for (const [path, req] of mutations) {
+        for (const channel of [ids.noHistory, ids.hidden, ids.unrelated, ids.dm]) {
+            assert.equal((await f.run(path.replace(ids.visible, channel), req)).status, 403);
+        }
+    }
+    f.state.allowed.set(`${ids.thread}:${bits.SEND_MESSAGES_IN_THREADS}`, false);
+    f.state.allowed.set(`${ids.visible}:${bits.SEND_MESSAGES}`, false);
+    assert.equal((await f.run(target.replace(ids.visible, ids.thread), editRequest)).status, 403);
+    assert.equal((await f.run(target, editRequest)).status, 403);
+    assert.equal(f.state.calls.length, 0);
+    f.state.allowed.set(`${ids.visible}:${bits.ADD_REACTIONS}`, false);
+    assert.equal((await f.run(reaction, addRequest)).status, 403);
+    assert.deepEqual(f.state.calls.map(call => call.method), ["GET"]);
+    assert.equal((await f.run(reaction, removeRequest)).status, 200);
+    f.state.get = async () => ({ body: message({ reactions: [{ count: 1, emoji: { name: "👍" } }] }) });
+    assert.equal((await f.run(reaction, addRequest)).status, 200);
+});
+
+test("MCP rechecks the exact live message and active account grant before any mutation", async () => {
+    for (const [path, req] of mutations) {
+        for (const change of ["channel", "message", "deleted", "account", "history", "write", "stop"]) {
+            const f = fixture();
+            f.policy.allowMcpWrites = true;
+            f.state.get = async () => {
+                const current = message({ author: { id: ids.me } });
+                if (change === "channel") current.channel_id = ids.unrelated;
+                if (change === "message") current.id = ids.second;
+                if (change === "deleted") current.deleted = true;
+                if (change === "account") f.state.account = ids.other;
+                if (change === "history") f.state.allowed.set(`${ids.visible}:${bits.READ_MESSAGE_HISTORY}`, false);
+                if (change === "write") f.policy.allowMcpWrites = false;
+                if (change === "stop") f.state.active = false;
+                return { body: current };
+            };
+            assert.notEqual((await f.run(path, req)).status, 200);
+            assert.deepEqual(f.state.calls.map(call => call.method), ["GET"]);
+        }
+    }
+});
+
+test("MCP sanitizes failed mutations and suppresses replies on account change", async () => {
+    const f = fixture({ get: async () => ({ body: message({ author: { id: ids.me } }) }) });
+    f.policy.allowMcpWrites = true;
+    f.state.react = async () => { throw { status: 429, message: "private" }; };
+    assert.deepEqual(plain(await f.run(reaction, addRequest)), { status: 429, body: { error: "discord_rate_limited" } });
+    f.state.patch = async () => ({ body: message({ content: "private" }) });
+    assert.deepEqual(plain(await f.run(target, editRequest)), { status: 502, body: { error: "invalid_discord_response" } });
+    f.state.react = async () => {
+        f.state.account = ids.other;
+        return { status: 204 };
+    };
+    assert.equal((await f.run(reaction, removeRequest)).status, 409);
 });
 
 test("send permissions distinguish threads and prevent hidden or foreign writes", async () => {

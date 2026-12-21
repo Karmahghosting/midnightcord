@@ -80,6 +80,12 @@ function privateWrite(target: string, data: string, epoch: number) {
     return operation;
 }
 
+function connectionFile(token: string) {
+    const { port, allowMcpWrites, allowWrites } = runtime.status();
+    const toolAccess = allowMcpWrites ? "write" : allowWrites ? "send" : "read";
+    return JSON.stringify({ url: "http://127.0.0.1:" + port + "/mcp", token, toolAccess }, null, 2);
+}
+
 function connection() {
     const status = runtime.status();
     if (!status.running || !apiKey) throw new Error("discord-api-not-running");
@@ -93,9 +99,10 @@ function connection() {
     };
 }
 
-export async function startServer(event: IpcMainInvokeEvent, config: { port: number; accountId: string; allowWrites: boolean; }) {
+export async function startServer(event: IpcMainInvokeEvent, config: { port: number; accountId: string; allowWrites: boolean; allowMcpWrites?: boolean; }) {
     const id = guard(event, false);
-    if (!config || !Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 || !/^\d{17,20}$/.test(config.accountId) || typeof config.allowWrites !== "boolean") throw new Error("discord-api-invalid-config");
+    if (!config || !Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 || !/^\d{17,20}$/.test(config.accountId) || typeof config.allowWrites !== "boolean"
+        || (config.allowMcpWrites !== undefined && typeof config.allowMcpWrites !== "boolean")) throw new Error("discord-api-invalid-config");
     stop();
     ownerId = id;
     accountId = config.accountId;
@@ -107,10 +114,10 @@ export async function startServer(event: IpcMainInvokeEvent, config: { port: num
         if (epoch !== generation) throw new Error("discord-api-start-cancelled");
         await privateWrite(adapterPath, STDIO_SOURCE, epoch);
         if (epoch !== generation) throw new Error("discord-api-start-cancelled");
-        await runtime.start(config.port, key, config.allowWrites);
+        await runtime.start(config.port, key, config.allowWrites, config.allowMcpWrites);
         if (epoch !== generation) throw new Error("discord-api-start-cancelled");
         // The stable credentials path allows MCP clients to reread a rotated key.
-        await privateWrite(configPath, JSON.stringify({ url: `http://127.0.0.1:${config.port}/mcp`, token: key }, null, 2), epoch);
+        await privateWrite(configPath, connectionFile(key), epoch);
         if (epoch !== generation) throw new Error("discord-api-start-cancelled");
         apiKey = key;
         preparing = false;
@@ -136,7 +143,7 @@ export async function rotateKey(event: IpcMainInvokeEvent) {
     apiKey = key;
     runtime.rotateKey(key);
     try {
-        await privateWrite(configPath, JSON.stringify({ url: connection().mcpUrl, token: key }, null, 2), epoch);
+        await privateWrite(configPath, connectionFile(key), epoch);
         if (epoch !== generation) throw new Error("discord-api-key-rotation-cancelled");
         return connection();
     } catch (error) { if (epoch === generation) stop(); throw error; }

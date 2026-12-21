@@ -55,6 +55,49 @@ test("read-only mode lists eight strict tools and prevents sending even by a gue
     assert.match((await handleMcp(tool("send_message", { channel_id: id, content: "Hello" }), forbidden, false)).error.message, /disabled/);
 });
 
+test("full MCP writes expose four annotated tools independently of legacy sending", async () => {
+    for (const allowWrites of [false, true]) {
+        const { tools } = (await handleMcp(request("tools/list"), forbidden, allowWrites, true)).result;
+        const writes = tools.filter(item => !item.annotations.readOnlyHint);
+        assert.equal(tools.length, 12);
+        assert.deepEqual(normalize(writes.map(item => [item.name, item.annotations.destructiveHint, item.annotations.idempotentHint])), [
+            ["send_message", false, false],
+            ["edit_message", true, false],
+            ["add_reaction", false, true],
+            ["remove_reaction", true, true]
+        ]);
+        for (const item of writes) {
+            assert.equal(item.annotations.openWorldHint, true);
+            assert.equal(item.inputSchema.additionalProperties, false);
+            assert.match(item.description, /explicit user authorization/);
+        }
+    }
+});
+
+test("guessed write names and JSON-RPC notifications cannot bypass grants", async () => {
+    const target = { channel_id: id, message_id: secondId };
+    let calls = 0;
+    const execute = async () => { calls++; return { status: 200, body: {} }; };
+    for (const [name, args] of [
+        ["send_message", { channel_id: id, content: "Hi" }],
+        ["edit_message", { ...target, content: "Hi" }],
+        ["add_reaction", { ...target, emoji: "👋" }],
+        ["remove_reaction", { ...target, emoji: "👋" }]
+    ]) {
+        const call = tool(name, args);
+        for (const legacy of name === "send_message" ? [false] : [false, true]) {
+            const denied = await handleMcp(call, execute, legacy, false);
+            assert.equal(denied.error.code, -32602);
+            assert.match(denied.error.message, /disabled/);
+        }
+        assert.equal((await handleMcp(call, execute, false, "true")).error.code, -32602);
+        assert.equal((await handleMcp({ ...call, id: null }, execute, false, true)).error.code, -32600);
+        delete call.id;
+        assert.equal(await handleMcp(call, execute, true, true), null);
+    }
+    assert.equal(calls, 0);
+});
+
 test("all tools map to the fixed REST allowlist with bounded default pagination", async () => {
     const cases = [
         ["get_status", {}, { method: "GET", path: "/api/status" }],
@@ -67,11 +110,14 @@ test("all tools map to the fixed REST allowlist with bounded default pagination"
         ["read_message", { channel_id: id, message_id: secondId }, { method: "GET", path: `/api/channels/${id}/messages/${secondId}` }],
         ["search_messages", { channel_id: id, content: "réunion & demain?", limit: 10 }, { method: "GET", path: `/api/channels/${id}/search`, query: { content: "réunion & demain?", limit: "10" } }],
         ["list_dms", {}, { method: "GET", path: "/api/dms" }],
-        ["send_message", { channel_id: id, content: "Hello", reply: { message_id: secondId } }, { method: "POST", path: `/api/channels/${id}/messages`, body: { content: "Hello", reply: { message_id: secondId } } }]
+        ["send_message", { channel_id: id, content: "Hello", reply: { message_id: secondId } }, { method: "POST", path: `/api/channels/${id}/messages`, body: { content: "Hello", reply: { message_id: secondId } } }],
+        ["edit_message", { channel_id: id, message_id: secondId, content: "Updated" }, { method: "PATCH", path: `/api/channels/${id}/messages/${secondId}`, body: { content: "Updated" } }],
+        ["add_reaction", { channel_id: id, message_id: secondId, emoji: "👩🏿‍💻" }, { method: "PUT", path: `/api/channels/${id}/messages/${secondId}/reactions/@me`, body: { emoji: "👩🏿‍💻" } }],
+        ["remove_reaction", { channel_id: id, message_id: secondId, emoji: `wave:${id}` }, { method: "DELETE", path: `/api/channels/${id}/messages/${secondId}/reactions/@me`, body: { emoji: `wave:${id}` } }]
     ];
     for (const [name, args, expected] of cases) {
         let actual;
-        const response = await handleMcp(tool(name, args), async input => { actual = input; return { status: 200, body: { ok: true } }; }, true);
+        const response = await handleMcp(tool(name, args), async input => { actual = input; return { status: 200, body: { ok: true } }; }, false, true);
         assert.deepEqual(normalize(actual), expected, name);
         assert.equal(response.result.isError, false);
     }
@@ -97,12 +143,21 @@ test("tool argument validation rejects traversal, extra fields, malformed IDs an
         ["send_message", { channel_id: id, content: "hello", reply: { message_id: secondId, webhook: "bad" } }],
         ["send_message", { channel_id: id, content: "hello", embeds: [] }],
         ["send_message", { channel_id: id, content: "hello", reply: null }],
+        ["edit_message", { channel_id: id, content: "hello" }],
+        ["edit_message", { channel_id: id, message_id: secondId, content: "  " }],
+        ["edit_message", { channel_id: id, message_id: secondId, content: "x".repeat(2001) }],
+        ["edit_message", { channel_id: id, message_id: secondId, content: "hello", attachments: [] }],
+        ["edit_message", { channel_id: id, message_id: secondId, content: "hello", allowed_mentions: { parse: ["everyone"] } }],
+        ["add_reaction", { channel_id: id, message_id: "../@me", emoji: "👍" }],
+        ["remove_reaction", { channel_id: id, message_id: secondId, user_id: id, emoji: "👍" }],
+        ...[null, 1, "", " ", "👍".repeat(33), "wave:123", `<:wave:${id}>`, "../@me", "👍?foo"].map(emoji =>
+            ["add_reaction", { channel_id: id, message_id: secondId, emoji }]),
         ["list_dms", []],
         ["list_dms", null],
         ["get_status", JSON.parse('{"__proto__":{"method":"POST"}}')],
         ["delete_message", {}]
     ];
-    for (const [name, args] of bad) assert.equal((await handleMcp(tool(name, args), forbidden, true)).error.code, -32602, `${name}: ${JSON.stringify(args)}`);
+    for (const [name, args] of bad) assert.equal((await handleMcp(tool(name, args), forbidden, true, true)).error.code, -32602, `${name}: ${JSON.stringify(args)}`);
     for (const content of ["x", "x".repeat(2000)]) {
         assert.equal((await handleMcp(tool("send_message", { channel_id: id, content }), async () => ({ status: 200, body: {} }), true)).result.isError, false);
     }

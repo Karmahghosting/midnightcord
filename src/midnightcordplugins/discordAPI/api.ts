@@ -10,6 +10,8 @@ import type { BridgePolicy, BridgeReply, BridgeRequest } from "./types";
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const THREAD_TYPES = new Set([10, 11, 12]);
+const CUSTOM_EMOJI = /^[A-Za-z0-9_]{2,32}:\d{17,20}$/;
+const UNICODE_EMOJI = /^(?:\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)$/u;
 
 class RequestError extends Error {
     constructor(public status: number, public code: string) { super(code); }
@@ -84,6 +86,25 @@ function fields(value: Record<string, unknown>, allowed: string[]): void {
     if (Object.keys(value).some(key => !allowed.includes(key))) fail(400, "unknown_field");
 }
 
+function messageBody(content: unknown): Record<string, unknown> {
+    if (typeof content !== "string" || !content.trim() || content.length > 2000) fail(400, "invalid_content");
+    // Omit attachments so edits keep existing files. Always suppress pings, including on edits.
+    return { content, allowed_mentions: { parse: [], replied_user: false } };
+}
+
+function reactionEmoji(body: Record<string, unknown>): string {
+    fields(body, ["emoji"]);
+    const { emoji } = body;
+    if (typeof emoji !== "string" || emoji.length > 64 || !(CUSTOM_EMOJI.test(emoji) || UNICODE_EMOJI.test(emoji))) fail(400, "invalid_emoji");
+    return emoji;
+}
+
+function existingReaction(message: any, emoji: string): boolean {
+    const customId = emoji.split(":")[1];
+    return Array.isArray(message.reactions) && message.reactions.some(reaction =>
+        reaction?.count > 0 && (customId ? reaction.emoji?.id === customId : reaction.emoji?.name === emoji && !reaction.emoji.id));
+}
+
 function parseLimit(value: unknown, fallback = 25): number {
     if (value === undefined) return fallback;
     if (typeof value !== "string" || !/^(?:[1-9]|[1-4]\d|50)$/.test(value)) fail(400, "invalid_limit");
@@ -118,13 +139,16 @@ function messagesForChannel(values: any[], channelId: string, limit: number) {
 
 /** Only this explicit route table may reach Discord's authenticated REST client. */
 export async function handleDiscordRequest(req: BridgeRequest, policy: BridgePolicy, assertActive: () => Promise<void>): Promise<BridgeReply> {
+    const mcpWrites = () => req.mcp === true && policy.allowMcpWrites === true;
+    const maySend = () => policy.allowWrites === true || mcpWrites();
     const guard = async (channelId?: string, history = false, write = false) => {
         await assertActive();
         if (!Number.isFinite(req.expiresAt) || Date.now() >= req.expiresAt) fail(408, "request_expired");
         if (!currentAccount(policy)) fail(409, "account_changed");
         if (channelId && !canAccessChannel(channelId, policy, history)) fail(403, "channel_not_allowed");
         if (write) {
-            if (!policy.allowWrites) fail(403, "writes_disabled");
+            if (!(req.method === "POST" ? maySend() : mcpWrites())) fail(403, "writes_disabled");
+            if (req.method === "PUT" || req.method === "DELETE") return;
             const channel = ChannelStore.getChannel(channelId!);
             const permission = THREAD_TYPES.has(channel.type) ? PermissionsBits.SEND_MESSAGES_IN_THREADS : PermissionsBits.SEND_MESSAGES;
             if (channel.guild_id && !hasPermission(permission, channel)) fail(403, "cannot_send_messages");
@@ -140,19 +164,22 @@ export async function handleDiscordRequest(req: BridgeRequest, policy: BridgePol
         if (Object.values(req.query).some(value => typeof value !== "string")) fail(400, "invalid_query");
         const simple = ["/api/status", "/api/user", "/api/guilds", "/api/dms"].includes(req.path);
         const guildMatch = /^\/api\/guilds\/([^/]+)\/channels$/.exec(req.path);
-        const channelMatch = /^\/api\/channels\/([^/]+)(?:\/(messages|search)(?:\/([^/]+))?)?$/.exec(req.path);
+        const channelMatch = /^\/api\/channels\/([^/]+)(?:\/(messages|search)(?:\/([^/]+)(\/reactions\/@me)?)?)?$/.exec(req.path);
         if (!simple && !guildMatch && !channelMatch) fail(404, "unknown_route");
         const channelId = channelMatch?.[1];
         const action = channelMatch?.[2];
         const messageId = channelMatch?.[3];
+        const reaction = !!channelMatch?.[4];
         if (guildMatch && !id(guildMatch[1]) || channelMatch && (!id(channelId) || messageId !== undefined && !id(messageId))) fail(400, "invalid_id");
         if (action === "search" && messageId !== undefined) fail(404, "unknown_route");
         const send = req.method === "POST" && action === "messages" && messageId === undefined;
-        if (req.method !== "GET" && !send) fail(405, "method_not_allowed");
-        if (!send) fields(req.body, []);
+        const edit = req.method === "PATCH" && !!messageId && !reaction;
+        const react = reaction && (req.method === "PUT" || req.method === "DELETE");
+        if (!(req.method === "GET" && !reaction || send || edit || react)) fail(405, "method_not_allowed");
+        if (!send && !edit && !react) fields(req.body, []);
         if (!channelMatch || !action || messageId) fields(req.query, []);
 
-        if (req.path === "/api/status") return await reply({ connected: true, accountId: policy.accountId, readOnly: !policy.allowWrites });
+        if (req.path === "/api/status") return await reply({ connected: true, accountId: policy.accountId, readOnly: !maySend() });
         if (req.path === "/api/user") return await reply({ user: serializeUser(UserStore.getCurrentUser()) });
         if (req.path === "/api/guilds") {
             const guilds = Object.values(GuildStore.getGuilds()).filter(guild => canAccessGuild(guild.id, policy))
@@ -175,7 +202,7 @@ export async function handleDiscordRequest(req: BridgeRequest, policy: BridgePol
         }
 
         if (!channelId) fail(404, "unknown_route");
-        await guard(channelId, Boolean(action) && !send, send);
+        await guard(channelId, Boolean(action) && !send, send || edit || react);
         const channel = ChannelStore.getChannel(channelId);
         if (!action) return await reply({ channel: serializeChannel(channel) }, channelId);
 
@@ -183,8 +210,7 @@ export async function handleDiscordRequest(req: BridgeRequest, policy: BridgePol
             fields(req.query, []);
             fields(req.body, ["content", "reply"]);
             const { content, reply: reference } = req.body;
-            if (typeof content !== "string" || !content.trim() || content.length > 2000) fail(400, "invalid_content");
-            const body: Record<string, unknown> = { content, allowed_mentions: { parse: [], replied_user: false } };
+            const body = messageBody(content);
             if (reference !== undefined) {
                 if (!object(reference)) fail(400, "invalid_reply");
                 fields(reference, ["message_id"]);
@@ -206,12 +232,38 @@ export async function handleDiscordRequest(req: BridgeRequest, policy: BridgePol
         }
 
         if (messageId) {
+            if (edit) fields(req.body, ["content"]);
+            const body = edit ? messageBody(req.body.content) : undefined;
+            const emoji = react ? reactionEmoji(req.body) : undefined;
+            const url = `/channels/${channelId}/messages/${messageId}`;
             let result: any;
-            await guard(channelId, true);
-            try { result = (await RestAPI.get({ url: `/channels/${channelId}/messages/${messageId}` })).body; } catch (error) { restFailure(error); }
-            await guard(channelId, true);
+            await guard(channelId, true, edit || react);
+            try { result = (await RestAPI.get({ url })).body; } catch (error) { restFailure(error); }
+            await guard(channelId, true, edit || react);
             const message = serializeMessage(result);
             if (!message || message.id !== messageId || message.channel_id !== channelId) fail(404, "message_not_found");
+
+            if (body) {
+                if (message.author?.id !== policy.accountId || result.webhook_id || ![0, 19].includes(message.type)) fail(403, "message_not_editable");
+                let updated: any;
+                try { updated = (await RestAPI.patch({ url, body })).body; } catch (error) { restFailure(error); }
+                await guard(channelId, true, true);
+                const edited = serializeMessage(updated);
+                if (!edited || edited.id !== messageId || edited.channel_id !== channelId || edited.author?.id !== policy.accountId) fail(502, "invalid_discord_response");
+                return await reply({ message: edited }, channelId, true, true);
+            }
+            if (emoji) {
+                const added = req.method === "PUT";
+                // Discord only requires ADD_REACTIONS for the first reaction with a given emoji.
+                const target = ChannelStore.getChannel(channelId);
+                if (added && target.guild_id && !existingReaction(result, emoji) && !hasPermission(PermissionsBits.ADD_REACTIONS, target)) fail(403, "cannot_add_reactions");
+                const encoded = encodeURIComponent(emoji).replace(/\*/g, "%2A");
+                const options = { url: `${url}/reactions/${encoded}/@me` };
+                let response: any;
+                try { response = await (added ? RestAPI.put(options) : RestAPI.del(options)); } catch (error) { restFailure(error); }
+                if (response?.ok === false || statusOf(response) >= 400) restFailure(response);
+                return await reply({ channel_id: channelId, message_id: messageId, emoji, added }, channelId, true, true);
+            }
             return await reply({ message }, channelId, true);
         }
 
