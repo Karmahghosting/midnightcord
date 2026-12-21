@@ -98,6 +98,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     FixImagesQuality: "fixImagesQualityEnabled",
     NoMosaic: "noMosaicEnabled",
     TypingTweaks: "typingTweaksEnabled",
+    TidalEmbeds: "tidalEmbedsEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",
