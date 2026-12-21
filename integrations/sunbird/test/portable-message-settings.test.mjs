@@ -373,6 +373,7 @@ test("the full current portable schema fits the bounded companion envelope", () 
         else if (field.key === "sunbirdServerListIndicatorsMode") value = 3;
         else if (field.key === "musicControlsLyricsDelay") value = -2500;
         else if (field.key === "polishWordingFixPunctuationFrequency") value = 0.0000012345678901234567;
+        else if (field.key === "unlockedAvatarZoomMultiplier") value = 16;
         else if (field.key === "imageZoomFactor") value = 49.99999999999999;
         else if (field.key === "imageZoomDiameter") value = 999.9999999999999;
         else if (field.key === "imageZoomSpeed") value = 0.10000000000000002;
