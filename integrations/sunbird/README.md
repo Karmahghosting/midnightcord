@@ -572,6 +572,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **TidalEmbeds** reconnaît les liens TIDAL dans les messages. Un clic sur l’accessoire ouvre le lecteur officiel dans le navigateur avec le droit HTTP. Seul l’identifiant public sélectionné est transmis à TIDAL.
 
+**ShowMessageEmbeds** permet d’afficher ou de retirer localement un aperçu sous le message, lien par lien. Le menu utilise les métadonnées masquées déjà reçues et reconnaît certains liens GitHub ou Wikipédia sans requête réseau. Les autres liens sans données compatibles sont ignorés.
+
 **UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
 
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
