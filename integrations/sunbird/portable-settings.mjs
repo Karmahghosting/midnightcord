@@ -103,6 +103,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     youtubePlayer: "youtubePlayerEnabled",
     MentionAvatars: "mentionAvatarsEnabled",
     UnlockedAvatarZoom: "unlockedAvatarZoomEnabled",
+    DontRoundMyTimestamps: "dontRoundMyTimestampsEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",

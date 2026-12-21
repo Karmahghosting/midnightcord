@@ -115,6 +115,7 @@ import { registerShowMessageEmbeds } from "./show-message-embeds.mts";
 import { registerYoutubePlayer } from "./youtube-player.mts";
 import { registerMentionAvatars } from "./mention-avatars.mts";
 import { registerUnlockedAvatarZoom } from "./unlocked-avatar-zoom.mts";
+import { registerDontRoundMyTimestamps } from "./dont-round-my-timestamps.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -294,6 +295,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerYoutubePlayer(menuHost, preferences.youtubePlayer), "youtubePlayerEnabled"],
         [registerMentionAvatars(host, preferences.MentionAvatars), "mentionAvatarsEnabled"],
         [registerUnlockedAvatarZoom(host, imageViewer, preferences.UnlockedAvatarZoom), "unlockedAvatarZoomEnabled"],
+        [registerDontRoundMyTimestamps(withMessage(host, "dontRoundMyTimestampsEnabled", "body"), preferences.DontRoundMyTimestamps), "dontRoundMyTimestampsEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,

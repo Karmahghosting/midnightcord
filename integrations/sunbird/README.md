@@ -581,6 +581,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **UnlockedAvatarZoom** propose dans Backpack un recadrage local jusqu’à 16×, avec aperçu si la DLL ImageZoom est présente et export carré. Utilise un PNG statique 8 bits sans palette ni entrelacement de 1 Mio et 1 048 576 pixels au maximum. Le curseur Discord et le profil ne changent pas.
 
+**DontRoundMyTimestamps** indique sous le message la durée des balises Discord relatives `<t:…:R>` en unités complètes. Le calcul tient compte des mois courts et des années bissextiles. Trois durées distinctes au maximum sont affichées. Le texte original et les autres horodatages natifs restent inchangés.
+
 **UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
 
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
