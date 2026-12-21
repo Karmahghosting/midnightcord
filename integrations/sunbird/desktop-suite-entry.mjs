@@ -106,6 +106,7 @@ import { registerShowSongName } from "./show-song-name.mts";
 import { registerCopyStatusUrls } from "./copy-status-urls.mts";
 import { registerBetterBanReasons } from "./better-ban-reasons.mts";
 import { registerWhosWatching } from "./whos-watching.mts";
+import { registerFixImagesQuality } from "./fix-images-quality.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -276,6 +277,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerCopyStatusUrls(host, preferences.CopyStatusUrls), "copyStatusUrlsEnabled"],
         [registerBetterBanReasons(host, preferences.BetterBanReasons), "betterBanReasonsEnabled"],
         [registerWhosWatching(host, preferences.WhosWatching), "whosWatchingEnabled"],
+        [registerFixImagesQuality(host, preferences.FixImagesQuality), "fixImagesQualityEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,
