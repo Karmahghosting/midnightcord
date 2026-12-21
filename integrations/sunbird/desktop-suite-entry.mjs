@@ -107,6 +107,7 @@ import { registerCopyStatusUrls } from "./copy-status-urls.mts";
 import { registerBetterBanReasons } from "./better-ban-reasons.mts";
 import { registerWhosWatching } from "./whos-watching.mts";
 import { registerFixImagesQuality } from "./fix-images-quality.mts";
+import { registerNoMosaic } from "./no-mosaic.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -278,6 +279,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerBetterBanReasons(host, preferences.BetterBanReasons), "betterBanReasonsEnabled"],
         [registerWhosWatching(host, preferences.WhosWatching), "whosWatchingEnabled"],
         [registerFixImagesQuality(host, preferences.FixImagesQuality), "fixImagesQualityEnabled"],
+        [registerNoMosaic(host, preferences.NoMosaic), "noMosaicEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,

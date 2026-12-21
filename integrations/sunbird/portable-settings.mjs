@@ -96,6 +96,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     BetterBanReasons: "betterBanReasonsEnabled",
     WhosWatching: "whosWatchingEnabled",
     FixImagesQuality: "fixImagesQualityEnabled",
+    NoMosaic: "noMosaicEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",
