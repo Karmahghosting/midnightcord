@@ -13,6 +13,9 @@ type AddFavoriteResult = "added" | "already-present" | "unsupported";
 export interface SunbirdGifFavoritesHost {
     // The host checks this account at dispatch, even if its own asynchronous work changes focus.
     addForForeground(accountId: string, gif: GifInput): Promise<AddFavoriteResult>;
+    // One result per submitted GIF, in the same order. Only automatic imports use this capability.
+    addManyForForeground?(accountId: string, gifs: GifInput[]): Promise<readonly AddFavoriteResult[]>;
+    cancelPendingForForeground?(accountId: string): void;
 }
 
 interface Storage {
@@ -21,13 +24,14 @@ interface Storage {
 }
 
 type Receipt = "reserved" | "added" | "seen";
-type Reservation = { id: string; previous?: Exclude<Receipt, "reserved">; };
+type Reservation = { id: string; gif: GifInput; previous?: Exclude<Receipt, "reserved">; };
 const maxReceipts = 5_000;
 // Matches the account membership bound enforced by the Teams service.
 const maxTeams = 10;
 const maxTeamSize = 25_000;
 const pageSize = 12;
 const nextPageDelay = 5_000;
+const automaticWriteDelay = 30_000;
 const pollDelay = 60_000;
 const maxReadBackoff = 5 * pollDelay;
 const maxUnconfirmedWrites = 3;
@@ -91,36 +95,49 @@ export function createSunbirdNativeGifImportLedger(storage: Partial<Storage> | u
                 return status !== "reserved" && status !== "added";
             });
         },
-        reserve(accountId: string, url: string, manual = false): Reservation | undefined {
-            const id = digest(url);
+        reserve(accountId: string, gifs: readonly GifInput[], limit: number, manual: boolean) {
             const entries = read(accountId);
-            const previous = entries.get(id);
-            const activeKey = accountId + ":" + id;
-            if (active.has(activeKey) || previous === "reserved" || (previous && !manual)) return;
-            if (!previous && entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
-            entries.set(id, "reserved");
-            const reservation = { id, previous };
-            active.set(activeKey, reservation);
-            try { write(accountId, entries, [id]); }
-            catch (error) {
-                active.delete(activeKey);
-                throw error;
+            const batch: Reservation[] = [];
+            let more = false;
+            for (const gif of gifs) {
+                const id = digest(gif.url);
+                const previous = entries.get(id);
+                if (active.has(accountId + ":" + id) || previous === "reserved" || (previous && !manual)) continue;
+                if (batch.length === limit) { more = true; break; }
+                if (!previous && entries.size >= maxReceipts) throw new ImportLedgerError("L’historique local des GIF reçus a atteint sa limite.");
+                entries.set(id, "reserved");
+                batch.push({ id, gif, previous });
             }
-            return reservation;
+            if (batch.length) {
+                // Reserve the entire request in one verified write before handing it to the SDK.
+                for (const receipt of batch) active.set(accountId + ":" + receipt.id, receipt);
+                try { write(accountId, entries, batch.map(receipt => receipt.id)); }
+                catch (error) {
+                    for (const receipt of batch) active.delete(accountId + ":" + receipt.id);
+                    throw error;
+                }
+            }
+            return { batch, more };
         },
-        confirm(accountId: string, reservation: Reservation, result: AddFavoriteResult) {
-            const { id, previous } = reservation;
-            if (active.get(accountId + ":" + id) !== reservation) return;
+        confirm(accountId: string, batch: readonly Reservation[], results: readonly (AddFavoriteResult | undefined)[]) {
             const entries = read(accountId);
-            if (entries.get(id) !== "reserved") return;
-            const status = result === "added" || previous === "added" ? "added" : result === "already-present" ? "seen" : previous;
-            if (status) entries.set(id, status);
-            else entries.delete(id);
-            write(accountId, entries, [id]);
+            const changed: string[] = [];
+            for (const [index, receipt] of batch.entries()) {
+                const { id, previous } = receipt;
+                const result = results[index];
+                if (!result || active.get(accountId + ":" + id) !== receipt || entries.get(id) !== "reserved") continue;
+                const status = result === "added" || previous === "added" ? "added" : result === "already-present" ? "seen" : previous;
+                if (status) entries.set(id, status);
+                else entries.delete(id);
+                changed.push(id);
+            }
+            if (changed.length) write(accountId, entries, changed);
         },
-        release(accountId: string, reservation: Reservation) {
-            const activeKey = accountId + ":" + reservation.id;
-            if (active.get(activeKey) === reservation) active.delete(activeKey);
+        release(accountId: string, batch: readonly Reservation[]) {
+            for (const receipt of batch) {
+                const activeKey = accountId + ":" + receipt.id;
+                if (active.get(activeKey) === receipt) active.delete(activeKey);
+            }
         },
         pending(accountId: string, gifs: readonly GifInput[]) {
             const entries = read(accountId);
@@ -172,6 +189,7 @@ interface ImportOptions {
     reader?: SunbirdNativeGifReader;
     ledger?: ReturnType<typeof createSunbirdNativeGifImportLedger>;
     currentAccount(): string | null | undefined;
+    currentView?(): number;
     sleep?(delay: number): Promise<void>;
     now?(): number;
     report?(message: string): void;
@@ -185,10 +203,14 @@ interface Job extends SunbirdNativeGifImportSession, GifImportCursor {
 }
 
 type WriteScope = Pick<SunbirdNativeGifImportSession, "accountId" | "valid" | "maySettleReceipt">;
+type WriteStatus = AddFavoriteResult | "reserved" | "stale" | "unconfirmed";
 
-export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAccount, sleep, now = Date.now, report, onAdded }: ImportOptions) {
+export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAccount, currentView, sleep, now = Date.now, report, onAdded }: ImportOptions) {
     if (typeof writer?.addForForeground !== "function" || !ledger || typeof sleep !== "function") return;
     const add = writer.addForForeground.bind(writer);
+    const addMany = typeof writer.addManyForForeground === "function" ? writer.addManyForForeground.bind(writer) : undefined;
+    const cancel = typeof writer.cancelPendingForForeground === "function" ? writer.cancelPendingForForeground.bind(writer) : undefined;
+    const inFlight = new Set<{ scope: WriteScope; cancelled: boolean; }>();
     const delay = sleep;
     const receipts = ledger;
     const jobs = new Map<string, Job>();
@@ -227,41 +249,72 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         return confirmed;
     }
 
-    async function addFavorite(selected: WriteScope, gif: GifInput, isCurrent: () => boolean, manual = false) {
-        if (!isCurrent()) return "stale";
+    function cancelPending(scope?: WriteScope) {
+        if (!cancel) return;
+        const accounts = new Set<string>();
+        for (const request of inFlight) {
+            if (!request.cancelled && (!scope || request.scope === scope)) accounts.add(request.scope.accountId);
+        }
+        for (const accountId of accounts) {
+            // The SDK invalidates pending writes for this plugin and account, even after a switch.
+            for (const request of inFlight) if (request.scope.accountId === accountId) request.cancelled = true;
+            try { cancel(accountId); } catch { }
+        }
+    }
+
+    async function addFavorites(selected: WriteScope, gifs: readonly GifInput[], isCurrent: () => boolean, manual = false) {
+        const outcome = (status: WriteStatus, added = 0, more = false) => ({ status, added, more });
+        if (!isCurrent() || !gifs.length) return outcome("stale");
         const { accountId } = selected;
-        const receipt = receipts.reserve(accountId, gif.url, manual);
-        if (!receipt) {
-            if (!manual) return "reserved";
-            const observed = await reconcilePendingFavorites(accountId, [gif], isCurrent);
-            if (!isCurrent()) return "stale";
-            return observed?.has(gif.url) ? "already-present" : "reserved";
+        const group = manual ? undefined : addMany;
+        const { batch, more } = receipts.reserve(accountId, gifs, group ? pageSize : 1, manual);
+        if (!batch.length) {
+            if (!manual) return outcome("reserved");
+            const observed = await reconcilePendingFavorites(accountId, gifs, isCurrent);
+            if (!isCurrent()) return outcome("stale");
+            return outcome(observed?.has(gifs[0].url) ? "already-present" : "reserved");
         }
         try {
             if (!isCurrent()) {
-                // Nothing reached the native writer, so this receipt may be retried.
-                receipts.confirm(accountId, receipt, "unsupported");
-                return "stale";
+                // Nothing reached the native writer, so these receipts may be retried.
+                receipts.confirm(accountId, batch, batch.map(() => "unsupported"));
+                return outcome("stale");
             }
-            let result: unknown;
-            try { result = await add(accountId, gif); }
+            const request = { scope: selected, cancelled: false };
+            const submitted = batch.map(receipt => receipt.gif);
+            let reply: unknown;
+            inFlight.add(request);
+            try { reply = group ? await group(accountId, submitted) : [await add(accountId, submitted[0])]; }
             catch { }
-            const stillCurrent = isCurrent();
-            if (!stillCurrent && !maySettleReceipt(selected)) return "stale";
-            if (result === "added" || result === "already-present" || result === "unsupported") {
-                receipts.confirm(accountId, receipt, result);
-                return stillCurrent ? result : "stale";
+            finally {
+                inFlight.delete(request);
+                if (!manual) nextWorkerTurn = Math.max(nextWorkerTurn, now() + automaticWriteDelay);
             }
-            if (!stillCurrent) return "stale";
-            // An ambiguous reply permits a readback only. Keep the reservation if presence cannot be verified.
-            const observed = await readFavorites(accountId, isCurrent);
-            if (!isCurrent()) return "stale";
-            if (!observed?.gifs.some(item => item.url === gif.url)) throw new UnconfirmedNativeFavorite();
-            // Presence is proven, but authorship of the favorite is unknown. Keep it out of automatic re-sharing.
-            receipts.confirm(accountId, receipt, "added");
-            return "already-present";
+            const stillCurrent = isCurrent() && !request.cancelled;
+            if (request.cancelled || (!stillCurrent && !maySettleReceipt(selected))) return outcome("stale");
+            // A length mismatch makes the entire positional mapping uncertain. Never fall back to another write.
+            const results = batch.map((_, index): AddFavoriteResult | undefined => {
+                if (!Array.isArray(reply) || reply.length !== batch.length) return;
+                const result = reply[index];
+                if (result === "added" || result === "already-present" || result === "unsupported") return result;
+            });
+            receipts.confirm(accountId, batch, results);
+            if (!stillCurrent || !isCurrent()) return outcome("stale");
+            const added = results.filter(result => result === "added").length;
+            if (results.includes(undefined)) {
+                // Only positive evidence can settle uncertain receipts. One snapshot suffices for the whole page.
+                const observed = await readFavorites(accountId, isCurrent);
+                if (!isCurrent()) return outcome("stale");
+                const urls = new Set(observed?.gifs.map(item => item.url));
+                const recovered = batch.map((receipt, index) =>
+                    !results[index] && urls.has(receipt.gif.url) ? "added" as const : undefined);
+                receipts.confirm(accountId, batch, recovered);
+                if (results.some((result, index) => !result && !recovered[index])) return outcome("unconfirmed", added);
+            }
+            if (results.every(result => result === "unsupported")) return outcome("unsupported");
+            return outcome(added ? "added" : "already-present", added, more);
         } finally {
-            receipts.release(accountId, receipt);
+            receipts.release(accountId, batch);
         }
     }
 
@@ -292,9 +345,9 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         finally { if (wake === resume) wake = undefined; }
     }
 
-    async function readPage(selected: Job) {
+    async function readPage(selected: Job, isCurrent: () => boolean) {
         const team = await selected.getTeam();
-        if (!current(selected)) return;
+        if (!isCurrent()) return;
         if (team.id !== selected.teamId || !team.members.some(member => member.id === selected.viewerId)) {
             finish(selected);
             return;
@@ -308,22 +361,24 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         }
 
         const page = await selected.getPage(selected.offset, pageSize);
-        if (current(selected)) return { page, senders };
+        if (isCurrent()) return { page, senders };
     }
 
     async function receivePage(selected: Job) {
+        const view = currentView?.();
+        const isCurrent = () => current(selected) && currentView?.() === view;
         let received;
         try {
-            received = await readPage(selected);
+            received = await readPage(selected, isCurrent);
         } catch (error) {
-            if (!current(selected)) return pollDelay;
+            if (!isCurrent()) return pollDelay;
             if (!(error instanceof SunbirdGifTeamsError) || (error.code !== "unavailable" && error.code !== "rate_limited")) throw error;
             if (error.code === "rate_limited") nextWorkerTurn = Math.max(nextWorkerTurn, now() + pollDelay);
             selected.readFailures = Math.min(selected.readFailures + 1, 4);
             if (selected.readFailures === 1) notify("La lecture des GIF reçus reprendra automatiquement.");
             return Math.min(pollDelay * 2 ** (selected.readFailures - 1), maxReadBackoff);
         }
-        if (!received || !current(selected)) return pollDelay;
+        if (!received || !isCurrent()) return pollDelay;
         const { offset, total, nextOffset, items } = received.page;
         if (offset !== selected.offset || !Number.isSafeInteger(total) || total < 0 || total > maxTeamSize
             || !Array.isArray(items) || items.length > pageSize || offset + items.length > total
@@ -335,8 +390,7 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
         }
         selected.readFailures = 0;
         const { gifs } = normalizeSunbirdGifRows(items.filter(item => received.senders.has(item?.memberId)));
-        const candidates = gifs.filter(gif => gif.src);
-        const isCurrent = () => current(selected);
+        const candidates = gifs.filter(gif => gif.src && (!addMany || (gif.width > 0 && gif.height > 0)));
         const recovery = selected.recovery;
         const observed = await reconcilePendingFavorites(selected.accountId, candidates, isCurrent, recovery?.needsRead);
         if (!isCurrent()) return pollDelay;
@@ -347,33 +401,25 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
             }
             recovery.needsRead = false;
         }
-        let added = 0;
-        let unsupported = false;
-        try {
-            for (const gif of candidates) {
-                if (!isCurrent()) break;
-                const result = await addFavorite(selected, gif, isCurrent);
-                if (result === "stale") break;
-                if (result === "unsupported") { unsupported = true; break; }
-                if (result === "added") added++;
-                if (result === "added" || result === "already-present") selected.recovery = undefined;
-            }
-        } catch (error) {
-            if (!(error instanceof UnconfirmedNativeFavorite) || !reader) throw error;
-            if (!isCurrent()) return pollDelay;
+        const result = candidates.length ? await addFavorites(selected, candidates, isCurrent) : undefined;
+        if (!isCurrent() || result?.status === "stale") return pollDelay;
+        if (result?.added) {
+            try { onAdded?.(result.added); } catch { }
+        }
+        if (result?.status === "unconfirmed") {
+            if (!reader) throw new UnconfirmedNativeFavorite();
             const writes = (selected.recovery?.writes ?? 0) + 1;
             const cooldown = pollDelay * 2 ** (writes - 1);
             nextWorkerTurn = Math.max(nextWorkerTurn, now() + cooldown);
-            if (writes >= maxUnconfirmedWrites) throw error;
+            if (writes >= maxUnconfirmedWrites) throw new UnconfirmedNativeFavorite();
             selected.recovery = { writes, readFailures: 0, needsRead: true };
             if (writes === 1) notify(writeRecovery);
             return cooldown;
-        } finally {
-            if (added && current(selected)) {
-                try { onAdded?.(added); } catch { }
-            }
         }
-        if (unsupported) finish(selected, unavailable);
+        if (result?.status === "added" || result?.status === "already-present") selected.recovery = undefined;
+        if (result?.status === "unsupported" && !addMany) finish(selected, unavailable);
+        // A legacy writer can submit only one GIF per turn. Revalidate this page before continuing.
+        if (result?.more) return automaticWriteDelay;
         selected.offset = nextOffset ?? 0;
         selected.total = nextOffset === null ? undefined : total;
         return nextOffset === null ? pollDelay : nextPageDelay;
@@ -417,8 +463,11 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
     }
 
     function stop(teamId?: string) {
-        if (teamId !== undefined && !jobs.delete(teamId)) return;
-        if (teamId === undefined) jobs.clear();
+        const selected = teamId === undefined ? undefined : jobs.get(teamId);
+        if (teamId !== undefined && !selected) return;
+        if (selected) jobs.delete(selected.teamId);
+        else jobs.clear();
+        cancelPending(selected);
         wake?.();
     }
 
@@ -427,7 +476,9 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
             if (!isCloudAccountId(selected.accountId) || !valid(selected)) return "stale";
             const [gif] = normalizeSunbirdGifRows([input]).gifs;
             if (!gif?.src) return "unsupported";
-            return addFavorite(selected, gif, () => valid(selected), true);
+            const result = await addFavorites(selected, [gif], () => valid(selected), true);
+            if (result.status === "unconfirmed") throw new UnconfirmedNativeFavorite();
+            return result.status;
         },
         pause(): PausedSunbirdGifImport[] {
             const selections = [...jobs.values()].map(({ accountId, teamId, viewerId, offset, total, remembered, recovery }) => ({
@@ -445,9 +496,11 @@ export function createSunbirdNativeGifImport({ writer, reader, ledger, currentAc
                 ? { offset: paused.offset, total: paused.total, recovery: paused.recovery && { ...paused.recovery } } : { offset: 0 };
             jobs.set(session.teamId, { ...session, ...cursor, dueAt: now(), readFailures: 0 });
             wake?.();
-            void poll();
+            // Let the consent handler open its confirmed view before capturing the page generation.
+            void Promise.resolve().then(poll);
             return true;
         },
+        cancelPending,
         stop,
         isEnabled(teamId?: string) {
             if (teamId === undefined) return [...jobs.values()].some(current);

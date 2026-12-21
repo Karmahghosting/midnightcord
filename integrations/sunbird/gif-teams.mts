@@ -383,7 +383,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
     const nativeImport = hasAccountLocation && typeof host.ui.showSheet === "function"
         ? createSunbirdNativeGifImport({
             writer: host.gifFavorites, reader, ledger: importLedger,
-            currentAccount, sleep: host.sleep?.bind(host), report: toast,
+            currentAccount, currentView: () => view, sleep: host.sleep?.bind(host), report: toast,
             onAdded: count => toast(count === 1 ? "1 GIF ajouté à vos favoris Discord." : `${count} GIF ajoutés à vos favoris Discord.`)
         })
         : undefined;
@@ -1569,7 +1569,12 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         displayedView = expectedView;
     }
 
-    function closeTeamsView() { view++; closePage(); }
+    function advanceView() {
+        nativeImport?.cancelPending();
+        return ++view;
+    }
+
+    function closeTeamsView() { advanceView(); closePage(); }
 
     async function open(load: (resultView: number) => Promise<Page>, available = () => true, loadingTitle?: string) {
         if (!active || !available()) return;
@@ -1577,7 +1582,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         folderTools?.revokeManagement();
         const token = getCredential();
         const expectedSession = sessionVersion;
-        const nextView = ++view;
+        const nextView = advanceView();
         const stillBound = () => active && getCredential() === token && sessionVersion === expectedSession && available();
         const showLoading = token ? loadingTitle : undefined;
         try {
@@ -1595,7 +1600,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 onClose: closeTeamsView
             };
             if (stillBound() && view === nextView) {
-                view = resultView;
+                if (showLoading) advanceView();
                 present(page, resultView, stillBound);
             }
             else if (showLoading && stillViewing(nextView)) closeTeamsView();
@@ -1637,7 +1642,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 const stillViewing = () => active && selectedView === view && selectedView === displayedView;
                 void folderTools.manageFolders(accountId, stillViewing, toast, () => {
                     if (!stillViewing() || currentAccount() !== accountId) return;
-                    const insertionView = ++view;
+                    const insertionView = advanceView();
                     closePage();
                     return () => active && view === insertionView && displayedView === 0 && currentAccount() === accountId;
                 });
@@ -1661,7 +1666,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const version = sessionVersion;
         const stillBound = () => active && sessionVersion === version && currentAccount() === accountId && !getCredential();
         if (!stillBound()) return;
-        const formView = ++view;
+        const formView = advanceView();
         present({ title: "Associer Teams GIF", sections: [{
             type: "input", label: "Code d’association Teams GIF", maxLength: 31,
             onSubmit(text) {
@@ -1742,7 +1747,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         const creating = action === "create";
         const heading = creating ? "Créer une team GIF" : "Rejoindre une team GIF";
         const back: Section = { type: "buttons", buttons: [{ label: "Retour aux teams", onPress: showTeamList }] };
-        const firstView = ++view;
+        const firstView = advanceView();
         present({ title: heading, sections: [{
             type: "input", label: "Votre pseudo dans la team", maxLength: 80,
             onSubmit(text) {
@@ -1750,7 +1755,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 try { pseudo = readSunbirdGifTeamsText(text, 80); }
                 catch { return toast("Saisissez un pseudo de 1 à 80 caractères."); }
 
-                const formView = ++view;
+                const formView = advanceView();
                 present({ title: heading, sections: [{
                     type: "input", label: creating ? "Nom de la team" : "Code d’invitation", maxLength: creating ? 64 : 71,
                     onSubmit(text) {
@@ -1941,7 +1946,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                     onPress() { void toggleNativeImport(team, viewerId); }
                 });
             }
-            return { title: "GIF reçus", sections: [
+            return { title: "GIF reçus", onClose: closeTeamsView, sections: [
                 { type: "buttons", buttons },
                 ...(members.length ? buttonList("Derniers partages mis à jour", members.map(member => ({
                     label: `${member.displayName} · ${member.gifCount}`,
@@ -2180,7 +2185,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (foregroundDraft(draft.accountId)?.channelId !== draft.channelId) {
             return toast("Le salon actif a changé. Rouvrez ce GIF depuis la conversation voulue.");
         }
-        const insertionView = ++view;
+        const insertionView = advanceView();
         // Return to the composer so its native render can apply the pending draft text.
         closePage();
         if (!current() || view !== insertionView || foregroundDraft(draft.accountId)?.channelId !== draft.channelId) return;
@@ -2197,7 +2202,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
         if (!accountId || currentAccount() !== accountId || displayedView !== view) return;
         const token = getCredential();
         if (!token || session !== linked) return;
-        const expectedView = ++view;
+        const expectedView = advanceView();
         const current = () => active && getCredential() === token && session === linked && currentAccount() === accountId;
         const gifUrl = draft && normalizeSunbirdGifRows([{ url: gif.url }]).gifs[0]?.url;
         const stillDisplayed = () => current() && view === expectedView && displayedView === expectedView;
@@ -2230,7 +2235,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
             present({
                 title: gif.title || "GIF partagé",
                 sections: [...(image ? [image] : []), { type: "buttons", buttons }],
-                ...(host.ui.supportsRevocablePageOnClose === true && { onClose() { view++; closePage(); } })
+                ...(host.ui.supportsRevocablePageOnClose === true && { onClose: closeTeamsView })
             }, expectedView, current);
         } catch {
             if (!current()) return;
@@ -2412,7 +2417,7 @@ export function registerGifTeams(host: Host, cloudAccess?: SunbirdGifTeamsCloudA
                 }
                 if (!thumbnails) sections.push(...buttonList(supportsImages || draft || canAddFavorite ? "GIF partagés" : "Copier un lien de GIF", buttons));
             }
-            return { title: pageTitle, sections, ...(canShowTools && { onClose() { view++; closePage(); } }) };
+            return { title: pageTitle, sections, ...(canShowTools && { onClose: closeTeamsView }) };
         }
 
         void open(async resultView => {

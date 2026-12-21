@@ -28,13 +28,14 @@ async function drain() {
     for (let index = 0; index < 36; index++) await Promise.resolve();
 }
 
-function fixture({ items = [gif("first")], writer, data = new Map(), missingViewer = false, getPage, afterStore, readFavorites } = {}) {
+function fixture({ items = [gif("first")], writer, addMany, cancellable, data = new Map(), missingViewer = false, getPage, afterStore, readFavorites } = {}) {
     const calls = [];
     const counts = [];
     const messages = [];
     const sleeps = [];
     let activeAccount = account;
     let permitted = true;
+    let view = 1;
     let time = 0;
     const storage = {
         get: key => data.get(key),
@@ -45,6 +46,16 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     };
     const ledger = createSunbirdNativeGifImportLedger(storage);
     const hostWriter = {
+        ...(addMany && { async addManyForForeground(owner, batch) {
+            assert.equal(this, hostWriter);
+            assert.equal(owner, activeAccount);
+            calls.push(["batch", owner, batch]);
+            return addMany(batch, time);
+        } }),
+        ...(cancellable && { cancelPendingForForeground(owner) {
+            assert.equal(this, hostWriter);
+            calls.push(["cancel", owner]);
+        } }),
         async addForForeground(owner, next) {
             assert.equal(this, hostWriter);
             assert.equal(owner, activeAccount);
@@ -53,7 +64,7 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
         }
     };
     const controller = createSunbirdNativeGifImport({
-        writer: hostWriter, ledger, currentAccount: () => activeAccount,
+        writer: hostWriter, ledger, currentAccount: () => activeAccount, currentView: () => view,
         ...(readFavorites && { reader: {
             async me() { calls.push(["owner", activeAccount]); return { id: activeAccount }; },
             async favoriteGifs() { calls.push(["favorites", activeAccount]); return readFavorites(); }
@@ -77,6 +88,8 @@ function fixture({ items = [gif("first")], writer, data = new Map(), missingView
     return {
         data, ledger, controller, session, calls, counts, messages, sleeps,
         writes: () => calls.filter(([kind]) => kind === "add"),
+        batches: () => calls.filter(([kind]) => kind === "batch"),
+        navigate() { view++; },
         switchTo: next => { activeAccount = next; }, revoke() { permitted = false; },
         stop() { controller.stop(); },
         start(accountId = account) { return controller.start({ ...session, accountId }); }
@@ -88,7 +101,141 @@ test("lacks any import automation with the read-only capability or incomplete de
     const ledger = createSunbirdNativeGifImportLedger({ get: unavailable, set: unavailable });
     assert.equal(createSunbirdNativeGifImport({ writer: {}, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
     assert.equal(createSunbirdNativeGifImport({ writer: { add: unavailable }, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
+    assert.equal(createSunbirdNativeGifImport({ writer: { addManyForForeground: unavailable }, ledger, currentAccount: unavailable, sleep: unavailable }), undefined);
     assert.equal(createSunbirdNativeGifImport({ writer: { addForForeground: unavailable }, currentAccount: unavailable, sleep: unavailable }), undefined);
+});
+
+test("the foreground batch writer receives one normalized page, then waits 30 seconds before another automatic write", async t => {
+    const items = Array.from({ length: 13 }, (_, index) => gif("page-" + index));
+    const times = [];
+    const saved = [];
+    const f = fixture({
+        getPage: offset => page(items.slice(offset, offset + 12), offset, items.length),
+        afterStore: value => saved.push(value.entries.map(([, state]) => state)),
+        addMany: (batch, time) => { times.push(time); return batch.map(() => "added"); }
+    });
+    t.after(f.stop);
+    assert.ok(f.start());
+    await drain();
+    assert.deepEqual(f.batches(), [["batch", account, items.slice(0, 12).map(({ url, src, width, height, format }) =>
+        ({ url, src, width, height, format }))]]);
+    assert.deepEqual(saved, [Array(12).fill("reserved"), Array(12).fill("added")]);
+    assert.deepEqual(f.counts, [12]);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.deepEqual(times, [0, 30_000]);
+    assert.deepEqual(f.batches().map(call => call[2].length), [12, 1]);
+    assert.deepEqual(f.counts, [12, 1]);
+    assert.deepEqual(f.writes(), []);
+    assert.doesNotMatch(JSON.stringify([...f.data.values()]), /tenor|Titre|Prénom|http/u);
+    assert.equal(await f.controller.addOne(f.session, gif("manual")), "added");
+    assert.equal(f.writes().length, 1);
+    assert.equal(f.batches().length, 2);
+});
+
+test("batches skip unsafe, incomplete, duplicate, self, outsider and reserved GIFs, preserving individual acknowledgements", async t => {
+    const [existing, accepted, refused, busy] = ["existing", "accepted", "refused", "busy"].map(name => gif(name));
+    const pending = Promise.withResolvers();
+    const f = fixture({
+        items: [existing, accepted, refused, busy, existing, gif("self", viewerId), gif("outsider", outsiderId),
+            { ...gif("no-preview"), src: "" }, { ...gif("missing-width"), width: 0 }, { ...gif("too-tall"), height: 16_385 },
+            { ...gif("private"), url: "https://cdn.discordapp.com/attachments/1/2/no.gif?hm=fixture" }],
+        writer: () => pending.promise,
+        addMany: () => ["already-present", "added", "unsupported"]
+    });
+    t.after(f.stop);
+    const manual = f.controller.addOne(f.session, busy);
+    assert.ok(f.start());
+    await drain();
+    assert.deepEqual(f.batches().map(call => call[2].map(item => item.url)), [[existing.url, accepted.url, refused.url]]);
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, [existing, accepted, refused, busy]), [existing, refused]);
+    assert.equal(f.controller.isEnabled(teamId), true);
+    pending.resolve("added");
+    assert.equal(await manual, "added");
+});
+
+test("a missing or malformed batch reply permits only one exact native readback and never a single-item fallback", async t => {
+    const items = [gif("one"), gif("two"), gif("three")];
+    for (const reply of [null, ["added"], ["added", "already-present", "added", "unsupported"], "timeout"]) {
+        const f = fixture({
+            items,
+            addMany() {
+                if (reply === "timeout") throw new Error("uncertain");
+                return reply;
+            },
+            readFavorites: () => [items[0], gif("two-suffix")]
+        });
+        t.after(f.stop);
+        assert.ok(f.start());
+        await drain();
+        assert.deepEqual(f.calls.filter(([kind]) => kind === "favorites"), [["favorites", account]]);
+        assert.deepEqual([...f.data.values()][0].entries.map(([, state]) => state), ["added", "reserved", "reserved"]);
+        assert.deepEqual(f.counts, []);
+        assert.deepEqual(f.ledger.filterAutomatic(account, items), []);
+        f.sleeps.at(-1).resolve();
+        await drain();
+        assert.equal(f.batches().length, 1);
+        assert.deepEqual(f.writes(), []);
+    }
+});
+
+test("a mixed acknowledgement counts only definite additions and keeps unreadable slots reserved", async t => {
+    const items = ["ok", "known", "readback", "unknown", "rejected"].map(name => gif(name));
+    const f = fixture({
+        items,
+        addMany: () => ["added", "already-present", null, "wrong-status", "unsupported"],
+        readFavorites: () => [items[2]]
+    });
+    t.after(f.stop);
+    assert.ok(f.start());
+    await drain();
+    assert.deepEqual(f.counts, [1]);
+    assert.deepEqual(f.ledger.filterAutomatic(account, items), [items[1], items[4]]);
+    assert.deepEqual([...f.data.values()][0].entries.map(([, state]) => state), ["added", "seen", "added", "reserved"]);
+    assert.match(f.messages[0], /reprendront après vérification/);
+});
+
+test("no batch may leave after a view or session change, including during the storage reservation", async () => {
+    for (const change of ["navigate", "revoke", "switch", "stop"]) {
+        const items = [gif("one"), gif("two")];
+        const f = fixture({
+            items,
+            addMany: () => ["added", "added"],
+            afterStore(value) {
+                if (!value.entries.length) return;
+                if (change === "switch") f.switchTo(null);
+                else f[change]();
+            }
+        });
+        assert.ok(f.start());
+        await drain();
+        assert.deepEqual(f.batches(), []);
+        assert.deepEqual(f.ledger.filterAutomatic(account, items), items);
+        assert.deepEqual(f.counts, []);
+        f.stop();
+    }
+});
+
+test("pause, per-team stop and account changes cancel SDK work for the original account and retain uncertain receipts", async () => {
+    for (const change of ["pause", "stop", "switch"]) {
+        const pending = Promise.withResolvers();
+        const f = fixture({ items: [gif("one"), gif("two")], addMany: () => pending.promise, cancellable: true });
+        assert.ok(f.controller.start({ ...f.session, maySettleReceipt: () => true }));
+        await drain();
+        assert.equal(f.batches().length, 1);
+        if (change === "pause") f.controller.pause();
+        else if (change === "stop") f.controller.stop(teamId);
+        else { f.switchTo(otherAccount); f.stop(); }
+        f.stop();
+        pending.reject(new Error("cancelled or dispatched"));
+        await drain();
+        assert.deepEqual(f.calls.filter(([kind]) => kind === "cancel"), [["cancel", account]]);
+        assert.deepEqual([...f.data.values()][0].entries.map(([, state]) => state), ["reserved", "reserved"]);
+        assert.deepEqual(f.counts, []);
+        assert.deepEqual(f.writes(), []);
+    }
 });
 
 test("a one-GIF import reserves against simultaneous manual clicks and automatic sharing", async t => {
@@ -139,6 +286,11 @@ test("confirmed additions and already-present favorites stay removed when the us
     const f = fixture({ items: incoming, writer: next => next.url.endsWith("existing") ? "already-present" : "added" });
     f.start();
     await drain();
+    assert.equal(f.writes().length, 1);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
+    f.sleeps.at(-1).resolve();
+    await drain();
+    assert.equal(f.writes().length, 2);
     assert.deepEqual(f.counts, [1]);
     assert.deepEqual(f.ledger.filterAutomatic(account, incoming), [incoming[1]]);
     f.stop();
@@ -211,6 +363,10 @@ test("a same-account native readback confirms an ambiguous GIF and lets the rema
     assert.equal(f.start(), true);
     await drain();
     assert.deepEqual(f.calls.filter(([kind]) => kind === "favorites"), [["favorites", account]]);
+    assert.deepEqual(f.writes().map(call => call[2].url), [first.url]);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
+    f.sleeps.at(-1).resolve();
+    await drain();
     assert.deepEqual(f.writes().map(call => call[2].url), [first.url, next.url]);
     assert.deepEqual(f.counts, [1]);
     assert.deepEqual(f.messages, []);
@@ -336,7 +492,7 @@ test("transient page reads preserve the authorized cursor with a bounded delay a
     assert.equal(f.start(), true);
     await drain();
     assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url]);
-    for (const delay of [5_000, 60_000, 120_000, 240_000, 300_000]) {
+    for (const delay of [30_000, 60_000, 120_000, 240_000, 300_000]) {
         assert.equal(f.controller.isEnabled(teamId), true);
         assert.equal(f.sleeps.at(-1).milliseconds, delay);
         f.sleeps.at(-1).resolve();
@@ -361,7 +517,7 @@ test("the same account, team and viewer resume the next page without restarting 
     assert.equal(paused.total, 2);
     assert.equal(f.controller.start(f.session, paused), true);
     await drain();
-    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
     f.sleeps.at(-1).resolve();
     await drain();
     assert.deepEqual(f.calls.filter(([kind]) => kind === "page").map(([, offset]) => offset), [0, 1]);
@@ -505,7 +661,7 @@ test("bounded paging advances and a corrupt receipt store never reaches the nati
     const f = fixture({ getPage: offset => page([gif(`page-${offset}`)], offset, 2) });
     f.start();
     await drain();
-    assert.equal(f.sleeps[0].milliseconds, 5_000);
+    assert.equal(f.sleeps[0].milliseconds, 30_000);
     f.sleeps[0].resolve();
     await drain();
     assert.deepEqual(f.writes().map(call => call[2].url), [gif("page-0").url, gif("page-1").url]);
@@ -555,7 +711,7 @@ test("two approved teams rotate with independent cursors, native acknowledgement
     pending.get(shared.url).resolve("added");
     await drain();
     assert.deepEqual(f.counts, [1]);
-    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
 
     f.sleeps.at(-1).resolve();
     await drain();
@@ -565,7 +721,7 @@ test("two approved teams rotate with independent cursors, native acknowledgement
     assert.deepEqual(f.writes().map(call => call[2].url), [shared.url, gif("second-team-only").url]);
     pending.get(gif("second-team-only").url).resolve("added");
     await drain();
-    assert.equal(f.sleeps.at(-1).milliseconds, 5_000);
+    assert.equal(f.sleeps.at(-1).milliseconds, 30_000);
     f.controller.stop(secondTeamId);
     assert.equal(f.controller.isEnabled(teamId), true);
     assert.equal(f.controller.isEnabled(secondTeamId), false);

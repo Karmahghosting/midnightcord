@@ -485,12 +485,14 @@ test("native Favorites import is a separate consent only on a same-account Cloud
 const startAllGifImports = "Activer l’ajout aux favoris pour toutes mes teams";
 const stopAllGifImports = "Arrêter l’ajout aux favoris pour toutes mes teams";
 
-function bulkImportFixture({ writer = true } = {}) {
+function bulkImportFixture({ writer = true, batch, waitForPage } = {}) {
     const peer = { ...member, id: "T".repeat(24), role: "member", displayName: "Autre membre" };
     const team = { ...summary, memberCount: 2, ownerId: memberId, members: [member, peer] };
     const second = { ...team, id: "L".repeat(22), name: "Team du soir" };
     const secondGif = { ...gif, id: "F".repeat(43), url: "https://tenor.com/view/exemple-456" };
-    const reads = [], writes = [], prompts = [];
+    const reads = [], writes = [], prompts = [], batches = [], cancelled = [];
+    let foreground = account;
+    let revoke;
     const timers = [];
     let teams = [team, second];
     let viewerId = memberId;
@@ -505,28 +507,38 @@ function bulkImportFixture({ writer = true } = {}) {
         assert.equal(init.method, "GET");
         reads.push(selected.id);
         const item = { ...(selected === team ? gif : secondGif), memberId: peer.id, displayName: peer.displayName };
-        return response({ items: [item], total: 1, offset: 0, nextOffset: null });
+        const page = response({ items: [item], total: 1, offset: 0, nextOffset: null });
+        return waitForPage ? waitForPage.then(() => page) : page;
     }, sheet => {
         if (sheet.title === "Associer Teams GIF avec le Cloud") return Promise.resolve(0);
         prompts.push(sheet);
         return approval;
     }, delay => new Promise(resolve => timers.push({ delay, resolve })), undefined, {
         get: () => ({ accountId: account, persistent: false, authorization: () => "mc1." + "Q".repeat(43) }),
-        onSession: () => () => {}
+        onSession: () => () => {},
+        onPublicationRevoked(listener) { revoke = listener; return () => { revoke = undefined; }; }
     }, {
         get: key => values.get(key),
         set(key, value) { values.set(key, value); }
     }, {
-        gifFavorites: writer ? { async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; } } : undefined,
+        ...(batch && { discord: { foregroundUser: () => foreground, async favoriteGifsForAccount() { return []; } } }),
+        gifFavorites: writer ? {
+            async addForForeground(owner, item) { assert.equal(owner, account); writes.push(item.url); return "added"; },
+            ...(batch && {
+                async addManyForForeground(owner, items) { batches.push([owner, items]); return batch(items); },
+                cancelPendingForForeground(owner) { cancelled.push(owner); }
+            })
+        } : undefined,
         enableNativeGifSharing: true, nativeCommands: true, revocablePages: true, nativePageClose: true
     });
     return {
-        ...f, reads, writes, prompts, second,
+        ...f, reads, writes, prompts, second, batches, cancelled, revoke: () => revoke(account),
+        setForeground(next) { foreground = next; },
         setApproval(next) { approval = next; },
         changeMembership() { teams = [team]; },
         changeViewer() { viewerId = "X".repeat(24); },
         tickWorker() {
-            const ready = timers.filter(timer => timer.delay === 5_000);
+            const ready = timers.filter(timer => timer.delay === 30_000);
             assert.ok(ready.length, "the native writer waits between teams");
             ready.forEach(timer => timer.resolve());
         },
@@ -555,7 +567,7 @@ test("native Favorites import adds GIF from the confirmed teams through one shar
     assert.deepEqual(f.writes, [gifUrl]);
     assert.ok(!f.labels().includes(startAllGifImports));
     assert.ok(f.labels().includes(stopAllGifImports));
-    now += 5_000;
+    now += 30_000;
     f.tickWorker();
     await f.flush();
     assert.deepEqual(f.reads, [teamId, f.second.id]);
@@ -565,6 +577,59 @@ test("native Favorites import adds GIF from the confirmed teams through one shar
     assert.ok(!f.labels().includes(stopAllGifImports));
     assert.deepEqual(f.writes, [gifUrl, "https://tenor.com/view/exemple-456"]);
     f.unload();
+});
+
+test("native batches require the foreground account, explicit consent and the same view until dispatch", async t => {
+    for (const reason of ["absent", "cancel", "dismissed", "no foreground", "revoked", "accepted"]) {
+        const page = Promise.withResolvers();
+        const f = bulkImportFixture({ batch: () => ["added"], waitForPage: page.promise });
+        t.after(f.unload);
+        if (reason === "absent") f.setForeground(null);
+        await f.connect();
+        if (reason === "absent") {
+            assert.deepEqual(f.calls, []);
+            assert.deepEqual(f.batches, []);
+            continue;
+        }
+        if (reason === "cancel") f.setApproval(1);
+        await f.press(startAllGifImports);
+        assert.deepEqual(f.reads, reason === "cancel" ? [] : [teamId]);
+        assert.deepEqual(f.batches, []);
+        if (reason === "dismissed") f.pages.at(-1).dismiss();
+        if (reason === "no foreground") f.setForeground(null);
+        if (reason === "revoked") f.revoke();
+        page.resolve();
+        await f.flush();
+        const { url, src, width, height, format } = gif;
+        assert.deepEqual(f.batches, reason === "accepted" ? [[account, [{ url, src, width, height, format }]]] : []);
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.cancelled, []);
+    }
+});
+
+test("in-flight SDK batches are cancelled once on revocation, dismissal, stop, unload or account switch", async t => {
+    for (const reason of ["revoked", "dismissed", "stopped", "unloaded", "switched"]) {
+        const pending = Promise.withResolvers();
+        const f = bulkImportFixture({ batch: () => pending.promise });
+        t.after(f.unload);
+        await f.connect();
+        await f.press(startAllGifImports);
+        assert.equal(f.batches.length, 1);
+        if (reason === "revoked") f.revoke();
+        if (reason === "dismissed") f.pages.at(-1).dismiss();
+        if (reason === "stopped") await f.press(stopAllGifImports);
+        if (reason === "unloaded") f.unload();
+        if (reason === "switched") {
+            f.setForeground("223456789012345678");
+            f.switchAccount("223456789012345678");
+        }
+        assert.deepEqual(f.cancelled, [account]);
+        pending.reject(new Error("cancelled"));
+        await f.flush();
+        assert.equal(f.batches.length, 1);
+        assert.deepEqual(f.writes, []);
+        assert.ok(!f.toasts.some(message => /ajouté|confirmer l’ajout/.test(message)));
+    }
 });
 
 test("the global GIF import ignores cancellation, stale views, changed viewers and changed memberships", async t => {
