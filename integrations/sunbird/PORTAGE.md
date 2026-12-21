@@ -1,16 +1,34 @@
 # Suivi du portage de Midnightcord
 
-Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `0b50a7b`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
+Comparaison avec le [catalogue classique](https://github.com/Karmahghosting/midnightcord/tree/5abb05f584dc040204e292dc0f0691016769b929/src) après le commit `d200366`. Le relevé compte une fois chaque nom de plugin de bureau, y compris les modules renommés pour Sunbird. Il exclut les modules internes et les cibles réservées au Web ou à Equibop.
 
 | Origine | À intégrer | Partiels identifiés | À vérifier | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Midnightcord | 72 | 11 | 55 | 138 |
-| Hérités | 115 | 42 | 121 | 278 |
-| Total | 187 | 53 | 176 | 416 |
+| Midnightcord | 70 | 13 | 55 | 138 |
+| Hérités | 104 | 53 | 121 | 278 |
+| Total | 174 | 66 | 176 | 416 |
 
-Le relevé initial comptait 209 noms sans intégration repérée. Les deux derniers lots ont apporté 22 intégrations, dont douze dans le dernier lot. Ces douze portages restent partiels. Leurs tests automatisés couvrent des scénarios simulés. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Le nombre de composants Rust diffère du nombre de plugins car plusieurs fonctions sont regroupées dans la suite de bureau.
+Le relevé initial comptait 209 noms sans intégration repérée. Les trois derniers lots ont apporté 35 intégrations. Les 13 dernières restent partielles, avec quatre composants Rust et neuf modules dans DesktopSuite. Les tests utilisent des comptes fictifs. Les 176 plugins à vérifier ont au moins une fonction ou un réglage repris. La parité avec Classic dans Discord reste à établir pour chacun. Le nombre de composants Rust diffère du nombre de plugins car plusieurs fonctions sont regroupées dans la suite de bureau.
 
 ## Dernières intégrations
+
+| Plugin Classic | Commit | Fonction et limite actuelle |
+| --- | --- | --- |
+| FixImagesQuality | [`89282c5`](https://github.com/Karmahghosting/midnightcord/commit/89282c52d458f94b23ad58752fc7b1e794bd648f) | Ouvre depuis le menu la source d’une image jointe, dans la limite de 16 mégapixels et 16 Mio. Les vignettes dans le fil ne changent pas. |
+| NoMosaic | [`1760f91`](https://github.com/Karmahghosting/midnightcord/commit/1760f91e09c55a4a26765bb1d1e4a2f289c8c430) | Affiche les images jointes dans une galerie verticale au clic, deux par page. La mosaïque native du fil et les vidéos restent inchangées. |
+| TypingTweaks | [`e69ac95`](https://github.com/Karmahghosting/midnightcord/commit/e69ac9599923ac40eb6817a315d526d6e01322c6) | Affiche les personnes en train d’écrire près du salon actif du serveur, avec avatars, couleurs et compteur. La zone de saisie d’origine reste inchangée. |
+| TidalEmbeds | [`dc20ee2`](https://github.com/Karmahghosting/midnightcord/commit/dc20ee2159da9d2aada775f33dfe7201b305bc8d) | Reconnaît les liens TIDAL et ouvre le lecteur officiel au clic dans le navigateur. La lecture intégrée reste à porter. |
+| SpotifyActivityToggle | [`1be06fe`](https://github.com/Karmahghosting/midnightcord/commit/1be06fee3d47acb31b532439d00d8578a9c166cf) | Interrupteur près du micro pour les prochaines présences Spotify envoyées par le client. Il concerne tous ses comptes et n’efface pas une présence déjà publiée. |
+| ShowMessageEmbeds | [`583d1fa`](https://github.com/Karmahghosting/midnightcord/commit/583d1fa420c20becc41c77ef81834985fadad024) | Affiche un aperçu local à la demande à partir des métadonnées reçues ou de liens GitHub et Wikipédia compatibles. Aucun enrichissement distant. |
+| youtubePlayer | [`316af07`](https://github.com/Karmahghosting/midnightcord/commit/316af0758d21213b302000b2b0e4eabc62645cae) | Bouton de barre des serveurs, saisie de lien et accès depuis les messages. La vidéo s’ouvre dans le navigateur avec le décalage choisi. |
+| BetterActivities | [`863b5f5`](https://github.com/Karmahghosting/midnightcord/commit/863b5f50befc85255bff8f4aa19bcb3131ecb11c) | Jusqu’à trois icônes dans la liste des membres et détails au menu. Limité aux présences récentes du serveur actif. Le carrousel de profil reste à porter. |
+| MentionAvatars | [`a15d693`](https://github.com/Karmahghosting/midnightcord/commit/a15d69389aa0b4b47e6fc718136c56174e7d661a) | Galerie au clic pour douze mentions au plus, avec avatars et icônes de rôle disponibles. Les images ne sont pas insérées dans le texte ou le composeur. |
+| UnlockedAvatarZoom | [`fbe68d6`](https://github.com/Karmahghosting/midnightcord/commit/fbe68d609058e1689967a2d35be38a9beff72888) | Recadrage local d’un PNG éligible dans Backpack et export carré, jusqu’à 16×. Le curseur Discord et le profil restent inchangés. |
+| DontRoundMyTimestamps | [`a1dc5e0`](https://github.com/Karmahghosting/midnightcord/commit/a1dc5e08ed1f2c859eebf7ca30f9d37034cc20fe) | Affiche sous le message jusqu’à trois balises relatives en unités complètes. Ne remplace pas l’horodatage natif. |
+| RPCEditor | [`7a2c85a`](https://github.com/Karmahghosting/midnightcord/commit/7a2c85ac249a3380b601dea93c63ecb3ca8dd43a) | Règle par application appliquée pour la session à toutes les prochaines présences du client, hors activités synchronisées et statuts personnalisés. Les images et les liens ne changent pas. |
+| DoubleEmoji | [`c630ae4`](https://github.com/Karmahghosting/midnightcord/commit/c630ae41ddbb3d9256c3a67a45844bd294a89912) | Palette Unicode personnalisable dans le composeur. Les insertions successives la gardent ouverte. Le sélecteur natif et les émojis des serveurs restent à porter. |
+
+## Lot précédent
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
@@ -27,7 +45,7 @@ Le relevé initial comptait 209 noms sans intégration repérée. Les deux derni
 | WhosWatching | [`6024f40`](https://github.com/Karmahghosting/midnightcord/commit/6024f40b4ca0fde3f3054a35272d769106d7d48b) | Affiche les spectateurs de son propre stream si le client fournit les événements et les identifiants. Le panneau se trouve dans l’en-tête du salon, sans survol. |
 | CharacterCounter | [`0b50a7b`](https://github.com/Karmahghosting/midnightcord/commit/0b50a7bb072aca1a973abc2e9c46edae2324f6ba) | Compte en direct dans une fenêtre du composeur, avec couleur et limite Nitro. Le SDK ne fournit pas le brouillon natif déjà saisi. |
 
-## Lot précédent
+## Premier lot
 
 | Plugin Classic | Commit | Fonction et limite actuelle |
 | --- | --- | --- |
@@ -46,14 +64,14 @@ Le relevé initial comptait 209 noms sans intégration repérée. Les deux derni
 
 - Vérifier les interrupteurs, le rangement de Backpack et la persistance des préférences sur Windows avec Discord Rust 2.0.101321. Utiliser un profil de test pour le paquet de développement.
 - Dans DesktopSuite, vérifier **Retrouver ce GIF dans le salon** sur un GIF reçu dont le lien exact figure dans les 100 derniers messages en cache. Windows ouvre le client associé au protocole `discord://`. Vérifier l’étoile sur le média, l’ajout manuel puis la comparaison. Les [dossiers locaux](README.md) fonctionnent indépendamment de l’étoile.
-- Pour Teams GIF, comparer la collection d’un autre membre aux favoris, puis filtrer les GIF manquants. Le [SDK Sunbird ciblé](https://github.com/Karmahghosting/sunbird/blob/05f43ce4298c37a6512a1b17c2fe42b3826dacc5/crates/runtime/phoenix.d.ts#L1388-L1391) expose la lecture des favoris. L’écriture native doit confirmer l’ajout sur le même compte, sans doublon et après consentement. Tant qu’elle manque, le bouton d’ajout automatique est absent.
+- Dans [Teams GIF](https://github.com/Karmahghosting/midnightcord/commit/df6e57bbb7d691860018e584b02ca3f0b4596552), associer le compte Cloud puis autoriser l’import. Tester l’ajout individuel et automatique, le refus des doublons et l’arrêt. Le [fork Windows x64](https://github.com/Karmahghosting/sunbird/tree/ffaf4955e68ba8a74d41d8f4a7a4238fd4c56377) fournit l’[API d’écriture](https://github.com/Karmahghosting/sunbird/blob/ffaf4955e68ba8a74d41d8f4a7a4238fd4c56377/docs/gif-favorites.md). Le scénario QuickJS couvre l’ajout, la relecture et les changements de compte avec un transport simulé. Vérifier la persistance dans Discord après redémarrage.
 - Pour le Cloud, le [test Windows](README.md#vérifier-la-synchro-windows-hors-de-discord) couvre association, fusion et deux relances avec l’API locale et une clé fictive. Refaire le scénario dans une session de test réelle, y compris une connexion tardive, la mise en pause et un changement de compte.
 
 ## Plugins à intégrer
 
 Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les réglages et des tests, créer un commit isolé puis rejouer les tests sur ce commit. Retirer le nom de la liste quand le paquet charge le module et préciser les écarts connus. Conserver les changements de progression séparés des corrections techniques.
 
-### Plugins Midnightcord (72)
+### Plugins Midnightcord (70)
 
 - [ ] AlwaysTrust
 - [ ] AntiDeleteMessage
@@ -77,7 +95,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] CrashHandler
 - [ ] CustomProfile
 - [ ] DMBomb
-- [ ] DoubleEmoji
 - [ ] EquicordToolbox
 - [ ] FakeDM
 - [ ] FakeFriends
@@ -126,14 +143,12 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] UnlimitedAccounts
 - [ ] VoiceMessages
 - [ ] VolumeBooster
-- [ ] youtubePlayer
 
-### Plugins hérités (115)
+### Plugins hérités (104)
 
 - [ ] AltKrispSwitch
 - [ ] AlwaysAnimate
 - [ ] BannersEverywhere
-- [ ] BetterActivities
 - [ ] BetterCommands
 - [ ] BetterPlusReacts
 - [ ] BetterSettings
@@ -155,7 +170,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] Decor
 - [ ] DisableCameras
 - [ ] DiscordDevBanner
-- [ ] DontRoundMyTimestamps
 - [ ] DragFavoriteEmotes
 - [ ] Dragify
 - [ ] Equissant
@@ -165,7 +179,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] FastDeleteChannels
 - [ ] FileUpload
 - [ ] FixCodeblockGap
-- [ ] FixImagesQuality
 - [ ] ForwardAnywhere
 - [ ] FriendInvites
 - [ ] FullSearchContext
@@ -185,7 +198,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] LastFMRichPresence
 - [ ] LoadingQuotes
 - [ ] LoginWithQR
-- [ ] MentionAvatars
 - [ ] MessageBurst
 - [ ] MiddleClickTweaks
 - [ ] MoreStickers
@@ -194,7 +206,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] NoDevtoolsWarning
 - [ ] NoMaskedUrlPaste
 - [ ] NoMiddleClickPaste
-- [ ] NoMosaic
 - [ ] NoOnboardingDelay
 - [ ] NoPushToTalk
 - [ ] NoRoleHeaders
@@ -212,7 +223,6 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] ReactErrorDecoder
 - [ ] RemixRevived
 - [ ] RichPresence
-- [ ] RPCEditor
 - [ ] RPCStats
 - [ ] ScheduledMessages
 - [ ] SearchFix
@@ -220,22 +230,17 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 - [ ] SekaiStickers
 - [ ] SelfForward
 - [ ] ShowAllMessageButtons
-- [ ] ShowMessageEmbeds
 - [ ] ShowResourceChannels
 - [ ] Snowfall
 - [ ] Soggy
-- [ ] SpotifyActivityToggle
 - [ ] StatusPresets
 - [ ] SteamStatusSync
 - [ ] StickerPaste
 - [ ] StreamerModeOn
 - [ ] Summaries
 - [ ] ThemeAttributes
-- [ ] TidalEmbeds
 - [ ] TiktokTTS
 - [ ] ToggleVideoBind
-- [ ] TypingTweaks
-- [ ] UnlockedAvatarZoom
 - [ ] UnreadCountBadge
 - [ ] UserPFP
 - [ ] USRBG
@@ -248,7 +253,7 @@ Pour chaque port, vérifier le comportement Classic, ajouter l’accès par les 
 
 ## Autres portages partiels
 
-Les deux tableaux précédents détaillent 21 portages partiels. Les 32 autres figurent ci-dessous.
+Les trois tableaux précédents détaillent 34 portages partiels. Les 32 autres figurent ci-dessous.
 
 - **BetterFolders** — Animation de la barre et placement des icônes à terminer.
 - **BetterRoleContext** — Il manque la liste des membres et le menu depuis une pastille de rôle.
@@ -261,7 +266,7 @@ Les deux tableaux précédents détaillent 21 portages partiels. Les 32 autres f
 - **FavoriteEmojiFirst** — Alias Unicode repris. Le tri des favoris en tête du sélecteur reste à vérifier.
 - **FriendCodes** — Consultation et copie des liens. Création et révocation à ajouter.
 - **FriendshipRanks** — Rang dans le menu utilisateur. Le badge manque sur le profil.
-- **GifTeams** — Comparaison avec les favoris Discord, export local vers Mes dossiers GIF et ouverture d’un message du salon pour utiliser son étoile native. L’ajout automatique exige une API d’écriture absente du SDK.
+- **GifTeams** — Le fork Windows ajoute aux vrais favoris un GIF reçu ou un lot de douze après accord. L’API vérifie la version et relit les favoris du compte actif. La confirmation en conditions réelles et le rafraîchissement du sélecteur restent à vérifier.
 - **GlobalBadges** — Badges consultables depuis le menu utilisateur. Affichage à ajouter au profil.
 - **ImageZoom** — Loupe accessible depuis un message. Il reste à l’intégrer dans la visionneuse Discord.
 - **MemberCount** — Le compteur dans la liste des membres reste à intégrer.
