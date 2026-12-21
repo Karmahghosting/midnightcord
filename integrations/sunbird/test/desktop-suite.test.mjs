@@ -27,7 +27,7 @@ async function startFixture(entry, {
     const { outputFiles } = await build({
         entryPoints: ["integrations/sunbird/" + entry], bundle: true, write: false,
         format: "iife", platform: "neutral", target: "es2020",
-        ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"] }),
+        ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"], minify: true, lineLimit: 240 }),
         define: {
             MIDNIGHTCORD_SUNBIRD_PREFERENCES: JSON.stringify(initialPreferences),
             MIDNIGHTCORD_SUNBIRD_NATIVE_ENTROPY: native

@@ -581,7 +581,8 @@ if (restoreJson) {
         bundle: true,
         format: "iife",
         platform: "neutral",
-        ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"] }),
+        // Keep the initial QuickJS parse and evaluation inside Sunbird's callback budget.
+        ...(entry === "desktop-suite-entry.mjs" && { mainFields: ["main"], minify: true, lineLimit: 240 }),
         target: "es2020",
         legalComments: "inline",
         define,
