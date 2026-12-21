@@ -591,6 +591,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-spotify-activity-toggle"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-sticker-blocker"
 version = "0.1.0"
 dependencies = [

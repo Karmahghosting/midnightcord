@@ -64,6 +64,7 @@ members = [
     "silence-users",
     "silent-message-prefix",
     "silent-typing",
+    "spotify-activity-toggle",
     "sticker-blocker",
     "streaming-codec-disabler",
     "timestamp-picker",

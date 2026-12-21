@@ -120,6 +120,16 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-SpotifyActivityToggle",
+        package: "midnightcord-spotify-activity-toggle",
+        plugin: "SpotifyActivityToggle",
+        title: "SpotifyActivityToggle",
+        consentLabel: "Partager la visibilité du bouton Spotify",
+        fields: [
+            switchSetting("showAccountButton", "sunbirdSpotifyActivityToggleShowAccountButton", "Afficher le bouton Spotify près du micro", true)
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",
