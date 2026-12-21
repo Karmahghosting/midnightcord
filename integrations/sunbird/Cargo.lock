@@ -132,6 +132,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "midnightcord-better-activities"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "midnightcord-better-folders"
 version = "0.1.0"
 dependencies = [

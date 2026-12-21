@@ -62,6 +62,7 @@ test("shares only the named module's approved setting declarations", () => {
         ["Midnightcord-IgnoreActivities", ["ignorePlaying", "ignoreStreaming", "ignoreListening", "ignoreWatching", "ignoreCompeting"]],
         ["Midnightcord-CharacterCounter", ["colorEffects"]],
         ["Midnightcord-SpotifyActivityToggle", ["showAccountButton"]],
+        ["Midnightcord-BetterActivities", ["memberList", "specialFirst", "userPopout"]],
         ["Midnightcord-NoBlockedMessages", ["alsoHideIgnoredUsers", "allowAutoModMessages", "hideBlockedUserReplies", "defaultHideUsers"]],
         ["Midnightcord-BetterFolders", ["sidebar", "closeAllFolders", "closeAllHomeButton", "closeOthers", "closeServerFolder", "forceOpen"]],
         ["Midnightcord-BlurNsfw", ["enabled", "blurAllChannels"]],

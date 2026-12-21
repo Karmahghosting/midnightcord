@@ -130,6 +130,18 @@ export const wasmSettingsProviders = [
         ]
     },
     {
+        id: "Midnightcord-BetterActivities",
+        package: "midnightcord-better-activities",
+        plugin: "BetterActivities",
+        title: "BetterActivities",
+        consentLabel: "Partager les préférences de BetterActivities",
+        fields: [
+            switchSetting("memberList", "sunbirdBetterActivitiesMemberList", "Afficher des icônes dans la liste des membres", true),
+            switchSetting("specialFirst", "sunbirdBetterActivitiesSpecialFirst", "Afficher Spotify et Twitch en premier", true),
+            switchSetting("userPopout", "sunbirdBetterActivitiesUserPopout", "Proposer les détails dans le menu utilisateur", true)
+        ]
+    },
+    {
         id: "Midnightcord-NoProfileThemes",
         package: "midnightcord-no-profile-themes",
         plugin: "NoProfileThemes",
