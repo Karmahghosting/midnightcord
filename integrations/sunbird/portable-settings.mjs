@@ -100,6 +100,7 @@ const booleanSettingKeys = Object.freeze(/** @type {const} */ ({
     TypingTweaks: "typingTweaksEnabled",
     TidalEmbeds: "tidalEmbedsEnabled",
     ShowMessageEmbeds: "showMessageEmbedsEnabled",
+    youtubePlayer: "youtubePlayerEnabled",
     UniversalMention: "universalMentionEnabled",
     VencordToolbox: "toolboxEnabled",
     QuickReply: "quickReplyEnabled",

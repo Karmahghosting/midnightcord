@@ -111,6 +111,7 @@ import { registerNoMosaic } from "./no-mosaic.mts";
 import { registerTypingTweaks } from "./typing-tweaks.mts";
 import { registerTidalEmbeds } from "./tidal-embeds.mts";
 import { registerShowMessageEmbeds } from "./show-message-embeds.mts";
+import { registerYoutubePlayer } from "./youtube-player.mts";
 import { registerUniversalMention } from "./universal-mention.mts";
 import { registerUrlHighlighter } from "./url-highlighter.mts";
 import { registerUserMessagesPronouns } from "./user-messages-pronouns.mts";
@@ -286,6 +287,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerTypingTweaks(host, preferences.TypingTweaks), "typingTweaksEnabled"],
         [registerTidalEmbeds(withMessage(host, "tidalEmbedsEnabled", "body"), preferences.TidalEmbeds), "tidalEmbedsEnabled"],
         [registerShowMessageEmbeds(withMessage(host, "showMessageEmbedsEnabled", "linkEmbeds"), preferences.ShowMessageEmbeds), "showMessageEmbedsEnabled"],
+        [registerYoutubePlayer(host, preferences.youtubePlayer), "youtubePlayerEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
         [registerUrlHighlighter(withMessage(host, "urlHighlighterEnabled", "body"), preferences.UrlHighlighter,
