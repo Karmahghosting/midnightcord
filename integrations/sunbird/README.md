@@ -577,6 +577,8 @@ Le composant optionnel *dist/sunbird/Midnightcord-EmojiAliases.wasm* reprend les
 
 **youtubePlayer** ajoute un bouton dans la barre des serveurs et un menu de message. Colle un lien ou un identifiant puis confirme pour ouvrir la vidéo dans le navigateur, au début ou à l’instant indiqué dans le lien. Le lecteur intégré reste à porter.
 
+**MentionAvatars** ouvre depuis le menu du message une galerie de douze mentions au maximum, avec les avatars et les icônes de rôle disponibles. Les images du CDN Discord ne sont demandées qu’à l’ouverture. L’insertion dans le texte et dans le composeur reste à porter.
+
 **UniversalMention** ajoute une recherche au composeur et à Backpack. Par défaut, elle interroge le cache local du serveur ouvert. Dans les réglages, tu peux inclure tes autres serveurs et tes contacts privés ou te limiter aux personnes avec qui tu as échangé en privé. Sélectionner une personne insère la mention dans le brouillon. Tu gardes la main sur l’envoi.
 
 **QuickMention** ajoute **Mentionner l’auteur** au menu d’un message du salon ouvert. Active-le dans les réglages Midnightcord de la suite de bureau sur un SDK qui fournit l’insertion dans le brouillon du compte actif. Son interrupteur est portable entre Classic et la suite de bureau. Si tu utilises le composant seul, active *dist/sunbird/Midnightcord-QuickMention.wasm* dans les réglages Sunbird. L’envoi se fait depuis le composeur Discord.
