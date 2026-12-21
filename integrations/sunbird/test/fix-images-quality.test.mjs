@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 
 import { registerFixImagesQuality } from "../fix-images-quality.mts";
+import { withMenuPlace } from "../message-menu-place.mts";
 
 const actor = "10000000000000001", guild = "10000000000000002", channel = "10000000000000003";
 const message = "10000000000000004", author = "10000000000000005", id = "10000000000000006", next = "10000000000000007";
@@ -62,7 +63,7 @@ function fixture({ enabled = true, without } = {}) {
         onUnload(fn) { unload = fn; }
     };
     if (without) delete host.ui[without];
-    const module = registerFixImagesQuality(host, { enabled });
+    const module = registerFixImagesQuality(withMenuPlace(host), { enabled });
     return {
         module, state, place, reads, notices, choices, pages, action, events,
         press(ctx = context()) { action.visible(ctx); action.onPress(ctx); },
@@ -71,6 +72,28 @@ function fixture({ enabled = true, without } = {}) {
         unload() { unload(); }
     };
 }
+
+test("Windows message menus can omit the guild but cannot borrow a different place", async () => {
+    const f = fixture();
+    const ctx = context();
+    delete ctx.guildId;
+    Object.freeze(ctx);
+    assert.equal(f.action.visible(ctx), true);
+    f.place.channelId = next;
+    f.action.onPress(ctx);
+    assert.equal(f.action.visible(ctx), false);
+    f.place.channelId = channel;
+    assert.equal(f.action.visible({ ...ctx, currentUserId: next }), false);
+    assert.equal(f.action.visible({ ...ctx, guildId: null }), false);
+    f.place.guildId = next;
+    assert.equal(f.action.visible(ctx), false);
+    f.place.guildId = guild;
+    f.press(ctx);
+    await setImmediate();
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.pages.length, 1);
+    assert.equal("guildId" in ctx, false);
+});
 
 test("FixImagesQuality requires opt-in and a revocable native image page, never reads on menu display", () => {
     for (const without of ["currentPlace", "supportsPageImages", "supportsRevocablePageOnClose", "addMessageAction", "openRevocablePage"])

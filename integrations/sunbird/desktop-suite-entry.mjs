@@ -106,6 +106,7 @@ import { registerShowSongName } from "./show-song-name.mts";
 import { registerCopyStatusUrls } from "./copy-status-urls.mts";
 import { registerBetterBanReasons } from "./better-ban-reasons.mts";
 import { registerWhosWatching } from "./whos-watching.mts";
+import { withMenuPlace } from "./message-menu-place.mts";
 import { registerFixImagesQuality } from "./fix-images-quality.mts";
 import { registerNoMosaic } from "./no-mosaic.mts";
 import { registerTypingTweaks } from "./typing-tweaks.mts";
@@ -144,6 +145,7 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         hook: typeof phoenix.hook === "function" ? phoenix.hook.bind(phoenix) : undefined
     };
     const preferences = MIDNIGHTCORD_SUNBIRD_PREFERENCES;
+    const menuHost = withMenuPlace(host);
     const mediaLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_MEDIA : null;
     const streamProofLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_STREAM_PROOF : null;
     const vcNarratorLibrary = typeof MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR !== "undefined" ? MIDNIGHTCORD_SUNBIRD_NATIVE_VC_NARRATOR : null;
@@ -283,12 +285,12 @@ function registerDesktopTools(pluginHost, readViewIconOptions, withMessage) {
         [registerCopyStatusUrls(host, preferences.CopyStatusUrls), "copyStatusUrlsEnabled"],
         [registerBetterBanReasons(host, preferences.BetterBanReasons), "betterBanReasonsEnabled"],
         [registerWhosWatching(host, preferences.WhosWatching), "whosWatchingEnabled"],
-        [registerFixImagesQuality(host, preferences.FixImagesQuality), "fixImagesQualityEnabled"],
-        [registerNoMosaic(host, preferences.NoMosaic), "noMosaicEnabled"],
+        [registerFixImagesQuality(menuHost, preferences.FixImagesQuality), "fixImagesQualityEnabled"],
+        [registerNoMosaic(menuHost, preferences.NoMosaic), "noMosaicEnabled"],
         [registerTypingTweaks(host, preferences.TypingTweaks), "typingTweaksEnabled"],
-        [registerTidalEmbeds(withMessage(host, "tidalEmbedsEnabled", "body"), preferences.TidalEmbeds), "tidalEmbedsEnabled"],
-        [registerShowMessageEmbeds(withMessage(host, "showMessageEmbedsEnabled", "linkEmbeds"), preferences.ShowMessageEmbeds), "showMessageEmbedsEnabled"],
-        [registerYoutubePlayer(host, preferences.youtubePlayer), "youtubePlayerEnabled"],
+        [registerTidalEmbeds(withMessage(menuHost, "tidalEmbedsEnabled", "body"), preferences.TidalEmbeds), "tidalEmbedsEnabled"],
+        [registerShowMessageEmbeds(withMessage(menuHost, "showMessageEmbedsEnabled", "linkEmbeds"), preferences.ShowMessageEmbeds), "showMessageEmbedsEnabled"],
+        [registerYoutubePlayer(menuHost, preferences.youtubePlayer), "youtubePlayerEnabled"],
         [registerMentionAvatars(host, preferences.MentionAvatars), "mentionAvatarsEnabled"],
         [registerUniversalMention(host, preferences.UniversalMention), "universalMentionEnabled"],
         [registerViewRawVariant(host, preferences.ViewRawVariant), "viewRawVariantEnabled"],
