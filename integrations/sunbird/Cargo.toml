@@ -66,6 +66,7 @@ members = [
     "silent-typing",
     "spotify-activity-toggle",
     "better-activities",
+    "rpc-editor",
     "sticker-blocker",
     "streaming-codec-disabler",
     "timestamp-picker",
