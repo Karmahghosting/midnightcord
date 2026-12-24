@@ -9,6 +9,7 @@ import {
     matchesDiscordImage, parseDiscordImageReply, readDiscordAttachedImages, sameDiscordImage, sameDiscordImageMetadata
 } from "./discord-attached-image.mts";
 import { isSnowflake } from "./portable-settings.mjs";
+import { type Attachment, originalUrl } from "./uncompressed-images.mts";
 
 type Place = { currentUserId?: string | null; channelId?: string | null; guildId?: string | null; };
 type Context = Place & { messageId: string; message?: unknown; };
@@ -83,6 +84,23 @@ function sameScope(left: Scope, right: Scope | undefined) {
     return left.account === right?.account && left.channel === right.channel && left.guild === right.guild && left.message === right.message;
 }
 
+// Phoenix may cache only a resized media URL. Use its attachment identity
+// for the menu, never as the download source. readSelected still requires
+// original metadata and an untransformed URL from the current message.
+function cachedImages(input: unknown, scope: Scope) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return [];
+    const message = input as { attachments?: unknown; };
+    if (!Array.isArray(message.attachments) || message.attachments.length > 25) return [];
+    const attachments = message.attachments.map(item => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        const row = item as Attachment;
+        if (typeof row.url !== "string" || !row.url.startsWith("https://media.discordapp.net/attachments/")) return row;
+        const url = originalUrl(row.url, scope.channel, row);
+        return url ? { ...row, url } : row;
+    });
+    return readDiscordAttachedImages({ ...message, attachments }, scope, limits);
+}
+
 function readTicket(value: unknown): value is string {
     return typeof value === "string" && /^[1-9][0-9]{0,19}(?![\s\S])/u.test(value)
         && (value.length < 20 || value <= "18446744073709551615");
@@ -149,7 +167,7 @@ export function registerImageZoom(host: Host, library: NativeLibrary | null | un
         const scope = foreground(context.messageId);
         if (!scope || context.channelId !== scope.channel || context.currentUserId !== scope.account
             || (context.guildId != null && context.guildId !== scope.guild)) return;
-        const images = readDiscordAttachedImages(context.message, scope, limits);
+        const images = cachedImages(context.message, scope);
         if (images.length) return { scope, images };
     }
 

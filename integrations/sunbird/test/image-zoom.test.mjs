@@ -140,6 +140,29 @@ test("checks selected source again after download and revokes an edited or delet
     assert.deepEqual(f.calls.at(-1), [47, "midnightcord_image_close", "19"]);
 });
 
+test("resized cached previews can be selected but only the freshly verified original is downloaded", async () => {
+    const source = attachment();
+    const url = source.url.replace("cdn.discordapp.com", "media.discordapp.net") + "&width=400&format=webp&quality=lossless";
+    const cached = message([attachment({ url })]);
+    const f = fixture();
+    for (const invalid of [url + "&quality=high", url + "&source=bad", url.replace(channelId, "9"), url.replace("image.png", "other.png")])
+        assert.equal(f.visible(message([attachment({ url: invalid })])), false);
+    assert.equal(f.visible(message([attachment({ url, is_spoiler: true })])), false);
+    assert.equal(f.visible(cached), true);
+    assert.deepEqual(f.downloads, []);
+    f.chooseImage(cached);
+    await setImmediate();
+    assert.deepEqual(f.downloads, [[source.url, { maxBytes: source.size }]]);
+    assert.equal(f.calls[0][1], "midnightcord_image_open");
+    f.unload();
+    const stale = fixture();
+    stale.control.read = async () => ({ status: 200, ok: true, text: () => JSON.stringify(cached) });
+    stale.chooseImage(cached);
+    await setImmediate();
+    assert.deepEqual(stale.downloads, []);
+    assert.deepEqual(stale.calls, []);
+});
+
 test("downloads the refreshed signed URL only when it still identifies the selected image", async () => {
     const f = fixture();
     const updated = attachment({ url: attachment().url.replace("60a6de55", "70a6de55") });
