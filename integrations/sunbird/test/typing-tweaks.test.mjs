@@ -36,6 +36,7 @@ function fixture(t, options = {}, hold) {
         { id: "123456789012345679", position: 9, color: 0xffffff }
     ] });
     const hooks = {}, reads = [], timers = [], updates = [], decorations = new Set(), settings = {};
+    const buttons = [], pages = [], opened = [];
     let switches, unload, schema, clock = seconds * 1000;
     const place = { currentUserId: account, channelId: channel, guildId: guild };
     const host = {
@@ -51,6 +52,18 @@ function fixture(t, options = {}, hold) {
             return settings;
         } },
         ui: {
+            supportsRevocablePageOnClose: true,
+            openUrl(url) { opened.push(url); },
+            addComposerButton(spec) {
+                const button = { ...spec, closed: false };
+                buttons.push(button);
+                return Object.assign(() => { button.closed = true; }, { update(patch) { Object.assign(button, patch); } });
+            },
+            openRevocablePage(spec) {
+                const page = { ...spec, closed: false, revoke() { this.closed = true; spec.onClose(); } };
+                pages.push(page);
+                return page;
+            },
             currentPlace: () => ({ ...place }),
             addChannelDecoration(spec) {
                 decorations.add(spec);
@@ -73,7 +86,7 @@ function fixture(t, options = {}, hold) {
     const module = registerTypingTweaks(host, { enabled: true, ...options }, () => clock);
     module.refresh();
     return {
-        module, place, reads, timers, updates, decorations, settings, setOwner, setChannel, relationship,
+        module, place, reads, timers, updates, decorations, settings, setOwner, setChannel, relationship, buttons, pages, opened,
         render(id = channel) { return [...decorations][0]?.render({ channelId: id }); },
         emit(name, event, ok = true) { hooks[name](event, ok); },
         press(id = user, fields = {}) { hooks.typing({ ...typing(id), ...fields }, true); },
@@ -114,6 +127,53 @@ test("TypingTweaks registers once when enabled and shows a round Discord avatar 
     assert.equal(f.decorations.size, 0);
     await f.advance(1000);
     assert.equal(f.timers.length, 0);
+});
+
+test("composer profile access is opt-in, updates a single button and targets only verified typers", async t => {
+    const f = fixture(t);
+    f.press();
+    await setImmediate();
+    assert.equal(f.buttons.length, 0);
+    f.set("typingTweaksComposer", true);
+    f.press();
+    assert.equal(f.buttons.length, 0);
+    await setImmediate();
+    assert.equal(f.buttons[0].label, "Alice écrit");
+    assert.equal(f.buttons[0].tint, 0xff456789);
+    f.buttons[0].onPress();
+    assert.deepEqual(f.opened, ["https://discord.com/users/" + user]);
+    f.press(second);
+    await setImmediate();
+    assert.equal(f.buttons.length, 1);
+    assert.equal(f.buttons[0].label, "Alice, Bob écrivent");
+    f.buttons[0].onPress();
+    const selected = f.pages[0].sections[0].buttons[1];
+    selected.onPress();
+    selected.onPress();
+    assert.deepEqual(f.opened, ["https://discord.com/users/" + user, "https://discord.com/users/" + second]);
+});
+
+test("composer profile actions are revoked on expiry, message, blocking, navigation, disable or account change", async t => {
+    for (const change of [
+        f => f.advance(10_000), f => f.emit("sent", { guild_id: guild, channel_id: channel, author: { id: user } }),
+        f => f.emit("block", { id: user, type: 2 }), f => { f.place.channelId = otherChannel; },
+        f => f.switchTo(otherAccount), f => f.set("typingTweaksComposer", false), f => f.unload()
+    ]) {
+        const f = fixture(t);
+        f.set("typingTweaksComposer", true);
+        f.press();
+        f.press(second);
+        await setImmediate();
+        const button = f.buttons[0];
+        button.onPress();
+        const choice = f.pages[0].sections[0].buttons[0];
+        await change(f);
+        choice.onPress();
+        assert.deepEqual(f.opened, []);
+        assert.equal(f.pages[0].closed, true);
+        await f.advance(10_000);
+        assert.equal(button.closed, true);
+    }
 });
 
 test("TypingTweaks refuses failed, stale, future, foreign and inconsistent events before reading the cache", t => {

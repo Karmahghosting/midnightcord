@@ -15,6 +15,8 @@ type Avatar = { svg: string; color: number; uri?: string; radius?: number; };
 type Dots = { frames: string[]; frameMs: number; color: number; };
 type Rendered = { text: string; color: number; icons: (Avatar | Dots)[]; };
 type Decoration = (() => void) & { update(channelId: string): void; };
+type ComposerButton = (() => void) & { update?(patch: { label: string; tint: number; }): void; };
+type ProfileMenu = { revoke(): void; };
 type Person = { id?: string; bot?: boolean; username?: string; global_name?: string; avatar?: string | null; discriminator?: string; };
 type Typing = {
     guild_id?: string; channel_id?: string; user_id?: string; timestamp?: number;
@@ -29,13 +31,19 @@ interface Host {
     ui: {
         currentPlace?(): { currentUserId?: string | null; guildId?: string | null; channelId?: string | null; };
         addChannelDecoration?(options: { side: "end"; render(context: { channelId: string; }): Rendered | null; }): Decoration;
+        addComposerButton?(options: { label: string; icon: string; tint: number; onPress(): void; }): ComposerButton;
+        openUrl?(url: string): void;
+        supportsRevocablePageOnClose?: boolean;
+        openRevocablePage?(options: {
+            title: string; sections: { type: "buttons"; buttons: { label: string; onPress(): void; }[]; }[]; onClose(): void;
+        }): ProfileMenu;
     };
     gateway?: {
         typingStart?: unknown; messageCreate?: unknown; relationshipAdd?: unknown; relationshipUpdate?: unknown;
         relationshipRemove?: unknown; ready?: unknown; channelDelete?: unknown; channelUpdate?: unknown;
     };
     stores?: MessageLogStores;
-    settings: { define<K extends string>(schema: Record<K, Switch>): Readonly<Record<K, boolean>>; };
+    settings: { define<K extends string>(schema: Partial<Record<K, Switch>>): Readonly<Partial<Record<K, boolean>>>; };
     hook?<T>(signal: unknown, handler: { after(payload: T, ok: boolean): void; }): void;
     onAccountSwitch?(handler: (accountId: string | null) => void): void;
     onUnload?(cleanup: () => void): void;
@@ -126,6 +134,8 @@ export function registerTypingTweaks(host: Host, defaults: Preferences = {}, now
     let selected: string | null | undefined;
     let room: Room | undefined;
     let decoration: Decoration | undefined;
+    let composer: ComposerButton | undefined;
+    let menu: ProfileMenu | undefined;
     function option(title: string, value: boolean): Switch {
         return { type: "switch", title, default: value, onChange: refresh };
     }
@@ -134,7 +144,10 @@ export function registerTypingTweaks(host: Host, defaults: Preferences = {}, now
         typingTweaksShowAvatars: option("Afficher les avatars", defaults.showAvatars !== false),
         typingTweaksShowRoleColors: option("Colorer les points selon le rôle", defaults.showRoleColors !== false),
         typingTweaksAlternativeFormatting: option("Résumer les groupes avec un compteur", defaults.alternativeFormatting !== false),
-        typingTweaksAmITyping: option("Inclure ma saisie si Discord la signale", defaults.amITyping === true)
+        typingTweaksAmITyping: option("Inclure ma saisie si Discord la signale", defaults.amITyping === true),
+        ...(ui.openUrl && ui.addComposerButton && ui.openRevocablePage && ui.supportsRevocablePageOnClose && {
+            typingTweaksComposer: option("Afficher les profils des personnes qui écrivent dans la barre de saisie", false)
+        })
     });
 
     function foreground(): MessageLogScope | undefined {
@@ -145,7 +158,58 @@ export function registerTypingTweaks(host: Host, defaults: Preferences = {}, now
                 && (selected === undefined || selected === currentUserId)) return { accountId: currentUserId, channelId, guildId };
         } catch { }
     }
-    function redraw(channel: string) { try { decoration?.update(channel); } catch { } }
+    function dismissMenu() {
+        const previous = menu;
+        menu = undefined;
+        try { previous?.revoke(); } catch { }
+    }
+
+    function showProfiles(expected: Room) {
+        if (!current(expected) || !ui.openUrl) return;
+        const users = typingUsers(expected);
+        const visit = (user: Typer) => {
+            if (!current(expected) || expected.users.get(user.id) !== user || user.end <= now()) return;
+            try { ui.openUrl?.(`https://discord.com/users/${user.id}`); } catch { }
+        };
+        if (users.length === 1) return visit(users[0]);
+        if (!users.length || !ui.openRevocablePage || !ui.supportsRevocablePageOnClose) return;
+        dismissMenu();
+        try {
+            const page = ui.openRevocablePage({
+                title: "En train d’écrire",
+                sections: [{ type: "buttons", buttons: users.map(user => ({
+                    label: user.name, onPress() {
+                        if (menu !== page) return;
+                        dismissMenu();
+                        visit(user);
+                    }
+                })) }],
+                onClose() { if (menu === page) menu = undefined; }
+            });
+            menu = page;
+        } catch { }
+    }
+
+    function redraw(channel: string) {
+        try { decoration?.update(channel); } catch { }
+        dismissMenu();
+        const expected = room;
+        const row = expected && settings.typingTweaksComposer && render({ channelId: channel });
+        if (row && composer?.update) {
+            try { composer.update({ label: row.text, tint: row.color }); return; } catch { }
+        }
+        const previous = composer;
+        composer = undefined;
+        try { previous?.(); } catch { }
+        if (!row || !expected) return;
+        try {
+            const button = ui.addComposerButton?.({
+                label: row.text, tint: row.color, icon: frames[0],
+                onPress() { if (button && composer === button) showProfiles(expected); }
+            });
+            composer = button;
+        } catch { }
+    }
     function clear() {
         const previous = room;
         room = undefined;
@@ -219,10 +283,13 @@ export function registerTypingTweaks(host: Host, defaults: Preferences = {}, now
         void verify(expected, user, roles);
         if (fresh) void expire(expected);
     }
+    function typingUsers(expected: Room) {
+        const time = now();
+        return [...expected.users.values()].filter(user => user.color !== undefined && user.end > time);
+    }
     function render({ channelId }: { channelId: string; }): Rendered | null {
         if (!room || channelId !== room.scope.channelId || !current(room)) return null;
-        const time = now();
-        const users = [...room.users.values()].filter(user => user.color !== undefined && user.end > time);
+        const users = typingUsers(room);
         if (!users.length) return null;
         const group = users.length > 3;
         const shown = group ? users.slice(0, settings.typingTweaksAlternativeFormatting ? 2 : 0) : users;
